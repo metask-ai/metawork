@@ -2098,10 +2098,13 @@ test "a card offers to remember an allow only when it can state everything that 
 }
 
 /// One way Product ends a request, at one review phase, as the shared
-/// fixture names it. The Renderer's contract test decodes every entry.
+/// fixture names it. The Renderer's contract test decodes every entry,
+/// in a Run of the same interaction.
 const AuditShape = struct {
     path: []const u8,
     phase: []const u8,
+    /// The record's Run: `noninteractive` is a scheduled occurrence's.
+    interaction: []const u8,
     state: []const u8,
     answeredBy: ?[]const u8,
     policyBasis: ?[]const u8,
@@ -2115,10 +2118,11 @@ const AuditShape = struct {
         usage: bool,
     };
 
-    fn of(path: []const u8, phase: []const u8, record: *const task_state.UiRecord) AuditShape {
+    fn of(path: []const u8, phase: []const u8, task: *const task_state.Task, record: *const task_state.UiRecord) AuditShape {
         return .{
             .path = path,
             .phase = phase,
+            .interaction = @tagName(task_state.findRunConst(task.durable.runs, record.run_id).?.permission_interaction),
             .state = @tagName(record.state),
             .answeredBy = if (record.answered_by) |source| @tagName(source) else null,
             .policyBasis = if (record.policy_basis) |basis| @tagName(basis) else null,
@@ -2203,7 +2207,7 @@ fn driveInteractiveAudit(path: AuditPath, phase: AuditPhase) !void {
         .close => try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&scenario.control, scenario.task_id)),
     }
     try std.testing.expectEqual(request_id, lastUiRecord(task).request_id);
-    try expectAuditAccepted(&scenario.control, AuditShape.of(@tagName(path), @tagName(phase), lastUiRecord(task)));
+    try expectAuditAccepted(&scenario.control, AuditShape.of(@tagName(path), @tagName(phase), task, lastUiRecord(task)));
 }
 
 /// A Task in the automatic review mode whose request Control's reviewer
@@ -2279,7 +2283,7 @@ fn driveModeSwitchAudit(phase: AuditPhase) !task_state.UiRecord {
     try control.respondUi(task_id, run_id, request_id, .{ .permission = .allow_once });
     const record = lastUiRecord(task);
     try std.testing.expectEqual(request_id, record.request_id);
-    try expectAuditAccepted(&control, AuditShape.of("mode_switch_answer", @tagName(phase), record));
+    try expectAuditAccepted(&control, AuditShape.of("mode_switch_answer", @tagName(phase), task, record));
     return record.*;
 }
 
@@ -2340,7 +2344,31 @@ fn driveUnattendedAudit(phase: AuditPhase) !void {
     try std.testing.expectEqual(task_state.UiRecordState.unanswered, record.state);
     // The writer committed it: no history commit refuses the record.
     try std.testing.expectEqual(.ready, scenario.control.history_writer.health);
-    try expectAuditAccepted(&scenario.control, AuditShape.of("unattended_release", @tagName(phase), record));
+    try expectAuditAccepted(&scenario.control, AuditShape.of("unattended_release", @tagName(phase), task, record));
+}
+
+/// A scheduled Task in the auto-review mode, run now: the reviewer allows
+/// its occurrence Run's request, and that unattended Run keeps the
+/// reviewer's answer.
+fn driveUnattendedReviewerAudit() !void {
+    var transport: ReviewerTransport = .{};
+    transport.released.store(true, .release);
+    var scenario: ScheduledApproval = undefined;
+    try scenario.init(.{ .reviewer = &transport });
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const task_id = try scenario.runNow(.auto_review);
+    const task = scenario.control.testTask(task_id).?;
+    var answered = scenario.wakes.begin();
+    while (true) : (try answered.next()) {
+        try scenario.control.drainAgentEvents();
+        if (task.durable.ui_history_count == 1) break;
+    }
+    const record = &task.durable.ui_history[0].?;
+    try std.testing.expectEqual(.reviewer, record.answered_by.?);
+    try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
+    try std.testing.expectEqual(@as(usize, 0), ScheduledApproval.unavailableCallbacks());
+    try expectAuditAccepted(&scenario.control, AuditShape.of("unattended_reviewer_answer", "decided_allow", task, record));
 }
 
 test "every way Product ends a request writes a review audit its own history and the Renderer accept" {
@@ -2374,6 +2402,10 @@ test "every way Product ends a request writes a review audit its own history and
             return err;
         };
     }
+    driveUnattendedReviewerAudit() catch |err| {
+        std.debug.print("review audit path unattended_reviewer_answer at phase decided_allow\n", .{});
+        return err;
+    };
     // A policy answer carries no review: a remembered allow answers the
     // Run's second identical request when it arrives.
     var wakes: ControlWakes = .{};
@@ -2389,11 +2421,11 @@ test "every way Product ends a request writes a review audit its own history and
         try scenario.control.drainAgentEvents();
         if (task.durable.ui_history_count == 2) break;
     }
-    try expectAuditAccepted(&scenario.control, AuditShape.of("policy_answer", "never", lastUiRecord(task)));
+    try expectAuditAccepted(&scenario.control, AuditShape.of("policy_answer", "never", task, lastUiRecord(task)));
     // Every entry of the fixture was produced above.
     const expected = try std.json.parseFromSlice([]const AuditShape, std.testing.allocator, @import("review_audit_fixture").permission_review_audits, .{});
     defer expected.deinit();
-    try std.testing.expectEqual(interactive.len + 2 + 3 + 1, expected.value.len);
+    try std.testing.expectEqual(interactive.len + 2 + 3 + 1 + 1, expected.value.len);
 }
 
 test "a request handed straight to a person never shows an earlier request's review" {

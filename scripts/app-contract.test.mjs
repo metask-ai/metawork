@@ -5730,6 +5730,10 @@ test("every review audit Product writes decodes, for each way a request ends at 
     ),
   );
   assert.ok(shapes.length >= 16);
+  assert.ok(
+    shapes.some((shape) => shape.path === "unattended_reviewer_answer"),
+    "a scheduled run's reviewer answer is among Product's records",
+  );
   const usage = {
     input: "11",
     output: "7",
@@ -5739,6 +5743,9 @@ test("every review audit Product writes decodes, for each way a request ends at 
   for (const shape of shapes) {
     const value = clone(fixture);
     const reason = shape.review?.reason ? "A reviewer's reason." : null;
+    // The record sits in a Run like the one Product wrote it in: a
+    // scheduled occurrence's Run is noninteractive.
+    value.tasks[0].runs[0].permissionInteraction = shape.interaction;
     value.tasks[0].uiHistory.push({
       requestId: "18",
       runId: "7",
@@ -5768,6 +5775,16 @@ test("every review audit Product writes decodes, for each way a request ends at 
     assert.doesNotThrow(
       () => decodeAppSnapshot(value),
       `${shape.path} at ${shape.phase}`,
+    );
+    if (shape.path !== "unattended_reviewer_answer") continue;
+    // Product never writes the reviewer's refusal in an unattended Run: a
+    // step it would refuse there goes to a person.
+    const refused = clone(value);
+    Object.assign(refused.tasks[0].uiHistory.at(-1), { state: "denied" });
+    refused.tasks[0].uiHistory.at(-1).review.outcome = "deny";
+    assert.throws(
+      () => decodeAppSnapshot(refused),
+      /unattended Run's reviewer only allows once/,
     );
   }
 });

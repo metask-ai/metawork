@@ -5340,17 +5340,25 @@ function decodeTask(
   for (const record of uiHistory) {
     if (!runIds.has(record.runId))
       fail(path, "UI history must reference a projected Run");
-    if (
-      record.answeredBy === "reviewer" &&
-      ((record.reviewAuthority
-        ? BigInt(record.reviewAuthority.approvalRevision) >
-          BigInt(approvalRevision)
-        : manifest.find((run) => run.id === record.runId)?.permissionProfile !==
-          "approval_required") ||
-        manifest.find((run) => run.id === record.runId)
-          ?.permissionInteraction !== "interactive")
-    )
-      fail(path, "reviewer decisions require an interactive approval session");
+    const owner = manifest.find((run) => run.id === record.runId)!;
+    if (record.answeredBy === "reviewer") {
+      // Checked against the delegation it answered under, or for an older
+      // record, the approval profile its Run was created with.
+      if (
+        record.reviewAuthority
+          ? BigInt(record.reviewAuthority.approvalRevision) >
+            BigInt(approvalRevision)
+          : owner.permissionProfile !== "approval_required"
+      )
+        fail(path, "reviewer decisions require a delegated approval session");
+      // A scheduled occurrence's Run is reviewed too, but nobody may be
+      // watching it: a step the reviewer would refuse goes to a person.
+      if (
+        owner.permissionInteraction === "noninteractive" &&
+        record.state !== "allowed_once"
+      )
+        fail(path, "an unattended Run's reviewer only allows once");
+    }
     if (requestIds.has(record.requestId))
       fail(path, "UI history request identities must be unique");
     requestIds.add(record.requestId);
