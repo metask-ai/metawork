@@ -425,7 +425,7 @@ pub const Store = struct {
         var diagnostic: fs.Diagnostic = undefined;
         self.files.replace(self.io, state.dir, format.index_name, prefix, expected, &diagnostic) catch |err| {
             state.index_stale = true;
-            self.recordFailure(.index, err, diagnostic.step);
+            self.recordFailure(.index, err, diagnostic);
             return;
         };
         state.index_stale = false;
@@ -557,7 +557,7 @@ pub const Store = struct {
         defer self.allocator.free(bytes);
         var diagnostic: fs.Diagnostic = undefined;
         self.files.replace(self.io, root, format.settings_name, prefix, bytes, &diagnostic) catch |err| {
-            self.recordFailure(.settings, err, diagnostic.step);
+            self.recordFailure(.settings, err, diagnostic);
             return .failed;
         };
         self.enabled = enabled;
@@ -584,11 +584,12 @@ pub const Store = struct {
         self.files.create(self.io, state.dir, file, prefix, bytes, &diagnostic) catch |err| switch (err) {
             error.AlreadyExists => return .exists,
             error.OutcomeUnknown => {
+                self.recordFailure(.save, err, diagnostic);
                 try self.reread(state, file);
                 return .outcome_unknown;
             },
             else => {
-                self.recordFailure(.save, err, diagnostic.step);
+                self.recordFailure(.save, err, diagnostic);
                 return .failed;
             },
         };
@@ -619,12 +620,13 @@ pub const Store = struct {
         self.files.replace(self.io, state.dir, file, prefix, bytes, &diagnostic) catch |err| switch (err) {
             error.OutcomeUnknown => {
                 replacement.deinit();
+                self.recordFailure(.update, err, diagnostic);
                 try self.reread(state, file);
                 return .outcome_unknown;
             },
             else => {
                 replacement.deinit();
-                self.recordFailure(.update, err, diagnostic.step);
+                self.recordFailure(.update, err, diagnostic);
                 return .failed;
             },
         };
@@ -646,11 +648,12 @@ pub const Store = struct {
         self.files.remove(self.io, state.dir, file, &diagnostic) catch |err| switch (err) {
             error.NotFound => {},
             error.OutcomeUnknown => {
+                self.recordFailure(.delete, err, diagnostic);
                 try self.reread(state, file);
                 return .outcome_unknown;
             },
             else => {
-                self.recordFailure(.delete, err, diagnostic.step);
+                self.recordFailure(.delete, err, diagnostic);
                 return .failed;
             },
         };
@@ -723,12 +726,12 @@ pub const Store = struct {
         const root = self.root.?;
         var diagnostic: fs.Diagnostic = undefined;
         const parent = self.openScopeDir(root, projects_name, true, &diagnostic) catch |err| {
-            self.recordFailure(.scope, err, diagnostic.step);
+            self.recordFailure(.scope, err, diagnostic);
             return null;
         };
         defer parent.close(self.io);
         const dir = self.openScopeDir(parent, &project.key.text(), true, &diagnostic) catch |err| {
-            self.recordFailure(.scope, err, diagnostic.step);
+            self.recordFailure(.scope, err, diagnostic);
             return null;
         };
         self.projects.append(self.allocator, .{ .scope = .{ .project = project.key }, .dir = dir }) catch |err| {
@@ -748,7 +751,7 @@ pub const Store = struct {
         defer self.allocator.free(bytes);
         var diagnostic: fs.Diagnostic = undefined;
         self.files.replace(self.io, state.dir, format.scope_name, prefix, bytes, &diagnostic) catch |err| {
-            self.recordFailure(.scope, err, diagnostic.step);
+            self.recordFailure(.scope, err, diagnostic);
             return;
         };
         const owned_root = self.allocator.dupe(u8, root) catch return;
@@ -762,22 +765,25 @@ pub const Store = struct {
 
     const Operation = enum { save, update, delete, index, settings, scope };
 
-    /// `stage` is the step where the file call stopped.
-    fn recordFailure(self: *const Store, operation: Operation, err: fs.Error, stage: fs.Step) void {
+    /// A write the file layer failed: the step where it stopped, the error
+    /// it returned, and the step's own cause, which says why even when the
+    /// error is `OutcomeUnknown`.
+    fn recordFailure(self: *const Store, operation: Operation, err: fs.Error, diagnostic: fs.Diagnostic) void {
         const sink = self.log_sink orelse return;
         sink.record(.@"error", .@"memory.operation_failed", .{
             .operation = operation,
-            .stage = stage,
+            .stage = diagnostic.step,
             .@"error" = err,
-            .origin = failureOrigin(err),
+            .cause = diagnostic.cause,
+            .origin = failureOrigin(diagnostic.cause),
         });
     }
 };
 
-fn failureOrigin(err: fs.Error) log.Origin {
-    return switch (err) {
-        error.NoSpace, error.AccessDenied, error.Busy, error.InUse, error.CrossDevice, error.NotFound, error.WrongKind, error.Unsupported => .environment,
-        error.InvalidName, error.AlreadyExists, error.NotEmpty, error.HeldByThisProcess, error.Cancelled, error.Closed => .internal,
-        error.Failed, error.OutcomeUnknown => .unknown,
+fn failureOrigin(cause: fs.Cause) log.Origin {
+    return switch (cause) {
+        .no_space, .access_denied, .busy, .in_use, .cross_device, .not_found, .wrong_kind, .unsupported => .environment,
+        .invalid_name, .already_exists, .not_empty, .held_by_this_process, .cancelled, .closed => .internal,
+        .failed, .outcome_unknown => .unknown,
     };
 }

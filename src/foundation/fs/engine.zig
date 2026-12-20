@@ -181,11 +181,23 @@ const Call = struct {
 
     /// After a change, every failure leaves the outcome unknown.
     fn fail(self: *Call, err: fs.Error) fs.Error {
-        const final: fs.Error = if (self.changed) error.OutcomeUnknown else err;
+        return self.record(err, self.changed);
+    }
+
+    /// The outcome is unknown although this call changed nothing: the
+    /// directory may be one an earlier call left before it was durable.
+    fn failUnknown(self: *Call, err: fs.Error) fs.Error {
+        return self.record(err, true);
+    }
+
+    /// The diagnostic keeps the step's own cause even when the call
+    /// reports `OutcomeUnknown`.
+    fn record(self: *Call, err: fs.Error, unknown: bool) fs.Error {
+        const final: fs.Error = if (unknown) error.OutcomeUnknown else err;
         const facts: fs.Diagnostic = .{
             .op = self.op,
             .step = self.step,
-            .cause = fs.causeOf(final),
+            .cause = fs.causeOf(err),
             .change = if (final == error.OutcomeUnknown) .unknown else .unchanged,
         };
         if (self.diagnostic) |out| out.* = facts;
@@ -356,7 +368,7 @@ fn ensureDir(context: *anyopaque, io: Io, parent: Io.Dir, name: []const u8, diag
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
     try call.at(.sync_parent);
-    platform.syncParent(io, parent) catch return call.fail(error.OutcomeUnknown);
+    platform.syncParent(io, parent) catch |err| return call.failUnknown(err);
     try call.at(.open);
     return platform.openDir(io, parent, name, true) catch |err| call.fail(err);
 }
@@ -664,6 +676,8 @@ test "replace failing at a step reports its cause and change, and cleans up" {
         testing.disarm();
         try t.expectEqual(step, diagnostic.step);
         try t.expectEqual(fs.Op.replace, diagnostic.op);
+        // The step's own cause, also once the rename has happened.
+        try t.expectEqual(fs.Cause.failed, diagnostic.cause);
         if (step == .sync_parent) {
             try t.expectError(error.OutcomeUnknown, result);
             try t.expectEqual(fs.Change.unknown, diagnostic.change);
@@ -676,6 +690,7 @@ test "replace failing at a step reports its cause and change, and cleans up" {
         try t.expectEqual(@as(usize, 0), try countTemps(fx.dir(), prefix_p));
         const recorded = fx.engine.stats().clients[0];
         try t.expectEqual(@as(u32, 1), recorded.calls[@intFromEnum(fs.Op.replace)]);
+        try t.expectEqual(@as(u32, 1), recorded.failures[@intFromEnum(fs.Op.replace)][@intFromEnum(fs.Cause.failed)]);
         try t.expectEqual(diagnostic, recorded.last_failure.?);
     }
 }
@@ -949,6 +964,7 @@ test "ensureDir creates, reopens and refuses a link or a file" {
     try t.expectError(error.OutcomeUnknown, fx.files().ensureDir(t.io, fx.dir(), "late", &diagnostic));
     testing.disarm();
     try t.expectEqual(fs.Change.unknown, diagnostic.change);
+    try t.expectEqual(fs.Cause.failed, diagnostic.cause);
     const late = try fx.dir().openDir(t.io, "late", .{});
     late.close(t.io);
 }
@@ -1034,6 +1050,29 @@ test "changes within a directory pass another handle that may delete it (Windows
     try t.expectError(error.AlreadyExists, fx.files().create(t.io, fx.dir(), "TAKEN", prefix_p, "NEW", null));
     try expectContent(fx.dir(), "taken", "occupant");
     try t.expectEqual(@as(usize, 0), try countTemps(fx.dir(), prefix_p));
+}
+
+test "a flush another handle keeps writers from reports the change unknown and why (Windows)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fx = fixture();
+    defer fx.deinit();
+    fx.init();
+    try fx.dir().writeFile(t.io, .{ .sub_path = "target", .data = "OLD" });
+    try fx.dir().writeFile(t.io, .{ .sub_path = "gone", .data = "x" });
+    const held = try platform.testing.holdAgainstWriters(fx.dir());
+    defer held.release();
+    var diagnostic: fs.Diagnostic = undefined;
+    const expected: fs.Diagnostic = .{ .op = .replace, .step = .sync_parent, .cause = .in_use, .change = .unknown };
+    try t.expectError(error.OutcomeUnknown, fx.files().replace(t.io, fx.dir(), "target", prefix_p, "NEW", &diagnostic));
+    try t.expectEqual(expected, diagnostic);
+    try t.expectError(error.OutcomeUnknown, fx.files().remove(t.io, fx.dir(), "gone", &diagnostic));
+    try t.expectEqual(fs.Diagnostic{ .op = .remove, .step = .sync_parent, .cause = .in_use, .change = .unknown }, diagnostic);
+    // The changes themselves went through.
+    try expectContent(fx.dir(), "target", "NEW");
+    try t.expectError(error.FileNotFound, fx.dir().statFile(t.io, "gone", .{}));
+    try t.expectEqual(@as(usize, 0), try countTemps(fx.dir(), prefix_p));
+    const recorded = fx.engine.stats().clients[0];
+    try t.expectEqual(@as(u32, 1), recorded.failures[@intFromEnum(fs.Op.replace)][@intFromEnum(fs.Cause.in_use)]);
 }
 
 test "a directory handle can be flushed after its entries change" {

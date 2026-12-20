@@ -338,14 +338,42 @@ test "a write the file layer refuses is recorded with the step it stopped at" {
         try testing.expect((try store.delete(.global, "kept.md", saved)) == .failed);
     }
     try testing.expectEqual(@as(usize, 3), records.count);
-    try records.expect(0, .@"memory.operation_failed", .@"error", .{ .operation = "save", .stage = "rename", .@"error" = "InUse", .origin = "environment" });
-    try records.expect(1, .@"memory.operation_failed", .@"error", .{ .operation = "update", .stage = "write", .@"error" = "NoSpace", .origin = "environment" });
-    try records.expect(2, .@"memory.operation_failed", .@"error", .{ .operation = "delete", .stage = "delete", .@"error" = "AccessDenied", .origin = "environment" });
+    try records.expect(0, .@"memory.operation_failed", .@"error", .{ .operation = "save", .stage = "rename", .@"error" = "InUse", .cause = "in_use", .origin = "environment" });
+    try records.expect(1, .@"memory.operation_failed", .@"error", .{ .operation = "update", .stage = "write", .@"error" = "NoSpace", .cause = "no_space", .origin = "environment" });
+    try records.expect(2, .@"memory.operation_failed", .@"error", .{ .operation = "delete", .stage = "delete", .@"error" = "AccessDenied", .cause = "access_denied", .origin = "environment" });
 }
 
-/// Another handle on the global scope's directory that may delete it, as a
-/// second owner of the directory could hold while MetaWork runs.
-fn holdGlobalForDelete(f: *Fixture) !std.os.windows.HANDLE {
+test "a write whose outcome is unknown is recorded with why its last step failed" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    var records: log.testing.Records = .{ .only = .@"memory.operation_failed" };
+    var store = f.openLogged(records.sink());
+    defer store.deinit();
+    const saved = (try store.save(.global, "kept", sample, t0)).saved;
+    {
+        engine.testing.arm(.{ .step = .sync_parent, .action = .{ .fail = error.InUse } });
+        defer engine.testing.disarm();
+        try testing.expect((try store.save(.global, "late", sample, t0)) == .outcome_unknown);
+    }
+    {
+        engine.testing.arm(.{ .step = .sync_parent, .action = .{ .fail = error.AccessDenied } });
+        defer engine.testing.disarm();
+        try testing.expect((try store.delete(.global, "kept.md", saved)) == .outcome_unknown);
+    }
+    // The store took what the disk holds: the new note, without the old one.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expect((try store.view(arena.allocator(), .global, "late.md")) == .ready);
+    try testing.expect((try store.view(arena.allocator(), .global, "kept.md")) == .missing);
+    try testing.expectEqual(@as(usize, 2), records.count);
+    try records.expect(0, .@"memory.operation_failed", .@"error", .{ .operation = "save", .stage = "sync_parent", .@"error" = "OutcomeUnknown", .cause = "in_use", .origin = "environment" });
+    try records.expect(1, .@"memory.operation_failed", .@"error", .{ .operation = "delete", .stage = "sync_parent", .@"error" = "OutcomeUnknown", .cause = "access_denied", .origin = "environment" });
+}
+
+/// Another handle on the global scope's directory, as a second owner of
+/// the directory could hold while MetaWork runs.
+fn holdGlobal(f: *Fixture, access: std.os.windows.ACCESS_MASK, share: std.os.windows.FILE.SHARE) !std.os.windows.HANDLE {
     const w = std.os.windows;
     const global = try f.tmp.dir.openDir(testing.io, "memory/global", .{});
     defer global.close(testing.io);
@@ -353,9 +381,14 @@ fn holdGlobalForDelete(f: *Fixture) !std.os.windows.HANDLE {
     var handle: w.HANDLE = undefined;
     var iosb: w.IO_STATUS_BLOCK = undefined;
     const attributes: w.OBJECT.ATTRIBUTES = .{ .RootDirectory = global.handle, .ObjectName = @constCast(&w.UNICODE_STRING.init(&same)) };
-    const status = w.ntdll.NtCreateFile(&handle, .{ .STANDARD = .{ .RIGHTS = .{ .DELETE = true }, .SYNCHRONIZE = true } }, &attributes, &iosb, null, .{ .NORMAL = true }, .VALID_FLAGS, .OPEN, .{ .DIRECTORY_FILE = true, .IO = .SYNCHRONOUS_NONALERT }, null, 0);
+    const status = w.ntdll.NtCreateFile(&handle, access, &attributes, &iosb, null, .{ .NORMAL = true }, share, .OPEN, .{ .DIRECTORY_FILE = true, .IO = .SYNCHRONOUS_NONALERT }, null, 0);
     if (status != .SUCCESS) return error.OpenFailed;
     return handle;
+}
+
+/// One that may delete the directory and shares everything.
+fn holdGlobalForDelete(f: *Fixture) !std.os.windows.HANDLE {
+    return holdGlobal(f, .{ .STANDARD = .{ .RIGHTS = .{ .DELETE = true }, .SYNCHRONIZE = true } }, .VALID_FLAGS);
 }
 
 test "notes save, change and go while another handle may delete their directory (Windows)" {
@@ -380,4 +413,27 @@ test "notes save, change and go while another handle may delete their directory 
     try testing.expectEqualStrings("- [weekly-report-recipient](weekly-report-recipient.md) \u{2014} 周报发给张三\n", index);
     try testing.expect((try store.delete(.global, "weekly-report-recipient.md", updated)) == .deleted);
     try testing.expectEqual(@as(usize, 0), records.count);
+}
+
+test "a global write another handle keeps writers from is recorded as in use (Windows)" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    var records: log.testing.Records = .{ .only = .@"memory.operation_failed" };
+    var store = f.openLogged(records.sink());
+    defer store.deinit();
+    // Lists the directory and lets others read and delete it, not write:
+    // the note lands, but no flush of the directory can open it.
+    const held = try holdGlobal(&f, .{ .SPECIFIC = .{ .FILE_DIRECTORY = .{ .LIST = true } }, .STANDARD = .{ .SYNCHRONIZE = true } }, .{ .READ = true, .DELETE = true });
+    defer std.os.windows.CloseHandle(held);
+    try testing.expect((try store.save(.global, "weekly-report-recipient", sample, t0)) == .outcome_unknown);
+    const note = try f.readFile("memory/global/weekly-report-recipient.md");
+    defer testing.allocator.free(note);
+    const index = try f.readFile("memory/global/MEMORY.md");
+    defer testing.allocator.free(index);
+    try testing.expectEqualStrings("- [weekly-report-recipient](weekly-report-recipient.md) \u{2014} 表格默认给 xlsx\n", index);
+    try testing.expectEqual(@as(usize, 2), records.count);
+    try records.expect(0, .@"memory.operation_failed", .@"error", .{ .operation = "save", .stage = "sync_parent", .@"error" = "OutcomeUnknown", .cause = "in_use", .origin = "environment" });
+    try records.expect(1, .@"memory.operation_failed", .@"error", .{ .operation = "index", .stage = "sync_parent", .@"error" = "OutcomeUnknown", .cause = "in_use", .origin = "environment" });
 }

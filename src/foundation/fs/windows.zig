@@ -418,6 +418,27 @@ pub const testing = if (builtin.is_test) struct {
         };
     }
 
+    /// Another handle on `dir` itself that lists it and lets others read
+    /// and delete it, but not write: any open for adding entries, such as
+    /// the flush of a parent, then fails with SHARING_VIOLATION.
+    pub fn holdAgainstWriters(dir: Io.Dir) !Held {
+        const same: [0]u16 = .{};
+        var handle: w.HANDLE = undefined;
+        var iosb: w.IO_STATUS_BLOCK = undefined;
+        const attributes: w.OBJECT.ATTRIBUTES = .{
+            .RootDirectory = dir.handle,
+            .Attributes = .{ .INHERIT = false },
+            .ObjectName = @constCast(&w.UNICODE_STRING.init(&same)),
+        };
+        const access: w.ACCESS_MASK = .{ .SPECIFIC = .{ .FILE_DIRECTORY = .{ .LIST = true } }, .STANDARD = .{ .SYNCHRONIZE = true } };
+        const status = w.ntdll.NtCreateFile(&handle, access, &attributes, &iosb, null, .{ .NORMAL = true }, .{ .READ = true, .DELETE = true }, .OPEN, .{
+            .DIRECTORY_FILE = true,
+            .IO = .SYNCHRONOUS_NONALERT,
+        }, null, 0);
+        if (status != .SUCCESS) return error.OpenFailed;
+        return .{ .handle = handle };
+    }
+
     /// A directory junction `name` to the absolute `target`, which needs no
     /// privilege, unlike a symbolic link.
     pub fn junction(io: Io, dir: Io.Dir, name: []const u8, target: []const u8) !void {
