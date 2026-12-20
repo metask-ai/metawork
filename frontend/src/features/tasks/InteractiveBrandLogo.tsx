@@ -2,10 +2,52 @@ import { useEffect, useId, useRef } from "react";
 import logoMarkUrl from "../../../../assets/brand/logo-mark.svg?url";
 import { useI18n } from "../../i18n/context.ts";
 
-// WebKit draws nothing for a filter whose feImage has no source, so the map
-// starts neutral (1x1 rgba(128,128,128,255), stretched) before any contact.
+// WebKit paints nothing for an element whose filter has an feImage that is
+// still loading, and it reloads the image whenever href changes. So the dent
+// is one fixed map, set once at mount and moved to the contact point, and the
+// filter is attached only while a dent shows, after the map has decoded.
+// Until mount the feImage holds a neutral pixel (1x1 rgba(128,128,128,255)),
+// so the filter is never without a source.
 const NEUTRAL_MAP =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNoaGj4DwAFhAKAU5N0NgAAAABJRU5ErkJggg==";
+const DENT_SIZE = 80;
+const DENT_HALF = DENT_SIZE / 2;
+let dentMapUrl: string | null | undefined;
+
+/** R/G: the pull around the contact (128 = none); B: the contact falloff. */
+function dentMap() {
+  if (dentMapUrl !== undefined) return dentMapUrl;
+  dentMapUrl = null;
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = DENT_SIZE;
+  const context = canvas.getContext("2d");
+  if (!context) return dentMapUrl;
+  const pixels = context.createImageData(DENT_SIZE, DENT_SIZE);
+  for (let row = 0; row < DENT_SIZE; row++) {
+    for (let col = 0; col < DENT_SIZE; col++) {
+      const dx = col - DENT_HALF,
+        dy = row - DENT_HALF;
+      const falloff = Math.exp(-(dx * dx + dy * dy) / 180);
+      const index = (row * DENT_SIZE + col) * 4;
+      // Sample outward at the contact: only this patch dents inward.
+      pixels.data[index] = 128 + falloff * dx * 4;
+      pixels.data[index + 1] = 128 + falloff * dy * 4;
+      pixels.data[index + 2] = 255 * falloff;
+      pixels.data[index + 3] = 255;
+    }
+  }
+  context.putImageData(pixels, 0, 0);
+  dentMapUrl = canvas.toDataURL();
+  return dentMapUrl;
+}
+
+// R/G += falloff (B) times the contact's offset from the middle: the dented
+// patch also shifts toward the middle, more the nearer it is to the rim.
+function pushMatrix(px: number, py: number) {
+  const kx = (((px - 28) * 3) / 255).toFixed(4);
+  const ky = (((py - 28) * 3) / 255).toFixed(4);
+  return `1 0 ${kx} 0 0 0 1 ${ky} 0 0 0 0 1 0 0 0 0 0 1 0`;
+}
 
 /** The stationary button keeps pointer tracking stable as its body moves. */
 export function InteractiveBrandLogo() {
@@ -13,23 +55,37 @@ export function InteractiveBrandLogo() {
   const root = useRef<HTMLButtonElement>(null);
   const graphic = useRef<SVGSVGElement>(null);
   const pokeBody = useRef<SVGGElement>(null);
+  const mark = useRef<SVGImageElement>(null);
   const map = useRef<SVGFEImageElement>(null);
+  const push = useRef<SVGFEColorMatrixElement>(null);
   const displacement = useRef<SVGFEDisplacementMapElement>(null);
   const filterId = `logo-soft-${useId().replace(/:/g, "")}`;
 
   useEffect(() => {
     const element = root.current;
     const svg = graphic.current;
+    const image = mark.current;
     const field = map.current;
+    const tilt = push.current;
     const deform = displacement.current;
-    if (!element || !svg || !field || !deform) return;
+    if (!element || !svg || !image || !field || !tilt || !deform) return;
     const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
     const mouse = window.matchMedia("(hover: hover) and (pointer: fine)");
-    const canvas = document.createElement("canvas");
-    // Pad the map with neutral pixels to avoid displacing the outer filter bounds.
-    canvas.width = canvas.height = 88;
-    const context = canvas.getContext("2d");
-    if (!context) return;
+    // The dent, and with it the filter, waits until the map has decoded.
+    let mounted = true;
+    let mapReady = false;
+    const source = dentMap();
+    if (source) {
+      field.setAttribute("href", source);
+      const decoded = new Image();
+      decoded.src = source;
+      decoded.decode().then(
+        () => {
+          mapReady = mounted;
+        },
+        () => {},
+      );
+    }
     let frame = 0;
     let previous = 0;
     let pointer: { x: number; y: number } | null = null;
@@ -39,12 +95,17 @@ export function InteractiveBrandLogo() {
       vy = 0,
       dent = 0,
       vd = 0;
-    let lastMap = "";
+    let dented = false;
     let pokeAnimation: Animation | null = null;
     let pressed = false;
     let pressedPointer: number | null = null;
     let skipPointerClick = false;
 
+    const hideDent = () => {
+      dented = false;
+      image.removeAttribute("filter");
+      deform.setAttribute("scale", "0");
+    };
     const reset = () => {
       pokeAnimation?.cancel();
       pokeAnimation = null;
@@ -56,28 +117,12 @@ export function InteractiveBrandLogo() {
       pointer = null;
       x = y = vx = vy = dent = vd = 0;
       svg.style.transform = "";
-      deform.setAttribute("scale", "0");
+      hideDent();
     };
-    const drawField = (px: number, py: number) => {
-      const key = `${Math.round(px)},${Math.round(py)}`;
-      if (key === lastMap) return;
-      lastMap = key;
-      const pixels = context.createImageData(88, 88);
-      for (let row = 0; row < 88; row++) {
-        for (let col = 0; col < 88; col++) {
-          const dx = col - 16 - px,
-            dy = row - 16 - py;
-          const falloff = Math.exp(-(dx * dx + dy * dy) / 180);
-          const index = (row * 88 + col) * 4;
-          // Sample outward at the contact: only this patch dents inward.
-          pixels.data[index] = 128 + falloff * ((px - 28) * 3 + dx * 4);
-          pixels.data[index + 1] = 128 + falloff * ((py - 28) * 3 + dy * 4);
-          pixels.data[index + 2] = 128;
-          pixels.data[index + 3] = 255;
-        }
-      }
-      context.putImageData(pixels, 0, 0);
-      field.setAttribute("href", canvas.toDataURL());
+    const moveDent = (px: number, py: number) => {
+      field.setAttribute("x", (px - DENT_HALF).toFixed(3));
+      field.setAttribute("y", (py - DENT_HALF).toFixed(3));
+      tilt.setAttribute("values", pushMatrix(px, py));
     };
     const tick = (now: number) => {
       const dt = previous ? Math.min((now - previous) / 1000, 1 / 30) : 1 / 60;
@@ -96,9 +141,10 @@ export function InteractiveBrandLogo() {
         pressed || pokeAnimation
           ? 0
           : Math.max(-10, Math.min(10, dy * 0.2 * pull));
-      const contact = near && Math.abs(dx - x) < 29 && Math.abs(dy - y) < 29;
+      const contact =
+        mapReady && near && Math.abs(dx - x) < 29 && Math.abs(dy - y) < 29;
       const targetDent = contact && !pressed && !pokeAnimation ? 10 : 0;
-      if (contact) drawField(dx - x + 28, dy - y + 28);
+      if (contact) moveDent(dx - x + 28, dy - y + 28);
       // Higher damping while following; released body makes two small swings.
       const damping = near ? 23 : 11;
       vx += ((tx - x) * 210 - vx * damping) * dt;
@@ -108,7 +154,17 @@ export function InteractiveBrandLogo() {
       y += vy * dt;
       dent += vd * dt;
       svg.style.transform = `translate(${x.toFixed(3)}px, ${y.toFixed(3)}px) rotate(${(x * 0.5).toFixed(3)}deg)`;
-      deform.setAttribute("scale", dent.toFixed(3));
+      // The filter is on only while a dent shows.
+      if (targetDent || Math.abs(dent) + Math.abs(vd) > 0.03) {
+        if (!dented) {
+          dented = true;
+          image.setAttribute("filter", `url(#${filterId})`);
+        }
+        deform.setAttribute("scale", dent.toFixed(3));
+      } else {
+        dent = vd = 0;
+        if (dented) hideDent();
+      }
       if (
         Math.abs(tx - x) +
           Math.abs(ty - y) +
@@ -249,6 +305,7 @@ export function InteractiveBrandLogo() {
     motion.addEventListener("change", reset);
     mouse.addEventListener("change", reset);
     return () => {
+      mounted = false;
       reset();
       element.removeEventListener("pointerdown", press);
       window.removeEventListener("pointerup", release);
@@ -260,7 +317,7 @@ export function InteractiveBrandLogo() {
       motion.removeEventListener("change", reset);
       mouse.removeEventListener("change", reset);
     };
-  }, []);
+  }, [filterId]);
 
   return (
     <button
@@ -284,16 +341,29 @@ export function InteractiveBrandLogo() {
             height="160%"
             colorInterpolationFilters="sRGB"
           >
+            {/* Neutral wherever the moving map does not reach. */}
+            <feFlood floodColor="rgb(128, 128, 128)" result="flat" />
             <feImage
               ref={map}
               href={NEUTRAL_MAP}
-              x="-16"
-              y="-16"
-              width="88"
-              height="88"
+              x={28 - DENT_HALF}
+              y={28 - DENT_HALF}
+              width={DENT_SIZE}
+              height={DENT_SIZE}
               preserveAspectRatio="none"
-              result="contact"
+              result="dentMap"
             />
+            <feColorMatrix
+              ref={push}
+              in="dentMap"
+              type="matrix"
+              values={pushMatrix(28, 28)}
+              result="dent"
+            />
+            <feMerge result="contact">
+              <feMergeNode in="flat" />
+              <feMergeNode in="dent" />
+            </feMerge>
             <feDisplacementMap
               ref={displacement}
               in="SourceGraphic"
@@ -305,12 +375,7 @@ export function InteractiveBrandLogo() {
           </filter>
         </defs>
         <g ref={pokeBody} className="new-task-logo-poke">
-          <image
-            href={logoMarkUrl}
-            width="56"
-            height="56"
-            filter={`url(#${filterId})`}
-          />
+          <image ref={mark} href={logoMarkUrl} width="56" height="56" />
         </g>
       </svg>
     </button>
