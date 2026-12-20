@@ -733,6 +733,8 @@ pub const Dispatcher = struct {
             .{ .name = commands.retry_input, .function = retryInput },
             .{ .name = commands.edit_input, .function = editInput },
             .{ .name = commands.discard_input_retry, .function = discardInputRetry },
+            .{ .name = commands.insert_input, .function = insertInput },
+            .{ .name = commands.withdraw_input, .function = withdrawInput },
             .{ .name = commands.stop, .function = stopTask },
             .{ .name = commands.release_attachment, .function = releaseAttachment },
             .{ .name = commands.begin_attachment_receive, .function = beginAttachmentReceive },
@@ -4977,6 +4979,11 @@ pub const Dispatcher = struct {
             }
             return err;
         };
+        // Sending and inserting at once is the insert command right after
+        // acceptance. An insert the Run cannot take leaves the message
+        // queued; the send itself stands either way.
+        if (parsed.value.delivery == .current_run and result.outcome == .accepted)
+            _ = control.insertTaskInput(task_id, parsed.value.operationId);
         self.notifyCommitted();
         return encodeSendInputResult(output, control, result);
     }
@@ -5084,6 +5091,44 @@ pub const Dispatcher = struct {
         };
         self.notifyCommitted();
         return encodeSendInputResult(output, control, result);
+    }
+
+    fn insertInput(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.TaskQueuedInput, invocation.request.payload);
+        defer parsed.deinit();
+        const request = parsed.value;
+        const task_id = try handlers.parseWireId(request.taskId);
+        if (task_id == 0) return error.InvalidBridgePayload;
+        try handlers.validateInputOperationId(request.operationId);
+        const control = try self.requireProductControl();
+        const reason: ?[]const u8 = switch (control.insertTaskInput(task_id, request.operationId)) {
+            .accepted => null,
+            .blocked => |blocker| @tagName(blocker),
+            .task_unavailable => "task_unavailable",
+        };
+        self.notifyCommitted();
+        return encodeQueuedInputResult(output, task_id, request.operationId, "accepted", reason);
+    }
+
+    fn withdrawInput(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.TaskQueuedInput, invocation.request.payload);
+        defer parsed.deinit();
+        const request = parsed.value;
+        const task_id = try handlers.parseWireId(request.taskId);
+        if (task_id == 0) return error.InvalidBridgePayload;
+        try handlers.validateInputOperationId(request.operationId);
+        const control = try self.requireProductControl();
+        const outcome = control.withdrawTaskInput(task_id, request.operationId);
+        self.notifyCommitted();
+        return encodeQueuedInputResult(output, task_id, request.operationId, "withdrawn", if (outcome == .withdrawn) null else @tagName(outcome));
     }
 
     fn discardInputRetry(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -6605,11 +6650,11 @@ pub const Dispatcher = struct {
         defer callback.deinit();
         try self.requireWindow(invocation.source.window_id);
         _ = self.delivery.connectedGeneration() orelse return error.NoConnection;
-        var parsed = try handlers.parsePayload(handlers.TaskStop, invocation.request.payload);
+        var parsed = try handlers.parseTaskStop(invocation.request.payload);
         defer parsed.deinit();
         const task_id = try handlers.parseWireId(parsed.value.taskId);
         if (task_id == 0) return error.InvalidBridgePayload;
-        try (try self.requireProductControl()).stopTask(task_id);
+        try (try self.requireProductControl()).stopTask(task_id, parsed.value.returnToDraft);
         self.notifyCommitted();
         return std.fmt.bufPrint(output, "{{\"taskId\":\"{d}\",\"stopRequested\":true}}", .{task_id});
     }
@@ -7472,6 +7517,18 @@ fn scheduledTaskDefinition(
         .recurrence = if (timing == .absolute) timing.absolute else null,
         .local_recurrence = if (timing == .local) timing.local else null,
     };
+}
+
+/// `{ taskId, operationId, <done>, reason }`: what an insert or withdraw
+/// command did with a queued message, and why not when it did nothing.
+fn encodeQueuedInputResult(output: []u8, task_id: u64, operation_id: []const u8, done: []const u8, reason: ?[]const u8) ![]const u8 {
+    var writer = std.Io.Writer.fixed(output);
+    try writer.print("{{\"taskId\":\"{d}\",\"operationId\":", .{task_id});
+    try std.json.Stringify.value(operation_id, .{}, &writer);
+    try writer.print(",\"{s}\":{},\"reason\":", .{ done, reason == null });
+    if (reason) |value| try writer.print("\"{s}\"", .{value}) else try writer.writeAll("null");
+    try writer.writeByte('}');
+    return writer.buffered();
 }
 
 fn encodeSendInputResult(output: []u8, control: *const product_control.Runtime, result: product_control.SendInputResult) ![]const u8 {
@@ -11414,8 +11471,9 @@ test "active input dispatch accepts FIFO without waiting for responses and scope
     // lost response or B's response before delivering C. Response observation
     // does not gate or reorder the main-thread acceptance transactions.
     var response_b: [4096]u8 = undefined;
-    const b = Host.dispatch(native, source, &response_b, commands.send_input, "{\"operationId\":\"input-2\",\"taskId\":\"1\",\"input\":{\"kind\":\"text\",\"text\":\"B\"}}");
-    const c = Host.dispatch(native, source, &output, commands.send_input, "{\"operationId\":\"input-3\",\"taskId\":\"1\",\"input\":{\"kind\":\"text\",\"text\":\"C\"}}");
+    // Each is sent and inserted at once (Ctrl+Enter), as A was.
+    const b = Host.dispatch(native, source, &response_b, commands.send_input, "{\"operationId\":\"input-2\",\"taskId\":\"1\",\"input\":{\"kind\":\"text\",\"text\":\"B\"},\"delivery\":\"current_run\"}");
+    const c = Host.dispatch(native, source, &output, commands.send_input, "{\"operationId\":\"input-3\",\"taskId\":\"1\",\"input\":{\"kind\":\"text\",\"text\":\"C\"},\"delivery\":\"current_run\"}");
     try std.testing.expect(std.mem.indexOf(u8, c, "\"outcome\":\"accepted\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, b, "\"outcome\":\"accepted\"") != null);
     const run = task.durable.runs[0].?;

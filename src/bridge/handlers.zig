@@ -619,8 +619,26 @@ pub const TaskRun = struct {
     expectedBindingEpoch: []const u8,
     input: std.json.Value,
 };
-pub const TaskStop = struct { taskId: []const u8 };
-pub const TaskSendInput = struct { operationId: []const u8, taskId: []const u8, input: std.json.Value };
+/// `returnToDraft` names, by operation id, the queued messages the
+/// Renderer takes back into its draft; every other queued message stays in
+/// the record as stopped. An empty list keeps them all.
+pub const TaskStop = struct { taskId: []const u8, returnToDraft: []const []const u8 };
+/// No Task queues more messages than this (product/control/limits.zig).
+pub const max_stop_returned_inputs = 64;
+
+pub fn parseTaskStop(payload: []const u8) !std.json.Parsed(TaskStop) {
+    var parsed = try parsePayloadWithLimit(TaskStop, payload, 8 * 1024);
+    errdefer parsed.deinit();
+    if (parsed.value.returnToDraft.len > max_stop_returned_inputs) return error.InvalidBridgePayload;
+    for (parsed.value.returnToDraft) |operation_id| try validateInputOperationId(operation_id);
+    return parsed;
+}
+/// What the user chose for this message while a Run is running: wait for
+/// the next Run, or be inserted into the Run in flight.
+pub const InputDelivery = enum { next_run, current_run };
+pub const TaskSendInput = struct { operationId: []const u8, taskId: []const u8, input: std.json.Value, delivery: InputDelivery };
+/// A queued message, by identity only: insert it, or take it back.
+pub const TaskQueuedInput = struct { taskId: []const u8, operationId: []const u8 };
 pub const TaskRetryInput = struct { operationId: []const u8, originalOperationId: []const u8, taskId: []const u8 };
 /// `runId` is the Run whose own input is being replaced. Product reads the
 /// Conversation position it recorded for that Run; the Renderer never sends
@@ -1861,6 +1879,72 @@ test "Task approval mode payload is typed and requires both exact CAS identities
     };
     for (invalid) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(TaskApprovalMode, payload));
     try std.testing.expectError(error.InvalidBridgeId, parseWireId("01"));
+}
+
+test "queued message payloads name a delivery, an identity or a place for the queue, exactly" {
+    var sent = try parsePayload(TaskSendInput,
+        \\{"operationId":"op-1","taskId":"3","input":{"kind":"text","text":"later"},"delivery":"current_run"}
+    );
+    defer sent.deinit();
+    try std.testing.expectEqual(InputDelivery.current_run, sent.value.delivery);
+    var queued = try parsePayload(TaskQueuedInput,
+        \\{"taskId":"3","operationId":"op-1"}
+    );
+    defer queued.deinit();
+    try std.testing.expectEqualStrings("op-1", queued.value.operationId);
+    var stop = try parseTaskStop(
+        \\{"taskId":"3","returnToDraft":["op-1","op-2"]}
+    );
+    defer stop.deinit();
+    try std.testing.expectEqual(@as(usize, 2), stop.value.returnToDraft.len);
+    try std.testing.expectEqualStrings("op-2", stop.value.returnToDraft[1]);
+    var keep = try parseTaskStop(
+        \\{"taskId":"3","returnToDraft":[]}
+    );
+    defer keep.deinit();
+    try std.testing.expectEqual(@as(usize, 0), keep.value.returnToDraft.len);
+    // A full queue of the longest operation ids still fits.
+    var full: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer full.deinit();
+    try full.writer.writeAll("{\"taskId\":\"3\",\"returnToDraft\":[");
+    for (0..max_stop_returned_inputs) |index| {
+        if (index != 0) try full.writer.writeByte(',');
+        try full.writer.print("\"{d:0>64}\"", .{index});
+    }
+    try full.writer.writeAll("]}");
+    var longest = try parseTaskStop(full.written());
+    longest.deinit();
+    const invalid_sends = [_][]const u8{
+        \\{"operationId":"op-1","taskId":"3","input":{"kind":"text","text":"later"}},
+        \\{"operationId":"op-1","taskId":"3","input":{"kind":"text","text":"later"},"delivery":"now"},
+        \\{"operationId":"op-1","taskId":"3","input":{"kind":"text","text":"later"},"delivery":"next_run","runId":"4"},
+    };
+    for (invalid_sends) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(TaskSendInput, payload));
+    const invalid_queued = [_][]const u8{
+        \\{"taskId":"3"},
+        \\{"taskId":"3","operationId":"op-1","runId":"4"},
+        \\{"taskId":"3","operationId":"op-1","text":"edited"},
+    };
+    for (invalid_queued) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(TaskQueuedInput, payload));
+    const invalid_stops = [_][]const u8{
+        \\{"taskId":"3"},
+        \\{"taskId":"3","queuedInputs":"keep"},
+        \\{"taskId":"3","returnToDraft":"op-1"},
+        \\{"taskId":"3","returnToDraft":[""]},
+        \\{"taskId":"3","returnToDraft":["op 1"]},
+        \\{"taskId":"3","returnToDraft":[],"runId":"4"},
+    };
+    for (invalid_stops) |payload| try std.testing.expectError(error.InvalidBridgePayload, parseTaskStop(payload));
+    // One more than any Task queues.
+    var over: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer over.deinit();
+    try over.writer.writeAll("{\"taskId\":\"3\",\"returnToDraft\":[");
+    for (0..max_stop_returned_inputs + 1) |index| {
+        if (index != 0) try over.writer.writeByte(',');
+        try over.writer.print("\"op-{d}\"", .{index});
+    }
+    try over.writer.writeAll("]}");
+    try std.testing.expectError(error.InvalidBridgePayload, parseTaskStop(over.written()));
 }
 
 test "Task model selection payload uses independent intent revision and exact source-qualified target" {

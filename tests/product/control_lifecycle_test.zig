@@ -745,7 +745,7 @@ test "Task recent order stays fixed from Stop through terminal publication" {
     defer fake_core.releaseControlled();
     const task = scenario.control.testTask(scenario.task_id).?;
     const order = task.durable.recent_order;
-    try scenario.control.stopTask(scenario.task_id);
+    try scenario.control.stopTask(scenario.task_id, &.{});
     try std.testing.expect(task.runtime.cancel_requested);
     try std.testing.expectEqual(order, task.durable.recent_order);
     try waitControlSnapshot(&scenario.control, "\"activeOperation\":null");
@@ -1069,7 +1069,7 @@ test "stopping the first Run leaves its title request to finish and replace the 
     defer transport.released.store(true, .release);
     const task = scenario.control.testTask(scenario.task_id).?;
     const run = &task.durable.runs[0].?;
-    try scenario.control.stopTask(scenario.task_id);
+    try scenario.control.stopTask(scenario.task_id, &.{});
     // The Run settles stopped while its title request is still held.
     var stopped = beginControlWait(&scenario.control);
     while (true) : (try stopped.next()) {
@@ -1478,7 +1478,7 @@ test "Product ownership: a review whose arguments name a known credential is not
     });
 }
 
-test "queued input skips permission review and keeps the request available for the user" {
+test "an inserted message skips permission review and keeps the request available for the user" {
     var records: product_control.TestSupport.RunLog = .{};
     var configuration = productControlConfiguration();
     configuration.log_sink = records.sink();
@@ -1490,6 +1490,9 @@ test "queued input skips permission review and keeps the request available for t
     try std.testing.expect(task.durable.recent_order > order_before);
     try std.testing.expectEqual(.accepted, result.outcome);
     try std.testing.expectEqual(.waiting, findSubmission(task, "follow-up").?.state);
+    // Queued for the next Run, it would not change this one; inserted, it
+    // may, so the request waits for a person.
+    try std.testing.expect(scenario.control.insertTaskInput(scenario.task_id, "follow-up") == .accepted);
     _ = try scenario.control.task_runtime.testSetPermissionReviewDelegation(scenario.task_id, true);
     scenario.control.syncLifecycle();
     scenario.control.syncLifecycle();
@@ -1517,7 +1520,7 @@ test "Control stopping a Run during permission review abandons the review withou
     defer transport.released.store(true, .release);
     _ = try scenario.control.task_runtime.testSetPermissionReviewDelegation(scenario.task_id, true);
     try transport.awaitEntered(&scenario.control);
-    try scenario.control.stopTask(scenario.task_id);
+    try scenario.control.stopTask(scenario.task_id, &.{});
     var reaped = beginControlWait(&scenario.control);
     while (true) : (try reaped.next()) {
         scenario.control.syncLifecycle();
@@ -2196,7 +2199,7 @@ fn driveInteractiveAudit(path: AuditPath, phase: AuditPhase) !void {
     switch (path) {
         .user_answer => try scenario.control.respondUi(scenario.task_id, run_id, request_id, .{ .permission = .allow_once }),
         .reviewer_answer => {},
-        .stop => try scenario.control.stopTask(scenario.task_id),
+        .stop => try scenario.control.stopTask(scenario.task_id, &.{}),
         .close => try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&scenario.control, scenario.task_id)),
     }
     try std.testing.expectEqual(request_id, lastUiRecord(task).request_id);
@@ -4942,7 +4945,7 @@ test "Task model rebind candidate close releases an earlier shared writer waiter
     try std.testing.expectEqual(.not_started, waiter.runtime.restore_job.?.binding_commit);
     // Cancellation during the confirmed write must adopt durable truth and
     // reject the Session. Its failed close is the final barrier release.
-    try control.stopTask(id);
+    try control.stopTask(id, &.{});
     barrier.hold_close.store(true, .release);
     fake_core.lock();
     fake_core.session_destroy_probe = .{ .context = &barrier, .observe_fn = Barrier.close };
@@ -5186,7 +5189,7 @@ test "Task model rebind settles closing workers on shutdown, cancellation and au
             if (authority_lost) fixture.product_workspace.testing.setAuthorization(&control.workspace, wid, .removing);
             defer if (authority_lost) fixture.product_workspace.testing.setAuthorization(&control.workspace, wid, .available);
             const stopped = exit != .authority_lost;
-            if (stopped) try control.stopTask(id);
+            if (stopped) try control.stopTask(id, &.{});
             barrier.released.store(true, .release);
             var restore_finished = wake_loop.begin();
             while (true) : (try restore_finished.next()) {
@@ -11193,7 +11196,9 @@ test "Run terminal classification follows each waiting message when retiring the
         for (messages) |message| {
             const record = findSubmission(task, message).?;
             try std.testing.expectEqual(.failed, record.state);
-            try std.testing.expectEqual(.admission_failed, record.reason.?);
+            try std.testing.expectEqual(.previous_run_ended, record.reason.?);
+            // The message did not start on its own; one resend is kept.
+            try std.testing.expect(record.retry_payload != null);
         }
         const level: @TypeOf(records.entries[0].level) = if (plan == .controlled) .info else .@"error";
         const origin: []const u8 = switch (plan) {
@@ -11210,7 +11215,7 @@ test "Run terminal classification follows each waiting message when retiring the
                 runs += 1;
             },
             .@"input.failed" => {
-                try records.expect(index, entry.event, level, .{ .task_id = id, .run_id = run.id, .reason = "admission_failed", .origin = origin });
+                try records.expect(index, entry.event, level, .{ .task_id = id, .run_id = run.id, .reason = "previous_run_ended", .origin = origin });
                 failures += 1;
             },
             else => {},
@@ -13560,7 +13565,7 @@ test "approval recovery owns restore before waiting input" {
             fake_core.waitRunEntered();
             try std.testing.expectEqual(.attached, std.meta.activeTag(task.runtime.attachment));
             try std.testing.expectEqual(id, task.runtime.active_operation.run);
-            try control.stopTask(task_id);
+            try control.stopTask(task_id, &.{});
             break :running id;
         } else null;
 
@@ -14776,6 +14781,12 @@ fn findSubmission(task: *task_state.Task, operation_id: []const u8) ?*task_state
         if (std.mem.eql(u8, record.submission.operationId(), operation_id)) return record;
     }
     return null;
+}
+
+/// The user inserts a queued message into the Run in flight; the queue
+/// submits it in the pass that follows.
+fn insertQueued(control: *product_control.Runtime, task_id: u64, operation_id: []const u8) !void {
+    try std.testing.expect(control.insertTaskInput(task_id, operation_id) == .accepted);
 }
 
 fn expectFakeConversation(index: usize, message_count: usize) !void {
@@ -16130,7 +16141,7 @@ test "ProductDelivery reads do not advance worker lifecycle" {
     }
 }
 
-test "Task message acceptance synchronously submits ready text without duplicating owned input" {
+test "Task message acceptance queues text for the next Run and submits it to a ready Run once inserted, without duplicating owned input" {
     const scenario = try ReviewScenario.initForInput(.controlled);
     defer scenario.deinit();
     fake_core.adopt_input_before_receipt = true;
@@ -16141,6 +16152,10 @@ test "Task message acceptance synchronously submits ready text without duplicati
     try std.testing.expect(task.durable.recent_order > order_before);
     try std.testing.expectEqual(.accepted, accepted.outcome);
     try std.testing.expect(accepted.reason == null);
+    // The Run is ready, and still the message waits for a Run of its own.
+    try std.testing.expectEqual(@as(usize, 1), task.input_submissions.items.len);
+    try std.testing.expect(task.durable.runs[0].?.additional_inputs[0] == null);
+    try insertQueued(&scenario.control, scenario.task_id, "accepted-ready");
     try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);
     const record = &task.durable.runs[0].?.additional_inputs[0].?;
     try std.testing.expectEqualStrings("accepted-ready", record.submission.?.operationId());
@@ -16156,6 +16171,62 @@ test "Task message acceptance synchronously submits ready text without duplicati
     fake_core.releaseControlled();
     try settleInputScenario(scenario);
     try std.testing.expectEqual(@as(usize, 0), scenario.control.task_runtime.pending_input_bytes);
+    try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
+}
+
+test "messages sent during a Run each start a Run of their own, in order, at its start" {
+    const scenario = try ReviewScenario.initForInput(.controlled);
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    for ([_][]const u8{ "first-queued", "second-queued" }) |operation| {
+        const sent = try scenario.control.sendInput(operation, scenario.task_id, .{ .text = "after this Run" });
+        try std.testing.expectEqual(.accepted, sent.outcome);
+    }
+    try std.testing.expectEqual(@as(usize, 2), task.input_submissions.items.len);
+    try std.testing.expect(task.durable.runs[0].?.additional_inputs[0] == null);
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    try std.testing.expectEqual(@as(usize, 3), fake_core.run_calls);
+    try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);
+    for ([_][]const u8{ "first-queued", "second-queued" }, 1..) |operation, slot| {
+        const root = task.durable.runs[slot].?.submission.?;
+        try std.testing.expectEqualStrings(operation, root.operationId());
+        // Shown at the start of its own Run, not where it was sent from.
+        try std.testing.expectEqual(@as(?u64, null), root.anchor_run_id);
+    }
+}
+
+test "a queued message can be taken back until it starts, and is gone without a trace" {
+    const scenario = try ReviewScenario.initForInput(.controlled);
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    _ = try scenario.control.sendInput("taken-back", scenario.task_id, .{ .text = "never mind" });
+    _ = try scenario.control.sendInput("kept", scenario.task_id, .{ .text = "run this next" });
+    try std.testing.expectEqual(.withdrawn, scenario.control.withdrawTaskInput(scenario.task_id, "taken-back"));
+    try std.testing.expect(findSubmission(task, "taken-back") == null);
+    try std.testing.expectEqual(.not_waiting, scenario.control.withdrawTaskInput(scenario.task_id, "taken-back"));
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    // Once it started its Run, Core has it.
+    try std.testing.expectEqualStrings("kept", task.durable.runs[1].?.submission.?.operationId());
+    try std.testing.expectEqual(.not_waiting, scenario.control.withdrawTaskInput(scenario.task_id, "kept"));
+    try std.testing.expectEqual(@as(usize, 2), fake_core.run_calls);
+}
+
+test "Stop hands back to the draft only the queued messages the Renderer names" {
+    const scenario = try ReviewScenario.initForInput(.controlled);
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    _ = try scenario.control.sendInput("back-to-draft", scenario.task_id, .{ .text = "returned text" });
+    // Sent after the Renderer read the queue for this Stop: the Renderer
+    // does not have its text, so it stays in the record as stopped.
+    _ = try scenario.control.sendInput("sent-after", scenario.task_id, .{ .text = "kept text" });
+    try scenario.control.stopTask(scenario.task_id, &.{"back-to-draft"});
+    try std.testing.expect(findSubmission(task, "back-to-draft") == null);
+    try std.testing.expectEqual(.cancelled, findSubmission(task, "sent-after").?.state);
+    try std.testing.expectEqual(@as(usize, 0), scenario.control.task_runtime.pending_input_bytes);
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
     try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
 }
 
@@ -16206,7 +16277,7 @@ test "Task message acceptance while the Run's worker finishes its checkpoint rem
         try std.testing.expect(record.payload == null and record.reason == null);
         try std.testing.expectEqualStrings("during-checkpoint", record.submission.operationId());
     }
-    try scenario.control.stopTask(scenario.task_id);
+    try scenario.control.stopTask(scenario.task_id, &.{});
     try std.testing.expectEqual(.cancelled, task.input_submissions.items[0].state);
     try std.testing.expect(task.input_submissions.items[0].payload == null);
     try waitHistoryNeedle(&scenario.control, &history, "\"state\":\"cancelled\"");
@@ -16238,7 +16309,7 @@ test "Task message acceptance after active stop survives the stopped terminal" {
     // continuation, while the subsequent accepted message is a new intent.
     const first = try scenario.control.sendInput("before-active-stop", scenario.task_id, .{ .text = "old intent" });
     try std.testing.expectEqual(.accepted, first.outcome);
-    try scenario.control.stopTask(scenario.task_id);
+    try scenario.control.stopTask(scenario.task_id, &.{});
     const after = try scenario.control.sendInput("after-active-stop", scenario.task_id, .{ .text = "new intent after stop" });
     try std.testing.expectEqual(.accepted, after.outcome);
     fake_core.expected_run_text = "new intent after stop";
@@ -16897,6 +16968,7 @@ test "a follow-up's Skill step and the Run admission after it each give back the
     try waitControlSnapshot(&control, "\"inputReady\":true");
     const sent = try control.sendInput("skill-follow-up", task_id, .{ .text = "follow up" });
     try std.testing.expectEqual(.accepted, sent.outcome);
+    try insertQueued(&control, task_id, "skill-follow-up");
     fake_core.releaseControlled();
     const task = control.testTask(task_id).?;
     var next_settled = beginControlWait(&control);
@@ -16927,6 +16999,7 @@ test "image Run follow-up resolves the next configuration and admission rollback
     try waitControlSnapshot(&scenario.control, "\"inputReady\":true");
     const sent = try scenario.control.sendInput("image-follow-up", scenario.task_id, .{ .text = "new instruction run-image-secret-a" });
     try std.testing.expectEqual(.accepted, sent.outcome);
+    try insertQueued(&scenario.control, scenario.task_id, "image-follow-up");
     try std.testing.expect(std.mem.indexOf(u8, task.durable.runs[1].?.additional_inputs[0].?.text, "run-image-secret-a") == null);
     image.available = false;
     fake_core.releaseControlled();
@@ -17671,7 +17744,7 @@ test "waiting ordinary attachment messages exhaust stock before payload and Stop
     try std.testing.expectEqual(product_control.attachment_record_capacity, scenario.control.attachments.used_bytes);
     var output: [1]product_control.AttachmentDescriptor = undefined;
     try std.testing.expectError(error.StagingCapacity, scenario.control.stageAttachments(&.{.{ .display_name = "draft.txt", .bytes = "z" }}, &output));
-    try scenario.control.stopTask(scenario.task_id);
+    try scenario.control.stopTask(scenario.task_id, &.{});
     try std.testing.expectEqual(@as(usize, 0), scenario.control.task_runtime.pending_input_bytes);
     try std.testing.expectEqual(@as(usize, 0), scenario.control.attachments.used_bytes);
     for (task.input_submissions.items) |record| try std.testing.expectEqual(.cancelled, record.state);

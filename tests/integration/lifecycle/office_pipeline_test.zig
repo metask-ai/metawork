@@ -293,7 +293,7 @@ fn stopAtApproval(control: *control_api.Runtime, task_id: u64) !u64 {
     } else return error.MissingApproval;
     const route = task.runtime.routeId();
     try std.testing.expect(route != 0);
-    try control.stopTask(task_id);
+    try control.stopTask(task_id, &.{});
     for (0..15000) |_| {
         try control.drainAgentEvents();
         if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;

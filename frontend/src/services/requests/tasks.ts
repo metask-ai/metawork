@@ -6,6 +6,7 @@ import type {
   ApprovalMode,
   HandoffCreate,
   HandoffSource,
+  InputDelivery,
   NewTaskModelSelectionIntent,
   RunProcessPage,
   TaskRunInput,
@@ -19,6 +20,7 @@ import {
   assertUiResponseAccepted,
   decodeHandoffReceipt,
   decodeHandoffSessions,
+  decodeInsertInputResult,
   decodePersistenceRecoveryResult,
   decodeTaskApprovalModeResult,
   decodeTaskCompletionSeenResult,
@@ -29,6 +31,7 @@ import {
   decodeTaskModelSelectionResult,
   decodeTaskPinnedResult,
   decodeTaskProjectResult,
+  decodeWithdrawInputResult,
 } from "../../contracts/decode-contracts.ts";
 import { object } from "../../contracts/wire-codec.ts";
 
@@ -294,18 +297,53 @@ export class TaskRequests {
       }),
     );
   }
-  async sendInput(operationId: string, taskId: string, input: TaskRunInput) {
+  /**
+   * `delivery` is the user's choice while a Run is running: wait for the
+   * next Run, or be inserted into this one.
+   */
+  async sendInput(
+    operationId: string,
+    taskId: string,
+    input: TaskRunInput,
+    delivery: InputDelivery,
+  ) {
     return decodeSendInputResult(
-      await this.#invoke(commands.sendInput, { operationId, taskId, input }),
+      await this.#invoke(commands.sendInput, {
+        operationId,
+        taskId,
+        input,
+        delivery,
+      }),
       taskId,
       operationId,
     );
   }
-  async stop(taskId: string) {
-    const item = object(await this.#invoke(commands.stop, { taskId }), "$", [
-      "taskId",
-      "stopRequested",
-    ]);
+  /** Asks for a queued message to join the Run in flight. */
+  async insertInput(taskId: string, operationId: string) {
+    return decodeInsertInputResult(
+      await this.#invoke(commands.insertInput, { taskId, operationId }),
+      taskId,
+      operationId,
+    );
+  }
+  /** Takes a queued message back, to edit or delete it. */
+  async withdrawInput(taskId: string, operationId: string) {
+    return decodeWithdrawInputResult(
+      await this.#invoke(commands.withdrawInput, { taskId, operationId }),
+      taskId,
+      operationId,
+    );
+  }
+  /**
+   * Stops `taskId`. `returnToDraft` names the queued messages the draft
+   * takes back; every other queued message stays in the record as stopped.
+   */
+  async stop(taskId: string, returnToDraft: string[]) {
+    const item = object(
+      await this.#invoke(commands.stop, { taskId, returnToDraft }),
+      "$",
+      ["taskId", "stopRequested"],
+    );
     if (item.taskId !== taskId || item.stopRequested !== true)
       throw new RendererBridgeContractError(
         "invalid_response",

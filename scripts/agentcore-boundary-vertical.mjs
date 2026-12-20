@@ -288,7 +288,7 @@ export async function runAgentBoundaryVertical({
           20_000,
           "next stream entered after continued",
         );
-        await invoke("metawork.tasks.stop", { taskId: id });
+        await invoke("metawork.tasks.stop", { taskId: id, returnToDraft: [] });
       }
     } finally {
       next.release();

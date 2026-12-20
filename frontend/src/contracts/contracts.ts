@@ -1614,8 +1614,49 @@ export const sendInputReasons = [
   "combined_input_too_large",
   "checkpoint_failed",
   "schedule_failed",
+  "previous_run_ended",
 ] as const;
 export type SendInputReason = (typeof sendInputReasons)[number];
+/** What the user chose for a message sent while a Run is running. */
+export type InputDelivery = "next_run" | "current_run";
+/** Why a queued message cannot be inserted into the Run in flight now. */
+export const insertBlockers = [
+  "not_waiting",
+  "rewind",
+  "unsupported_input",
+  "no_run",
+  "skill_run",
+  "run_finishing",
+  "run_stopping",
+  "capacity_reached",
+] as const;
+export type InsertBlocker = (typeof insertBlockers)[number];
+/** Why an insert the user asked for did not fit the Run it named. */
+export const insertNotices = [
+  "combined_input_too_large",
+  "checkpoint_budget_required",
+  "resource_limit",
+] as const;
+export type InsertNotice = (typeof insertNotices)[number];
+/** Where a waiting message stands in its Task's queue. */
+export type WaitingInputQueue = {
+  phase: "queued" | "inserting" | "starting";
+  insertBlocker: InsertBlocker | null;
+  insertNotice: InsertNotice | null;
+};
+export type InsertInputResult = { taskId: string; operationId: string } & (
+  | { accepted: true; reason: null }
+  | { accepted: false; reason: InsertBlocker | "task_unavailable" }
+);
+export const withdrawInputReasons = [
+  "not_waiting",
+  "starting",
+  "task_unavailable",
+] as const;
+export type WithdrawInputResult = { taskId: string; operationId: string } & (
+  | { withdrawn: true; reason: null }
+  | { withdrawn: false; reason: (typeof withdrawInputReasons)[number] }
+);
 export type InputSizeLimit = { measured: string; limit: string };
 export type SendInputResult = {
   operationId: string;
@@ -1644,6 +1685,8 @@ export type WaitingInputView = {
   input: RunInputView;
   state: "waiting" | "failed" | "cancelled" | "interrupted";
   reason: SendInputReason | null;
+  /** Non-null while the message is still in the queue. */
+  queue: WaitingInputQueue | null;
   blockingTaskId?: string;
   retryAvailable?: true;
 };

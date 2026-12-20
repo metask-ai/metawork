@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type {
   AppSnapshot,
   ApprovalMode,
+  InputDelivery,
   InputSizeLimit,
   NewTaskModelSelectionIntent,
   SendInputReason,
@@ -20,7 +21,6 @@ import {
 } from "../../../services/react/host.tsx";
 import { navigationStore } from "../../../stores/navigation.ts";
 import { useStore } from "../../../stores/react/use-store.ts";
-import { pendingInputContinuation } from "../../../stores/selectors.ts";
 import { snapshotStore } from "../../../stores/snapshot.ts";
 import { selectableTask } from "../../../stores/task-visibility.ts";
 import {
@@ -39,6 +39,12 @@ import {
   TaskStopFeedbackController,
   type TaskStopFeedback,
 } from "../task-stop-feedback.ts";
+import {
+  localSubmissionQueued,
+  queuedStopPlan,
+  returnedQueuedTexts,
+  taskHasWork,
+} from "../message-queue.ts";
 import type { DraftAudience } from "./attachments.ts";
 import type { ComposerDrafts } from "./drafts.ts";
 
@@ -79,14 +85,6 @@ export type LocalTaskSubmission = {
   reusableDraft?: boolean;
   inputSize?: InputSizeLimit;
 };
-
-function hasTaskWork(task: TaskView | null) {
-  return Boolean(
-    task?.activeOperation ||
-    pendingInputContinuation(task) ||
-    task?.inputSubmissions.some((record) => record.state === "waiting"),
-  );
-}
 
 function pendingSubmission(entry: LocalTaskSubmission) {
   return (
@@ -152,6 +150,8 @@ export type ComposerSubmissionInput = {
   readingAnchor(task: TaskView | null, sequence: number): LocalSubmissionAnchor;
   /** The Run's: keeps a Task's history back to `runId` (features/tasks). */
   retainHistory(taskId: string, runId: string): void;
+  /** Puts the text of queued messages a Stop took out back in the draft. */
+  returnQueuedText(taskId: string, texts: readonly string[]): void;
 };
 
 /** One message for `send`, after its draft was admitted. */
@@ -164,6 +164,8 @@ export type SubmissionSend = {
   taskId: string | null;
   submitted: ComposerDraft;
   input: TaskRunInput;
+  /** Wait for the next Run, or be inserted into the one in flight. */
+  delivery: InputDelivery;
   /** What a new task's creation takes, for its first message. */
   workspace: WorkspaceView | undefined;
   intent: NewTaskModelSelectionIntent | null;
@@ -652,6 +654,27 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
     pendingTaskDraftRetention.current.add(taskId);
   }
 
+  /**
+   * Stops `taskId`. Its queued messages go back to the draft when all of
+   * them fit there as text (D1): the Host takes back the ones this window
+   * read, by id, and the text comes back for each of them the Host then no
+   * longer has, whatever became of the acknowledgement.
+   */
+  async function stopTask(taskId: string) {
+    const taskOf = () =>
+      snapshotStore.get()?.tasks.find((task) => task.id === taskId);
+    const plan = queuedStopPlan(taskOf(), taskDrafts.getDraft(taskId));
+    try {
+      await client.tasks.stop(taskId, plan.returnToDraft);
+    } finally {
+      if (plan.messages.length !== 0) {
+        await refreshSnapshot().catch(() => undefined);
+        const texts = returnedQueuedTexts(plan.messages, taskOf());
+        if (texts.length !== 0) input.returnQueuedText(taskId, texts);
+      }
+    }
+  }
+
   async function send(request: SubmissionSend) {
     const {
       scope,
@@ -673,8 +696,9 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
       session = new TaskSubmissionSession({
         taskId,
         current: () => bridgeGenerationRef.current === generation,
-        send: (id, target, value) => client.tasks.sendInput(id, target, value),
-        stop: (target) => client.tasks.stop(target),
+        send: (id, target, value, delivery) =>
+          client.tasks.sendInput(id, target, value, delivery),
+        stop: stopTask,
         create: () =>
           client.tasks.create(
             composerWorkspace
@@ -772,6 +796,7 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
           ),
         );
       },
+      request.delivery,
     );
     if (draftId)
       newTaskDrafts.releaseSubmitted(draftId, result.kind === "accepted");
@@ -862,7 +887,7 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
     const pendingIds = localSubmissionsRef.current
       .filter(pendingHere)
       .map((entry) => entry.operationId);
-    if (!hasTaskWork(currentTask) && pendingIds.length === 0) return;
+    if (!taskHasWork(currentTask) && pendingIds.length === 0) return;
     if (taskId && cancelPendingTasks.current.has(taskId)) return;
     if (taskId) setCancelPendingForTask(taskId, true);
     const token = controller.begin(scope, currentTask, pendingIds);
@@ -875,7 +900,7 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
       try {
         if (session) ({ localOnly } = await session.stop(target));
         else if (taskId) {
-          await client.tasks.stop(taskId);
+          await stopTask(taskId);
         }
       } catch (error) {
         if (!current()) return;
@@ -943,7 +968,7 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
   return {
     localSubmissionCount,
     currentSubmissionPending,
-    taskOperationInFlight: hasTaskWork(activeTask),
+    taskOperationInFlight: taskHasWork(activeTask),
     taskIdentityPending,
     /** The records, for the attachments a rejected one still holds. */
     records: {
@@ -962,8 +987,16 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
         ),
     },
     receipts,
-    /** The shown draft's or Task's messages the Host does not show yet. */
-    visible: visibleSubmissions,
+    /**
+     * The shown draft's or Task's messages the Host does not show yet that
+     * read in the conversation; `queued` are those that read in the queue.
+     */
+    visible: visibleSubmissions.filter(
+      (entry) => !localSubmissionQueued(activeTask, entry),
+    ),
+    queued: visibleSubmissions.filter((entry) =>
+      localSubmissionQueued(activeTask, entry),
+    ),
     reuse: reuseLocalSubmission,
     send,
     cancelRun,

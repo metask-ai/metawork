@@ -1153,6 +1153,41 @@ pub fn hasActiveOperation(task: *const task_state.Task) bool {
     };
 }
 
+/// Why this waiting message cannot be inserted into the Run in flight, or
+/// null when it can (docs/product-architecture.md §2.2). The insert command,
+/// the queue and the view all ask here, so they never disagree. A Run that
+/// is not ready yet is no blocker: the insert waits for it.
+pub fn insertBlocker(task: *const task_state.Task, record: *const task_state.InputSubmission) ?task_state.InsertBlocker {
+    if (record.state != .waiting) return .not_waiting;
+    const payload = record.payload orelse return .not_waiting;
+    if (record.rewind_to_position != null) return .rewind;
+    if (payload.input != .text) return .unsupported_input;
+    const run_id = switch (task.runtime.active_operation) {
+        .run => |id| id,
+        .none, .compact, .restore => return .no_run,
+    };
+    const run = task_state.findRunConst(task.durable.runs, run_id) orelse return .no_run;
+    if (run.input == .skill) return .skill_run;
+    if (task.runtime.cancel_requested or run.pending_termination.load(.acquire) != .none) return .run_stopping;
+    if (task_state.terminalPayload(run) != null or run.agent_handoff.load(.acquire) == .finishing) return .run_finishing;
+    for (run.additional_inputs) |entry| if (entry == null) return null;
+    return .capacity_reached;
+}
+
+/// A message in the queue: one the user may still insert, edit or
+/// withdraw. An edited message waiting for its rewind is not one.
+pub fn inQueue(record: *const task_state.InputSubmission) bool {
+    return record.state == .waiting and record.payload != null and record.rewind_to_position == null;
+}
+
+/// Whether this queued message is starting its Run: the Session restore it
+/// asked for is under way. It can no longer be withdrawn.
+pub fn queuedInputStarting(task: *const task_state.Task, record: *const task_state.InputSubmission) bool {
+    if (task.runtime.active_operation != .restore or !record.preparation_attempted) return false;
+    for (task.input_submissions.items) |*head| if (head.state == .waiting and head.payload != null) return head == record;
+    return false;
+}
+
 pub fn runHistoryHighWater(task: *const task_state.Task) u64 {
     var latest: u64 = 0;
     for (task.durable.runs) |*entry| {

@@ -134,6 +134,8 @@ export const commands = {
   retryInput: "metawork.tasks.retryInput",
   editInput: "metawork.tasks.editInput",
   discardInputRetry: "metawork.tasks.discardInputRetry",
+  insertInput: "metawork.tasks.insertInput",
+  withdrawInput: "metawork.tasks.withdrawInput",
   stop: "metawork.tasks.stop",
   setApprovalMode: "metawork.tasks.setApprovalMode",
   selectTaskModel: "metawork.tasks.selectModel",

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AppSnapshot,
   ApprovalMode,
+  InputDelivery,
   ModelRef,
   RunInputSkillView,
   RunInputView,
@@ -55,6 +56,11 @@ import {
 } from "../drafts.ts";
 import { createTaskInputHistoryReader } from "../input-history.ts";
 import {
+  queuedMessageEdit,
+  queuedMessageSummary,
+  type QueuedMessage,
+} from "../message-queue.ts";
+import {
   composerDraftHasContent,
   composerDraftText,
   composerDraftToRunInput,
@@ -71,7 +77,10 @@ import {
   type SlashCommandName,
   type SlashCommandState,
 } from "../slash.ts";
-import { maxLocalTaskSubmissions } from "../submitTaskInstruction.ts";
+import {
+  maxLocalTaskSubmissions,
+  taskHasSubmission,
+} from "../submitTaskInstruction.ts";
 import { taskModelSelectionState } from "../task-model-selection.ts";
 import { automaticWorkspaceOptionId } from "../WorkspaceContextSelector.tsx";
 import { useComposerAttachments, type DraftAudience } from "./attachments.ts";
@@ -94,7 +103,10 @@ export type SkillStartResult =
  * it is sent. The submission and the handoff send their own.
  */
 type ComposerHost = {
-  tasks: Pick<BridgeClient["tasks"], "selectModel">;
+  tasks: Pick<
+    BridgeClient["tasks"],
+    "selectModel" | "insertInput" | "withdrawInput"
+  >;
   workspaces: Pick<BridgeClient["workspaces"], "refreshSkillCatalog">;
   skills: Pick<BridgeClient["skills"], "refreshCatalog">;
   files: Pick<BridgeClient["files"], "action">;
@@ -288,6 +300,7 @@ export function useComposer(input: ComposerInput) {
     navigation: input.navigation,
     readingAnchor: input.readingAnchor,
     retainHistory: input.retainHistory,
+    returnQueuedText: (taskId, texts) => restoreQueuedDraftText(taskId, texts),
   });
   const { localSubmissionCount, taskIdentityPending, taskOperationInFlight } =
     submission;
@@ -607,6 +620,81 @@ export function useComposer(input: ComposerInput) {
     }
   }
 
+  // The queue's own actions (features/composer/message-queue.ts). Each names
+  // the message only; the Task decides, and the snapshot shows the result.
+  const queueActions = useRef(new Set<string>());
+  async function queueAction(
+    taskId: string,
+    message: QueuedMessage,
+    action: "insert" | "edit" | "remove",
+  ) {
+    const operationId = message.submission.operationId;
+    const key = `queue:${taskId}:${operationId}`;
+    if (bridgeUnavailable || queueActions.current.has(key)) return;
+    queueActions.current.add(key);
+    const audience: StatusAudience = { scope: "task", taskId };
+    const feedbackToken = beginOperationFeedback(key, audience);
+    try {
+      if (action === "insert") {
+        const result = await client.tasks.insertInput(taskId, operationId);
+        settleOperationFeedback(
+          feedbackToken,
+          result.accepted || result.reason === "task_unavailable"
+            ? null
+            : attentionStatus(
+                `queue.insert_blocker.${result.reason}`,
+                audience,
+              ),
+        );
+        return;
+      }
+      const result = await client.tasks.withdrawInput(taskId, operationId);
+      if (!result.withdrawn) {
+        settleOperationFeedback(
+          feedbackToken,
+          attentionStatus(`queue.withdraw.${result.reason}`, audience),
+        );
+        return;
+      }
+      settleOperationFeedback(feedbackToken, null);
+      if (action === "edit") editTakenBack(taskId, message);
+    } catch {
+      settleOperationFeedback(
+        feedbackToken,
+        attentionStatus("feedback.unconfirmed", audience),
+      );
+      // The answer was lost: an edit whose message the Task no longer has
+      // took it back all the same, and its text must not be lost with it.
+      if (action === "edit") {
+        await refreshSnapshot().catch(() => undefined);
+        const task = snapshotStore
+          .get()
+          ?.tasks.find((candidate) => candidate.id === taskId);
+        if (task && !taskHasSubmission(task, operationId))
+          editTakenBack(taskId, message);
+      }
+    } finally {
+      queueActions.current.delete(key);
+      await refreshSnapshot().catch(() => undefined);
+    }
+  }
+  /** A message taken back to edit goes into the draft as the draft now is. */
+  function editTakenBack(taskId: string, message: QueuedMessage) {
+    const edited = queuedMessageEdit(
+      message,
+      taskDrafts.getDraft(taskId),
+      (queued) => composerDraftFromRunInput(queued.input),
+    );
+    if ("draft" in edited) taskDrafts.setDraft(taskId, edited.draft);
+    else {
+      // The draft changed while the message was taken back: its text still
+      // goes above it rather than nowhere.
+      const { text } = queuedMessageSummary(message);
+      restoreQueuedDraftText(taskId, text ? [text] : []);
+    }
+    composer.current?.focus({ preventScroll: true });
+  }
+
   function composerDraftFromRunInput(
     input: RunInputView,
   ): ComposerDraft | null {
@@ -919,7 +1007,8 @@ export function useComposer(input: ComposerInput) {
     }
     focusPreparedInput();
   }
-  async function submitRun() {
+  /** Sends the draft; `delivery` is the user's choice while a Run runs. */
+  async function submitRun(delivery: InputDelivery = "next_run") {
     if (
       !canSubmit ||
       attachmentBusyRef.current ||
@@ -1004,6 +1093,7 @@ export function useComposer(input: ComposerInput) {
       workspace: composerWorkspace,
       intent: newTaskModelState.intent,
       approvalMode: newTaskApprovalMode,
+      delivery,
       releaseRejectedDraftAttachments,
     });
   }
@@ -1170,6 +1260,10 @@ export function useComposer(input: ComposerInput) {
     chooseWorkspaceForDraft,
     setDraftWorkspaceById,
     restoreQueuedDraftText,
+    queueAction,
+    /** The draft a queued message would give back to an edit. */
+    queuedMessageDraft: (message: QueuedMessage) =>
+      composerDraftFromRunInput(message.input),
     refreshComposerSkillCatalog,
     runSlashCommand,
     applyStarterPrompt,

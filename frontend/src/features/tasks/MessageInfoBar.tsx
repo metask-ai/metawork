@@ -9,6 +9,7 @@ export function MessageInfoBar({
   role,
   time,
   model,
+  note,
   latest = false,
   onCopy,
   onEdit,
@@ -16,6 +17,8 @@ export function MessageInfoBar({
   role: "user" | "assistant";
   time?: RunTimestamp | null;
   model?: string;
+  /** A short fact about how the message was sent, beside its time. */
+  note?: string;
   latest?: boolean;
   onCopy?: () => void | Promise<unknown>;
   /** Opens this message for editing, which reruns the conversation from it. */
@@ -60,7 +63,7 @@ export function MessageInfoBar({
     </>
   );
   const metadata =
-    time || model ? (
+    time || model || note ? (
       <span
         className="message-info-metadata"
         tabIndex={time || onCopy || onEdit ? undefined : 0}
@@ -85,7 +88,9 @@ export function MessageInfoBar({
             </Tooltip.Portal>
           </Tooltip.Root>
         )}
-        {time && model && <span aria-hidden="true">·</span>}
+        {time && note && <span aria-hidden="true">·</span>}
+        {note && <span className="message-info-note">{note}</span>}
+        {(time || note) && model && <span aria-hidden="true">·</span>}
         {model && (
           <span className="message-info-model" dir="auto">
             {model}
