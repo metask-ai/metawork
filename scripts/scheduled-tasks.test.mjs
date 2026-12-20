@@ -497,6 +497,15 @@ test("Run now follows the latest occurrence even on a paused schedule", async (c
       { unapprovedSteps: true },
     ],
     ["submitted", "failed", "3", "运行失败", false, null],
+    ["submitted", "stopped", "3", "已停止", false, null],
+    [
+      "submitted",
+      "stopped",
+      "3",
+      "重复调用工具且无进展，已自动停止",
+      false,
+      "tool_failure",
+    ],
     // The Task's own reason follows the outcome.
     [
       "submitted",

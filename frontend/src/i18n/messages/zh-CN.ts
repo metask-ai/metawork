@@ -125,6 +125,7 @@ export const zhCN: Record<MessageId, string> = {
   "run.guidance.wait": "请稍后再试。",
   "run.guidance.prepare_retry": "再次发送前请检查原指令。",
   "run.guidance.review_changes": "继续前请检查可能产生的更改。",
+  "run.guidance.tool_loop": "继续前请检查可能产生的更改，发送消息即可继续。",
   "run.guidance.review_permissions": "继续前请检查权限设置。",
   "run.guidance.review_image_input":
     "请确认所选模型支持图片输入，再重新添加图片。",
@@ -2314,6 +2315,7 @@ export const zhCN: Record<MessageId, string> = {
   "cause.agent_failure": "Agent 执行失败",
   "cause.provider_failure": "模型服务请求失败",
   "cause.tool_failure": "工具流程未能完成",
+  "run.stopped.tool_loop": "重复调用工具且无进展，已自动停止",
   "cause.environment_unavailable": "运行环境不可用",
   "cause.image_input_unsupported": "当前模型无法接收此图片输入",
   "cause.dependency_contract_failure": "任务运行环境已不兼容",

@@ -5336,7 +5336,9 @@ test("tool-loop feedback offers input preparation only while eligible", () => {
     ".run-terminal-feedback [data-state=stopped]",
   );
   assert.match(notice.textContent, /Work stopped/);
+  assert.match(notice.textContent, /repeated tool calls made no progress/);
   assert.match(notice.textContent, /Review any resulting changes/);
+  assert.match(notice.textContent, /send a message to continue/);
   const action = () =>
     screen.queryByRole("button", { name: "Copy to input box" });
   fireEvent.click(action());

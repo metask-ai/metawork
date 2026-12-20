@@ -438,6 +438,9 @@ pub const FakeSession = struct {
     /// is the provider's default, where create and restore leave it.
     reasoning_effort: [16]u8 = @splat(0),
     reasoning_effort_len: ?usize = null,
+    /// The last `set_run_policy` payload accepted on this Session.
+    run_policy: [256]u8 = @splat(0),
+    run_policy_len: usize = 0,
     /// Observe the immutable credential supplied at the ABI boundary without
     /// retaining its bytes. Only synthetic test credentials are used here.
     credential_digest: [32]u8 = @splat(0),
@@ -470,6 +473,13 @@ pub const FakeSession = struct {
         defer self.unlock();
         const len = self.reasoning_effort_len orelse return null;
         return self.reasoning_effort[0..len];
+    }
+
+    pub fn runPolicy(self: *FakeSession) ?[]const u8 {
+        self.lock();
+        defer self.unlock();
+        if (self.run_policy_len == 0) return null;
+        return self.run_policy[0..self.run_policy_len];
     }
 
     pub fn unlock(self: *FakeSession) void {
@@ -615,6 +625,9 @@ pub const FakeCore = struct {
     forced_reasoning_effort_status: ?u32 = null,
     /// Accepted `set_reasoning_effort` calls, whatever their value.
     reasoning_effort_updates: usize = 0,
+    forced_run_policy_status: ?u32 = null,
+    /// Accepted `set_run_policy` calls.
+    run_policy_updates: usize = 0,
     forced_mcp_update_status: ?u32 = null,
     forced_mcp_refresh_status: ?u32 = null,
     forced_mcp_apply_status: ?u32 = null,
@@ -934,6 +947,12 @@ pub const FakeCore = struct {
     pub fn forceNextRewindStatus(self: *FakeCore, status: u32) void {
         self.lock();
         self.forced_rewind_status = status;
+        self.unlock();
+    }
+
+    pub fn forceNextRunPolicyStatus(self: *FakeCore, status: u32) void {
+        self.lock();
+        self.forced_run_policy_status = status;
         self.unlock();
     }
 
@@ -1695,6 +1714,69 @@ pub fn sessionSetReasoningEffort(
     } else session.reasoning_effort_len = null;
     fake_core.lock();
     fake_core.reasoning_effort_updates += 1;
+    fake_core.unlock();
+    return wire.STATUS_OK;
+}
+
+pub fn sessionSetRunPolicy(
+    handle: ?*wire.SessionHandle,
+    request: wire.BytesViewV1,
+    out_result: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_result) |out| out.* = .{ .ptr = null, .len = 0 };
+    if (out_error) |out| out.* = .{ .ptr = null, .len = 0 };
+    fake_core.lock();
+    const forced_status = fake_core.forced_run_policy_status;
+    fake_core.forced_run_policy_status = null;
+    fake_core.unlock();
+    if (forced_status) |status| {
+        diagnostic(out_error);
+        return status;
+    }
+    const session: *FakeSession = @ptrCast(@alignCast(handle orelse {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    }));
+    const bytes = sdk.borrowedBytes(request) catch {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    };
+    if (bytes.len == 0 or bytes.len > session.run_policy.len) {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    }
+    var scratch: [512]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&scratch);
+    const parsed = std.json.parseFromSliceLeaky(struct {
+        stall_gate: ?struct { mode: []const u8 } = null,
+    }, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    };
+    if (parsed.stall_gate) |gate| {
+        const known = [_][]const u8{ "off", "observe", "enforce" };
+        for (known) |name| {
+            if (std.mem.eql(u8, name, gate.mode)) break;
+        } else {
+            diagnostic(out_error);
+            return wire.STATUS_INVALID_ARGUMENT;
+        }
+    }
+    session.lock();
+    defer session.unlock();
+    if (!session.in_use or session.destroyed) {
+        diagnostic(out_error);
+        return wire.STATUS_INVALID_ARGUMENT;
+    }
+    if (session.running or session.compacting) {
+        diagnostic(out_error);
+        return wire.STATUS_BUSY;
+    }
+    @memcpy(session.run_policy[0..bytes.len], bytes);
+    session.run_policy_len = bytes.len;
+    fake_core.lock();
+    fake_core.run_policy_updates += 1;
     fake_core.unlock();
     return wire.STATUS_OK;
 }
@@ -3508,7 +3590,7 @@ const fake_session_control_api = wire.SessionControlApiV1{
     .set_prompt_profile = sessionSetPromptProfile,
     .update_permission_mode = sessionUpdatePermissionMode,
     .rewind_to_user_message = sessionRewindToUserMessage,
-    .set_run_policy = unopenedSessionJsonRequest,
+    .set_run_policy = sessionSetRunPolicy,
     .reload_hooks = unopenedSessionJsonRequest,
     .set_reasoning_effort = sessionSetReasoningEffort,
     .set_route = unopenedSessionJsonRequest,

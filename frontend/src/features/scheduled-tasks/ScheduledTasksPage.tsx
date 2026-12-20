@@ -636,7 +636,10 @@ export function ScheduledTasksPage({
       occurrence.taskOutcome === "stopped" ||
       occurrence.taskOutcome === "cancelled"
     )
-      return t("scheduled.occurrence.stopped");
+      return occurrence.taskOutcome === "stopped" &&
+        occurrence.taskCause === "tool_failure"
+        ? t("run.stopped.tool_loop")
+        : t("scheduled.occurrence.stopped");
     if (occurrence.taskOutcome === "interrupted")
       return t("scheduled.occurrence.interrupted");
     if (occurrence.taskOutcome)

@@ -324,6 +324,7 @@ Core 将日期写入本轮用户记录的 `currentDate` system-reminder，系统
 - queued Text/Skill input 在复制前按 Host byte limit、catalog identity 和参数数量拒绝，保证 executor 有界时输入内存也有明确上限；
 - multimodal input 在任何 owned allocation 前校验 parts、文本附件名称与正文、全部文本和编码图片上限，并预留 Runtime 共享输入预算；预算覆盖并发 prepare、Queued 与 Running，失败回滚及终止释放均恰好一次；
 - active Run 独占 Session Conversation；
+- 每个正式 Session 在 `create` 与 `restore` 发布前均调用官方 `SessionControlApi.set_run_policy` 启用 AgentCore 的 `stall_gate`（`{"stall_gate":{"mode":"enforce"}}`，沿用内核默认阈值），防止重复无进展的工具调用持续耗尽轮数；调用失败时释放未发布 handle 并 fail closed，不把未配置 run policy 的 Session 交给上层；
 - active compact 同样独占 Session Conversation；Host operation ID 在独立 compact ID space 中严格递增，pre-admission rejection 不消费 ID，admitted terminal path 消费 ID；
 - callback context 与 Session handle 具有独立 lifetime guard；
 - Run 返回不等于可以立刻 free callback context，必须确认 callback refcount 为零。

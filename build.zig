@@ -351,6 +351,20 @@ pub fn build(b: *std.Build) void {
     const review_handoff_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-review-handoff", .root_module = review_handoff_cases }));
     b.step("test-review-handoff", "Run canonical Core and Product automatic review handing a denied step to a person against a local provider").dependOn(&review_handoff_tests.step);
     artifacts.tests.step.dependOn(&review_handoff_tests.step);
+    const stall_gate_options = b.addOptions();
+    stall_gate_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the stall gate provider fixture"));
+    stall_gate_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/stall_gate_provider.mjs"));
+    const stall_gate_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/stall_gate_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    stall_gate_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    stall_gate_cases.addOptions("stall_gate_options", stall_gate_options);
+    const stall_gate_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-stall-gate", .root_module = stall_gate_cases }));
+    b.step("test-stall-gate", "Run canonical Core and Product stall_gate enforcement against a local provider").dependOn(&stall_gate_tests.step);
+    artifacts.tests.step.dependOn(&stall_gate_tests.step);
 
     // The default Agent contract root already runs the media, MCP and ReadOffice cases.
     const image_unit = b.createModule(.{

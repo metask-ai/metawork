@@ -6753,3 +6753,94 @@ test "restore installs the base profile whatever instructions the checkpoint fro
     // a checkpoint froze outlives the restore.
     try std.testing.expect(std.meta.eql(base, rawSession(restored.session).prompt_profile));
 }
+
+test "Session create and restore enforce stall_gate via set_run_policy" {
+    fake_core.reset();
+    fake_core.setCheckpointGeneration(3);
+    const runtime = try createTestRuntime(.{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const fresh = try openSession(runtime);
+    try std.testing.expectEqualStrings(
+        "{\"stall_gate\":{\"mode\":\"enforce\"}}",
+        rawSession(fresh).runPolicy().?,
+    );
+    fake_core.lock();
+    try std.testing.expectEqual(@as(usize, 1), fake_core.run_policy_updates);
+    fake_core.unlock();
+
+    try closeSession(fresh, .session_close);
+    try runtime.releaseClosedSession(fresh);
+
+    var source = CheckpointRestoreSource{ .bytes = "fixture-checkpoint" };
+    const restored = try runtime.restoreSessionRoute(restoreOptions(source.source(), "000000000000000000000002", 0, 0));
+    try std.testing.expectEqualStrings(
+        "{\"stall_gate\":{\"mode\":\"enforce\"}}",
+        rawSession(restored.session).runPolicy().?,
+    );
+    fake_core.lock();
+    try std.testing.expectEqual(@as(usize, 2), fake_core.run_policy_updates);
+    fake_core.unlock();
+}
+
+test "Session create and restore fail closed and destroy raw handle when set_run_policy fails" {
+    fake_core.reset();
+    fake_core.setCheckpointGeneration(3);
+    const runtime = try createTestRuntime(.{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+
+    fake_core.forceNextRunPolicyStatus(wire.STATUS_CORE_ERROR);
+    try std.testing.expectError(error.CoreCallFailed, openSession(runtime));
+    fake_core.lock();
+    try std.testing.expectEqual(@as(usize, 1), fake_core.session_created);
+    try std.testing.expectEqual(@as(usize, 1), fake_core.session_destroyed);
+    fake_core.unlock();
+
+    fake_core.forceNextRunPolicyStatus(wire.STATUS_CORE_ERROR);
+    var source = CheckpointRestoreSource{ .bytes = "fixture-checkpoint" };
+    try std.testing.expectError(
+        error.RestoreFailed,
+        runtime.restoreSessionRoute(restoreOptions(source.source(), "000000000000000000000002", 0, 0)),
+    );
+    fake_core.lock();
+    try std.testing.expectEqual(@as(usize, 2), fake_core.session_destroyed);
+    fake_core.unlock();
+
+    // Slot was cleanly freed and a subsequent Session succeeds.
+    const fresh = try openSession(runtime);
+    try std.testing.expectEqualStrings(
+        "{\"stall_gate\":{\"mode\":\"enforce\"}}",
+        rawSession(fresh).runPolicy().?,
+    );
+    try closeSession(fresh, .session_close);
+    try runtime.releaseClosedSession(fresh);
+}
+
+test "Session create retains poisoned candidate when set_run_policy and destroy both fail" {
+    fake_core.reset();
+    const runtime = try createTestRuntime(.{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+
+    fake_core.forceNextRunPolicyStatus(wire.STATUS_CORE_ERROR);
+    fake_core.lock();
+    fake_core.forced_session_destroy_status = wire.STATUS_CORE_ERROR;
+    fake_core.unlock();
+    try std.testing.expectError(error.CoreCallFailed, openSession(runtime));
+
+    try std.testing.expect(runtime.sessions[0] != null);
+    try std.testing.expectEqual(lifecycle.SessionState.poisoned, runtime.sessions[0].?.snapshot().state);
+    try std.testing.expectError(error.SessionCapacity, openSession(runtime));
+
+    try runtime.shutdown();
+    fake_core.lock();
+    try std.testing.expectEqual(fake_core.session_created, fake_core.session_destroyed);
+    fake_core.unlock();
+}
