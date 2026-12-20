@@ -37,6 +37,8 @@ pub const global_instructions_order: i64 = 1150;
 
 const global_instructions_text =
     "MetaWork's global instructions file is `~/.metawork/AGENTS.md`; the user can also edit it in Settings → Global instructions. " ++
+    "Change it only when the user explicitly asks you to change their global instructions, or in the installation case below. " ++
+    "It is not where you remember things: when the user asks you to remember something and you have no memory tool in this task, or saving it fails, tell them it wasn't remembered instead of writing it here or anywhere else. " ++
     "When the user asks you to install something and its installation instructions ask to add rules to the global rules or instructions file, " ++
     "write them directly into `~/.metawork/AGENTS.md`, also when the instructions name another client's file. " ++
     "Create the file if it does not exist. If it already has a rule section from the same source, replace that whole section instead of appending another copy. " ++
@@ -193,6 +195,11 @@ test "every platform carries the result guidance after the download constraints"
         for ([_][]const u8{
             "~/.metawork/AGENTS.md",
             "Settings → Global instructions",
+            // Writing it is limited to an explicit request and installation,
+            // and it never stands in for memory.
+            "Change it only when the user explicitly asks you to change their global instructions, or in the installation case below.",
+            "It is not where you remember things",
+            "tell them it wasn't remembered instead of writing it here or anywhere else",
             "write them directly",
             "Create the file if it does not exist",
             "replace that whole section",
