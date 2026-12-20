@@ -437,3 +437,41 @@ test "a global write another handle keeps writers from is recorded as in use (Wi
     try records.expect(0, .@"memory.operation_failed", .@"error", .{ .operation = "save", .stage = "sync_parent", .@"error" = "OutcomeUnknown", .cause = "in_use", .origin = "environment" });
     try records.expect(1, .@"memory.operation_failed", .@"error", .{ .operation = "index", .stage = "sync_parent", .@"error" = "OutcomeUnknown", .cause = "in_use", .origin = "environment" });
 }
+
+/// Whether a handle has the right to list its directory.
+fn mayList(handle: std.os.windows.HANDLE) !bool {
+    const w = std.os.windows;
+    var access: w.ACCESS_MASK = undefined;
+    var iosb: w.IO_STATUS_BLOCK = undefined;
+    if (w.ntdll.NtQueryInformationFile(handle, &iosb, &access, @sizeOf(w.ACCESS_MASK), .Access) != .SUCCESS) return error.QueryFailed;
+    return access.SPECIFIC.FILE_DIRECTORY.LIST;
+}
+
+test "the directory handles the store keeps cannot list their directory (Windows)" {
+    // A directory listed through a handle MetaWork kept open was seen to
+    // refuse, on Windows, every later flush of it: the store lists only
+    // through handles it closes at once.
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    const loaded = format.ProjectKey.of("C:\\Work\\Loaded");
+    const made = format.ProjectKey.of("C:\\Work\\Made");
+    {
+        var store = f.open();
+        defer store.deinit();
+        try testing.expect((try store.save(.{ .project = .{ .key = loaded, .root = "C:\\Work\\Loaded", .name = "loaded" } }, "kept", sample, t0)) == .saved);
+    }
+    var store = f.open();
+    defer store.deinit();
+    try testing.expect((try store.save(.{ .project = .{ .key = made, .root = "C:\\Work\\Made", .name = "made" } }, "kept", sample, t0)) == .saved);
+    try testing.expect((try store.save(.global, "kept", sample, t0)) == .saved);
+    try testing.expect(!try mayList(store.root.?.handle));
+    try testing.expect(!try mayList(store.global.?.dir.handle));
+    try testing.expectEqual(@as(usize, 2), store.projects.items.len);
+    for (store.projects.items) |state| try testing.expect(!try mayList(state.dir.handle));
+    // The loaded scope was still read: its note is there.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expect((try store.view(arena.allocator(), .{ .project = loaded }, "kept.md")) == .ready);
+}

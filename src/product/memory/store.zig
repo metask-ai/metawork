@@ -264,11 +264,11 @@ pub const Store = struct {
     fn load(self: *Store, data_root: std.Io.Dir) !void {
         const root = try self.files.ensureDir(self.io, data_root, directory_name, null);
         root.close(self.io);
-        self.root = try self.files.openDir(self.io, data_root, directory_name, .{ .iterate = true }, null);
+        self.root = try self.files.openDir(self.io, data_root, directory_name, .{}, null);
         self.loadSettings();
         const global_dir = try self.openScopeDir(self.root.?, global_name, true, null);
         self.global = .{ .scope = .global, .dir = global_dir };
-        try self.loadScope(&self.global.?);
+        try self.loadScope(&self.global.?, self.root.?, global_name);
         const projects = self.files.openDir(self.io, self.root.?, projects_name, .{ .iterate = true }, null) catch |err| switch (err) {
             error.NotFound => return,
             else => return err,
@@ -278,21 +278,22 @@ pub const Store = struct {
         while (try it.next(self.io)) |entry| {
             if (entry.kind != .directory) continue;
             const key = format.ProjectKey.parse(entry.name) orelse continue;
-            const dir = try self.files.openDir(self.io, projects, entry.name, .{ .iterate = true }, null);
+            const dir = try self.files.openDir(self.io, projects, entry.name, .{}, null);
             try self.projects.ensureUnusedCapacity(self.allocator, 1);
             self.projects.appendAssumeCapacity(.{ .scope = .{ .project = key }, .dir = dir });
             const state = &self.projects.items[self.projects.items.len - 1];
             state.info = self.readInfo(dir);
-            try self.loadScope(state);
+            try self.loadScope(state, projects, entry.name);
         }
     }
 
+    /// The handle the store keeps on a directory cannot list it.
     fn openScopeDir(self: *Store, parent: std.Io.Dir, name: []const u8, create: bool, diagnostic: ?*fs.Diagnostic) !std.Io.Dir {
         if (create) {
             const created = try self.files.ensureDir(self.io, parent, name, diagnostic);
             created.close(self.io);
         }
-        return self.files.openDir(self.io, parent, name, .{ .iterate = true }, diagnostic);
+        return self.files.openDir(self.io, parent, name, .{}, diagnostic);
     }
 
     fn loadSettings(self: *Store) void {
@@ -341,9 +342,17 @@ pub const Store = struct {
         return buffer[0..count];
     }
 
-    fn loadScope(self: *Store, state: *ScopeState) !void {
+    /// Reads the files of the scope `name` in `parent`. They are listed
+    /// through a handle of their own, closed at once, never through the one
+    /// the store keeps: on Windows a directory listed through a handle that
+    /// stays open was seen to refuse, until that handle closed, every open
+    /// that adds an entry or deletes, so the flush after each write failed
+    /// with InUse (docs/filesystem.md §5).
+    fn loadScope(self: *Store, state: *ScopeState, parent: std.Io.Dir, name: []const u8) !void {
         _ = self.files.sweep(self.io, state.dir, prefix);
-        var it = state.dir.iterate();
+        const listing = try self.files.openDir(self.io, parent, name, .{ .iterate = true }, null);
+        defer listing.close(self.io);
+        var it = listing.iterate();
         while (try it.next(self.io)) |item| {
             if (item.kind != .file) continue;
             if (item.name.len == 0 or item.name[0] == '.') continue;

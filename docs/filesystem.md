@@ -79,6 +79,8 @@
 
 刷新父目录时，Windows 以空名字相对原句柄重开同一个目录，取得 `FILE_ADD_FILE` 与 `FILE_ADD_SUBDIRECTORY` 权限后调用 `NtFlushBuffersFile`。
 
+调用方长期持有的目录句柄，不拿来列这个目录；要列目录时另开一个句柄，用完立即关闭。在 Windows 上见过这样的情况：通过长期持有的句柄列过的目录，在这个句柄关闭之前，拒绝一切带添加条目或删除权限的打开，刷新父目录因此报 `InUse`。原因没有查明，在普通进程里也复现不出来。
+
 依据：
 
 - CreateFileW「Caching Behavior」：写穿请求让 NTFS 刷出这次请求造成的元数据变化，原文以改名为例。File Caching：要让元数据落盘，必须刷新文件或带写穿打开。NtFlushBuffersFileEx：标志为 0 时也让底层存储刷新缓存，只把 `FLUSH_FLAGS_FILE_DATA_SYNC_ONLY` 列为不适用于目录句柄。
