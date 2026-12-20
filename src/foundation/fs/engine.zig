@@ -1014,6 +1014,28 @@ test "a rename runs on a write-through handle (Windows)" {
     try t.expect((try platform.testing.renameSourceMode(tmp.dir, "d")).WRITE_THROUGH);
 }
 
+test "changes within a directory pass another handle that may delete it (Windows)" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fx = fixture();
+    defer fx.deinit();
+    fx.init();
+    try fx.dir().writeFile(t.io, .{ .sub_path = "taken", .data = "occupant" });
+    try fx.dir().writeFile(t.io, .{ .sub_path = "source", .data = "SOURCE" });
+    const held = try platform.testing.holdForDelete(fx.dir());
+    defer held.release();
+    try fx.files().create(t.io, fx.dir(), "made", prefix_p, "NEW", null);
+    try fx.files().replace(t.io, fx.dir(), "made", prefix_p, "NEWER", null);
+    try fx.files().move(t.io, fx.dir(), "source", fx.dir(), "moved", .exclusive, null);
+    try fx.files().remove(t.io, fx.dir(), "moved", null);
+    try expectContent(fx.dir(), "made", "NEWER");
+    try t.expectError(error.FileNotFound, fx.dir().statFile(t.io, "moved", .{}));
+    // Exclusivity is kept: an occupied name is still refused, unchanged.
+    try t.expectError(error.AlreadyExists, fx.files().create(t.io, fx.dir(), "taken", prefix_p, "NEW", null));
+    try t.expectError(error.AlreadyExists, fx.files().create(t.io, fx.dir(), "TAKEN", prefix_p, "NEW", null));
+    try expectContent(fx.dir(), "taken", "occupant");
+    try t.expectEqual(@as(usize, 0), try countTemps(fx.dir(), prefix_p));
+}
+
 test "a directory handle can be flushed after its entries change" {
     // Windows: the reopened directory handle accepts NtFlushBuffersFile.
     // macOS: F_FULLFSYNC accepts a directory descriptor.
