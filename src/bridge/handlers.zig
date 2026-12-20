@@ -414,31 +414,6 @@ pub const GlobalInstructionsSave = struct {
 /// 32 KiB of text, each byte escaped at worst as `\u00XX`, plus the revision.
 pub const max_global_instructions_save_payload_bytes: usize = 256 * 1024;
 pub const MemoryRead = struct {};
-/// One file of a memory scope. `scope` is `global` or `project`; a project
-/// scope names its key.
-pub const MemoryView = struct {
-    scope: []const u8,
-    projectKey: ?[]const u8,
-    file: []const u8,
-};
-pub const MemoryUpdate = struct {
-    scope: []const u8,
-    projectKey: ?[]const u8,
-    file: []const u8,
-    expectedVersion: []const u8,
-    type: []const u8,
-    description: []const u8,
-    text: []const u8,
-};
-/// An 8 KiB text and a 300-byte description, each byte escaped at worst as
-/// `\u00XX`, plus the names.
-pub const max_memory_update_payload_bytes: usize = 64 * 1024;
-pub const MemoryDelete = struct {
-    scope: []const u8,
-    projectKey: ?[]const u8,
-    file: []const u8,
-    expectedVersion: []const u8,
-};
 pub const MemorySetEnabled = struct {
     enabled: bool,
 };

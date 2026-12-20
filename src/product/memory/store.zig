@@ -124,8 +124,7 @@ pub const View = union(enum) {
     unavailable,
 };
 
-/// What Settings shows: every scope and every file in it. Points into the
-/// caller's arena.
+/// Every scope and every file in it. Points into the caller's arena.
 pub const Listing = struct {
     enabled: bool,
     settings: SettingsState,
@@ -527,8 +526,7 @@ pub const Store = struct {
         return std.mem.order(u8, a.file, b.file) == .lt;
     }
 
-    /// One note's text, for Settings and for the model. Its strings point
-    /// into `arena`.
+    /// One note's text. Its strings point into `arena`.
     pub fn view(self: *Store, arena: std.mem.Allocator, scope: Scope, file: []const u8) std.mem.Allocator.Error!View {
         if (self.root == null) return .unavailable;
         const state = self.scopeState(scope) orelse return .missing;
@@ -709,7 +707,7 @@ pub const Store = struct {
 
     /// The scope a new note goes to, made on its first note. A project's
     /// `scope.json` is written when missing or out of date; failing to write
-    /// it loses only the label Settings shows.
+    /// it loses only the project's name and folder in the listing.
     fn targetState(self: *Store, target: Target) std.mem.Allocator.Error!?*ScopeState {
         if (self.scopeState(target.scope())) |state| {
             switch (target) {

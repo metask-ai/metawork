@@ -10,7 +10,10 @@ import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n, type I18nValue, type MessageId } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
 import { scheduledTasksToolSummary } from "../../components/ScheduledTaskCards.tsx";
-import { memoryToolSummary } from "../../components/MemoryToolCards.tsx";
+import {
+  memoryToolHasDetails,
+  memoryToolSummary,
+} from "../../components/MemoryToolCards.tsx";
 import { runElapsedSeconds, type RunPresentation } from "./run-presentation.ts";
 import { useProcessGroup, type RunToolSource } from "./run-tools.ts";
 import type { ProcessSegment } from "./assistant-output.ts";
@@ -138,12 +141,8 @@ function toolDetailAvailable(tool: ToolView): boolean {
     case "scheduled_tasks":
       return tool.presentation.result !== null;
     case "memory":
-      // Only a write has a card: what the store wrote.
-      return (
-        tool.presentation.result?.status === "saved" ||
-        tool.presentation.result?.status === "updated" ||
-        tool.presentation.result?.status === "deleted"
-      );
+      // Only a write opens: the note's text as the store wrote it.
+      return memoryToolHasDetails(tool.presentation);
   }
   if (tool.name === "Edit" || tool.name === "Write") return false;
   return Boolean(

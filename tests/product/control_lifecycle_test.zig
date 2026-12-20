@@ -18275,7 +18275,9 @@ test "a Run carries the memory section before the user's instructions, and an un
         "\n## Global notes\n- dates (feedback): Write absolute dates\n- tone (feedback): Answer briefly\n");
 
     // Turned off: the section goes, and the Run reports it.
+    try std.testing.expectEqual(@as(?bool, true), control.memoryEnabled());
     try std.testing.expect((try control.setMemoryEnabled(false)) == .saved);
+    try std.testing.expectEqual(@as(?bool, false), control.memoryEnabled());
     const off = try runInstructionTurn(&control, task_id, "off");
     try std.testing.expectEqual(@as(usize, 4), promptUpdates());
     try std.testing.expect(memorySection(instructionProfile()) == null);
