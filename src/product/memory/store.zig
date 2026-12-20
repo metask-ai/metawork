@@ -267,7 +267,7 @@ pub const Store = struct {
         root.close(self.io);
         self.root = try self.files.openDir(self.io, data_root, directory_name, .{ .iterate = true }, null);
         self.loadSettings();
-        const global_dir = try self.openScopeDir(self.root.?, global_name, true);
+        const global_dir = try self.openScopeDir(self.root.?, global_name, true, null);
         self.global = .{ .scope = .global, .dir = global_dir };
         try self.loadScope(&self.global.?);
         const projects = self.files.openDir(self.io, self.root.?, projects_name, .{ .iterate = true }, null) catch |err| switch (err) {
@@ -288,12 +288,12 @@ pub const Store = struct {
         }
     }
 
-    fn openScopeDir(self: *Store, parent: std.Io.Dir, name: []const u8, create: bool) !std.Io.Dir {
+    fn openScopeDir(self: *Store, parent: std.Io.Dir, name: []const u8, create: bool, diagnostic: ?*fs.Diagnostic) !std.Io.Dir {
         if (create) {
-            const created = try self.files.ensureDir(self.io, parent, name, null);
+            const created = try self.files.ensureDir(self.io, parent, name, diagnostic);
             created.close(self.io);
         }
-        return self.files.openDir(self.io, parent, name, .{ .iterate = true }, null);
+        return self.files.openDir(self.io, parent, name, .{ .iterate = true }, diagnostic);
     }
 
     fn loadSettings(self: *Store) void {
@@ -423,9 +423,10 @@ pub const Store = struct {
                 return;
             }
         } else |_| {}
-        self.files.replace(self.io, state.dir, format.index_name, prefix, expected, null) catch |err| {
+        var diagnostic: fs.Diagnostic = undefined;
+        self.files.replace(self.io, state.dir, format.index_name, prefix, expected, &diagnostic) catch |err| {
             state.index_stale = true;
-            self.recordFailure(.index, err);
+            self.recordFailure(.index, err, diagnostic.step);
             return;
         };
         state.index_stale = false;
@@ -556,8 +557,9 @@ pub const Store = struct {
         const root = self.root orelse return .unavailable;
         const bytes = try format.encodeSettings(self.allocator, enabled);
         defer self.allocator.free(bytes);
-        self.files.replace(self.io, root, format.settings_name, prefix, bytes, null) catch |err| {
-            self.recordFailure(.settings, err);
+        var diagnostic: fs.Diagnostic = undefined;
+        self.files.replace(self.io, root, format.settings_name, prefix, bytes, &diagnostic) catch |err| {
+            self.recordFailure(.settings, err, diagnostic.step);
             return .failed;
         };
         self.enabled = enabled;
@@ -580,14 +582,15 @@ pub const Store = struct {
         const bytes = try format.encode(self.allocator, .{ .id = id, .fields = fields, .updated = now });
         defer self.allocator.free(bytes);
         try state.entries.ensureUnusedCapacity(self.allocator, 1);
-        self.files.create(self.io, state.dir, file, prefix, bytes, null) catch |err| switch (err) {
+        var diagnostic: fs.Diagnostic = undefined;
+        self.files.create(self.io, state.dir, file, prefix, bytes, &diagnostic) catch |err| switch (err) {
             error.AlreadyExists => return .exists,
             error.OutcomeUnknown => {
                 try self.reread(state, file);
                 return .outcome_unknown;
             },
             else => {
-                self.recordFailure(.save, err);
+                self.recordFailure(.save, err, diagnostic.step);
                 return .failed;
             },
         };
@@ -614,7 +617,8 @@ pub const Store = struct {
         defer self.allocator.free(bytes);
         var replacement = try self.entryOf(file, bytes);
         errdefer replacement.deinit();
-        self.files.replace(self.io, state.dir, file, prefix, bytes, null) catch |err| switch (err) {
+        var diagnostic: fs.Diagnostic = undefined;
+        self.files.replace(self.io, state.dir, file, prefix, bytes, &diagnostic) catch |err| switch (err) {
             error.OutcomeUnknown => {
                 replacement.deinit();
                 try self.reread(state, file);
@@ -622,7 +626,7 @@ pub const Store = struct {
             },
             else => {
                 replacement.deinit();
-                self.recordFailure(.update, err);
+                self.recordFailure(.update, err, diagnostic.step);
                 return .failed;
             },
         };
@@ -640,14 +644,15 @@ pub const Store = struct {
         const index = state.find(file) orelse return .missing;
         const current = state.entries.items[index];
         if (!current.version.eql(expected)) return .{ .conflict = current.version };
-        self.files.remove(self.io, state.dir, file, null) catch |err| switch (err) {
+        var diagnostic: fs.Diagnostic = undefined;
+        self.files.remove(self.io, state.dir, file, &diagnostic) catch |err| switch (err) {
             error.NotFound => {},
             error.OutcomeUnknown => {
                 try self.reread(state, file);
                 return .outcome_unknown;
             },
             else => {
-                self.recordFailure(.delete, err);
+                self.recordFailure(.delete, err, diagnostic.step);
                 return .failed;
             },
         };
@@ -718,13 +723,14 @@ pub const Store = struct {
             .project => |project| project,
         };
         const root = self.root.?;
-        const parent = self.openScopeDir(root, projects_name, true) catch |err| {
-            self.recordFailure(.scope, err);
+        var diagnostic: fs.Diagnostic = undefined;
+        const parent = self.openScopeDir(root, projects_name, true, &diagnostic) catch |err| {
+            self.recordFailure(.scope, err, diagnostic.step);
             return null;
         };
         defer parent.close(self.io);
-        const dir = self.openScopeDir(parent, &project.key.text(), true) catch |err| {
-            self.recordFailure(.scope, err);
+        const dir = self.openScopeDir(parent, &project.key.text(), true, &diagnostic) catch |err| {
+            self.recordFailure(.scope, err, diagnostic.step);
             return null;
         };
         self.projects.append(self.allocator, .{ .scope = .{ .project = project.key }, .dir = dir }) catch |err| {
@@ -742,8 +748,9 @@ pub const Store = struct {
         }
         const bytes = format.encodeScopeInfo(self.allocator, root, name) catch return;
         defer self.allocator.free(bytes);
-        self.files.replace(self.io, state.dir, format.scope_name, prefix, bytes, null) catch |err| {
-            self.recordFailure(.scope, err);
+        var diagnostic: fs.Diagnostic = undefined;
+        self.files.replace(self.io, state.dir, format.scope_name, prefix, bytes, &diagnostic) catch |err| {
+            self.recordFailure(.scope, err, diagnostic.step);
             return;
         };
         const owned_root = self.allocator.dupe(u8, root) catch return;
@@ -757,12 +764,22 @@ pub const Store = struct {
 
     const Operation = enum { save, update, delete, index, settings, scope };
 
-    fn recordFailure(self: *const Store, operation: Operation, err: anyerror) void {
+    /// `stage` is the step where the file call stopped.
+    fn recordFailure(self: *const Store, operation: Operation, err: fs.Error, stage: fs.Step) void {
         const sink = self.log_sink orelse return;
         sink.record(.@"error", .@"memory.operation_failed", .{
             .operation = operation,
+            .stage = stage,
             .@"error" = err,
-            .origin = log.storageFailureOrigin(err),
+            .origin = failureOrigin(err),
         });
     }
 };
+
+fn failureOrigin(err: fs.Error) log.Origin {
+    return switch (err) {
+        error.NoSpace, error.AccessDenied, error.Busy, error.InUse, error.CrossDevice, error.NotFound, error.WrongKind, error.Unsupported => .environment,
+        error.InvalidName, error.AlreadyExists, error.NotEmpty, error.HeldByThisProcess, error.Cancelled, error.Closed => .internal,
+        error.Failed, error.OutcomeUnknown => .unknown,
+    };
+}

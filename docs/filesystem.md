@@ -103,6 +103,7 @@
 - 读者只会看到完整的旧内容或完整的新内容；成功返回时内容与目录项都已按 §5 落盘。
 - 崩溃后：目标是完整的旧内容或完整的新内容，不会缺失或只有一半；可能多出一个临时文件。
 - Windows 用 `FileRenameInformationEx`（`REPLACE_IF_EXISTS | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE`），不支持时退回 `FileRenameInformation`，两者都保留原子与写穿。改名缓冲区的长度不短于 C 结构体对齐后的大小，否则 NTFS 报 `INFO_LENGTH_MISMATCH`。
+- Windows 上源与目标在同一个目录句柄下时，改名不带 `RootDirectory`，这是 `FILE_RENAME_INFORMATION` 写明的同目录改名写法。带 `RootDirectory` 时，系统先以添加条目的权限另开目标目录，只共享读写；目录上另有句柄带删除权限，或不共享写，改名都会报 `SHARING_VIOLATION`（`InUse`）。不带它就不另开目录，前一种句柄不再挡改名；后一种句柄仍会让之后刷新父目录失败。
 
 ### 6.2 `create` 与 `move(.exclusive)`：独占
 
@@ -186,6 +187,7 @@
 - 清扫只删除完全符合格式的普通文件；
 - 打开不跟随链接，句柄类型核对；
 - 名字校验的各条边界；
+- Windows 上目录另有一个带删除权限的句柄时，同目录的 `create`、`replace`、`move` 与 `remove` 照常完成，独占仍报 `AlreadyExists`；
 - Windows 上改名所用句柄的模式含 `FILE_WRITE_THROUGH`，目录句柄可以刷新；macOS 上 `F_FULLFSYNC` 接受文件与目录描述符；
 - 同一引擎重复加锁报 `HeldByThisProcess`，同一进程里的另一个引擎报 `Busy`，锁文件是链接或目录时报 `WrongKind`，`deinit` 回收仍持有的锁；
 - 跨进程（`tests/foundation/fs_process_test.zig` 与辅助程序 `tests/support/fs_fixture.zig`）：锁在两个进程之间互斥；持锁进程被强制结束后锁被释放，并测出释放时间（§6.9）；持锁期间启动的子进程不会让锁在父进程解锁后继续有效；辅助程序在 `replace`、`create`、`commit`、`move`、`remove`、`ensureDir` 的每个步骤边界停住并被强制结束，之后磁盘上恰是 §6 写的状态，最多多一个临时文件，清扫后不剩。

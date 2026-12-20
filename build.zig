@@ -163,8 +163,11 @@ pub fn build(b: *std.Build) void {
         .target = test_modules.app.resolved_target,
         .optimize = test_modules.app.optimize,
     });
-    memory_store_module.addImport("metawork_product_memory", existingImport(test_modules.app, "metawork_product_memory"));
+    const product_memory_module = existingImport(test_modules.app, "metawork_product_memory");
+    memory_store_module.addImport("metawork_product_memory", product_memory_module);
     memory_store_module.addImport("metawork_fs_engine", existingImport(test_modules.app, "metawork_fs_engine"));
+    // The log contract the store records through, so its test sink fits.
+    memory_store_module.addImport("metawork_log_contract", existingImport(product_memory_module, "metawork_log_contract"));
     const memory_store_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-product-memory-store", .root_module = memory_store_module }));
     memory_step.dependOn(&memory_store_tests.step);
     artifacts.tests.step.dependOn(&memory_store_tests.step);

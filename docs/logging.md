@@ -323,7 +323,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 不记：用户取消、类型或大小不收、文件太多、读取时文件变了、传输被取代或正忙、正在关闭；容量拒绝只在内存不足时记。
   - 已暂存的文件删不掉时，在删除处记一次 `operation=cleanup` 的 warn。
   - 附件错误的含义只由 Product 决定（`refuseAttachmentAdd`），Bridge 只编码结果。
-- 记忆存储的写入因系统原因失败时记 `memory.operation_failed`，`operation` 取 `save`、`update`、`delete`、`index`、`settings` 或 `scope`，带错误名与 `origin`，不带路径、名字或内容。版本冲突、上限、含凭据、已有同名文件这些存储自己的答复不记。存储目录打不开时记 `storage.open_failed`（`store=memory`）。
+- 记忆存储的写入因系统原因失败时记 `memory.operation_failed`，`operation` 取 `save`、`update`、`delete`、`index`、`settings` 或 `scope`，`stage` 取文件层停下的步骤，带错误名与 `origin`，不带路径、名字或内容。版本冲突、上限、含凭据、已有同名文件这些存储自己的答复不记。存储目录打不开时记 `storage.open_failed`（`store=memory`）。
 - 全局指令读写因系统原因失败时记 `instructions.operation_failed`。保存区分读取原文件、建目录、命名、创建、写入、保留权限、同步、改名；读取只记 `io_error`。冲突、过长、非文本、含凭据这些编辑器自己的答复不记。
 - 设置的保存和旧设置导入写入失败时记 `settings.operation_failed`，阶段取文件层的步骤。设置存储在启动时就不可用的，已在打开时记过，不再记。
 - 自动工作区根目录在启动时打不开、或恢复后与已有工作区冲突时，记一次 `workspace.operation_failed`（warn）。选择、重置、重试根目录的命令失败仍由 `bridge.command_failed` 记录。
