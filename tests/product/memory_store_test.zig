@@ -14,6 +14,7 @@ const SettingsOutcome = memory.store.SettingsOutcome;
 
 const testing = std.testing;
 const engine = @import("metawork_fs_engine");
+const log = @import("metawork_log_contract");
 
 const Fixture = struct {
     engine: engine.Engine,
@@ -31,7 +32,11 @@ const Fixture = struct {
     }
 
     fn open(self: *Fixture) Store {
-        return Store.open(testing.allocator, testing.io, self.engine.files(0), self.tmp.dir, .{ .context = self, .contains_fn = containsKnown }, null);
+        return self.openLogged(null);
+    }
+
+    fn openLogged(self: *Fixture, sink: ?log.Sink) Store {
+        return Store.open(testing.allocator, testing.io, self.engine.files(0), self.tmp.dir, .{ .context = self, .contains_fn = containsKnown }, sink);
     }
 
     fn containsKnown(context: *anyopaque, text: []const u8) bool {
@@ -307,4 +312,33 @@ test "the switch: the product default when unreadable, the file kept until chose
     defer store.deinit();
     try testing.expect(!store.enabled);
     try testing.expectEqual(SettingsState.saved, store.settings);
+}
+
+test "a write the file layer refuses is recorded with the step it stopped at" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    var records: log.testing.Records = .{ .only = .@"memory.operation_failed" };
+    var store = f.openLogged(records.sink());
+    defer store.deinit();
+    const saved = (try store.save(.global, "kept", sample, t0)).saved;
+    {
+        engine.testing.arm(.{ .step = .rename, .action = .{ .fail = error.InUse } });
+        defer engine.testing.disarm();
+        try testing.expect((try store.save(.global, "refused", sample, t0)) == .failed);
+    }
+    {
+        engine.testing.arm(.{ .step = .write, .action = .{ .fail = error.NoSpace } });
+        defer engine.testing.disarm();
+        try testing.expect((try store.update(.global, "kept.md", saved, sample, t0)) == .failed);
+    }
+    {
+        engine.testing.arm(.{ .step = .delete, .action = .{ .fail = error.AccessDenied } });
+        defer engine.testing.disarm();
+        try testing.expect((try store.delete(.global, "kept.md", saved)) == .failed);
+    }
+    try testing.expectEqual(@as(usize, 3), records.count);
+    try records.expect(0, .@"memory.operation_failed", .@"error", .{ .operation = "save", .stage = "rename", .@"error" = "InUse", .origin = "environment" });
+    try records.expect(1, .@"memory.operation_failed", .@"error", .{ .operation = "update", .stage = "write", .@"error" = "NoSpace", .origin = "environment" });
+    try records.expect(2, .@"memory.operation_failed", .@"error", .{ .operation = "delete", .stage = "delete", .@"error" = "AccessDenied", .origin = "environment" });
 }
