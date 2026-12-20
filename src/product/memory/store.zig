@@ -264,11 +264,11 @@ pub const Store = struct {
     fn load(self: *Store, data_root: std.Io.Dir) !void {
         const root = try self.files.ensureDir(self.io, data_root, directory_name, null);
         root.close(self.io);
-        self.root = try self.files.openDir(self.io, data_root, directory_name, .{ .iterate = true }, null);
+        self.root = try self.files.openDir(self.io, data_root, directory_name, .{}, null);
         self.loadSettings();
         const global_dir = try self.openScopeDir(self.root.?, global_name, true, null);
         self.global = .{ .scope = .global, .dir = global_dir };
-        try self.loadScope(&self.global.?);
+        try self.loadScope(&self.global.?, self.root.?, global_name);
         const projects = self.files.openDir(self.io, self.root.?, projects_name, .{ .iterate = true }, null) catch |err| switch (err) {
             error.NotFound => return,
             else => return err,
@@ -278,21 +278,22 @@ pub const Store = struct {
         while (try it.next(self.io)) |entry| {
             if (entry.kind != .directory) continue;
             const key = format.ProjectKey.parse(entry.name) orelse continue;
-            const dir = try self.files.openDir(self.io, projects, entry.name, .{ .iterate = true }, null);
+            const dir = try self.files.openDir(self.io, projects, entry.name, .{}, null);
             try self.projects.ensureUnusedCapacity(self.allocator, 1);
             self.projects.appendAssumeCapacity(.{ .scope = .{ .project = key }, .dir = dir });
             const state = &self.projects.items[self.projects.items.len - 1];
             state.info = self.readInfo(dir);
-            try self.loadScope(state);
+            try self.loadScope(state, projects, entry.name);
         }
     }
 
+    /// The handle the store keeps on a directory cannot list it.
     fn openScopeDir(self: *Store, parent: std.Io.Dir, name: []const u8, create: bool, diagnostic: ?*fs.Diagnostic) !std.Io.Dir {
         if (create) {
             const created = try self.files.ensureDir(self.io, parent, name, diagnostic);
             created.close(self.io);
         }
-        return self.files.openDir(self.io, parent, name, .{ .iterate = true }, diagnostic);
+        return self.files.openDir(self.io, parent, name, .{}, diagnostic);
     }
 
     fn loadSettings(self: *Store) void {
@@ -341,9 +342,17 @@ pub const Store = struct {
         return buffer[0..count];
     }
 
-    fn loadScope(self: *Store, state: *ScopeState) !void {
+    /// Reads the files of the scope `name` in `parent`. They are listed
+    /// through a handle of their own, closed at once, never through the one
+    /// the store keeps: on Windows a directory listed through a handle that
+    /// stays open was seen to refuse, until that handle closed, every open
+    /// that adds an entry or deletes, so the flush after each write failed
+    /// with InUse (docs/filesystem.md §5).
+    fn loadScope(self: *Store, state: *ScopeState, parent: std.Io.Dir, name: []const u8) !void {
         _ = self.files.sweep(self.io, state.dir, prefix);
-        var it = state.dir.iterate();
+        const listing = try self.files.openDir(self.io, parent, name, .{ .iterate = true }, null);
+        defer listing.close(self.io);
+        var it = listing.iterate();
         while (try it.next(self.io)) |item| {
             if (item.kind != .file) continue;
             if (item.name.len == 0 or item.name[0] == '.') continue;
@@ -425,7 +434,7 @@ pub const Store = struct {
         var diagnostic: fs.Diagnostic = undefined;
         self.files.replace(self.io, state.dir, format.index_name, prefix, expected, &diagnostic) catch |err| {
             state.index_stale = true;
-            self.recordFailure(.index, err, diagnostic.step);
+            self.recordFailure(.index, err, diagnostic);
             return;
         };
         state.index_stale = false;
@@ -557,7 +566,7 @@ pub const Store = struct {
         defer self.allocator.free(bytes);
         var diagnostic: fs.Diagnostic = undefined;
         self.files.replace(self.io, root, format.settings_name, prefix, bytes, &diagnostic) catch |err| {
-            self.recordFailure(.settings, err, diagnostic.step);
+            self.recordFailure(.settings, err, diagnostic);
             return .failed;
         };
         self.enabled = enabled;
@@ -584,11 +593,12 @@ pub const Store = struct {
         self.files.create(self.io, state.dir, file, prefix, bytes, &diagnostic) catch |err| switch (err) {
             error.AlreadyExists => return .exists,
             error.OutcomeUnknown => {
+                self.recordFailure(.save, err, diagnostic);
                 try self.reread(state, file);
                 return .outcome_unknown;
             },
             else => {
-                self.recordFailure(.save, err, diagnostic.step);
+                self.recordFailure(.save, err, diagnostic);
                 return .failed;
             },
         };
@@ -619,12 +629,13 @@ pub const Store = struct {
         self.files.replace(self.io, state.dir, file, prefix, bytes, &diagnostic) catch |err| switch (err) {
             error.OutcomeUnknown => {
                 replacement.deinit();
+                self.recordFailure(.update, err, diagnostic);
                 try self.reread(state, file);
                 return .outcome_unknown;
             },
             else => {
                 replacement.deinit();
-                self.recordFailure(.update, err, diagnostic.step);
+                self.recordFailure(.update, err, diagnostic);
                 return .failed;
             },
         };
@@ -646,11 +657,12 @@ pub const Store = struct {
         self.files.remove(self.io, state.dir, file, &diagnostic) catch |err| switch (err) {
             error.NotFound => {},
             error.OutcomeUnknown => {
+                self.recordFailure(.delete, err, diagnostic);
                 try self.reread(state, file);
                 return .outcome_unknown;
             },
             else => {
-                self.recordFailure(.delete, err, diagnostic.step);
+                self.recordFailure(.delete, err, diagnostic);
                 return .failed;
             },
         };
@@ -723,12 +735,12 @@ pub const Store = struct {
         const root = self.root.?;
         var diagnostic: fs.Diagnostic = undefined;
         const parent = self.openScopeDir(root, projects_name, true, &diagnostic) catch |err| {
-            self.recordFailure(.scope, err, diagnostic.step);
+            self.recordFailure(.scope, err, diagnostic);
             return null;
         };
         defer parent.close(self.io);
         const dir = self.openScopeDir(parent, &project.key.text(), true, &diagnostic) catch |err| {
-            self.recordFailure(.scope, err, diagnostic.step);
+            self.recordFailure(.scope, err, diagnostic);
             return null;
         };
         self.projects.append(self.allocator, .{ .scope = .{ .project = project.key }, .dir = dir }) catch |err| {
@@ -748,7 +760,7 @@ pub const Store = struct {
         defer self.allocator.free(bytes);
         var diagnostic: fs.Diagnostic = undefined;
         self.files.replace(self.io, state.dir, format.scope_name, prefix, bytes, &diagnostic) catch |err| {
-            self.recordFailure(.scope, err, diagnostic.step);
+            self.recordFailure(.scope, err, diagnostic);
             return;
         };
         const owned_root = self.allocator.dupe(u8, root) catch return;
@@ -762,22 +774,25 @@ pub const Store = struct {
 
     const Operation = enum { save, update, delete, index, settings, scope };
 
-    /// `stage` is the step where the file call stopped.
-    fn recordFailure(self: *const Store, operation: Operation, err: fs.Error, stage: fs.Step) void {
+    /// A write the file layer failed: the step where it stopped, the error
+    /// it returned, and the step's own cause, which says why even when the
+    /// error is `OutcomeUnknown`.
+    fn recordFailure(self: *const Store, operation: Operation, err: fs.Error, diagnostic: fs.Diagnostic) void {
         const sink = self.log_sink orelse return;
         sink.record(.@"error", .@"memory.operation_failed", .{
             .operation = operation,
-            .stage = stage,
+            .stage = diagnostic.step,
             .@"error" = err,
-            .origin = failureOrigin(err),
+            .cause = diagnostic.cause,
+            .origin = failureOrigin(diagnostic.cause),
         });
     }
 };
 
-fn failureOrigin(err: fs.Error) log.Origin {
-    return switch (err) {
-        error.NoSpace, error.AccessDenied, error.Busy, error.InUse, error.CrossDevice, error.NotFound, error.WrongKind, error.Unsupported => .environment,
-        error.InvalidName, error.AlreadyExists, error.NotEmpty, error.HeldByThisProcess, error.Cancelled, error.Closed => .internal,
-        error.Failed, error.OutcomeUnknown => .unknown,
+fn failureOrigin(cause: fs.Cause) log.Origin {
+    return switch (cause) {
+        .no_space, .access_denied, .busy, .in_use, .cross_device, .not_found, .wrong_kind, .unsupported => .environment,
+        .invalid_name, .already_exists, .not_empty, .held_by_this_process, .cancelled, .closed => .internal,
+        .failed, .outcome_unknown => .unknown,
     };
 }
