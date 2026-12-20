@@ -57,8 +57,8 @@ test "HTTP fixed execution closes controls and consumes a real response" {
     var listener = try address.listen(std.testing.io, .{});
     defer listener.deinit(std.testing.io);
     var server: GetServer = .{ .listener = &listener };
-    const thread = try std.Thread.spawn(.{}, GetServer.run, .{&server});
-    defer thread.join();
+    var serving = try std.testing.io.concurrent(GetServer.run, .{&server});
+    defer serving.cancel(std.testing.io);
     const url = try std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{d}/fixture", .{listener.socket.address.getPort()});
     defer std.testing.allocator.free(url);
     var output: [8]u8 = undefined;
@@ -66,6 +66,8 @@ test "HTTP fixed execution closes controls and consumes a real response" {
     try std.testing.expect(result.outcome == .completed);
     const reply = try result.outcome.completed;
     try std.testing.expectEqual(@as(u16, 200), reply.status);
+    serving.await(std.testing.io);
+    try std.testing.expectEqual(@as(?anyerror, null), server.failure);
     try std.testing.expectEqualStrings("{}", output[0..reply.length]);
     try std.testing.expectEqual(contract.Send.may_have_been_sent, result.send);
     try expectDiagnosedOutcome(result);
@@ -275,15 +277,16 @@ test "HTTP races both same-family and dual-stack addresses with async quota zero
         var listener = try address.listen(std.testing.io, .{});
         defer listener.deinit(std.testing.io);
         var server: Server = .{ .listener = &listener, .mode = .complete };
-        const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+        var serving = try std.testing.io.concurrent(Server.run, .{&server});
+        defer serving.cancel(std.testing.io);
         const url = try std.fmt.allocPrint(std.testing.allocator, "http://fixture.test:{d}/post", .{listener.socket.address.getPort()});
         defer std.testing.allocator.free(url);
         var output: [8]u8 = undefined;
         const result = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .boot }) } }, fetch, .{ url, "body", &output });
-        thread.join();
-        try std.testing.expectEqual(@as(?anyerror, null), server.failure);
         try std.testing.expect(result.outcome == .completed);
         try std.testing.expectEqual(@as(u16, 200), (try result.outcome.completed).status);
+        serving.await(std.testing.io);
+        try std.testing.expectEqual(@as(?anyerror, null), server.failure);
         try std.testing.expectEqual(@as(usize, 1), server.requests);
         try std.testing.expectEqual(@as(usize, if (mode == .two_stalled) 3 else 2), Faults.attempts.load(.acquire));
         try std.testing.expectEqual(@as(usize, 0), Faults.active.load(.acquire));
@@ -306,14 +309,17 @@ test "HTTP cancellation closes send admission before a late connection returns" 
     var listener = try address.listen(std.testing.io, .{});
     defer listener.deinit(std.testing.io);
     var server: Server = .{ .listener = &listener, .mode = .no_http };
-    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    var serving = try std.testing.io.concurrent(Server.run, .{&server});
+    defer serving.cancel(std.testing.io);
     const url = try std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{d}/post", .{listener.socket.address.getPort()});
     defer std.testing.allocator.free(url);
     var output: [8]u8 = undefined;
     const result = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = backstop(io) } }, fetch, .{ url, "body", &output });
-    thread.join();
-    try std.testing.expectEqual(@as(?anyerror, null), server.failure);
+    // The deadline arrives only after the connection was made, so the peer
+    // has it and sees it end.
     try std.testing.expectEqual(@as(@TypeOf(result.outcome), .{ .failed = error.DeadlineExceeded }), result.outcome);
+    serving.await(std.testing.io);
+    try std.testing.expectEqual(@as(?anyerror, null), server.failure);
     try std.testing.expectEqual(contract.Send.not_sent, result.send);
     try expectDiagnosedOutcome(result);
     // The deadline fell while a connection was being established.
@@ -428,16 +434,17 @@ test "HTTP slow TLS rejection on the only address stays a TLS failure" {
     var listener = try address.listen(std.testing.io, .{});
     defer listener.deinit(std.testing.io);
     var server: TlsReject = .{ .listener = &listener, .delay = .fromMilliseconds(3500) };
-    const thread = try std.Thread.spawn(.{}, TlsReject.run, .{&server});
+    var serving = try std.testing.io.concurrent(TlsReject.run, .{&server});
+    defer serving.cancel(std.testing.io);
     const url = try std.fmt.allocPrint(std.testing.allocator, "https://127.0.0.1:{d}/post", .{listener.socket.address.getPort()});
     defer std.testing.allocator.free(url);
     var output: [8]u8 = undefined;
     const started: Io.Clock.Timestamp = .now(engine.io, .awake);
     const result = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(6), .clock = .awake }) } }, fetch, .{ url, "body", &output });
     const elapsed = started.untilNow(engine.io).raw.toMilliseconds();
-    thread.join();
-    try std.testing.expectEqual(@as(?anyerror, null), server.failure);
     try std.testing.expectError(error.TlsFailed, result.outcome.completed);
+    serving.await(std.testing.io);
+    try std.testing.expectEqual(@as(?anyerror, null), server.failure);
     try std.testing.expectEqual(contract.Send.not_sent, result.send);
     try std.testing.expect(elapsed >= 3500);
 }
@@ -517,7 +524,8 @@ test "HTTP starts later addresses 250 ms apart and caps only attempts with addre
     var listener = try address.listen(std.testing.io, .{});
     defer listener.deinit(std.testing.io);
     var server: Server = .{ .listener = &listener, .mode = .complete };
-    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    var serving = try std.testing.io.concurrent(Server.run, .{&server});
+    defer serving.cancel(std.testing.io);
     const url = try std.fmt.allocPrint(std.testing.allocator, "http://fixture.test:{d}/post", .{listener.socket.address.getPort()});
     defer std.testing.allocator.free(url);
     var output: [8]u8 = undefined;
@@ -528,9 +536,9 @@ test "HTTP starts later addresses 250 ms apart and caps only attempts with addre
     const called: Io.Clock.Timestamp = .now(io, .awake);
     // 6 s over three addresses: the first attempt is capped at max(2 s, 6 s / 3).
     const result = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = called.addDuration(.{ .raw = .fromSeconds(6), .clock = .awake }) } }, fetch, .{ url, "body", &output });
-    thread.join();
-    try std.testing.expectEqual(@as(?anyerror, null), server.failure);
     try std.testing.expectEqual(@as(u16, 200), (try result.outcome.completed).status);
+    serving.await(std.testing.io);
+    try std.testing.expectEqual(@as(?anyerror, null), server.failure);
     try std.testing.expectEqual(@as(usize, 3), Faults.attempts.load(.acquire));
     // `ConnectRace.reserve` starts the next address no earlier than 250 ms
     // after the previous reservation, the first no earlier than the call, and a
@@ -623,15 +631,16 @@ test "HTTP lost POST response is never replayed and retains may-sent evidence" {
     var listener = try address.listen(std.testing.io, .{});
     defer listener.deinit(std.testing.io);
     var server: Server = .{ .listener = &listener, .mode = .lost };
-    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    var serving = try std.testing.io.concurrent(Server.run, .{&server});
+    defer serving.cancel(std.testing.io);
     const url = try std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{d}/post", .{listener.socket.address.getPort()});
     defer std.testing.allocator.free(url);
     var output: [8]u8 = undefined;
     const result = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(3), .clock = .boot }) } }, fetch, .{ url, "body", &output });
-    thread.join();
+    try std.testing.expectError(error.ReadFailed, result.outcome.completed);
+    serving.await(std.testing.io);
     try std.testing.expectEqual(@as(?anyerror, null), server.failure);
     try std.testing.expectEqual(@as(usize, 1), server.requests);
-    try std.testing.expectError(error.ReadFailed, result.outcome.completed);
     try std.testing.expectEqual(contract.Send.may_have_been_sent, result.send);
     // A failure the called function returned is diagnosed like a selected one.
     try expectDiagnosedOutcome(result);
@@ -737,7 +746,7 @@ const Pool = struct {
     served_by: [64]usize = @splat(0),
     closed: [16]std.atomic.Value(bool) = @splat(.init(false)),
     failure: ?anyerror = null,
-    acceptor: ?std.Thread = null,
+    acceptor: ?Io.Future(void) = null,
 
     const Action = enum {
         respond,
@@ -778,13 +787,15 @@ const Pool = struct {
         errdefer std.testing.allocator.destroy(self);
         const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         self.* = .{ .listener = try address.listen(std.testing.io, .{}), .options = options };
-        self.acceptor = try std.Thread.spawn(.{}, acceptAll, .{self});
+        self.acceptor = try std.testing.io.concurrent(acceptAll, .{self});
         return self;
     }
 
-    /// The engine must have closed every pooled connection (deinit) first.
+    /// The engine must have closed every pooled connection (deinit) first, so
+    /// every accepted connection has ended. An acceptor still waiting for a
+    /// connection the engine never made is cancelled, not waited for.
     fn destroy(self: *Pool) void {
-        if (self.acceptor) |thread| thread.join();
+        if (self.acceptor) |*acceptor| acceptor.cancel(std.testing.io);
         self.listener.deinit(std.testing.io);
         std.testing.allocator.destroy(self);
     }
@@ -1034,11 +1045,12 @@ test "HTTP refreshes the TLS clock on every new connection and rescans roots whe
             slot.ca_scanned = value.subDuration(.{ .raw = .fromSeconds(301), .clock = value.clock });
         };
         var server: TlsReject = .{ .listener = &listener, .delay = .fromNanoseconds(0) };
-        const thread = try std.Thread.spawn(.{}, TlsReject.run, .{&server});
+        var serving = try std.testing.io.concurrent(TlsReject.run, .{&server});
+        defer serving.cancel(std.testing.io);
         var output: [8]u8 = undefined;
         const result = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(5), .clock = .awake }) } }, fetch, .{ url, "body", &output });
-        thread.join();
         try std.testing.expectError(error.TlsFailed, result.outcome.completed);
+        serving.await(std.testing.io);
         // A refused handshake leaves no idle connection: slot 0 is chosen again.
         scanned[round] = engine.slots[0].ca_scanned;
         clocks[round] = engine.slots[0].client.now.?;
@@ -1096,11 +1108,12 @@ test "HTTP refused connection and malformed response each emit one failure" {
     defer answer.listener.deinit(std.testing.io);
     var buffer: [96]u8 = undefined;
     const url = try std.fmt.bufPrint(&buffer, "http://127.0.0.1:{d}/private-log-sentinel", .{answer.listener.socket.address.getPort()});
-    const thread = try std.Thread.spawn(.{}, OneAnswer.run, .{&answer});
+    var serving = try std.testing.io.concurrent(OneAnswer.run, .{&answer});
+    defer serving.cancel(std.testing.io);
     const malformed = runMethod(&engine, url, .GET);
-    thread.join();
-    try std.testing.expectEqual(@as(?anyerror, null), answer.failure);
     try std.testing.expectError(error.InvalidResponse, malformed.outcome.completed);
+    serving.await(std.testing.io);
+    try std.testing.expectEqual(@as(?anyerror, null), answer.failure);
     try expectFailureRecord(&records, malformed, .mcp, .head, .invalid_response, .external_service);
 }
 
@@ -1806,7 +1819,8 @@ test "HTTP hands each piece of a streamed body to its sink when it arrives, howe
     const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var pieces: Pieces = .{ .listener = try address.listen(std.testing.io, .{}) };
     defer pieces.listener.deinit(std.testing.io);
-    const thread = try std.Thread.spawn(.{}, Pieces.run, .{&pieces});
+    var serving = try std.testing.io.concurrent(Pieces.run, .{&pieces});
+    defer serving.cancel(std.testing.io);
     var engine: http.Engine = undefined;
     engine.init(std.testing.allocator, std.testing.io);
     defer engine.deinit();
@@ -1815,9 +1829,9 @@ test "HTTP hands each piece of a streamed body to its sink when it arrives, howe
     var buffer: [4096]u8 = undefined;
     var sink: CountingSink = .init(&buffer, std.math.maxInt(usize));
     const result = runStreamed(&engine, url, &sink, null);
-    thread.join();
-    try std.testing.expectEqual(@as(?anyerror, null), pieces.failure);
     try std.testing.expectEqual(@as(u16, 200), try result.outcome.completed);
+    serving.await(std.testing.io);
+    try std.testing.expectEqual(@as(?anyerror, null), pieces.failure);
     try std.testing.expectEqual(@as(usize, 9), sink.total);
     try std.testing.expect(sink.drains >= 3);
 }
@@ -1859,13 +1873,15 @@ const OneAnswer = struct {
         const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var answer: OneAnswer = .{ .listener = try address.listen(std.testing.io, .{}), .head = head, .pieces = pieces };
         defer answer.listener.deinit(std.testing.io);
-        const thread = try std.Thread.spawn(.{}, OneAnswer.run, .{&answer});
+        var serving = try std.testing.io.concurrent(OneAnswer.run, .{&answer});
+        defer serving.cancel(std.testing.io);
         var engine: http.Engine = undefined;
         engine.init(std.testing.allocator, std.testing.io);
         defer engine.deinit();
         var url_buffer: [64]u8 = undefined;
         const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/", .{answer.listener.socket.address.getPort()});
         var answered: Answered = undefined;
+        var phase: ?contract.Phase = null;
         if (whole) {
             var output: [256]u8 = undefined;
             const read = engine.run(laneControl(&engine, false), fetch, .{ url, null, &output });
@@ -1874,6 +1890,7 @@ const OneAnswer = struct {
                 .failed => |err| err,
             };
             answered = if (reply) |value| .{ .failure = null, .cause = null, .length = value.length } else |err| .{ .failure = err, .cause = read.diagnostic.?.cause, .length = 0 };
+            if (read.diagnostic) |diagnostic| phase = diagnostic.phase;
         } else {
             var buffer: [64]u8 = undefined;
             var sink: CountingSink = .init(&buffer, std.math.maxInt(usize));
@@ -1883,8 +1900,15 @@ const OneAnswer = struct {
                 .failed => |err| err,
             };
             answered = if (status) |_| .{ .failure = null, .cause = null, .length = sink.total } else |err| .{ .failure = err, .cause = read.diagnostic.?.cause, .length = sink.total };
+            if (read.diagnostic) |diagnostic| phase = diagnostic.phase;
         }
-        thread.join();
+        // A call that failed before its request went out never reached the
+        // peer, which would wait for it forever; leaving cancels that wait.
+        if (phase) |value| switch (value) {
+            .admission, .resolve, .connect, .tls => return error.PeerNotReached,
+            .send, .head, .body, .complete => {},
+        };
+        serving.await(std.testing.io);
         try std.testing.expectEqual(@as(?anyerror, null), answer.failure);
         return answered;
     }
