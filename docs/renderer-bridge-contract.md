@@ -332,17 +332,11 @@ Scheduled Task projection 每项另带 `admission`，精确取 `runnable | waiti
 
 ## Memory commands
 
-设置页的记忆分区只用五条 Host 命令，记忆不进入 Snapshot。范围在请求里写成 `scope = global | project` 加 `projectKey`：`global` 时为 null，`project` 时是 32 位小写十六进制项目键；其他组合按无效 payload 拒绝。`file` 是范围里的文件名，`version` 是 16 位小写十六进制。存储的格式与规则见 [Product 架构](product-architecture.md#48-记忆存储)。
+设置页的记忆分区只用两条 Host 命令，都只关于总开关；记忆本身不经 Bridge 读写，也不进入 Snapshot。查看、修改和删除记忆由模型在 Task 里用 `ManageMemory` 完成。存储的格式与规则见 [Product 架构](product-architecture.md#48-记忆存储)。
 
-- `metawork.memory.read` 的 payload 是 `{}`。存储不可用时结果精确为 `{ state: "unavailable" }`；否则精确为 `{ state: "ready", enabled, settings, limits, scopes }`：
-  - `settings = saved | default | unreadable`，后两者表示用的是产品默认；`limits` 精确为 `{ descriptionBytes, textBytes }`；
-  - `scopes` 第一项是全局范围，之后按名称排列项目范围；每项精确为 `{ scope, projectKey, projectRemoved, name, root, entries }`，`name` 与 `root` 来自 `scope.json`，读不出时都为 null，全局范围恒为 null；`projectRemoved` 表示用户已没有键相同的项目入口，全局范围恒为 false；
-  - `entries` 每项都有 `{ file, version, state }`：`state = ready` 另带 `id`、`type`、`description`、`updated`；`contains_credential` 不带别的字段；`unreadable` 另带 `reason = invalid_name | invalid_format | too_large | read_failed`。列表从不带正文。
-- `metawork.memory.view` 的 payload 精确为 `{ scope, projectKey, file }`。结果的 `outcome = ready | unreadable | missing | contains_credential | unavailable`：`ready` 另带 `version`、`type`、`description`、`text`、`updated`，`unreadable` 另带 `reason`。
-- `metawork.memory.update` 的 payload 精确为 `{ scope, projectKey, file, expectedVersion, type, description, text }`，因 JSON 转义放宽到 64 KiB，Host 再按解码后的 UTF-8 字节复核上限。结果的 `outcome = saved | conflict | invalid | missing | not_editable | contains_credential | unavailable | failed | outcome_unknown`：`saved` 与 `conflict` 另带 `version`（新版本或当前版本），`invalid` 另带 `field`。冲突时不写入，Renderer 不自动重放。
-- `metawork.memory.delete` 的 payload 精确为 `{ scope, projectKey, file, expectedVersion }`。结果的 `outcome = deleted | conflict | missing | unavailable | failed | outcome_unknown`，`conflict` 另带当前 `version`。读不出和含凭据的文件也用它删除。
+- `metawork.memory.read` 的 payload 是 `{}`。存储不可用时结果精确为 `{ state: "unavailable" }`；否则精确为 `{ state: "ready", enabled }`，`enabled` 是现在生效的开关（设置读不出或没有时为产品默认）。
 - `metawork.memory.setEnabled` 的 payload 精确为 `{ enabled }`，结果精确为 `{ outcome }`，`outcome = saved | unavailable | failed`。
-- 五条命令都不发布 Snapshot revision；Renderer 在每次改动后重新读取列表。
+- 两条命令都不发布 Snapshot revision；Renderer 在每次切换后重新读取。
 
 ## 文件与成果
 

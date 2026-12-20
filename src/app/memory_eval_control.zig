@@ -1,10 +1,11 @@
 //! The memory evaluation's hold on Product Control (docs/plans/memory-v1.md
 //! §10.2). The evaluation (tests/memory_eval.zig) runs on a worker thread
 //! and asks through `driver()`; the thread that owns Product Control calls
-//! `serve` on each pass and answers. It reads only what the Renderer reads
-//! -- the Task snapshot, a Run's Tool pages, and Settings' memory listing --
-//! and acts only as a person could: create and delete Tasks, send a
-//! message, refuse an approval, Stop a Run, delete notes and switch memory.
+//! `serve` on each pass and answers. In a Task it reads only what the
+//! Renderer reads -- the Task snapshot and a Run's Tool pages -- and acts
+//! only as a person could: create and delete Tasks, send a message, refuse
+//! an approval, Stop a Run and switch memory. To judge a scenario and clear
+//! the way for the next, it reads every note in the store and deletes them.
 //!
 //! A Run is watched on each pass: every approval it asks for is refused,
 //! and it is stopped once it starts more Tool calls than the evaluation
@@ -255,7 +256,7 @@ pub const Side = struct {
         }
     }
 
-    /// Every note there is, as Settings reads it, its text included.
+    /// Every note there is, its text included.
     fn readNotes(self: *Side, arena: std.mem.Allocator) ![]const evaluation.Note {
         const listing = (try self.control.readMemory(arena)) orelse return error.MemoryUnavailable;
         var out: std.ArrayList(evaluation.Note) = .empty;

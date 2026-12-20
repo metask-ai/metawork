@@ -43,9 +43,8 @@ const vite = await createServer({
 const { decodeMemoryToolPresentation } = await vite.ssrLoadModule(
   "/src/contracts/memory-tool.ts",
 );
-const { MemoryToolDetails, memoryToolSummary } = await vite.ssrLoadModule(
-  "/src/components/MemoryToolCards.tsx",
-);
+const { MemoryToolDetails, memoryToolHasDetails, memoryToolSummary } =
+  await vite.ssrLoadModule("/src/components/MemoryToolCards.tsx");
 const { decodeAppSnapshot } = await vite.ssrLoadModule(
   "/src/contracts/decode-contracts.ts",
 );
@@ -56,6 +55,20 @@ test.after(async () => vite.close());
 test.afterEach(() => cleanup());
 
 const t = (id, values) => translate("en-US", id, values);
+const zh = (id, values) => translate("zh-CN", id, values);
+
+function details(card) {
+  render(
+    createElement(
+      I18nContext.Provider,
+      { value: { locale: "en-US", setLocale() {}, t } },
+      createElement("main", null, [
+        createElement("h1", { key: "h" }, "Tool"),
+        createElement(MemoryToolDetails, { key: "d", presentation: card }),
+      ]),
+    ),
+  );
+}
 
 function presentation(action, result) {
   return decodeMemoryToolPresentation(
@@ -82,13 +95,47 @@ const listedNote = {
   version: "0123456789abcdef",
 };
 
-test("a write's card names what the store wrote and where", () => {
+test("a write's card is one line: what the store wrote, and where", () => {
   const card = presentation("save", saved);
   assert.equal(card.result.status, "saved");
   assert.equal(card.result.note.text, saved.text);
   assert.equal(
     memoryToolSummary(card, t),
-    "Remembered: Client list is on sheet two · Project: Annual report",
+    "Remembered: Client list is on sheet two (project: Annual report)",
+  );
+  assert.equal(
+    memoryToolSummary(card, zh),
+    "已记住：Client list is on sheet two（项目：Annual report）",
+  );
+  const weekly = presentation("save", {
+    saved: "weekly-report",
+    scope: "global",
+    version: "0123456789abcdef",
+    type: "feedback",
+    description: "周报发给张三",
+    text: "每周五把周报发给张三。",
+  });
+  assert.equal(memoryToolSummary(weekly, zh), "已记住：周报发给张三（全局）");
+  const updated = presentation("update", {
+    updated: "tone",
+    scope: "global",
+    version: "fedcba9876543210",
+    type: "feedback",
+    description: "Answer in short paragraphs",
+    text: "Short paragraphs, conclusions first.",
+    previous: {
+      type: "feedback",
+      description: "Answer briefly",
+      text: "Keep answers short.",
+    },
+  });
+  assert.equal(
+    memoryToolSummary(updated, t),
+    "Updated memory: Answer in short paragraphs (global)",
+  );
+  assert.equal(
+    memoryToolSummary(updated, zh),
+    "已更新记忆：Answer in short paragraphs（全局）",
   );
   const deleted = presentation("delete", {
     deleted: "tone",
@@ -99,7 +146,11 @@ test("a write's card names what the store wrote and where", () => {
   });
   assert.equal(
     memoryToolSummary(deleted, t),
-    "Deleted memory: Answer briefly · Global",
+    "Deleted memory: Answer briefly (global)",
+  );
+  assert.equal(
+    memoryToolSummary(deleted, zh),
+    "已删除记忆：Answer briefly（全局）",
   );
   assert.equal(
     memoryToolSummary(
@@ -124,7 +175,7 @@ test("a write's card names what the store wrote and where", () => {
   );
 });
 
-test("an update's card shows the note before and after, and opens Settings", async () => {
+test("a write's card opens to the note's text and the hint, with nothing to press", async () => {
   const card = presentation("update", {
     updated: "tone",
     scope: "global",
@@ -138,53 +189,47 @@ test("an update's card shows the note before and after, and opens Settings", asy
       text: "Keep answers short.",
     },
   });
-  let opened = 0;
-  render(
-    createElement(
-      I18nContext.Provider,
-      { value: { locale: "en-US", setLocale() {}, t } },
-      createElement(MemoryToolDetails, {
-        presentation: card,
-        onOpenSettings: () => {
-          opened += 1;
-        },
-      }),
-    ),
-  );
-  const open = await screen.findByRole("button", { name: "View in Settings" });
-  await screen.findByText("Before");
-  await screen.findByText("After");
-  await screen.findByText("Keep answers short.");
+  assert.equal(memoryToolHasDetails(card), true);
+  details(card);
   await screen.findByText("Short paragraphs, conclusions first.");
-  fireEvent.click(open);
-  assert.equal(opened, 1);
+  await screen.findByText(
+    "You can turn off memory in Settings. To review or change a memory, just tell MetaWork.",
+  );
+  assert.equal(screen.queryAllByRole("button").length, 0);
+  assert.ok(
+    screen.queryByText("Keep answers short.") === null,
+    "the card shows the note as it now stands",
+  );
+  assert.equal(
+    zh("memory.tool.hint"),
+    "可以在设置里关闭记忆；想查看或修改，直接告诉 MetaWork。",
+  );
 });
 
-test("a card that is not a write shows no detail", async () => {
+test("a card that is not a write, or a delete it may not show, does not open", async () => {
   const card = presentation("view", {
     scope: "global",
     ...listedNote,
     text: "Keep answers short.",
   });
   assert.equal(memoryToolSummary(card, t), "Read memory: Answer briefly");
-  render(
-    createElement(
-      I18nContext.Provider,
-      { value: { locale: "en-US", setLocale() {}, t } },
-      createElement("main", null, [
-        createElement("h1", { key: "h" }, "Tool"),
-        createElement(MemoryToolDetails, {
-          key: "d",
-          presentation: card,
-          onOpenSettings() {},
-        }),
-      ]),
-    ),
+  assert.equal(memoryToolHasDetails(card), false);
+  // A file whose content may not be shown is deleted without it: the line
+  // names it by its id.
+  const removed = presentation("delete", {
+    deleted: "tainted",
+    scope: "global",
+  });
+  assert.equal(
+    memoryToolSummary(removed, t),
+    "Deleted memory: tainted (global)",
   );
+  assert.equal(memoryToolHasDetails(removed), false);
+  details(removed);
   await screen.findByRole("heading", { name: "Tool" });
   assert.ok(
-    screen.queryByRole("button", { name: "View in Settings" }) === null,
-    "a read has nothing to open",
+    screen.queryByText(/turn off memory in Settings/u) === null,
+    "nothing to open",
   );
 });
 

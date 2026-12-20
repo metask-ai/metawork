@@ -3822,8 +3822,16 @@ pub const Runtime = struct {
         }, self.log_sink);
     }
 
-    /// Every scope and its files, for Settings. Null before the store is
-    /// open. Points into `arena`.
+    /// Whether memory is on, for Settings' switch. Null while the store is
+    /// not open.
+    pub fn memoryEnabled(self: *const Runtime) ?bool {
+        const store = if (self.memory_store) |*value| value else return null;
+        if (!store.available()) return null;
+        return store.enabled;
+    }
+
+    /// Every scope and its files, for the memory evaluation. Null before the
+    /// store is open. Points into `arena`.
     pub fn readMemory(self: *Runtime, arena: std.mem.Allocator) std.mem.Allocator.Error!?memory.store.Listing {
         const store = if (self.memory_store) |*value| value else return null;
         if (!store.available()) return null;
@@ -3835,34 +3843,9 @@ pub const Runtime = struct {
         return memory_requests.prepare(self, task_id);
     }
 
-    /// The keys of the projects the user still has entries for: a project
-    /// scope with any other key belongs to a removed entry. Points into
-    /// `arena`.
-    pub fn memoryProjectKeys(self: *const Runtime, arena: std.mem.Allocator) std.mem.Allocator.Error![]memory.format.ProjectKey {
-        var keys: std.ArrayList(memory.format.ProjectKey) = .empty;
-        for (0..self.workspace.slotCount()) |index| {
-            const facts = self.workspace.factsAt(index) orelse continue;
-            if (!facts.projectAvailable()) continue;
-            try keys.append(arena, memory.format.ProjectKey.of(facts.canonical_root));
-        }
-        return keys.items;
-    }
-
     pub fn viewMemory(self: *Runtime, arena: std.mem.Allocator, scope: memory.Scope, file: []const u8) std.mem.Allocator.Error!memory.store.View {
         const store = if (self.memory_store) |*value| value else return .unavailable;
         return store.view(arena, scope, file);
-    }
-
-    /// The user's edit of a note in Settings.
-    pub fn updateMemory(
-        self: *Runtime,
-        scope: memory.Scope,
-        file: []const u8,
-        expected: memory.format.Version,
-        fields: memory.format.Fields,
-    ) std.mem.Allocator.Error!memory.store.UpdateOutcome {
-        const store = if (self.memory_store) |*value| value else return .unavailable;
-        return store.update(scope, file, expected, fields, self.memoryNow());
     }
 
     pub fn deleteMemory(self: *Runtime, scope: memory.Scope, file: []const u8, expected: memory.format.Version) std.mem.Allocator.Error!memory.store.DeleteOutcome {

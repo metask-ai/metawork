@@ -12,7 +12,6 @@ const native_sdk = @import("native_sdk");
 const account_contract = @import("metawork_account_contract");
 const models_contract = @import("metawork_product_models_contract");
 const product_control = @import("metawork_product_control");
-const memory = product_control.memory;
 const mcp_configuration = @import("metawork_product_mcp").contract;
 const skill_management = @import("metawork_product_skill").management;
 const skill_runtime = @import("metawork_product_skill").runtime;
@@ -673,9 +672,6 @@ pub const Dispatcher = struct {
             .{ .name = commands.read_global_instructions, .function = readGlobalInstructions },
             .{ .name = commands.save_global_instructions, .function = saveGlobalInstructions },
             .{ .name = commands.read_memory, .function = readMemory },
-            .{ .name = commands.view_memory, .function = viewMemory },
-            .{ .name = commands.update_memory, .function = updateMemory },
-            .{ .name = commands.delete_memory, .function = deleteMemory },
             .{ .name = commands.set_memory_enabled, .function = setMemoryEnabled },
             .{ .name = commands.read_skill_scope, .function = readSkillScope },
             .{ .name = commands.refresh_workspace_skill_catalog, .function = refreshWorkspaceSkillCatalog },
@@ -4551,10 +4547,8 @@ pub const Dispatcher = struct {
         return writer.buffered();
     }
 
-    /// Every memory scope and its files, for Settings. A note's text never
-    /// crosses here: Settings asks for one note at a time (`viewMemory`).
-    /// Notes that hold a credential the Host knows, or one by its shape,
-    /// cross only as such, without their description.
+    /// Whether memory is on, for Settings' switch. No note crosses here:
+    /// the person reviews and changes notes by telling MetaWork in a Task.
     fn readMemory(
         context: *anyopaque,
         invocation: native_sdk.bridge.Invocation,
@@ -4567,81 +4561,8 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.MemoryRead, invocation.request.payload);
         parsed.deinit();
         const control = try self.requireProductControl();
-        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena_state.deinit();
         var writer = std.Io.Writer.fixed(output);
-        const arena = arena_state.allocator();
-        try writeMemoryListing(&writer, try control.readMemory(arena), try control.memoryProjectKeys(arena));
-        return writer.buffered();
-    }
-
-    fn viewMemory(
-        context: *anyopaque,
-        invocation: native_sdk.bridge.Invocation,
-        output: []u8,
-    ) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        var callback = try self.callbacks.enter();
-        defer callback.deinit();
-        try self.requireWindow(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(handlers.MemoryView, invocation.request.payload);
-        defer parsed.deinit();
-        const scope = try memoryScope(parsed.value.scope, parsed.value.projectKey);
-        const control = try self.requireProductControl();
-        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena_state.deinit();
-        var writer = std.Io.Writer.fixed(output);
-        try writeMemoryView(&writer, try control.viewMemory(arena_state.allocator(), scope, parsed.value.file));
-        return writer.buffered();
-    }
-
-    fn updateMemory(
-        context: *anyopaque,
-        invocation: native_sdk.bridge.Invocation,
-        output: []u8,
-    ) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        var callback = try self.callbacks.enter();
-        defer callback.deinit();
-        try self.requireWindow(invocation.source.window_id);
-        var parsed = try handlers.parsePayloadWithLimit(
-            handlers.MemoryUpdate,
-            invocation.request.payload,
-            handlers.max_memory_update_payload_bytes,
-        );
-        defer parsed.deinit();
-        const value = parsed.value;
-        const scope = try memoryScope(value.scope, value.projectKey);
-        const expected = memory.format.Version.parse(value.expectedVersion) orelse return error.InvalidBridgePayload;
-        const note_type = memory.format.Type.parse(value.type) orelse return error.InvalidBridgePayload;
-        const control = try self.requireProductControl();
-        const outcome = try control.updateMemory(scope, value.file, expected, .{
-            .type = note_type,
-            .description = value.description,
-            .text = value.text,
-        });
-        var writer = std.Io.Writer.fixed(output);
-        try writeMemoryUpdate(&writer, outcome);
-        return writer.buffered();
-    }
-
-    fn deleteMemory(
-        context: *anyopaque,
-        invocation: native_sdk.bridge.Invocation,
-        output: []u8,
-    ) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        var callback = try self.callbacks.enter();
-        defer callback.deinit();
-        try self.requireWindow(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(handlers.MemoryDelete, invocation.request.payload);
-        defer parsed.deinit();
-        const value = parsed.value;
-        const scope = try memoryScope(value.scope, value.projectKey);
-        const expected = memory.format.Version.parse(value.expectedVersion) orelse return error.InvalidBridgePayload;
-        const control = try self.requireProductControl();
-        var writer = std.Io.Writer.fixed(output);
-        try writeMemoryDelete(&writer, try control.deleteMemory(scope, value.file, expected));
+        try writeMemorySwitch(&writer, control.memoryEnabled());
         return writer.buffered();
     }
 
@@ -4661,17 +4582,6 @@ pub const Dispatcher = struct {
         var writer = std.Io.Writer.fixed(output);
         try writer.print("{{\"outcome\":\"{s}\"}}", .{@tagName(outcome)});
         return writer.buffered();
-    }
-
-    fn memoryScope(scope: []const u8, project_key: ?[]const u8) !memory.Scope {
-        if (std.mem.eql(u8, scope, "global")) {
-            if (project_key != null) return error.InvalidBridgePayload;
-            return .global;
-        }
-        if (!std.mem.eql(u8, scope, "project")) return error.InvalidBridgePayload;
-        const key = memory.format.ProjectKey.parse(project_key orelse return error.InvalidBridgePayload) orelse
-            return error.InvalidBridgePayload;
-        return .{ .project = key };
     }
 
     fn parseAutomaticWorkspaceRootMutation(payload: []const u8) !u64 {
@@ -12652,141 +12562,21 @@ test "add debt stock exceeds a message and saturation preserves existing associa
     for (dispatcher.add_debt, 0..) |slot, index| try std.testing.expectEqual(@as(?u64, index + 1), slot.?.attachment_id);
 }
 
-/// The memory listing Settings reads: every scope and its files, never a
-/// note's text. `null` is a store that is not open.
-/// `projects`: the keys of the project entries the user still has; any
-/// other project scope is shown as removed.
-fn writeMemoryListing(writer: *std.Io.Writer, maybe_listing: ?memory.store.Listing, projects: []const memory.format.ProjectKey) std.Io.Writer.Error!void {
-    const listing = maybe_listing orelse return writer.writeAll("{\"state\":\"unavailable\"}");
-    try writer.print("{{\"state\":\"ready\",\"enabled\":{},\"settings\":\"{s}\",\"limits\":{{\"descriptionBytes\":{d},\"textBytes\":{d}}},\"scopes\":[", .{
-        listing.enabled,
-        @tagName(listing.settings),
-        memory.format.max_description_bytes,
-        memory.format.max_text_bytes,
-    });
-    for (listing.scopes, 0..) |scope, scope_index| {
-        if (scope_index != 0) try writer.writeByte(',');
-        switch (scope.scope) {
-            .global => try writer.writeAll("{\"scope\":\"global\",\"projectKey\":null,\"projectRemoved\":false"),
-            .project => |key| {
-                const present = for (projects) |entry| {
-                    if (entry.eql(key)) break true;
-                } else false;
-                try writer.print("{{\"scope\":\"project\",\"projectKey\":\"{s}\",\"projectRemoved\":{}", .{ &key.text(), !present });
-            },
-        }
-        try writer.writeAll(",\"name\":");
-        try std.json.Stringify.value(scope.name, .{}, writer);
-        try writer.writeAll(",\"root\":");
-        try std.json.Stringify.value(scope.root, .{}, writer);
-        try writer.writeAll(",\"entries\":[");
-        for (scope.entries, 0..) |entry, entry_index| {
-            if (entry_index != 0) try writer.writeByte(',');
-            try writer.writeAll("{\"file\":");
-            try std.json.Stringify.value(entry.file, .{}, writer);
-            try writer.print(",\"version\":\"{s}\"", .{&entry.version.text()});
-            switch (entry.state) {
-                .ready => |note| {
-                    try writer.writeAll(",\"state\":\"ready\",\"id\":");
-                    try std.json.Stringify.value(note.id, .{}, writer);
-                    try writer.print(",\"type\":\"{s}\",\"description\":", .{@tagName(note.type)});
-                    try std.json.Stringify.value(note.description, .{}, writer);
-                    try writer.print(",\"updated\":\"{s}\"}}", .{&note.updated.text()});
-                },
-                .contains_credential => try writer.writeAll(",\"state\":\"contains_credential\"}"),
-                .unreadable => |reason| try writer.print(",\"state\":\"unreadable\",\"reason\":\"{s}\"}}", .{@tagName(reason)}),
-            }
-        }
-        try writer.writeAll("]}");
-    }
-    try writer.writeAll("]}");
+/// Settings' memory switch: `null` is a store that is not open.
+fn writeMemorySwitch(writer: *std.Io.Writer, enabled: ?bool) std.Io.Writer.Error!void {
+    const value = enabled orelse return writer.writeAll("{\"state\":\"unavailable\"}");
+    try writer.print("{{\"state\":\"ready\",\"enabled\":{}}}", .{value});
 }
 
-fn writeMemoryView(writer: *std.Io.Writer, view: memory.store.View) std.Io.Writer.Error!void {
-    switch (view) {
-        .ready => |shown| {
-            try writer.print("{{\"outcome\":\"ready\",\"version\":\"{s}\",\"type\":\"{s}\",\"description\":", .{
-                &shown.version.text(),
-                @tagName(shown.note.fields.type),
-            });
-            try std.json.Stringify.value(shown.note.fields.description, .{}, writer);
-            try writer.writeAll(",\"text\":");
-            try std.json.Stringify.value(shown.note.fields.text, .{}, writer);
-            try writer.print(",\"updated\":\"{s}\"}}", .{&shown.note.updated.text()});
-        },
-        .unreadable => |reason| try writer.print("{{\"outcome\":\"unreadable\",\"reason\":\"{s}\"}}", .{@tagName(reason)}),
-        .missing, .contains_credential, .unavailable => try writer.print("{{\"outcome\":\"{s}\"}}", .{@tagName(view)}),
-    }
-}
-
-fn writeMemoryUpdate(writer: *std.Io.Writer, outcome: memory.store.UpdateOutcome) std.Io.Writer.Error!void {
-    switch (outcome) {
-        .saved, .conflict => |version| try writer.print("{{\"outcome\":\"{s}\",\"version\":\"{s}\"}}", .{ @tagName(outcome), &version.text() }),
-        .invalid_fields => |defect| try writer.print("{{\"outcome\":\"invalid\",\"field\":\"{s}\"}}", .{@tagName(defect)}),
-        .missing, .not_editable, .contains_credential, .unavailable, .failed, .outcome_unknown => try writer.print("{{\"outcome\":\"{s}\"}}", .{@tagName(outcome)}),
-    }
-}
-
-fn writeMemoryDelete(writer: *std.Io.Writer, outcome: memory.store.DeleteOutcome) std.Io.Writer.Error!void {
-    switch (outcome) {
-        .conflict => |version| try writer.print("{{\"outcome\":\"conflict\",\"version\":\"{s}\"}}", .{&version.text()}),
-        .deleted, .missing, .unavailable, .failed, .outcome_unknown => try writer.print("{{\"outcome\":\"{s}\"}}", .{@tagName(outcome)}),
-    }
-}
-
-test "memory replies carry no note text in the listing and refuse malformed scopes" {
-    var buffer: [4096]u8 = undefined;
+test "memory replies carry the switch and nothing else" {
+    var buffer: [64]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    try writeMemoryListing(&writer, null, &.{});
+    try writeMemorySwitch(&writer, null);
     try std.testing.expectEqualStrings("{\"state\":\"unavailable\"}", writer.buffered());
-
-    const key = memory.format.ProjectKey.of("C:\\Work");
-    const version = memory.format.Version.of("x");
-    const entries = [_]memory.store.EntryListing{
-        .{ .file = "table-format.md", .version = version, .state = .{ .ready = .{ .id = "table-format", .type = .user, .description = "表格给 \"xlsx\"", .updated = .{ .seconds = 1797566400 } } } },
-        .{ .file = "broken.md", .version = version, .state = .{ .unreadable = .invalid_format } },
-        .{ .file = "tainted.md", .version = version, .state = .contains_credential },
-    };
-    const scopes = [_]memory.store.ScopeListing{
-        .{ .scope = .global, .root = null, .name = null, .entries = &entries },
-        .{ .scope = .{ .project = key }, .root = "C:\\Work", .name = "年度报告", .entries = &.{} },
-    };
     writer = std.Io.Writer.fixed(&buffer);
-    try writeMemoryListing(&writer, .{ .enabled = true, .settings = .unreadable, .scopes = &scopes }, &.{});
-    const listing = writer.buffered();
-    try std.testing.expect(std.mem.startsWith(u8, listing, "{\"state\":\"ready\",\"enabled\":true,\"settings\":\"unreadable\",\"limits\":{\"descriptionBytes\":300,\"textBytes\":8192},\"scopes\":[{\"scope\":\"global\",\"projectKey\":null,\"projectRemoved\":false,\"name\":null,\"root\":null,"));
-    try std.testing.expect(std.mem.indexOf(u8, listing, "\"state\":\"ready\",\"id\":\"table-format\",\"type\":\"user\",\"description\":\"表格给 \\\"xlsx\\\"\",\"updated\":\"2026-12-18T04:00:00Z\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, listing, "{\"file\":\"broken.md\",\"version\":\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, listing, "\"state\":\"unreadable\",\"reason\":\"invalid_format\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, listing, "\"state\":\"contains_credential\"}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, listing, "\"text\"") == null);
-    var key_text = key.text();
-    // No project entry has this key any more: the scope's entry was removed.
-    const project = try std.fmt.allocPrint(std.testing.allocator, "{{\"scope\":\"project\",\"projectKey\":\"{s}\",\"projectRemoved\":true,\"name\":\"年度报告\",\"root\":\"C:\\\\Work\",\"entries\":[]}}", .{&key_text});
-    defer std.testing.allocator.free(project);
-    try std.testing.expect(std.mem.indexOf(u8, listing, project) != null);
-    // Still listed: the same scope is the project's.
+    try writeMemorySwitch(&writer, true);
+    try std.testing.expectEqualStrings("{\"state\":\"ready\",\"enabled\":true}", writer.buffered());
     writer = std.Io.Writer.fixed(&buffer);
-    try writeMemoryListing(&writer, .{ .enabled = true, .settings = .saved, .scopes = &scopes }, &.{key});
-    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"projectRemoved\":true") == null);
-
-    writer = std.Io.Writer.fixed(&buffer);
-    try writeMemoryView(&writer, .contains_credential);
-    try std.testing.expectEqualStrings("{\"outcome\":\"contains_credential\"}", writer.buffered());
-    writer = std.Io.Writer.fixed(&buffer);
-    try writeMemoryUpdate(&writer, .{ .invalid_fields = .text_too_long });
-    try std.testing.expectEqualStrings("{\"outcome\":\"invalid\",\"field\":\"text_too_long\"}", writer.buffered());
-    writer = std.Io.Writer.fixed(&buffer);
-    try writeMemoryDelete(&writer, .{ .conflict = version });
-    try std.testing.expect(std.mem.startsWith(u8, writer.buffered(), "{\"outcome\":\"conflict\",\"version\":\""));
-
-    try std.testing.expect((try Dispatcher.memoryScope("global", null)) == .global);
-    try std.testing.expect((try Dispatcher.memoryScope("project", &key_text)).project.eql(key));
-    for ([_]struct { []const u8, ?[]const u8 }{
-        .{ "global", &key_text },
-        .{ "project", null },
-        .{ "project", "../../etc" },
-        .{ "project", "ABCDEF0123456789ABCDEF0123456789" },
-        .{ "workspace", null },
-    }) |case| try std.testing.expectError(error.InvalidBridgePayload, Dispatcher.memoryScope(case[0], case[1]));
+    try writeMemorySwitch(&writer, false);
+    try std.testing.expectEqualStrings("{\"state\":\"ready\",\"enabled\":false}", writer.buffered());
 }

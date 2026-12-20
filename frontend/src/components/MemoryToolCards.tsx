@@ -1,9 +1,8 @@
 // ManageMemory in a Task: the tool card's account of what the Memory store
-// did. A write's card shows the note as the Host's result carries it, the
+// did. A write's card is one line saying what the store wrote and where;
+// opened, it shows the note's text as the Host's result carries it, the
 // store's own write, never the call's arguments (docs/ui-design.md, 记忆).
-import { Button } from "./ui/button.tsx";
 import type {
-  MemoryNoteContent,
   MemoryToolPresentation,
   MemoryToolResult,
 } from "../contracts/memory-tool.ts";
@@ -47,6 +46,15 @@ type Written = Extract<
   { status: "saved" | "updated" | "deleted" }
 >;
 
+function written(presentation: MemoryToolPresentation): Written | null {
+  const result = presentation.result;
+  return result?.status === "saved" ||
+    result?.status === "updated" ||
+    result?.status === "deleted"
+    ? result
+    : null;
+}
+
 function scopeLabel(result: Written, t: Translate) {
   if (result.scope === "global") return t("memory.tool.scope.global");
   return result.project === null
@@ -68,10 +76,11 @@ export function memoryToolSummary(
       return t("memory.tool.viewed", { description: result.description });
     case "saved":
     case "updated":
-    case "deleted": {
-      const what = result.note?.description ?? result.id;
-      return `${t(`memory.tool.${result.status}`, { description: what })} · ${scopeLabel(result, t)}`;
-    }
+    case "deleted":
+      return t(`memory.tool.${result.status}`, {
+        description: result.note?.description ?? result.id,
+        scope: scopeLabel(result, t),
+      });
     case "refused":
       return memoryRefusalText(result.reason, t);
     case "invalid":
@@ -79,67 +88,33 @@ export function memoryToolSummary(
   }
 }
 
-function Fact({ label, value }: { label: string; value: string }) {
-  return (
-    <p className="tool-detail-fact">
-      <span>{label}</span>
-      <span className="memory-tool-value">{value}</span>
-    </p>
-  );
+/**
+ * Whether the card opens: a write whose note the store let it show. A
+ * deleted file whose content may not be shown has its line alone.
+ */
+export function memoryToolHasDetails(
+  presentation: MemoryToolPresentation,
+): boolean {
+  return (written(presentation)?.note ?? null) !== null;
 }
 
-function Note({ note, t }: { note: MemoryNoteContent; t: Translate }) {
-  return (
-    <>
-      <Fact
-        label={t("memory.tool.field.description")}
-        value={note.description}
-      />
-      <Fact
-        label={t("memory.tool.field.type")}
-        value={t(`settings.memory.type.${note.type}`)}
-      />
-      <Fact label={t("memory.tool.field.text")} value={note.text} />
-    </>
-  );
-}
-
-/** The tool card's detail: the note as the store wrote it, and Settings. */
+/**
+ * The tool card opened: the note's text as the store wrote it, or what a
+ * delete removed. Nothing to act on: the person changes notes by telling
+ * MetaWork.
+ */
 export function MemoryToolDetails({
   presentation,
-  onOpenSettings,
 }: {
   presentation: MemoryToolPresentation;
-  /** Opens Settings at Memory. */
-  onOpenSettings: () => void;
 }) {
   const { t } = useI18n();
-  const result = presentation.result;
-  if (!result) return null;
-  if (
-    result.status !== "saved" &&
-    result.status !== "updated" &&
-    result.status !== "deleted"
-  )
-    return null;
+  const note = written(presentation)?.note ?? null;
+  if (note === null) return null;
   return (
     <div className="tool-detail-facts">
-      <Fact
-        label={t("memory.tool.field.scope")}
-        value={scopeLabel(result, t)}
-      />
-      {result.status === "updated" && result.previous !== null && (
-        <>
-          <p className="memory-tool-heading">{t("memory.tool.before")}</p>
-          <Note note={result.previous} t={t} />
-          <p className="memory-tool-heading">{t("memory.tool.after")}</p>
-        </>
-      )}
-      {result.note !== null && <Note note={result.note} t={t} />}
+      <p className="memory-tool-text">{note.text}</p>
       <p className="memory-tool-hint">{t("memory.tool.hint")}</p>
-      <Button variant="secondary" size="sm" onClick={onOpenSettings}>
-        {t("memory.tool.open_settings")}
-      </Button>
     </div>
   );
 }

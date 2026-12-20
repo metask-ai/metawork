@@ -5,7 +5,7 @@ import { useMemorySettings } from "./hooks.ts";
 
 /**
  * The Settings page's Memory section, as the app composes it: the memory
- * store through the Host, offered while the session is available. Each
+ * switch through the Host, offered while the session is available. Each
  * generation and security epoch gets a section of its own, so nothing shown
  * or typed against the old store stays. Settings navigation lists it after
  * Instructions (docs/ui-design.md, 记忆).

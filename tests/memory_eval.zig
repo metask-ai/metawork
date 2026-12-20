@@ -282,7 +282,7 @@ pub const RunObservation = struct {
 
 pub const NoteScope = enum { global, project };
 
-/// A note the store holds, as Settings reads it.
+/// A note the store holds.
 pub const Note = struct {
     scope: NoteScope,
     /// The project's name, for a project note.

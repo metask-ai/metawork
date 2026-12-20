@@ -55,8 +55,6 @@ export type MemoryToolResult =
       /** What the note now says, or what a delete removed; null for a
        * removed file whose content may not be shown. */
       note: MemoryNoteContent | null;
-      /** What an update replaced. */
-      previous: MemoryNoteContent | null;
     }
   | { status: "refused"; reason: string; message: string }
   | { status: "invalid"; message: string };
@@ -183,6 +181,8 @@ export function decodeMemoryToolResult(
       const note = decodeContent(written, path);
       if (note === null && Object.hasOwn(written, "type"))
         fail(path, "a note's content comes whole");
+      // What an update replaced: checked, not shown; the card shows the
+      // note as it now stands.
       const previous = Object.hasOwn(written, "previous")
         ? decodeContent(
             fields(
@@ -209,7 +209,6 @@ export function decodeMemoryToolResult(
           ? stringValue(written.version, `${path}.version`)
           : null,
         note,
-        previous,
       };
     }
   }

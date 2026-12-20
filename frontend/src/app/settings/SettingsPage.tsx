@@ -76,7 +76,6 @@ export function SettingsPage({
   const modelsHeading = useRef<HTMLHeadingElement>(null);
   const instructionsHeading = useRef<HTMLHeadingElement>(null);
   const memoryHeading = useRef<HTMLHeadingElement>(null);
-  const hasMemory = memory !== undefined;
   const aboutHeading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     if (focusTarget === "archived") {
@@ -85,10 +84,8 @@ export function SettingsPage({
       setActiveSection("models");
     } else if (focusTarget === "account") {
       setActiveSection("account");
-    } else if (focusTarget === "memory" && hasMemory) {
-      setActiveSection("memory");
     }
-  }, [focusTarget, hasMemory]);
+  }, [focusTarget]);
   useEffect(() => {
     const frame = window.requestAnimationFrame(() => {
       if (activeSection === "general" && focusTarget === "title") {

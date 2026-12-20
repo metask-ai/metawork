@@ -256,7 +256,7 @@ function SemanticToolDetails({ tool }: { tool: ToolView }) {
     case "scheduled_tasks":
       return <ScheduledToolDetails presentation={presentation} />;
     case "memory":
-      return <MemoryDetails presentation={presentation} />;
+      return <MemoryToolDetails presentation={presentation} />;
     case "write":
     case "edit":
     case "kill_shell":
@@ -275,20 +275,6 @@ function ScheduledToolDetails({
     <ScheduledTasksToolDetails
       presentation={presentation}
       onOpenPage={() => navigation.openAppPage("scheduled-tasks")}
-    />
-  );
-}
-
-function MemoryDetails({
-  presentation,
-}: {
-  presentation: Parameters<typeof MemoryToolDetails>[0]["presentation"];
-}) {
-  const navigation = useNavigationActions();
-  return (
-    <MemoryToolDetails
-      presentation={presentation}
-      onOpenSettings={() => navigation.openSettings("memory")}
     />
   );
 }

@@ -5,8 +5,7 @@ export type ShellRoute =
   "workbench" | "skills" | "mcp" | "scheduled-tasks" | "inbox";
 
 /** Where settings opens: its title, or one of its sections. */
-export type SettingsFocusTarget =
-  "title" | "account" | "models" | "memory" | "archived";
+export type SettingsFocusTarget = "title" | "account" | "models" | "archived";
 
 /**
  * Where the person is: the page, and whether Settings or search is open over
