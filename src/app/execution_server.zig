@@ -65,6 +65,7 @@ const checkpoint_restore = @import("agent_checkpoint_restore");
 const agent_link = @import("metawork_agent_link");
 const execution_mode = @import("app_execution_mode");
 const logging = @import("app_logging");
+const commit_headroom = @import("metawork_commit_headroom");
 
 const rpc = agent_link.rpc;
 const shapes = agent_link.shapes;
@@ -85,6 +86,10 @@ pub const call_stack_bytes: usize = 4 * 1024 * 1024;
 
 /// How long tidying up may take once the link has ended.
 pub const default_exit_deadline_ms: u64 = 3_000;
+
+/// How long a process ending for a fault of its own gives its last log
+/// lines and its report to the UI half to leave.
+const fail_report_ms: u64 = 50;
 
 /// How often a callback whose caller can withdraw it looks at whether it
 /// has. The answer itself wakes it at once; this only bounds how late a Stop
@@ -201,6 +206,10 @@ fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
     }) catch return .resource_unavailable;
     inbound.shortage = &self.shortage;
     const ended = inbound.run();
+    // Room to reassemble a message, refused past the shortage's allowance:
+    // this side cannot carry on, and ends as every other site whose
+    // allowance is spent ends, telling the UI half why on the way out.
+    if (ended == .out_of_memory) self.fail(.resource_unavailable);
 
     // The link is over. From here every path ends the process, and the
     // watchdog is what bounds the one that does not end by itself. Nothing
@@ -212,7 +221,7 @@ fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
     return switch (ended) {
         .peer_closed, .consumer_stopped => if (self.violated.load(.acquire)) .protocol_violation else .link_closed,
         .read_failed => .transport_failed,
-        .out_of_memory => .resource_unavailable,
+        .out_of_memory => unreachable, // Ended above.
         .violation => .protocol_violation,
     };
 }
@@ -266,13 +275,33 @@ const Server = struct {
 
     /// Ends the process for a fault on this side. The UI half reads the end
     /// of the stream, which is the one failure it handles.
+    ///
+    /// For want of memory or a thread it is told so first, with the
+    /// machine's commit headroom read here, in a last frame that needs
+    /// neither: what the UI half may tell the user rests on that report. The
+    /// frame gets as long as the log does to leave and no longer, so a link
+    /// that cannot take it costs the report, never the exit.
+    ///
+    /// A machine out of memory fails several threads at once. Only the first
+    /// to get here reports and logs; the others give it that long before they
+    /// end the process themselves, rather than end it under its report.
     fn fail(self: *Server, exit: Exit) noreturn {
-        if (!self.exiting.swap(true, .acq_rel)) {
+        if (self.exiting.swap(true, .acq_rel)) {
+            std.Io.sleep(self.io, .fromMilliseconds(fail_report_ms * 2), .awake) catch {};
+        } else {
+            const until = logging.deadline(self.io, fail_report_ms);
+            const headroom = if (exit == .resource_unavailable) commit_headroom.system.read() else null;
+            const reported = exit == .resource_unavailable and reportResourceFailure(&self.outbound, headroom);
             if (self.log_sink) |sink| {
-                const until = logging.deadline(self.io, 50);
-                sink.record(.@"error", .@"execution.exiting", .{ .origin = .internal, .reason = exit });
+                sink.record(.@"error", .@"execution.exiting", .{
+                    .origin = .internal,
+                    .reason = exit,
+                    .commit_available_mib = if (headroom) |value| @as(?u64, value.available_bytes >> 20) else null,
+                    .commit_limit_mib = if (headroom) |value| @as(?u64, value.limit_bytes >> 20) else null,
+                });
                 _ = logging.flush(until);
             }
+            if (reported) _ = self.outbound.awaitFinal(until);
         }
         hardExit(@intFromEnum(exit));
     }
@@ -723,7 +752,7 @@ fn deliver(context: ?*anyopaque, kind: agent_link.Kind, correlation: u64, bytes:
                     // gone quiet is summed up here.
                     self.shortage.poll();
                 },
-                .pong, .cancel => {
+                .pong, .cancel, .resource_failure => {
                     self.violated.store(true, .release);
                     return .stop;
                 },
@@ -1307,6 +1336,28 @@ const MemorySource = struct {
 // ---------------------------------------------------------------------------
 // Calling back
 // ---------------------------------------------------------------------------
+
+/// Puts a resource failure on the link as its last frame: encoded on the
+/// stack and kept by value in the slot the queue keeps for it, so it
+/// allocates nothing and waits for nothing. False when the link can no
+/// longer take it.
+fn reportResourceFailure(outbound: *channel.Outbound, headroom: ?commit_headroom.Headroom) bool {
+    var bytes: [channel.max_control_payload_bytes]u8 = undefined;
+    const written = payload.encode(rpc.Control, .{ .resource_failure = .{
+        .available_bytes = if (headroom) |value| value.available_bytes else null,
+        .limit_bytes = if (headroom) |value| value.limit_bytes else null,
+    } }, &bytes);
+    return outbound.queueFinal(bytes[0..written]);
+}
+
+comptime {
+    const largest: rpc.Control = .{ .resource_failure = .{
+        .available_bytes = std.math.maxInt(u64),
+        .limit_bytes = std.math.maxInt(u64),
+    } };
+    if (payload.encodedSize(rpc.Control, largest) > channel.max_control_payload_bytes)
+        @compileError("a resource failure must fit the link's last frame");
+}
 
 /// Never waits and never allocates. A pong goes in the heartbeat's own
 /// slot, so it is never refused for room. A cancellation that does not fit
@@ -2143,6 +2194,48 @@ test "a video output callback reports exhausted IDs and a closed link separately
         const Origin = @import("metawork_log_contract").Origin;
         try std.testing.expectEqual(if (closed) Origin.unknown else Origin.internal, failure.origin());
     }
+}
+
+test "a resource failure leaves as the last frame while nothing can be allocated" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "link", .{ .read = true, .truncate = true });
+    defer file.close(io);
+
+    // The queue gets its two slot arrays; after that the process is out of
+    // memory, as it is when this frame is sent, and a message that needs a
+    // copy cannot be sent.
+    var refusing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 2 });
+    var outbound: channel.Outbound = undefined;
+    try outbound.start(io, refusing.allocator(), file, .{});
+    var running = true;
+    defer if (running) outbound.stop();
+    try std.testing.expectError(error.OutOfMemory, outbound.trySubmit(.response, 1, "answer"));
+
+    const reading: commit_headroom.Headroom = .{ .available_bytes = 110 << 20, .limit_bytes = 74 << 30 };
+    try std.testing.expect(reportResourceFailure(&outbound, reading));
+    try std.testing.expect(outbound.awaitFinal(.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(30) })));
+    outbound.stop();
+    running = false;
+    // Once the link can take nothing, there is nothing to wait for.
+    try std.testing.expect(!reportResourceFailure(&outbound, null));
+
+    var read_buffer: [256]u8 = undefined;
+    const replay = try tmp.dir.openFile(io, "link", .{});
+    defer replay.close(io);
+    var reader = replay.readerStreaming(io, &read_buffer);
+    var header_bytes: [agent_link.frame.header_bytes]u8 = undefined;
+    try reader.interface.readSliceAll(&header_bytes);
+    const header = try agent_link.frame.decode(&header_bytes);
+    try std.testing.expectEqual(agent_link.Kind.control, header.kind);
+    var frame_payload: [channel.max_control_payload_bytes]u8 = undefined;
+    try reader.interface.readSliceAll(frame_payload[0..header.payload_len]);
+    var storage: [64]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const value = try payload.decodeExact(rpc.Control, fixed.allocator(), frame_payload[0..header.payload_len]);
+    try std.testing.expectEqual(@as(?u64, reading.available_bytes), value.resource_failure.available_bytes);
+    try std.testing.expectEqual(@as(?u64, reading.limit_bytes), value.resource_failure.limit_bytes);
 }
 
 test "an event goes out only into room the caller has granted" {

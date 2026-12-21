@@ -305,6 +305,7 @@ const foundationEngines = [
   "metawork_oauth_loopback_transport",
   "metawork_select_start",
   "metawork_storage_sqlite",
+  "metawork_commit_headroom",
   "metawork_thread",
 ];
 
@@ -447,6 +448,10 @@ const foundationSystemSymbols = new Map([
     },
   ],
   ["src/foundation/log/engine.zig", { kernel32: ["OpenProcess"] }],
+  [
+    "src/foundation/commit_headroom.zig",
+    { kernel32: ["K32GetPerformanceInfo"] },
+  ],
   [
     "src/foundation/thread.zig",
     {
@@ -4956,6 +4961,10 @@ test("execution logging owners only emit classified failures, identifiers and me
       "lived_ms",
       "reason",
       "silent_ms",
+      "self_reported",
+      "commit_available_mib",
+      "commit_limit_mib",
+      "cause",
       "origin",
     ],
     "execution.reaped": [
@@ -4965,7 +4974,31 @@ test("execution logging owners only emit classified failures, identifiers and me
       "terminated_by_us",
     ],
     "execution.start_held": ["origin", "quick_losses", "hold_ms"],
-    "execution.exiting": ["origin", "reason"],
+    "execution.start_deferred": ["origin", "cap_ms"],
+    "execution.start_resumed": [
+      "reason",
+      "commit_available_mib",
+      "commit_limit_mib",
+    ],
+    "execution.starts_paused": ["origin", "losses", "window_ms"],
+    "execution.restart_requested": ["previous"],
+    "execution.sessions_abandoned": [
+      "first_process_number",
+      "last_process_number",
+      "cause",
+    ],
+    "execution.resource_failure_reported": [
+      "origin",
+      "process_number",
+      "commit_available_mib",
+      "commit_limit_mib",
+    ],
+    "execution.exiting": [
+      "origin",
+      "reason",
+      "commit_available_mib",
+      "commit_limit_mib",
+    ],
     "execution.serving": [],
     "execution.mcp_replay_failed": ["origin", "process_number", "reason"],
     "execution.catalog_release_failed": ["origin", "process_number", "reason"],

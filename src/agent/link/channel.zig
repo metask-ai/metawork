@@ -37,6 +37,13 @@
 //! reader's room to reassemble one -- is waited out within the process's
 //! allowance for a shortage (`shortage.zig`), when the link has one.
 //!
+//! The last control frame a process sends as it ends for want of memory
+//! (`queueFinal`) has a slot of its own too, taken before the heartbeat, so
+//! it goes ahead of everything queued -- between fragments, like any control
+//! frame. Its sender waits for it to be written only until a deadline it
+//! chooses, so a writer stuck on a peer that does not read costs that frame
+//! and nothing else.
+//!
 //! `Inbound` reads frames and reassembles messages. It needs one reassembly
 //! buffer, because the writer sends one data message at a time, and one small
 //! buffer for control, because a control frame is the only thing the writer
@@ -140,6 +147,15 @@ pub const Outbound = struct {
     shortage: ?*shortage.Shortage = null,
     /// Fragments written since start, for the ordering tests.
     fragments_written: u64 = 0,
+
+    /// The last control frame, until the writer takes it; `final_put` once
+    /// one has been put, which happens once.
+    final: ?ControlMessage = null,
+    final_put: bool = false,
+    /// Set once the last frame is written, or once the writer has stopped
+    /// without writing it.
+    final_settled: std.Io.Event = .unset,
+    final_written: std.atomic.Value(bool) = .init(false),
 
     const Ring = struct {
         slots: []?Message,
@@ -301,6 +317,28 @@ pub const Outbound = struct {
         return self.submit(kind, correlation, payload, true);
     }
 
+    /// Puts `payload` ahead of everything queued, the heartbeat included,
+    /// as the last control frame this link sends. Like any control message
+    /// it is kept by value in a slot of its own, so this allocates nothing,
+    /// and it never waits. False when the link has closed or failed, or a
+    /// last frame was already put.
+    pub fn queueFinal(self: *Outbound, payload: []const u8) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closing or self.failed or self.final_put) return false;
+        self.final = .init(0, payload);
+        self.final_put = true;
+        self.condition.broadcast(self.io);
+        return true;
+    }
+
+    /// Whether the last frame has been written, waiting for it until `until`
+    /// at most. A writer that has stopped ends the wait at once.
+    pub fn awaitFinal(self: *Outbound, until: std.Io.Clock.Timestamp) bool {
+        self.final_settled.waitTimeout(self.io, .{ .deadline = until }) catch {};
+        return self.final_written.load(.acquire);
+    }
+
     fn submit(
         self: *Outbound,
         kind: frame.Kind,
@@ -339,6 +377,7 @@ pub const Outbound = struct {
     }
 
     const Taken = union(enum) {
+        final: ControlMessage,
         control: ControlMessage,
         data: Message,
     };
@@ -347,6 +386,7 @@ pub const Outbound = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         while (true) {
+            if (self.takeFinalLocked()) |message| return .{ .final = message };
             if (self.takeControlLocked()) |message| return .{ .control = message };
             if (self.data.pop()) |message| {
                 self.condition.broadcast(self.io);
@@ -374,6 +414,25 @@ pub const Outbound = struct {
         return self.takeControlLocked();
     }
 
+    fn takeFinalLocked(self: *Outbound) ?ControlMessage {
+        const message = self.final orelse return null;
+        self.final = null;
+        return message;
+    }
+
+    fn takeFinal(self: *Outbound) ?ControlMessage {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.takeFinalLocked();
+    }
+
+    fn writeFinal(self: *Outbound, message: ControlMessage) bool {
+        const written = self.writeControl(message);
+        self.final_written.store(written, .release);
+        self.final_settled.set(self.io);
+        return written;
+    }
+
     fn fail(self: *Outbound) void {
         self.mutex.lockUncancelable(self.io);
         self.failed = true;
@@ -382,8 +441,12 @@ pub const Outbound = struct {
     }
 
     fn writerMain(self: *Outbound) void {
+        // Whoever waits for the last frame stops waiting once nothing will
+        // write it.
+        defer self.final_settled.set(self.io);
         while (self.take()) |taken| {
             const written = switch (taken) {
+                .final => |message| self.writeFinal(message),
                 .control => |message| self.writeControl(message),
                 .data => |message| written: {
                     const ok = self.writeMessage(message);
@@ -423,6 +486,7 @@ pub const Outbound = struct {
             offset += take_bytes;
             if (final) break;
             // Between fragments, and only here, a control message may pass.
+            if (self.takeFinal()) |last| if (!self.writeFinal(last)) return false;
             while (self.takeControl()) |control| {
                 if (!self.writeControl(control)) return false;
             }
@@ -1022,6 +1086,110 @@ test "control overtakes a fragmented data message instead of waiting for it" {
     try testing.expectEqual(frame.Kind.event, kinds[2]);
     try testing.expectEqual(frame.Kind.event, kinds[3]);
     try testing.expectEqual(frame.Kind.event, kinds[4]);
+}
+
+test "the last control frame goes out between fragments while every allocation fails" {
+    const io = testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "link", .{ .read = true, .truncate = true });
+    defer file.close(io);
+
+    // A queue whose allocator refuses everything, as a process out of
+    // memory has, and no allowance to wait one out. Driven by hand, as
+    // above, so the order is not a race.
+    var refusing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    var control_slots: [4]ControlMessage = undefined;
+    var data_slots: [4]?Message = @splat(null);
+    var outbound: Outbound = .{
+        .io = io,
+        .allocator = refusing.allocator(),
+        .file = file,
+        .limits = .{},
+        .data = .{ .slots = &data_slots },
+        .control = .{ .slots = &control_slots },
+    };
+    // A data message needs a copy and cannot be queued now. Control lives in
+    // slots of its own and still can; the last frame goes ahead of both it
+    // and the heartbeat, and is put once.
+    try testing.expectError(error.OutOfMemory, outbound.trySubmit(.request, 1, "call"));
+    try testing.expectEqual(Submission.queued, outbound.submitControl(0, "stop"));
+    try testing.expectEqual(Submission.queued, outbound.submitHeartbeat("pong"));
+    try testing.expect(outbound.queueFinal("last word"));
+    try testing.expect(!outbound.queueFinal("again"));
+
+    const big = try testing.allocator.alloc(u8, frame.max_fragment_payload_bytes * 3);
+    defer testing.allocator.free(big);
+    @memset(big, 7);
+    try testing.expect(outbound.writeMessage(.{ .kind = .event, .correlation = 0, .payload = big }));
+    // Written, so whoever waits for it is not kept: the deadline is now.
+    try testing.expect(outbound.awaitFinal(.fromNow(io, .{ .clock = .awake, .raw = .zero })));
+    try testing.expectEqual(@as(usize, 0), refusing.allocations);
+
+    const read_buffer = try testing.allocator.alloc(u8, 4096);
+    defer testing.allocator.free(read_buffer);
+    const replay = try tmp.dir.openFile(io, "link", .{});
+    defer replay.close(io);
+    var reader = replay.readerStreaming(io, read_buffer);
+    var kinds: [6]frame.Kind = undefined;
+    var controls: [3][max_control_payload_bytes]u8 = undefined;
+    var control_lens: [3]usize = undefined;
+    var control_count: usize = 0;
+    for (&kinds) |*kind| {
+        var header_bytes: [frame.header_bytes]u8 = undefined;
+        try reader.interface.readSliceAll(&header_bytes);
+        const header = try frame.decode(&header_bytes);
+        kind.* = header.kind;
+        if (header.kind == .control) {
+            control_lens[control_count] = header.payload_len;
+            try reader.interface.readSliceAll(controls[control_count][0..header.payload_len]);
+            control_count += 1;
+        } else try reader.interface.discardAll(header.payload_len);
+    }
+    try testing.expectEqual([_]frame.Kind{ .event, .control, .control, .control, .event, .event }, kinds);
+    try testing.expectEqualStrings("last word", controls[0][0..control_lens[0]]);
+    try testing.expectEqualStrings("pong", controls[1][0..control_lens[1]]);
+    try testing.expectEqualStrings("stop", controls[2][0..control_lens[2]]);
+}
+
+test "a writer that cannot write costs the last frame, not the wait for it" {
+    const allocator = testing.allocator;
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const ends = try realPipe(&threaded);
+    var read_open = true;
+    defer if (read_open) ends.read.close(io);
+
+    var outbound: Outbound = undefined;
+    try outbound.start(io, allocator, ends.write, .{});
+    // Nobody reads, and one fragment is more than the pipe holds, so the
+    // writer is stuck inside it for as long as that lasts.
+    const payload = try allocator.alloc(u8, 2 * frame.max_fragment_payload_bytes);
+    defer allocator.free(payload);
+    @memset(payload, 1);
+    try testing.expectEqual(Submission.queued, try outbound.submitWaiting(.request, 1, payload));
+    while (true) {
+        outbound.mutex.lockUncancelable(io);
+        const queued = outbound.data.queued;
+        outbound.mutex.unlock(io);
+        if (queued == 0) break;
+        std.Thread.yield() catch {};
+    }
+    try testing.expect(outbound.queueFinal("last word"));
+    const waited_from = std.Io.Timestamp.now(io, .awake);
+    try testing.expect(!outbound.awaitFinal(.fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(50) })));
+    const waited_ms = waited_from.durationTo(std.Io.Timestamp.now(io, .awake)).toMilliseconds();
+    try testing.expect(waited_ms >= 40 and waited_ms < 5_000);
+
+    // The read end goes, the stuck write fails, and the writer stops: a
+    // waiter is let go at once from then on.
+    ends.read.close(io);
+    read_open = false;
+    outbound.stop();
+    ends.write.close(io);
+    try testing.expect(!outbound.awaitFinal(.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(60) })));
+    try testing.expect(!outbound.queueFinal("too late"));
 }
 
 /// An anonymous pipe made the way the link's own are: on Windows by the same

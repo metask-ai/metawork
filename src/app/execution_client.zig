@@ -104,6 +104,8 @@ const checkpoint = @import("agent_checkpoint");
 const checkpoint_restore = @import("agent_checkpoint_restore");
 const agent_link = @import("metawork_agent_link");
 const execution_host = @import("app_execution_host");
+const supervision = @import("app_execution_supervision");
+const commit_headroom = @import("metawork_commit_headroom");
 const thread_start = @import("metawork_thread");
 
 const log = @import("metawork_log_contract");
@@ -167,16 +169,6 @@ pub const default_heartbeat_interval_ms: u64 = 1_000;
 /// that a UI thread waiting on a stopped process is released.
 pub const default_heartbeat_deadline_ms: u64 = 5_000;
 
-/// A process that ends within this of starting counts towards holding the
-/// next start back.
-const quick_loss_ms: i64 = 10_000;
-/// Quick losses in a row before starts are held back.
-const quick_losses_allowed: u32 = 3;
-/// How long the first hold lasts; each further quick loss doubles it, up to
-/// the cap.
-const start_hold_first_ms: i64 = 2_000;
-const start_hold_cap_ms: i64 = 60_000;
-
 /// Stack for a thread that performs a callback: an MCP exchange over stdio
 /// or HTTP, as an AgentCore tool thread performs it in process. Reserved, and
 /// committed as the thread uses it.
@@ -190,6 +182,20 @@ pub const RouteRange = struct {
     /// and a later start, which an older record of a reused id does not.
     process_id: u32 = 0,
     spawned_unix_ms: i64 = 0,
+    /// Why the processes in the range were lost: their common cause, or
+    /// `unexpected` when they differ. It is the cause for every Session whose
+    /// route id is in `[first, end)`, and so for every Run those Sessions
+    /// carried when the process went.
+    cause: supervision.Cause = .unexpected,
+
+    /// The numbers of the first and last process the range covers, as
+    /// `processNumberForSession` and the Run logs name them.
+    pub fn processes(self: RouteRange) struct { first: u32, last: u32 } {
+        return .{
+            .first = @intCast(execution_host.processNumber(self.first)),
+            .last = @intCast(execution_host.processNumber(self.end - 1)),
+        };
+    }
 };
 
 pub const Spawn = union(enum) {
@@ -225,6 +231,10 @@ pub const Options = struct {
     /// clock, so a test can end a hold when it chooses rather than count the
     /// asks that fit into one.
     restart_clock: ?RestartClock = null,
+    /// Where the restart policy reads the machine's commit headroom, and
+    /// its limit, when it judges a loss and while it defers a start: the
+    /// system, or a stand-in a test controls.
+    headroom: commit_headroom.Source = commit_headroom.system,
     /// The system's commit headroom, which a shortage's summary records at
     /// its start and end. Unread without one.
     commit_headroom: ?agent_link.shortage.Headroom = null,
@@ -260,13 +270,14 @@ pub const Owner = struct {
     current: ?*Generation = null,
     generations: std.ArrayList(*Generation) = .empty,
     started: u32 = 0,
-    /// Processes that ended soon after they started, in a row, and the time
-    /// before which no new one is started because of them. Whatever asks for
-    /// a process -- a catalog refresh after a loss, a schedule, an apply, a
-    /// message -- asks here, so this is where a process that dies on every
-    /// start stops being started on every ask.
-    quick_losses: u32 = 0,
-    starts_held_until_ms: i64 = 0,
+    /// What holds the next start back: a hold after quick losses, a deferral
+    /// after a loss judged the machine's, a pause after a loop of losses.
+    /// Whatever asks for a process -- a catalog refresh after a loss, a
+    /// schedule, an apply, a message -- asks here, so this is where a process
+    /// that dies on every start stops being started on every ask.
+    policy: supervision.Policy = .{},
+    /// Why the latest process was lost, if one was.
+    last_cause: ?supervision.Cause = null,
     loss: ?RouteRange = null,
     shutting_down: bool = false,
     /// Every event the reader has put in the pump, for tests.
@@ -416,8 +427,10 @@ pub const Owner = struct {
             // one to hand out, and `lose` unpublishes only itself.
             self.current = null;
         }
-        // Held back: the answer is the one a process that died would give.
-        if (now(self) < self.starts_held_until_ms) {
+        // Held back: the answer is the one a process that died would give,
+        // and it is given now. A pause, a deferral or a hold is a state and a
+        // time, never a wait under this lock.
+        if (!self.admitLocked()) {
             self.mutex.unlock(self.io);
             return null;
         }
@@ -428,7 +441,7 @@ pub const Owner = struct {
         const generation = Generation.start(self, number) orelse {
             // A process that never started is lost as soon as it is asked for.
             self.mutex.lockUncancelable(self.io);
-            self.noteLossLocked(0);
+            self.noteLossLocked(0, .unexpected);
             self.mutex.unlock(self.io);
             return null;
         };
@@ -511,24 +524,112 @@ pub const Owner = struct {
         return generation;
     }
 
-    /// Counts a process that lived `lived_ms`, and holds the next start back
-    /// once enough of them in a row ended soon after starting. One that lived
-    /// longer clears the count: it was not dying at start.
-    fn noteLossLocked(self: *Owner, lived_ms: i64) void {
-        if (lived_ms >= quick_loss_ms) {
-            self.quick_losses = 0;
-            return;
-        }
-        self.quick_losses +|= 1;
-        if (self.quick_losses < quick_losses_allowed) return;
-        const doublings: u6 = @intCast(@min(self.quick_losses - quick_losses_allowed, 5));
-        const hold_ms = @min(start_hold_first_ms << doublings, start_hold_cap_ms);
-        self.starts_held_until_ms = now(self) + hold_ms;
-        if (self.options.log_sink) |sink| sink.record(.warn, .@"execution.start_held", .{
+    /// Counts a process lost `lived_ms` after it started, or a start that
+    /// failed, and says what that holds back.
+    fn noteLossLocked(self: *Owner, lived_ms: i64, cause: supervision.Cause) void {
+        const change = self.policy.noteLoss(now(self), lived_ms, cause);
+        self.last_cause = cause;
+        const sink = self.options.log_sink orelse return;
+        if (change.hold_ms) |hold_ms| sink.record(.warn, .@"execution.start_held", .{
             .origin = .unknown,
-            .quick_losses = self.quick_losses,
+            .quick_losses = self.policy.quick_losses,
             .hold_ms = hold_ms,
         });
+        if (change.deferred) sink.record(.warn, .@"execution.start_deferred", .{
+            .origin = .environment,
+            .cap_ms = supervision.deferral_cap_ms,
+        });
+        if (change.paused) sink.record(.@"error", .@"execution.starts_paused", .{
+            .origin = .unknown,
+            .losses = change.losses,
+            .window_ms = supervision.loop_window_ms,
+        });
+    }
+
+    /// Whether a start may happen now. Called and returns under `mutex`; a
+    /// reading of the machine, which a deferral needs, is taken without it.
+    /// Never waits for anything to change.
+    fn admitLocked(self: *Owner) bool {
+        var at = now(self);
+        var reading: ?commit_headroom.Headroom = null;
+        if (self.policy.wantsReading(at)) {
+            self.mutex.unlock(self.io);
+            reading = self.options.headroom.read();
+            self.mutex.lockUncancelable(self.io);
+            at = now(self);
+        }
+        const decision = self.policy.admit(at, reading);
+        if (decision.resumed) |resumed| if (self.options.log_sink) |sink| {
+            const recovered: ?commit_headroom.Headroom = if (resumed == .recovered) resumed.recovered else null;
+            sink.record(.info, .@"execution.start_resumed", .{
+                .reason = std.meta.activeTag(resumed),
+                .commit_available_mib = if (recovered) |value| @as(?u64, value.available_bytes >> 20) else null,
+                .commit_limit_mib = if (recovered) |value| @as(?u64, value.limit_bytes >> 20) else null,
+            });
+        };
+        return decision.admission == .start;
+    }
+
+    pub const Status = struct {
+        /// What an ask for a process meets now: `available` starts one when
+        /// none is running; `held`, `deferred` and `paused` are answered as
+        /// a process that died would answer, at once.
+        availability: supervision.Availability,
+        /// Whether `restart` would let an ask start a process that it would
+        /// not start now: something holds starts back, and the owner is not
+        /// shutting down.
+        restart_available: bool,
+        /// Why the latest process was lost, if one was.
+        last_loss: ?supervision.Cause,
+    };
+
+    /// Whether starts are held back now, and why the latest process went.
+    ///
+    /// Any thread, the main thread included. Takes only the owner's short
+    /// lock, never the spawn lock, so a start under way -- which can hold
+    /// that for as long as a process takes to agree on identity -- does not
+    /// hold this up; nor does it read the machine.
+    pub fn status(self: *Owner) Status {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const availability = self.policy.availability(now(self));
+        return .{
+            .availability = availability,
+            .restart_available = !self.shutting_down and availability != .available,
+            .last_loss = self.last_cause,
+        };
+    }
+
+    pub const RestartOutcome = enum {
+        /// Something held starts back -- a pause, a deferral or a hold --
+        /// and nothing does now.
+        resumed,
+        /// Nothing held starts back. The counts were cleared all the same.
+        not_held,
+        /// The owner is shutting down and starts nothing any more.
+        shutting_down,
+    };
+
+    /// Someone asked, in so many words, for the process to be started
+    /// again: every count that holds a start back starts over -- the pause,
+    /// the deferral, the hold and the losses counted towards them.
+    ///
+    /// Starts nothing itself: the next ask starts a process, as every start
+    /// is made on demand. Any thread, the main thread included, and never
+    /// waits, for the same reason as `status`.
+    pub fn restart(self: *Owner) RestartOutcome {
+        self.mutex.lockUncancelable(self.io);
+        if (self.shutting_down) {
+            self.mutex.unlock(self.io);
+            return .shutting_down;
+        }
+        const previous = self.policy.availability(now(self));
+        self.policy.restart();
+        self.mutex.unlock(self.io);
+        if (self.options.log_sink) |sink| sink.record(.info, .@"execution.restart_requested", .{
+            .previous = previous,
+        });
+        return if (previous == .available) .not_held else .resumed;
     }
 
     fn sendCreditLocked(self: *Owner, generation: *Generation, force: bool) void {
@@ -598,6 +699,10 @@ const Generation = struct {
     started_ms: i64 = 0,
     /// Just before it was spawned, on the wall clock a fault record uses.
     spawned_unix_ms: i64 = 0,
+    /// The process's own report that it is ending for want of memory or a
+    /// thread: written once by the reader, then `reported` is set.
+    report: supervision.Report = .{ .headroom = null },
+    reported: std.atomic.Value(bool) = .init(false),
 
     fn start(owner: *Owner, number: u32) ?*Generation {
         var failure: execution_host.StartFailure = .resource_unavailable;
@@ -733,6 +838,24 @@ const Generation = struct {
         });
     }
 
+    /// The process says it is ending for want of memory or a thread. The
+    /// first report is the one kept; it is the last frame a process sends.
+    fn noteReport(self: *Generation, failure: rpc.ResourceFailure) void {
+        if (self.reported.load(.acquire)) return;
+        const headroom: ?commit_headroom.Headroom = if (failure.available_bytes != null and failure.limit_bytes != null)
+            .{ .available_bytes = failure.available_bytes.?, .limit_bytes = failure.limit_bytes.? }
+        else
+            null;
+        self.report = .{ .headroom = headroom };
+        self.reported.store(true, .release);
+        if (self.owner.options.log_sink) |sink| sink.record(.warn, .@"execution.resource_failure_reported", .{
+            .origin = .internal,
+            .process_number = self.number,
+            .commit_available_mib = if (failure.available_bytes) |value| @as(?u64, value >> 20) else null,
+            .commit_limit_mib = if (failure.limit_bytes) |value| @as(?u64, value >> 20) else null,
+        });
+    }
+
     /// The process is gone, or is about to be: say so once.
     fn lose(self: *Generation, reason: Loss) void {
         if (self.lost.swap(true, .acq_rel)) return;
@@ -741,13 +864,23 @@ const Generation = struct {
         // given for this process is true of a process that is ending.
         if (!stopping) _ = self.host.terminate();
         const owner = self.owner;
+        // Why, from the facts this half has, each kept as it was had: the
+        // process's own report, if it arrived, and the machine as this half
+        // reads it now. An orderly stop is not a loss to judge.
+        const reported: ?supervision.Report = if (self.reported.load(.acquire)) self.report else null;
+        const sampled: ?commit_headroom.Headroom = if (stopping) null else owner.options.headroom.read();
+        const cause: ?supervision.Cause = if (stopping) null else supervision.judge(.{ .reported = reported, .sampled = sampled });
         if (owner.options.log_sink) |sink| sink.record(if (stopping) .info else .@"error", .@"execution.lost", .{
             .process_number = self.number,
             .pid = self.host.pid,
             .lived_ms = now(owner) - self.started_ms,
             .reason = std.meta.activeTag(reason),
             .silent_ms = if (reason == .heartbeat_timeout) @as(?i64, reason.heartbeat_timeout) else null,
-            .origin = if (stopping) null else @as(?log.Origin, .unknown),
+            .self_reported = reported != null,
+            .commit_available_mib = if (sampled) |value| @as(?u64, value.available_bytes >> 20) else null,
+            .commit_limit_mib = if (sampled) |value| @as(?u64, value.limit_bytes >> 20) else null,
+            .cause = cause,
+            .origin = if (cause) |value| @as(?log.Origin, if (value == .resource_exhaustion) .environment else .unknown) else null,
         });
         self.pending.close();
         self.watch_stop.set(self.owner.io);
@@ -758,19 +891,21 @@ const Generation = struct {
         self.calls_mutex.unlock(self.owner.io);
         owner.mutex.lockUncancelable(owner.io);
         if (owner.current == self) owner.current = null;
-        if (!stopping) {
-            owner.noteLossLocked(now(owner) - self.started_ms);
+        if (cause) |value| {
+            owner.noteLossLocked(now(owner) - self.started_ms, value);
             const range: RouteRange = .{
                 .first = self.floor,
                 .end = self.floor + generation_span,
                 .process_id = self.host.pid,
                 .spawned_unix_ms = self.spawned_unix_ms,
+                .cause = value,
             };
             owner.loss = if (owner.loss) |earlier| .{
                 .first = @min(earlier.first, range.first),
                 .end = @max(earlier.end, range.end),
                 .process_id = range.process_id,
                 .spawned_unix_ms = range.spawned_unix_ms,
+                .cause = if (earlier.cause == range.cause) range.cause else .unexpected,
             } else range;
         }
         owner.mutex.unlock(owner.io);
@@ -1066,6 +1201,7 @@ fn receiveFrame(self: *Generation, kind: agent_link.Kind, correlation: u64, byte
                     if (self.callbacks.get(target)) |callback| callback.withdraw();
                     self.calls_mutex.unlock(owner.io);
                 },
+                .resource_failure => |failure| self.noteReport(failure),
                 .credit, .ping => return error.InvalidControl,
             }
         },
