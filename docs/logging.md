@@ -326,6 +326,12 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 附件错误的含义只由 Product 决定（`refuseAttachmentAdd`），Bridge 只编码结果。
 - 记忆存储的写入因系统原因失败时记 `memory.operation_failed`，结果不确定（`OutcomeUnknown`）也算。`operation` 取 `save`、`update`、`delete`、`index`、`settings` 或 `scope`，`stage` 取文件层停下的步骤，`error` 是文件层返回的错误名，`cause` 是停下那一步自己的原因（文件层 `Diagnostic` 的 `Cause`，例如 `in_use`），`origin` 按 `cause` 判断。不带路径、名字或内容。版本冲突、上限、含凭据、已有同名文件这些存储自己的答复不记。存储目录打不开时记 `storage.open_failed`（`store=memory`）。
 - 全局指令读写因系统原因失败时记 `instructions.operation_failed`。保存区分读取原文件、建目录、命名、创建、写入、保留权限、同步、改名；读取只记 `io_error`。冲突、过长、非文本、含凭据这些编辑器自己的答复不记。
+- HTML 成果的本机网页服务只记站点的生命周期，不记单个请求，也不记路径、文件名或 URL。
+  - 站点开始服务（第一次交给浏览器）记 `web_site.serving`（info，`port`）。
+  - 站点停止记 `web_site.stopped`（info）：`port`、`reason`（`workspace_revoked`、`evicted`、`shutdown`），以及它按规则拒绝过的请求数 `refused`（只算 400、403、405）。从没交给浏览器就停掉的站点不记。
+  - 原来的端口被别人占着、换了新端口，记 `web_site.address_changed`（warn，`from_port`、`port`）。
+  - 端口登记解不开而被隔离，记 `web_site.registry_quarantined`（warn，`reason`，`origin=unknown`）。
+  - 打开时站点起不来记 `web_site.start_failed`（error）：`stage`（`folder`、`registry`、`bind`、`ports`、`commit`、`capacity`、`start`）、`error`、`origin`。界面得到的打开失败另由 `file.operation_failed` 记一次。
 - 设置的保存和旧设置导入写入失败时记 `settings.operation_failed`，阶段取文件层的步骤。设置存储在启动时就不可用的，已在打开时记过，不再记。
 - 自动工作区根目录在启动时打不开、或恢复后与已有工作区冲突时，记一次 `workspace.operation_failed`（warn）。选择、重置、重试根目录的命令失败仍由 `bridge.command_failed` 记录。
 - `workspace.open_failed` 带平台给的错误名，Host 自身的问题记 `internal`。打开外部链接失败时记一次 `bridge.command_failed`，不记地址。

@@ -7,6 +7,7 @@ const automation_api = @import("metawork_automation");
 const logging = @import("app_logging");
 const app_window = @import("window.zig");
 const output_file = @import("app_output_file");
+const web_site = @import("web_site.zig");
 
 pub const TrayCommandResult = enum {
     handled,
@@ -77,6 +78,8 @@ pub const Adapter = struct {
     trace_product_delivery: bool = false,
     native_runtime: ?*native_sdk.Runtime = null,
     platform_services: ?native_sdk.platform.PlatformServices = null,
+    /// Serves HTML outputs that sit in a folder of their Workspace.
+    web_sites: ?*web_site.Sites = null,
     required_wake: ?RequiredWake = null,
     window: app_window.State = .{},
     /// The display language the Renderer reported last. The Host's own text
@@ -205,6 +208,7 @@ pub const Adapter = struct {
         return openKindOn(builtin.os.tag, .{
             .default_app = services_value.open_external_url_fn != null,
             .browser = services_value.default_app_fn != null and services_value.open_path_fn != null,
+            .site = services_value.open_external_url_fn != null and self.web_sites != null,
         }, relative);
     }
 
@@ -214,18 +218,27 @@ pub const Adapter = struct {
         default_app: bool = false,
         /// The application the system opens https URLs with, named explicitly.
         browser: bool = false,
+        /// The local web site server, and the system's opener for its URL.
+        site: bool = false,
     };
 
     /// The list holds because the extension alone decides what opens a file.
     /// On macOS an extended attribute or a Finder alias can name another
     /// application, so nothing is handed to the default one there until that
     /// is verified. HTML names the application it goes to: the default
-    /// browser, whatever opens `.html` files.
+    /// browser, whatever opens `.html` files. HTML in a folder of its
+    /// Workspace goes there as a local web site, so it needs that server
+    /// and an opener for its URL; HTML in the Workspace root goes as a file.
     fn openKindOn(os: std.Target.Os.Tag, openers: Openers, relative: []const u8) ?control_ports.FileOpenKind {
         return switch (output_file.openKind(relative) orelse return null) {
-            .browser => if (openers.browser) .browser else null,
+            .browser => if (if (inFolder(relative)) openers.site else openers.browser) .browser else null,
             .office, .app => if (os == .windows and openers.default_app) .default_app else null,
         };
+    }
+
+    /// Whether an output is in a folder of its Workspace rather than its root.
+    fn inFolder(relative: []const u8) bool {
+        return std.mem.indexOfScalar(u8, relative, '/') != null;
     }
 
     const FileEffect = struct {
@@ -234,6 +247,9 @@ pub const Adapter = struct {
         root: []u8,
         relative: []u8,
         proof: ?output_file.Proof = null,
+        /// The site an HTML output in a folder opens from, once its server
+        /// is ready; it serves nothing until `perform` activates it.
+        site: ?web_site.Prepared = null,
 
         fn request(self: *const FileEffect) output_file.Request {
             return .{ .workspace_root = self.root, .relative_path = self.relative, .main_thread_id = self.adapter.main_thread_id };
@@ -245,6 +261,10 @@ pub const Adapter = struct {
                 .locate, .reveal, .copy_path => try output_file.locate(self.adapter.io, self.request(), cancelled),
                 .open => try output_file.inspectOpen(self.adapter.io, self.request(), cancelled),
             };
+            if (self.kind == .open and output_file.openKind(self.relative) == .browser and inFolder(self.relative)) {
+                const sites = self.adapter.web_sites orelse return error.UnsupportedService;
+                self.site = try sites.prepare(self.root, self.relative, cancelled);
+            }
         }
 
         fn perform(context: *anyopaque) !void {
@@ -302,7 +322,7 @@ pub const Adapter = struct {
             // any error after that says the system did not take it: the system
             // platforms report that as `UnsupportedService`.
             switch (fileOpenKind(self.adapter, self.relative) orelse return error.UnsupportedService) {
-                .browser => {
+                .browser => if (inFolder(self.relative)) try self.openSite() else {
                     const runtime = self.adapter.native_runtime orelse return error.RuntimeUnavailable;
                     const path = try nativePath(allocator, style, absolute);
                     defer allocator.free(path);
@@ -319,9 +339,22 @@ pub const Adapter = struct {
             }
         }
 
+        /// The only hand-off of an HTML output in a folder: its site starts
+        /// serving, and the system opens the URL the site owner built for
+        /// it, `http://127.0.0.1:<port>/<name>`, in the default browser.
+        fn openSite(self: *FileEffect) !void {
+            const sites = self.adapter.web_sites orelse return error.RuntimeUnavailable;
+            const site = if (self.site) |*prepared| prepared else return error.RestrictedOutput;
+            const url = sites.activate(site) catch return error.FileOpenFailed;
+            const services_value = self.adapter.platform_services orelse return error.RuntimeUnavailable;
+            services_value.openExternalUrl(url) catch return error.FileOpenFailed;
+        }
+
         fn release(context: *anyopaque) void {
             const self: *FileEffect = @ptrCast(@alignCast(context));
             std.debug.assert(std.Thread.getCurrentId() == self.adapter.main_thread_id);
+            // A site this open bound and never handed to the browser stops.
+            if (self.site) |*site| if (self.adapter.web_sites) |sites| sites.release(site);
             const allocator = std.heap.c_allocator;
             allocator.free(self.root);
             allocator.free(self.relative);
@@ -1409,11 +1442,18 @@ test "SDK consumption file open hands a listed type to the system once and nothi
         try std.testing.expectEqual(@as(?control_ports.FileOpenKind, .default_app), Adapter.openKindOn(.windows, .{ .default_app = true }, name));
         try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), Adapter.openKindOn(.macos, .{ .default_app = true, .browser = true }, name));
     }
-    // HTML goes to the browser, on both platforms, when the system can name it.
+    // HTML goes to the browser, on both platforms, when the system can name
+    // it: from the Workspace root as a file, from a folder as a local web
+    // site, which needs that server and an opener for its URL instead.
     try std.testing.expectEqual(@as(?control_ports.FileOpenKind, .browser), port.open_kind_fn(port.context, "a.html"));
+    try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), port.open_kind_fn(port.context, "site/a.html"));
     for ([_]std.Target.Os.Tag{ .windows, .macos }) |os| {
         try std.testing.expectEqual(@as(?control_ports.FileOpenKind, .browser), Adapter.openKindOn(os, .{ .browser = true }, "a.html"));
-        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), Adapter.openKindOn(os, .{ .default_app = true }, "a.html"));
+        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), Adapter.openKindOn(os, .{ .default_app = true, .site = true }, "a.html"));
+        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, .browser), Adapter.openKindOn(os, .{ .site = true }, "site/a.html"));
+        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), Adapter.openKindOn(os, .{ .browser = true, .default_app = true }, "site/a.html"));
+        // A site serves HTML; every other type still goes by the list.
+        try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), Adapter.openKindOn(os, .{ .site = true }, "site/a.exe"));
     }
     for ([_][]const u8{ "a.exe", "a.xml", "README" }) |name| {
         try std.testing.expectEqual(@as(?control_ports.FileOpenKind, null), port.open_kind_fn(port.context, name));
@@ -1490,6 +1530,93 @@ test "SDK consumption HTML output opens in the https application through Runtime
     try std.testing.expectEqual(@as(usize, 1), harness.null_platform.open_path_count);
     try std.testing.expectEqualStrings(expected, harness.null_platform.lastOpenedPath());
     try std.testing.expectEqualStrings("browser.app", harness.null_platform.lastOpenedApp().?);
+}
+
+test "SDK consumption HTML output in a folder opens its local web site through the system opener" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const fs_engine = @import("metawork_fs_engine");
+    const Spy = struct {
+        var calls: usize = 0;
+        var url: [web_site.max_url_bytes]u8 = undefined;
+        var url_len: usize = 0;
+        fn open(_: ?*anyopaque, value: []const u8) !void {
+            calls += 1;
+            @memcpy(url[0..value.len], value);
+            url_len = value.len;
+        }
+    };
+    Spy.calls = 0;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "data");
+    try tmp.dir.createDirPath(io, "workspace/site");
+    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/site/report.html", .data = "<p>report</p>" });
+    const root = try tmp.dir.realPathFileAlloc(io, "workspace", allocator);
+    defer allocator.free(root);
+    const data = try tmp.dir.realPathFileAlloc(io, "data", allocator);
+    defer allocator.free(data);
+    var engine: fs_engine.Engine = undefined;
+    engine.init(io);
+    defer engine.deinit();
+    var sites: web_site.Sites = undefined;
+    sites.init(allocator, .{ .files = engine.files(0), .data_root = data, .ports = web_site.portsFor(.automation) });
+    defer sites.deinit();
+    const harness = try native_sdk.TestHarness().create(allocator, .{});
+    defer harness.destroy(allocator);
+    var adapter = Adapter.init(io, std.Thread.getCurrentId());
+    adapter.native_runtime = &harness.runtime;
+    adapter.platform_services = harness.runtime.options.platform.services;
+    adapter.platform_services.?.open_external_url_fn = Spy.open;
+    const port = adapter.fileEffects();
+    // Without the server, a folder's HTML has nowhere to open.
+    try std.testing.expectError(error.UnsupportedService, port.prepare_fn(port.context, root, "site/report.html", .open));
+    adapter.web_sites = &sites;
+    try std.testing.expectEqual(@as(?control_ports.FileOpenKind, .browser), port.open_kind_fn(port.context, "site/report.html"));
+
+    var effect = try port.prepare_fn(port.context, root, "site/report.html", .open);
+    defer effect.deinit();
+    var worker: TestFileEffect = .{ .effect = &effect };
+    try worker.inspect();
+    try std.testing.expectEqual(@as(usize, 0), Spy.calls);
+    const granted = [_][]const u8{native_sdk.security.permission_filesystem};
+    harness.runtime.options.security.permissions = &granted;
+    try effect.perform_fn(effect.context);
+    // Only the URL the site owner built goes out; no path is handed over.
+    try std.testing.expectEqual(@as(usize, 1), Spy.calls);
+    try std.testing.expectEqual(@as(usize, 0), harness.null_platform.open_path_count);
+    const url = Spy.url[0..Spy.url_len];
+    try std.testing.expect(std.mem.startsWith(u8, url, "http://127.0.0.1:"));
+    try std.testing.expect(std.mem.endsWith(u8, url, "/report.html"));
+    // The browser gets the page from that URL.
+    const port_text = url["http://127.0.0.1:".len..std.mem.lastIndexOfScalar(u8, url, '/').?];
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(try std.fmt.parseInt(u16, port_text, 10)) };
+    const stream = try address.connect(io, .{ .mode = .stream, .protocol = .tcp });
+    defer stream.close(io);
+    var write_buffer: [256]u8 = undefined;
+    var writer = stream.writer(io, &write_buffer);
+    try writer.interface.print("GET /report.html HTTP/1.1\r\nHost: 127.0.0.1:{s}\r\nSec-Fetch-Site: none\r\n\r\n", .{port_text});
+    try writer.interface.flush();
+    var read_buffer: [1024]u8 = undefined;
+    var reader = stream.reader(io, &read_buffer);
+    const response = try reader.interface.allocRemaining(allocator, .limited(4096));
+    defer allocator.free(response);
+    try std.testing.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.endsWith(u8, response, "\r\n\r\n<p>report</p>"));
+
+    // An open whose site never served stops it again when it is released.
+    var unperformed = try port.prepare_fn(port.context, root, "site/report.html", .open);
+    var unperformed_worker: TestFileEffect = .{ .effect = &unperformed };
+    try unperformed_worker.inspect();
+    unperformed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), Spy.calls);
+    // A system that does not take the URL fails the open.
+    adapter.platform_services.?.open_external_url_fn = struct {
+        fn refuse(_: ?*anyopaque, _: []const u8) !void {
+            return error.UnsupportedService;
+        }
+    }.refuse;
+    try std.testing.expectError(error.FileOpenFailed, effect.perform_fn(effect.context));
 }
 
 test "SDK consumption Output Save picker freezes selected path for worker publication" {

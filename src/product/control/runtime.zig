@@ -2014,6 +2014,8 @@ pub const Runtime = struct {
     file_actions: file_action.Lane = .{},
     file_effects: ?control_ports.FileEffects = null,
     file_save: ?control_ports.FileSave = null,
+    /// Stops what Application serves from a Workspace being revoked.
+    workspace_revocation: ?control_ports.WorkspaceRevocation = null,
     pending_file_saves: [file_action.max_in_flight]?struct { id: u64, input: file_action.Input } = @splat(null),
     permission_jobs: permission_job.Jobs = .{},
     automatic_title_jobs: title_job.Jobs = .{},
@@ -3959,6 +3961,10 @@ pub const Runtime = struct {
         return self.removeWorkspaceAtEpoch(workspace_id, workspace.epoch);
     }
 
+    pub fn setWorkspaceRevocation(self: *Runtime, revocation: control_ports.WorkspaceRevocation) void {
+        self.workspace_revocation = revocation;
+    }
+
     pub fn removeWorkspaceAtEpoch(
         self: *Runtime,
         workspace_id: u64,
@@ -3977,6 +3983,10 @@ pub const Runtime = struct {
             return err;
         };
         self.workspace.commitRemoval(&preparation);
+        // Revocation has begun: nothing Application serves from the
+        // Workspace's files outlives it, even if closing its Sessions fails
+        // below and the Workspace stays.
+        if (self.workspace_revocation) |revocation| revocation.revoke_fn(revocation.context, workspace.canonical_root);
         self.updateBoundSkillWorkspace(workspace);
         self.bumpRevision();
         defer self.reapTaskInputResources();
@@ -28100,6 +28110,39 @@ test "project pins need the project entry and leave with it" {
     try std.testing.expect(!revoked.visible and !revoked.project_entry and !revoked.project_pinned);
     try std.testing.expectError(error.UnknownWorkspace, control.setProjectPinnedAtEpoch(id, revoked.epoch, true));
     try std.testing.expect(try control.taskPinned(3));
+}
+
+test "revoking a Workspace stops what Application serves from it, and removing its project entry does not" {
+    const Spy = struct {
+        calls: usize = 0,
+        root: [4096]u8 = undefined,
+        len: usize = 0,
+
+        fn revoke(context: *anyopaque, root: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            @memcpy(self.root[0..root.len], root);
+            self.len = root.len;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var control = try testRuntime();
+    defer control.deinit();
+    var spy: Spy = .{};
+    control.setWorkspaceRevocation(.{ .context = &spy, .revoke_fn = Spy.revoke });
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const id = try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted });
+    const epoch = control.workspace.facts(id).?.epoch;
+    try control.removeProjectAtEpoch(id, epoch);
+    try std.testing.expectEqual(@as(usize, 0), spy.calls);
+    try std.testing.expectEqual(id, try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted }));
+    try std.testing.expectError(error.WorkspaceEpochMismatch, control.removeWorkspaceAtEpoch(id, epoch + 1));
+    try std.testing.expectEqual(@as(usize, 0), spy.calls);
+    try control.removeWorkspaceAtEpoch(id, epoch);
+    try std.testing.expectEqual(@as(usize, 1), spy.calls);
+    try std.testing.expectEqualStrings(root, spy.root[0..spy.len]);
 }
 
 test "restored project pins come back with their project entry" {

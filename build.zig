@@ -232,6 +232,8 @@ pub fn build(b: *std.Build) void {
     const settings_step = b.step("test-settings", "Run Application settings and the legacy preferences import tests");
     settings_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-settings", .root_module = test_modules.app, .filters = &.{ "settings", "legacy preferences import" } })).step);
     settings_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-settings-bridge", .root_module = test_modules.bridge, .filters = &.{"Dispatcher validates authority"} })).step);
+    const web_sites_step = b.step("test-web-sites", "Run the local web site server, its request rules and its port registry");
+    web_sites_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-web-sites", .root_module = test_modules.app, .filters = &.{"web site"} })).step);
     const drafts_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-product-drafts", .root_module = test_modules.product_drafts }));
     const drafts_step = b.step("test-drafts", "Run the drafts format, the Application drafts store and coordinator, and the drafts Bridge commands");
     drafts_step.dependOn(&drafts_tests.step);
@@ -589,6 +591,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-app-execution-host", .root_module = test_modules.app_execution_host },
         .{ .name = "metawork-app-execution-supervision", .root_module = test_modules.app_execution_supervision },
         .{ .name = "metawork-commit-headroom", .root_module = existingImport(test_modules.app_execution_supervision, "metawork_commit_headroom") },
+        .{ .name = "metawork-loopback-listen", .root_module = existingImport(test_modules.app, "metawork_loopback_listen") },
         .{ .name = "metawork-app-process-spawn", .root_module = test_modules.app_process_spawn },
         .{ .name = "metawork-app-credential-failure", .root_module = test_modules.app_credential_failure },
         .{ .name = "metawork-agent-present-files", .root_module = test_modules.agent_present_files },
@@ -701,6 +704,8 @@ pub fn build(b: *std.Build) void {
             execution_supervision_step.dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == existingImport(test_modules.metawork_oauth_loopback_transport, "metawork_select_start"))
             b.step("test-select-start", "Run partial Select registration cleanup tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == existingImport(test_modules.app, "metawork_loopback_listen"))
+            b.step("test-loopback-listen", "Run the exclusive loopback listener tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == existingImport(test_modules.app_execution_server, "metawork_thread"))
             b.step("test-thread", "Run the reserved-stack thread start tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == existingImport(test_modules.app, "metawork_http_transport"))
@@ -3889,6 +3894,14 @@ fn wireAgentCore(
     app.addImport("metawork_oauth_loopback_transport", metawork_oauth_loopback_transport);
     app.addImport("metawork_select_start", metawork_select_start);
     app.addImport("metawork_commit_headroom", metawork_commit_headroom);
+    // The listeners of HTML outputs' local web sites: exclusive, on the
+    // loopback address only.
+    const metawork_loopback_listen = b.createModule(.{
+        .root_source_file = b.path("src/foundation/loopback_listen.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    app.addImport("metawork_loopback_listen", metawork_loopback_listen);
     app.addImport("app_fault", app_fault);
     app.addImport("metawork_http_memory", metawork_http_memory);
     app.addImport("metawork_http_transport", metawork_http_transport);
