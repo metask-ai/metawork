@@ -24,6 +24,7 @@ const log = @import("metawork_log_contract");
 const app_identity = @import("metawork_app_identity");
 const output_file = @import("app_output_file");
 const select_start = @import("metawork_select_start");
+const loopback_listen = @import("metawork_loopback_listen");
 const rules = @import("web_site_request.zig");
 const registry = @import("web_site_registry.zig");
 
@@ -196,7 +197,7 @@ pub const Sites = struct {
             }
         } else bound = try self.allocate(&candidate);
         var listener_owned = true;
-        defer if (listener_owned) bound.listener.deinit(io_value);
+        defer if (listener_owned) loopback_listen.close(&bound.listener, io_value);
         candidate.put(path, bound.port, now_ms, LiveView{ .sites = self }) catch |err| return self.startFailed(.registry, err);
         var diagnostic: fs.Diagnostic = undefined;
         registry.commit(self.allocator, io_value, self.options.files, self.options.data_root, &candidate, &diagnostic) catch |err| return self.startFailed(.commit, err);
@@ -340,9 +341,11 @@ pub const Sites = struct {
         return path;
     }
 
+    /// Only the loopback address, and only this site: a port another socket
+    /// holds answers AddressInUse, and none binds the site's while it listens.
     fn bind(self: *Sites, port: u16) !net.Server {
         if (builtin.is_test) if (self.test_bind) |hook| if (hook(port)) |err| return err;
-        return listen(self.io(), port);
+        return loopback_listen.listen(port, 16);
     }
 
     fn loadedRegistry(self: *Sites) !*registry.Registry {
@@ -430,7 +433,7 @@ pub const Sites = struct {
         const io_value = self.io();
         if (site.accept) |*accept| accept.cancel(io_value);
         site.connections.cancel(io_value);
-        site.listener.deinit(io_value);
+        loopback_listen.close(&site.listener, io_value);
         // A site never handed to the browser served nothing.
         if (reason) |why| if (site.active.load(.acquire))
             self.record(.info, .@"web_site.stopped", .{ .port = site.port, .reason = why, .refused = site.refused.load(.monotonic) });
@@ -477,66 +480,6 @@ fn prepared(site: u64, port: u16, name: []const u8) Prepared {
     // The name passed the same rules above.
     open.url_len = (rules.entryUrl(port, name, &open.url_bytes) orelse unreachable).len;
     return open;
-}
-
-const kernel_backlog = 16;
-
-/// Only the loopback address: nothing off this machine reaches a site.
-fn listen(io: std.Io, port: u16) !net.Server {
-    const address: net.IpAddress = .{ .ip4 = .loopback(port) };
-    // Windows binds a port again whatever TIME_WAIT connections it still
-    // has, and its SO_REUSEADDR would let another socket bind this one.
-    if (builtin.os.tag == .windows) return address.listen(io, .{ .kernel_backlog = kernel_backlog, .reuse_address = false });
-    return .{
-        .socket = .{ .handle = try listenReusable(port), .address = address },
-        .options = if (net.Server.AcceptOptions != void) .{ .mode = .stream, .protocol = .tcp } else {},
-    };
-}
-
-/// POSIX: SO_REUSEADDR alone. A connection this side closed first leaves
-/// its port in TIME_WAIT for about half a minute; without the option a
-/// restart in that time could not bind the site's port again, and the site
-/// would move to a new one, leaving what the browser keeps for it behind.
-/// SO_REUSEPORT is not set (std's `reuse_address` sets both), so no other
-/// socket binds this address while it listens.
-fn listenReusable(port: u16) !std.posix.fd_t {
-    const posix = std.posix;
-    const darwin = builtin.os.tag.isDarwin();
-    const socket_type: u32 = posix.SOCK.STREAM | if (darwin) 0 else posix.SOCK.CLOEXEC;
-    const opened = posix.system.socket(posix.AF.INET, socket_type, posix.IPPROTO.TCP);
-    switch (posix.errno(opened)) {
-        .SUCCESS => {},
-        .MFILE => return error.ProcessFdQuotaExceeded,
-        .NFILE => return error.SystemFdQuotaExceeded,
-        .NOBUFS, .NOMEM => return error.SystemResources,
-        else => |err| return posix.unexpectedErrno(err),
-    }
-    const fd: posix.fd_t = @intCast(opened);
-    errdefer _ = posix.system.close(fd);
-    if (darwin) while (true) switch (posix.errno(posix.system.fcntl(fd, posix.F.SETFD, @as(usize, posix.FD_CLOEXEC)))) {
-        .SUCCESS => break,
-        .INTR => continue,
-        else => |err| return posix.unexpectedErrno(err),
-    };
-    const on: c_int = 1;
-    try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&on));
-    var address: posix.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f00_0001) };
-    while (true) switch (posix.errno(posix.system.bind(fd, @ptrCast(&address), @sizeOf(posix.sockaddr.in)))) {
-        .SUCCESS => break,
-        .INTR => continue,
-        .ADDRINUSE => return error.AddressInUse,
-        .ACCES => return error.AccessDenied,
-        .ADDRNOTAVAIL => return error.AddressUnavailable,
-        .NOMEM, .NOBUFS => return error.SystemResources,
-        else => |err| return posix.unexpectedErrno(err),
-    };
-    while (true) switch (posix.errno(posix.system.listen(fd, kernel_backlog))) {
-        .SUCCESS => break,
-        .INTR => continue,
-        .ADDRINUSE => return error.AddressInUse,
-        else => |err| return posix.unexpectedErrno(err),
-    };
-    return fd;
 }
 
 /// Whether `path` is inside the directory `root`. Both are canonical; on

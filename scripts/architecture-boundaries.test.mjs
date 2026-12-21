@@ -307,6 +307,7 @@ const foundationEngines = [
   "metawork_storage_sqlite",
   "metawork_commit_headroom",
   "metawork_thread",
+  "metawork_loopback_listen",
 ];
 
 /**
@@ -457,6 +458,21 @@ const foundationSystemSymbols = new Map([
     {
       kernel32: ["GetCurrentThreadStackLimits"],
       ntdll: ["NtTerminateThread"],
+    },
+  ],
+  [
+    "src/foundation/loopback_listen.zig",
+    {
+      ws2_32: [
+        "WSACleanup",
+        "WSAGetLastError",
+        "WSASocketW",
+        "WSAStartup",
+        "bind",
+        "closesocket",
+        "listen",
+        "setsockopt",
+      ],
     },
   ],
 ]);
@@ -4291,9 +4307,18 @@ test("Native SDK use needs no compatibility seam", () => {
     siteRules,
     /writer\.print\("http:\/\/" \+\+ loopback_host \+\+ ":\{d\}\/", \.\{port\}\)/,
   );
-  // A site listens on the loopback address only, never answers with CORS,
-  // and hands nothing to the system itself.
-  assert.match(siteOwner, /\.ip4 = \.loopback\(port\)/);
+  // A site listens on the loopback address only, through the exclusive
+  // listener, never answers with CORS, and hands nothing to the system
+  // itself.
+  assert.match(siteOwner, /return loopback_listen\.listen\(port, 16\);/);
+  assert.doesNotMatch(siteOwner, /\.listen\(io|reuse_address/);
+  const listener = read("src/foundation/loopback_listen.zig").replace(
+    /^\s*\/\/.*$/gm,
+    "",
+  );
+  assert.match(listener, /const loopback_address: u32 = 0x7f00_0001;/);
+  assert.match(listener, /\.address = \.\{ \.ip4 = \.loopback\(port\) \}/);
+  assert.doesNotMatch(listener, /REUSEPORT|INADDR_ANY|\.unspecified/);
   assert.doesNotMatch(
     siteOwner + siteRules,
     /openExternalUrl|openPath|Access-Control-Allow|\.unspecified|0\.0\.0\.0|INADDR_ANY/,
