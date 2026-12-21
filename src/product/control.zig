@@ -87,6 +87,7 @@ pub const skillMutationMayHaveCommitted = runtime_impl.skillMutationMayHaveCommi
 pub const PermissionChoice = runtime_impl.PermissionChoice;
 pub const UiResponse = runtime_impl.UiResponse;
 pub const Configuration = runtime_impl.Configuration;
+pub const CloseWork = runtime_impl.CloseWork;
 pub const Runtime = runtime_impl.Runtime;
 pub const ViewRequest = runtime_impl.ViewRequest;
 pub const projection_step_bytes = runtime_impl.projection_step_bytes;

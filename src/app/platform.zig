@@ -18,6 +18,7 @@ pub const unattended_wait_timer_id: u64 = 0x4d57_5541_5741_4954;
 pub const mcp_oauth_timer_id: u64 = 0x4d57_4d43_504f_4155;
 pub const mcp_catalog_timer_id: u64 = 0x4d57_4d43_5043_4154;
 pub const history_readback_timer_id: u64 = 0x4d57_4853_5452_4442;
+pub const close_retry_timer_id: u64 = 0x4d57_434c_5352_5459;
 
 // The Windows host takes its lifetime lock in wake(), and WebView2 handlers
 // hold that lock across synchronous Bridge callbacks. A worker that wakes
@@ -517,6 +518,19 @@ pub const Adapter = struct {
             return false;
         (self.native_runtime orelse return false).startTimer(
             history_readback_timer_id,
+            delay_ns,
+            false,
+        ) catch return false;
+        return true;
+    }
+
+    /// Arms the timer that starts again a Session close whose thread the
+    /// system had no room for, `delay_ms` from now.
+    pub fn armCloseRetryTimer(self: *Adapter, delay_ms: u64) bool {
+        const delay_ns = std.math.mul(u64, @max(delay_ms, 1), std.time.ns_per_ms) catch
+            return false;
+        (self.native_runtime orelse return false).startTimer(
+            close_retry_timer_id,
             delay_ns,
             false,
         ) catch return false;
