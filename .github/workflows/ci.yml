@@ -194,6 +194,17 @@ jobs:
       - *setup-node
       - *setup-zig
 
+      # The workspace volume's free space before the cache, after restoring
+      # it and after the run, in the log: what the cache limits below have to
+      # leave room for.
+      - name: Measure free disk space
+        id: disk-before
+        shell: pwsh
+        run: |
+          $free = ./scripts/ci/disk-free.ps1
+          "free-mib=$free" >> $env:GITHUB_OUTPUT
+          "$free MiB free on the workspace volume before the Native compilation cache."
+
       - name: Restore Native compilation cache
         id: native-cache
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -231,7 +242,9 @@ jobs:
           MATCHED: ${{ steps.native-cache.outputs.cache-matched-key }}
         run: |
           $mib = ./scripts/ci/native-cache-size.ps1 -ClearAboveMiB $env:CLEAR_ABOVE_MIB
-          "Restored $mib MiB from '$env:MATCHED'."
+          $free = ./scripts/ci/disk-free.ps1
+          "free-mib=$free" >> $env:GITHUB_OUTPUT
+          "Restored $mib MiB from '$env:MATCHED'; $free MiB free on the workspace volume."
 
       - *cache-zig-packages
       - *prepare-zig-cache
@@ -259,8 +272,9 @@ jobs:
           path: *native-cache-path
           key: ${{ steps.native-cache.outputs.cache-primary-key }}
 
-      # What the cache restored and what the run left in it, for judging the
-      # cache by its effect on the test graph.
+      # What the cache restored and what the run left in it, in the log for
+      # collecting across runs and in the summary for reading one, for judging
+      # the cache by its effect on the test graph.
       - name: Report the Native compilation cache
         if: ${{ !cancelled() && steps.native-cache-size.outcome == 'success' }}
         shell: pwsh
@@ -271,8 +285,12 @@ jobs:
           RESTORED: ${{ steps.native-cache-size.outputs.mib }}
           CLEARED: ${{ steps.native-cache-size.outputs.cleared }}
           LIMIT: ${{ matrix.native-cache-limit-mib }}
+          FREE_BEFORE: ${{ steps.disk-before.outputs.free-mib }}
+          FREE_RESTORED: ${{ steps.native-cache-size.outputs.free-mib }}
         run: |
           $after = ./scripts/ci/native-cache-size.ps1
+          $free = ./scripts/ci/disk-free.ps1
+          "After the run: $after MiB in the cache (restored $env:RESTORED MiB); $free MiB free on the workspace volume."
           $from = if ($env:MATCHED) { $env:MATCHED } else { 'no entry' }
           $note = if ($env:CLEARED -eq 'true') { ', over the limit, so cleared and built from nothing' } else { '' }
           @(
@@ -280,6 +298,7 @@ jobs:
             ''
             "- Restored: $env:RESTORED MiB from $from$note"
             "- After the run: $after MiB"
+            "- Free on the workspace volume: $env:FREE_BEFORE MiB before the cache, $env:FREE_RESTORED MiB after restoring it, $free MiB after the run"
             "- Main clears a restored cache over $env:LIMIT MiB"
           ) -join "`n" >> $env:GITHUB_STEP_SUMMARY
 

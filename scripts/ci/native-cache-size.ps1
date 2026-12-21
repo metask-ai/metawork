@@ -18,7 +18,10 @@ if ($paths.Count -gt 0) {
 }
 $mib = [long][math]::Round($bytes / 1MB)
 $cleared = $ClearAboveMiB -gt 0 -and $mib -gt $ClearAboveMiB
-if ($cleared) { Remove-Item -LiteralPath $paths -Recurse -Force }
+if ($cleared) {
+  Remove-Item -LiteralPath $paths -Recurse -Force
+  Write-Host "Over the $ClearAboveMiB MiB limit: cleared."
+}
 
 "mib=$mib" >> $env:GITHUB_OUTPUT
 "cleared=$(if ($cleared) { 'true' } else { 'false' })" >> $env:GITHUB_OUTPUT
