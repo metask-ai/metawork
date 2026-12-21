@@ -12,7 +12,12 @@ pub const Starvation = struct {
     refusing: std.atomic.Value(bool) = .init(false),
     /// What the window refused: allocations and thread starts.
     refused: std.atomic.Value(u64) = .init(0),
+    /// What a window opened by `openForRefusals` has still to refuse;
+    /// `timed` while a timer, not a count, closes the window.
+    left: std.atomic.Value(u64) = .init(timed),
     closer: ?std.Thread = null,
+
+    const timed = std.math.maxInt(u64);
 
     pub fn allocator(self: *Starvation) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &vtable };
@@ -21,8 +26,28 @@ pub const Starvation = struct {
     /// Whether a request made now is refused, counting it if so.
     pub fn refusesNow(self: *Starvation) bool {
         if (!self.refusing.load(.acquire)) return false;
+        var left = self.left.load(.acquire);
+        while (left != timed) {
+            if (left == 0) return false;
+            left = self.left.cmpxchgWeak(left, left - 1, .acq_rel, .acquire) orelse {
+                // The last refusal it had closes the window.
+                if (left == 1) self.refusing.store(false, .release);
+                break;
+            };
+        }
         _ = self.refused.fetchAdd(1, .monotonic);
         return true;
+    }
+
+    /// Opens the window now; it closes itself once it has refused `count`
+    /// requests. No clock decides how long it lasts: a process that asks for
+    /// nothing stays short until it asks, so whatever it is asked for first
+    /// is refused, however late that comes.
+    pub fn openForRefusals(self: *Starvation, count: u64) void {
+        std.debug.assert(count != 0 and count != timed);
+        std.debug.assert(self.closer == null);
+        self.left.store(count, .release);
+        self.refusing.store(true, .release);
     }
 
     /// Opens the window now and closes it `duration_ms` later.

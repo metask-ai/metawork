@@ -2977,9 +2977,30 @@ fn waitRunEnded(control: *product_control.Runtime, owner: *execution_client.Owne
     return error.RunNeverEnded;
 }
 
+/// Opens the execution process's window: the file it waits for, then the
+/// one it makes once the window is open. The first goes again before any
+/// later process could find it.
+fn starveExecution(dir: std.Io.Dir) !void {
+    const file = try dir.createFile(io, "starve-now", .{});
+    file.close(io);
+    var waited: u64 = 0;
+    while (true) : (waited += wait_tick_ms) {
+        if (dir.access(io, "starve-now.open", .{})) break else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        if (waited >= wait_limit_ms) return error.StarvationNeverOpened;
+        try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
+    }
+    try dir.deleteFile(io, "starve-now");
+}
+
 const ShortageCase = struct {
     /// The execution process's window, opened by the file it waits for.
     execution_ms: ?u64 = null,
+    /// Instead of a duration, the execution process's window closes once it
+    /// has refused this many requests.
+    execution_refusals: ?u64 = null,
     /// This process's window.
     window_ms: ?u64 = null,
     /// Ask for a third Task's Run while the execution process's window is
@@ -3001,8 +3022,11 @@ fn rideOutShortage(case: ShortageCase) !void {
     defer allocator.free(trigger);
     const starve_argument = try std.fmt.allocPrint(allocator, "--starve-on={s}:{d}", .{ trigger, case.execution_ms orelse 0 });
     defer allocator.free(starve_argument);
-    const argv: []const []const u8 = if (case.execution_ms != null)
-        &.{ fixture, "--with-runtime", "--hold-every-run", starve_argument }
+    const refusals_argument = try std.fmt.allocPrint(allocator, "--starve-refusals={d}", .{case.execution_refusals orelse 0});
+    defer allocator.free(refusals_argument);
+    const execution_starved = case.execution_ms != null or case.execution_refusals != null;
+    const argv: []const []const u8 = if (execution_starved)
+        &.{ fixture, "--with-runtime", "--hold-every-run", starve_argument, refusals_argument }
     else
         &.{ fixture, "--with-runtime", "--hold-every-run" };
 
@@ -3038,14 +3062,7 @@ fn rideOutShortage(case: ShortageCase) !void {
 
     // The shortage: the execution process's first, so that a request this
     // side sends late in its own reaches that one still short.
-    if (case.execution_ms != null) {
-        const file = try logs.dir.createFile(io, "starve-now", .{});
-        file.close(io);
-        // It looks for the file every 10 ms. Gone again before anything
-        // could start another process, which would find it too.
-        try std.Io.sleep(io, .fromMilliseconds(100), .awake);
-        try logs.dir.deleteFile(io, "starve-now");
-    }
+    if (execution_starved) try starveExecution(logs.dir);
     if (case.window_ms) |ms| try window.openFor(io, ms);
     // What crosses the link while it lasts: a Stop, both ways, and the
     // events and terminal it brings back.
@@ -3066,7 +3083,7 @@ fn rideOutShortage(case: ShortageCase) !void {
             if (third) |id| try std.testing.expectEqual(task_state.RunPhase.running, runPhase(&control, id));
 
             // Each side that was short logs one summary once it is quiet.
-            if (case.execution_ms != null) {
+            if (execution_starved) {
                 const fields = try waitExecutionRecord(logs.dir, pid, "execution.shortage_ended");
                 defer allocator.free(fields);
                 const summary = try parseSummary(fields);
@@ -3074,7 +3091,12 @@ fn rideOutShortage(case: ShortageCase) !void {
                 try std.testing.expectEqualStrings("recovered", summary.value.outcome);
                 // The request copy the reader could not make, waited out.
                 try std.testing.expect((summary.value.receive_copy orelse 0) >= 1);
-                try std.testing.expect(summary.value.waited_ms >= 100);
+                if (case.execution_refusals) |refusals| {
+                    // Each refusal was one interval's wait: the window closed
+                    // on its last, not on a clock.
+                    const interval: u64 = (agent_link.shortage.Policy{}).interval_ms;
+                    try std.testing.expectEqual(refusals * interval, summary.value.waited_ms);
+                } else try std.testing.expect(summary.value.waited_ms >= 100);
             }
             if (case.window_ms != null) {
                 var waited: u64 = 0;
@@ -3157,10 +3179,14 @@ test "a second-long shortage in the window's own process is waited out without g
 }
 
 test "a shortage in both processes at once is waited out on each side, inside the heartbeat's deadline" {
-    // The window's own opens 100 ms into the execution process's and ends
-    // 400 ms before it, so the Stop it holds back reaches that process still
-    // short: each side waits in turn, inside one shortage of both.
-    try rideOutShortage(.{ .execution_ms = 1_500, .window_ms = 1_000 });
+    // The execution process's window opens first and stays open until it has
+    // refused eight requests; the window's own opens after it and holds the
+    // Stop back for a second. The Stop then reaches that process still short,
+    // whenever it arrives, and is refused there eight times: each side waits
+    // in turn, inside one shortage of both. A window timed in the execution
+    // process instead raced the Stop across the processes: a runner slow by a
+    // few hundred milliseconds let it close before the Stop arrived.
+    try rideOutShortage(.{ .execution_refusals = 8, .window_ms = 1_000 });
 }
 
 test "an execution process still short when its allowance is spent ends as before, after logging the shortage" {
@@ -3238,10 +3264,7 @@ test "an execution process that cannot make room to read past its allowance says
     const pid = recorded.snapshot().pid;
     try std.testing.expect(pid != 0);
 
-    const file = try logs.dir.createFile(io, "starve-now", .{});
-    file.close(io);
-    try std.Io.sleep(io, .fromMilliseconds(100), .awake);
-    try logs.dir.deleteFile(io, "starve-now");
+    try starveExecution(logs.dir);
 
     const bytes = try allocator.alloc(u8, 256 * 1024);
     defer allocator.free(bytes);
