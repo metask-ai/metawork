@@ -174,8 +174,19 @@ pub const RouteRange = struct {
     process_id: u32 = 0,
     spawned_unix_ms: i64 = 0,
     /// Why the processes in the range were lost: their common cause, or
-    /// `unexpected` when they differ.
+    /// `unexpected` when they differ. It is the cause for every Session whose
+    /// route id is in `[first, end)`, and so for every Run those Sessions
+    /// carried when the process went.
     cause: supervision.Cause = .unexpected,
+
+    /// The numbers of the first and last process the range covers, as
+    /// `processNumberForSession` and the Run logs name them.
+    pub fn processes(self: RouteRange) struct { first: u32, last: u32 } {
+        return .{
+            .first = @intCast(execution_host.processNumber(self.first)),
+            .last = @intCast(execution_host.processNumber(self.end - 1)),
+        };
+    }
 };
 
 pub const Spawn = union(enum) {
@@ -519,33 +530,52 @@ pub const Owner = struct {
     }
 
     pub const Status = struct {
-        /// What an ask for a process meets now.
+        /// What an ask for a process meets now: `available` starts one when
+        /// none is running; `held`, `deferred` and `paused` are answered as
+        /// a process that died would answer, at once.
         availability: supervision.Availability,
+        /// Whether `restart` would let an ask start a process that it would
+        /// not start now: something holds starts back, and the owner is not
+        /// shutting down.
+        restart_available: bool,
         /// Why the latest process was lost, if one was.
         last_loss: ?supervision.Cause,
     };
 
     /// Whether starts are held back now, and why the latest process went.
+    ///
+    /// Any thread, the main thread included. Takes only the owner's short
+    /// lock, never the spawn lock, so a start under way -- which can hold
+    /// that for as long as a process takes to agree on identity -- does not
+    /// hold this up; nor does it read the machine.
     pub fn status(self: *Owner) Status {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        return .{ .availability = self.policy.availability(now(self)), .last_loss = self.last_cause };
+        const availability = self.policy.availability(now(self));
+        return .{
+            .availability = availability,
+            .restart_available = !self.shutting_down and availability != .available,
+            .last_loss = self.last_cause,
+        };
     }
 
     pub const RestartOutcome = enum {
-        /// A process was started.
-        started,
-        /// One was running already, and still is.
-        running,
-        /// None could be started.
-        unavailable,
+        /// Something held starts back -- a pause, a deferral or a hold --
+        /// and nothing does now.
+        resumed,
+        /// Nothing held starts back. The counts were cleared all the same.
+        not_held,
+        /// The owner is shutting down and starts nothing any more.
         shutting_down,
     };
 
-    /// Someone asked, in so many words, for the process to be started: every
-    /// count that holds a start back starts over -- a pause, a deferral, a
-    /// hold -- and one is started now if none is running. Waits for that
-    /// start as any first ask does.
+    /// Someone asked, in so many words, for the process to be started
+    /// again: every count that holds a start back starts over -- the pause,
+    /// the deferral, the hold and the losses counted towards them.
+    ///
+    /// Starts nothing itself: the next ask starts a process, as every start
+    /// is made on demand. Any thread, the main thread included, and never
+    /// waits, for the same reason as `status`.
     pub fn restart(self: *Owner) RestartOutcome {
         self.mutex.lockUncancelable(self.io);
         if (self.shutting_down) {
@@ -554,18 +584,11 @@ pub const Owner = struct {
         }
         const previous = self.policy.availability(now(self));
         self.policy.restart();
-        const running: ?u32 = if (self.current) |generation|
-            if (generation.lost.load(.acquire)) null else generation.number
-        else
-            null;
         self.mutex.unlock(self.io);
         if (self.options.log_sink) |sink| sink.record(.info, .@"execution.restart_requested", .{
             .previous = previous,
-            .running = running != null,
         });
-        const generation = self.ensure() orelse return .unavailable;
-        defer generation.release();
-        return if (running == generation.number) .running else .started;
+        return if (previous == .available) .not_held else .resumed;
     }
 
     fn sendCreditLocked(self: *Owner, generation: *Generation, force: bool) void {

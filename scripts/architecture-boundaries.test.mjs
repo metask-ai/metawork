@@ -4973,7 +4973,12 @@ test("execution logging owners only emit classified failures, identifiers and me
       "commit_limit_mib",
     ],
     "execution.starts_paused": ["origin", "losses", "window_ms"],
-    "execution.restart_requested": ["previous", "running"],
+    "execution.restart_requested": ["previous"],
+    "execution.sessions_abandoned": [
+      "first_process_number",
+      "last_process_number",
+      "cause",
+    ],
     "execution.resource_failure_reported": [
       "origin",
       "process_number",

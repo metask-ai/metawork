@@ -1366,6 +1366,15 @@ const App = struct {
                     );
                     if (summary.len != 0) logging.record(.@"execution.fault_reported", .{ .pid = range.process_id, .report_bytes = summary.len });
                 }
+                // Which Sessions, and so which interrupted Runs, the loss
+                // took, and why, side by side: what the Runs' interruption
+                // is read against until Product carries the cause itself.
+                const processes = range.processes();
+                logging.record(.@"execution.sessions_abandoned", .{
+                    .first_process_number = processes.first,
+                    .last_process_number = processes.last,
+                    .cause = range.cause,
+                });
                 control.abandonSessionsInRouteRange(range.first, range.end);
                 control.expireMcpCatalog();
                 control.expireSkillCatalogs();

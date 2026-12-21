@@ -1874,7 +1874,7 @@ test "a process that dies on every start is not started again on every ask" {
         try std.testing.expectEqual(@as(u32, @intCast(start)), owner.started);
     }
     try expectStartHeld(&holds, 1, 3, 2_000);
-    try std.testing.expectEqual(execution_client.Owner.Status{ .availability = .held, .last_loss = .unexpected }, owner.status());
+    try std.testing.expectEqual(execution_client.Owner.Status{ .availability = .held, .restart_available = true, .last_loss = .unexpected }, owner.status());
     // Held, no ask starts one until the hold is over, however many come.
     try starts.askHeld(100);
     clock.advance(1_999);
@@ -1897,22 +1897,18 @@ test "a process that dies on every start is not started again on every ask" {
     // Paused, no ask starts one, however long after the hold.
     clock.advance(3_600_000);
     try starts.askHeld(100);
-    try std.testing.expectEqual(execution_client.Owner.Status{ .availability = .paused, .last_loss = .unexpected }, owner.status());
+    try std.testing.expectEqual(execution_client.Owner.Status{ .availability = .paused, .restart_available = true, .last_loss = .unexpected }, owner.status());
 
-    // Asked for in so many words, a process starts at once, and every count
-    // starts over: its death is the first quick loss, not the fifth.
-    switch (owner.restart()) {
-        .started, .unavailable => {},
-        else => |outcome| return std.testing.expectEqual(execution_client.Owner.RestartOutcome.started, outcome),
-    }
+    // Asked for in so many words, every count starts over. That starts
+    // nothing by itself; the next ask does, and its death is the first quick
+    // loss, not the fifth.
+    try std.testing.expectEqual(execution_client.Owner.RestartOutcome.resumed, owner.restart());
+    try std.testing.expectEqual(@as(u32, 4), owner.started);
+    try std.testing.expectEqual(execution_client.Owner.Status{ .availability = .available, .restart_available = false, .last_loss = .unexpected }, owner.status());
+    try std.testing.expectEqual(execution_client.Owner.RestartOutcome.not_held, owner.restart());
+    try starts.askAndLose();
     try std.testing.expectEqual(@as(u32, 5), owner.started);
-    var waited: u64 = 0;
-    while (starts.quickLosses() != 1) : (waited += wait_tick_ms) {
-        if (waited >= wait_limit_ms) return error.LossNeverCounted;
-        try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
-    }
-    _ = owner.takeLoss();
-    owner.sweep();
+    try std.testing.expectEqual(@as(u32, 1), starts.quickLosses());
     try starts.askAndLose();
     try std.testing.expectEqual(@as(u32, 6), owner.started);
     try std.testing.expectEqual(@as(usize, 2), holds.snapshot().count);
@@ -1981,7 +1977,10 @@ test "a process out of memory says so, and the next start waits until the machin
     if (port.createSessionRoute(plainSessionOptions(root))) |_| return error.ProcessServed else |_| {}
     const range = try waitForLoss(&owner);
     try std.testing.expectEqual(.resource_exhaustion, range.cause);
-    try std.testing.expectEqual(execution_client.Owner.Status{ .availability = .deferred, .last_loss = .resource_exhaustion }, owner.status());
+    // The cause is for the Sessions of the process it names, and no other.
+    try std.testing.expectEqual(@as(u32, 1), range.processes().first);
+    try std.testing.expectEqual(@as(u32, 1), range.processes().last);
+    try std.testing.expectEqual(execution_client.Owner.Status{ .availability = .deferred, .restart_available = true, .last_loss = .resource_exhaustion }, owner.status());
 
     // Each fact on its own. The process's report, with the machine as it
     // read it: a real reading on Windows, none elsewhere.
@@ -2053,7 +2052,64 @@ test "a process out of memory says so, and the next start waits until the machin
     try std.testing.expectEqual(.unexpected, again.cause);
     try std.testing.expectEqual(@as(usize, 2), reports.snapshot().count);
     try std.testing.expectEqual(@as(usize, 1), deferrals.snapshot().count);
-    try std.testing.expectEqual(execution_client.Owner.Status{ .availability = .available, .last_loss = .unexpected }, owner.status());
+    try std.testing.expectEqual(execution_client.Owner.Status{ .availability = .available, .restart_available = false, .last_loss = .unexpected }, owner.status());
+}
+
+test "status and a restart answer while a start is under way" {
+    // A start holds the spawn lock until its process has agreed on identity,
+    // and the main thread asks for both, so neither may wait for that lock.
+    // The gate holds a start there; were either to wait, the gate would give
+    // way at its own limit and the start would be seen to finish first.
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    const Gate = struct {
+        entered: std.Io.Event = .unset,
+        open: std.Io.Event = .unset,
+
+        fn call(context: ?*anyopaque, _: *const std.atomic.Value(bool)) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.entered.set(io);
+            self.open.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(wait_limit_ms), .clock = .awake } }) catch {};
+        }
+    };
+    const Asking = struct {
+        fn run(owner: *execution_client.Owner, root: []const u8, done: *std.atomic.Value(bool)) void {
+            if (owner.runtimePort().createSessionRoute(plainSessionOptions(root))) |_| {} else |_| {}
+            done.store(true, .release);
+        }
+    };
+    var gate: Gate = .{};
+    var wake: Wake = .{};
+    var owner: execution_client.Owner = undefined;
+    try owner.init(io, allocator, .{
+        .identity = matching_identity,
+        .message_limits = fixture_message_limits,
+        .queue_limits = .{},
+        .spawn = .{ .explicit = &.{ fixture, "--with-runtime", "--no-runtime" } },
+        .wake = wake.notifier(),
+        .after_start = .{ .context = &gate, .call_fn = Gate.call },
+    });
+    defer owner.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+
+    var done: std.atomic.Value(bool) = .init(false);
+    const asking = try std.Thread.spawn(.{}, Asking.run, .{ &owner, root, &done });
+    gate.entered.waitUncancelable(io);
+    const status = owner.status();
+    const restarted = owner.restart();
+    const answered_first = !done.load(.acquire);
+    gate.open.set(io);
+    asking.join();
+    try std.testing.expect(answered_first);
+    // The held process may already have been lost by then; one loss holds
+    // nothing back either way.
+    try std.testing.expectEqual(.available, status.availability);
+    try std.testing.expect(!status.restart_available);
+    try std.testing.expectEqual(execution_client.Owner.RestartOutcome.not_held, restarted);
+    _ = try waitForLoss(&owner);
 }
 
 test "a deferral ends at its cap while the machine stays low" {
