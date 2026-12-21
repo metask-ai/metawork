@@ -20,6 +20,11 @@
 //!   * `--hold-runs` -- in the first process only (floor zero), the first
 //!     Session's Run reports that it is executing tools and then waits until
 //!     it is aborted.
+//!   * `--hold-every-run` -- every Session's Run does that, in every process.
+//!   * `--starve-on=<path>:<ms>` -- once a file appears at `path`, for `ms`
+//!     every allocation the link makes and every request thread it starts is
+//!     refused, as a machine out of commit refuses them; nothing runs short
+//!     for real. The fake Core's own allocations are not the link's.
 //!   * `--complete-after-approval` -- return naturally after one Host answer.
 //!   * `--lose-mode-reply` -- exit after accepting a live update, before its RPC replies.
 //!   * `--repeated-approval` -- request two permissions with a provenance event between them.
@@ -71,6 +76,7 @@ const execution_server = @import("app_execution_server");
 const fault = @import("app_fault");
 const agent_link = @import("metawork_agent_link");
 const lifecycle_fixture = @import("lifecycle_fixture");
+const starvation = @import("starvation");
 
 const agent = lifecycle_fixture.lifecycle;
 
@@ -78,6 +84,8 @@ pub const ignore_eof_flag = "--ignore-eof";
 pub const with_runtime_flag = "--with-runtime";
 pub const canonical_core_flag = "--canonical-core";
 pub const hold_runs_flag = "--hold-runs";
+pub const hold_every_run_flag = "--hold-every-run";
+pub const starve_on_flag = "--starve-on=";
 pub const text_events_flag = "--text-events";
 pub const slow_events_flag = "--slow-events";
 pub const checkpoint_bytes_flag = "--checkpoint-bytes=";
@@ -106,6 +114,9 @@ const Flags = struct {
     canonical_core: bool = false,
     callback_state: enum { open, exhausted, closed } = .open,
     hold_runs: bool = false,
+    hold_every_run: bool = false,
+    starve_trigger: ?[]u8 = null,
+    starve_ms: u64 = 0,
     repeated_approval: bool = false,
     complete_after_approval: bool = false,
     lose_mode_reply: bool = false,
@@ -141,6 +152,14 @@ fn readFlags(init: std.process.Init) Flags {
         if (std.mem.eql(u8, argument, "--exhaust-callback-ids")) flags.callback_state = .exhausted;
         if (std.mem.eql(u8, argument, "--close-callbacks")) flags.callback_state = .closed;
         if (std.mem.eql(u8, argument, hold_runs_flag)) flags.hold_runs = true;
+        if (std.mem.eql(u8, argument, hold_every_run_flag)) flags.hold_every_run = true;
+        if (std.mem.startsWith(u8, argument, starve_on_flag)) {
+            const value = argument[starve_on_flag.len..];
+            if (std.mem.lastIndexOfScalar(u8, value, ':')) |colon| {
+                flags.starve_ms = std.fmt.parseInt(u64, value[colon + 1 ..], 10) catch 0;
+                flags.starve_trigger = init.gpa.dupe(u8, value[0..colon]) catch null;
+            }
+        }
         if (std.mem.eql(u8, argument, "--complete-after-approval")) flags.complete_after_approval = true;
         if (std.mem.eql(u8, argument, "--lose-mode-reply")) flags.lose_mode_reply = true;
         if (std.mem.eql(u8, argument, "--repeated-approval")) flags.repeated_approval = true;
@@ -250,12 +269,13 @@ const FakeRuntime = struct {
         self.runtime = runtime;
         if (self.flags.fail_catalog_release) lifecycle_fixture.fake_core.catalog_release_failures = 1;
         var runtime_port = runtime.runtimePort();
-        if (self.flags.exercise_mcp or self.flags.exercise_effects or self.flags.crash_in_run) {
+        if (self.flags.exercise_mcp or self.flags.exercise_effects or self.flags.crash_in_run or self.flags.hold_every_run) {
             exercising_vtable = runtime_port.vtable.*;
             if (self.flags.exercise_mcp) exercising_vtable.apply_mcp_configuration = applyExercised;
-            if (self.flags.exercise_effects or self.flags.crash_in_run) exercising_vtable.create_session_route = createExercised;
+            if (self.flags.exercise_effects or self.flags.crash_in_run or self.flags.hold_every_run) exercising_vtable.create_session_route = createExercised;
             exercise_effects = self.flags.exercise_effects;
             crash_in_run = self.flags.crash_in_run;
+            hold_every_run = self.flags.hold_every_run;
             runtime_port.vtable = &exercising_vtable;
         }
         return .{ .port = runtime_port, .context = self, .shutdown_fn = shutdown };
@@ -268,6 +288,7 @@ const FakeRuntime = struct {
     var original_begin: @FieldType(agent.SessionPort.VTable, "begin_run_outcome") = undefined;
     var exercise_effects: bool = false;
     var crash_in_run: bool = false;
+    var hold_every_run: bool = false;
     const RunVTable = @typeInfo(@FieldType(RunPort, "vtable")).pointer.child;
     const RunTerminal = @typeInfo(@typeInfo(@FieldType(RunVTable, "execute")).pointer.child).@"fn".return_type.?;
     const crashing_run_vtable: RunVTable = .{ .execute = executeCrashing };
@@ -288,6 +309,7 @@ const FakeRuntime = struct {
 
     fn createExercised(context: ?*anyopaque, options: agent.SessionOpenOptions) CreateResult {
         const runtime: *agent.Runtime = @ptrCast(@alignCast(context.?));
+        if (hold_every_run) lifecycle_fixture.fake_core.setNextPlan(.controlled_executing_tools);
         var route = try runtime.runtimePort().createSessionRoute(options);
         exercising_session_vtable = route.session.vtable.*;
         if (exercise_effects) {
@@ -544,6 +566,16 @@ const StopReading = struct {
     }
 };
 
+/// Opens the window once the test's file appears.
+fn watchStarveTrigger(window: *starvation.Starvation, io: std.Io, trigger: []const u8, duration_ms: u64) void {
+    while (true) {
+        if (std.Io.Dir.accessAbsolute(io, trigger, .{})) break else |_| {}
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    window.openFor(io, duration_ms) catch return;
+    window.finish();
+}
+
 extern "kernel32" fn GetProcessId(process: std.os.windows.HANDLE) callconv(.winapi) std.os.windows.DWORD;
 
 /// A process started the way a tool process is, standard handles inherited,
@@ -596,14 +628,22 @@ pub fn main(init: std.process.Init) !void {
 
     lifecycle_fixture.use(std.heap.c_allocator, init.io);
     var fake: FakeRuntime = .{ .flags = flags, .io = init.io };
+    // The link's allocations go through the window; the fake Core's do not.
+    var window: starvation.Starvation = .{ .child = std.heap.c_allocator };
+    if (flags.starve_trigger) |trigger| {
+        starvation.process = &window;
+        const watcher = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, watchStarveTrigger, .{ &window, init.io, trigger, flags.starve_ms });
+        watcher.detach();
+    }
     const server_options: execution_server.Options = .{
         .factory = fake.factory(),
         .log_sink = logging.sink(),
         .event_delay_ms = if (flags.slow_events) 200 else 0,
         .run_breadcrumbs = if (fault.isInstalled()) .{ .begin_fn = fault.beginRun, .finish_fn = fault.finishRun } else null,
+        .refuse_call_thread = if (flags.starve_trigger != null) starvation.refuseThread else null,
     };
 
-    const exit = execution_mode.run(init.io, std.heap.c_allocator, .{
+    const exit = execution_mode.run(init.io, if (flags.starve_trigger != null) window.allocator() else std.heap.c_allocator, .{
         .identity = .{
             .version = version,
             .core_manifest_sha256 = digest,

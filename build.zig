@@ -1176,6 +1176,14 @@ pub fn build(b: *std.Build) void {
     // The fake Core the fixture serves a Runtime over, the same instance the
     // in-process tests use.
     execution_link_fixture_module.addImport("lifecycle_fixture", lifecycle_fixture);
+    // A process held in a shortage without one: refused allocations and
+    // thread starts, on either side of the link.
+    const starvation = b.createModule(.{
+        .root_source_file = b.path("tests/support/starvation.zig"),
+        .target = test_modules.app_execution_mode.resolved_target,
+        .optimize = test_modules.app_execution_mode.optimize,
+    });
+    execution_link_fixture_module.addImport("starvation", starvation);
     const execution_link_fixture = b.addExecutable(.{
         .name = "metawork-execution-link-fixture",
         .root_module = execution_link_fixture_module,
@@ -1195,6 +1203,7 @@ pub fn build(b: *std.Build) void {
     execution_link_module.addImport("app_execution_client", test_modules.app_execution_client);
     execution_link_module.addImport("metawork_agent_link", test_modules.agent_link);
     execution_link_module.addImport("lifecycle_fixture", lifecycle_fixture);
+    execution_link_module.addImport("starvation", starvation);
     execution_link_module.addImport("app_logging", logging);
     execution_link_module.addImport("metawork_log_contract", existingImport(logging, "metawork_log_contract"));
     execution_link_module.addImport("app_fault", test_modules.app_fault);
