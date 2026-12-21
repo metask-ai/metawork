@@ -273,7 +273,7 @@
 - 定向：`metawork-product-office-component`、`metawork-office-component`、Task/Control 单测、`test-office-pipeline`、Agent 工具清单、`npm run test:node` 里受影响的 Renderer 套件、`architecture-boundaries`、`frontend-boundaries`、`product-ownership`、类型检查、`format:check`。
 - 真实安装：只用 `METAWORK_OFFICE_INPUT_DIR`（平铺目录，从 `E:\project\downloads-site-staging-2026.12.12` 的 `python/cpython`、`python/wheels` 复制到 scratchpad 里的一个平铺目录），不运行安装程序，不碰 `%LOCALAPPDATA%\MetaWork\Data`、`D:\MetaWork`、凭据存储。
 - 全量原生在 PowerShell 跑一次；一次只跑一个重型任务，开跑前确认机器空闲；自己的 `npm ci`；Zig `--cache-dir` 放 worktree 的 `.zig-cache`，用完删。
-- 要打 `full-native` 标签（改了执行链和 Task），推送前问用户。
+- 改了执行链和 Task 的 Zig 代码，PR 推送后 CI 自动在两个平台跑全量原生测试。
 - 不能在本机覆盖的：macOS（CI 的 macOS 现在不作门槛）；真实账号 6 例由用户跑。
 
 #### PR 2 `feat(skills): ship one office Skill with the app and retire the archived Skills`

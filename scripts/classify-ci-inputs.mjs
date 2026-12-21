@@ -3,6 +3,27 @@ import { appendFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+// The Native tests run for every change except documentation that nothing
+// reads: no build step, test or guard. Every other path, in any language or
+// directory, runs them, so no new input has to be registered before it is
+// tested. When something starts reading a path below, the path leaves this
+// list. Documentation read today, and so not listed:
+// - AGENTS.md, and CLAUDE.md, which links to it: a workspace's project
+//   instructions, and Native tests use the checkout as a workspace;
+// - CHANGELOG.md: architecture-boundaries.test.mjs and release.yml;
+// - docs/architecture.md: completion-credential-holders.test.mjs.
+const nativeIrrelevantFiles = new Set(["README.md", "CONTRIBUTING.md"]);
+const nativeReadDocuments = new Set(["docs/architecture.md"]);
+
+export function selectsNativeTests(file) {
+  if (nativeIrrelevantFiles.has(file)) return false;
+  return !(
+    file.startsWith("docs/") &&
+    file.endsWith(".md") &&
+    !nativeReadDocuments.has(file)
+  );
+}
+
 const sharedInputs = new Set([
   "package.json",
   "package-lock.json",
@@ -93,10 +114,9 @@ export function classifyChangedPaths(paths) {
   const native = [];
   const packaging = [];
   for (const file of paths) {
-    const shared = sharedInputs.has(file);
-    if (shared || file === "scripts/run-tests.mjs") native.push(file);
+    if (selectsNativeTests(file)) native.push(file);
     if (
-      shared ||
+      sharedInputs.has(file) ||
       windowsInputs.has(file) ||
       packagingInputs.has(file) ||
       file.startsWith("packaging/") ||
