@@ -69,14 +69,131 @@ const Fixture = struct {
     }
 };
 
-fn invoke(owner: *agent.Completion, trace: *@import("permission_review_network_trace").Trace, mode: []const u8, milliseconds: i64) review.Outcome {
+const Trace = @import("permission_review_network_trace").Trace;
+
+/// The clock a review's deadline is read on. It moves only when the case
+/// moves it, and the deadline's watchdog waits for it: a deadline falls
+/// where the case puts it, never because the machine stalled.
+const ReviewClock = struct {
+    var original: std.Io = undefined;
+    var vtable: std.Io.VTable = undefined;
+    var base: std.Io.Timestamp = undefined;
+    var moved_ns: std.atomic.Value(i64) = .init(0);
+    /// Bumped, and woken, when the clock moves or anything is woken through
+    /// this Io: what a timed wait on it looks at again.
+    var changes: std.atomic.Value(u32) = .init(0);
+
+    fn io() std.Io {
+        original = std.testing.io;
+        vtable = original.vtable.*;
+        vtable.now = now;
+        vtable.futexWait = futexWait;
+        vtable.futexWake = futexWake;
+        base = original.vtable.now(original.userdata, .awake);
+        moved_ns.store(0, .release);
+        return .{ .userdata = original.userdata, .vtable = &vtable };
+    }
+
+    fn advanceBy(milliseconds: i64) void {
+        _ = moved_ns.fetchAdd(milliseconds * std.time.ns_per_ms, .acq_rel);
+        changed();
+    }
+
+    fn changed() void {
+        _ = changes.fetchAdd(1, .release);
+        original.futexWake(u32, &changes.raw, std.math.maxInt(u32));
+    }
+
+    fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+        if (clock != .awake) return original.vtable.now(userdata, clock);
+        return base.addDuration(.fromNanoseconds(moved_ns.load(.acquire)));
+    }
+
+    fn futexWake(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
+        original.vtable.futexWake(userdata, ptr, max_waiters);
+        changed();
+    }
+
+    /// A timed wait ends when `ptr` changes, as told through `futexWake`
+    /// here, or when the clock reaches its end.
+    fn futexWait(userdata: ?*anyopaque, ptr: *const u32, expected: u32, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+        const end: i96 = switch (timeout) {
+            .none => return original.vtable.futexWait(userdata, ptr, expected, .none),
+            .duration => |duration| if (duration.clock == .awake)
+                moved_ns.load(.acquire) + duration.raw.nanoseconds
+            else
+                return original.vtable.futexWait(userdata, ptr, expected, timeout),
+            .deadline => |deadline| if (deadline.clock == .awake)
+                deadline.raw.nanoseconds - base.nanoseconds
+            else
+                return original.vtable.futexWait(userdata, ptr, expected, timeout),
+        };
+        while (true) {
+            const seen = changes.load(.acquire);
+            if (@atomicLoad(u32, ptr, .acquire) != expected) return;
+            if (moved_ns.load(.acquire) >= end) return;
+            try original.futexWait(u32, &changes.raw, seen);
+        }
+    }
+};
+
+/// Moves the review's clock past a held request's deadline once the server
+/// holds it and this side has read all the server sent and waits for more.
+/// Before that, a deadline would end a request the server never had.
+const Release = struct {
+    trace: *Trace,
+    state_url: []const u8,
+    milliseconds: i64,
+    held: bool = false,
+
+    fn run(self: *Release) void {
+        var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+        defer client.deinit();
+        var waited: u64 = 0;
+        // A bound that names a lost condition; reaching it fails the case
+        // below, not the wait.
+        while (waited < 20_000) : (waited += 5) {
+            if (self.holdingRead(&client)) {
+                self.held = true;
+                break;
+            }
+            std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch return;
+        }
+        ReviewClock.advanceBy(self.milliseconds);
+    }
+
+    fn holdingRead(self: *Release, client: *std.http.Client) bool {
+        var bytes: [256]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&bytes);
+        const result = client.fetch(.{ .location = .{ .url = self.state_url }, .response_writer = &writer }) catch return false;
+        if (result.status != .ok) return false;
+        const state = std.json.parseFromSlice(struct { holding: i64 }, std.testing.allocator, writer.buffered(), .{ .ignore_unknown_fields = true }) catch return false;
+        defer state.deinit();
+        if (state.value.holding < 0) return false;
+        const reading = self.trace.reading();
+        return reading.pending > 0 and reading.bytes >= @as(u64, @intCast(state.value.holding));
+    }
+};
+
+fn invoke(owner: *agent.Completion, trace: *Trace, clock: std.Io, mode: []const u8, milliseconds: i64) review.Outcome {
     trace.prepare();
     var cancellation = owner.newCancellation();
-    return review.review(std.testing.allocator, std.testing.io, .{ .completion = owner, .can_disable_reasoning = false }, .{
+    return review.review(std.testing.allocator, clock, .{ .completion = owner, .can_disable_reasoning = false }, .{
         .host = .{ .delegated = true, .constraints = "local fixture only", .authorization = "synthetic review" },
         .user_intent = mode,
         .request = .{ .tool_name = "Bash", .arguments_json = "{\"command\":\"printf fixture\"}", .working_directory = "/workspace" },
-    }, &cancellation, std.Io.Clock.Timestamp.now(std.testing.io, .awake).addDuration(.{ .raw = .fromMilliseconds(milliseconds), .clock = .awake }));
+    }, &cancellation, std.Io.Clock.Timestamp.now(clock, .awake).addDuration(.{ .raw = .fromMilliseconds(milliseconds), .clock = .awake }));
+}
+
+/// A held request: the review's deadline is `milliseconds` away on its
+/// clock, which moves that far once the server holds the request.
+fn invokeHeld(owner: *agent.Completion, trace: *Trace, clock: std.Io, state_url: []const u8, mode: []const u8, milliseconds: i64) !review.Outcome {
+    var release: Release = .{ .trace = trace, .state_url = state_url, .milliseconds = milliseconds };
+    const thread = try std.Thread.spawn(.{}, Release.run, .{&release});
+    const outcome = invoke(owner, trace, clock, mode, milliseconds);
+    thread.join();
+    try std.testing.expect(release.held);
+    return outcome;
 }
 
 test "review HTTP deadline joins the old request and isolates later 503 invalid JSON and success" {
@@ -86,7 +203,7 @@ test "review HTTP deadline joins the old request and isolates later 503 invalid 
     defer fixture.deinit();
     const endpoint = try std.fmt.allocPrint(std.testing.allocator, "{s}/v1/messages", .{fixture.base});
     defer std.testing.allocator.free(endpoint);
-    var trace: @import("permission_review_network_trace").Trace = undefined;
+    var trace: Trace = undefined;
     try trace.init(threaded.io());
     defer trace.deinit();
     try std.testing.expect(trace.io().userdata == threaded.io().userdata);
@@ -114,8 +231,13 @@ test "review HTTP deadline joins the old request and isolates later 503 invalid 
     try std.testing.expect(owner.complete(.{ .messages = &.{.{ .role = .user, .text = "synthetic" }}, .max_output_tokens = 1, .connect_timeout_ms = 1_000, .idle_timeout_ms = 1_000 }, &early_cancellation).failure == .cancelled);
     try std.testing.expect(trace.report().cancelled_before_transport);
     try std.testing.expect(trace.report().finished == null);
-    const started = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
-    const held = invoke(owner, &trace, "hold", 500);
+    // Deadlines are read on a clock only this case moves. The ones that
+    // should not fall never do, however slow the machine; a held request's
+    // falls once the server holds it.
+    const clock = ReviewClock.io();
+    const state_url = try std.fmt.allocPrint(std.testing.allocator, "{s}/state", .{fixture.base});
+    defer std.testing.allocator.free(state_url);
+    const held = try invokeHeld(owner, &trace, clock, state_url, "hold", 500);
     try std.testing.expect(held == .failure);
     try std.testing.expect(held.failure == .timeout);
     try std.testing.expect(!trace.report().cancelled_before_transport);
@@ -127,8 +249,10 @@ test "review HTTP deadline joins the old request and isolates later 503 invalid 
     try std.testing.expect(held_trace.finished.?.write.bytes > 0);
     try std.testing.expect(held_trace.finished.?.connect.calls > 0);
     try std.testing.expectEqual(@as(u64, 0), held_trace.finished.?.read.pending);
-    try std.testing.expect(started.durationTo(std.Io.Clock.Timestamp.now(std.testing.io, .awake)).raw.toMilliseconds() < 5_000);
-    const partial = invoke(owner, &trace, "partial-hold", 500);
+    // The call returned once its deadline fell, though the server still held
+    // the request: the transport was cancelled and joined, and the server
+    // saw the socket close (counted at the end).
+    const partial = try invokeHeld(owner, &trace, clock, state_url, "partial-hold", 500);
     try std.testing.expect(partial == .failure);
     try std.testing.expect(partial.failure == .timeout);
     try std.testing.expectEqual(@as(?usize, null), observed.observation.response_bytes);
@@ -140,32 +264,31 @@ test "review HTTP deadline joins the old request and isolates later 503 invalid 
     defer std.testing.allocator.free(trace_json);
     try std.testing.expect(std.mem.indexOf(u8, trace_json, "synthetic-review-key") == null);
     try std.testing.expect(std.mem.indexOf(u8, trace_json, "127.0.0.1") == null);
-    const rejected = invoke(owner, &trace, "reject-503", 5_000);
+    const rejected = invoke(owner, &trace, clock, "reject-503", 5_000);
     try std.testing.expect(rejected == .failure);
     try std.testing.expect(rejected.failure == .completion);
     try std.testing.expect(rejected.failure.completion == .provider_rejected);
     try std.testing.expectEqual(@as(u16, 503), rejected.failure.completion.provider_rejected.status);
-    const invalid = invoke(owner, &trace, "invalid-json", 5_000);
+    const invalid = invoke(owner, &trace, clock, "invalid-json", 5_000);
     try std.testing.expect(invalid == .failure);
     try std.testing.expect(invalid.failure == .invalid_output);
     for ([_][]const u8{ "success", "split-json" }) |mode| {
-        var outcome = invoke(owner, &trace, mode, 5_000);
+        var outcome = invoke(owner, &trace, clock, mode, 5_000);
         try std.testing.expect(outcome == .suggestion);
         defer std.crypto.secureZero(u8, &outcome.suggestion.reason.bytes);
         try std.testing.expectEqual(review.Decision.allow_once, outcome.suggestion.decision);
     }
     // The server observes the cancelled socket closing, not just a local flag.
-    const state_url = try std.fmt.allocPrint(std.testing.allocator, "{s}/state", .{fixture.base});
-    defer std.testing.allocator.free(state_url);
     var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = std.testing.io };
     defer client.deinit();
     var bytes: [1024]u8 = undefined;
     var writer = std.Io.Writer.fixed(&bytes);
     const result = try client.fetch(.{ .location = .{ .url = state_url }, .response_writer = &writer });
     try std.testing.expectEqual(std.http.Status.ok, result.status);
-    const state = try std.json.parseFromSlice(struct { calls: usize, active: usize, cancelled: usize }, std.testing.allocator, writer.buffered(), .{});
+    const state = try std.json.parseFromSlice(struct { calls: usize, active: usize, cancelled: usize, holding: i64 }, std.testing.allocator, writer.buffered(), .{});
     defer state.deinit();
     try std.testing.expectEqual(@as(usize, 6), state.value.calls);
     try std.testing.expectEqual(@as(usize, 0), state.value.active);
     try std.testing.expectEqual(@as(usize, 2), state.value.cancelled);
+    try std.testing.expectEqual(@as(i64, -1), state.value.holding);
 }
