@@ -3888,6 +3888,7 @@ fn wireAgentCore(
     app.addImport("account_loopback", account_loopback);
     app.addImport("metawork_oauth_loopback_transport", metawork_oauth_loopback_transport);
     app.addImport("metawork_select_start", metawork_select_start);
+    app.addImport("metawork_commit_headroom", metawork_commit_headroom);
     app.addImport("app_fault", app_fault);
     app.addImport("metawork_http_memory", metawork_http_memory);
     app.addImport("metawork_http_transport", metawork_http_transport);

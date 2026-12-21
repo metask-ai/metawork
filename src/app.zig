@@ -60,6 +60,7 @@ const execution_client = @import("app_execution_client");
 const thread_start = @import("metawork_thread");
 const execution_server = @import("app_execution_server");
 const agent_link = @import("metawork_agent_link");
+const commit_headroom = @import("metawork_commit_headroom");
 const event_pump = @import("event_pump");
 const app_stores = @import("app/stores.zig");
 const app_window = @import("app/window.zig");
@@ -1559,6 +1560,7 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
         .log_sink = logging.sink(),
         .factory = .{ .context = &factory, .create_fn = Factory.create },
         .run_breadcrumbs = if (capturing) .{ .begin_fn = fault.beginRun, .finish_fn = fault.finishRun } else null,
+        .commit_headroom = link_commit_headroom,
     };
     const exit = execution_mode.run(init.io, std.heap.c_allocator, .{
         .identity = link_identity,
@@ -1568,6 +1570,16 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
     });
     logging.finish(exit, logging.deadline(init.io, 50));
     execution_server.hardExit(@intFromEnum(exit));
+}
+
+/// The machine's commit headroom in bytes, for a shortage's summary on
+/// either half of the execution link: the same reading the restart policy
+/// and the execution half's last report take.
+const link_commit_headroom: agent_link.shortage.Headroom = .{ .read_fn = readCommitHeadroom };
+
+fn readCommitHeadroom(_: ?*anyopaque) ?u64 {
+    const reading = commit_headroom.system.read() orelse return null;
+    return reading.available_bytes;
 }
 
 /// The execution half's build identity. It is the same four facts the fault
@@ -1830,6 +1842,7 @@ pub fn run(init: std.process.Init) !void {
         .log_sink = logging.sink(),
         .wake = app.agent_events.notifier(),
         .data_root = paths_state.dataDir(),
+        .commit_headroom = link_commit_headroom,
     });
     // After Product has let go of every Session, which the teardown below
     // does first: deferred calls run in reverse.
