@@ -232,6 +232,8 @@ pub fn build(b: *std.Build) void {
     const settings_step = b.step("test-settings", "Run Application settings and the legacy preferences import tests");
     settings_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-settings", .root_module = test_modules.app, .filters = &.{ "settings", "legacy preferences import" } })).step);
     settings_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-settings-bridge", .root_module = test_modules.bridge, .filters = &.{"Dispatcher validates authority"} })).step);
+    const web_sites_step = b.step("test-web-sites", "Run the local web site server, its request rules and its port registry");
+    web_sites_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-web-sites", .root_module = test_modules.app, .filters = &.{"web site"} })).step);
     const drafts_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-product-drafts", .root_module = test_modules.product_drafts }));
     const drafts_step = b.step("test-drafts", "Run the drafts format, the Application drafts store and coordinator, and the drafts Bridge commands");
     drafts_step.dependOn(&drafts_tests.step);
