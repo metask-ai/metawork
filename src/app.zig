@@ -57,6 +57,7 @@ const fault = @import("app_fault");
 const execution_host = @import("app_execution_host");
 const execution_mode = @import("app_execution_mode");
 const execution_client = @import("app_execution_client");
+const thread_start = @import("metawork_thread");
 const execution_server = @import("app_execution_server");
 const agent_link = @import("metawork_agent_link");
 const event_pump = @import("event_pump");
@@ -819,6 +820,25 @@ const App = struct {
         const coordinator = if (self.feedback) |*value| value else return error.FeedbackUnavailable;
         return coordinator.stage(key, offset, text);
     }
+    /// A Session's close, on a thread whose stack is reserved and committed
+    /// as it grows: the depth std gives a thread, without charging all of it
+    /// to the system's commit when the close starts.
+    fn startCloseThread(_: ?*anyopaque, work: product_control.CloseWork) std.Thread.SpawnError!std.Thread {
+        return thread_start.spawn(.{ .stack_size = std.Thread.SpawnConfig.default_stack_size }, product_control.CloseWork.run, .{work});
+    }
+
+    /// A close whose thread the system had no room for is started again
+    /// shortly, within the window's allowance for a brief shortage -- the
+    /// one the execution link's sites share -- on a timer, never by waiting
+    /// on the main thread. Past the allowance, the close fails as before and
+    /// waits for the user's retry.
+    fn deferCloseThread(context: ?*anyopaque) bool {
+        const self: *App = @ptrCast(@alignCast(context.?));
+        const owner = self.execution orelse return false;
+        const pause_ms = owner.shortage.later(.close_thread) orelse return false;
+        return self.platform.armCloseRetryTimer(pause_ms);
+    }
+
     fn automaticReportsAllowed(context: *const anyopaque) bool {
         const self: *const App = @ptrCast(@alignCast(context));
         const store = self.settings orelse return false;
@@ -1274,6 +1294,14 @@ const App = struct {
                 if (timer.id == app_platform.unattended_wait_timer_id) {
                     if (self.control) |control| {
                         control.onUnattendedWaitTimer();
+                        if (self.dispatcher) |dispatcher|
+                            try dispatcher.emitProductChanged();
+                    }
+                    return;
+                }
+                if (timer.id == app_platform.close_retry_timer_id) {
+                    if (self.control) |control| {
+                        control.syncLifecycle();
                         if (self.dispatcher) |dispatcher|
                             try dispatcher.emitProductChanged();
                     }
@@ -1918,6 +1946,11 @@ pub fn run(init: std.process.Init) !void {
         .run_trace = .{
             .begin_fn = beginRunBreadcrumb,
             .finish_fn = finishRunBreadcrumb,
+        },
+        .close_threads = .{
+            .context = &app,
+            .start_fn = App.startCloseThread,
+            .defer_fn = App.deferCloseThread,
         },
         .mcp_refresh_timer = .{
             .context = &app.platform,

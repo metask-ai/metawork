@@ -129,6 +129,10 @@ const TASK_CAPABILITIES = [
   "task/runtime.zig:TextProjection",
   "task/runtime.zig:RedactionEffects",
   "task/runtime.zig:MetaskUnauthorizedSink",
+  // How a Session's close gets its thread: Application starts it on a
+  // reserved stack, and on a refused start answers whether to defer it to a
+  // later lifecycle pass (it arms its own timer, never calling back).
+  "task/runtime.zig:CloseThreads",
   // Only its two leaves: the projection bytes a release gives back, and the
   // retry attachment Attachment discards. Schedule's release preparation and
   // the retirement outside Task are counted: the first commits Schedule's
@@ -255,6 +259,9 @@ const TASK_EXPORTS = [
   "WorkspaceOrderEffect",
   "RunClock",
   "RunTrace",
+  // A Session close's thread (Application binds it) and the close it runs.
+  "CloseThreads",
+  "CloseWork",
   "RunNotification",
   "RunNotificationKind",
   "RunNotifier",

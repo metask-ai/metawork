@@ -305,6 +305,7 @@ const foundationEngines = [
   "metawork_oauth_loopback_transport",
   "metawork_select_start",
   "metawork_storage_sqlite",
+  "metawork_thread",
 ];
 
 /**
@@ -446,6 +447,13 @@ const foundationSystemSymbols = new Map([
     },
   ],
   ["src/foundation/log/engine.zig", { kernel32: ["OpenProcess"] }],
+  [
+    "src/foundation/thread.zig",
+    {
+      kernel32: ["GetCurrentThreadStackLimits"],
+      ntdll: ["NtTerminateThread"],
+    },
+  ],
 ]);
 
 /** `extern "<library>" fn <name>` declarations, grouped and sorted. */

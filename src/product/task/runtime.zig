@@ -1296,6 +1296,8 @@ pub const Runtime = struct {
     test_rebind_close_join_observer: if (@import("builtin").is_test) ?struct { context: *anyopaque, observe_fn: *const fn (*anyopaque) void } else void = if (@import("builtin").is_test) null else {},
     agent_runtime_shutdown_complete: bool = false,
     permission_reviews_closed: bool = false,
+    /// How a Session's close gets its thread (Application's binding).
+    close_threads: CloseThreads = .{},
     /// The last automatic title request handed to Product Control.
     automatic_title_serial: u64 = 0,
     approval_cleanup_leases: worker_lease.WorkerLeaseSet = .{},
@@ -6131,10 +6133,18 @@ pub const Runtime = struct {
             const task = entry.* orelse continue;
             if (!task.runtime.close_requested or !closeReady(task)) continue;
             const retrying = task.runtime.hasClosingSession();
-            startCloseWorker(task, notifier, retrying) catch |err| {
-                task.runtime.close_requested = false;
-                task.runtime.close_failed = true;
-                self.recordSessionCloseFailed(task, .spawn, err, null);
+            startCloseWorker(self.close_threads, task, notifier, retrying) catch |err| {
+                if (self.close_threads.deferred(err)) {
+                    // The system had no room for the thread. Still
+                    // requested, and started on a later pass: never waited
+                    // for here, on the composition thread.
+                    task.runtime.close_requested = true;
+                    task.runtime.close_failed = false;
+                } else {
+                    task.runtime.close_requested = false;
+                    task.runtime.close_failed = true;
+                    self.recordSessionCloseFailed(task, .spawn, err, null);
+                }
             };
             changed = true;
         }
@@ -7436,7 +7446,53 @@ pub fn closeReady(task: *const task_state.Task) bool {
     return true;
 }
 
+/// A Session's close, by value, for the thread that performs it.
+pub const CloseWork = struct {
+    completion_out: *std.atomic.Value(task_attachment.CloseCompletion),
+    failure_out: *?task_attachment.CloseFailure,
+    binding: *task_agent_session.Binding,
+    notifier: task_execution.Notifier,
+
+    pub fn run(self: CloseWork) void {
+        closeWorker(self.completion_out, self.failure_out, self.binding, self.notifier);
+    }
+};
+
+/// How a Session's close gets its thread. Application binds both halves: a
+/// thread whose stack is committed as it grows, and the window's allowance
+/// for a brief shortage. Unbound, a close starts on an ordinary thread and a
+/// refused start is the close's failure at once.
+pub const CloseThreads = struct {
+    context: ?*anyopaque = null,
+    start_fn: *const fn (?*anyopaque, CloseWork) std.Thread.SpawnError!std.Thread = startOrdinaryCloseThread,
+    /// After a start refused for want of room, on the composition thread:
+    /// true keeps the close requested, and whoever bound this wakes the
+    /// lifecycle to start it again shortly; false records the failure now,
+    /// which leaves the explicit retry.
+    defer_fn: *const fn (?*anyopaque) bool = neverDeferClose,
+
+    fn start(self: CloseThreads, work: CloseWork) std.Thread.SpawnError!std.Thread {
+        return self.start_fn(self.context, work);
+    }
+
+    fn deferred(self: CloseThreads, err: std.Thread.SpawnError) bool {
+        return switch (err) {
+            error.SystemResources, error.OutOfMemory => self.defer_fn(self.context),
+            else => false,
+        };
+    }
+};
+
+fn startOrdinaryCloseThread(_: ?*anyopaque, work: CloseWork) std.Thread.SpawnError!std.Thread {
+    return std.Thread.spawn(.{}, CloseWork.run, .{work});
+}
+
+fn neverDeferClose(_: ?*anyopaque) bool {
+    return false;
+}
+
 pub fn startCloseWorker(
+    threads: CloseThreads,
     task: *task_state.Task,
     notifier: task_execution.Notifier,
     retrying: bool,
@@ -7450,11 +7506,11 @@ pub fn startCloseWorker(
     task.runtime.close_failed = false;
     task.runtime.close_failure = null;
     task.runtime.close_completion.store(.running, .release);
-    task.runtime.close_thread = std.Thread.spawn(.{}, closeWorker, .{
-        &task.runtime.close_completion,
-        &task.runtime.close_failure,
-        binding,
-        notifier,
+    task.runtime.close_thread = threads.start(.{
+        .completion_out = &task.runtime.close_completion,
+        .failure_out = &task.runtime.close_failure,
+        .binding = binding,
+        .notifier = notifier,
     }) catch |err| {
         task.runtime.close_completion.store(.none, .release);
         task.runtime.close_requested = false;
@@ -10214,6 +10270,142 @@ test "a Session that could not close is recorded with where it stopped and why" 
     try std.testing.expectEqual(@as(usize, 2), records.count);
     try records.expect(0, .@"task.session_close_failed", .@"error", .{ .task_id = 1, .stage = "release", .@"error" = "Unexpected", .completion = "failed_closing", .origin = "unknown" });
     try records.expect(1, .@"task.session_close_failed", .@"error", .{ .task_id = 1, .stage = "spawn", .@"error" = "SystemResources", .origin = "environment" });
+}
+
+/// A Task with a fixture Session attached, for the close's start alone: its
+/// close worker is never run.
+fn closeStartTestTask() task_state.Task {
+    return .{
+        .durable = .{
+            .id = 1,
+            .recent_order = 1,
+            .execution_generation = 1,
+            .execution_protocol = .openai_responses,
+            .execution_model = @constCast("m"),
+            .permission_profile = .approval_required,
+            .permission_interaction = .interactive,
+            .workspace_id = 1,
+            .workspace_root = @constCast("root"),
+            .title = @constCast("title"),
+            .runs = &.{},
+            .compacts = &.{},
+            .ui_history = &.{},
+        },
+        .runtime = .{ .attachment = .{ .attached = .{
+            .binding = task_agent_session.Binding.testFixture(1),
+            .execution = undefined,
+            .pinned_catalog = null,
+        } } },
+    };
+}
+
+/// Refuses a close's start `refusals` times with `refusal`, then starts a
+/// thread that does nothing; says whether to defer as `deferring` says.
+const CloseStartProbe = struct {
+    refusals: usize,
+    refusal: std.Thread.SpawnError = error.SystemResources,
+    deferring: bool = true,
+    deferrals: usize = 0,
+    started: usize = 0,
+
+    fn threads(self: *CloseStartProbe) CloseThreads {
+        return .{ .context = self, .start_fn = start, .defer_fn = deferClose };
+    }
+
+    fn start(context: ?*anyopaque, _: CloseWork) std.Thread.SpawnError!std.Thread {
+        const self: *CloseStartProbe = @ptrCast(@alignCast(context.?));
+        if (self.refusals > 0) {
+            self.refusals -= 1;
+            return self.refusal;
+        }
+        self.started += 1;
+        return std.Thread.spawn(.{}, idle, .{});
+    }
+
+    fn deferClose(context: ?*anyopaque) bool {
+        const self: *CloseStartProbe = @ptrCast(@alignCast(context.?));
+        self.deferrals += 1;
+        return self.deferring;
+    }
+
+    fn idle() void {}
+
+    fn notifier() task_execution.Notifier {
+        return .{ .notify_fn = struct {
+            fn notify(_: ?*anyopaque) bool {
+                return true;
+            }
+        }.notify };
+    }
+};
+
+test "a close whose thread the system had no room for stays requested and starts on a later pass" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = closeStartTestTask();
+    runtime.tasks[0] = &task_fixture;
+    defer runtime.tasks[0] = null;
+    var records: log.testing.Records = .{ .only = .@"task.session_close_failed" };
+    runtime.log_sink = records.sink();
+    var probe: CloseStartProbe = .{ .refusals = 2 };
+    runtime.close_threads = probe.threads();
+    const task = runtime.find(1).?;
+    task.runtime.close_requested = true;
+
+    // Refused twice: still requested each time, the Session left attached as
+    // it was, nothing recorded, and nothing waited for on this thread.
+    for (0..2) |_| {
+        try std.testing.expect(runtime.syncRequestedCloses(CloseStartProbe.notifier()));
+        try std.testing.expect(task.runtime.close_requested);
+        try std.testing.expect(!task.runtime.close_failed);
+        try std.testing.expect(task.runtime.close_thread == null);
+        try std.testing.expect(!task.runtime.hasClosingSession());
+    }
+    try std.testing.expectEqual(@as(usize, 2), probe.deferrals);
+    try std.testing.expectEqual(@as(usize, 0), records.count);
+
+    // Room again: the next pass starts it.
+    try std.testing.expect(runtime.syncRequestedCloses(CloseStartProbe.notifier()));
+    try std.testing.expectEqual(@as(usize, 1), probe.started);
+    try std.testing.expect(!task.runtime.close_requested);
+    try std.testing.expect(task.runtime.hasClosingSession());
+    task.runtime.close_thread.?.join();
+    task.runtime.close_thread = null;
+    task.runtime.close_completion.store(.none, .release);
+    task.runtime.restoreCloseFailure(.available);
+}
+
+test "a close start refused past the allowance, or for anything but room, fails as before" {
+    for ([_]CloseStartProbe{
+        // The allowance is spent: recorded, and left for the user's retry.
+        .{ .refusals = 1, .deferring = false },
+        // Not the system out of room: never deferred.
+        .{ .refusals = 1, .refusal = error.ThreadQuotaExceeded },
+    }) |case| {
+        var runtime = try Runtime.init(std.testing.allocator, 1);
+        defer runtime.deinitStorage();
+        var task_fixture = closeStartTestTask();
+        runtime.tasks[0] = &task_fixture;
+        defer runtime.tasks[0] = null;
+        var records: log.testing.Records = .{ .only = .@"task.session_close_failed" };
+        runtime.log_sink = records.sink();
+        var probe = case;
+        runtime.close_threads = probe.threads();
+        const task = runtime.find(1).?;
+        task.runtime.close_requested = true;
+        try std.testing.expect(runtime.syncRequestedCloses(CloseStartProbe.notifier()));
+        try std.testing.expect(!task.runtime.close_requested);
+        try std.testing.expect(task.runtime.close_failed);
+        try std.testing.expectEqual(@as(usize, 0), probe.started);
+        try std.testing.expectEqual(@as(usize, if (case.refusal == error.SystemResources) 1 else 0), probe.deferrals);
+        try std.testing.expectEqual(@as(usize, 1), records.count);
+        try records.expect(0, .@"task.session_close_failed", .@"error", .{
+            .task_id = 1,
+            .stage = "spawn",
+            .@"error" = @errorName(case.refusal),
+            .origin = "environment",
+        });
+    }
 }
 
 test "Task known Session close failure ends the message instead of waiting forever" {
