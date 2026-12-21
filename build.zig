@@ -232,6 +232,8 @@ pub fn build(b: *std.Build) void {
     const settings_step = b.step("test-settings", "Run Application settings and the legacy preferences import tests");
     settings_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-settings", .root_module = test_modules.app, .filters = &.{ "settings", "legacy preferences import" } })).step);
     settings_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-settings-bridge", .root_module = test_modules.bridge, .filters = &.{"Dispatcher validates authority"} })).step);
+    const web_sites_step = b.step("test-web-sites", "Run the local web site server, its request rules and its port registry");
+    web_sites_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-web-sites", .root_module = test_modules.app, .filters = &.{"web site"} })).step);
     const drafts_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-product-drafts", .root_module = test_modules.product_drafts }));
     const drafts_step = b.step("test-drafts", "Run the drafts format, the Application drafts store and coordinator, and the drafts Bridge commands");
     drafts_step.dependOn(&drafts_tests.step);
@@ -551,6 +553,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-account-loopback", .root_module = test_modules.account_loopback },
         .{ .name = "metawork-oauth-loopback-transport", .root_module = test_modules.metawork_oauth_loopback_transport },
         .{ .name = "metawork-select-start", .root_module = existingImport(test_modules.metawork_oauth_loopback_transport, "metawork_select_start") },
+        .{ .name = "metawork-thread", .root_module = existingImport(test_modules.app_execution_server, "metawork_thread") },
         .{ .name = "metawork-http-memory", .root_module = existingImport(test_modules.app, "metawork_http_memory") },
         .{ .name = "metawork-http-transport", .root_module = existingImport(test_modules.app, "metawork_http_transport") },
         .{ .name = "metawork-http-sse", .root_module = existingImport(test_modules.agent_mcp_http, "metawork_http_sse") },
@@ -586,6 +589,9 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-agent-link", .root_module = test_modules.agent_link },
         .{ .name = "metawork-app-execution-mode", .root_module = test_modules.app_execution_mode },
         .{ .name = "metawork-app-execution-host", .root_module = test_modules.app_execution_host },
+        .{ .name = "metawork-app-execution-supervision", .root_module = test_modules.app_execution_supervision },
+        .{ .name = "metawork-commit-headroom", .root_module = existingImport(test_modules.app_execution_supervision, "metawork_commit_headroom") },
+        .{ .name = "metawork-loopback-listen", .root_module = existingImport(test_modules.app, "metawork_loopback_listen") },
         .{ .name = "metawork-app-process-spawn", .root_module = test_modules.app_process_spawn },
         .{ .name = "metawork-app-credential-failure", .root_module = test_modules.app_credential_failure },
         .{ .name = "metawork-agent-present-files", .root_module = test_modules.agent_present_files },
@@ -644,6 +650,7 @@ pub fn build(b: *std.Build) void {
     const schedule_tests = b.step("test-product-schedule", "Run Schedule state, persistence and timer authority tests");
     const product_control_step = b.step("test-product-control", "Run the complete Product Control test root");
     const skill_runtime_step = b.step("test-product-skill-runtime", "Run Product Skill runtime and view tests");
+    const execution_supervision_step = b.step("test-execution-supervision", "Run the execution process start policy and commit headroom tests");
     for (module_tests) |spec| {
         spec.root_module.link_libc = bundle.link_libc;
         const tests = b.addTest(.{ .name = spec.name, .root_module = spec.root_module });
@@ -693,8 +700,14 @@ pub fn build(b: *std.Build) void {
             b.step("test-image-output", "Run Workspace image output tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.metawork_oauth_loopback_transport)
             b.step("test-oauth-loopback-transport", "Run real OAuth callback concurrency and cancellation tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == test_modules.app_execution_supervision or spec.root_module == existingImport(test_modules.app_execution_supervision, "metawork_commit_headroom"))
+            execution_supervision_step.dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == existingImport(test_modules.metawork_oauth_loopback_transport, "metawork_select_start"))
             b.step("test-select-start", "Run partial Select registration cleanup tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == existingImport(test_modules.app, "metawork_loopback_listen"))
+            b.step("test-loopback-listen", "Run the exclusive loopback listener tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == existingImport(test_modules.app_execution_server, "metawork_thread"))
+            b.step("test-thread", "Run the reserved-stack thread start tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == existingImport(test_modules.app, "metawork_http_transport"))
             b.step("test-http-transport", "Run shared HTTP execution and resource tests").dependOn(&b.addRunArtifact(tests).step);
     }
@@ -1160,6 +1173,14 @@ pub fn build(b: *std.Build) void {
     // The fake Core the fixture serves a Runtime over, the same instance the
     // in-process tests use.
     execution_link_fixture_module.addImport("lifecycle_fixture", lifecycle_fixture);
+    // A process held in a shortage without one: refused allocations and
+    // thread starts, on either side of the link.
+    const starvation = b.createModule(.{
+        .root_source_file = b.path("tests/support/starvation.zig"),
+        .target = test_modules.app_execution_mode.resolved_target,
+        .optimize = test_modules.app_execution_mode.optimize,
+    });
+    execution_link_fixture_module.addImport("starvation", starvation);
     const execution_link_fixture = b.addExecutable(.{
         .name = "metawork-execution-link-fixture",
         .root_module = execution_link_fixture_module,
@@ -1177,8 +1198,10 @@ pub fn build(b: *std.Build) void {
     execution_link_module.addImport("app_process_spawn", test_modules.app_process_spawn);
     execution_link_module.addImport("app_execution_mode", test_modules.app_execution_mode);
     execution_link_module.addImport("app_execution_client", test_modules.app_execution_client);
+    execution_link_module.addImport("metawork_commit_headroom", existingImport(test_modules.app_execution_client, "metawork_commit_headroom"));
     execution_link_module.addImport("metawork_agent_link", test_modules.agent_link);
     execution_link_module.addImport("lifecycle_fixture", lifecycle_fixture);
+    execution_link_module.addImport("starvation", starvation);
     execution_link_module.addImport("app_logging", logging);
     execution_link_module.addImport("metawork_log_contract", existingImport(logging, "metawork_log_contract"));
     execution_link_module.addImport("app_fault", test_modules.app_fault);
@@ -1525,6 +1548,7 @@ const WiredModules = struct {
     app_execution_mode: *std.Build.Module,
     app_execution_server: *std.Build.Module,
     app_execution_client: *std.Build.Module,
+    app_execution_supervision: *std.Build.Module,
     agent_present_files: *std.Build.Module,
     agent_catalog: *std.Build.Module,
     agent_checkpoint: *std.Build.Module,
@@ -2480,6 +2504,20 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    // The machine's commit headroom, read by both halves of the execution
+    // link: the execution half when it fails for want of memory, the UI half
+    // when it loses that half and when it decides whether to start another.
+    const metawork_commit_headroom = b.createModule(.{
+        .root_source_file = b.path("src/foundation/commit_headroom.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    const app_execution_supervision = b.createModule(.{
+        .root_source_file = b.path("src/app/execution_supervision.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    app_execution_supervision.addImport("metawork_commit_headroom", metawork_commit_headroom);
     const app_execution_host = b.createModule(.{
         .root_source_file = b.path("src/app/execution_host.zig"),
         .target = target,
@@ -2504,6 +2542,7 @@ fn wireAgentCore(
     app_execution_server.addImport("agent_contract", agent_contract);
     app_execution_server.addImport("agent_checkpoint", agent_checkpoint);
     app_execution_server.addImport("agent_checkpoint_restore", agent_checkpoint_restore);
+    app_execution_server.addImport("metawork_commit_headroom", metawork_commit_headroom);
     const session = b.createModule(.{
         .root_source_file = b.path("src/agent/session.zig"),
         .target = target,
@@ -2575,6 +2614,8 @@ fn wireAgentCore(
     app_execution_client.addImport("agent_checkpoint_restore", agent_checkpoint_restore);
     app_execution_client.addImport("metawork_agent_link", agent_link);
     app_execution_client.addImport("app_execution_host", app_execution_host);
+    app_execution_client.addImport("app_execution_supervision", app_execution_supervision);
+    app_execution_client.addImport("metawork_commit_headroom", metawork_commit_headroom);
     const office_component = b.createModule(.{
         .root_source_file = b.path("src/product/office_component.zig"),
         .target = target,
@@ -2650,6 +2691,16 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    // Threads whose stacks are reserved and committed as they grow: the
+    // execution link's request and callback threads, and the window's
+    // Session close threads.
+    const metawork_thread = b.createModule(.{
+        .root_source_file = b.path("src/foundation/thread.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    app_execution_server.addImport("metawork_thread", metawork_thread);
+    app_execution_client.addImport("metawork_thread", metawork_thread);
     // A module of its own, not a relative import, because the fault-capture
     // child fixture has to link the same code the Application installs.
     const app_fault = b.createModule(.{
@@ -2676,6 +2727,8 @@ fn wireAgentCore(
     });
     metawork_log_contract.addImport("metawork_http_contract", metawork_http_contract);
     agent_contract.addImport("metawork_log_contract", metawork_log_contract);
+    // A shortage on the link is summed up in one record when it ends.
+    agent_link.addImport("metawork_log_contract", metawork_log_contract);
     session.addImport("metawork_log_contract", metawork_log_contract);
     app_execution_client.addImport("metawork_log_contract", metawork_log_contract);
     app_execution_server.addImport("metawork_log_contract", metawork_log_contract);
@@ -3833,6 +3886,7 @@ fn wireAgentCore(
     // and, started with `--execution-host`, the process that runs AgentCore.
     app.addImport("app_execution_client", app_execution_client);
     app.addImport("app_execution_server", app_execution_server);
+    app.addImport("metawork_thread", metawork_thread);
     app.addImport("event_pump", event_pump);
     app.addImport("metawork_product_office_component", office_component);
     if (target.result.os.tag == .macos)
@@ -3871,6 +3925,15 @@ fn wireAgentCore(
     app.addImport("account_loopback", account_loopback);
     app.addImport("metawork_oauth_loopback_transport", metawork_oauth_loopback_transport);
     app.addImport("metawork_select_start", metawork_select_start);
+    app.addImport("metawork_commit_headroom", metawork_commit_headroom);
+    // The listeners of HTML outputs' local web sites: exclusive, on the
+    // loopback address only.
+    const metawork_loopback_listen = b.createModule(.{
+        .root_source_file = b.path("src/foundation/loopback_listen.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    app.addImport("metawork_loopback_listen", metawork_loopback_listen);
     app.addImport("app_fault", app_fault);
     app.addImport("metawork_http_memory", metawork_http_memory);
     app.addImport("metawork_http_transport", metawork_http_transport);
@@ -3941,6 +4004,7 @@ fn wireAgentCore(
         .app_execution_mode = app_execution_mode,
         .app_execution_server = app_execution_server,
         .app_execution_client = app_execution_client,
+        .app_execution_supervision = app_execution_supervision,
         .agent_present_files = agent_present_files,
         .agent_catalog = agent_catalog,
         .agent_checkpoint = agent_checkpoint,

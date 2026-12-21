@@ -5110,18 +5110,26 @@ fn setTerminationSignalLocked(self: *Session, signal: TerminationSignal) void {
     recordHostFailureLocked(self, signal);
     if (self.termination_signal == null) self.termination_signal = signal;
     const runtime = self.agent_runtime;
-    var image_calls = calls(image_generation.Call, &self.image_calls);
-    while (image_calls.next()) |active| active.cancellation.request();
+    // A call waiting for memory stops waiting. Calls that share a budget are
+    // stopped with it held: one that sees its stop gives its room back at
+    // once, and that room must not go to a call still waiting before its own
+    // stop is requested. The budgets' locks come after the Session's.
+    if (self.image_calls.first != null) {
+        runtime.image_budget.beginStop(runtime.io);
+        var image_calls = calls(image_generation.Call, &self.image_calls);
+        while (image_calls.next()) |active| active.cancellation.request();
+        runtime.image_budget.endStop(runtime.io);
+    }
     for (self.office_calls) |call| if (call) |active| active.store(true, .release);
-    var vision_calls = calls(VisionCall, &self.vision_calls);
-    while (vision_calls.next()) |active| active.cancellation.request();
+    if (self.vision_calls.first != null) {
+        runtime.vision_budget.beginStop(runtime.io);
+        var vision_calls = calls(VisionCall, &self.vision_calls);
+        while (vision_calls.next()) |active| active.cancellation.request();
+        runtime.vision_budget.endStop(runtime.io);
+    }
     for (self.delivery_calls) |call| if (call) |active| active.store(true, .release);
     var video_calls = calls(image_generation.Call, &self.video_calls);
     while (video_calls.next()) |active| active.cancellation.request();
-    // A call waiting for memory stops waiting. The budgets' locks come after
-    // the Session's.
-    if (self.image_calls.first != null) runtime.image_budget.wake(runtime.io);
-    if (self.vision_calls.first != null) runtime.vision_budget.wake(runtime.io);
     // A ManageScheduledTasks or ManageMemory call stops waiting for the
     // Host's answer.
     if (self.scheduled_tasks_wait != null or self.memory_wait != null) self.broadcast();

@@ -3608,12 +3608,35 @@ for (const kind of ["text", "skill"]) {
     assert.equal(composer.submissions(), 1);
   });
 
-  test(`Composer ${kind} submits only bare or platform-primary Enter`, () => {
+  test(`Composer ${kind} submits only bare Enter, Ctrl+Enter, or macOS Cmd+Enter`, () => {
     const saved = Object.getOwnPropertyDescriptor(navigator, "platform");
     try {
-      for (const [platform, primary, other] of [
-        ["MacIntel", "metaKey", "ctrlKey"],
-        ["Win32", "ctrlKey", "metaKey"],
+      for (const { platform, accepted, rejected } of [
+        {
+          platform: "MacIntel",
+          accepted: [{ metaKey: true }, { ctrlKey: true }],
+          rejected: [
+            { shiftKey: true },
+            { altKey: true },
+            { metaKey: true, shiftKey: true },
+            { metaKey: true, altKey: true },
+            { ctrlKey: true, shiftKey: true },
+            { ctrlKey: true, altKey: true },
+            { metaKey: true, ctrlKey: true },
+          ],
+        },
+        {
+          platform: "Win32",
+          accepted: [{ ctrlKey: true }],
+          rejected: [
+            { shiftKey: true },
+            { altKey: true },
+            { metaKey: true },
+            { ctrlKey: true, shiftKey: true },
+            { ctrlKey: true, altKey: true },
+            { metaKey: true, ctrlKey: true },
+          ],
+        },
       ]) {
         Object.defineProperty(navigator, "platform", {
           configurable: true,
@@ -3622,19 +3645,13 @@ for (const kind of ["text", "skill"]) {
         const composer =
           kind === "skill" ? renderSkillComposer() : renderComposer();
         const input = composer.input ?? composer.textarea;
-        for (const keys of [
-          { shiftKey: true },
-          { altKey: true },
-          { [other]: true },
-          { [primary]: true, shiftKey: true },
-          { [primary]: true, altKey: true },
-          { metaKey: true, ctrlKey: true },
-        ])
+        for (const keys of rejected)
           fireEvent.keyDown(input, { key: "Enter", ...keys });
         assert.equal(composer.submissions(), 0);
-        fireEvent.keyDown(input, { key: "Enter", [primary]: true });
+        for (const keys of accepted)
+          fireEvent.keyDown(input, { key: "Enter", ...keys });
         fireEvent.keyDown(input, { key: "Enter" });
-        assert.equal(composer.submissions(), 2);
+        assert.equal(composer.submissions(), accepted.length + 1);
         cleanup();
 
         const disabled =
@@ -3642,7 +3659,7 @@ for (const kind of ["text", "skill"]) {
             ? renderSkillComposer({ canSubmit: false })
             : renderComposer({ canSubmit: false });
         const original = disabled.textarea.value;
-        for (const keys of [{}, { [primary]: true }]) {
+        for (const keys of [{}, ...accepted]) {
           assert.equal(
             fireEvent.keyDown(disabled.textarea, { key: "Enter", ...keys }),
             false,
@@ -3658,6 +3675,173 @@ for (const kind of ["text", "skill"]) {
     }
   });
 }
+
+test("Empty-draft Ctrl+Enter / macOS Cmd+Enter invokes onInsertQueued exactly once and honors IME, repeat, popup, queue-action, draft, and disabled gates", () => {
+  const saved = Object.getOwnPropertyDescriptor(navigator, "platform");
+  try {
+    for (const [platform, keyMods] of [
+      ["Win32", { ctrlKey: true }],
+      ["MacIntel", { ctrlKey: true }],
+      ["MacIntel", { metaKey: true }],
+    ]) {
+      Object.defineProperty(navigator, "platform", {
+        configurable: true,
+        value: platform,
+      });
+      let insertCount = 0;
+      const composer = renderComposer({
+        draft: { kind: "text", text: "" },
+        stopAction: "run",
+        stopDisabled: false,
+        queue: createElement(
+          "ol",
+          { className: "composer-queue" },
+          createElement(
+            "li",
+            { className: "composer-queue-item" },
+            createElement("p", { className: "composer-queue-text" }, "queued"),
+            createElement(
+              "div",
+              { className: "composer-queue-actions" },
+              createElement(
+                "button",
+                { type: "button", "aria-label": "Row delete" },
+                "Delete",
+              ),
+            ),
+          ),
+        ),
+        contextHeader: createElement(
+          "div",
+          null,
+          createElement(
+            "div",
+            { role: "dialog" },
+            createElement("button", { type: "button" }, "Dialog btn"),
+          ),
+          createElement(
+            "div",
+            { role: "menu" },
+            createElement("button", { type: "button" }, "Menu btn"),
+          ),
+          createElement(
+            "div",
+            { role: "listbox" },
+            createElement("button", { type: "button" }, "List btn"),
+          ),
+        ),
+        onInsertQueued() {
+          insertCount += 1;
+        },
+      });
+
+      // Textarea: fires exactly once (does not double-fire when bubbling to footer).
+      assert.equal(
+        fireEvent.keyDown(composer.textarea, { key: "Enter", ...keyMods }),
+        false,
+      );
+      assert.equal(insertCount, 1);
+      assert.equal(composer.submissions(), 0);
+
+      // Repeat events in textarea and on footer do not trigger again.
+      assert.equal(
+        fireEvent.keyDown(composer.textarea, {
+          key: "Enter",
+          repeat: true,
+          ...keyMods,
+        }),
+        false,
+      );
+      const stopButton = screen.getByRole("button", { name: "Stop task" });
+      assert.equal(
+        fireEvent.keyDown(stopButton, {
+          key: "Enter",
+          repeat: true,
+          ...keyMods,
+        }),
+        false,
+      );
+      assert.equal(insertCount, 1);
+
+      // Non-textarea footer control (outside popups & queue row action buttons) fires once.
+      assert.equal(
+        fireEvent.keyDown(stopButton, { key: "Enter", ...keyMods }),
+        false,
+      );
+      assert.equal(insertCount, 2);
+
+      // Focused queue row action button does NOT steal Ctrl+Enter for row 1.
+      const rowDelete = screen.getByRole("button", { name: "Row delete" });
+      assert.equal(
+        fireEvent.keyDown(rowDelete, { key: "Enter", ...keyMods }),
+        true,
+      );
+      assert.equal(insertCount, 2);
+
+      // Open dialog / menu / listbox inside footer do NOT fire onInsertQueued.
+      for (const label of ["Dialog btn", "Menu btn", "List btn"]) {
+        assert.equal(
+          fireEvent.keyDown(screen.getByRole("button", { name: label }), {
+            key: "Enter",
+            ...keyMods,
+          }),
+          true,
+        );
+      }
+      assert.equal(insertCount, 2);
+
+      // IME composition (compositionStart, isComposing, keyCode 229) blocks insertion.
+      fireEvent.compositionStart(composer.textarea);
+      fireEvent.keyDown(composer.textarea, { key: "Enter", ...keyMods });
+      fireEvent.compositionEnd(composer.textarea, { data: "" });
+      fireEvent.keyDown(composer.textarea, {
+        key: "Enter",
+        isComposing: true,
+        ...keyMods,
+      });
+      fireEvent.keyDown(composer.textarea, {
+        key: "Enter",
+        keyCode: 229,
+        ...keyMods,
+      });
+      assert.equal(insertCount, 2);
+
+      // Slash menu open: neither inserts queued message nor submits.
+      fireEvent.change(composer.textarea, { target: { value: "/new" } });
+      fireEvent.keyDown(composer.textarea, { key: "Enter", ...keyMods });
+      assert.equal(insertCount, 2);
+      assert.equal(composer.submissions(), 0);
+      cleanup();
+
+      // composeDisabled and actionDisabled gate out onInsertQueued.
+      for (const disabledProps of [
+        { composeDisabled: true },
+        { actionDisabled: true },
+      ]) {
+        let disabledInserts = 0;
+        const gated = renderComposer({
+          draft: { kind: "text", text: "" },
+          stopAction: "run",
+          stopDisabled: false,
+          ...disabledProps,
+          onInsertQueued() {
+            disabledInserts += 1;
+          },
+        });
+        fireEvent.keyDown(gated.textarea, { key: "Enter", ...keyMods });
+        fireEvent.keyDown(screen.getByRole("button", { name: "Stop task" }), {
+          key: "Enter",
+          ...keyMods,
+        });
+        assert.equal(disabledInserts, 0);
+        cleanup();
+      }
+    }
+  } finally {
+    if (saved) Object.defineProperty(navigator, "platform", saved);
+    else delete navigator.platform;
+  }
+});
 
 test("Slash preserves multiline editing, modified arrows and reverse focus navigation", async () => {
   const composer = renderComposer({

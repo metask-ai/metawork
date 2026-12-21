@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  firstInsertableQueuedMessage,
   insertUnavailable,
   localSubmissionQueued,
   queuedMessageEdit,
@@ -102,6 +103,27 @@ test("a queue row says what the message carries and why it cannot be inserted", 
     ),
     null,
   );
+  // FIFO shortcut target skips messages that are already inserting, starting, or blocked.
+  const inserting = record("a", text("x"), {
+    queue: queue({ phase: "inserting" }),
+  });
+  const blocked = record("b", text("y"), {
+    queue: queue({ insertBlocker: "unsupported_input" }),
+  });
+  const readyFirst = record("c", text("z"));
+  const readySecond = record("d", text("w"));
+  assert.equal(
+    firstInsertableQueuedMessage([inserting, blocked, readyFirst, readySecond]),
+    readyFirst,
+  );
+  assert.equal(
+    firstInsertableQueuedMessage([
+      inserting,
+      blocked,
+      record("s", text("starting"), { queue: queue({ phase: "starting" }) }),
+    ]),
+    null,
+  );
 });
 
 test("editing takes a message back above the draft, never into a Skill or attachment draft", () => {
@@ -191,7 +213,7 @@ test("the text a Stop gives back is that of the messages the Task no longer has"
   assert.deepEqual(returnedQueuedTexts(messages, undefined), []);
 });
 
-test("Enter queues and Ctrl+Enter (Cmd+Enter on macOS) inserts", () => {
+test("Enter queues and Ctrl+Enter (or Cmd+Enter on macOS) inserts", () => {
   const key = (overrides) => ({
     key: "Enter",
     shiftKey: false,
@@ -205,8 +227,14 @@ test("Enter queues and Ctrl+Enter (Cmd+Enter on macOS) inserts", () => {
     submitDelivery(key({ ctrlKey: true }), "windows"),
     "current_run",
   );
+  assert.equal(submitDelivery(key({ ctrlKey: true }), "linux"), "current_run");
+  assert.equal(submitDelivery(key({ metaKey: true }), "windows"), null);
   assert.equal(submitDelivery(key({ metaKey: true }), "macos"), "current_run");
-  assert.equal(submitDelivery(key({ ctrlKey: true }), "macos"), null);
+  assert.equal(submitDelivery(key({ ctrlKey: true }), "macos"), "current_run");
+  assert.equal(
+    submitDelivery(key({ metaKey: true, ctrlKey: true }), "macos"),
+    null,
+  );
   assert.equal(submitDelivery(key({ shiftKey: true }), "windows"), null);
   assert.equal(submitDelivery(key({ key: "a" }), "windows"), null);
 });

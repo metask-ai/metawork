@@ -186,6 +186,20 @@ pub fn serverEnabled(server: ServerWire) bool {
     return true;
 }
 
+/// Whether the server's normal state has taken over from an installation
+/// that ended without finishing (failed, cancelled or no tools): the server
+/// is enabled and allows at least one tool. The record stays as history;
+/// its readers stop treating it as the server's current state. Saved
+/// configuration only, so the answer holds while the server cannot be
+/// reached and is the same after a restart.
+pub fn installationTakenOver(server: ServerWire) bool {
+    const operation = server.installation orelse return false;
+    return switch (operation.phase) {
+        .failed, .cancelled, .no_tools => serverEnabled(server) and server.tools.len != 0,
+        else => false,
+    };
+}
+
 pub const AuthWire = struct {
     kind: []const u8,
     oauth: ?OauthAuthorizationWire,
@@ -7126,6 +7140,40 @@ test "private endpoint parts remain ordered and protect only credential substitu
     try std.testing.expect(std.mem.indexOf(u8, encoded, "synthetic-key") == null);
     try std.testing.expect(std.mem.indexOf(u8, encoded, "route=one") == null);
     try std.testing.expectEqual(std.meta.Tag(MutationPreparation).rejected, std.meta.activeTag(try management.prepareCreateHttpServer(0, .{ .display_name = "Mismatch", .url = "https://elsewhere.test/", .sensitive_endpoint = true, .endpoint_parts = &parts })));
+}
+
+test "an ended installation is taken over only by an enabled server with an allowed tool" {
+    const base: ServerWire = .{
+        .id = "server",
+        .namespace = "server",
+        .display_name = "Server",
+        .enabled = true,
+        .negotiation = "automatic",
+        .timeout_ms = 1000,
+        .transport = .{ .kind = "stdio", .command = "node" },
+        .auth = .{ .kind = "none", .oauth = null },
+        .connection_approval = null,
+        .tools = &.{"echo"},
+    };
+    // A server added by hand has no installation to take over.
+    try std.testing.expect(!installationTakenOver(base));
+    for (std.enums.values(InstallationPhase)) |phase| {
+        var server = base;
+        server.installation = .{ .task_id = 1, .run_id = 1, .revision = 1, .phase = phase };
+        const ended = switch (phase) {
+            .failed, .cancelled, .no_tools => true,
+            else => false,
+        };
+        try std.testing.expectEqual(ended, installationTakenOver(server));
+        server.tools = &.{};
+        try std.testing.expect(!installationTakenOver(server));
+        server.tools = base.tools;
+        server.enabled = false;
+        try std.testing.expect(!installationTakenOver(server));
+        server.enabled = true;
+        server.installation.?.stop_pending = true;
+        try std.testing.expect(!installationTakenOver(server));
+    }
 }
 
 test "installation target persists before effects and grants the initial catalog once" {

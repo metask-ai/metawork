@@ -98,6 +98,18 @@ export function insertUnavailable(message: QueuedMessage): MessageId | null {
   return blocker === null ? null : `queue.insert_blocker.${blocker}`;
 }
 
+/** The first queued message in FIFO order that can be inserted now, if any. */
+export function firstInsertableQueuedMessage(
+  messages: readonly QueuedMessage[],
+): QueuedMessage | null {
+  return (
+    messages.find(
+      (message) =>
+        message.queue.phase === "queued" && insertUnavailable(message) === null,
+    ) ?? null
+  );
+}
+
 /**
  * The draft editing this message leaves in the composer, or why it cannot
  * be taken back now. The message goes back above what the user is writing;

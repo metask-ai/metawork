@@ -96,7 +96,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 | owner | 必须记录 |
 |---|---|
 | Application | 启动，包括未成为主实例时的结果、阶段和 Native SDK 的交接结果（§7.2）；退出及退出原因（用户退出、单实例交接、系统会话结束、安装器关闭、启动失败），用户退出只指 MetaWork 自己的退出入口（托盘、界面恢复对话框和更新重启），macOS 应用菜单的「退出」（⌘Q）由 SDK 作为一般关闭送达，同其他关闭一样记为 `unknown`；收到系统或安装器的关闭请求（Windows 的会话结束与 Restart Manager 关闭请求、macOS 的系统关机或注销）及其处理结果；后来的启动交到时激活主窗口及其失败，收不到后来的启动（SDK 未取得 ownership 或启动通道没有打开）时记一条警告；Runtime 启动后记一条 `app.webview_engine`，含 SDK 报告的 WebView 引擎名和版本号（WebView2 预览渠道附带的渠道名不记），SDK 说不出时记一条警告；托盘操作；窗口创建与关闭。关闭来源（系统会话结束、安装器关闭、关机或注销）需要 Native SDK 提供分类型通知；在此之前记为 `unknown`。 |
-| 执行进程管理 | 启动、就绪、心跳超时、重启及退避、退出码 |
+| 执行进程管理 | 启动、就绪、心跳超时、重启及退避、按证据暂缓启动及其结束、防崩溃循环暂停自动启动与用户要求的重新启动、退出码；链路上一段资源不足期的汇总（见 §8）；执行进程自报的资源失败及其读到的整机可提交余量、界面判定失联的原因、界面失联时读到的整机余量与据此判定的原因，各自作为独立事实记录 |
 | Account | 状态切换、续期结果；凭据被拒绝时记录（见 §5 的请求标识）；充值页打不开、后台刷新余额摘要失败时记录 |
 | Models | 目录刷新结果、来源变更、解析失败；用户要求的 Provider 与模型变更、推理强度保存和模型存储重置失败时，记录操作、阶段、界面原因、错误名和 `origin` |
 | Task 与 Run | Run 的开始与终态（结果、原因、耗时）、恢复、压缩、终止请求 |
@@ -224,6 +224,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 - 写入线程保持文件句柄常开，每条记录一次写入，不调用 fsync。进程崩溃时，已写出的记录由操作系统保留；仍在队列中的记录可能丢失。
 - 轮转改名失败时，继续写入当前文件，之后再重试轮转；只有当前文件本身无法写入时才丢弃记录。
 - 目录不可创建、磁盘已满或写入失败时，写入线程按退避间隔重试，期间丢弃记录并计数。任何功能都不得因日志失败而失败或改变行为。
+- 资源不足期间不逐次记录：链路上被拒绝的内存或线程在预算内等待重试（[高层架构](architecture.md)），每多写一条记录就多一次分配。一段资源不足期结束时（连续 2 秒没有再被拒绝，或预算用完），该进程只写一条 `execution.shortage_ended`，界面进程和执行进程各写各的：`outcome` 为 `recovered`（`warn`）或 `exhausted`（`error`，随后照原样退出或判定失联）；`span_ms` 是从第一次被拒绝到最后一次（或到预算用完）的时长；`waited_ms` 是各重试点等待时长之和，多个线程同时等待时会大于 `span_ms`；`commit_headroom_start_bytes` 与 `commit_headroom_end_bytes` 是这一段开始和结束时整机的可提交余量，进程读不到时为 `null`；其余每个字段是一个重试点被拒绝的次数，没有被拒绝的为 `null`：`read_buffer`（接收端为重组消息扩容）、`send_copy`（发送端复制消息）、`receive_copy`（复制收到的消息交给处理线程）、`encode`、`decode`、`bookkeeping`（一次调用在服务期间要登记的条目，如 Session、Run、租约、暂缓的回答、替身、反向调用）、`event`（把收到的事件做成事件泵里的事件）、`call_thread`（请求或反向调用的线程）、`watch_thread`（界面一侧看守执行进程的线程）、`close_thread`（界面一侧关闭 Session 的线程）；`origin` 为 `unknown`，是整机不足还是本进程自己，要看余量判断。
 - 日志不得拖慢正常退出。Application 先记录退出事件、写好关闭标记，最后刷写队列。刷写只等写入线程仍能写出的记录；如果线程正在退避，立即唤醒它重试一次，仍失败就把本次刷写范围内的剩余记录计为丢弃并返回。既有退出期限仅用于兜底。崩溃处理路径不得刷写。
 
 ## 9. 多进程关联
@@ -325,6 +326,12 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 附件错误的含义只由 Product 决定（`refuseAttachmentAdd`），Bridge 只编码结果。
 - 记忆存储的写入因系统原因失败时记 `memory.operation_failed`，结果不确定（`OutcomeUnknown`）也算。`operation` 取 `save`、`update`、`delete`、`index`、`settings` 或 `scope`，`stage` 取文件层停下的步骤，`error` 是文件层返回的错误名，`cause` 是停下那一步自己的原因（文件层 `Diagnostic` 的 `Cause`，例如 `in_use`），`origin` 按 `cause` 判断。不带路径、名字或内容。版本冲突、上限、含凭据、已有同名文件这些存储自己的答复不记。存储目录打不开时记 `storage.open_failed`（`store=memory`）。
 - 全局指令读写因系统原因失败时记 `instructions.operation_failed`。保存区分读取原文件、建目录、命名、创建、写入、保留权限、同步、改名；读取只记 `io_error`。冲突、过长、非文本、含凭据这些编辑器自己的答复不记。
+- HTML 成果的本机网页服务只记站点的生命周期，不记单个请求，也不记路径、文件名或 URL。
+  - 站点开始服务（第一次交给浏览器）记 `web_site.serving`（info，`port`）。
+  - 站点停止记 `web_site.stopped`（info）：`port`、`reason`（`workspace_revoked`、`evicted`、`shutdown`），以及它按规则拒绝过的请求数 `refused`（只算 400、403、405）。从没交给浏览器就停掉的站点不记。
+  - 原来的端口被别人占着、换了新端口，记 `web_site.address_changed`（warn，`from_port`、`port`）。
+  - 端口登记解不开而被隔离，记 `web_site.registry_quarantined`（warn，`reason`，`origin=unknown`）。
+  - 打开时站点起不来记 `web_site.start_failed`（error）：`stage`（`folder`、`registry`、`bind`、`ports`、`commit`、`capacity`、`start`）、`error`、`origin`。界面得到的打开失败另由 `file.operation_failed` 记一次。
 - 设置的保存和旧设置导入写入失败时记 `settings.operation_failed`，阶段取文件层的步骤。设置存储在启动时就不可用的，已在打开时记过，不再记。
 - 自动工作区根目录在启动时打不开、或恢复后与已有工作区冲突时，记一次 `workspace.operation_failed`（warn）。选择、重置、重试根目录的命令失败仍由 `bridge.command_failed` 记录。
 - `workspace.open_failed` 带平台给的错误名，Host 自身的问题记 `internal`。打开外部链接失败时记一次 `bridge.command_failed`，不记地址。

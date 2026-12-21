@@ -236,7 +236,7 @@ const server = createServer(async (request, response) => {
           bash.schema_version !== "metacodes.bash-result.v2" ||
           bash.exit_code !== expectedExit
         )
-          throw Error(`unexpected process exit classification: expected ${expectedExit}, got ${bash.exit_code}, is_error=${!!result.is_error}, stderr=${bash.stderr?.slice(0, 1024)}`);
+          throw Error(`unexpected process exit classification: expected ${expectedExit}, got ${bash.exit_code}, is_error=${!!result.is_error}, stderr=${bash.stderr?.slice(0, 1024)}, content=${String(result.content).slice(0, 1024)}`);
         if (mode === "bash-search" && bash.stdout.trim() !== "1:needle")
           throw Error("Bash search missed the workspace fixture");
         if (["success", "nonzero", "retry", "multi-run"].includes(mode)) {
@@ -280,7 +280,12 @@ const server = createServer(async (request, response) => {
           type: "input_json_delta",
           partial_json: JSON.stringify({
             command: command(),
-            timeout: managed ? 90000 : 10000,
+            // A managed background launch keeps its own bound. Otherwise no
+            // timeout: the case is how a command's exit is classified, not a
+            // clock, and the Bash tool's own default bounds a hang. A 10 s
+            // bound here ended a slow PowerShell start on a loaded runner as
+            // a Bash timeout, with nothing wrong in what the case checks.
+            ...(managed && { timeout: 90000 }),
             ...((mode === "bash-background" || managed) && { run_in_background: true }),
           }),
         },

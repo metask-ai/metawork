@@ -1593,7 +1593,7 @@ pub const Runtime = struct {
                 .transport = if (std.mem.eql(u8, server.transport.kind, "stdio")) .stdio else .http,
                 .class = if (server.installation) |operation|
                     if (operation.phase.active()) .installing else switch (operation.phase) {
-                        .failed, .cancelled, .no_tools => .repairable,
+                        .failed, .cancelled, .no_tools => if (configuration.installationTakenOver(server)) .settled else .repairable,
                         else => .settled,
                     }
                 else
@@ -1617,6 +1617,8 @@ pub const Runtime = struct {
         var count: usize = 0;
         if (self.state.management) |*management| if (management.desiredRegistry()) |registry| for (registry.servers) |server| {
             const operation = server.installation orelse continue;
+            // The server's own row shows it from here on.
+            if (configuration.installationTakenOver(server)) continue;
             if (count != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
             count += 1;
             const phase: []const u8 = if (operation.stop_pending) "cancelling" else @tagName(operation.phase);
@@ -1786,6 +1788,8 @@ pub const Runtime = struct {
         const server = found orelse return .new;
         const operation = server.installation orelse return .{ .refused = .exists };
         if (operation.phase.active()) return .{ .refused = .busy };
+        // A server the user has since enabled with tools works: not repaired.
+        if (configuration.installationTakenOver(server)) return .{ .refused = .exists };
         // Only an identity Product created can be repaired in place.
         if (server.id.len != configuration.created_identity_bytes) return .{ .refused = .exists };
         return switch (operation.phase) {
@@ -3439,7 +3443,6 @@ const OauthTestEffects = struct {
     }
 
     fn coldRuntime(self: *@This(), harness: *TestHarness, initial_status: []const u8) !Runtime {
-        const allocator = std.testing.allocator;
         const dynamic = std.mem.eql(u8, initial_status, "client_registration_required");
         var server: configuration.ServerWire = .{
             .id = "oauth",
@@ -3463,11 +3466,18 @@ const OauthTestEffects = struct {
         var servers = [_]configuration.ServerWire{server};
         const initial: configuration.RegistryWire = .{ .schema_version = configuration.schema_version, .generation = 1, .oauth_operation = null, .servers = &servers };
         var buffer: [8192]u8 = undefined;
-        var preparation = try configuration.prepare(allocator, try configuration.encode(&buffer, initial, test_limits), true, false, .{}, test_limits);
+        return self.restoredRuntime(harness, try configuration.encode(&buffer, initial, test_limits));
+    }
+
+    /// A Runtime started from saved registry bytes, as the app starts after
+    /// a restart.
+    fn restoredRuntime(self: *@This(), harness: *TestHarness, bytes: []const u8) !Runtime {
+        const allocator = std.testing.allocator;
+        var preparation = try configuration.prepare(allocator, bytes, true, false, .{}, test_limits);
         errdefer preparation.deinit();
         var manifest = (try configuration.RuntimeManifest.candidate(allocator, &preparation)).?;
         errdefer manifest.deinit();
-        const management = try configuration.ManagementPort.init(allocator, initial, .{
+        const management = try configuration.ManagementPort.init(allocator, preparation.registry.?.value, .{
             .persistence = .{ .context = self, .available = true, .commit_journal_fn = journal, .commit_registry_fn = registry, .clear_journal_fn = clear },
             .credentials = .{ .context = self, .available = true, .probe_fn = probe, .create_fn = create, .delete_fn = delete },
             .locator_generator = .{ .context = self, .available = true, .fill_fn = fill },
@@ -3552,6 +3562,157 @@ test "ManageMcp list publishes public facts only and repairs only a failed serve
     try std.testing.expectEqual(agent.mcp_manage.Refusal.exists, runtime.installationTarget(as_http).refused);
     const oauth_name: @import("metawork_agent_contract").mcp_manage.Add = .{ .name = "OAuth", .transport = .{ .http = .{ .url = "https://a.test", .headers = &.{}, .oauth = false } } };
     try std.testing.expectEqual(agent.mcp_manage.Refusal.exists, runtime.installationTarget(oauth_name).refused);
+}
+
+test "an ended installation the user enabled with a tool leaves the cards and is not repaired, also after a restart" {
+    const Check = struct {
+        const Add = union(enum) { busy, exists, repair: [configuration.created_identity_bytes]u8 };
+
+        fn contains(_: *const anyopaque, _: []const u8) bool {
+            return false;
+        }
+        fn write(_: *const anyopaque, writer: *std.Io.Writer, value: []const u8) view.Error!void {
+            std.json.Stringify.value(value, .{}, writer) catch return error.SnapshotTooLarge;
+        }
+        fn text(context: *const u8) TextProjection {
+            return .{ .context = context, .contains_sensitive_fn = contains, .write_json_fn = write };
+        }
+        fn generation(runtime: *Runtime) u64 {
+            return runtime.state.management.?.desiredRegistry().?.generation;
+        }
+        fn revision(runtime: *Runtime, id: []const u8) u64 {
+            return state_module.findMcpServer(runtime.state.management.?.desiredRegistry().?.servers, id).?.installation.?.revision;
+        }
+        /// Whether the Host still gives the installation of `id` to the
+        /// cards on the connectors page and in its source Task.
+        fn shown(runtime: *Runtime, id: []const u8) !bool {
+            const context: u8 = 0;
+            var buffer: [16 * 1024]u8 = undefined;
+            var writer = std.Io.Writer.fixed(&buffer);
+            try runtime.writeInstallation(&writer, text(&context));
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, writer.buffered(), .{});
+            defer parsed.deinit();
+            for (parsed.value.object.get("operations").?.array.items) |operation| {
+                if (std.mem.eql(u8, operation.object.get("serverId").?.string, id)) return true;
+            }
+            return false;
+        }
+        /// What a ManageMcp add of `name` comes to, on the directory the
+        /// Run's callback checks and again on main; the two agree.
+        fn add(runtime: *Runtime, name: []const u8) !Add {
+            const context: u8 = 0;
+            runtime.publishDirectory(std.testing.io, text(&context));
+            const checked = manage.addTarget(runtime.manage_mailbox.directory.entries, name, .stdio);
+            const request: agent.mcp_manage.Add = .{ .name = name, .transport = .{ .stdio = .{ .command = "node", .args = &.{}, .env = &.{} } } };
+            switch (runtime.installationTarget(request)) {
+                .new => return error.TestUnexpectedResult,
+                .repair => |id| {
+                    try std.testing.expect(checked == .repair);
+                    return .{ .repair = id };
+                },
+                .refused => |refusal| {
+                    try std.testing.expect(checked == .refused);
+                    try std.testing.expectEqual(refusal, checked.refused);
+                    return switch (refusal) {
+                        .busy => .busy,
+                        .exists => .exists,
+                        else => error.TestUnexpectedResult,
+                    };
+                },
+            }
+        }
+        fn enable(runtime: *Runtime, id: []const u8, enabled: bool) !void {
+            try std.testing.expectEqual(.saved, try runtime.setServerEnabled(generation(runtime), .{ .server_id = id, .enabled = enabled }));
+        }
+        fn allow(runtime: *Runtime, id: []const u8) !void {
+            try std.testing.expectEqual(.saved, try runtime.setAllowedTools(generation(runtime), .{ .server_id = id, .tools = &.{"echo"} }));
+        }
+        fn advance(runtime: *Runtime, id: []const u8, phase: configuration.InstallationPhase, initial_tools: ?[]const []const u8) !void {
+            try std.testing.expectEqual(.saved, try runtime.updateInstallation(generation(runtime), .{
+                .server_id = id,
+                .expected_revision = revision(runtime, id),
+                .phase = phase,
+                .failure = if (phase == .failed) .connection_failed else null,
+                .active_elapsed_ms = 1,
+                .initial_tools = initial_tools,
+            }));
+        }
+        fn start(runtime: *Runtime, name: []const u8, existing: ?[]const u8) ![configuration.created_identity_bytes]u8 {
+            const created = try runtime.startInstallation(generation(runtime), .{ .stdio = .{ .display_name = name, .command = "node" } }, .{ .task_id = 7, .run_id = 9, .existing_server_id = existing });
+            try std.testing.expectEqual(.saved, created.outcome);
+            return created.server_id.?;
+        }
+        /// Shows its card and an add of its name repairs it.
+        fn repairable(runtime: *Runtime, name: []const u8, id: []const u8) !void {
+            try std.testing.expect(try shown(runtime, id));
+            try std.testing.expectEqualSlices(u8, id, &(try add(runtime, name)).repair);
+        }
+        /// No card, and an add of its name is refused as an existing server.
+        fn takenOver(runtime: *Runtime, name: []const u8, id: []const u8) !void {
+            try std.testing.expect(!try shown(runtime, id));
+            try std.testing.expectEqual(Add.exists, try add(runtime, name));
+        }
+    };
+    var effects: OauthTestEffects = .{};
+    var harness: TestHarness = .{};
+    var runtime = try effects.coldRuntime(&harness, "consent_required");
+    defer runtime.deinit();
+
+    // Failed, then a tool allowed while disabled: still repairable.
+    const failed = try Check.start(&runtime, "Failed", null);
+    try Check.advance(&runtime, &failed, .connecting, null);
+    try std.testing.expect(try Check.shown(&runtime, &failed));
+    try std.testing.expectEqual(Check.Add.busy, try Check.add(&runtime, "Failed"));
+    try Check.advance(&runtime, &failed, .failed, null);
+    try Check.repairable(&runtime, "Failed", &failed);
+    try Check.allow(&runtime, &failed);
+    try Check.repairable(&runtime, "Failed", &failed);
+    // A repair under way is unchanged while the server is enabled with a tool.
+    _ = try Check.start(&runtime, "Failed", &failed);
+    try Check.advance(&runtime, &failed, .connecting, null);
+    const connecting = state_module.findMcpServer(runtime.state.management.?.desiredRegistry().?.servers, &failed).?;
+    try std.testing.expect(configuration.serverEnabled(connecting) and connecting.tools.len == 1);
+    try std.testing.expect(try Check.shown(&runtime, &failed));
+    try std.testing.expectEqual(Check.Add.busy, try Check.add(&runtime, "Failed"));
+    // Failed again, then enabled by hand with its tool: taken over.
+    try Check.advance(&runtime, &failed, .failed, null);
+    try Check.repairable(&runtime, "Failed", &failed);
+    try Check.enable(&runtime, &failed, true);
+    try Check.takenOver(&runtime, "Failed", &failed);
+
+    // No tools: enabled without a tool stays repairable until a tool is allowed.
+    const empty = try Check.start(&runtime, "Empty", null);
+    try Check.advance(&runtime, &empty, .connecting, null);
+    try Check.advance(&runtime, &empty, .no_tools, &.{});
+    try Check.repairable(&runtime, "Empty", &empty);
+    try Check.allow(&runtime, &empty);
+    try Check.takenOver(&runtime, "Empty", &empty);
+
+    // Stopped: enabled by hand without a tool, then with one.
+    const stopped = try Check.start(&runtime, "Stopped", null);
+    try std.testing.expectEqual(.saved, try runtime.cancelInstallation(&stopped, Check.revision(&runtime, &stopped)));
+    try Check.repairable(&runtime, "Stopped", &stopped);
+    try Check.enable(&runtime, &stopped, true);
+    try Check.repairable(&runtime, "Stopped", &stopped);
+    try Check.allow(&runtime, &stopped);
+    try Check.takenOver(&runtime, "Stopped", &stopped);
+
+    // Disabled again: the record is current again.
+    try Check.enable(&runtime, &empty, false);
+    try Check.repairable(&runtime, "Empty", &empty);
+
+    // After a restart the saved records read the same way.
+    var buffer: [configuration.max_store_bytes]u8 = undefined;
+    const bytes = try configuration.encode(&buffer, runtime.state.management.?.desiredRegistry().?, test_limits);
+    var restarted_harness: TestHarness = .{};
+    var restarted = try effects.restoredRuntime(&restarted_harness, bytes);
+    defer restarted.deinit();
+    try Check.takenOver(&restarted, "Failed", &failed);
+    try Check.takenOver(&restarted, "Stopped", &stopped);
+    try Check.repairable(&restarted, "Empty", &empty);
+    // The history is kept as it was.
+    for ([_][]const u8{ &failed, &empty, &stopped }, [_]configuration.InstallationPhase{ .failed, .no_tools, .cancelled }) |id, phase|
+        try std.testing.expectEqual(phase, state_module.findMcpServer(restarted.state.management.?.desiredRegistry().?.servers, id).?.installation.?.phase);
 }
 
 test "installation Stop persists a veto during apply without waiting for the apply worker" {

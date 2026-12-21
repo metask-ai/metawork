@@ -20,6 +20,16 @@
 //!   * `--hold-runs` -- in the first process only (floor zero), the first
 //!     Session's Run reports that it is executing tools and then waits until
 //!     it is aborted.
+//!   * `--hold-every-run` -- every Session's Run does that, in every process.
+//!   * `--starve-on=<path>:<ms>` -- once a file appears at `path`, for `ms`
+//!     every allocation the link makes and every request thread it starts is
+//!     refused, as a machine out of commit refuses them; nothing runs short
+//!     for real. The fake Core's own allocations are not the link's. Once
+//!     the window is open, the process makes a file at `path` + `.open`: the
+//!     test knows from it that the window is open.
+//!   * `--starve-refusals=<n>` -- with `--starve-on`, the window closes once
+//!     it has refused `n` requests instead of after `ms`: however late the
+//!     first request comes, it finds the process short.
 //!   * `--complete-after-approval` -- return naturally after one Host answer.
 //!   * `--lose-mode-reply` -- exit after accepting a live update, before its RPC replies.
 //!   * `--repeated-approval` -- request two permissions with a provenance event between them.
@@ -71,6 +81,7 @@ const execution_server = @import("app_execution_server");
 const fault = @import("app_fault");
 const agent_link = @import("metawork_agent_link");
 const lifecycle_fixture = @import("lifecycle_fixture");
+const starvation = @import("starvation");
 
 const agent = lifecycle_fixture.lifecycle;
 
@@ -78,6 +89,9 @@ pub const ignore_eof_flag = "--ignore-eof";
 pub const with_runtime_flag = "--with-runtime";
 pub const canonical_core_flag = "--canonical-core";
 pub const hold_runs_flag = "--hold-runs";
+pub const hold_every_run_flag = "--hold-every-run";
+pub const starve_on_flag = "--starve-on=";
+pub const starve_refusals_flag = "--starve-refusals=";
 pub const text_events_flag = "--text-events";
 pub const slow_events_flag = "--slow-events";
 pub const checkpoint_bytes_flag = "--checkpoint-bytes=";
@@ -93,6 +107,10 @@ pub const spawn_grandchild_flag = "--spawn-grandchild=";
 pub const linger_flag = "--linger";
 pub const hang_before_hello_flag = "--hang-before-hello=";
 pub const stop_reading_flag = "--stop-reading";
+/// Once a Session has opened, every allocation the execution half's server
+/// makes fails, as on a machine that has run out of commit: the next one,
+/// registering that Session, ends the process for want of memory.
+pub const refuse_memory_after_open_flag = "--refuse-memory-after-open";
 
 /// The fault record identity this fixture installs with. The version is the
 /// link's own, so a test can tell this process's record from any other.
@@ -106,6 +124,10 @@ const Flags = struct {
     canonical_core: bool = false,
     callback_state: enum { open, exhausted, closed } = .open,
     hold_runs: bool = false,
+    hold_every_run: bool = false,
+    starve_trigger: ?[]u8 = null,
+    starve_ms: u64 = 0,
+    starve_refusals: u64 = 0,
     repeated_approval: bool = false,
     complete_after_approval: bool = false,
     lose_mode_reply: bool = false,
@@ -125,6 +147,7 @@ const Flags = struct {
     linger: bool = false,
     hang_before_hello_ms: u64 = 0,
     stop_reading: bool = false,
+    refuse_memory_after_open: bool = false,
     session_id_floor: u64 = 0,
 };
 
@@ -141,6 +164,16 @@ fn readFlags(init: std.process.Init) Flags {
         if (std.mem.eql(u8, argument, "--exhaust-callback-ids")) flags.callback_state = .exhausted;
         if (std.mem.eql(u8, argument, "--close-callbacks")) flags.callback_state = .closed;
         if (std.mem.eql(u8, argument, hold_runs_flag)) flags.hold_runs = true;
+        if (std.mem.eql(u8, argument, hold_every_run_flag)) flags.hold_every_run = true;
+        if (std.mem.startsWith(u8, argument, starve_on_flag)) {
+            const value = argument[starve_on_flag.len..];
+            if (std.mem.lastIndexOfScalar(u8, value, ':')) |colon| {
+                flags.starve_ms = std.fmt.parseInt(u64, value[colon + 1 ..], 10) catch 0;
+                flags.starve_trigger = init.gpa.dupe(u8, value[0..colon]) catch null;
+            }
+        }
+        if (std.mem.startsWith(u8, argument, starve_refusals_flag))
+            flags.starve_refusals = std.fmt.parseInt(u64, argument[starve_refusals_flag.len..], 10) catch 0;
         if (std.mem.eql(u8, argument, "--complete-after-approval")) flags.complete_after_approval = true;
         if (std.mem.eql(u8, argument, "--lose-mode-reply")) flags.lose_mode_reply = true;
         if (std.mem.eql(u8, argument, "--repeated-approval")) flags.repeated_approval = true;
@@ -156,6 +189,7 @@ fn readFlags(init: std.process.Init) Flags {
         if (std.mem.eql(u8, argument, crash_in_run_flag)) flags.crash_in_run = true;
         if (std.mem.eql(u8, argument, linger_flag)) flags.linger = true;
         if (std.mem.eql(u8, argument, stop_reading_flag)) flags.stop_reading = true;
+        if (std.mem.eql(u8, argument, refuse_memory_after_open_flag)) flags.refuse_memory_after_open = true;
         if (std.mem.startsWith(u8, argument, spawn_grandchild_flag))
             flags.grandchild_pid_path = init.gpa.dupe(u8, argument[spawn_grandchild_flag.len..]) catch null;
         if (std.mem.startsWith(u8, argument, hang_before_hello_flag))
@@ -250,12 +284,14 @@ const FakeRuntime = struct {
         self.runtime = runtime;
         if (self.flags.fail_catalog_release) lifecycle_fixture.fake_core.catalog_release_failures = 1;
         var runtime_port = runtime.runtimePort();
-        if (self.flags.exercise_mcp or self.flags.exercise_effects or self.flags.crash_in_run) {
+        if (self.flags.exercise_mcp or self.flags.exercise_effects or self.flags.crash_in_run or self.flags.hold_every_run or self.flags.refuse_memory_after_open) {
             exercising_vtable = runtime_port.vtable.*;
             if (self.flags.exercise_mcp) exercising_vtable.apply_mcp_configuration = applyExercised;
-            if (self.flags.exercise_effects or self.flags.crash_in_run) exercising_vtable.create_session_route = createExercised;
+            if (self.flags.exercise_effects or self.flags.crash_in_run or self.flags.hold_every_run) exercising_vtable.create_session_route = createExercised;
+            if (self.flags.refuse_memory_after_open) exercising_vtable.create_session_route = createThenRefuse;
             exercise_effects = self.flags.exercise_effects;
             crash_in_run = self.flags.crash_in_run;
+            hold_every_run = self.flags.hold_every_run;
             runtime_port.vtable = &exercising_vtable;
         }
         return .{ .port = runtime_port, .context = self, .shutdown_fn = shutdown };
@@ -268,6 +304,7 @@ const FakeRuntime = struct {
     var original_begin: @FieldType(agent.SessionPort.VTable, "begin_run_outcome") = undefined;
     var exercise_effects: bool = false;
     var crash_in_run: bool = false;
+    var hold_every_run: bool = false;
     const RunVTable = @typeInfo(@FieldType(RunPort, "vtable")).pointer.child;
     const RunTerminal = @typeInfo(@typeInfo(@FieldType(RunVTable, "execute")).pointer.child).@"fn".return_type.?;
     const crashing_run_vtable: RunVTable = .{ .execute = executeCrashing };
@@ -286,8 +323,16 @@ const FakeRuntime = struct {
     const CreateFn = @FieldType(agent.RuntimePort.VTable, "create_session_route");
     const CreateResult = @typeInfo(@typeInfo(CreateFn).pointer.child).@"fn".return_type.?;
 
+    fn createThenRefuse(context: ?*anyopaque, options: agent.SessionOpenOptions) CreateResult {
+        const runtime: *agent.Runtime = @ptrCast(@alignCast(context.?));
+        const route = try runtime.runtimePort().createSessionRoute(options);
+        refusing.refusing.store(true, .release);
+        return route;
+    }
+
     fn createExercised(context: ?*anyopaque, options: agent.SessionOpenOptions) CreateResult {
         const runtime: *agent.Runtime = @ptrCast(@alignCast(context.?));
+        if (hold_every_run) lifecycle_fixture.fake_core.setNextPlan(.controlled_executing_tools);
         var route = try runtime.runtimePort().createSessionRoute(options);
         exercising_session_vtable = route.session.vtable.*;
         if (exercise_effects) {
@@ -544,6 +589,24 @@ const StopReading = struct {
     }
 };
 
+/// Opens the window once the test's file appears, and says so with a file
+/// of its own.
+fn watchStarveTrigger(window: *starvation.Starvation, io: std.Io, trigger: []const u8, duration_ms: u64, refusals: u64) void {
+    while (true) {
+        if (std.Io.Dir.accessAbsolute(io, trigger, .{})) break else |_| {}
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    if (refusals != 0)
+        window.openForRefusals(refusals)
+    else
+        window.openFor(io, duration_ms) catch return;
+    var path_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    if (std.fmt.bufPrint(&path_storage, "{s}.open", .{trigger})) |opened| {
+        if (std.Io.Dir.createFileAbsolute(io, opened, .{})) |file| file.close(io) else |_| {}
+    } else |_| {}
+    window.finish();
+}
+
 extern "kernel32" fn GetProcessId(process: std.os.windows.HANDLE) callconv(.winapi) std.os.windows.DWORD;
 
 /// A process started the way a tool process is, standard handles inherited,
@@ -567,6 +630,44 @@ fn spawnGrandchild(io: std.Io, pid_path: []const u8) !void {
     defer file.close(io);
     try file.writeStreamingAll(io, try std.fmt.bufPrint(&text, "{d}", .{pid}));
 }
+
+/// The server's allocator under `--refuse-memory-after-open`: the C heap until
+/// told to refuse, nothing at all afterwards.
+const Refusing = struct {
+    refusing: std.atomic.Value(bool) = .init(false),
+
+    fn allocator(self: *Refusing) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *Refusing = @ptrCast(@alignCast(context));
+        if (self.refusing.load(.acquire)) return null;
+        return std.heap.c_allocator.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *Refusing = @ptrCast(@alignCast(context));
+        if (self.refusing.load(.acquire) and new_len > memory.len) return false;
+        return std.heap.c_allocator.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *Refusing = @ptrCast(@alignCast(context));
+        if (self.refusing.load(.acquire) and new_len > memory.len) return null;
+        return std.heap.c_allocator.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        std.heap.c_allocator.rawFree(memory, alignment, ret_addr);
+    }
+};
+var refusing: Refusing = .{};
 
 pub fn main(init: std.process.Init) !void {
     const flags = readFlags(init);
@@ -596,14 +697,28 @@ pub fn main(init: std.process.Init) !void {
 
     lifecycle_fixture.use(std.heap.c_allocator, init.io);
     var fake: FakeRuntime = .{ .flags = flags, .io = init.io };
+    // The link's allocations go through the window; the fake Core's do not.
+    var window: starvation.Starvation = .{ .child = std.heap.c_allocator };
+    if (flags.starve_trigger) |trigger| {
+        starvation.process = &window;
+        const watcher = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, watchStarveTrigger, .{ &window, init.io, trigger, flags.starve_ms, flags.starve_refusals });
+        watcher.detach();
+    }
     const server_options: execution_server.Options = .{
         .factory = fake.factory(),
         .log_sink = logging.sink(),
         .event_delay_ms = if (flags.slow_events) 200 else 0,
         .run_breadcrumbs = if (fault.isInstalled()) .{ .begin_fn = fault.beginRun, .finish_fn = fault.finishRun } else null,
+        .refuse_call_thread = if (flags.starve_trigger != null) starvation.refuseThread else null,
     };
 
-    const exit = execution_mode.run(init.io, std.heap.c_allocator, .{
+    const allocator = if (flags.starve_trigger != null)
+        window.allocator()
+    else if (flags.refuse_memory_after_open)
+        refusing.allocator()
+    else
+        std.heap.c_allocator;
+    const exit = execution_mode.run(init.io, allocator, .{
         .identity = .{
             .version = version,
             .core_manifest_sha256 = digest,

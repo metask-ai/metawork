@@ -184,6 +184,7 @@ export function ComposerFooter({
   onCancelAttachments,
   onRemoveAttachment,
   onSubmit,
+  onInsertQueued,
   queue,
   queueing = false,
   sendDisabledReason,
@@ -275,6 +276,8 @@ export function ComposerFooter({
     opener: HTMLButtonElement,
   ) => void;
   onSubmit: (delivery: InputDelivery) => void;
+  /** Inserts the first insertable queued message when the draft is empty. */
+  onInsertQueued?: () => void;
   /** The Task's queue, shown right above the composer. */
   queue?: ReactNode;
   /** A Run is running: Enter queues the message for the next one. */
@@ -441,6 +444,10 @@ export function ComposerFooter({
       dismiss: () => setMenuDismissed(true),
     },
     onSubmit: submitPrimary,
+    onInsertQueued:
+      !hasDraft && !composeDisabled && !actionDisabled
+        ? onInsertQueued
+        : undefined,
     onNavigateHistory: navigateInputHistory,
     onRemoveSkill: selectedSkill && !composeDisabled ? removeSkill : undefined,
   });

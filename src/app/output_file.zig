@@ -719,25 +719,106 @@ pub fn openImageSource(io: std.Io, path: []const u8, relative: []const u8) !std.
     return file;
 }
 
-fn openScopedFile(io: std.Io, root: std.Io.Dir, path: []const u8) !std.Io.File {
-    var current = root;
-    var owned = false;
-    defer if (owned) current.close(io);
-    const last = std.mem.lastIndexOfScalar(u8, path, '/');
-    if (last) |index| {
-        var parents = std.mem.splitScalar(u8, path[0..index], '/');
-        while (parents.next()) |name| {
-            var child = try current.openDir(io, name, .{ .access_sub_paths = true, .follow_symlinks = false });
-            errdefer child.close(io);
-            // Windows' no-follow flag on a multi-component file open protects
-            // only the last component. Inspect every intermediate directory.
-            try rejectReparse(child.handle);
-            if ((try child.stat(io)).kind != .directory) return error.RestrictedOutput;
-            if (owned) current.close(io);
-            current = child;
-            owned = true;
-        }
+/// The directory a walk below a root reached: the root itself, borrowed, or
+/// a directory the walk opened and the caller closes.
+const Walk = struct {
+    dir: std.Io.Dir,
+    owned: bool,
+
+    fn close(self: Walk, io: std.Io) void {
+        if (self.owned) self.dir.close(io);
     }
+};
+
+/// Opens each `/`-separated directory of `path` below `root` in turn, never
+/// through a link.
+fn walkDirectories(io: std.Io, root: std.Io.Dir, path: []const u8) !Walk {
+    var walk: Walk = .{ .dir = root, .owned = false };
+    errdefer walk.close(io);
+    var names = std.mem.splitScalar(u8, path, '/');
+    while (names.next()) |name| {
+        var child = try walk.dir.openDir(io, name, .{ .access_sub_paths = true, .follow_symlinks = false });
+        errdefer child.close(io);
+        // Windows' no-follow flag on a multi-component file open protects
+        // only the last component. Inspect every intermediate directory.
+        try rejectReparse(child.handle);
+        if ((try child.stat(io)).kind != .directory) return error.RestrictedOutput;
+        walk.close(io);
+        walk = .{ .dir = child, .owned = true };
+    }
+    return walk;
+}
+
+/// The directory `path` names below `root`, opened the way a file below it
+/// is: component by component, never through a link.
+pub fn openScopedDirectory(io: std.Io, root: std.Io.Dir, path: []const u8) !std.Io.Dir {
+    if (path.len == 0) return error.InvalidOutputPath;
+    const walk = try walkDirectories(io, root, path);
+    std.debug.assert(walk.owned);
+    return walk.dir;
+}
+
+/// A regular file below `root`, opened as `openScopedFile` opens one, except
+/// that on POSIX the open itself does not wait: a FIFO or a device put at
+/// the name after any check opens at once, its handle says what it is, and
+/// it is closed unread. What is checked is the handle that is read.
+pub fn openScopedRegular(io: std.Io, root: std.Io.Dir, path: []const u8) !std.Io.File {
+    const last = std.mem.lastIndexOfScalar(u8, path, '/');
+    const walk = if (last) |index| try walkDirectories(io, root, path[0..index]) else Walk{ .dir = root, .owned = false };
+    defer walk.close(io);
+    const name = path[if (last) |index| index + 1 else 0..];
+    if (builtin.os.tag == .windows) {
+        const file = try no_follow_file.open(walk.dir, io, name, .{
+            .allow_directory = false,
+            .follow_symlinks = false,
+            .resolve_beneath = true,
+        });
+        errdefer file.close(io);
+        try rejectReparse(file.handle);
+        if ((try file.stat(io)).kind != .file) return error.NotRegularOutput;
+        return file;
+    }
+    const posix = std.posix;
+    var flags: posix.O = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true };
+    if (@hasField(posix.O, "CLOEXEC")) flags.CLOEXEC = true;
+    if (@hasField(posix.O, "NOCTTY")) flags.NOCTTY = true;
+    if (@hasField(posix.O, "LARGEFILE")) flags.LARGEFILE = true;
+    const fd = posix.openat(walk.dir.handle, name, flags, 0) catch |err| return switch (err) {
+        // The name is a link.
+        error.SymLinkLoop => error.RestrictedOutput,
+        // A FIFO without a writer or a device can refuse the open outright.
+        error.IsDir, error.WouldBlock, error.NoDevice, error.DeviceBusy => error.NotRegularOutput,
+        else => |other| other,
+    };
+    // Only stat and close see the handle before its flag is cleared below,
+    // and neither depends on it.
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    errdefer file.close(io);
+    if ((try file.stat(io)).kind != .file) return error.NotRegularOutput;
+    // A regular file reads as one whatever the flag says; clear it so the
+    // handle is the ordinary blocking one every reader expects.
+    const current: usize = while (true) {
+        const rc = posix.system.fcntl(fd, posix.F.GETFL, @as(usize, 0));
+        switch (posix.errno(rc)) {
+            .SUCCESS => break @intCast(rc),
+            .INTR => continue,
+            else => return error.Unexpected,
+        }
+    };
+    const cleared = current & ~@as(usize, 1 << @bitOffsetOf(posix.O, "NONBLOCK"));
+    while (true) switch (posix.errno(posix.system.fcntl(fd, posix.F.SETFL, cleared))) {
+        .SUCCESS => break,
+        .INTR => continue,
+        else => return error.Unexpected,
+    };
+    return file;
+}
+
+fn openScopedFile(io: std.Io, root: std.Io.Dir, path: []const u8) !std.Io.File {
+    const last = std.mem.lastIndexOfScalar(u8, path, '/');
+    const walk = if (last) |index| try walkDirectories(io, root, path[0..index]) else Walk{ .dir = root, .owned = false };
+    defer walk.close(io);
+    const current = walk.dir;
     const name = path[if (last) |index| index + 1 else 0..];
     // Opening a pipe waits for whoever writes to it and would hold the worker.
     // No Windows directory holds one.

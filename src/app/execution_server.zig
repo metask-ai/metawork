@@ -8,6 +8,13 @@
 //! The UI half reads that as the process being gone, which is the one
 //! failure it handles, and nothing here has to answer "busy" or "half done".
 //!
+//! An allocation or a thread the system refuses for want of room is first
+//! waited out, within the one allowance the process has for a brief shortage
+//! (`agent_link.shortage`): a machine short of commit for a second refuses
+//! every process at once and then recovers. Only a refusal that outlasts the
+//! allowance ends the process. The waits never change what is answered: a
+//! site that waited does exactly what it would have done had it not.
+//!
 //! ## Threads
 //!
 //! The reader is the process's main thread and never runs a method: it
@@ -52,28 +59,37 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const contract = @import("agent_contract");
+const thread_start = @import("metawork_thread");
 const checkpoint = @import("agent_checkpoint");
 const checkpoint_restore = @import("agent_checkpoint_restore");
 const agent_link = @import("metawork_agent_link");
 const execution_mode = @import("app_execution_mode");
 const logging = @import("app_logging");
+const commit_headroom = @import("metawork_commit_headroom");
 
 const rpc = agent_link.rpc;
 const shapes = agent_link.shapes;
 const payload = agent_link.payload;
 const channel = agent_link.channel;
+const Shortage = agent_link.shortage.Shortage;
+const Site = agent_link.shortage.Site;
 const mcp_catalog = contract.mcp.catalog;
 const mcp_runtime = contract.mcp.runtime;
 const mcp_connector = contract.mcp.connector;
 
 const Exit = execution_mode.Exit;
 
-/// Stack for a thread that calls into the Agent Runtime. The same commit the
-/// Product executor gives its workers, which make the same calls in process.
+/// Stack for a thread that calls into the Agent Runtime. The same size the
+/// Product executor gives its workers, which make the same calls in process;
+/// reserved, and committed as the thread uses it.
 pub const call_stack_bytes: usize = 4 * 1024 * 1024;
 
 /// How long tidying up may take once the link has ended.
 pub const default_exit_deadline_ms: u64 = 3_000;
+
+/// How long a process ending for a fault of its own gives its last log
+/// lines and its report to the UI half to leave.
+const fail_report_ms: u64 = 50;
 
 /// How often a callback whose caller can withdraw it looks at whether it
 /// has. The answer itself wakes it at once; this only bounds how late a Stop
@@ -107,6 +123,12 @@ pub const Options = struct {
     /// Names each executing Run in the fault record, as the window's own
     /// workers do, so a fault here says which Tasks it interrupted.
     run_breadcrumbs: ?RunBreadcrumbs = null,
+    /// The system's commit headroom, which a shortage's summary records at
+    /// its start and end. Unread without one.
+    commit_headroom: ?agent_link.shortage.Headroom = null,
+    /// Tests only: whether starting a request's thread is refused, as the
+    /// system refuses one it has no room for.
+    refuse_call_thread: ?*const fn () bool = null,
 };
 
 pub const RunBreadcrumbs = struct {
@@ -157,10 +179,13 @@ fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
         .runtime = undefined,
         .event_delay_ms = options.event_delay_ms,
         .run_breadcrumbs = options.run_breadcrumbs,
+        .shortage = .init(link.io, .{ .log_sink = &self.log_sink, .headroom = options.commit_headroom }),
+        .refuse_call_thread = options.refuse_call_thread,
     };
     self.callbacks.init(link.io, link.allocator, callback_slots) catch return .resource_unavailable;
     self.outbound.start(link.io, link.allocator, link.output, link.queue_limits) catch
         return .resource_unavailable;
+    self.outbound.shortage = &self.shortage;
     self.runtime = options.factory.create_fn(options.factory.context, .{
         .context = self,
         .notify_fn = notifyEvents,
@@ -179,7 +204,12 @@ fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
         .context = self,
         .deliver_fn = deliver,
     }) catch return .resource_unavailable;
+    inbound.shortage = &self.shortage;
     const ended = inbound.run();
+    // Room to reassemble a message, refused past the shortage's allowance:
+    // this side cannot carry on, and ends as every other site whose
+    // allowance is spent ends, telling the UI half why on the way out.
+    if (ended == .out_of_memory) self.fail(.resource_unavailable);
 
     // The link is over. From here every path ends the process, and the
     // watchdog is what bounds the one that does not end by itself. Nothing
@@ -191,7 +221,7 @@ fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
     return switch (ended) {
         .peer_closed, .consumer_stopped => if (self.violated.load(.acquire)) .protocol_violation else .link_closed,
         .read_failed => .transport_failed,
-        .out_of_memory => .resource_unavailable,
+        .out_of_memory => unreachable, // Ended above.
         .violation => .protocol_violation,
     };
 }
@@ -221,6 +251,9 @@ const Server = struct {
     violated: std.atomic.Value(bool) = .init(false),
     event_delay_ms: u64 = 0,
     run_breadcrumbs: ?RunBreadcrumbs = null,
+    /// The process's allowance for a brief shortage, shared by every site.
+    shortage: Shortage,
+    refuse_call_thread: ?*const fn () bool = null,
 
     /// The transport each MCP server in the Runtime's applied configuration
     /// reaches its server through, by server id. A member whose server and
@@ -242,15 +275,69 @@ const Server = struct {
 
     /// Ends the process for a fault on this side. The UI half reads the end
     /// of the stream, which is the one failure it handles.
+    ///
+    /// For want of memory or a thread it is told so first, with the
+    /// machine's commit headroom read here, in a last frame that needs
+    /// neither: what the UI half may tell the user rests on that report. The
+    /// frame gets as long as the log does to leave and no longer, so a link
+    /// that cannot take it costs the report, never the exit.
+    ///
+    /// A machine out of memory fails several threads at once. Only the first
+    /// to get here reports and logs; the others give it that long before they
+    /// end the process themselves, rather than end it under its report.
     fn fail(self: *Server, exit: Exit) noreturn {
-        if (!self.exiting.swap(true, .acq_rel)) {
+        if (self.exiting.swap(true, .acq_rel)) {
+            std.Io.sleep(self.io, .fromMilliseconds(fail_report_ms * 2), .awake) catch {};
+        } else {
+            const until = logging.deadline(self.io, fail_report_ms);
+            const headroom = if (exit == .resource_unavailable) commit_headroom.system.read() else null;
+            const reported = exit == .resource_unavailable and reportResourceFailure(&self.outbound, headroom);
             if (self.log_sink) |sink| {
-                const until = logging.deadline(self.io, 50);
-                sink.record(.@"error", .@"execution.exiting", .{ .origin = .internal, .reason = exit });
+                sink.record(.@"error", .@"execution.exiting", .{
+                    .origin = .internal,
+                    .reason = exit,
+                    .commit_available_mib = if (headroom) |value| @as(?u64, value.available_bytes >> 20) else null,
+                    .commit_limit_mib = if (headroom) |value| @as(?u64, value.limit_bytes >> 20) else null,
+                });
                 _ = logging.flush(until);
             }
+            if (reported) _ = self.outbound.awaitFinal(until);
         }
         hardExit(@intFromEnum(exit));
+    }
+
+    /// After a refusal at `site` that may pass: returns once it is worth
+    /// trying again. A refusal past the allowance is one this side cannot
+    /// carry on from.
+    fn waitOrExit(self: *Server, site: Site) void {
+        if (!self.shortage.wait(site)) self.fail(.resource_unavailable);
+    }
+
+    /// A copy of `bytes`, waiting out a refusal.
+    fn copy(self: *Server, site: Site, bytes: []const u8) []u8 {
+        while (true) return self.allocator.dupe(u8, bytes) catch {
+            self.waitOrExit(site);
+            continue;
+        };
+    }
+
+    /// `function(args)`, waiting out a refusal for want of memory; any other
+    /// error is returned. For a call with no effect when it fails.
+    fn retry(self: *Server, site: Site, comptime function: anytype, args: anytype) @typeInfo(@TypeOf(function)).@"fn".return_type.? {
+        while (true) return @call(.auto, function, args) catch |err| {
+            if (err != error.OutOfMemory) return err;
+            self.waitOrExit(site);
+            continue;
+        };
+    }
+
+    /// `function(args)`, which fails only for want of memory and has no
+    /// effect when it does, waiting out a refusal.
+    fn need(self: *Server, site: Site, comptime function: anytype, args: anytype) Needed(function) {
+        while (true) return @call(.auto, function, args) catch {
+            self.waitOrExit(site);
+            continue;
+        };
     }
 
     fn signalRuntimeWake(self: *Server) void {
@@ -261,6 +348,15 @@ const Server = struct {
         self.forward_mutex.unlock(self.io);
     }
 };
+
+/// What `function` returns when it succeeds. It may fail only for want of
+/// memory: any other error is not one to wait out.
+fn Needed(comptime function: anytype) type {
+    const returned = @typeInfo(@typeInfo(@TypeOf(function)).@"fn".return_type.?).error_union;
+    for (@typeInfo(returned.error_set).error_set.?) |err|
+        if (!std.mem.eql(u8, err.name, "OutOfMemory")) @compileError("not only a refusal for want of memory: " ++ err.name);
+    return returned.payload;
+}
 
 /// Replies whose ordering depends on the forwarder's held event.
 const Deferred = struct {
@@ -624,18 +720,12 @@ fn deliver(context: ?*anyopaque, kind: agent_link.Kind, correlation: u64, bytes:
     const self: *Server = @ptrCast(@alignCast(context.?));
     switch (kind) {
         .request => {
-            const owned = self.allocator.dupe(u8, bytes) catch self.fail(.resource_unavailable);
-            const thread = std.Thread.spawn(
-                .{ .stack_size = call_stack_bytes },
-                answerRequest,
-                .{ self, correlation, owned },
-            ) catch self.fail(.resource_unavailable);
-            thread.detach();
+            const owned = self.copy(.receive_copy, bytes);
+            startCall(self, correlation, owned).detach();
             return .ok;
         },
         .response => {
-            const owned = self.allocator.dupe(u8, bytes) catch self.fail(.resource_unavailable);
-            self.callbacks.deposit(correlation, owned);
+            self.callbacks.deposit(correlation, self.copy(.receive_copy, bytes));
             return .ok;
         },
         .control => {
@@ -656,8 +746,13 @@ fn deliver(context: ?*anyopaque, kind: agent_link.Kind, correlation: u64, bytes:
                     self.forward_condition.signal(self.io);
                     self.forward_mutex.unlock(self.io);
                 },
-                .ping => |number| sendControl(self, .{ .pong = number }),
-                .pong, .cancel => {
+                .ping => |number| {
+                    sendControl(self, .{ .pong = number });
+                    // The pings are this half's clock: a shortage that has
+                    // gone quiet is summed up here.
+                    self.shortage.poll();
+                },
+                .pong, .cancel, .resource_failure => {
                     self.violated.store(true, .release);
                     return .stop;
                 },
@@ -668,6 +763,23 @@ fn deliver(context: ?*anyopaque, kind: agent_link.Kind, correlation: u64, bytes:
             self.violated.store(true, .release);
             return .stop;
         },
+    }
+}
+
+/// The request's own thread. Its stack is reserved, not committed, so the
+/// start costs the system a page or so; a start refused for want of room is
+/// waited out.
+fn startCall(self: *Server, correlation: u64, bytes: []u8) std.Thread {
+    while (true) {
+        const refused = if (self.refuse_call_thread) |refuse| refuse() else false;
+        return (if (refused)
+            error.SystemResources
+        else
+            thread_start.spawn(.{ .stack_size = call_stack_bytes }, answerRequest, .{ self, correlation, bytes })) catch |err| {
+            if (!agent_link.shortage.recoverable(err)) self.fail(.resource_unavailable);
+            self.waitOrExit(.call_thread);
+            continue;
+        };
     }
 }
 
@@ -690,15 +802,23 @@ fn answerRequest(self: *Server, correlation: u64, bytes: []u8) void {
 /// side unable to go on.
 fn reply(self: *Server, comptime method: rpc.Method, result: anytype) []u8 {
     const R = rpc.Response(method);
-    const bytes = if (@typeInfo(@TypeOf(result)) == .error_union)
-        (if (result) |value| rpc.encodeOk(method, self.allocator, value) else |err| rpc.encodeError(self.allocator, err))
-    else
-        rpc.encodeOk(method, self.allocator, @as(R, result));
-    return bytes catch self.fail(.resource_unavailable);
+    while (true) {
+        const bytes = if (@typeInfo(@TypeOf(result)) == .error_union)
+            (if (result) |value| rpc.encodeOk(method, self.allocator, value) else |err| rpc.encodeError(self.allocator, err))
+        else
+            rpc.encodeOk(method, self.allocator, @as(R, result));
+        return bytes catch {
+            self.waitOrExit(.encode);
+            continue;
+        };
+    }
 }
 
 fn replyError(self: *Server, err: agent_link.error_code.LinkError) []u8 {
-    return rpc.encodeError(self.allocator, err) catch self.fail(.resource_unavailable);
+    while (true) return rpc.encodeError(self.allocator, err) catch {
+        self.waitOrExit(.encode);
+        continue;
+    };
 }
 
 fn send(self: *Server, correlation: u64, bytes: []u8) void {
@@ -714,7 +834,16 @@ fn send(self: *Server, correlation: u64, bytes: []u8) void {
 fn deferReply(self: *Server, item: Deferred) void {
     self.forward_mutex.lockUncancelable(self.io);
     defer self.forward_mutex.unlock(self.io);
-    self.deferred.append(self.allocator, item) catch self.fail(.resource_unavailable);
+    while (true) {
+        self.deferred.append(self.allocator, item) catch {
+            // Not holding the forwarder up while this waits.
+            self.forward_mutex.unlock(self.io);
+            self.waitOrExit(.bookkeeping);
+            self.forward_mutex.lockUncancelable(self.io);
+            continue;
+        };
+        break;
+    }
     self.forward_signal = true;
     self.forward_condition.signal(self.io);
 }
@@ -729,7 +858,15 @@ fn dispatch(
     var arena_state = std.heap.ArenaAllocator.init(self.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const request = rpc.decodeRequest(method, arena, body) catch self.fail(.protocol_violation);
+    const request = decoded: while (true) {
+        break :decoded rpc.decodeRequest(method, arena, body) catch |err| switch (err) {
+            error.OutOfMemory => {
+                self.waitOrExit(.decode);
+                continue :decoded;
+            },
+            else => self.fail(.protocol_violation),
+        };
+    };
 
     if (comptime !method.namesSession()) {
         const bytes = answerRuntime(self, method, handle, request, arena);
@@ -768,17 +905,15 @@ fn answerRuntime(self: *Server, comptime method: rpc.Method, handle: u64, reques
             return reply(self, method, {});
         },
         .create_session => {
-            var opened = rpc.openOptionsFromWire(request, resolveLease(self, request.skill_catalog), self.allocator) catch
-                self.fail(.resource_unavailable);
+            var opened = self.need(.bookkeeping, rpc.openOptionsFromWire, .{ request, resolveLease(self, request.skill_catalog), self.allocator });
             defer opened.deinit();
             const route = runtime.createSessionRoute(opened.options) catch |err| return replyError(self, err);
-            const id = self.registry.add(self, route.id, request.task_id, route.session) catch self.fail(.resource_unavailable);
+            const id = self.need(.bookkeeping, Registry.add, .{ &self.registry, self, route.id, request.task_id, route.session });
             return reply(self, method, rpc.SessionRoute{ .route_id = route.id, .handle = id });
         },
         .restore_session => {
             var source: MemorySource = .{ .bytes = request.source.bytes, .end = request.source.end };
-            var opened = rpc.openOptionsFromWire(request.session, resolveLease(self, request.session.skill_catalog), self.allocator) catch
-                self.fail(.resource_unavailable);
+            var opened = self.need(.bookkeeping, rpc.openOptionsFromWire, .{ request.session, resolveLease(self, request.session.skill_catalog), self.allocator });
             defer opened.deinit();
             const options: contract.surface.SessionRestoreOptions = .{
                 .session = opened.options,
@@ -794,7 +929,7 @@ fn answerRuntime(self: *Server, comptime method: rpc.Method, handle: u64, reques
                 },
             };
             const route = runtime.restoreSessionRoute(options) catch |err| return replyError(self, err);
-            const id = self.registry.add(self, route.id, request.session.task_id, route.session) catch self.fail(.resource_unavailable);
+            const id = self.need(.bookkeeping, Registry.add, .{ &self.registry, self, route.id, request.session.task_id, route.session });
             return reply(self, method, rpc.SessionRestoreRoute{ .route_id = route.id, .handle = id, .report = route.report });
         },
         .request_run_termination => return reply(self, method, runtime.requestRunTermination(request.session_id, request.run_id, request.signal)),
@@ -804,14 +939,13 @@ fn answerRuntime(self: *Server, comptime method: rpc.Method, handle: u64, reques
             return replyActivation(self, method, outcome, arena);
         },
         .create_mcp_admission_selection => {
-            const activation = mcp_catalog.activationFromWire(self.allocator, self.io, request.activation) catch
-                self.fail(.resource_unavailable);
+            const activation = self.need(.bookkeeping, mcp_catalog.activationFromWire, .{ self.allocator, self.io, request.activation });
             defer activation.deinit();
             const selection = runtime.createMcpAdmissionSelection(activation, request.allowlists) catch |err|
                 return replyError(self, err);
             defer if (selection) |value| value.deinit();
             const wire_selection = if (selection) |value|
-                mcp_catalog.selectionToWire(value, arena) catch self.fail(.resource_unavailable)
+                self.need(.encode, mcp_catalog.selectionToWire, .{ value, arena })
             else
                 null;
             return reply(self, method, wire_selection);
@@ -825,7 +959,7 @@ fn answerRuntime(self: *Server, comptime method: rpc.Method, handle: u64, reques
                 .default_source_priority = request.default_source_priority,
             }) catch |err| return replyError(self, err);
             defer acquisition.deinitProjection();
-            const id = self.leases.add(self, acquisition.lease) catch self.fail(.resource_unavailable);
+            const id = self.need(.bookkeeping, Leases.add, .{ &self.leases, self, acquisition.lease });
             const projection = acquisition.projection;
             return reply(self, method, rpc.SkillAcquisition{
                 .lease = id,
@@ -836,8 +970,8 @@ fn answerRuntime(self: *Server, comptime method: rpc.Method, handle: u64, reques
             });
         },
         .probe_mcp => {
-            var input = standInMembership(self, request, true) catch |err| switch (err) {
-                error.OutOfMemory => self.fail(.resource_unavailable),
+            var input = self.retry(.bookkeeping, standInMembership, .{ self, request, true }) catch |err| switch (err) {
+                error.OutOfMemory => unreachable, // waited out, or the process is gone
                 error.InvalidConfig => return replyError(self, error.McpConfigurationApplyFailed),
             };
             defer input.deinit();
@@ -855,7 +989,7 @@ fn replyActivation(
     arena: std.mem.Allocator,
 ) []u8 {
     defer if (outcome == .activated) outcome.activated.deinit();
-    const value = rpc.activationOutcomeToWire(outcome, arena) catch self.fail(.resource_unavailable);
+    const value = self.need(.encode, rpc.activationOutcomeToWire, .{ outcome, arena });
     return reply(self, method, value);
 }
 
@@ -887,14 +1021,18 @@ fn standInMembership(self: *Server, request: rpc.McpMembership, all: bool) (std.
     return input;
 }
 
+fn allocIds(arena: std.mem.Allocator, count: usize) std.mem.Allocator.Error![][]const u8 {
+    return arena.alloc([]const u8, count);
+}
+
 fn applyMcp(self: *Server, request: rpc.McpMembership, arena: std.mem.Allocator) []u8 {
     const runtime = self.runtime.port;
-    var additions = standInMembership(self, request, false) catch |err| switch (err) {
-        error.OutOfMemory => self.fail(.resource_unavailable),
+    var additions = self.retry(.bookkeeping, standInMembership, .{ self, request, false }) catch |err| switch (err) {
+        error.OutOfMemory => unreachable, // waited out, or the process is gone
         error.InvalidConfig => return replyError(self, error.McpConfigurationApplyFailed),
     };
     defer additions.deinit();
-    const ids = arena.alloc([]const u8, request.members.len) catch self.fail(.resource_unavailable);
+    const ids = self.need(.bookkeeping, allocIds, .{ arena, request.members.len });
     for (request.members, ids) |member, *id| id.* = member.descriptor.id;
     var input = runtime.prepareMcpMembership(request.generation, &additions, ids) catch |err|
         return replyError(self, err);
@@ -904,8 +1042,14 @@ fn applyMcp(self: *Server, request: rpc.McpMembership, arena: std.mem.Allocator)
         // What the Runtime now holds, by server.
         var next: std.StringHashMapUnmanaged(u64) = .empty;
         for (request.members) |member| {
-            const id = self.allocator.dupe(u8, member.descriptor.id) catch self.fail(.resource_unavailable);
-            next.put(self.allocator, id, member.transport) catch self.fail(.resource_unavailable);
+            const id = self.copy(.bookkeeping, member.descriptor.id);
+            while (true) {
+                next.put(self.allocator, id, member.transport) catch {
+                    self.waitOrExit(.bookkeeping);
+                    continue;
+                };
+                break;
+            }
         }
         self.mcp_mutex.lockUncancelable(self.io);
         var previous = self.mcp_members;
@@ -971,7 +1115,7 @@ fn answerSession(
                 else
                     session.prepareRun(request.input));
             }
-            const effects = RunEffects.create(self, entry, request.image, request.video, request.vision) catch self.fail(.resource_unavailable);
+            const effects = self.need(.bookkeeping, RunEffects.create, .{ self, entry, request.image, request.video, request.vision });
             const run_id = session.prepareRunWithSchedule(
                 request.input,
                 if (request.image != null) effects.imageInput() else null,
@@ -987,7 +1131,7 @@ fn answerSession(
                 break :prepared replyError(self, err);
             };
             effects.run_id = run_id;
-            self.registry.putEffects(entry, run_id, effects) catch self.fail(.resource_unavailable);
+            self.need(.bookkeeping, Registry.putEffects, .{ &self.registry, entry, run_id, effects });
             break :prepared reply(self, method, run_id);
         },
         .cancel_prepared_run => cancelled: {
@@ -1028,7 +1172,7 @@ fn answerSession(
             // The copy carries the owner and generation the UI half was
             // given; the Runtime checks both before AgentCore sees it.
             const selection = if (request.selection) |wire_selection|
-                mcp_catalog.selectionFromWire(self.allocator, wire_selection) catch self.fail(.resource_unavailable)
+                self.need(.bookkeeping, mcp_catalog.selectionFromWire, .{ self.allocator, wire_selection })
             else
                 null;
             defer if (selection) |value| value.deinit();
@@ -1042,7 +1186,7 @@ fn answerSession(
         .begin_run => begun: {
             // Room first: a begun Run must be kept until it is executed, and
             // it cannot be handed back.
-            self.registry.reserveRun(entry) catch self.fail(.resource_unavailable);
+            self.need(.bookkeeping, Registry.reserveRun, .{ &self.registry, entry });
             switch (session.beginRunOutcome(request.run_id)) {
                 .run => |run| {
                     self.registry.putRun(entry, run);
@@ -1063,7 +1207,7 @@ fn answerSession(
             break :compacted reply(self, method, shapes.CompactTerminalResult.from(&result));
         },
         .export_checkpoint => exported: {
-            var sink: MemorySink = .{ .allocator = self.allocator };
+            var sink: MemorySink = .{ .allocator = self.allocator, .shortage = &self.shortage };
             defer sink.deinit();
             var outcome = session.exportCheckpoint(
                 request.limits,
@@ -1135,9 +1279,12 @@ fn answerSession(
     };
 }
 
-/// An export's bytes, kept here until the response carries them.
+/// An export's bytes, kept here until the response carries them. Room
+/// refused for a chunk is waited out where the chunk is written, so an
+/// export is never run twice.
 const MemorySink = struct {
     allocator: std.mem.Allocator,
+    shortage: ?*Shortage = null,
     bytes: std.ArrayList(u8) = .empty,
     failed: bool = false,
 
@@ -1147,11 +1294,14 @@ const MemorySink = struct {
 
     fn write(context: ?*anyopaque, chunk: []const u8) checkpoint.SinkWriteResult {
         const self: *MemorySink = @ptrCast(@alignCast(context.?));
-        self.bytes.appendSlice(self.allocator, chunk) catch {
-            self.failed = true;
-            return .io_failed;
-        };
-        return .ok;
+        while (true) {
+            self.bytes.appendSlice(self.allocator, chunk) catch {
+                if (agent_link.shortage.waitOut(self.shortage, .bookkeeping)) continue;
+                self.failed = true;
+                return .io_failed;
+            };
+            return .ok;
+        }
     }
 
     fn deinit(self: *MemorySink) void {
@@ -1187,12 +1337,38 @@ const MemorySource = struct {
 // Calling back
 // ---------------------------------------------------------------------------
 
-/// Never waits: a control frame that does not fit now is one the UI half
-/// asks for again.
+/// Puts a resource failure on the link as its last frame: encoded on the
+/// stack and kept by value in the slot the queue keeps for it, so it
+/// allocates nothing and waits for nothing. False when the link can no
+/// longer take it.
+fn reportResourceFailure(outbound: *channel.Outbound, headroom: ?commit_headroom.Headroom) bool {
+    var bytes: [channel.max_control_payload_bytes]u8 = undefined;
+    const written = payload.encode(rpc.Control, .{ .resource_failure = .{
+        .available_bytes = if (headroom) |value| value.available_bytes else null,
+        .limit_bytes = if (headroom) |value| value.limit_bytes else null,
+    } }, &bytes);
+    return outbound.queueFinal(bytes[0..written]);
+}
+
+comptime {
+    const largest: rpc.Control = .{ .resource_failure = .{
+        .available_bytes = std.math.maxInt(u64),
+        .limit_bytes = std.math.maxInt(u64),
+    } };
+    if (payload.encodedSize(rpc.Control, largest) > channel.max_control_payload_bytes)
+        @compileError("a resource failure must fit the link's last frame");
+}
+
+/// Never waits and never allocates. A pong goes in the heartbeat's own
+/// slot, so it is never refused for room. A cancellation that does not fit
+/// now is lost, which costs only time: the callback's answer still comes.
 fn sendControl(self: *Server, value: rpc.Control) void {
-    var bytes: [32]u8 = undefined;
+    var bytes: [channel.max_control_payload_bytes]u8 = undefined;
     const written = payload.encode(rpc.Control, value, &bytes);
-    _ = self.outbound.trySubmit(.control, 0, bytes[0..written]) catch {};
+    _ = switch (value) {
+        .pong => self.outbound.submitHeartbeat(bytes[0..written]),
+        else => self.outbound.submitControl(0, bytes[0..written]),
+    };
 }
 
 fn CallbackReply(comptime callback: rpc.Callback) type {
@@ -1283,7 +1459,12 @@ fn callBackTracked(
     withdrawn: ?Withdrawn,
     queued: ?*bool,
 ) error{ CallbackUnavailable, LinkClosed }!CallbackReply(callback) {
-    const bytes = rpc.encodeRequest(callback, self.allocator, handle, request) catch self.fail(.resource_unavailable);
+    const bytes = encoded: while (true) {
+        break :encoded rpc.encodeRequest(callback, self.allocator, handle, request) catch {
+            self.waitOrExit(.encode);
+            continue :encoded;
+        };
+    };
     defer {
         std.crypto.secureZero(u8, bytes);
         self.allocator.free(bytes);
@@ -1316,7 +1497,15 @@ fn callBackTracked(
         .value = undefined,
         .allocator = self.allocator,
     };
-    const answer = rpc.decodeResponse(callback, result.arena.allocator(), response) catch self.fail(.protocol_violation);
+    const answer = decoded: while (true) {
+        break :decoded rpc.decodeResponse(callback, result.arena.allocator(), response) catch |err| switch (err) {
+            error.OutOfMemory => {
+                self.waitOrExit(.decode);
+                continue :decoded;
+            },
+            else => self.fail(.protocol_violation),
+        };
+    };
     result.value = switch (answer) {
         .ok => |value| value,
         // The UI half answers callbacks with data, never with an error.
@@ -1786,14 +1975,19 @@ fn forward(self: *Server, forwarding: *Forwarding) void {
 fn sendEvent(self: *Server, event: *contract.OwnedCoreEvent) void {
     if (self.event_delay_ms != 0)
         std.Io.sleep(self.io, .fromMilliseconds(@intCast(self.event_delay_ms)), .awake) catch {};
-    const bytes = payload.encodeAlloc(rpc.Event, self.allocator, .{
-        .sequence = event.sequence,
-        .session_id = event.session_id,
-        .run_id = event.run_id,
-        .encoded_bytes = event.encoded_bytes,
-        .json = event.json,
-        .output_receipts = event.output_receipts,
-    }) catch self.fail(.resource_unavailable);
+    const bytes = encoded: while (true) {
+        break :encoded payload.encodeAlloc(rpc.Event, self.allocator, .{
+            .sequence = event.sequence,
+            .session_id = event.session_id,
+            .run_id = event.run_id,
+            .encoded_bytes = event.encoded_bytes,
+            .json = event.json,
+            .output_receipts = event.output_receipts,
+        }) catch {
+            self.waitOrExit(.encode);
+            continue :encoded;
+        };
+    };
     event.deinit();
     defer self.allocator.free(bytes);
     _ = self.outbound.submitWaiting(.event, 0, bytes) catch self.fail(.resource_unavailable);
@@ -1842,7 +2036,16 @@ fn flushOrderedReplies(self: *Server, held: ?contract.OwnedCoreEvent) bool {
     self.forward_mutex.lockUncancelable(self.io);
     defer self.forward_mutex.unlock(self.io);
     // Anything deferred meanwhile goes after what was already waiting.
-    waiting.appendSlice(self.allocator, self.deferred.items) catch self.fail(.resource_unavailable);
+    while (true) {
+        waiting.appendSlice(self.allocator, self.deferred.items) catch {
+            // Not holding up a request thread deferring its reply meanwhile.
+            self.forward_mutex.unlock(self.io);
+            self.waitOrExit(.bookkeeping);
+            self.forward_mutex.lockUncancelable(self.io);
+            continue;
+        };
+        break;
+    }
     self.deferred.deinit(self.allocator);
     self.deferred = waiting;
     return sent_any;
@@ -1948,8 +2151,10 @@ fn testServer(self: *Server, fake: *FakeEvents, file: std.Io.File) !void {
             .context = null,
             .shutdown_fn = noShutdown,
         },
+        .shortage = .init(std.testing.io, .{}),
     };
     try self.outbound.start(std.testing.io, std.testing.allocator, file, .{});
+    self.outbound.shortage = &self.shortage;
 }
 
 /// The kinds of the frames written to `file`, in order.
@@ -1989,6 +2194,48 @@ test "a video output callback reports exhausted IDs and a closed link separately
         const Origin = @import("metawork_log_contract").Origin;
         try std.testing.expectEqual(if (closed) Origin.unknown else Origin.internal, failure.origin());
     }
+}
+
+test "a resource failure leaves as the last frame while nothing can be allocated" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "link", .{ .read = true, .truncate = true });
+    defer file.close(io);
+
+    // The queue gets its two slot arrays; after that the process is out of
+    // memory, as it is when this frame is sent, and a message that needs a
+    // copy cannot be sent.
+    var refusing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 2 });
+    var outbound: channel.Outbound = undefined;
+    try outbound.start(io, refusing.allocator(), file, .{});
+    var running = true;
+    defer if (running) outbound.stop();
+    try std.testing.expectError(error.OutOfMemory, outbound.trySubmit(.response, 1, "answer"));
+
+    const reading: commit_headroom.Headroom = .{ .available_bytes = 110 << 20, .limit_bytes = 74 << 30 };
+    try std.testing.expect(reportResourceFailure(&outbound, reading));
+    try std.testing.expect(outbound.awaitFinal(.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(30) })));
+    outbound.stop();
+    running = false;
+    // Once the link can take nothing, there is nothing to wait for.
+    try std.testing.expect(!reportResourceFailure(&outbound, null));
+
+    var read_buffer: [256]u8 = undefined;
+    const replay = try tmp.dir.openFile(io, "link", .{});
+    defer replay.close(io);
+    var reader = replay.readerStreaming(io, &read_buffer);
+    var header_bytes: [agent_link.frame.header_bytes]u8 = undefined;
+    try reader.interface.readSliceAll(&header_bytes);
+    const header = try agent_link.frame.decode(&header_bytes);
+    try std.testing.expectEqual(agent_link.Kind.control, header.kind);
+    var frame_payload: [channel.max_control_payload_bytes]u8 = undefined;
+    try reader.interface.readSliceAll(frame_payload[0..header.payload_len]);
+    var storage: [64]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const value = try payload.decodeExact(rpc.Control, fixed.allocator(), frame_payload[0..header.payload_len]);
+    try std.testing.expectEqual(@as(?u64, reading.available_bytes), value.resource_failure.available_bytes);
+    try std.testing.expectEqual(@as(?u64, reading.limit_bytes), value.resource_failure.limit_bytes);
 }
 
 test "an event goes out only into room the caller has granted" {

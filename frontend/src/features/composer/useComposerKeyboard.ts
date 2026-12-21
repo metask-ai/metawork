@@ -17,8 +17,8 @@ function bareKey(event: KeyboardEvent) {
 }
 
 /**
- * What Enter sends: bare Enter queues while a Run is running, and the
- * platform's Ctrl/Cmd+Enter inserts into that Run (an idle Task treats both
+ * What Enter sends: bare Enter queues while a Run is running, and Ctrl+Enter
+ * (or Cmd+Enter on macOS) inserts into that Run (an idle Task treats both
  * alike). Null for any other key.
  */
 export function submitDelivery(
@@ -32,7 +32,7 @@ export function submitDelivery(
   if (!event.metaKey && !event.ctrlKey) return "next_run";
   const modified =
     platform === "macos"
-      ? event.metaKey && !event.ctrlKey
+      ? event.metaKey !== event.ctrlKey
       : event.ctrlKey && !event.metaKey;
   return modified ? "current_run" : null;
 }
@@ -44,6 +44,7 @@ export function useComposerKeyboard({
   stopDisabled,
   slash,
   onSubmit,
+  onInsertQueued,
   onStop,
   onNavigateHistory,
   onRemoveSkill,
@@ -60,6 +61,8 @@ export function useComposerKeyboard({
     dismiss: () => void;
   };
   onSubmit: (delivery: InputDelivery) => void;
+  /** Defined only when pressing Ctrl+Enter / macOS Cmd+Enter should insert the first queued message. */
+  onInsertQueued?: () => void;
   onStop: () => void;
   onNavigateHistory: (direction: 1 | -1) => boolean;
   onRemoveSkill?: () => void;
@@ -162,6 +165,10 @@ export function useComposerKeyboard({
     const delivery = submitDelivery(event);
     if (delivery) {
       event.preventDefault();
+      if (delivery === "current_run" && onInsertQueued) {
+        if (!event.repeat) onInsertQueued();
+        return;
+      }
       if (sendEnabled) onSubmit(delivery);
     }
   }
@@ -174,21 +181,25 @@ export function useComposerKeyboard({
         clearConfirmation();
     },
     onKeyDown(event: KeyboardEvent<HTMLElement>) {
+      if (event.defaultPrevented || inputMethodKey(event)) return;
+      const target = event.target as Element;
+      // Nested controls keep their own shortcut semantics, including portals.
       if (
-        event.defaultPrevented ||
-        inputMethodKey(event) ||
-        event.key !== "Escape" ||
-        !bareKey(event) ||
-        !canStop
-      )
-        return;
-      // Nested controls keep their own Escape semantics, including portals.
-      if (
-        (event.target as Element).closest(
+        target.closest(
           '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]',
         )
       )
         return;
+      if (
+        onInsertQueued &&
+        submitDelivery(event) === "current_run" &&
+        !target.closest(".composer-queue-actions")
+      ) {
+        event.preventDefault();
+        if (!event.repeat) onInsertQueued();
+        return;
+      }
+      if (event.key !== "Escape" || !bareKey(event) || !canStop) return;
       event.preventDefault();
       if (event.repeat) return;
       const now = performance.now();
