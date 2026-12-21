@@ -364,6 +364,22 @@ pub const Budget = struct {
         self.condition.broadcast(io);
     }
 
+    /// Holds the budget while a Run's calls are stopped one at a time, until
+    /// `endStop`. A call that sees its own stop gives its room back at once;
+    /// held, the budget cannot hand that room to a call still waiting whose
+    /// stop is yet to be requested, which would then start its work after
+    /// the Run was stopped.
+    pub fn beginStop(self: *Budget, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+    }
+
+    /// After `beginStop`: every waiting call looks at its room and its
+    /// cancellation again, and finds itself stopped.
+    pub fn endStop(self: *Budget, io: std.Io) void {
+        self.condition.broadcast(io);
+        self.mutex.unlock(io);
+    }
+
     fn take(self: *Budget, amount: usize) bool {
         var old = self.used.load(.acquire);
         while (old <= self.limit and amount <= self.limit - old) {
