@@ -51,6 +51,8 @@ pub const max_site_connections = 4;
 pub const concurrent_limit = max_live_sites + max_connections * 3;
 pub const stack_bytes = 512 * 1024;
 const chunk_bytes = 64 * 1024;
+/// Ports the system refuses before an open gives up finding one.
+const max_refused_ports = 64;
 pub const max_url_bytes = "http://".len + rules.loopback_host.len + ":65535/".len + 3 * 255;
 
 pub const Options = struct {
@@ -187,9 +189,11 @@ pub const Sites = struct {
             if (self.bind(port)) |listener| {
                 bound = .{ .listener = listener, .port = port };
             } else |err| switch (err) {
-                // Someone else holds the old address now. Its storage stays
-                // behind in the browser; the site moves on.
-                error.AddressInUse => {
+                // Someone else holds the old address now, or the system has
+                // reserved it since. Either way its origin cannot be kept,
+                // and its storage stays behind in the browser; the site
+                // moves on rather than failing every open from now on.
+                error.AddressInUse, error.AccessDenied => {
                     changed_from = port;
                     bound = try self.allocate(&candidate);
                 },
@@ -303,14 +307,14 @@ pub const Sites = struct {
     const Bound = struct { listener: net.Server, port: u16 };
 
     /// A port of this identity no site ever had, bound. A port someone else
-    /// holds is marked used and passed over; any other failure ends this
-    /// open and marks nothing.
+    /// holds is marked used and passed over. One the system refuses is
+    /// passed over unmarked: Windows refuses the ranges it reserves (Hyper-V,
+    /// WSL and Docker take them, in blocks, and they change between boots),
+    /// so the next try starts at another random place, a bounded number of
+    /// times. Any other failure ends this open and marks nothing.
     fn allocate(self: *Sites, candidate: *registry.Registry) !Bound {
-        const io_value = self.io();
-        var random: [2]u8 = undefined;
-        io_value.random(&random);
-        const count = candidate.ports.count();
-        var next: u16 = candidate.ports.first + @as(u16, @intCast(std.mem.readInt(u16, &random, .little) % count));
+        var next = self.randomPort(candidate.ports);
+        var refused: usize = 0;
         while (candidate.nextFree(next)) |port| {
             if (self.bind(port)) |listener| {
                 candidate.markUsed(port);
@@ -320,10 +324,21 @@ pub const Sites = struct {
                     candidate.markUsed(port);
                     next = if (port == candidate.ports.last) candidate.ports.first else port + 1;
                 },
+                error.AccessDenied => {
+                    refused += 1;
+                    if (refused == max_refused_ports) return self.startFailed(.ports, err);
+                    next = self.randomPort(candidate.ports);
+                },
                 else => return self.startFailed(.bind, err),
             }
         }
         return self.startFailed(.ports, error.PortsExhausted);
+    }
+
+    fn randomPort(self: *Sites, ports: PortRange) u16 {
+        var random: [2]u8 = undefined;
+        self.io().random(&random);
+        return ports.first + @as(u16, @intCast(std.mem.readInt(u16, &random, .little) % ports.count()));
     }
 
     /// The canonical path of the entry's folder, opened the way every file
@@ -1143,17 +1158,34 @@ const BindFaults = struct {
     var refuse: bool = false;
     var taken: [8]u16 = undefined;
     var taken_count: usize = 0;
+    /// The system reserves this many of the next ports tried, or every one.
+    var reserved: usize = 0;
+    var reserved_all: bool = false;
+    /// The system reserves this one port.
+    var reserved_port: ?u16 = null;
+    var denied: [8]u16 = undefined;
+    var denied_count: usize = 0;
 
     fn reset(in_use_count: usize, refuse_next: bool) void {
         in_use = in_use_count;
         refuse = refuse_next;
         taken_count = 0;
+        reserved = 0;
+        reserved_all = false;
+        reserved_port = null;
+        denied_count = 0;
     }
 
     fn answer(port: u16) ?anyerror {
         mutex.lockUncancelable(testing.io);
         defer mutex.unlock(testing.io);
         if (refuse) return error.SystemResources;
+        if (reserved_all or reserved > 0 or reserved_port == port) {
+            if (reserved > 0) reserved -= 1;
+            if (denied_count < denied.len) denied[denied_count] = port;
+            denied_count += 1;
+            return error.AccessDenied;
+        }
         if (in_use == 0) return null;
         in_use -= 1;
         taken[taken_count] = port;
@@ -1161,6 +1193,59 @@ const BindFaults = struct {
         return error.AddressInUse;
     }
 };
+
+test "web site: a port the system reserves is passed over unmarked, a bounded number of times" {
+    const fixture = try Fixture.create(.{});
+    defer fixture.destroy();
+    try fixture.write("site/index.html", "x");
+    fixture.sites.test_bind = BindFaults.answer;
+
+    BindFaults.reset(0, false);
+    BindFaults.reserved = 1;
+    const open = try fixture.open("site/index.html");
+    defer fixture.sites.release(&open);
+    try testing.expectEqual(@as(usize, 1), BindFaults.denied_count);
+    const refused_port = BindFaults.denied[0];
+    try testing.expect(refused_port != portOf(&open));
+    // Reserved now is not reserved for good: it may be handed out later.
+    try testing.expect(!fixture.sites.registry.?.isUsed(refused_port));
+    try testing.expect(fixture.sites.registry.?.isUsed(portOf(&open)));
+
+    // A system that refuses every port fails the open, after a bounded number of tries.
+    try fixture.tmp.dir.createDirPath(testing.io, "workspace/other");
+    try fixture.write("other/index.html", "y");
+    BindFaults.reset(0, false);
+    BindFaults.reserved_all = true;
+    try testing.expectError(error.FileOpenFailed, fixture.open("other/index.html"));
+    try testing.expectEqual(max_refused_ports, BindFaults.denied_count);
+    var fields: [512]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, fixture.events.of(.@"web_site.start_failed", &fields), "\"error\":\"AccessDenied\"") != null);
+}
+
+test "web site: a remembered port the system has reserved since moves the site, and stays used" {
+    const fixture = try Fixture.create(.{});
+    defer fixture.destroy();
+    try fixture.write("site/index.html", "x");
+    const first = try fixture.open("site/index.html");
+    const port = portOf(&first);
+    fixture.sites.release(&first);
+    fixture.restart();
+    fixture.sites.test_bind = BindFaults.answer;
+    BindFaults.reset(0, false);
+    BindFaults.reserved_port = port;
+    const moved = try fixture.open("site/index.html");
+    fixture.sites.release(&moved);
+    try testing.expect(portOf(&moved) != port);
+    try testing.expect(fixture.sites.registry.?.isUsed(port));
+    var fields: [512]u8 = undefined;
+    var expected: [64]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, fixture.events.of(.@"web_site.address_changed", &fields), try std.fmt.bufPrint(&expected, "\"from_port\":{d}", .{port})) != null);
+    // The next restart opens it at its new port.
+    fixture.restart();
+    const again = try fixture.open("site/index.html");
+    defer fixture.sites.release(&again);
+    try testing.expectEqual(portOf(&moved), portOf(&again));
+}
 
 test "web site: a port someone holds is passed over and never handed out; any other bind failure ends the open and marks nothing" {
     const fixture = try Fixture.create(.{});
