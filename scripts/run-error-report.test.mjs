@@ -137,7 +137,8 @@ async function renderApp(
       recordingIncomplete: false,
       environmentFault: null,
       modelError: { ...modelError, category: "invalid_request" },
-      feedback: { guidance: "none", reason: null, offerInputPreparation: true },
+      feedback: { guidance: "none", reason: null },
+      executionLoss: null,
     },
   });
   const failed = structuredClone(fixture.tasks[0]);

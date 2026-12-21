@@ -600,6 +600,7 @@ pub const RunError = agent.Error || std.mem.Allocator.Error || error{
     TaskPersistenceOutcomeUnknown,
     ExecutorShuttingDown,
     QueueFull,
+    RunRecoveryUnavailable,
 };
 
 pub const EditError = error{
@@ -2174,12 +2175,20 @@ pub const Runtime = struct {
         return input_queue.invalidateSubmissionBoundary(task, submission);
     }
 
-    pub fn dropWaitingInputsExcept(self: *Runtime, task_id: u64, keep: usize, effects: ReleaseEffects) void {
-        return input_queue.dropWaitingInputsExcept(self, task_id, keep, effects);
+    pub const RecoveryReceipt = input_queue.RecoveryReceipt;
+
+    pub fn receiveRecovery(self: *Runtime, task_id: u64, operation_id: []const u8, source_run_id: u64, text: []const u8, shutting_down: bool, effects: OperationEffects) RunError!RecoveryReceipt {
+        return input_queue.receiveRecovery(self, task_id, operation_id, source_run_id, text, shutting_down, effects);
     }
 
-    pub fn stopInputs(self: *Runtime, task_id: u64, return_to_draft: []const []const u8, effects: ReleaseEffects) bool {
-        return input_queue.stopInputs(self, task_id, return_to_draft, effects);
+    pub fn stopInputs(self: *Runtime, task_id: u64) bool {
+        return input_queue.stopInputs(self, task_id);
+    }
+
+    pub const DeleteOutcome = input_queue.DeleteOutcome;
+
+    pub fn deleteStoppedInput(self: *Runtime, task_id: u64, operation_id: []const u8, effects: ReleaseEffects) DeleteOutcome {
+        return input_queue.deleteStoppedInput(self, task_id, operation_id, effects);
     }
 
     pub const InsertOutcome = input_queue.InsertOutcome;
@@ -9309,7 +9318,7 @@ test "Task receives ordered owned messages during maintenance and stop only canc
     try std.testing.expectEqualStrings("message A", task.input_submissions.items[0].input.text.value);
     try std.testing.expectEqual(@as(?u64, 1000), task.input_submissions.items[0].submission.received_at_unix_ms);
     try std.testing.expectEqual(InputAction{ .wait = .{ .index = 0, .reason = .session_recovering } }, runtime.inputAction(1));
-    try std.testing.expect(runtime.stopInputs(1, &.{}, effects.release));
+    try std.testing.expect(runtime.stopInputs(1));
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_input_bytes);
     _ = try runtime.receiveInput(1, "C", .{ .text = "after stop" }, effects);
     try std.testing.expectEqual(.cancelled, task.input_submissions.items[0].state);
@@ -9412,7 +9421,7 @@ test "Task message acceptance rejects real limits atomically without depending o
     try std.testing.expectError(error.TaskClosing, runtime.receiveInput(1, "archived", .{ .text = "third" }, effects));
     runtime.find(1).?.durable.archived = false;
     runtime.find(1).?.skill_preparation = .{ .generation = 7, .binding_epoch = 1 };
-    _ = runtime.stopInputs(1, &.{}, effects.release);
+    _ = runtime.stopInputs(1);
     try std.testing.expect(runtime.find(1).?.skill_preparation == null);
     _ = try runtime.receiveInput(1, "after-stop", .{ .text = "new intent" }, effects);
     try std.testing.expectEqual(@as(usize, 1), runtime.find(1).?.input_submissions.items.len);
@@ -10153,7 +10162,7 @@ test "A message the user takes back leaves the queue without a trace, unless it 
     try std.testing.expectEqual(Runtime.WithdrawOutcome.not_waiting, runtime.withdrawInput(1, "A", effects.release));
 }
 
-test "Stop hands back to the draft only the queued messages the Renderer names; the rest stop in the record" {
+test "Stop keeps every queued message in the record as stopped, each with one resend, and delete removes one" {
     var runtime = try Runtime.init(std.testing.allocator, 1);
     defer runtime.deinitStorage();
     var task_fixture = testModelIntentTask();
@@ -10166,30 +10175,35 @@ test "Stop hands back to the draft only the queued messages the Renderer names; 
     _ = try runtime.receiveInput(1, "B", .{ .text = "second" }, effects);
     _ = try runtime.receiveInput(1, "edit", .{ .text = "edited" }, effects);
     task.input_submissions.items[2].rewind_to_position = 4;
-    // The Renderer read only A when the user pressed Stop; B arrived after.
-    // The edited message is no queue item, and an id the Task does not
-    // have names nothing.
-    try std.testing.expect(runtime.stopInputs(1, &.{ "A", "edit", "unknown" }, effects.release));
-    try std.testing.expectEqual(@as(usize, 2), task.input_submissions.items.len);
-    try std.testing.expectEqualStrings("B", task.input_submissions.items[0].submission.operationId());
-    try std.testing.expectEqual(.cancelled, task.input_submissions.items[0].state);
-    try std.testing.expectEqualStrings("edit", task.input_submissions.items[1].submission.operationId());
-    try std.testing.expectEqual(.cancelled, task.input_submissions.items[1].state);
-    // A named message already starting its Run stops in the record too.
-    _ = try runtime.receiveInput(1, "C", .{ .text = "third" }, effects);
-    task.input_submissions.items[2].preparation_attempted = true;
+    // One that asked for a Session restore still stops in the record.
+    task.input_submissions.items[1].preparation_attempted = true;
     task.runtime.active_operation = .{ .restore = .{ .id = 8 } };
-    try std.testing.expect(runtime.stopInputs(1, &.{"C"}, effects.release));
+    try std.testing.expect(runtime.stopInputs(1));
     task.runtime.active_operation = .none;
     try std.testing.expectEqual(@as(usize, 3), task.input_submissions.items.len);
-    try std.testing.expectEqual(.cancelled, task.input_submissions.items[2].state);
-    // A stop that names nothing keeps every message.
-    _ = try runtime.receiveInput(1, "D", .{ .text = "fourth" }, effects);
-    try std.testing.expect(runtime.stopInputs(1, &.{}, effects.release));
-    try std.testing.expectEqual(@as(usize, 4), task.input_submissions.items.len);
-    try std.testing.expectEqual(.cancelled, task.input_submissions.items[3].state);
-    try std.testing.expect(task.input_submissions.items[3].retry_payload == null);
+    for (task.input_submissions.items) |record| {
+        try std.testing.expectEqual(.cancelled, record.state);
+        try std.testing.expect(record.payload == null);
+        // Each keeps a copy for one explicit resend (#701 §3).
+        try std.testing.expect(record.retry_payload != null);
+        try std.testing.expect(!task_policy.inQueue(&record));
+    }
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_input_bytes);
+    try std.testing.expect(runtime.retry_input_bytes != 0);
+    // A message that arrives after the Stop is a new intent.
+    _ = try runtime.receiveInput(1, "C", .{ .text = "third" }, effects);
+    try std.testing.expectEqual(.waiting, task.input_submissions.items[3].state);
+    // A stopped message resends like a failed one; a waiting one does not.
+    try std.testing.expect(runtime.retrySubmission(1, "A") != null);
+    try std.testing.expect(runtime.retrySubmission(1, "C") == null);
+    // Delete removes a stopped message outright, with its copy, and only it.
+    const kept_bytes = runtime.retry_input_bytes;
+    try std.testing.expectEqual(Runtime.DeleteOutcome.deleted, runtime.deleteStoppedInput(1, "B", effects.release));
+    try std.testing.expectEqual(@as(usize, 3), task.input_submissions.items.len);
+    try std.testing.expect(runtime.retry_input_bytes < kept_bytes);
+    try std.testing.expectEqual(Runtime.DeleteOutcome.not_stopped, runtime.deleteStoppedInput(1, "B", effects.release));
+    try std.testing.expectEqual(Runtime.DeleteOutcome.not_stopped, runtime.deleteStoppedInput(1, "C", effects.release));
+    try std.testing.expectEqual(Runtime.DeleteOutcome.task_unavailable, runtime.deleteStoppedInput(2, "A", effects.release));
 }
 
 test "A Run that ended badly keeps one resend for each message queued behind it" {

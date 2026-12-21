@@ -594,18 +594,27 @@ pub const TaskRun = struct {
     expectedBindingEpoch: []const u8,
     input: std.json.Value,
 };
-/// `returnToDraft` names, by operation id, the queued messages the
-/// Renderer takes back into its draft; every other queued message stays in
-/// the record as stopped. An empty list keeps them all.
-pub const TaskStop = struct { taskId: []const u8, returnToDraft: []const []const u8 };
-/// No Task queues more messages than this (product/control/limits.zig).
-pub const max_stop_returned_inputs = 64;
+/// Every queued message stays in the record as stopped; none goes back to a
+/// draft (#701).
+pub const TaskStop = struct { taskId: []const u8 };
 
 pub fn parseTaskStop(payload: []const u8) !std.json.Parsed(TaskStop) {
-    var parsed = try parsePayloadWithLimit(TaskStop, payload, 8 * 1024);
+    return parsePayloadWithLimit(TaskStop, payload, 1024);
+}
+
+/// Continue an ended turn (#701). `text` is the message the user sees, in
+/// the interface's language; `action` names what was offered.
+pub const TaskRecover = struct { operationId: []const u8, taskId: []const u8, sourceRunId: []const u8, action: []const u8, text: []const u8 };
+pub const max_recover_text_bytes = 1024;
+
+pub fn parseTaskRecover(payload: []const u8) !std.json.Parsed(TaskRecover) {
+    var parsed = try parsePayloadWithLimit(TaskRecover, payload, 4 * 1024);
     errdefer parsed.deinit();
-    if (parsed.value.returnToDraft.len > max_stop_returned_inputs) return error.InvalidBridgePayload;
-    for (parsed.value.returnToDraft) |operation_id| try validateInputOperationId(operation_id);
+    try validateInputOperationId(parsed.value.operationId);
+    if (!std.mem.eql(u8, parsed.value.action, "continue")) return error.InvalidBridgePayload;
+    const text = parsed.value.text;
+    if (text.len == 0 or text.len > max_recover_text_bytes or !std.unicode.utf8ValidateSlice(text) or
+        std.mem.trim(u8, text, " \t\r\n").len == 0) return error.InvalidBridgePayload;
     return parsed;
 }
 /// What the user chose for this message while a Run is running: wait for
@@ -1868,27 +1877,10 @@ test "queued message payloads name a delivery, an identity or a place for the qu
     defer queued.deinit();
     try std.testing.expectEqualStrings("op-1", queued.value.operationId);
     var stop = try parseTaskStop(
-        \\{"taskId":"3","returnToDraft":["op-1","op-2"]}
+        \\{"taskId":"3"}
     );
     defer stop.deinit();
-    try std.testing.expectEqual(@as(usize, 2), stop.value.returnToDraft.len);
-    try std.testing.expectEqualStrings("op-2", stop.value.returnToDraft[1]);
-    var keep = try parseTaskStop(
-        \\{"taskId":"3","returnToDraft":[]}
-    );
-    defer keep.deinit();
-    try std.testing.expectEqual(@as(usize, 0), keep.value.returnToDraft.len);
-    // A full queue of the longest operation ids still fits.
-    var full: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer full.deinit();
-    try full.writer.writeAll("{\"taskId\":\"3\",\"returnToDraft\":[");
-    for (0..max_stop_returned_inputs) |index| {
-        if (index != 0) try full.writer.writeByte(',');
-        try full.writer.print("\"{d:0>64}\"", .{index});
-    }
-    try full.writer.writeAll("]}");
-    var longest = try parseTaskStop(full.written());
-    longest.deinit();
+    try std.testing.expectEqualStrings("3", stop.value.taskId);
     const invalid_sends = [_][]const u8{
         \\{"operationId":"op-1","taskId":"3","input":{"kind":"text","text":"later"}},
         \\{"operationId":"op-1","taskId":"3","input":{"kind":"text","text":"later"},"delivery":"now"},
@@ -1901,25 +1893,38 @@ test "queued message payloads name a delivery, an identity or a place for the qu
         \\{"taskId":"3","operationId":"op-1","text":"edited"},
     };
     for (invalid_queued) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(TaskQueuedInput, payload));
+    // Nothing goes back to a draft any more (#701): a stop names the Task.
     const invalid_stops = [_][]const u8{
-        \\{"taskId":"3"},
+        \\{"taskId":"3","returnToDraft":[]},
+        \\{"taskId":"3","returnToDraft":["op-1"]},
         \\{"taskId":"3","queuedInputs":"keep"},
-        \\{"taskId":"3","returnToDraft":"op-1"},
-        \\{"taskId":"3","returnToDraft":[""]},
-        \\{"taskId":"3","returnToDraft":["op 1"]},
-        \\{"taskId":"3","returnToDraft":[],"runId":"4"},
+        \\{"taskId":"3","runId":"4"},
     };
     for (invalid_stops) |payload| try std.testing.expectError(error.InvalidBridgePayload, parseTaskStop(payload));
-    // One more than any Task queues.
-    var over: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer over.deinit();
-    try over.writer.writeAll("{\"taskId\":\"3\",\"returnToDraft\":[");
-    for (0..max_stop_returned_inputs + 1) |index| {
-        if (index != 0) try over.writer.writeByte(',');
-        try over.writer.print("\"op-{d}\"", .{index});
-    }
-    try over.writer.writeAll("]}");
-    try std.testing.expectError(error.InvalidBridgePayload, parseTaskStop(over.written()));
+}
+
+test "a recovery names the turn, the action offered and the sentence the user sees, exactly" {
+    var recover = try parseTaskRecover(
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"continue","text":"继续"}
+    );
+    defer recover.deinit();
+    try std.testing.expectEqualStrings("7", recover.value.sourceRunId);
+    try std.testing.expectEqualStrings("继续", recover.value.text);
+    const invalid = [_][]const u8{
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"retry","text":"Continue"},
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"continue","text":""},
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"continue","text":"  "},
+        \\{"operationId":"op 1","taskId":"3","sourceRunId":"7","action":"continue","text":"Continue"},
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"continue"},
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"continue","text":"Continue","note":"x"},
+    };
+    for (invalid) |payload| try std.testing.expectError(error.InvalidBridgePayload, parseTaskRecover(payload));
+    var long: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer long.deinit();
+    try long.writer.writeAll("{\"operationId\":\"op-1\",\"taskId\":\"3\",\"sourceRunId\":\"7\",\"action\":\"continue\",\"text\":\"");
+    for (0..max_recover_text_bytes + 1) |_| try long.writer.writeByte('a');
+    try long.writer.writeAll("\"}");
+    try std.testing.expectError(error.InvalidBridgePayload, parseTaskRecover(long.written()));
 }
 
 test "Task model selection payload uses independent intent revision and exact source-qualified target" {

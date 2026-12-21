@@ -135,7 +135,21 @@ pub fn prepareRun(
     var input_arena = std.heap.ArenaAllocator.init(self.allocator);
     defer input_arena.deinit();
     const image_input = models_contract.declaredFacts(execution.target.model_declarations, execution.target.model).image_input;
-    const agent_input = try validateRunInput(task, input, effects.limits, &input_parts, null, if (image_input == false) input_arena.allocator() else null);
+    const recovery: ?task_state.SubmittedRecovery = if (origin == .queued) task.input_submissions.items[origin.queued].recovery else null;
+    var agent_input = try validateRunInput(task, input, effects.limits, &input_parts, null, if (image_input == false) input_arena.allocator() else null);
+    // A continuation of a lost turn carries Product's account of it as the
+    // Run's one context block (#701 §4). The Task has stayed idle since the
+    // command was accepted, so the account is the one it was offered on;
+    // one that cannot be written now refuses the Run.
+    if (recovery) |value| if (value.kind == .note) {
+        const source = task_state.findRunConst(task.durable.runs, value.source_run_id) orelse return error.RunRecoveryUnavailable;
+        var note: task_policy.RecoveryNoteBuffer = .{ .bytes = try input_arena.allocator().alloc(u8, agent.max_recovery_note_bytes) };
+        task_policy.writeRecoveryNote(task, source, &note) catch return error.RunRecoveryUnavailable;
+        agent.validateRecoveryNote(note.written()) catch return error.RunRecoveryUnavailable;
+        // Read before the union changes: the assignment writes in place.
+        const visible = agent_input.text;
+        agent_input = .{ .recovery = .{ .text = visible, .note = note.written() } };
+    };
     const input_bytes = try checkInputBudget(self.log_sink, task_id, null, agent_input, effects.limits);
     const image = if (effects.image_execution) |owned| if (owned.*) |*value| value.input() else null else null;
     const video = if (effects.video_execution) |owned| if (owned.*) |*value| value.input() else null else null;
@@ -224,6 +238,7 @@ pub fn prepareRun(
     readers = null;
     run_record.id = run_id;
     run_record.route_id = task.runtime.routeId();
+    run_record.recovery_source_run_id = if (recovery) |value| value.source_run_id else null;
     run_record.host_input_bytes = input_bytes;
     run_record.durable_budget = effects.limits.durable_budget;
     run_record.instructions = instructions_used;

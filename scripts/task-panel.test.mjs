@@ -207,15 +207,8 @@ function terminal(
     recordingIncomplete: false,
     environmentFault: null,
     modelError: null,
-    feedback: {
-      guidance: "none",
-      reason: null,
-      offerInputPreparation: [
-        "failed",
-        "interrupted",
-        "dependency_contract_failure",
-      ].includes(outcome),
-    },
+    feedback: { guidance: "none", reason: null },
+    executionLoss: null,
   };
 }
 
@@ -224,6 +217,7 @@ function run(overrides = {}) {
     id: "9",
     conversationCoverage: "included",
     editAdmitted: false,
+    recovery: null,
     phase: "completed",
     execution: {
       generation: "7",
@@ -842,11 +836,8 @@ function renderTaskContent(value, locale = "en-US", props = {}) {
         task: withToolSummaries(value),
         runToolsCache: runToolsCacheFor(value),
         revision: "1",
-        composerHasDraft: false,
-        retryAvailable: false,
         responseDisabled: false,
         fileChangesEnabled: false,
-        onPrepareRetry() {},
         onPreviewFile() {},
         onReviewFileChanges() {},
         onRespond() {},
@@ -1516,12 +1507,9 @@ function taskContentElement(
       loadRunTools: runToolsLoaderFor(value?.runs ?? []),
       snapshotReceivedAt: null,
       revision,
-      composerHasDraft: false,
       synchronized: true,
-      retryAvailable: false,
       responseDisabled: false,
       fileChangesEnabled: false,
-      onPrepareRetry() {},
       onPreviewFile() {},
       onReviewFileChanges() {},
       onRespond() {},
@@ -1605,7 +1593,7 @@ test("a streamed snapshot renders only the changing Run across history and the c
       synchronized: true,
       loadRunTools,
       renderRunSupplement,
-      onPrepareRetry() {},
+      onContinueRun() {},
       onReviewFileChanges() {},
       onPreviewFile() {},
       onRespond() {},
@@ -2094,7 +2082,7 @@ test("interjections use ordinary user bubbles between stable assistant reading b
   const bubble = flow.querySelector('.ai-message[data-role="user"]');
   const tail = flow.querySelector('[data-output-identity="9:output:1"]');
   const tailParent = tail.parentElement;
-  const restored = [];
+  const continued = [];
   view.rerender(
     taskContentElement(
       {
@@ -2116,17 +2104,18 @@ test("interjections use ordinary user bubbles between stable assistant reading b
         ],
       },
       "2",
-      { onPrepareRetry: (input) => restored.push(input) },
+      { onContinueRun: (...args) => continued.push(args) },
     ),
   );
-  assert.equal(flow.querySelector('.ai-message[data-role="user"]'), bubble);
-  assert.equal(flow.querySelector('[data-output-identity="9:output:1"]'), tail);
-  assert.equal(tail.parentElement, tailParent);
+  assert.ok(flow.querySelector('.ai-message[data-role="user"]') === bubble);
+  assert.ok(flow.querySelector('[data-output-identity="9:output:1"]') === tail);
+  assert.ok(tail.parentElement === tailParent);
   assert.equal(bubble.getAttribute("aria-describedby"), null);
-  assert.deepEqual(restored, []);
-  assert.equal(
-    screen.queryByRole("button", { name: "Put back in the editor" }),
-    null,
+  // A completed turn the Host offers nothing for has no Continue either.
+  assert.deepEqual(continued, []);
+  assert.ok(screen.queryByRole("button", { name: "Continue" }) === null);
+  assert.ok(
+    screen.queryByRole("button", { name: "Put back in the editor" }) === null,
   );
 });
 
@@ -2208,7 +2197,7 @@ test("continuation and transfer preserve the ordinary submitted bubble without e
   );
 });
 
-test("merged continuation displays each original message once after remount and preserves the full retry input", () => {
+test("merged continuation displays each original message once after remount and continues the merged turn by its Run", () => {
   const messages = [
     ["Cancelled before the mode change", "unadopted"],
     ["Already adopted", "adopted"],
@@ -2234,6 +2223,7 @@ test("merged continuation displays each original message once after remount and 
     submittedAtUnixMs: "1700000000000",
     phase: "failed",
     terminal: terminal("failed"),
+    recovery: { action: "continue", blocker: null },
     output: {
       commentary: [],
       response: "",
@@ -2247,13 +2237,12 @@ test("merged continuation displays each original message once after remount and 
     currentRunId: target.id,
     runs: [run({ additionalInputs: messages }), target],
   });
-  const restoredInputs = [];
+  const continued = [];
   // A fresh mount must derive the same display from saved facts alone.
   for (const value of [current, JSON.parse(JSON.stringify(current))]) {
     const view = render(
       taskContentElement(value, "1", {
-        retryAvailable: true,
-        onPrepareRetry: (input) => restoredInputs.push(input),
+        onContinueRun: (...args) => continued.push(args),
       }),
     );
     assert.deepEqual(
@@ -2265,13 +2254,11 @@ test("merged continuation displays each original message once after remount and 
       [current.runs[0].input.text, ...messages.map((message) => message.text)],
     );
     const destination = view.container.querySelector('[data-run-id="10"]');
-    assert.equal(
-      destination.querySelector('.ai-message[data-role="user"]'),
-      null,
+    assert.ok(
+      destination.querySelector('.ai-message[data-role="user"]') === null,
     );
-    assert.equal(
-      destination.querySelector(".message-info-bar[data-role=user]"),
-      null,
+    assert.ok(
+      destination.querySelector(".message-info-bar[data-role=user]") === null,
     );
     assert.match(destination.textContent, /Failed/i);
     assert.equal(
@@ -2282,8 +2269,9 @@ test("merged continuation displays each original message once after remount and 
         .closest(".additional-input").dataset.inputId,
       "4",
     );
-    fireEvent.click(screen.getByRole("button", { name: "Copy to input box" }));
-    assert.deepEqual(restoredInputs.at(-1), target.input);
+    // The Host holds the merged input: Continue names only the turn.
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    assert.deepEqual(continued.at(-1), [current.id, target.id, "Continue"]);
     view.unmount();
   }
 });
@@ -5065,7 +5053,6 @@ test("budget refusal offers compaction and exact resend, and save pressure has a
         feedback: {
           guidance: "compact_conversation",
           reason: null,
-          offerInputPreparation: false,
           retryUnsent: true,
         },
       },
@@ -5080,8 +5067,8 @@ test("budget refusal offers compaction and exact resend, and save pressure has a
         onCompact() {},
         onRetryInput() {},
         onDiscardInputRetry() {},
+        onContinueRun() {},
         synchronized: true,
-        retryAvailable: true,
       });
       for (const id of [
         "run.compact_conversation",
@@ -5089,6 +5076,8 @@ test("budget refusal offers compaction and exact resend, and save pressure has a
         "input.discard_retry",
       ])
         assert.ok(html.includes(translate(locale, id)), id);
+      // The exact resend is the way back: nothing offers to continue it.
+      assert.ok(!html.includes(">" + translate(locale, "run.continue") + "<"));
       assert.ok(
         html.includes(translate(locale, "run.save_limit", { run: "7" })),
       );
@@ -5158,7 +5147,7 @@ test("typed Agent failures render accurate recovery guidance", () => {
           phase: "failed",
           terminal: {
             ...terminal("failed", cause),
-            feedback: { guidance, reason: null, offerInputPreparation: true },
+            feedback: { guidance, reason: null },
           },
         }),
       ],
@@ -5195,15 +5184,32 @@ test("provider failure notices explain impact without duplicating diagnostics", 
     absent,
     /MetaWork did not receive additional diagnostics for this run\./,
   );
-  render(
+  // Continue is the Host's offer for this turn, never inferred from its cause.
+  const continued = [];
+  const view = render(
     taskContentElement(failedWithoutResponse, "1", {
-      retryAvailable: true,
+      onContinueRun: (...args) => continued.push(args),
     }),
   );
-  assert.ok(screen.getByRole("button", { name: "Copy to input box" }));
-  assert.equal(
-    screen.queryByRole("button", { name: "Use instruction again" }),
-    null,
+  assert.ok(screen.queryByRole("button", { name: "Continue" }) === null);
+  view.rerender(
+    taskContentElement(
+      task({
+        runs: [
+          {
+            ...failedWithoutResponse.runs[0],
+            recovery: { action: "continue", blocker: null },
+          },
+        ],
+      }),
+      "2",
+      { onContinueRun: (...args) => continued.push(args) },
+    ),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+  assert.deepEqual(continued, [[failedWithoutResponse.id, "9", "Continue"]]);
+  assert.ok(
+    screen.queryByRole("button", { name: "Use instruction again" }) === null,
   );
   cleanup();
 
@@ -5306,30 +5312,21 @@ test("the Run menu reports the exact historical failure without a details dialog
   ]);
 });
 
-test("tool-loop feedback offers input preparation only while eligible", () => {
-  const input = {
-    kind: "text",
-    text: "Check the changed files",
-    redacted: false,
-  };
+test("tool-loop feedback offers Continue only while the Host offers it and the Task is idle", () => {
   const stopped = run({
     phase: "stopped",
-    input,
+    input: { kind: "text", text: "Check the changed files", redacted: false },
     terminal: {
       ...terminal("stopped", "tool_failure"),
-      feedback: {
-        guidance: "review_changes",
-        reason: null,
-        offerInputPreparation: true,
-      },
+      feedback: { guidance: "review_changes", reason: null },
     },
+    recovery: { action: "continue", blocker: null },
   });
   const value = task({ runs: [stopped] });
-  const prepared = [];
+  const continued = [];
   const ready = {
     synchronized: true,
-    retryAvailable: true,
-    onPrepareRetry: (...args) => prepared.push(args),
+    onContinueRun: (...args) => continued.push(args),
   };
   const view = render(taskContentElement(value, "1", ready));
   const notice = view.container.querySelector(
@@ -5339,42 +5336,55 @@ test("tool-loop feedback offers input preparation only while eligible", () => {
   assert.match(notice.textContent, /repeated tool calls made no progress/);
   assert.match(notice.textContent, /Review any resulting changes/);
   assert.match(notice.textContent, /send a message to continue/);
-  const action = () =>
-    screen.queryByRole("button", { name: "Copy to input box" });
+  const action = () => screen.queryByRole("button", { name: "Continue" });
+  assert.equal(action().dataset.primary, "true");
+  assert.equal(action().title, translate("en-US", "run.continue_help"));
   fireEvent.click(action());
-  assert.deepEqual(prepared, [[input, value.id, stopped.id]]);
+  // The Host holds the turn's request: Continue names the turn and the
+  // message the user sees, never a copy of the input.
+  assert.deepEqual(continued, [[value.id, stopped.id, "Continue"]]);
+  view.rerender(
+    taskContentElement(value, "1", { ...ready, responseDisabled: true }),
+  );
+  assert.equal(action().disabled, true);
   view.rerender(
     taskContentElement(value, "1", { ...ready, synchronized: false }),
   );
-  assert.equal(action(), null);
-  view.rerender(
-    taskContentElement(value, "1", { ...ready, retryAvailable: false }),
-  );
-  assert.equal(action(), null);
+  assert.ok(action() === null);
+  // Nothing is offered while anything else holds the Task: a queued
+  // message runs first, and an approval change is under way.
+  const queued = {
+    submission: {
+      operationId: "queued",
+      receivedAtUnixMs: null,
+      presentationOrder: null,
+      anchorRunId: stopped.id,
+      afterOutputCount: 0,
+    },
+    input: { kind: "text", text: "Next question", redacted: false },
+    state: "waiting",
+    reason: null,
+    queue: { phase: "queued", insertBlocker: null, insertNotice: null },
+  };
+  for (const held of [
+    { inputSubmissions: [queued] },
+    { approvalChange: { operationId: "mode", targetMode: "full_access" } },
+  ]) {
+    view.rerender(
+      taskContentElement(task({ runs: [stopped], ...held }), "1", ready),
+    );
+    assert.ok(action() === null);
+  }
+  // Without the Host's offer there is nothing to continue.
   view.rerender(
     taskContentElement(
-      task({
-        runs: [
-          {
-            ...stopped,
-            input: { ...input, redacted: true },
-            terminal: {
-              ...stopped.terminal,
-              feedback: {
-                guidance: "review_changes",
-                reason: null,
-                offerInputPreparation: false,
-              },
-            },
-          },
-        ],
-      }),
+      task({ runs: [{ ...stopped, recovery: null }] }),
       "1",
       ready,
     ),
   );
-  assert.equal(action(), null);
-  assert.equal(prepared.length, 1);
+  assert.ok(action() === null);
+  assert.equal(continued.length, 1);
 });
 
 test("model error notices show service text literally and keep settings and retry explicit", async () => {
@@ -5394,23 +5404,19 @@ test("model error notices show service text literally and keep settings and retr
           ...terminal("failed", "provider_failure"),
           environmentFault: null,
           modelError: detail,
-          feedback: {
-            guidance: "account_settings",
-            reason: null,
-            offerInputPreparation: true,
-          },
+          feedback: { guidance: "account_settings", reason: null },
         },
+        recovery: { action: "continue", blocker: null },
       }),
     ],
   });
   const opened = [],
-    prepared = [];
+    continued = [];
   render(
     taskContentElement(value, "1", {
-      retryAvailable: true,
       synchronized: true,
       onOpenSettings: (target) => opened.push(target),
-      onPrepareRetry: (input) => prepared.push(input),
+      onContinueRun: (...args) => continued.push(args),
     }),
   );
   assert.ok(
@@ -5424,13 +5430,13 @@ test("model error notices show service text literally and keep settings and retr
     screen.getByRole("button", { name: "Open account settings" }),
   );
   assert.deepEqual(opened, ["account"]);
-  assert.equal(prepared.length, 0);
-  assert.equal(screen.queryByRole("dialog"), null);
+  assert.equal(continued.length, 0);
+  assert.ok(screen.queryByRole("dialog") === null);
+  // The settings page is the card's action; Continue waits in the menu.
+  assert.ok(screen.queryByRole("button", { name: "Continue" }) === null);
   await user.click(screen.getByRole("button", { name: "Run actions" }));
-  await user.click(
-    await screen.findByRole("menuitem", { name: "Copy to input box" }),
-  );
-  assert.equal(prepared.length, 1);
+  await user.click(await screen.findByRole("menuitem", { name: "Continue" }));
+  assert.deepEqual(continued, [[value.id, "9", "Continue"]]);
 });
 
 test("both locales show the original service message below the localized reason", async () => {
@@ -5538,27 +5544,23 @@ test("payment guidance offers settings only for a Metask account without claimin
                   category: "payment_required",
                   source,
                 },
-                feedback: {
-                  guidance: recovery,
-                  reason: null,
-                  offerInputPreparation: true,
-                },
+                feedback: { guidance: recovery, reason: null },
               },
+              recovery: { action: "continue", blocker: null },
             }),
           ],
         });
         const opened = [],
-          prepared = [];
+          continued = [];
         const view = render(
           taskContentElement(
             value,
             "1",
             {
               synchronized: true,
-              retryAvailable: true,
               fileChangesEnabled: true,
               onOpenSettings: (target) => opened.push(target),
-              onPrepareRetry: (input) => prepared.push(input),
+              onContinueRun: (...args) => continued.push(args),
             },
             locale,
           ),
@@ -5587,9 +5589,8 @@ test("payment guidance offers settings only for a Metask account without claimin
           notice.textContent,
           /登录|sign-in|balance|余额|operations completed|操作完成/i,
         );
-        assert.equal(
-          view.container.querySelector('[data-change-details="true"]'),
-          null,
+        assert.ok(
+          view.container.querySelector('[data-change-details="true"]') === null,
         );
         if (source === "metask") {
           const settings = screen.getByRole("button", {
@@ -5597,23 +5598,23 @@ test("payment guidance offers settings only for a Metask account without claimin
           });
           assert.ok(
             screen.queryByRole("button", {
-              name: translate(locale, "run.prepare_retry"),
+              name: translate(locale, "run.continue"),
             }) === null,
           );
           assert.equal(settings.dataset.primary, "true");
           fireEvent.click(settings);
           assert.deepEqual(opened, ["account"]);
-          assert.equal(prepared.length, 0);
+          assert.equal(continued.length, 0);
           fireEvent.keyDown(
             screen.getByRole("button", {
               name: translate(locale, "run.actions"),
             }),
             { key: "ArrowDown" },
           );
-          const retry = await screen.findByRole("menuitem", {
-            name: translate(locale, "run.prepare_retry"),
+          const resume = await screen.findByRole("menuitem", {
+            name: translate(locale, "run.continue"),
           });
-          fireEvent.click(retry);
+          fireEvent.click(resume);
         } else {
           // A provider's quota is topped up with that provider, so no
           // MetaWork settings page is offered.
@@ -5626,14 +5627,21 @@ test("payment guidance offers settings only for a Metask account without claimin
                 name: translate(locale, name),
               }) === null,
             );
-          const retry = screen.getByRole("button", {
-            name: translate(locale, "run.prepare_retry"),
+          // With no settings page to offer, Continue is the card's action.
+          const resume = screen.getByRole("button", {
+            name: translate(locale, "run.continue"),
           });
-          assert.equal(retry.dataset.primary, "false");
-          fireEvent.click(retry);
+          assert.equal(resume.dataset.primary, "true");
+          fireEvent.click(resume);
           assert.deepEqual(opened, []);
         }
-        assert.deepEqual(prepared, [value.runs[0].input]);
+        assert.deepEqual(continued, [
+          [
+            value.id,
+            value.runs[0].id,
+            translate(locale, "run.continue_message"),
+          ],
+        ]);
         if (partial) assert.ok(screen.getByText("Retained partial answer"));
         view.unmount();
       }
@@ -5657,12 +5665,9 @@ test("historical settings navigation survives while retry stays current and sync
           ...terminal("failed", "provider_failure"),
           environmentFault: null,
           modelError: detail,
-          feedback: {
-            guidance: "account_settings",
-            reason: null,
-            offerInputPreparation: true,
-          },
+          feedback: { guidance: "account_settings", reason: null },
         },
+        recovery: { action: "continue", blocker: null },
       }),
       run(),
     ],
@@ -5672,18 +5677,17 @@ test("historical settings navigation survives while retry stays current and sync
     const view = render(
       taskContentElement(value, "1", {
         synchronized,
-        retryAvailable: true,
         onOpenSettings: (target) => opened.push(target),
+        onContinueRun() {},
       }),
     );
     const settings = screen.getByRole("button", {
       name: "Open account settings",
     });
     assert.equal(settings.disabled, !synchronized);
-    assert.equal(
-      screen.queryByRole("button", { name: "Copy to input box" }),
-      null,
-    );
+    // A later turn followed: the earlier one is not continued from here.
+    assert.ok(screen.queryByRole("button", { name: "Continue" }) === null);
+    assert.ok(screen.queryByRole("button", { name: "Run actions" }) === null);
     fireEvent.click(settings);
     assert.deepEqual(opened, synchronized ? ["account"] : []);
     view.unmount();
@@ -5739,13 +5743,15 @@ test("busy, balance and Custom 401 errors show recovery inline and report the se
         requestId,
         retry: "retryable",
       },
-      feedback: { guidance: "wait", reason: null, offerInputPreparation: true },
-      action: "Copy to input box",
+      feedback: { guidance: "wait", reason: null },
+      recovery: { action: "continue", blocker: null },
+      action: "Continue",
       reason: "run.model_error.category.overloaded",
     },
     {
       error: balance.modelError,
       feedback: balance.feedback,
+      recovery: null,
       action: "Recharge",
       reason: "run.model_error.reason.metask_insufficient_balance",
     },
@@ -5759,16 +5765,13 @@ test("busy, balance and Custom 401 errors show recovery inline and report the se
         type: null,
         message: "Invalid API credential.",
       },
-      feedback: {
-        guidance: "model_settings",
-        reason: null,
-        offerInputPreparation: true,
-      },
+      feedback: { guidance: "model_settings", reason: null },
+      recovery: null,
       action: "Open model settings",
       reason: "run.model_error.category.authentication",
     },
   ];
-  for (const { error, feedback, action, reason } of scenarios) {
+  for (const { error, feedback, recovery, action, reason } of scenarios) {
     const state = structuredClone(appSnapshotFixture);
     const sourceTask = state.tasks[0];
     Object.assign(sourceTask, {
@@ -5787,6 +5790,7 @@ test("busy, balance and Custom 401 errors show recovery inline and report the se
         modelError: error,
         feedback,
       },
+      recovery,
     });
     sourceRun.input.text = "Private task input";
     sourceRun.output.commentary = ["Private response text"];
@@ -5794,8 +5798,8 @@ test("busy, balance and Custom 401 errors show recovery inline and report the se
     const value = decodeProductStateFixture(state).tasks[0];
     const view = render(
       taskContentElement(value, "1", {
-        retryAvailable: true,
         onOpenSettings() {},
+        onContinueRun() {},
         recharge: { available: true, busy: false, onOpen() {} },
         onReport: (request) => reports.push(request),
       }),
@@ -5804,9 +5808,11 @@ test("busy, balance and Custom 401 errors show recovery inline and report the se
     const summary = within(card).getByText(
       translate("en-US", reason),
     ).textContent;
-    assert.deepEqual(within(card).getAllByRole("button"), [
-      within(card).getByRole("button", { name: action }),
-    ]);
+    const buttons = within(card).getAllByRole("button");
+    assert.equal(buttons.length, 1);
+    assert.ok(
+      buttons[0] === within(card).getByRole("button", { name: action }),
+    );
     if (feedback.guidance === "wait")
       assert.ok(
         within(card).getByText(translate("en-US", "run.guidance.wait")),
@@ -5851,7 +5857,6 @@ test("Metask balance failures name the first-party reason and recharge only with
               "1",
               {
                 synchronized: true,
-                retryAvailable: true,
                 onOpenSettings: (target) => opened.push(target),
                 recharge: {
                   available,
@@ -5927,7 +5932,7 @@ function environmentBreakerRun(id, environmentFault, guidance) {
     terminal: {
       ...terminal("failed", "environment_unavailable"),
       environmentFault,
-      feedback: { guidance, reason: null, offerInputPreparation: true },
+      feedback: { guidance, reason: null },
     },
   });
 }
@@ -6070,7 +6075,6 @@ test("other sources show service text and open model settings only for a Custom 
                 {
                   guidance: modelSettings ? "model_settings" : "none",
                   reason: null,
-                  offerInputPreparation: true,
                 },
               ),
             ],
@@ -6103,7 +6107,7 @@ test("other sources show service text and open model settings only for a Custom 
         name: "Open model settings",
       });
       if (modelSettings) fireEvent.click(settings);
-      else assert.equal(settings, null);
+      else assert.ok(settings === null);
       assert.deepEqual(opened, modelSettings ? ["models"] : []);
       assert.deepEqual(recharged, []);
       view.unmount();
@@ -6128,7 +6132,7 @@ test("partial replies omit empty or fully masked messages and preserve recovery 
     const failed = failedRunWithError(
       "9",
       error,
-      { guidance: "wait", reason: null, offerInputPreparation: true },
+      { guidance: "wait", reason: null },
       true,
     );
     const view = render(taskContentElement(task({ runs: [failed] })));
@@ -6142,16 +6146,15 @@ test("partial replies omit empty or fully masked messages and preserve recovery 
       service?.textContent,
       message === "" || message === "**** ****" ? undefined : message,
     );
-    assert.equal(
-      view.container.querySelector(".run-terminal-activity a"),
-      null,
+    assert.ok(
+      view.container.querySelector(".run-terminal-activity a") === null,
     );
-    assert.equal(screen.queryByRole("dialog"), null);
+    assert.ok(screen.queryByRole("dialog") === null);
     view.unmount();
   }
 });
 
-test("tool records never assert successful effects and only retry advice promotes copying", async () => {
+test("tool records never assert successful effects, and a continuation the Host offers is the card's action", async () => {
   const detail = JSON.parse(
     await readFile(
       new URL("../src/product/control/model_error.fixture", import.meta.url),
@@ -6159,7 +6162,7 @@ test("tool records never assert successful effects and only retry advice promote
     ),
   );
   for (const state of ["running", "completed", "failed"]) {
-    for (const recovery of ["wait", "prepare_retry"]) {
+    for (const guidance of ["wait", "none"]) {
       const view = render(
         taskContentElement(
           task({
@@ -6172,19 +6175,16 @@ test("tool records never assert successful effects and only retry advice promote
                   environmentFault: null,
                   modelError: {
                     ...detail,
-                    category: recovery === "wait" ? "rate_limited" : "timeout",
+                    category: guidance === "wait" ? "rate_limited" : "timeout",
                   },
-                  feedback: {
-                    guidance: recovery,
-                    reason: null,
-                    offerInputPreparation: true,
-                  },
+                  feedback: { guidance, reason: null },
                 },
+                recovery: { action: "continue", blocker: null },
               }),
             ],
           }),
           "1",
-          { synchronized: true, retryAvailable: true },
+          { synchronized: true, onContinueRun() {} },
         ),
       );
       const notice = view.container.querySelector(".run-terminal-activity");
@@ -6196,12 +6196,261 @@ test("tool records never assert successful effects and only retry advice promote
         /operations completed|Review completed/i,
       );
       assert.equal(
-        screen.getByRole("button", { name: "Copy to input box" }).dataset
-          .primary,
-        String(recovery === "prepare_retry"),
+        screen.getByRole("button", { name: "Continue" }).dataset.primary,
+        "true",
       );
       view.unmount();
     }
+  }
+});
+
+function lostRun(executionLoss, overrides = {}) {
+  return run({
+    phase: "interrupted",
+    output: {
+      commentary: [],
+      response: "",
+      responseKind: null,
+      provisional: "",
+      redacted: false,
+      provisionalRedacted: false,
+    },
+    terminal: { ...terminal("interrupted", "session_close"), executionLoss },
+    ...overrides,
+  });
+}
+
+test("a lost turn names why its execution process went, and offers Restart only while losses paused starts", () => {
+  for (const locale of ["en-US", "zh-CN"])
+    for (const loss of ["resource_exhaustion", "unexpected"]) {
+      const value = task({ runs: [lostRun(loss)] });
+      const restarted = [];
+      const props = (overrides = {}) => ({
+        synchronized: true,
+        execution: { availability: "paused", restartAvailable: true },
+        onRestartExecution: (taskId) => restarted.push(taskId),
+        ...overrides,
+      });
+      const view = render(taskContentElement(value, "1", props(), locale));
+      const notice = view.container.querySelector(".run-terminal-feedback");
+      // The turn's own record of the loss replaces the released Session.
+      assert.ok(
+        notice.textContent.includes(
+          translate(locale, `run.execution_loss.${loss}`),
+        ),
+      );
+      assert.ok(
+        !notice.textContent.includes(translate(locale, "cause.session_close")),
+      );
+      const restart = () =>
+        screen.queryByRole("button", {
+          name: translate(locale, "run.restart_execution"),
+        });
+      assert.equal(
+        restart().title,
+        translate(locale, "run.restart_execution_help"),
+      );
+      fireEvent.click(restart());
+      assert.deepEqual(restarted, [value.id]);
+      for (const overrides of [
+        // Starts are held back for another reason, or nothing holds them.
+        { execution: { availability: "held", restartAvailable: true } },
+        { execution: { availability: "deferred", restartAvailable: true } },
+        { execution: { availability: "paused", restartAvailable: false } },
+        { execution: { availability: "available", restartAvailable: false } },
+        { execution: undefined },
+        { onRestartExecution: undefined },
+      ]) {
+        view.rerender(taskContentElement(value, "1", props(overrides), locale));
+        assert.ok(restart() === null);
+      }
+      view.rerender(
+        taskContentElement(value, "1", props({ synchronized: false }), locale),
+      );
+      assert.equal(restart().disabled, true);
+      // A later turn is the current one: the lost turn keeps its reason but
+      // offers nothing.
+      view.rerender(
+        taskContentElement(
+          task({ runs: [lostRun(loss), run({ id: "10" })] }),
+          "1",
+          props(),
+          locale,
+        ),
+      );
+      assert.ok(restart() === null);
+      assert.ok(
+        view.container.textContent.includes(
+          translate(locale, `run.execution_loss.${loss}`),
+        ),
+      );
+      assert.equal(restarted.length, 1);
+      view.unmount();
+    }
+  // A Session released without a lost process keeps its plain cause.
+  const released = render(
+    taskContentElement(task({ runs: [lostRun(null)] }), "1", {
+      execution: { availability: "paused", restartAvailable: true },
+      onRestartExecution() {},
+    }),
+  );
+  assert.ok(
+    released.container
+      .querySelector(".run-terminal-feedback")
+      .textContent.includes(translate("en-US", "cause.session_close")),
+  );
+  assert.ok(screen.queryByRole("button", { name: "Restart" }) === null);
+  released.unmount();
+});
+
+test("Continue on a lost turn sends the message the user sees, in the interface language", () => {
+  for (const locale of ["en-US", "zh-CN"]) {
+    const continued = [];
+    const lost = lostRun("resource_exhaustion", {
+      recovery: { action: "continue", blocker: null },
+    });
+    const value = task({ runs: [lost] });
+    const view = render(
+      taskContentElement(
+        value,
+        "1",
+        { onContinueRun: (...args) => continued.push(args) },
+        locale,
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(locale, "run.continue") }),
+    );
+    assert.deepEqual(continued, [
+      [value.id, lost.id, translate(locale, "run.continue_message")],
+    ]);
+    view.unmount();
+  }
+});
+
+test("a lost turn that cannot be continued says why, on the current turn only", () => {
+  for (const locale of ["en-US", "zh-CN"])
+    for (const blocker of [
+      "insertion_unknown",
+      "request_unavailable",
+      "record_unavailable",
+    ]) {
+      const lost = lostRun("unexpected", {
+        recovery: { action: null, blocker },
+      });
+      const note = translate(locale, `run.recovery_blocker.${blocker}`);
+      const view = render(
+        taskContentElement(
+          task({ runs: [lost] }),
+          "1",
+          { onContinueRun() {} },
+          locale,
+        ),
+      );
+      assert.ok(screen.getByText(note));
+      assert.ok(
+        screen.queryByRole("button", {
+          name: translate(locale, "run.continue"),
+        }) === null,
+      );
+      view.rerender(
+        taskContentElement(
+          task({ runs: [lost, run({ id: "10" })] }),
+          "1",
+          { onContinueRun() {} },
+          locale,
+        ),
+      );
+      assert.ok(screen.queryByText(note) === null);
+      view.unmount();
+    }
+});
+
+test("a turn the user stopped after its tools began says they may still have run", () => {
+  const stopped = (tools, cause = "user_cancel") =>
+    run({ phase: "cancelled", terminal: terminal("cancelled", cause), tools });
+  for (const locale of ["en-US", "zh-CN"]) {
+    const note = translate(locale, "run.stopped_tools_may_have_run");
+    const view = render(
+      taskContentElement(
+        task({ runs: [stopped([technicalTool()])] }),
+        "1",
+        {},
+        locale,
+      ),
+    );
+    assert.ok(screen.getByText(note));
+    for (const runs of [
+      // No tool had started.
+      [stopped([])],
+      // Only the current turn carries the note.
+      [stopped([technicalTool()]), run({ id: "10" })],
+      // Not the user's Stop.
+      [stopped([technicalTool()], "approval_mode_change")],
+    ]) {
+      view.rerender(taskContentElement(task({ runs }), "1", {}, locale));
+      assert.ok(screen.queryByText(note) === null);
+    }
+    view.unmount();
+  }
+});
+
+test("a message stopped before it started offers its own resend while its copy is kept, and delete", () => {
+  const stoppedRecord = {
+    submission: {
+      operationId: "stopped",
+      receivedAtUnixMs: null,
+      presentationOrder: null,
+      anchorRunId: null,
+      afterOutputCount: 0,
+    },
+    input: { kind: "text", text: "Queued before Stop", redacted: false },
+    state: "cancelled",
+    reason: null,
+    queue: null,
+    retryAvailable: true,
+  };
+  const { retryAvailable: _kept, ...withoutCopy } = stoppedRecord;
+  for (const locale of ["en-US", "zh-CN"]) {
+    const resent = [],
+      deleted = [];
+    const props = (overrides = {}) => ({
+      synchronized: true,
+      onRetryInput: (...args) => resent.push(args),
+      onDiscardInputRetry() {},
+      onDeleteInput: (...args) => deleted.push(args),
+      ...overrides,
+    });
+    const value = task({ inputSubmissions: [stoppedRecord] });
+    const view = render(taskContentElement(value, "1", props(), locale));
+    assert.ok(screen.getByText("Queued before Stop"));
+    assert.ok(screen.getByText(translate(locale, "input.cancelled")));
+    const button = (id) =>
+      screen.queryByRole("button", { name: translate(locale, id) });
+    // A stopped message is not a failed one: it has no failed resend.
+    for (const id of ["input.retry_original", "input.discard_retry"])
+      assert.ok(button(id) === null, id);
+    fireEvent.click(button("input.resend"));
+    fireEvent.click(button("input.delete"));
+    assert.deepEqual(resent, [[value.id, "stopped"]]);
+    assert.deepEqual(deleted, [[value.id, "stopped"]]);
+    // Without its kept copy the message can only be deleted.
+    view.rerender(
+      taskContentElement(
+        task({ inputSubmissions: [withoutCopy] }),
+        "1",
+        props(),
+        locale,
+      ),
+    );
+    assert.ok(button("input.resend") === null);
+    assert.ok(button("input.delete") !== null);
+    view.rerender(
+      taskContentElement(value, "1", props({ synchronized: false }), locale),
+    );
+    assert.equal(button("input.resend").disabled, true);
+    assert.equal(button("input.delete").disabled, true);
+    view.unmount();
   }
 });
 
@@ -10424,8 +10673,8 @@ test("App stop request remains bound to its Task and never fabricates a terminal
   });
   await selectRecentTask(/First task/);
   fireEvent.click(screen.getByRole("button", { name: "Stop task" }));
-  // Nothing is queued, so nothing goes back to the draft.
-  assert.deepEqual(calls, [["3", []]]);
+  // Stop names only its Task: no queued message goes back to a draft.
+  assert.deepEqual(calls, [["3"]]);
   assert.ok(screen.getByText("Requesting stop…"));
   assert.equal(
     screen.getByRole("button", { name: "Stop task" }).disabled,

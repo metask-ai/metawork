@@ -14,9 +14,10 @@ function terminal(outcome, cause = null) {
     cause,
     diagnosticDisposition: "absent",
     recordingIncomplete: false,
-    feedback: { guidance: "none", reason: null, offerInputPreparation: false },
+    feedback: { guidance: "none", reason: null },
     environmentFault: null,
     modelError: null,
+    executionLoss: null,
   };
 }
 
@@ -59,6 +60,7 @@ function run(overrides = {}) {
     id: "7",
     conversationCoverage: "included",
     editAdmitted: false,
+    recovery: null,
     phase: "running",
     permissionProfile: "approval_required",
     permissionInteraction: "interactive",

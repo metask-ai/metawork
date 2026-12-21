@@ -136,6 +136,9 @@ pub const edit_input = "metawork.tasks.editInput";
 pub const discard_input_retry = "metawork.tasks.discardInputRetry";
 pub const insert_input = "metawork.tasks.insertInput";
 pub const withdraw_input = "metawork.tasks.withdrawInput";
+pub const delete_input = "metawork.tasks.deleteInput";
+pub const recover_run = "metawork.tasks.recover";
+pub const restart_execution = "metawork.execution.restart";
 pub const stop = "metawork.tasks.stop";
 pub const set_approval_mode = "metawork.tasks.setApprovalMode";
 pub const select_task_model = "metawork.tasks.selectModel";
@@ -291,6 +294,9 @@ pub const product = [_][]const u8{
     discard_input_retry,
     insert_input,
     withdraw_input,
+    delete_input,
+    recover_run,
+    restart_execution,
     stop,
     set_approval_mode,
     select_task_model,

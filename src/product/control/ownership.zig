@@ -70,6 +70,7 @@ const control_fields = [_]Field{
     .{ .name = "log_sink", .type_name = "?contract.Sink", .category = .component },
     .{ .name = "task_persistence", .type_name = "persistence.Capability", .category = .component },
     .{ .name = "drafts_port", .type_name = "?runtime.DraftsPort", .category = .component },
+    .{ .name = "execution_status", .type_name = "?runtime.ExecutionStatusPort", .category = .component },
     .{ .name = "history_writer", .type_name = "history_writer.Writer", .category = .component },
     // The Task driver's tripwire and its end-of-pass Schedule publication.
     .{ .name = "task_driver", .type_name = "task_driver.Driver", .category = .component },
@@ -214,6 +215,8 @@ pub const task_port = [_]PortMethod{
     .{ .name = "stopInputs", .category = .command },
     .{ .name = "stopOperation", .category = .command },
     .{ .name = "withdrawInput", .category = .command },
+    .{ .name = "deleteStoppedInput", .category = .command },
+    .{ .name = "receiveRecovery", .category = .command },
     .{ .name = "failPermissionReviewPreparation", .category = .command },
     .{ .name = "installedInstructions", .category = .query },
     .{ .name = "projectHistory", .category = .query },

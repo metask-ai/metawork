@@ -142,10 +142,10 @@ function finishedReply(response) {
       feedback: {
         guidance: "none",
         reason: null,
-        offerInputPreparation: false,
       },
       environmentFault: null,
       modelError: null,
+      executionLoss: null,
     },
     output: {
       commentary: [],

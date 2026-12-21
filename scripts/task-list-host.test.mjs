@@ -1128,10 +1128,10 @@ function compactableTask(snapshot) {
       feedback: {
         guidance: "none",
         reason: null,
-        offerInputPreparation: false,
       },
       environmentFault: null,
       modelError: null,
+      executionLoss: null,
     },
   });
   Object.assign(snapshot.tasks[0], { runs: [run], compactBlocker: null });

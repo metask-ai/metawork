@@ -6,7 +6,8 @@
     "modelError": null,
     "environmentFault": null,
     "recordingIncomplete": false,
-    "feedback": { "guidance": "review_changes", "reason": null, "offerInputPreparation": true }
+    "feedback": { "guidance": "review_changes", "reason": null },
+    "executionLoss": null
   },
   {
     "outcome": "failed",
@@ -15,6 +16,7 @@
     "modelError": null,
     "environmentFault": null,
     "recordingIncomplete": false,
-    "feedback": { "guidance": "prepare_retry", "reason": null, "offerInputPreparation": true }
+    "feedback": { "guidance": "none", "reason": null },
+    "executionLoss": null
   }
 ]

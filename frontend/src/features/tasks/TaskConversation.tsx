@@ -42,9 +42,6 @@ export function TaskConversation({
   | "snapshotReceivedAt"
   | "localSubmissions"
   | "requestingStop"
-  | "composerHasDraft"
-  | "retryAvailable"
-  | "onPrepareRetry"
   | "onInspectDraft"
   | "onShowOutputs"
   | "onPreviewFile"
@@ -88,17 +85,18 @@ export function TaskConversation({
         synchronized={!unavailable}
         requestingStop={given.requestingStop}
         revision={snapshot.revision}
-        composerHasDraft={given.composerHasDraft}
-        retryAvailable={given.retryAvailable}
         responseDisabled={unavailable}
+        execution={snapshot.execution}
         fileChangesEnabled={snapshot.capabilities.typedFileChanges}
         outputsEnabled={snapshot.capabilities.typedOutputs}
         onShowOutputs={given.onShowOutputs}
         onCompact={run.compact}
         onInspectDraft={given.onInspectDraft}
-        onPrepareRetry={given.onPrepareRetry}
+        onContinueRun={run.continueRun}
+        onRestartExecution={run.restartExecution}
         onRetryInput={run.retryInput}
         onDiscardInputRetry={run.discardInputRetry}
+        onDeleteInput={run.deleteInput}
         onEditInput={run.editInput}
         onOpenSettings={navigation.openSettings}
         onOpenConnectors={() => navigation.openAppPage("mcp")}

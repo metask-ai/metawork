@@ -482,6 +482,11 @@ const App = struct {
         if (configuration.mcp.management != null) runtime_manifest_owned = false;
         self.control = control_storage;
         self.control_initialized = true;
+        if (self.execution) |owner| control_storage.setExecutionStatusPort(.{
+            .context = owner,
+            .status_fn = executionStatus,
+            .restart_fn = restartExecution,
+        });
         self.control_configuration.task_persistence.restore_fn = null;
         if (self.history_restore_owner) |stores| stores.releaseTaskRestore();
         self.history_restore_owner = null;
@@ -3487,5 +3492,30 @@ fn executionLoss(cause: execution_client.RouteRange.Cause) product_control.Execu
     return switch (cause) {
         .resource_exhaustion => .resource_exhaustion,
         .unexpected => .unexpected,
+    };
+}
+
+/// What starting the execution process meets now, for the snapshot (#701).
+fn executionStatus(context: *anyopaque) product_control.ExecutionStatus {
+    const owner: *execution_client.Owner = @ptrCast(@alignCast(context));
+    const status = owner.status();
+    return .{
+        .availability = switch (status.availability) {
+            .available => .available,
+            .held => .held,
+            .deferred => .deferred,
+            .paused => .paused,
+        },
+        .restart_available = status.restart_available,
+    };
+}
+
+/// The user's explicit restart: the supervision's counts start over.
+fn restartExecution(context: *anyopaque) product_control.ExecutionRestart {
+    const owner: *execution_client.Owner = @ptrCast(@alignCast(context));
+    return switch (owner.restart()) {
+        .resumed => .resumed,
+        .not_held => .not_held,
+        .shutting_down => .shutting_down,
     };
 }

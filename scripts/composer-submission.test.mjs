@@ -580,7 +580,7 @@ test("an isolated Task's receipt cannot trigger history reads or Stop in another
   assert.equal(fixture.inputs.length, 1);
 });
 
-test("Stop names the queued messages this window read, and only the text of those the Host took back returns", async (ctx) => {
+test("Stop names only its Task: the queued messages stay in the conversation as stopped and none goes to the draft", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { active: true });
   const message = (operationId, text, state = "waiting") => ({
     submission: {
@@ -597,6 +597,7 @@ test("Stop names the queued messages this window read, and only the text of thos
       state === "waiting"
         ? { phase: "queued", insertBlocker: null, insertNotice: null }
         : null,
+    ...(state === "cancelled" ? { retryAvailable: true } : {}),
   });
   fixture.task.inputSubmissions = [
     message("queued-a", "first"),
@@ -607,24 +608,110 @@ test("Stop names the queued messages this window read, and only the text of thos
   const stops = [];
   ctx.mock.method(TaskRequests.prototype, "stop", async (...args) => {
     stops.push(args);
-    // The Host took back the first; the second had started meanwhile, so
-    // it stayed in the record as stopped.
+    // Every queued message stays in the record as stopped, each with the
+    // copy it may be sent again from.
     fixture.task.inputSubmissions = [
+      message("queued-a", "first", "cancelled"),
       message("queued-b", "second", "cancelled"),
     ];
-    fixture.snapshot.revision = String(BigInt(fixture.snapshot.revision) + 1n);
     return { taskId: args[0], stopRequested: true };
   });
   await act(async () =>
     fireEvent.click(screen.getByRole("button", { name: "Stop task" })),
   );
-  assert.deepEqual(stops, [[fixture.task.id, ["queued-a", "queued-b"]]]);
+  assert.deepEqual(stops, [[fixture.task.id]]);
+  await fixture.publish();
   await waitFor(() =>
-    assert.equal(
-      document.querySelector(".composer-bar textarea").value,
-      "first",
-    ),
+    assert.equal(screen.getAllByRole("button", { name: "Resend" }).length, 2),
   );
+  assert.equal(screen.getAllByRole("button", { name: "Delete" }).length, 2);
+  assert.ok(screen.getByText("first"));
+  assert.ok(screen.getByText("second"));
+  assert.equal(document.querySelector(".composer-bar textarea").value, "");
+});
+
+test("a queued message is taken back to edit only into an empty composer, and goes back to the queue if the composer filled meanwhile", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { active: true });
+  const queued = (operationId, text) => ({
+    submission: {
+      operationId,
+      receivedAtUnixMs: "1792390000000",
+      presentationOrder: null,
+      anchorRunId: fixture.task.runs[0].id,
+      afterOutputCount: 0,
+    },
+    input: { kind: "text", text, redacted: false },
+    state: "waiting",
+    reason: null,
+    queue: { phase: "queued", insertBlocker: null, insertNotice: null },
+  });
+  fixture.task.inputSubmissions = [
+    queued("queued-a", "first"),
+    queued("queued-b", "second"),
+  ];
+  await fixture.publish();
+  await screen.findByText("second");
+  const withdrawals = [];
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "withdrawInput",
+    (taskId, operationId) =>
+      new Promise((resolve) =>
+        withdrawals.push({ taskId, operationId, resolve }),
+      ),
+  );
+  const queue = () =>
+    within(screen.getByRole("list", { name: "Queued messages" }));
+  const editButtons = () => queue().getAllByRole("button", { name: "Edit" });
+  const withdrawn = (operationId) => ({
+    taskId: fixture.task.id,
+    operationId,
+    withdrawn: true,
+    reason: null,
+  });
+
+  // A composer with content takes nothing back: nothing is merged into it.
+  fireEvent.change(fixture.textarea, { target: { value: "typing" } });
+  assert.equal(editButtons()[0].disabled, true);
+  assert.equal(editButtons()[0].title, "The composer has unsent content");
+  // Into an empty composer the message comes back as it was.
+  fireEvent.change(fixture.textarea, { target: { value: "" } });
+  await waitFor(() => assert.equal(editButtons()[0].disabled, false));
+  fireEvent.click(editButtons()[0]);
+  assert.deepEqual(
+    withdrawals.map(({ taskId, operationId }) => [taskId, operationId]),
+    [[fixture.task.id, "queued-a"]],
+  );
+  fixture.task.inputSubmissions = [queued("queued-b", "second")];
+  await act(async () => withdrawals[0].resolve(withdrawn("queued-a")));
+  await waitFor(() => assert.equal(fixture.textarea.value, "first"));
+  assert.equal(fixture.inputs.length, 0);
+
+  // The composer filled while the Host answered: nothing is merged, and the
+  // message goes back to the end of the queue as a new one.
+  fireEvent.change(fixture.textarea, { target: { value: "" } });
+  await waitFor(() => assert.equal(editButtons().length, 1));
+  await waitFor(() => assert.equal(editButtons()[0].disabled, false));
+  fireEvent.click(editButtons()[0]);
+  assert.equal(withdrawals.length, 2);
+  assert.equal(withdrawals[1].operationId, "queued-b");
+  fireEvent.change(fixture.textarea, { target: { value: "new words" } });
+  fixture.task.inputSubmissions = [];
+  await act(async () => withdrawals[1].resolve(withdrawn("queued-b")));
+  await waitFor(() => assert.equal(fixture.inputs.length, 1));
+  assert.deepEqual(fixture.inputs[0], [
+    fixture.task.id,
+    null,
+    { kind: "text", text: "second" },
+  ]);
+  assert.deepEqual(fixture.deliveries, ["next_run"]);
+  assert.notEqual(fixture.operationIds[0], "queued-b");
+  assert.equal(fixture.textarea.value, "new words");
+  await fixture.settle({ accepted: true });
+  // The re-queue was accepted: nothing calls for the user's attention, and
+  // what they wrote meanwhile stays.
+  assert.ok(screen.queryByText(/result not yet confirmed/) === null);
+  assert.equal(fixture.textarea.value, "new words");
 });
 
 test("a sent draft stays on the Host until its input is accepted", async (ctx) => {
@@ -1366,8 +1453,11 @@ for (const catalogFirst of [true, false]) {
     await user.click(
       await screen.findByRole("option", { name: "Replacement model" }),
     );
-    await user.click(screen.getByRole("button", { name: "Copy to input box" }));
-    assert.equal(fixture.textarea.value, "Original instruction");
+    // The refused message keeps its own record and resend; what the user
+    // writes now goes with the model just chosen.
+    assert.ok(screen.getByRole("button", { name: "Resend" }));
+    assert.equal(fixture.textarea.value, "");
+    await user.type(fixture.textarea, "Original instruction");
     await user.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => assert.equal(fixture.creations(), 2));
     assert.deepEqual(fixture.createRequests[1], [
@@ -1389,7 +1479,7 @@ for (const catalogFirst of [true, false]) {
   });
 }
 
-test("App shared creation rejection preserves later edits and permits one explicit retry", async (ctx) => {
+test("App shared creation rejection preserves later edits and resends each refused message from its own record", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
   const user = userEvent.setup({ document });
   for (const text of [
@@ -1408,16 +1498,18 @@ test("App shared creation rejection preserves later edits and permits one explic
   assert.ok(screen.getByText("Second rejected instruction"));
   assert.equal(fixture.inputs.length, 0);
   assert.equal(fixture.creations(), 1);
-  assert.equal(document.activeElement, fixture.textarea);
-  await user.click(
-    screen.getAllByRole("button", { name: "Copy to input box" })[0],
-  );
+  assert.ok(document.activeElement === fixture.textarea);
+  // Each refused message resends from its own record: the draft being
+  // written and the focus stay as they are.
+  const resend = screen.getAllByRole("button", { name: "Resend" });
+  assert.equal(resend.length, 2);
+  fireEvent.click(resend[0]);
   assert.equal(fixture.textarea.value, "Newer unsent draft");
-  await user.click(screen.getByRole("button", { name: "Send" }));
+  assert.ok(document.activeElement === fixture.textarea);
   await waitFor(() => assert.equal(fixture.creations(), 2));
   await fixture.created(fixture.task, 1);
   await waitFor(() => assert.equal(fixture.inputs.length, 1));
-  assert.equal(fixture.inputs[0][2].text, "Newer unsent draft");
+  assert.equal(fixture.inputs[0][2].text, "First rejected instruction");
   await fixture.settle();
 });
 
@@ -1854,7 +1946,7 @@ test("App send rejection keeps the created Task identity for a later send", asyn
   );
 });
 
-test("App rejected creation restores the attachment grant with its draft", async (ctx) => {
+test("App rejected creation resends its own record with the attachment grant it still holds", async (ctx) => {
   const fixture = await renderPendingPasteApp(ctx, { newTask: true });
   const user = userEvent.setup({ document });
   await user.type(fixture.textarea, "Instruction with attachment");
@@ -1865,11 +1957,12 @@ test("App rejected creation restores the attachment grant with its draft", async
   await waitFor(() => assert.equal(fixture.creations(), 1));
   await fixture.rejectCreation("execution_unavailable");
   await screen.findByRole("combobox", { name: "Model" });
-  await user.click(screen.getByRole("button", { name: "Copy to input box" }));
-  assert.equal(fixture.textarea.value, "Instruction with attachment");
+  // The refused message still holds its file: it is sent again from its
+  // own record, and the composer stays as it is.
   assert.ok(screen.getByText(fixture.attachment.displayName));
+  await user.click(screen.getByRole("button", { name: "Resend" }));
+  assert.equal(fixture.textarea.value, "");
   assert.equal(fixture.additions(), 1);
-  await user.click(screen.getByRole("button", { name: "Send" }));
   await waitFor(() => assert.equal(fixture.creations(), 2));
   await fixture.created(fixture.task, 1);
   await waitFor(() => assert.equal(fixture.inputs.length, 1));
@@ -1973,9 +2066,12 @@ test("App empty catalog after creation rejection keeps input and exposes catalog
     exact: true,
   });
   assert.equal(recovery.disabled, false);
-  assert.equal(screen.queryByRole("combobox", { name: "Model" }), null);
-  await user.click(screen.getByRole("button", { name: "Copy to input box" }));
-  assert.equal(fixture.textarea.value, "No replacement available");
+  assert.ok(screen.queryByRole("combobox", { name: "Model" }) === null);
+  // The refused message keeps its text in the conversation, to resend or
+  // delete; the composer is left as it was.
+  assert.ok(screen.getByText("No replacement available"));
+  assert.ok(screen.getByRole("button", { name: "Delete" }));
+  assert.equal(fixture.textarea.value, "");
   assert.equal(screen.getByRole("button", { name: "Send" }).disabled, true);
   assert.equal(fixture.creations(), 1);
   assert.equal(fixture.inputs.length, 0);
@@ -2876,10 +2972,10 @@ function finishWithPendingContinuation(fixture) {
       feedback: {
         guidance: "none",
         reason: null,
-        offerInputPreparation: false,
       },
       environmentFault: null,
       modelError: null,
+      executionLoss: null,
     },
     additionalInputs: [
       {
@@ -3030,10 +3126,10 @@ test("App uncertain submission is retained as a message and never replays on com
       feedback: {
         guidance: "none",
         reason: null,
-        offerInputPreparation: false,
       },
       environmentFault: null,
       modelError: null,
+      executionLoss: null,
     },
   });
   await fixture.publish();
@@ -3101,10 +3197,10 @@ test("App idle follow-up addresses only Task when currentRunId is zero", async (
       feedback: {
         guidance: "none",
         reason: null,
-        offerInputPreparation: false,
       },
       environmentFault: null,
       modelError: null,
+      executionLoss: null,
     },
   });
   await fixture.publish();
@@ -3466,12 +3562,21 @@ test("a lost submission reply resolves to Not executed once the Host answers its
   await fixture.settle(new Error("response lost"));
   await waitFor(() => assert.ok(screen.getByText("Not executed")));
   // The same count owns the Stop control and the local submission capacity.
-  assert.equal(screen.queryByRole("button", { name: "Stop task" }), null);
+  assert.ok(screen.queryByRole("button", { name: "Stop task" }) === null);
   assert.ok(screen.getByRole("button", { name: "Send" }));
-  assert.equal(screen.queryByText(/Submission is unconfirmed/), null);
-  assert.equal(screen.queryByText(/Local submission storage is full/), null);
+  assert.ok(screen.queryByText(/Submission is unconfirmed/) === null);
+  assert.ok(screen.queryByText(/Local submission storage is full/) === null);
   assert.ok(screen.getByText("lost reply"));
-  assert.ok(screen.getByRole("button", { name: "Copy to input box" }));
+  // The receipt proves it did not run: its text goes again to the same
+  // Task as a new operation, and the composer stays as it is.
+  assert.ok(screen.getByRole("button", { name: "Delete" }));
+  fireEvent.change(fixture.textarea, { target: { value: "newer draft" } });
+  fireEvent.click(screen.getByRole("button", { name: "Resend" }));
+  await waitFor(() => assert.equal(fixture.inputs.length, 2));
+  assert.equal(fixture.inputs[1][0], fixture.task.id);
+  assert.deepEqual(fixture.inputs[1][2], { kind: "text", text: "lost reply" });
+  assert.notEqual(fixture.operationIds[1], fixture.operationIds[0]);
+  assert.equal(fixture.textarea.value, "newer draft");
 });
 
 test("a lost reply whose submission the Host received is never marked Not executed", async (ctx) => {
@@ -3715,7 +3820,7 @@ for (const missingSource of [false, true]) {
   });
 }
 
-test("App schedule_persistence_failed preserves later edits and permits one explicit retry", async (ctx) => {
+test("App schedule_persistence_failed preserves later edits and resends each refused message from its own record", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
   const user = userEvent.setup({ document });
   for (const text of [
@@ -3734,20 +3839,22 @@ test("App schedule_persistence_failed preserves later edits and permits one expl
   assert.ok(screen.getByText("Second rejected instruction"));
   assert.equal(fixture.inputs.length, 0);
   assert.equal(fixture.creations(), 1);
-  assert.equal(document.activeElement, fixture.textarea);
-  await user.click(
-    screen.getAllByRole("button", { name: "Copy to input box" })[0],
-  );
+  assert.ok(document.activeElement === fixture.textarea);
+  // Each refused message resends from its own record: the draft being
+  // written and the focus stay as they are.
+  const resend = screen.getAllByRole("button", { name: "Resend" });
+  assert.equal(resend.length, 2);
+  fireEvent.click(resend[0]);
   assert.equal(fixture.textarea.value, "Newer unsent draft");
-  await user.click(screen.getByRole("button", { name: "Send" }));
+  assert.ok(document.activeElement === fixture.textarea);
   await waitFor(() => assert.equal(fixture.creations(), 2));
   await fixture.created(fixture.task, 1);
   await waitFor(() => assert.equal(fixture.inputs.length, 1));
-  assert.equal(fixture.inputs[0][2].text, "Newer unsent draft");
+  assert.equal(fixture.inputs[0][2].text, "First rejected instruction");
   await fixture.settle();
 });
 
-test("App schedule_persistence_unavailable preserves later edits and permits one explicit retry", async (ctx) => {
+test("App schedule_persistence_unavailable preserves later edits and resends each refused message from its own record", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
   const user = userEvent.setup({ document });
   for (const text of [
@@ -3766,20 +3873,22 @@ test("App schedule_persistence_unavailable preserves later edits and permits one
   assert.ok(screen.getByText("Second rejected instruction"));
   assert.equal(fixture.inputs.length, 0);
   assert.equal(fixture.creations(), 1);
-  assert.equal(document.activeElement, fixture.textarea);
-  await user.click(
-    screen.getAllByRole("button", { name: "Copy to input box" })[0],
-  );
+  assert.ok(document.activeElement === fixture.textarea);
+  // Each refused message resends from its own record: the draft being
+  // written and the focus stay as they are.
+  const resend = screen.getAllByRole("button", { name: "Resend" });
+  assert.equal(resend.length, 2);
+  fireEvent.click(resend[0]);
   assert.equal(fixture.textarea.value, "Newer unsent draft");
-  await user.click(screen.getByRole("button", { name: "Send" }));
+  assert.ok(document.activeElement === fixture.textarea);
   await waitFor(() => assert.equal(fixture.creations(), 2));
   await fixture.created(fixture.task, 1);
   await waitFor(() => assert.equal(fixture.inputs.length, 1));
-  assert.equal(fixture.inputs[0][2].text, "Newer unsent draft");
+  assert.equal(fixture.inputs[0][2].text, "First rejected instruction");
   await fixture.settle();
 });
 
-test("App schedule_persistence_outcome_unknown preserves later edits and permits one explicit retry", async (ctx) => {
+test("App schedule_persistence_outcome_unknown preserves later edits and resends each refused message from its own record", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
   const user = userEvent.setup({ document });
   for (const text of [
@@ -3798,16 +3907,18 @@ test("App schedule_persistence_outcome_unknown preserves later edits and permits
   assert.ok(screen.getByText("Second rejected instruction"));
   assert.equal(fixture.inputs.length, 0);
   assert.equal(fixture.creations(), 1);
-  assert.equal(document.activeElement, fixture.textarea);
-  await user.click(
-    screen.getAllByRole("button", { name: "Copy to input box" })[0],
-  );
+  assert.ok(document.activeElement === fixture.textarea);
+  // Each refused message resends from its own record: the draft being
+  // written and the focus stay as they are.
+  const resend = screen.getAllByRole("button", { name: "Resend" });
+  assert.equal(resend.length, 2);
+  fireEvent.click(resend[0]);
   assert.equal(fixture.textarea.value, "Newer unsent draft");
-  await user.click(screen.getByRole("button", { name: "Send" }));
+  assert.ok(document.activeElement === fixture.textarea);
   await waitFor(() => assert.equal(fixture.creations(), 2));
   await fixture.created(fixture.task, 1);
   await waitFor(() => assert.equal(fixture.inputs.length, 1));
-  assert.equal(fixture.inputs[0][2].text, "Newer unsent draft");
+  assert.equal(fixture.inputs[0][2].text, "First rejected instruction");
   await fixture.settle();
 });
 
@@ -3935,8 +4046,12 @@ test("a working directory opened outside the project list becomes a project only
     "This workspace changed. Review its latest state and try again.",
   );
   assert.equal(document.querySelector('[data-workspace-id="2"]'), null);
-  await user.click(screen.getByRole("button", { name: "Copy to input box" }));
-  await user.type(fixture.textarea, "{Enter}");
+  // A resend would carry the workspace state the Host turned down: the
+  // message is deleted and written again from the composer.
+  assert.ok(screen.queryByRole("button", { name: "Resend" }) === null);
+  await user.click(screen.getByRole("button", { name: "Delete" }));
+  assert.ok(screen.queryByText("Work for P in C") === null);
+  await user.type(fixture.textarea, "Work for P in C{Enter}");
   await waitFor(() => assert.equal(fixture.creations(), 2));
   const created = { ...structuredClone(fixture.task), id: "9" };
   fixture.snapshot.tasks.push(created);
@@ -4697,10 +4812,10 @@ test("a message sent to a Task reads after its latest Run until the Host shows i
         feedback: {
           guidance: "none",
           reason: null,
-          offerInputPreparation: false,
         },
         environmentFault: null,
         modelError: null,
+        executionLoss: null,
       },
       additionalInputs: [],
       output: {
@@ -4749,10 +4864,10 @@ async function renderReferenceApp(ctx) {
       feedback: {
         guidance: "none",
         reason: null,
-        offerInputPreparation: false,
       },
       environmentFault: null,
       modelError: null,
+      executionLoss: null,
     },
     additionalInputs: [],
   });

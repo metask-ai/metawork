@@ -350,7 +350,8 @@ fn writeModelError(writer: *std.Io.Writer, text: TextProjection, observation: ?*
     writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
-fn safeInputForPreparation(text: TextProjection, input: task_state.RunInputRecord) bool {
+/// Whether a Run's own input may be shown outside its full projection.
+fn safeReadableInput(text: TextProjection, input: task_state.RunInputRecord) bool {
     return switch (input) {
         .text => |value| !value.redacted and !text.containsSensitive(value.value),
         .multimodal => |value| blk: {
@@ -398,9 +399,27 @@ fn writeTerminal(writer: *std.Io.Writer, text: TextProjection, run: *const task_
     if (feedback.reason) |reason| jsonValue(writer, @tagName(reason)) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
     if (run.unsent_input != null and run.retryableBudgetRefusal())
         writer.writeAll(",\"retryUnsent\":true") catch return error.SnapshotTooLarge;
-    writer.print(",\"offerInputPreparation\":{}}}}}", .{
-        feedback.offer_input_preparation and safeInputForPreparation(text, run.input),
-    }) catch return error.SnapshotTooLarge;
+    // Why the execution process went, as recorded for this Run when the loss
+    // was noticed (#701 P3); never the process's state now.
+    writer.writeAll("},\"executionLoss\":") catch return error.SnapshotTooLarge;
+    if (task_state.executionLoss(run)) |loss|
+        jsonValue(writer, @tagName(loss)) catch return error.SnapshotTooLarge
+    else
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeByte('}') catch return error.SnapshotTooLarge;
+}
+
+/// What may be done about this Run's ended turn now (#701), beside the Run
+/// because the answer needs the whole Task: null when nothing is offered and
+/// nothing needs saying; otherwise `action` is `continue`, or null with the
+/// `blocker` that keeps a lost turn from being continued.
+fn writeRecovery(writer: *std.Io.Writer, task: *const task_state.Task, run: *const task_state.RunRecord, resend_admitted: bool) Error!void {
+    writer.writeAll(",\"recovery\":") catch return error.SnapshotTooLarge;
+    switch (task_policy.recoveryDecision(task, run, .{ .accepts_input = resend_admitted })) {
+        .none => writer.writeAll("null") catch return error.SnapshotTooLarge,
+        .@"continue" => writer.writeAll("{\"action\":\"continue\",\"blocker\":null}") catch return error.SnapshotTooLarge,
+        .blocked => |blocker| writer.print("{{\"action\":null,\"blocker\":\"{s}\"}}", .{@tagName(blocker)}) catch return error.SnapshotTooLarge,
+    }
 }
 
 /// The breaker fault the view may show: none when its tool or code holds a
@@ -525,7 +544,7 @@ const ExcerptSink = struct {
 /// before anything is cut: a known credential straddling the cut would no
 /// longer match afterwards, so a cut must never precede the check.
 fn writeInputExcerpt(writer: *std.Io.Writer, text: TextProjection, input: *const task_state.RunInputRecord) Error!void {
-    if (!safeInputForPreparation(text, input.*)) {
+    if (!safeReadableInput(text, input.*)) {
         writer.writeAll("null") catch return error.SnapshotTooLarge;
         return;
     }
@@ -1292,7 +1311,9 @@ pub fn writeRun(
         @tagName(run.execution_protocol),
     }) catch return error.SnapshotTooLarge;
     try text_projection.writeJson(writer, run.execution_model);
-    writer.writeAll("},\"elapsedMs\":") catch return error.SnapshotTooLarge;
+    writer.writeByte('}') catch return error.SnapshotTooLarge;
+    try writeRecovery(writer, task, run, resend_admitted);
+    writer.writeAll(",\"elapsedMs\":") catch return error.SnapshotTooLarge;
     if (task_state.runElapsedMs(run, now_ms)) |elapsed|
         writer.print("\"{d}\"", .{elapsed}) catch return error.SnapshotTooLarge
     else
@@ -2859,7 +2880,7 @@ test "a multimodal input with a selected Skill matches the independent Renderer 
     var writer = std.Io.Writer.fixed(&storage);
     try writeInput(&writer, text, input, null);
     try std.testing.expectEqualStrings(std.mem.trim(u8, @import("task_view_fixture").multimodal_skill_input, "\r\n"), writer.buffered());
-    try std.testing.expect(safeInputForPreparation(text, input));
+    try std.testing.expect(safeReadableInput(text, input));
 
     // Search and the manifest read the Skill first, as the user wrote it.
     const Sink = struct {

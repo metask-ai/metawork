@@ -1220,6 +1220,7 @@ pub const InputFailureReason = enum {
             .schedule_failed,
             // The queued message waited behind a Run of this process.
             .previous_run_ended,
+            .continue_unavailable,
             => null,
             inline else => |tag| @field(InputFailureReason, @tagName(tag)),
         };

@@ -191,10 +191,48 @@ pub fn receiveEditedInput(
     // rewind removes, and their text comes back for an explicit resend
     // while the turn is still shown, which it is until the rewind lands.
     self.applyMutationImpact(task_id, .rewind);
-    // The other half never reached Core and never will. It leaves the
-    // record with the turns it was written to follow.
-    self.dropWaitingInputsExcept(task_id, index, effects.release);
+    // The other half never reached Core. Each stays in the record as
+    // stopped, where the Conversation is cut, ahead of the rerun, and keeps
+    // its one explicit resend (#701): nothing the user wrote is dropped or
+    // merged into a draft.
+    stopWaitingInputsForEdit(self, task_id, index, run_id);
     return submission;
+}
+
+/// Every message waiting when an edit was accepted, other than the edit
+/// itself, stops: shown after the last turn the rewind keeps, so it reads
+/// before the rerun and never under a turn that leaves the Conversation.
+fn stopWaitingInputsForEdit(self: *Runtime, task_id: u64, keep: usize, edited_run_id: u64) void {
+    const task = find(self, task_id) orelse return;
+    task.skill_preparation = null;
+    var kept: ?*task_state.RunRecord = null;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        if (run.id >= edited_run_id or !task_policy.runProjected(task, run)) continue;
+        if (kept == null or run.id > kept.?.id) kept = run;
+    };
+    for (task.input_submissions.items, 0..) |*record, index| {
+        if (index == keep or record.state != .waiting) continue;
+        stopWaitingInput(self, record);
+        const order = if (kept) |run| takeRunPresentationOrder(task, run) catch continue else task.durable.takePresentationOrder() catch continue;
+        invalidateSubmissionBoundary(task, record.submission);
+        record.submission.anchor_run_id = if (kept) |run| run.id else null;
+        record.submission.after_output_count = if (kept) |run| run.outputPartCount() else 0;
+        record.submission.presentation_order = order;
+        invalidateSubmissionBoundary(task, record.submission);
+    }
+}
+
+/// A waiting message the user stopped, directly or by an edit, before it
+/// started: it stays in the record as stopped and keeps a copy for one
+/// explicit resend while the shared resend budget has room (#701 §3).
+fn stopWaitingInput(self: *Runtime, record: *InputSubmission) void {
+    std.debug.assert(record.state == .waiting);
+    record.state = .cancelled;
+    record.reason = .continuation_cancelled;
+    record.delivery = .next_run;
+    record.insert_notice = null;
+    self.retainRetryInput(record);
+    self.releaseSubmissionPayload(record);
 }
 
 pub fn inputAction(self: *Runtime, task_id: u64) InputAction {
@@ -543,6 +581,9 @@ pub fn releaseSubmissionPayload(self: *Runtime, record: *InputSubmission) void {
 }
 
 pub fn retainRetryInput(self: *Runtime, record: *InputSubmission) void {
+    // A recovery's own text says nothing without the turn it continues; it
+    // is never resent as an ordinary message (#701).
+    if (record.recovery != null) return;
     const original = record.payload orelse return;
     var input = original.input;
     var attachments: [agent.multimodal_input_limits.max_parts]task_state.MultimodalAttachment = undefined;
@@ -590,12 +631,40 @@ pub fn refusedRoot(self: *Runtime, task_id: u64, operation_id: []const u8) ?*tas
     return null;
 }
 
+/// A message that never started and may be resent: one that failed, or one
+/// the user stopped (#701 §3).
 pub fn retrySubmission(self: *Runtime, task_id: u64, operation_id: []const u8) ?*InputSubmission {
     const task = find(self, task_id) orelse return null;
     for (task.input_submissions.items) |*record| {
-        if (record.state == .failed and std.mem.eql(u8, record.submission.operationId(), operation_id)) return record;
+        if ((record.state == .failed or record.state == .cancelled) and std.mem.eql(u8, record.submission.operationId(), operation_id)) return record;
     }
     return null;
+}
+
+/// What a delete command found (docs/renderer-bridge-contract.md).
+pub const DeleteOutcome = enum { deleted, not_stopped, task_unavailable };
+
+/// The user deletes a message they stopped before it started: it leaves the
+/// record outright, with its kept copy (#701 §3). Only a stopped message can
+/// be: one that is still waiting is withdrawn, and one that ran is history.
+pub fn deleteStoppedInput(self: *Runtime, task_id: u64, operation_id: []const u8, effects: ReleaseEffects) DeleteOutcome {
+    const task = find(self, task_id) orelse return .task_unavailable;
+    for (task.input_submissions.items, 0..) |record, index| {
+        if (record.state != .cancelled or !std.mem.eql(u8, record.submission.operationId(), operation_id)) continue;
+        var removed = task.input_submissions.orderedRemove(index);
+        invalidateSubmissionBoundary(task, removed.submission);
+        self.releaseSubmissionPayload(&removed);
+        self.releaseRetryInput(task_id, &removed, effects);
+        deinitRunInput(self, effects, &removed.input);
+        effects.releaseProjectionBytes(task_state.additional_input_projection_bytes);
+        if (self.log_sink) |sink| sink.record(.info, .@"input.deleted", .{
+            .task_id = task_id,
+            .input_order = removed.submission.presentation_order,
+            .origin = log.Origin.user,
+        });
+        return .deleted;
+    }
+    return .not_stopped;
 }
 
 pub fn inputRetryBlockedByClose(self: *const Runtime, task_id: u64) bool {
@@ -730,49 +799,20 @@ pub fn invalidateSubmissionBoundary(task: *task_state.Task, submission: Submissi
     };
 }
 
-/// An edited message takes the place of every turn after it, so the
-/// messages the user had queued behind those turns were written for a
-/// Conversation that is about to go away. They leave the record outright
-/// instead of being retired in place: a retired message would keep
-/// standing in a conversation nothing shows any more, and it would hold
-/// the Task's pending-input budget for a batch that can never run. The
-/// Renderer hands their text back to the composer as a draft before it
-/// sends the edit, so nothing the user wrote disappears silently. `keep`
-/// is the edited message itself, which is driving this.
-pub fn dropWaitingInputsExcept(self: *Runtime, task_id: u64, keep: usize, effects: ReleaseEffects) void {
-    const task = find(self, task_id) orelse return;
-    task.skill_preparation = null;
-    var index = task.input_submissions.items.len;
-    while (index > 0) {
-        index -= 1;
-        if (index == keep) continue;
-        if (task.input_submissions.items[index].state != .waiting) continue;
-        var record = task.input_submissions.orderedRemove(index);
-        invalidateSubmissionBoundary(task, record.submission);
-        self.releaseSubmissionPayload(&record);
-        self.releaseRetryInput(task_id, &record, effects);
-        deinitRunInput(self, effects, &record.input);
-        effects.releaseProjectionBytes(task_state.additional_input_projection_bytes);
-    }
-}
-
-/// Stop ends what the Task had waiting. `return_to_draft` names, by
-/// operation id, the queued messages the Renderer takes back into its
-/// draft: each one still in the queue leaves the record as a withdrawn
-/// message does, without a trace. Every other message stays in the record
-/// as stopped, including one the Renderer named that already started
-/// (docs/product-architecture.md §2.2). Only the Renderer, which holds the
-/// draft, can name any; a stop the Host starts names none.
-pub fn stopInputs(self: *Runtime, task_id: u64, return_to_draft: []const []const u8, effects: ReleaseEffects) bool {
+/// Stop ends what the Task had waiting. Every waiting message stays in the
+/// record as stopped, one by one, where the Conversation ends, and keeps a
+/// copy for one explicit resend; none goes back to a draft
+/// (docs/product-architecture.md §2.2, #701 §3).
+pub fn stopInputs(self: *Runtime, task_id: u64) bool {
     const task = find(self, task_id) orelse return false;
     var changed = false;
-    for (return_to_draft) |operation_id| {
-        const index = queuedIndexOf(task, operation_id) orelse continue;
-        if (task_policy.queuedInputStarting(task, &task.input_submissions.items[index])) continue;
-        removeQueuedInput(self, task_id, index, effects);
+    task.skill_preparation = null;
+    for (task.input_submissions.items) |*record| {
+        if (record.state != .waiting) continue;
+        stopWaitingInput(self, record);
+        anchorAtTail(task, &record.submission);
         changed = true;
     }
-    changed = self.cancelWaitingInputs(task_id, .continuation_cancelled, .all) or changed;
     const continuation_changed = self.cancelInputContinuation(task_id, null, .continuation_cancelled);
     if (task.runtime.active_operation == .run) {
         if (task_state.findRun(task.durable.runs, task.runtime.active_operation.run)) |run|
@@ -917,7 +957,7 @@ pub fn inputFailureLevel(reason: SendInputReason, cause: ?anyerror) log.Level {
         .admission_failed, .rewind_position_rejected, .rewind_failed, .session_close_failed, .session_poisoned, .schedule_failed, .checkpoint_failed => .@"error",
         .session_releasing, .binding_unavailable, .models_catalog_failed, .metask_connection_unavailable, .workspace_unavailable, .catalog_unavailable, .checkpoint_unavailable => .warn,
         .session_capacity, .binding_changed, .models_catalog_loading, .metask_authorization_recovering, .task_busy, .catalog_loading, .capacity_reached, .run_changed, .run_not_ready, .resource_limit => .info,
-        .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large, .previous_run_ended => .info,
+        .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large, .previous_run_ended, .continue_unavailable => .info,
     };
 }
 
@@ -928,7 +968,7 @@ pub fn inputFailureOrigin(reason: SendInputReason, cause: ?anyerror) log.Origin 
         .models_catalog_failed => .external_service,
         .workspace_unavailable, .metask_connection_unavailable => .environment,
         .catalog_unavailable, .checkpoint_unavailable, .checkpoint_failed => .unknown,
-        .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large => .user,
+        .metask_authorization_required, .execution_rebind_required, .task_unavailable, .workspace_changed, .workspace_removing, .stale_catalog, .skill_not_found, .skill_unavailable, .invalid_skill_arguments, .missing_instruction, .unsupported_input, .unsupported_attachment, .shutting_down, .run_stopping, .too_late, .invalid_input, .checkpoint_budget_required, .continuation_cancelled, .approval_mode_change, .edit_and_rerun, .rewind_compacted, .combined_input_too_large, .continue_unavailable => .user,
         // Follows the Run that ended; the Run's own record says why.
         .previous_run_ended => .internal,
     };
@@ -1493,7 +1533,7 @@ pub fn markInputTransferred(self: *Runtime, task_id: u64, source_id: u64, target
 // ---------------------------------------------------------------- commands
 
 /// Which command a message came in through, as `input.rejected` logs it.
-pub const InputCommand = enum { send, edit, retry, office_continue };
+pub const InputCommand = enum { send, edit, retry, office_continue, recover };
 
 fn logInputRejected(self: *Runtime, task_id: u64, action: InputCommand, reason: SendInputReason, cause: ?anyerror) void {
     const sink = self.log_sink orelse return;
@@ -1556,6 +1596,44 @@ pub fn planRetry(self: *Runtime, task_id: u64, original: []const u8, facts: *con
         if (reason != .models_catalog_loading and reason != .metask_authorization_recovering)
             return refuseRetry(self, task_id, result, reason);
     return .{ .resend = if (history) |input| .{ .history = input } else .{ .retained = retained.? } };
+}
+
+/// What a recovery command found (#701 §2): the continuation it asked for
+/// already exists, or the one it was accepted as now.
+pub const RecoveryReceipt = union(enum) {
+    /// An earlier command already continued this turn: its submission, still
+    /// waiting or already the Run it started.
+    existing: Submission,
+    accepted: Submission,
+};
+
+/// The user asked to continue `source_run_id`'s ended turn. The decision is
+/// made again here, on the Task as it is now (`task_policy.recoveryDecision`),
+/// and one turn is continued at most once: a waiting continuation of it, or
+/// a Run that recorded it as its source, answers a repeated command with its
+/// own submission. `text` is the message the user sees, in the interface's
+/// language; it is taken as an ordinary input, and a lost turn's account
+/// goes with it when its Run is prepared.
+pub fn receiveRecovery(self: *Runtime, task_id: u64, operation_id: []const u8, source_run_id: u64, text: []const u8, shutting_down: bool, effects: OperationEffects) RunError!RecoveryReceipt {
+    const task = find(self, task_id) orelse return error.UnknownTask;
+    for (task.input_submissions.items) |record| if (record.recovery) |recovery| {
+        if (recovery.source_run_id == source_run_id and record.state == .waiting) return .{ .existing = record.submission };
+    };
+    for (task.durable.runs) |entry| if (entry) |run| {
+        if (run.recovery_source_run_id == source_run_id) if (run.submission) |submission| return .{ .existing = submission };
+    };
+    const source = task_state.findRunConst(task.durable.runs, source_run_id) orelse return error.RunRecoveryUnavailable;
+    const kind = switch (task_policy.recoveryDecision(task, source, task_policy.recoveryFacts(task, shutting_down))) {
+        .@"continue" => |value| value,
+        .none, .blocked => return error.RunRecoveryUnavailable,
+    };
+    const submission = try self.receiveInput(task_id, operation_id, .{ .text = text }, effects);
+    const record = &task.input_submissions.items[task.input_submissions.items.len - 1];
+    std.debug.assert(std.mem.eql(u8, record.submission.operationId(), submission.operationId()));
+    record.recovery = .{ .source_run_id = source_run_id, .kind = kind };
+    // The turn's own offer changes now; a reader holding it reads again.
+    if (task_state.findRun(task.durable.runs, source_run_id)) |run| run.noteProjectionChange();
+    return .{ .accepted = submission };
 }
 
 fn refuseRetry(self: *Runtime, task_id: u64, result: *task_state.InputAcceptance, reason: SendInputReason) RetryPlan {

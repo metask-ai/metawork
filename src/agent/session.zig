@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const sdk = @import("metask_agentcore");
 const contract = @import("agent_contract");
 const surface = contract.surface;
+const session_surface = surface;
 const session_permission_facts = surface.permission_facts;
 pub const permission_facts = session_permission_facts;
 const wire = sdk.types;
@@ -5568,6 +5569,7 @@ fn releaseOwned(api: sdk.Api, buffer: *wire.OwnedBytesV1) void {
 }
 
 test {
+    _ = session_surface;
     _ = image_generation;
     _ = generate_image;
     _ = multimodal;

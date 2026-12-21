@@ -42,6 +42,7 @@ export const initialAppState: AppState = {
   snapshotReceivedAt: null,
   snapshot: {
     revision: "0",
+    execution: { availability: "available", restartAvailable: false },
     mcpInstallation: { operations: [], notice: null },
     officeComponent: {
       phase: "verifying",

@@ -32,6 +32,8 @@ import {
   decodeTaskPinnedResult,
   decodeTaskProjectResult,
   decodeWithdrawInputResult,
+  decodeDeleteInputResult,
+  decodeExecutionRestartResult,
 } from "../../contracts/decode-contracts.ts";
 import { object } from "../../contracts/wire-codec.ts";
 
@@ -334,16 +336,51 @@ export class TaskRequests {
       operationId,
     );
   }
-  /**
-   * Stops `taskId`. `returnToDraft` names the queued messages the draft
-   * takes back; every other queued message stays in the record as stopped.
-   */
-  async stop(taskId: string, returnToDraft: string[]) {
-    const item = object(
-      await this.#invoke(commands.stop, { taskId, returnToDraft }),
-      "$",
-      ["taskId", "stopRequested"],
+  /** Deletes a message the user stopped before it started (#701). */
+  async deleteInput(taskId: string, operationId: string) {
+    return decodeDeleteInputResult(
+      await this.#invoke(commands.deleteInput, { taskId, operationId }),
+      taskId,
+      operationId,
     );
+  }
+  /**
+   * Continues the ended turn `sourceRunId` (#701). `text` is the message the
+   * user sees, in the interface language. A repeated command for the same
+   * turn is answered with the continuation it already started.
+   */
+  async recover(
+    operationId: string,
+    taskId: string,
+    sourceRunId: string,
+    text: string,
+  ) {
+    return decodeSendInputResult(
+      await this.#invoke(commands.recoverRun, {
+        operationId,
+        taskId,
+        sourceRunId,
+        action: "continue",
+        text,
+      }),
+      taskId,
+    );
+  }
+  /** Lets the execution process start again; continues no Task. */
+  async restartExecution() {
+    return decodeExecutionRestartResult(
+      await this.#invoke(commands.restartExecution, {}),
+    );
+  }
+  /**
+   * Stops `taskId`. Every queued message stays in the record as stopped,
+   * each with its own resend; none goes back to a draft.
+   */
+  async stop(taskId: string) {
+    const item = object(await this.#invoke(commands.stop, { taskId }), "$", [
+      "taskId",
+      "stopRequested",
+    ]);
     if (item.taskId !== taskId || item.stopRequested !== true)
       throw new RendererBridgeContractError(
         "invalid_response",

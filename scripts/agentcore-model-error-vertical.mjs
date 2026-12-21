@@ -186,7 +186,9 @@ export async function runModelErrorVertical({
   assert.equal(detail.source, "custom_provider");
   assert.equal(run.terminal.feedback.guidance, "model_settings");
   assert.equal(run.terminal.feedback.reason, null);
-  assert.equal(run.terminal.feedback.offerInputPreparation, true);
+  // Feedback is guidance and reason only: nothing prepares the input again.
+  assert.equal("offerInputPreparation" in run.terminal.feedback, false);
+  assert.equal(run.terminal.executionLoss, null);
   assert.equal(
     detail.hostRedacted,
     true,
@@ -326,14 +328,33 @@ export async function runModelErrorVertical({
     })()`);
     assert.equal(provider.served, servedBefore + 1);
     await key("Escape", "Escape", 27);
-    await chooseRunAction("填回输入框|Copy to input box");
-    await poll(
-      () =>
-        webview.evaluate(
-          `(() => {const composer=document.querySelector('.composer-shell textarea');return composer?.value===${JSON.stringify(instruction)};})()`,
-        ),
-      timeout,
-      "prepare retry only fills Composer",
+    // The settings page is the card's action. The Run's menu offers to
+    // continue the turn exactly when the Host does; nothing fills the
+    // Composer, and nothing is sent until the user chooses.
+    const continueOffered =
+      (await readTask()).runs.at(-1).recovery?.action === "continue";
+    await openRunMenu();
+    assert.equal(
+      await webview.evaluate(
+        "[...document.querySelectorAll('[role=menuitem]')].some(item=>/^(继续|Continue)$/.test(item.textContent.trim()))",
+      ),
+      continueOffered,
+      "the Run menu offers Continue only as the Host does",
+    );
+    assert.equal(
+      await webview.evaluate(
+        "[...document.querySelectorAll('[role=menuitem]')].some(item=>/填回输入框|Copy to input box/.test(item.textContent))",
+      ),
+      false,
+      "no Run action copies the input to the Composer",
+    );
+    await key("Escape", "Escape", 27);
+    assert.equal(
+      await webview.evaluate(
+        "(() => {const composer=document.querySelector('.composer-shell textarea');return composer?.value==='';})()",
+      ),
+      true,
+      "the Composer stays as it was",
     );
     assert.equal(provider.served, servedBefore + 1);
   } finally {
@@ -482,14 +503,16 @@ export async function runModelErrorVertical({
   });
   assert.equal(paymentRun.tools.length, 0);
   assert.equal(provider.served, servedBeforePayment + 1);
+  // Continue is the Host's decision on the whole Task, read with the Run.
+  const paymentContinue = paymentRun.recovery?.action === "continue";
   webview = await connect();
   try {
     await selectTask(paymentTaskId);
-    // Without a settings entry the notice keeps the input preparation as
-    // its only, secondary action.
+    // Without a settings entry the card's one action is the continuation
+    // the Host offers, if it offers one.
     assert.equal(
       await webview.evaluate(
-        "(() => {const actions=[...document.querySelectorAll('.run-terminal-actions button')];return actions.length===1 && actions[0].dataset.primary==='false' && /填回输入框|Copy to input box|检查当前草稿|Review current draft/.test(actions[0].textContent);})()",
+        `(() => {const actions=[...document.querySelectorAll('.run-terminal-actions button')];return ${JSON.stringify(paymentContinue)} ? actions.length===1 && actions[0].dataset.primary==='true' && /^(继续|Continue)$/.test(actions[0].textContent.trim()) : actions.length===0;})()`,
       ),
       true,
     );
@@ -506,11 +529,11 @@ export async function runModelErrorVertical({
         const observation = await webview.evaluate(`(() => {
           const notice=document.querySelector('.run-terminal-activity'), r=notice.getBoundingClientRect();
           const action=notice.querySelector('.run-terminal-actions button');
-          const primary=notice.querySelector('button[data-primary="true"]');
           const retry=document.querySelector('button.run-options');
+          const actionFits=${JSON.stringify(paymentContinue)} ? !!action && action.dataset.primary==='true' && action.getBoundingClientRect().height>=44 : !action;
           return {text:notice.textContent, notices:document.querySelectorAll('.run-terminal-activity').length,
             fits:notice.scrollWidth<=notice.clientWidth+1 && r.left>=0 && r.right<=innerWidth+1,
-            controls:!!action && !primary && !!retry && action.getBoundingClientRect().height>=44 && retry.getBoundingClientRect().height>=32,
+            controls:actionFits && !!retry && retry.getBoundingClientRect().height>=32,
             dialogOpen:!!document.querySelector('[role=dialog]'),
             fileWarning:[...document.querySelectorAll('[role=status]')].some(item=>/未能完整确认|could not fully verify/i.test(item.textContent))};
         })()`);

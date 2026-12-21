@@ -32,19 +32,21 @@ export type LocalSubmissionEntry = {
 
 /**
  * A message sent from the Composer that the Host has not shown yet: its
- * state, why it did not run, and the way back to the Composer for one that
- * failed or was cancelled.
+ * state, why it did not run, and for one that did not run, sending it again
+ * from its own record or deleting it. Neither touches the Composer (#701).
  */
 export function LocalSubmissionMessage({
   entry,
   tasks,
-  onReuse,
+  onResend,
+  onDelete,
 }: {
   entry: LocalSubmissionEntry;
   /** The listed Tasks, for the title of a Task that held this one back. */
   tasks: readonly TaskSummary[];
-  /** Puts the message back in the Composer, when it holds nothing else. */
-  onReuse(): void;
+  /** Sends it again; absent while the Host's answer is not definite. */
+  onResend?: () => void;
+  onDelete(): void;
 }) {
   const { t } = useI18n();
   return (
@@ -83,13 +85,26 @@ export function LocalSubmissionMessage({
             </p>
           )}
           {(entry.state === "failed" || entry.state === "cancelled") && (
-            <Button type="button" variant="ghost" size="sm" onClick={onReuse}>
-              {t(
-                entry.reason === "combined_input_too_large"
-                  ? "run.review_draft"
-                  : "run.prepare_retry",
+            <div className="flex flex-wrap gap-2">
+              {onResend && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={onResend}
+                >
+                  {t("input.resend")}
+                </Button>
               )}
-            </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={onDelete}
+              >
+                {t("input.delete")}
+              </Button>
+            </div>
           )}
         </>
       }

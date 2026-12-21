@@ -4403,17 +4403,22 @@ test("AgentCore owns Run dates without a Host clock or timezone seam", () => {
     /options\.time_context_code = wire\.TIME_CONTEXT_SYSTEM/,
   );
   assert.doesNotMatch(session, /run_time_source|metawork-time-context/);
-  // #201 adds one exception to "no Host context blocks": the Skill the user
-  // selected for a multimodal message travels as a single block labelled
-  // `Selected Skill`, because Core accepts no Skill alongside parts. It holds
-  // two catalog facts and never a date, time zone or clock reading, so Run
-  // dates stay AgentCore's. Any other block, or a second label, is refused.
+  // Two exceptions to "no Host context blocks", one block per Run, neither
+  // holding a date, time zone or clock reading, so Run dates stay
+  // AgentCore's. #201: the Skill the user selected for a multimodal message
+  // travels as a block labelled `Selected Skill`, because Core accepts no
+  // Skill alongside parts; it holds two catalog facts. #701: a recovery Run
+  // carries Product's account of a turn the Conversation lost as a block
+  // labelled `MetaWork recovery`, written from the Task's own records. Any
+  // other block, or another label, is refused.
   assert.deepEqual(
     [...session.matchAll(/options\.context_block(?:s|_count)\s*=\s*([^;]+);/g)]
       .map((match) => match[0].replace(/\s+/g, " "))
       .sort(),
     [
       "options.context_block_count = 1;",
+      "options.context_block_count = 1;",
+      "options.context_blocks = @ptrCast(&input.recovery.block);",
       "options.context_blocks = @ptrCast(selected_skill_block);",
     ],
   );
@@ -4421,10 +4426,24 @@ test("AgentCore owns Run dates without a Host clock or timezone seam", () => {
     session,
     /if \(input\.multimodal\.selected_skill_block\) \|\*selected_skill_block\| \{/,
   );
+  assert.match(session, /if \(input\.\* == \.recovery\) \{/);
   const blockOwners = zigFiles("src/").filter((path) =>
     /ContextBlockV1/.test(read(path)),
   );
-  assert.deepEqual(blockOwners.sort(), ["src/agent/session/multimodal.zig"]);
+  assert.deepEqual(blockOwners.sort(), [
+    "src/agent/session.zig",
+    "src/agent/session/multimodal.zig",
+  ]);
+  assert.deepEqual(
+    [...session.matchAll(/\bblock\.label = ([^;]+);/g)].map(
+      (match) => match[1],
+    ),
+    ["sdk.bytesView(surface.recovery_note_label)"],
+  );
+  assert.match(
+    read("src/agent/session/surface.zig"),
+    /pub const recovery_note_label = "MetaWork recovery";/,
+  );
   const multimodal = read("src/agent/session/multimodal.zig");
   assert.deepEqual(
     [...multimodal.matchAll(/\.label = ([^;]+);/g)].map((match) => match[1]),

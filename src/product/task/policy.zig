@@ -441,7 +441,6 @@ pub const RunGuidance = enum {
     review_context,
     revise_instruction,
     wait,
-    prepare_retry,
     review_changes,
     review_permissions,
     review_image_input,
@@ -457,10 +456,11 @@ pub const RunProviderReason = enum {
     metask_account_suspended,
 };
 
+/// Why a Run ended and the one place that can fix it, if any. What may be
+/// done about the turn itself is `recoveryDecision`'s (#701).
 pub const RunFeedback = struct {
     guidance: RunGuidance,
     reason: ?RunProviderReason,
-    offer_input_preparation: bool,
 };
 
 /// Metask gateway error codes with first-party account meaning. Codes are
@@ -487,7 +487,7 @@ pub fn runFeedback(
         .metask_account_suspended => .none,
     } else switch (outcome) {
         .completed, .dependency_contract_failure => .none,
-        .cancelled => if (cause == .timeout) .prepare_retry else .none,
+        .cancelled => .none,
         .stopped => if (cause) |reason| switch (reason) {
             .checkpoint_item_too_large => .revise_instruction,
             .conversation_too_large => .compact_conversation,
@@ -495,32 +495,21 @@ pub fn runFeedback(
             .permission_required => .review_permissions,
             else => .none,
         } else .none,
-        .interrupted => .prepare_retry,
+        .interrupted => .none,
         .failed => if (cause) |reason| switch (reason) {
-            .provider_failure => if (detail) |observed| providerGuidance(observed) else .prepare_retry,
-            .agent_failure => .prepare_retry,
+            .provider_failure => if (detail) |observed| providerGuidance(observed) else .none,
             .conversation_too_large, .admission_budget_unknown => .compact_conversation,
             .tool_failure => .review_changes,
             .image_input_unsupported => .review_image_input,
             .environment_unavailable => if (environment_fault) |fault| switch (environmentFaultSubject(fault).kind) {
                 .connector => .review_connector,
                 .working_directory => .review_workspace,
-                .command_start, .other => .prepare_retry,
-            } else .prepare_retry,
+                .command_start, .other => .none,
+            } else .none,
             else => .none,
         } else .none,
     };
-    return .{
-        .guidance = guidance,
-        .reason = provider_reason,
-        .offer_input_preparation = switch (outcome) {
-            .completed => false,
-            .cancelled => cause == .timeout,
-            .stopped => cause == .tool_failure,
-            .failed => cause != .conversation_too_large and cause != .admission_budget_unknown and cause != .resource_limit,
-            .interrupted, .dependency_contract_failure => true,
-        },
-    };
+    return .{ .guidance = guidance, .reason = provider_reason };
 }
 
 fn providerGuidance(detail: *const task_state.RunModelError) RunGuidance {
@@ -541,12 +530,10 @@ fn providerGuidance(detail: *const task_state.RunModelError) RunGuidance {
         .context_window => .review_context,
         .output_limit => .revise_instruction,
         .rate_limited, .overloaded => .wait,
-        .server_error, .timeout, .connection, .stream_interrupted => .prepare_retry,
-        // Unknown means this failure could not be classified at all. Settings
-        // advice belongs to the categories that name a configuration fault;
-        // an unclassified failure gets the same retry advice as every other
-        // outcome this table cannot explain.
-        .unknown => .prepare_retry,
+        // Nothing to fix on MetaWork's side: whether the turn may be
+        // continued is the recovery decision's. Unknown means this failure
+        // could not be classified at all, so it names no page either.
+        .server_error, .timeout, .connection, .stream_interrupted, .unknown => .none,
     };
 }
 
@@ -609,6 +596,8 @@ pub const AdmissionError = error{
     TaskPersistenceOutcomeUnknown,
     McpRestoreBusy,
     RecoveryUnavailable,
+    /// The ended turn a recovery command named may not be continued now.
+    RunRecoveryUnavailable,
     TaskPersistenceUnavailable,
     TaskPersistenceFailed,
     Unclassified,
@@ -655,6 +644,7 @@ pub fn refusalReason(err: AdmissionError) SendInputReason {
         error.RewindFailed => .rewind_failed,
         error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory => .capacity_reached,
         error.ExecutorShuttingDown => .shutting_down,
+        error.RunRecoveryUnavailable => .continue_unavailable,
         // No reason of their own on the wire (the Bridge contract has none):
         // a refusal here fails as `admission_failed`, logged by its cause.
         error.RestoreBusy,
@@ -710,7 +700,7 @@ pub fn dispose(unit: InputUnit, err: AdmissionError) InputDisposition {
             // D3 (§7 Q1): MCP applying its configuration holds the restore
             // back for a moment; its apply ends with a wake.
             error.McpRestoreBusy => .{ .wait = .session_recovering },
-            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
+            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RecoveryUnavailable, error.RunRecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
         },
         // The restore entry already reported the refusal as the user would
         // see it; every refusal it reports fails the message
@@ -718,12 +708,12 @@ pub fn dispose(unit: InputUnit, err: AdmissionError) InputDisposition {
         // before the entry is called, and the message waits for it (D3).
         .queued_restore => switch (err) {
             error.McpRestoreBusy => .{ .wait = .session_recovering },
-            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.TaskBusy, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogLoading, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RestoreBusy, error.TaskPersistenceOutcomeUnknown, error.RecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
+            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.TaskBusy, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogLoading, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RestoreBusy, error.TaskPersistenceOutcomeUnknown, error.RecoveryUnavailable, error.RunRecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
         },
         .continuation_binding, .continuation_run, .command_run => fail,
         .continuation_preparation => switch (err) {
             error.CatalogLoading, error.TaskBusy => .{ .wait = null },
-            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RestoreBusy, error.TaskPersistenceOutcomeUnknown, error.McpRestoreBusy, error.RecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
+            error.RunChanged, error.RunNotReady, error.InvalidInput, error.RunStopping, error.UnsupportedInput, error.BindingEpochMismatch, error.ExecutionUnavailable, error.ExecutionGenerationMismatch, error.UnknownTask, error.TaskClosing, error.SessionReleasing, error.SessionCapacity, error.SessionReleaseFailed, error.UnknownWorkspace, error.WorkspaceUnavailable, error.WorkspaceIdentityUntrusted, error.WorkspaceEpochMismatch, error.WorkspaceRemovalInProgress, error.CatalogUnavailable, error.StaleCatalog, error.SkillNotFound, error.SkillUnavailable, error.InvalidSkillArguments, error.RunInputTooLarge, error.MissingInstruction, error.RewindCompacted, error.RewindPositionRejected, error.RewindFailed, error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory, error.ExecutorShuttingDown, error.RestoreBusy, error.TaskPersistenceOutcomeUnknown, error.McpRestoreBusy, error.RecoveryUnavailable, error.RunRecoveryUnavailable, error.TaskPersistenceUnavailable, error.TaskPersistenceFailed, error.Unclassified => fail,
         },
     };
 }
@@ -800,7 +790,6 @@ test "Metask first-party reason requires the exact Metask code on the primary pr
     const recognized = runFeedback(.failed, .provider_failure, &detail, null);
     try std.testing.expectEqual(@as(?RunProviderReason, .metask_insufficient_balance), recognized.reason);
     try std.testing.expectEqual(.recharge, recognized.guidance);
-    try std.testing.expect(recognized.offer_input_preparation);
     // The code, not the category, carries the first-party meaning.
     detail.detail.category = .unknown;
     try std.testing.expectEqual(.recharge, runFeedback(.failed, .provider_failure, &detail, null).guidance);
@@ -847,10 +836,10 @@ test "Metask first-party reason requires the exact Metask code on the primary pr
         try std.testing.expectEqual(.none, runFeedback(.failed, .provider_failure, &other, null).guidance);
     }
 
-    // No structured detail keeps the generic retry advice.
+    // No structured detail names no page.
     const absent = runFeedback(.failed, .provider_failure, null, null);
     try std.testing.expectEqual(@as(?RunProviderReason, null), absent.reason);
-    try std.testing.expectEqual(.prepare_retry, absent.guidance);
+    try std.testing.expectEqual(.none, absent.guidance);
 }
 
 test "a suspended Metask account is told apart from a refused login" {
@@ -904,7 +893,6 @@ test "settings advice names a page only when that page alone can fix the provide
             const feedback = runFeedback(.failed, .provider_failure, &detail, null);
             try std.testing.expectEqual(cell.guidance, feedback.guidance);
             try std.testing.expectEqual(@as(?RunProviderReason, null), feedback.reason);
-            try std.testing.expect(feedback.offer_input_preparation);
         }
     }
 }
@@ -925,21 +913,20 @@ test "model recovery advice respects the primary cause without granting replay a
         .{ .category = .output_limit, .guidance = .revise_instruction },
         .{ .category = .rate_limited, .guidance = .wait },
         .{ .category = .overloaded, .guidance = .wait },
-        .{ .category = .server_error, .guidance = .prepare_retry },
-        .{ .category = .timeout, .guidance = .prepare_retry },
-        .{ .category = .connection, .guidance = .prepare_retry },
-        .{ .category = .stream_interrupted, .guidance = .prepare_retry },
-        .{ .category = .unknown, .guidance = .prepare_retry },
+        .{ .category = .server_error, .guidance = .none },
+        .{ .category = .timeout, .guidance = .none },
+        .{ .category = .connection, .guidance = .none },
+        .{ .category = .stream_interrupted, .guidance = .none },
+        .{ .category = .unknown, .guidance = .none },
     }) |case| {
         detail.detail.category = case.category;
         const feedback = runFeedback(.failed, .provider_failure, &detail, null);
         try std.testing.expectEqual(case.guidance, feedback.guidance);
         try std.testing.expectEqual(@as(?RunProviderReason, null), feedback.reason);
-        try std.testing.expect(feedback.offer_input_preparation);
     }
 }
 
-test "an unclassified provider failure asks for a retry instead of a settings change" {
+test "an unclassified provider failure names no settings page" {
     var detail: task_state.RunModelError = .{ .detail = try agent.ModelError.init(.{
         .run_id = 1,
         .category = .unknown,
@@ -953,10 +940,8 @@ test "an unclassified provider failure asks for a retry instead of a settings ch
     for ([_]?task_state.RunModelError.Source{ .metask, .custom_provider, null }) |source| {
         detail.source = source;
         const feedback = runFeedback(.failed, .provider_failure, &detail, null);
-        try std.testing.expectEqual(.prepare_retry, feedback.guidance);
+        try std.testing.expectEqual(.none, feedback.guidance);
         try std.testing.expectEqual(@as(?RunProviderReason, null), feedback.reason);
-        // The retry advice arrives with the input preparation that serves it.
-        try std.testing.expect(feedback.offer_input_preparation);
     }
 }
 
@@ -1350,6 +1335,279 @@ pub fn editablePosition(
     return .{ .position = position };
 }
 
+// ---------------------------------------------------------------- recovery
+
+/// Why a turn the Conversation lost cannot be continued with an account of
+/// it (#701 §4). The Renderer says which.
+pub const RecoveryBlocker = enum {
+    /// A message the user added during that turn may or may not have reached
+    /// the model, so what the user last asked for is not known.
+    insertion_unknown,
+    /// What the user asked for cannot be told back as written: history keeps
+    /// it with a credential taken out, or it holds the tag Core reserves.
+    request_unavailable,
+    /// MetaWork's record of that turn does not fit the one block Core takes,
+    /// or holds the tag Core reserves.
+    record_unavailable,
+};
+
+/// What an ended turn's recovery offers now (#701 §1). The one decision the
+/// projection and the command's admission both read.
+pub const RecoveryDecision = union(enum) {
+    none,
+    /// Continue: `plain` sends an ordinary message into a Conversation that
+    /// still holds the turn; `note` also tells the model what MetaWork
+    /// recorded of a turn the Conversation lost.
+    @"continue": task_state.RecoveryKind,
+    /// The turn is lost and could be continued, but not faithfully.
+    blocked: RecoveryBlocker,
+};
+
+/// What the Task cannot say about itself: whether it may take an ordinary
+/// message now.
+pub const RecoveryFacts = struct {
+    accepts_input: bool,
+};
+
+/// The facts a recovery is decided on, the same for the projection and the
+/// command: a Task that is archived, read-only, being deleted or shutting
+/// down takes nothing.
+pub fn recoveryFacts(task: *const task_state.Task, shutting_down: bool) RecoveryFacts {
+    return .{ .accepts_input = !task.durable.archived and task.read_only_history == null and
+        task.deletion == .idle and !shutting_down };
+}
+
+/// Whether `run`'s ended turn may be continued now, and how. Facts only:
+/// a turn that never reached Core, one whose checkpoint has not settled,
+/// a later turn, queued work or a Task that takes no message answer
+/// `.none`; `coverage` alone never decides (#701 review P1-1).
+pub fn recoveryDecision(task: *const task_state.Task, run: *const task_state.RunRecord, facts: RecoveryFacts) RecoveryDecision {
+    if (!facts.accepts_input) return .none;
+    const terminal = task_state.productTerminalFacts(run) orelse return .none;
+    if (!run.event_stream_finalized or terminal.outcome == .completed) return .none;
+    // An explicit Skill invocation may have run in a child Conversation that
+    // was dropped on return; the parent holds no account of its progress.
+    if (run.input == .skill) return .none;
+    if (runSuperseded(task, run)) return .none;
+    for (task.durable.runs) |entry| if (entry) |other| {
+        if (other.id > run.id) return .none;
+        if (other.input_continuation_pending) return .none;
+    };
+    if (hasActiveOperation(task) or task.approval_change != null or task.runtime.worker_leases.hasLive()) return .none;
+    for (task.input_submissions.items) |record| if (record.state == .waiting) return .none;
+    const payload = task_state.terminalPayload(run) orelse return .none;
+    // The input never reached Core: a resend is the recovery, if any.
+    if (payload.exclude_on_product_terminal or run.retryableBudgetRefusal()) return .none;
+    if (terminal.cause) |cause| switch (cause) {
+        // Core refused the input at admission.
+        .stale_catalog, .skill_not_found, .invalid_skill_arguments, .skill_policy_violation, .skill_unavailable, .image_input_unsupported, .admission_budget_unknown, .resource_limit => return .none,
+        // Continuing meets the same limit; the card offers its own way out.
+        .conversation_too_large, .checkpoint_item_too_large => return .none,
+        // An edit replaced this turn.
+        .edit_and_rerun => return .none,
+        .user_cancel, .approval_mode_change, .account_logout, .timeout, .session_close, .app_shutdown, .event_pipeline_failure, .event_payload_too_large, .queue_capacity_failure, .ui_pipeline_failure, .permission_required, .agent_failure, .provider_failure, .tool_failure, .environment_unavailable, .max_turns, .dependency_contract_failure => {},
+    };
+    return switch (run.coverage) {
+        // Not settled yet: the checkpoint may still cover it or leave it out.
+        .pending => .none,
+        .covered => .{ .@"continue" = .plain },
+        .excluded => if (recoveryNoteBlocker(task, run)) |blocker| .{ .blocked = blocker } else .{ .@"continue" = .note },
+    };
+}
+
+/// Why no note can be written for `run` now, or null when one can.
+pub fn recoveryNoteBlocker(task: *const task_state.Task, run: *const task_state.RunRecord) ?RecoveryBlocker {
+    var sink: RecoveryNoteMeasure = .{};
+    writeRecoveryNote(task, run, &sink) catch |err| return switch (err) {
+        error.InsertionUnknown => .insertion_unknown,
+        error.RequestUnavailable => .request_unavailable,
+        error.RecordUnavailable => .record_unavailable,
+    };
+    return null;
+}
+
+pub const RecoveryNoteError = error{ InsertionUnknown, RequestUnavailable, RecordUnavailable };
+
+/// Measures a note without keeping it.
+pub const RecoveryNoteMeasure = struct {
+    len: usize = 0,
+
+    pub fn append(self: *RecoveryNoteMeasure, bytes: []const u8) RecoveryNoteError!void {
+        self.len += bytes.len;
+        if (self.len > agent.max_recovery_note_bytes) return error.RecordUnavailable;
+    }
+};
+
+/// Keeps a note in a buffer the size of one block.
+pub const RecoveryNoteBuffer = struct {
+    bytes: []u8,
+    len: usize = 0,
+
+    pub fn append(self: *RecoveryNoteBuffer, value: []const u8) RecoveryNoteError!void {
+        if (value.len > self.bytes.len - self.len) return error.RecordUnavailable;
+        @memcpy(self.bytes[self.len..][0..value.len], value);
+        self.len += value.len;
+    }
+
+    pub fn written(self: *const RecoveryNoteBuffer) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+const recovery_note_opening = "The previous turn ended before it finished because MetaWork lost the process that was running it, so the conversation history does not contain that turn. What MetaWork recorded about it:\n";
+const recovery_note_closing = "\nBefore continuing, check the current state of anything those tools may have changed. Do not repeat an action whose result is unknown until you have checked it. Then continue the user's request.";
+
+/// The account of a lost turn the model reads with the continuation (#701
+/// §4), in the words the user approved. Only Product's own safe history goes
+/// in: the user's request and the messages added during the turn that the
+/// model took in, the tools by name and how they ended, and the files by the
+/// path the Conversation showed. A turn that continued a lost turn itself
+/// leads back through its source, so the request is the user's own and the
+/// account covers every lost turn in between. Nothing missing is read as not
+/// having happened, and nothing the user wrote is cut short: a note that
+/// cannot carry it whole is refused.
+pub fn writeRecoveryNote(task: *const task_state.Task, run: *const task_state.RunRecord, sink: anytype) RecoveryNoteError!void {
+    // The lost turns, newest first: this one, and each source it continued
+    // that the Conversation lost too.
+    var chain: [64]*const task_state.RunRecord = undefined;
+    var depth: usize = 0;
+    var current = run;
+    while (true) {
+        if (depth == chain.len) return error.RecordUnavailable;
+        chain[depth] = current;
+        depth += 1;
+        const source_id = current.recovery_source_run_id orelse break;
+        const source = task_state.findRunConst(task.durable.runs, source_id) orelse break;
+        if (source.coverage != .excluded or runSuperseded(task, source)) break;
+        current = source;
+    }
+    const lost = chain[0..depth];
+    const origin = lost[depth - 1];
+
+    try sink.append(recovery_note_opening);
+    try sink.append("- The user's request: ");
+    try writeRecoveryRequest(&origin.input, sink);
+    try sink.append("\n");
+
+    // Messages added during the lost turns that the model took in, in the
+    // order it took them. One whose fate is unknown may have changed what
+    // the user wants, so no note is written.
+    var any_inserted = false;
+    var index = depth;
+    while (index > 0) {
+        index -= 1;
+        const turn = lost[index];
+        var adopted: [64]*const task_state.AdditionalInput = undefined;
+        var count: usize = 0;
+        for (turn.additional_inputs) |*entry| if (entry.*) |*record| switch (record.state) {
+            .pending, .unknown => return error.InsertionUnknown,
+            .adopted => {
+                if (count == adopted.len) return error.RecordUnavailable;
+                adopted[count] = record;
+                count += 1;
+            },
+            .unadopted, .transferred => {},
+        };
+        std.mem.sort(*const task_state.AdditionalInput, adopted[0..count], {}, struct {
+            fn before(_: void, a: *const task_state.AdditionalInput, b: *const task_state.AdditionalInput) bool {
+                return (a.order orelse a.id) < (b.order orelse b.id);
+            }
+        }.before);
+        for (adopted[0..count]) |record| {
+            if (record.redacted or agent.containsReservedTag(record.text)) return error.RequestUnavailable;
+            try sink.append(if (any_inserted) "; " else "- Messages the user added during that turn, which it had taken in: ");
+            try sink.append(record.text);
+            any_inserted = true;
+        }
+    }
+    if (any_inserted) try sink.append("\n");
+
+    var any_tool = false;
+    index = depth;
+    while (index > 0) {
+        index -= 1;
+        const turn = lost[index];
+        for (turn.tools) |entry| if (entry) |tool| {
+            const state = if (tool.state == .running) "result unknown" else if (tool.state == .failed or tool.is_error) "failed" else "completed";
+            try writeRecoveryTool(tool.name, state, any_tool, sink);
+            any_tool = true;
+        };
+        for (turn.unfinished_tools) |name| {
+            try writeRecoveryTool(name, "result unknown", any_tool, sink);
+            any_tool = true;
+        }
+    }
+    if (any_tool) try sink.append("\n");
+
+    var any_file = false;
+    index = depth;
+    while (index > 0) {
+        index -= 1;
+        const turn = lost[index];
+        changes: for (turn.file_changes, 0..) |entry, position| if (entry) |change| {
+            if (change.redacted or change.display_path.len == 0) continue;
+            // Each path once, where it first changed.
+            for (lost[index + 1 ..]) |older| for (older.file_changes) |other| if (other) |seen| {
+                if (std.mem.eql(u8, seen.display_path, change.display_path)) continue :changes;
+            };
+            for (turn.file_changes[0..position]) |other| if (other) |seen| {
+                if (std.mem.eql(u8, seen.display_path, change.display_path)) continue :changes;
+            };
+            if (agent.containsReservedTag(change.display_path)) return error.RecordUnavailable;
+            try sink.append(if (any_file) ", " else "- Files changed in the workspace: ");
+            try sink.append(change.display_path);
+            any_file = true;
+        };
+    }
+    if (any_file) try sink.append("\n");
+    try sink.append(recovery_note_closing);
+}
+
+fn writeRecoveryTool(name: []const u8, state: []const u8, separated: bool, sink: anytype) RecoveryNoteError!void {
+    if (agent.containsReservedTag(name)) return error.RecordUnavailable;
+    try sink.append(if (separated) "; " else "- Tools that ran: ");
+    try sink.append(name);
+    try sink.append(" \u{2014} ");
+    try sink.append(state);
+}
+
+/// The request as the user wrote it. Attachments are named and said not to
+/// come again; a selected Skill comes first, as the composer showed it.
+fn writeRecoveryRequest(input: *const task_state.RunInputRecord, sink: anytype) RecoveryNoteError!void {
+    switch (input.*) {
+        .text => |value| {
+            if (value.redacted or agent.containsReservedTag(value.value)) return error.RequestUnavailable;
+            try sink.append(value.value);
+        },
+        .multimodal => |value| {
+            if (value.redacted) return error.RequestUnavailable;
+            var written = false;
+            if (value.skill) |skill| {
+                if (agent.containsReservedTag(skill.invocation_name)) return error.RequestUnavailable;
+                try sink.append("/");
+                try sink.append(skill.invocation_name);
+                written = true;
+            }
+            if (value.text) |text| if (text.len != 0) {
+                if (agent.containsReservedTag(text)) return error.RequestUnavailable;
+                if (written) try sink.append(" ");
+                try sink.append(text);
+                written = true;
+            };
+            var named = false;
+            for (value.attachments) |attachment| {
+                if (attachment.redacted or agent.containsReservedTag(attachment.display_name)) return error.RequestUnavailable;
+                try sink.append(if (named) ", " else if (written) " (attached files, not attached again: " else "(attached files, not attached again: ");
+                try sink.append(attachment.display_name);
+                named = true;
+            }
+            if (named) try sink.append(")");
+        },
+        // An explicit Skill run is never continued with a note.
+        .skill => return error.RequestUnavailable,
+    }
+}
+
 /// The newest Run whose turn is still in the Conversation. It is also the
 /// `last_run_id` a checkpoint export expects Core to report, and skipping
 /// superseded Runs cannot break that: a rewind leaves Core's `last_run_id`
@@ -1466,15 +1724,15 @@ test "a breaker fault names its subject only from AgentCore's tool and code" {
     const Case = struct { tool: []const u8, code: []const u8, kind: EnvironmentFaultKind, namespace: ?[]const u8, guidance: RunGuidance };
     for ([_]Case{
         .{ .tool = "Bash", .code = "working_dir_unavailable", .kind = .working_directory, .namespace = null, .guidance = .review_workspace },
-        .{ .tool = "Bash", .code = "spawn_failed", .kind = .command_start, .namespace = null, .guidance = .prepare_retry },
+        .{ .tool = "Bash", .code = "spawn_failed", .kind = .command_start, .namespace = null, .guidance = .none },
         .{ .tool = "mcp__metateam__a3a93d9e801b144047ef6e3d9778488c", .code = "instance_unavailable", .kind = .connector, .namespace = "metateam", .guidance = .review_connector },
         // The digest never holds `__`; a namespace may.
         .{ .tool = "mcp__team__docs__0123456789abcdef", .code = "other", .kind = .connector, .namespace = "team__docs", .guidance = .review_connector },
         // A connector is named by the tool, whatever the code.
         .{ .tool = "mcp__files__0123456789abcdef", .code = "working_dir_unavailable", .kind = .connector, .namespace = "files", .guidance = .review_connector },
-        .{ .tool = "mcp____0123", .code = "other", .kind = .other, .namespace = null, .guidance = .prepare_retry },
-        .{ .tool = "mcp__nodigest", .code = "other", .kind = .other, .namespace = null, .guidance = .prepare_retry },
-        .{ .tool = "Read", .code = "io_error", .kind = .other, .namespace = null, .guidance = .prepare_retry },
+        .{ .tool = "mcp____0123", .code = "other", .kind = .other, .namespace = null, .guidance = .none },
+        .{ .tool = "mcp__nodigest", .code = "other", .kind = .other, .namespace = null, .guidance = .none },
+        .{ .tool = "Read", .code = "io_error", .kind = .other, .namespace = null, .guidance = .none },
     }) |case| {
         const fault = agent.EnvironmentFault.init(case.tool, case.code, 3, 3);
         const subject = environmentFaultSubject(&fault);
@@ -1485,9 +1743,8 @@ test "a breaker fault names its subject only from AgentCore's tool and code" {
             try std.testing.expectEqual(@as(?[]const u8, null), subject.connector_namespace);
         const feedback = runFeedback(.failed, .environment_unavailable, null, &fault);
         try std.testing.expectEqual(case.guidance, feedback.guidance);
-        try std.testing.expect(feedback.offer_input_preparation);
     }
-    try std.testing.expectEqual(RunGuidance.prepare_retry, runFeedback(.failed, .environment_unavailable, null, null).guidance);
+    try std.testing.expectEqual(RunGuidance.none, runFeedback(.failed, .environment_unavailable, null, null).guidance);
 }
 
 test "a compaction stopped to sign out keeps its own reason" {
@@ -1821,6 +2078,235 @@ fn terminalRun(id: u64, coverage: task_state.ConversationCoverage) task_state.Ru
         .event_stream_finalized = true,
         .terminal_diagnostic = @constCast(""),
     };
+}
+
+fn recoveryTask(runs: []?task_state.RunRecord) task_state.Task {
+    return .{
+        .durable = .{
+            .id = 3,
+            .recent_order = 1,
+            .execution_generation = 1,
+            .execution_protocol = .anthropic_messages,
+            .execution_model = @constCast("model"),
+            .permission_profile = .approval_required,
+            .permission_interaction = .interactive,
+            .workspace_id = 2,
+            .workspace_root = @constCast("root"),
+            .title = @constCast("title"),
+            .runs = runs,
+            .compacts = @constCast(&[_]?task_state.CompactRecord{}),
+            .ui_history = @constCast(&[_]?task_state.UiRecord{}),
+        },
+        .runtime = .{},
+    };
+}
+
+fn endedRun(id: u64, coverage: task_state.ConversationCoverage, outcome: task_state.RunOutcome, cause: ?task_state.RunCause, text: []const u8) task_state.RunRecord {
+    var run = terminalRun(id, coverage);
+    run.input = .{ .text = .{ .value = @constCast(text) } };
+    run.terminal_payload.phase = phaseForOutcome(outcome);
+    run.terminal_payload.outcome = outcome;
+    run.terminal_payload.cause = cause;
+    return run;
+}
+
+fn recoveryTool(name: []const u8, state: task_state.ToolState, is_error: bool) task_state.ToolView {
+    return .{
+        .route_digest = @splat(0),
+        .id = @constCast("tool"),
+        .order = 1,
+        .name = @constCast(name),
+        .input = @constCast(""),
+        .progress = @constCast(""),
+        .content = @constCast(""),
+        .state = state,
+        .is_error = is_error,
+    };
+}
+
+fn recoveryChange(path: []const u8) task_state.FileChangeView {
+    return .{
+        .route_digest = @splat(0),
+        .id = @constCast("change"),
+        .order = 1,
+        .kind = .modified,
+        .status = .applied,
+        .display_path = @constCast(path),
+        .before_bytes = 1,
+        .after_bytes = 2,
+        .diff_complete = true,
+    };
+}
+
+fn adoptedInput(id: u64, order: u64, text: []const u8, state: task_state.AdditionalInputState) task_state.AdditionalInput {
+    return .{ .id = id, .after_output_count = 0, .operation_id_len = 1, .text = @constCast(text), .redacted = false, .sequence = 1, .order = order, .adopted_turn = if (state == .adopted) 1 else null, .state = state };
+}
+
+fn noteFor(task: *const task_state.Task, run: *const task_state.RunRecord, storage: []u8) RecoveryNoteError![]const u8 {
+    var note: RecoveryNoteBuffer = .{ .bytes = storage };
+    try writeRecoveryNote(task, run, &note);
+    return note.written();
+}
+
+const open_facts: RecoveryFacts = .{ .accepts_input = true };
+
+test "a stopped or failed turn the Conversation still holds is continued with an ordinary message" {
+    var runs = [_]?task_state.RunRecord{
+        terminalRun(1, .covered),
+        endedRun(2, .covered, .cancelled, .user_cancel, "commit the change"),
+    };
+    var task = recoveryTask(&runs);
+    const run = &task.durable.runs[1].?;
+    try std.testing.expectEqual(RecoveryDecision{ .@"continue" = .plain }, recoveryDecision(&task, run, open_facts));
+    // The same for a normal quit whose checkpoint covered the turn, a model
+    // failure the stream broke and a max-turn stop.
+    for ([_]struct { outcome: task_state.RunOutcome, cause: task_state.RunCause }{
+        .{ .outcome = .interrupted, .cause = .app_shutdown },
+        .{ .outcome = .failed, .cause = .provider_failure },
+        .{ .outcome = .stopped, .cause = .max_turns },
+        .{ .outcome = .failed, .cause = .event_pipeline_failure },
+    }) |case| {
+        runs[1] = endedRun(2, .covered, case.outcome, case.cause, "commit the change");
+        try std.testing.expectEqual(RecoveryDecision{ .@"continue" = .plain }, recoveryDecision(&task, run, open_facts));
+    }
+    runs[1] = endedRun(2, .covered, .cancelled, .user_cancel, "commit the change");
+    // Nothing is offered while the Task takes no message, the turn is not
+    // the latest, work waits, or the checkpoint has not settled.
+    try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, run, .{ .accepts_input = false }));
+    try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, &task.durable.runs[0].?, open_facts));
+    runs[1].?.coverage = .pending;
+    try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, run, open_facts));
+    runs[1].?.coverage = .covered;
+    runs[1].?.event_stream_finalized = false;
+    try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, run, open_facts));
+    runs[1].?.event_stream_finalized = true;
+    runs[0].?.input_continuation_pending = true;
+    try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, run, open_facts));
+    runs[0].?.input_continuation_pending = false;
+    try task.input_submissions.append(std.testing.allocator, .{ .submission = .{ .operation_id_len = 1 }, .input = .{ .text = .{ .value = @constCast("queued") } }, .payload = null });
+    defer task.input_submissions.deinit(std.testing.allocator);
+    try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, run, open_facts));
+    task.input_submissions.items[0].state = .cancelled;
+    try std.testing.expectEqual(RecoveryDecision{ .@"continue" = .plain }, recoveryDecision(&task, run, open_facts));
+}
+
+test "a turn that never reached Core, or would meet the same limit again, is not continued" {
+    var runs = [_]?task_state.RunRecord{endedRun(4, .covered, .failed, .stale_catalog, "use the skill")};
+    var task = recoveryTask(&runs);
+    const run = &task.durable.runs[0].?;
+    for ([_]task_state.RunCause{ .stale_catalog, .skill_not_found, .invalid_skill_arguments, .skill_policy_violation, .skill_unavailable, .image_input_unsupported, .admission_budget_unknown, .resource_limit, .conversation_too_large, .checkpoint_item_too_large, .edit_and_rerun }) |cause| {
+        runs[0] = endedRun(4, .covered, .failed, cause, "use the skill");
+        try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, run, open_facts));
+    }
+    // A Run that ended before Core took its input: a resend, if anything.
+    runs[0] = endedRun(4, .excluded, .cancelled, .user_cancel, "use the skill");
+    runs[0].?.terminal_payload.exclude_on_product_terminal = true;
+    try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, run, open_facts));
+    // A completed turn, and an explicit Skill run, whose child Conversation
+    // may be gone, offer nothing.
+    runs[0] = endedRun(4, .covered, .completed, null, "done");
+    try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, run, open_facts));
+    runs[0] = endedRun(4, .excluded, .interrupted, .session_close, "x");
+    runs[0].?.input = .{ .skill = .{ .skill_id = @constCast("id"), .catalog_revision = @constCast("1"), .invocation_name = @constCast("pdf"), .display_name = @constCast("PDF"), .argument_values = @constCast(&[_][]u8{}) } };
+    try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, run, open_facts));
+}
+
+test "a lost turn is continued with MetaWork's account of it, in the approved words" {
+    var tools = [_]?task_state.ToolView{
+        recoveryTool("Read", .completed, false),
+        recoveryTool("Bash", .failed, true),
+        recoveryTool("Write", .running, false),
+    };
+    var changes = [_]?task_state.FileChangeView{ recoveryChange("src/a.zig"), recoveryChange("src/a.zig"), recoveryChange("README.md") };
+    var additional = [_]?task_state.AdditionalInput{
+        adoptedInput(2, 20, "and then stop", .adopted),
+        adoptedInput(1, 10, "do not commit, only check", .adopted),
+        adoptedInput(3, 30, "never reached the model", .unadopted),
+    };
+    var runs = [_]?task_state.RunRecord{endedRun(6, .excluded, .interrupted, .session_close, "commit the change")};
+    runs[0].?.tools = &tools;
+    runs[0].?.file_changes = &changes;
+    runs[0].?.additional_inputs = &additional;
+    var task = recoveryTask(&runs);
+    const run = &task.durable.runs[0].?;
+    try std.testing.expectEqual(RecoveryDecision{ .@"continue" = .note }, recoveryDecision(&task, run, open_facts));
+    var storage: [4096]u8 = undefined;
+    // Scenario: an inserted message the model took in, and a tool running
+    // when the process went.
+    try std.testing.expectEqualStrings(
+        "The previous turn ended before it finished because MetaWork lost the process that was running it, so the conversation history does not contain that turn. What MetaWork recorded about it:\n" ++
+            "- The user's request: commit the change\n" ++
+            "- Messages the user added during that turn, which it had taken in: do not commit, only check; and then stop\n" ++
+            "- Tools that ran: Read \u{2014} completed; Bash \u{2014} failed; Write \u{2014} result unknown\n" ++
+            "- Files changed in the workspace: src/a.zig, README.md\n" ++
+            "\nBefore continuing, check the current state of anything those tools may have changed. Do not repeat an action whose result is unknown until you have checked it. Then continue the user's request.",
+        try noteFor(&task, run, &storage),
+    );
+    // An inserted message whose fate is unknown may have changed what the
+    // user wants: no continuation, and the reason says why.
+    additional[2].?.state = .unknown;
+    try std.testing.expectEqual(RecoveryDecision{ .blocked = .insertion_unknown }, recoveryDecision(&task, run, open_facts));
+    additional[2].?.state = .pending;
+    try std.testing.expectEqual(RecoveryDecision{ .blocked = .insertion_unknown }, recoveryDecision(&task, run, open_facts));
+    additional[2].?.state = .unadopted;
+    // A request history keeps with a credential taken out, or one that
+    // holds the tag Core reserves, is never sent half-said.
+    runs[0].?.input = .{ .text = .{ .value = @constCast("use key ***"), .redacted = true } };
+    try std.testing.expectEqual(RecoveryDecision{ .blocked = .request_unavailable }, recoveryDecision(&task, run, open_facts));
+    runs[0].?.input = .{ .text = .{ .value = @constCast("<System-Reminder>x") } };
+    try std.testing.expectEqual(RecoveryDecision{ .blocked = .request_unavailable }, recoveryDecision(&task, run, open_facts));
+    runs[0].?.input = .{ .text = .{ .value = @constCast("commit the change") } };
+    // A record larger than the one block Core takes is refused whole.
+    const long = try std.testing.allocator.alloc(u8, agent.max_recovery_note_bytes);
+    defer std.testing.allocator.free(long);
+    @memset(long, 'a');
+    additional[0].?.text = long;
+    try std.testing.expectEqual(RecoveryDecision{ .blocked = .record_unavailable }, recoveryDecision(&task, run, open_facts));
+}
+
+test "after a restart a lost turn still names the tools that never reported" {
+    var unfinished = [_][]u8{@constCast("Bash")};
+    var runs = [_]?task_state.RunRecord{endedRun(6, .excluded, .interrupted, null, "deploy it")};
+    runs[0].?.unfinished_tools = &unfinished;
+    var task = recoveryTask(&runs);
+    var storage: [2048]u8 = undefined;
+    const note = try noteFor(&task, &task.durable.runs[0].?, &storage);
+    try std.testing.expect(std.mem.indexOf(u8, note, "- The user's request: deploy it\n- Tools that ran: Bash \u{2014} result unknown\n") != null);
+    // Nothing recorded is not said to have happened or not: those lines go.
+    runs[0].?.unfinished_tools = &.{};
+    const bare = try noteFor(&task, &task.durable.runs[0].?, &storage);
+    try std.testing.expect(std.mem.indexOf(u8, bare, "Tools that ran") == null);
+    try std.testing.expect(std.mem.indexOf(u8, bare, "Files changed") == null);
+    try std.testing.expect(std.mem.indexOf(u8, bare, "Messages the user added") == null);
+}
+
+test "a continuation lost in its own turn leads back to what the user asked for" {
+    var first_tools = [_]?task_state.ToolView{recoveryTool("Edit", .completed, false)};
+    var second_tools = [_]?task_state.ToolView{recoveryTool("Bash", .running, false)};
+    var additional = [_]?task_state.AdditionalInput{adoptedInput(1, 5, "use the staging branch", .adopted)};
+    var runs = [_]?task_state.RunRecord{
+        terminalRun(1, .covered),
+        endedRun(4, .excluded, .interrupted, .session_close, "release version 2"),
+        endedRun(7, .excluded, .interrupted, .session_close, "Continue"),
+    };
+    runs[1].?.tools = &first_tools;
+    runs[1].?.additional_inputs = &additional;
+    runs[2].?.tools = &second_tools;
+    runs[2].?.recovery_source_run_id = 4;
+    var task = recoveryTask(&runs);
+    const latest = &task.durable.runs[2].?;
+    try std.testing.expectEqual(RecoveryDecision{ .@"continue" = .note }, recoveryDecision(&task, latest, open_facts));
+    var storage: [2048]u8 = undefined;
+    const note = try noteFor(&task, latest, &storage);
+    try std.testing.expect(std.mem.indexOf(u8, note, "- The user's request: release version 2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, note, "taken in: use the staging branch\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, note, "- Tools that ran: Edit \u{2014} completed; Bash \u{2014} result unknown\n") != null);
+    // A source the Conversation still holds is where the chain stops: the
+    // model sees that turn itself, and the lost one asked to continue it.
+    runs[1].?.coverage = .covered;
+    const plain = try noteFor(&task, latest, &storage);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "- The user's request: Continue\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Edit") == null);
 }
 
 test "checkpoint matches covered frontier and permits only excluded Product tail" {

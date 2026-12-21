@@ -3055,7 +3055,7 @@ fn rideOutShortage(case: ShortageCase) !void {
     if (case.window_ms) |ms| try window.openFor(io, ms);
     // What crosses the link while it lasts: a Stop, both ways, and the
     // events and terminal it brings back.
-    try control.stopTask(first, &.{});
+    try control.stopTask(first);
     const third: ?u64 = if (case.third_task) try createRunningTask(&control, "third") else null;
 
     switch (case.exhausted) {
@@ -3101,10 +3101,10 @@ fn rideOutShortage(case: ShortageCase) !void {
             }
 
             // After it, the link answers as it always did.
-            try control.stopTask(second, &.{});
+            try control.stopTask(second);
             try std.testing.expect(try waitRunEnded(&control, &owner, second) != .interrupted);
             if (third) |id| {
-                try control.stopTask(id, &.{});
+                try control.stopTask(id);
                 try std.testing.expect(try waitRunEnded(&control, &owner, id) != .interrupted);
             }
             try std.testing.expectEqual(@as(?u32, process), owner.currentProcess());

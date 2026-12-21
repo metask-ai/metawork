@@ -150,8 +150,6 @@ export const enUS = {
   "run.guidance.revise_instruction":
     "Revise the instruction or narrow the request before continuing.",
   "run.guidance.wait": "Please try again later.",
-  "run.guidance.prepare_retry":
-    "Review the original instruction before sending again.",
   "run.guidance.review_changes":
     "Review any resulting changes before continuing.",
   "run.guidance.tool_loop":
@@ -1748,19 +1746,37 @@ export const enUS = {
   "run.process.tools_failed": "Tool calls could not be loaded.",
   "run.process.tools_retry": "Retry",
   "run.process.tools_more": "Show more calls ({count} remaining)",
-  "run.prepare_retry": "Copy to input box",
-  "run.retry_help":
-    "Copies this instruction to the Composer for review. Nothing is sent automatically.",
+  "run.continue": "Continue",
+  "run.continue_message": "Continue",
+  "run.continue_help": "Asks the model to carry on with this turn's request.",
+  "run.restart_execution": "Restart",
+  "run.restart_execution_help":
+    "Lets the execution process start again. The next message starts it; nothing continues on its own.",
+  "run.execution_loss.resource_exhaustion":
+    "The system ran out of memory, and the execution process exited",
+  "run.execution_loss.unexpected": "The execution process exited unexpectedly",
+  "run.stopped_tools_may_have_run":
+    "Stopping does not hold back tools of the same batch that had not started yet, so they may still have run. Check the tools and file changes above before continuing.",
+  "run.recovery_blocker.insertion_unknown":
+    "It is not known whether a message you added during this turn reached the model, so it cannot be continued automatically. Check, then send your request again.",
+  "run.recovery_blocker.request_unavailable":
+    "This turn's request cannot be passed on as written (part of it is hidden), so it cannot be continued automatically.",
+  "run.recovery_blocker.record_unavailable":
+    "The record of this turn is too long or holds content that cannot be sent, so it cannot be continued automatically.",
+  "input.resend": "Resend",
+  "input.delete": "Delete",
+  "queue.edit_requeued":
+    "The composer already had new content, so the message went back to the end of the queue.",
+  "queue.edit_requeued_without_files":
+    "The composer already had new content, so the message went back to the end of the queue without its files. Send them again if they are needed.",
+  "queue.edit_files_dropped":
+    "The composer already had new content, so the files of the message you took back could not be put back. Choose them again if they are needed.",
+  "execution.restart_shutting_down":
+    "MetaWork is quitting and cannot restart it.",
+  "mutation.reason.continue_unavailable": "This turn cannot be continued now.",
   "run.review_draft": "Review current draft",
-  "run.review_draft_help":
-    "Keeps your current draft unchanged and moves focus to the Composer.",
-  "run.retry_prepared":
-    "Instruction copied to the Composer. Review it before sending.",
-  "run.draft_preserved": "Your current Composer draft was kept unchanged.",
   "run.text_input_too_large":
     "Text exceeds the 256 KiB send limit. Your full draft is retained; shorten it or move the log to a text file (up to 100 MB).",
-  "run.retry_too_long":
-    "This instruction is too long for the Composer. Write a shorter follow-up instead.",
   "run.provider_failure.title": "Model service request failed",
   "run.provider_failure.no_response_impact":
     "No response was generated. You can try again later.",

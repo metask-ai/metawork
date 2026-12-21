@@ -763,6 +763,21 @@ pub const InputSubmission = struct {
     /// message waited: the message does not ask for that restore again
     /// (PA §4.6, no implicit retry). Runtime-only.
     restore_failed_revision: ?u64 = null,
+    /// A continuation the user asked for from an ended turn (#701): the Run
+    /// it continues, and whether that turn is still in the Conversation.
+    /// Its Run records the source. Runtime-only.
+    recovery: ?SubmittedRecovery = null,
+};
+
+/// Which continuation a recovery command asked for (#701). `plain` sends an
+/// ordinary message into a Conversation that still holds the ended turn;
+/// `note` starts a Run that also carries Product's account of a turn the
+/// Conversation no longer holds.
+pub const RecoveryKind = enum { plain, note };
+
+pub const SubmittedRecovery = struct {
+    source_run_id: u64,
+    kind: RecoveryKind,
 };
 
 /// Why an execution process that took a Run with it went, as the execution
@@ -941,6 +956,10 @@ pub const SendInputReason = enum {
     /// message did not start on its own; its text is kept for one explicit
     /// resend. Runtime-only.
     previous_run_ended,
+    /// The ended turn a recovery command named may not be continued now:
+    /// a later turn, queued work, or the facts changed since it was offered.
+    /// Runtime-only (#701).
+    continue_unavailable,
 };
 
 pub const SendInputResult = struct {

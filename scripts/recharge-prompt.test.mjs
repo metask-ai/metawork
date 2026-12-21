@@ -19,7 +19,6 @@ const ended = (id, feedback = {}, outcome = "failed") => ({
     feedback: {
       guidance: "recharge",
       reason: "metask_insufficient_balance",
-      offerInputPreparation: true,
       ...feedback,
     },
   },

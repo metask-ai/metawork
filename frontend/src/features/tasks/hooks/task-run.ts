@@ -46,6 +46,9 @@ type TaskRunHost = {
     | "process"
     | "retryInput"
     | "discardInputRetry"
+    | "deleteInput"
+    | "recover"
+    | "restartExecution"
     | "editInput"
     | "retrySessionClose"
     | "compact"
@@ -97,11 +100,6 @@ export type TaskRunInput = {
   /** Whether this generation has had its first snapshot. */
   snapshotLoaded: boolean;
   feedback: TaskRunFeedback;
-  /**
-   * An accepted edit drops the messages queued behind the turns it
-   * replaces; their text goes back to the Composer, which owns the draft.
-   */
-  onQueuedInputsReturned(taskId: string, texts: readonly string[]): void;
 };
 
 /**
@@ -285,32 +283,14 @@ export function useTaskRun(input: TaskRunInput) {
       if (current) await refreshSnapshot().catch(() => undefined);
     }
   }
-  // The messages the user had queued behind the turns an edit replaces never
-  // ran, and the Host drops them along with those turns. Their text comes back
-  // to the composer instead of disappearing: it is read before the command and
-  // applied only once the edit is accepted, so a rejected edit leaves the
-  // queue and the draft exactly as they were.
-  function queuedDraftText(taskId: string): readonly string[] {
-    const task = snapshot.tasks.find((candidate) => candidate.id === taskId);
-    return (task?.inputSubmissions ?? [])
-      .filter((record) => record.state === "waiting")
-      .map((record) =>
-        record.input.kind === "text" && !record.input.redacted
-          ? record.input.text
-          : "",
-      )
-      .filter((part) => part.trim().length !== 0);
-  }
   /**
    * Replaces one earlier message and reruns the conversation from it. The
    * text is that run's own recorded input as the user edited it; Product
    * knows which conversation position it belongs to, so nothing is sent from
    * here but the run it replaces.
    *
-   * Its answer is not ended by a new generation, unlike the commands above:
-   * the Host drops the queued messages as it accepts the edit, so an
-   * acceptance that arrives after a reconnection still gives their text back
-   * to the draft, or the person loses what they wrote (plan §10.19.3).
+   * The messages queued behind it stay in the conversation as stopped,
+   * each with its own resend; the draft is never touched (#701).
    */
   async function editRunInput(taskId: string, runId: string, text: string) {
     const key = `input-edit:${taskId}:${runId}`;
@@ -319,14 +299,11 @@ export function useTaskRun(input: TaskRunInput) {
     const audience = { scope: "task" as const, taskId };
     const token = feedback.begin(key, audience);
     const operationId = newOperationId();
-    const queued = queuedDraftText(taskId);
     try {
       const result = await client.tasks.editInput(operationId, taskId, runId, {
         kind: "text",
         text,
       });
-      if (result.outcome === "accepted")
-        input.onQueuedInputsReturned(taskId, queued);
       feedback.settle(
         token,
         result.outcome === "accepted"
@@ -340,6 +317,109 @@ export function useTaskRun(input: TaskRunInput) {
     } finally {
       inputRetryActions.delete(key);
       await refreshSnapshot().catch(() => undefined);
+    }
+  }
+  /**
+   * Continues an ended turn (#701). `text` is the message the user sees, in
+   * the interface language. The Host decides again whether the turn may be
+   * continued and how; a repeated click, a lost answer or a reconnection is
+   * answered with the one continuation it already started, whatever the
+   * operation id.
+   */
+  async function continueRun(taskId: string, runId: string, text: string) {
+    const key = `recover:${taskId}:${runId}`;
+    if (bridgeUnavailable || inputRetryActions.has(key)) return;
+    inputRetryActions.add(key);
+    const audience = { scope: "task" as const, taskId };
+    const token = feedback.begin(key, audience);
+    const operationId = newOperationId();
+    let current = true;
+    try {
+      const outcome = await request.run(() =>
+        client.tasks.recover(operationId, taskId, runId, text),
+      );
+      if (outcome.kind === "stale") {
+        current = false;
+        return;
+      }
+      if (outcome.kind === "settled") {
+        feedback.settle(
+          token,
+          outcome.value.outcome === "accepted"
+            ? null
+            : attentionStatus(
+                mutationReasonMessageId(outcome.value.reason),
+                audience,
+              ),
+        );
+        return;
+      }
+      feedback.settle(
+        token,
+        outcome.kind === "failed"
+          ? attentionStatus("feedback.unconfirmed", audience)
+          : null,
+      );
+    } finally {
+      inputRetryActions.delete(key);
+      if (current) await refreshSnapshot().catch(() => undefined);
+    }
+  }
+  /** Deletes a message the user stopped before it started (#701). */
+  async function deleteStoppedInput(taskId: string, operationId: string) {
+    const key = `input-delete:${taskId}:${operationId}`;
+    if (bridgeUnavailable || inputRetryActions.has(key)) return;
+    inputRetryActions.add(key);
+    const audience = { scope: "task" as const, taskId };
+    const token = feedback.begin(key, audience);
+    let current = true;
+    try {
+      const outcome = await request.run(() =>
+        client.tasks.deleteInput(taskId, operationId),
+      );
+      if (outcome.kind === "stale") {
+        current = false;
+        return;
+      }
+      feedback.settle(
+        token,
+        outcome.kind === "failed"
+          ? attentionStatus("feedback.unconfirmed", audience)
+          : null,
+      );
+    } finally {
+      inputRetryActions.delete(key);
+      if (current) await refreshSnapshot().catch(() => undefined);
+    }
+  }
+  /**
+   * Lets the execution process start again after its losses paused it. It
+   * continues no Task: the next message starts the process.
+   */
+  async function restartExecution(taskId: string) {
+    const key = "execution-restart";
+    if (bridgeUnavailable || inputRetryActions.has(key)) return;
+    inputRetryActions.add(key);
+    const audience = { scope: "task" as const, taskId };
+    const token = feedback.begin(key, audience);
+    let current = true;
+    try {
+      const outcome = await request.run(() => client.tasks.restartExecution());
+      if (outcome.kind === "stale") {
+        current = false;
+        return;
+      }
+      feedback.settle(
+        token,
+        outcome.kind === "failed"
+          ? attentionStatus("feedback.unconfirmed", audience)
+          : outcome.kind === "settled" && outcome.value === "shutting_down"
+            ? attentionStatus("execution.restart_shutting_down", audience)
+            : null,
+      );
+    } finally {
+      inputRetryActions.delete(key);
+      if (current) await refreshSnapshot().catch(() => undefined);
     }
   }
   async function retryFailedSessionClose(taskId: string, bindingEpoch: string) {
@@ -546,6 +626,11 @@ export function useTaskRun(input: TaskRunInput) {
     discardInputRetry: (taskId: string, operationId: string) =>
       void actOnFailedInput(taskId, operationId, true),
     editInput: editRunInput,
+    continueRun: (taskId: string, runId: string, text: string) =>
+      void continueRun(taskId, runId, text),
+    deleteInput: (taskId: string, operationId: string) =>
+      void deleteStoppedInput(taskId, operationId),
+    restartExecution: (taskId: string) => void restartExecution(taskId),
     retrySessionClose: (taskId: string, bindingEpoch: string) =>
       void retryFailedSessionClose(taskId, bindingEpoch),
     observeSnapshot,

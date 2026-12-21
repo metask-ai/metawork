@@ -363,9 +363,6 @@ function AppContent() {
     activeTaskId: appState.activeTaskId,
     snapshotLoaded,
     feedback: feedbackWriter,
-    // The Composer's own, below; called only once this render is done.
-    onQueuedInputsReturned: (taskId, texts) =>
-      restoreQueuedDraftText(taskId, texts),
   });
   const selectedTaskSummary = snapshot.taskIndex.find(
     (task) => task.id === appState.activeTaskId,
@@ -545,10 +542,8 @@ function AppContent() {
     pruneDrafts,
     currentComposerDraft,
     newTaskModelState,
-    restoreQueuedDraftText,
     fileReferenceAllowed,
     prepareFileReferenceRef,
-    prepareRetry,
     composerLocked,
     applyStarterPrompt,
     startWithSkill,
@@ -932,7 +927,12 @@ function AppContent() {
         key={entry.operationId}
         entry={entry}
         tasks={snapshot.taskIndex}
-        onReuse={() => composerState.submission.reuse(entry)}
+        onResend={
+          composerState.submission.canResend(entry)
+            ? () => void composerState.submission.resend(entry)
+            : undefined
+        }
+        onDelete={() => composerState.submission.remove(entry)}
       />
     ),
   }));
@@ -1558,13 +1558,8 @@ function AppContent() {
                 webLink={markdownWebLink}
                 snapshotReceivedAt={appState.snapshotReceivedAt}
                 requestingStop={composerState.submission.requestingStop}
-                composerHasDraft={composerDraftHasContent(composerDraft)}
-                retryAvailable={
-                  taskDraftAction.allowed && taskDraftAction.prepareRunInput
-                }
                 onShowOutputs={taskPanel.showOutputs}
                 onInspectDraft={() => composer.current?.focus()}
-                onPrepareRetry={prepareRetry}
                 recharge={{
                   available: snapshot.account.state === "authenticated",
                   busy: accountBusy,
