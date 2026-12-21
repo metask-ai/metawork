@@ -206,6 +206,10 @@ fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
     }) catch return .resource_unavailable;
     inbound.shortage = &self.shortage;
     const ended = inbound.run();
+    // Room to reassemble a message, refused past the shortage's allowance:
+    // this side cannot carry on, and ends as every other site whose
+    // allowance is spent ends, telling the UI half why on the way out.
+    if (ended == .out_of_memory) self.fail(.resource_unavailable);
 
     // The link is over. From here every path ends the process, and the
     // watchdog is what bounds the one that does not end by itself. Nothing
@@ -217,7 +221,7 @@ fn serve(context: ?*anyopaque, link: execution_mode.Link) Exit {
     return switch (ended) {
         .peer_closed, .consumer_stopped => if (self.violated.load(.acquire)) .protocol_violation else .link_closed,
         .read_failed => .transport_failed,
-        .out_of_memory => .resource_unavailable,
+        .out_of_memory => unreachable, // Ended above.
         .violation => .protocol_violation,
     };
 }

@@ -3111,10 +3111,12 @@ fn rideOutShortage(case: ShortageCase) !void {
             window.finish();
             const observed = recorded.snapshot();
             try std.testing.expectEqual(@as(usize, 1), observed.losses);
-            const Loss = struct { reason: []const u8 };
+            const Loss = struct { reason: []const u8, self_reported: bool };
             const loss = try std.json.parseFromSlice(Loss, allocator, observed.loss.json(), .{ .ignore_unknown_fields = true });
             defer loss.deinit();
             try std.testing.expectEqualStrings("link_closed", loss.value.reason);
+            // It said why on its way out.
+            try std.testing.expect(loss.value.self_reported);
             const fields = try waitExecutionRecord(logs.dir, pid, "execution.shortage_ended");
             defer allocator.free(fields);
             const summary = try parseSummary(fields);
@@ -3163,6 +3165,124 @@ test "a shortage in both processes at once is waited out on each side, inside th
 
 test "an execution process still short when its allowance is spent ends as before, after logging the shortage" {
     try rideOutShortage(.{ .execution_ms = 2_500, .exhausted = .execution });
+}
+
+/// A restore's checkpoint, read whole on the caller's thread and sent as
+/// one request.
+const LargeSource = struct {
+    bytes: []const u8,
+    offset: usize = 0,
+
+    fn read(context: ?*anyopaque, output: []u8) agent.CheckpointSourceReadResult {
+        const self: *LargeSource = @ptrCast(@alignCast(context.?));
+        const count = @min(output.len, self.bytes.len - self.offset);
+        if (count == 0) return .eof;
+        @memcpy(output[0..count], self.bytes[self.offset..][0..count]);
+        self.offset += count;
+        return .{ .bytes = count };
+    }
+};
+
+test "an execution process that cannot make room to read past its allowance says so as it ends" {
+    // The reader's reassembly buffer starts at 64 KiB. A request larger than
+    // that arriving in a shortage longer than the allowance leaves the reader
+    // refused room to the end, which ends the process; on its way out it
+    // reports the resource failure, as every other spent allowance does.
+    const logging = @import("app_logging");
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var logs = std.testing.tmpDir(.{});
+    defer logs.cleanup();
+    const directory = try logs.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(directory);
+    const trigger = try std.fs.path.join(allocator, &.{ directory, "starve-now" });
+    defer allocator.free(trigger);
+    const starve_argument = try std.fmt.allocPrint(allocator, "--starve-on={s}:{d}", .{ trigger, 4_000 });
+    defer allocator.free(starve_argument);
+
+    var wake: Wake = .{};
+    var machine: FakeMachine = .{};
+    machine.available_bytes.store(FakeMachine.exhausted, .release);
+    var recorded: ShortageLog = .{};
+    var reports: EventRecorder = .{ .event = .@"execution.resource_failure_reported" };
+    var owner: execution_client.Owner = undefined;
+    try owner.init(io, allocator, .{
+        .identity = matching_identity,
+        .message_limits = fixture_message_limits,
+        .queue_limits = .{},
+        .spawn = .{ .explicit = &.{ fixture, "--with-runtime", starve_argument } },
+        .wake = wake.notifier(),
+        .logging = .{ .directory = directory, .session = logging.newSession(io) },
+        .headroom = machine.source(),
+    });
+    const Both = struct {
+        shortage: *ShortageLog,
+        reports: *EventRecorder,
+        fn collect(context: *anyopaque, level: log.Level, event: log.Event, fields: *const log.Fields) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            ShortageLog.collect(self.shortage, level, event, fields);
+            EventRecorder.collect(self.reports, level, event, fields);
+        }
+    };
+    var both: Both = .{ .shortage = &recorded, .reports = &reports };
+    owner.options.log_sink = log.testing.sink(&both, Both.collect);
+    defer owner.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const port = owner.runtimePort();
+
+    // A process up and answering, before the shortage.
+    const route = try port.createSessionRoute(plainSessionOptions(root));
+    const pid = recorded.snapshot().pid;
+    try std.testing.expect(pid != 0);
+
+    const file = try logs.dir.createFile(io, "starve-now", .{});
+    file.close(io);
+    try std.Io.sleep(io, .fromMilliseconds(100), .awake);
+    try logs.dir.deleteFile(io, "starve-now");
+
+    const bytes = try allocator.alloc(u8, 256 * 1024);
+    defer allocator.free(bytes);
+    @memset(bytes, 'c');
+    var source: LargeSource = .{ .bytes = bytes };
+    if (port.restoreSessionRoute(.{
+        .session = plainSessionOptions(root),
+        .checkpoint_limits = .{
+            .hard_bytes = 1024 * 1024,
+            .max_section_bytes = 1024 * 1024,
+            .max_string_bytes = 1024 * 1024,
+            .max_messages = 16,
+            .max_blocks_per_message = 16,
+            .chunk_bytes = 64 * 1024,
+        },
+        .source = .{ .context = &source, .read_fn = LargeSource.read },
+        .expectation = .{ .logical_session_id = "starved", .checkpoint_generation = 1, .last_run_id = 0, .last_compact_id = 0, .model = "fixture-model" },
+    })) |_| return error.ProcessServed else |_| {}
+    const range = try waitForLoss(&owner);
+
+    // It was the reader that ran out of allowance...
+    const fields = try waitExecutionRecord(logs.dir, pid, "execution.shortage_ended");
+    defer allocator.free(fields);
+    const summary = try parseSummary(fields);
+    defer summary.deinit();
+    try std.testing.expectEqualStrings("exhausted", summary.value.outcome);
+    try std.testing.expect((summary.value.read_buffer orelse 0) >= 1);
+    const exiting = try waitExecutionRecord(logs.dir, pid, "execution.exiting");
+    defer allocator.free(exiting);
+    try std.testing.expect(std.mem.indexOf(u8, exiting, "\"reason\":\"resource_unavailable\"") != null);
+    // ...and the report reached this half before the link closed.
+    try std.testing.expectEqual(@as(usize, 1), reports.snapshot().count);
+    const Loss = struct { reason: []const u8, self_reported: bool };
+    const loss = try std.json.parseFromSlice(Loss, allocator, recorded.snapshot().loss.json(), .{ .ignore_unknown_fields = true });
+    defer loss.deinit();
+    try std.testing.expectEqualStrings("link_closed", loss.value.reason);
+    try std.testing.expect(loss.value.self_reported);
+    try std.testing.expectEqual(.resource_exhaustion, range.cause);
+
+    try std.testing.expect(route.session.closeOutcome(.session_close) == .closed);
+    try port.releaseClosedSession(route.session);
 }
 
 test "a window still short when its allowance is spent gives the process up as before, after logging the shortage" {
