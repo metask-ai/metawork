@@ -5242,6 +5242,20 @@ test("Enter queues during an active run with a Ctrl+Enter hint, and Ctrl+Enter /
   assert.equal(insertButtons[1].title, "Insert now (Ctrl+Enter)");
   assert.equal(insertButtons[2].title, "Insert now");
 
+  // Typing a draft hides the queue shortcut hint and reverts the button title; clearing restores both.
+  fireEvent.change(fixture.textarea, { target: { value: "typing draft" } });
+  assert.equal(screen.queryByText("Queued · Ctrl+Enter to insert now"), null);
+  assert.equal(
+    screen.getAllByRole("button", { name: "Insert now" })[1].title,
+    "Insert now",
+  );
+  fireEvent.change(fixture.textarea, { target: { value: "" } });
+  assert.ok(screen.getByText("Queued · Ctrl+Enter to insert now"));
+  assert.equal(
+    screen.getAllByRole("button", { name: "Insert now" })[1].title,
+    "Insert now (Ctrl+Enter)",
+  );
+
   const inserts = [];
   ctx.mock.method(
     TaskRequests.prototype,
@@ -5252,8 +5266,15 @@ test("Enter queues during an active run with a Ctrl+Enter hint, and Ctrl+Enter /
     },
   );
 
-  // Windows/Linux: Ctrl+Enter with an empty draft inserts the first insertable queued message.
+  // Focusing a queue row action button does NOT intercept Ctrl+Enter to insert row 1.
   await withNavigatorPlatform("Win32", async () => {
+    const deleteButtons = screen.getAllByRole("button", { name: "Delete" });
+    await act(async () => {
+      fireEvent.keyDown(deleteButtons[3], { key: "Enter", ctrlKey: true });
+    });
+    assert.equal(inserts.length, 0);
+
+    // Windows/Linux: Ctrl+Enter with an empty draft inserts the first insertable queued message.
     await act(async () => {
       fireEvent.keyDown(fixture.textarea, { key: "Enter", ctrlKey: true });
     });
@@ -5311,6 +5332,61 @@ test("Enter queues during an active run with a Ctrl+Enter hint, and Ctrl+Enter /
   });
 
   assert.equal(fixture.inputs.length, 1);
+});
+
+test("Queue shortcut hint hides and Ctrl+Enter does not insert when the composer is disabled", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { active: true });
+  await fixture.settle({ accepted: true });
+  fixture.task.inputSubmissions = [
+    {
+      submission: {
+        operationId: "queued-while-closing",
+        receivedAtUnixMs: "1792390000000",
+        presentationOrder: null,
+        anchorRunId: fixture.task.runs[0].id,
+        afterOutputCount: 0,
+      },
+      input: { kind: "text", text: "waiting item", redacted: false },
+      state: "waiting",
+      reason: null,
+      queue: { phase: "queued", insertBlocker: null, insertNotice: null },
+    },
+  ];
+  await fixture.publish();
+  await screen.findByText("waiting item");
+  assert.ok(screen.getByText("Queued · Ctrl+Enter to insert now"));
+
+  const inserts = [];
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "insertInput",
+    async (taskId, opId) => {
+      inserts.push([taskId, opId]);
+      return { taskId, operationId: opId, accepted: true, reason: null };
+    },
+  );
+
+  // Closing the task disables the composer, hiding the shortcut hint and blocking Ctrl+Enter.
+  fixture.task.lifecycle = "closing";
+  await fixture.publish();
+  await waitFor(() =>
+    assert.equal(
+      Boolean(screen.queryByText("Queued · Ctrl+Enter to insert now")),
+      false,
+    ),
+  );
+  assert.equal(
+    screen.getByRole("button", { name: "Insert now" }).title,
+    "Insert now",
+  );
+  await act(async () => {
+    fireEvent.keyDown(fixture.textarea, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(document.querySelector(".composer-bar"), {
+      key: "Enter",
+      ctrlKey: true,
+    });
+  });
+  assert.equal(inserts.length, 0);
 });
 
 test("Ctrl+Enter with draft content submits the draft to current_run without inserting queued messages", async (ctx) => {

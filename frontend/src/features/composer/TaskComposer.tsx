@@ -210,6 +210,8 @@ export function TaskComposer({
   const queued =
     activeTask && !newTaskDraftActive ? queuedMessages(activeTask) : [];
   const nextInsertableQueued = firstInsertableQueuedMessage(queued);
+  const queueShortcutEnabled =
+    !composerLocked && !(appMutationDisabled || workspaceChoosing);
   return (
     <>
       {activeTask?.sessionCloseRetryAvailable && (
@@ -506,6 +508,7 @@ export function TaskComposer({
               sending={submission.queued}
               draft={currentComposerDraft}
               draftOf={queuedMessageDraft}
+              shortcutEnabled={queueShortcutEnabled}
               onAction={(message, action) =>
                 void queueAction(activeTask.id, message, action)
               }
@@ -547,10 +550,8 @@ export function TaskComposer({
         onSubmit={(delivery) => void submitRun(delivery)}
         onInsertQueued={
           activeTask && nextInsertableQueued
-            ? () => {
-                void queueAction(activeTask.id, nextInsertableQueued, "insert");
-                return true;
-              }
+            ? () =>
+                void queueAction(activeTask.id, nextInsertableQueued, "insert")
             : undefined
         }
         onStop={() => void submission.cancelRun()}

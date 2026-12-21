@@ -277,7 +277,7 @@ export function ComposerFooter({
   ) => void;
   onSubmit: (delivery: InputDelivery) => void;
   /** Inserts the first insertable queued message when the draft is empty. */
-  onInsertQueued?: () => boolean;
+  onInsertQueued?: () => void;
   /** The Task's queue, shown right above the composer. */
   queue?: ReactNode;
   /** A Run is running: Enter queues the message for the next one. */
@@ -430,7 +430,6 @@ export function ComposerFooter({
 
   const keyboard = useComposerKeyboard({
     draftScope,
-    hasDraft,
     sendEnabled,
     stopAction,
     stopDisabled,
@@ -446,7 +445,9 @@ export function ComposerFooter({
     },
     onSubmit: submitPrimary,
     onInsertQueued:
-      !composeDisabled && !actionDisabled ? onInsertQueued : undefined,
+      !hasDraft && !composeDisabled && !actionDisabled
+        ? onInsertQueued
+        : undefined,
     onNavigateHistory: navigateInputHistory,
     onRemoveSkill: selectedSkill && !composeDisabled ? removeSkill : undefined,
   });

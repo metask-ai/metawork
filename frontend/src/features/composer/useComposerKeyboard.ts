@@ -39,7 +39,6 @@ export function submitDelivery(
 
 export function useComposerKeyboard({
   draftScope,
-  hasDraft = false,
   sendEnabled,
   stopAction,
   stopDisabled,
@@ -51,7 +50,6 @@ export function useComposerKeyboard({
   onRemoveSkill,
 }: {
   draftScope: string;
-  hasDraft?: boolean;
   sendEnabled: boolean;
   stopAction: "run" | "compact" | null;
   stopDisabled: boolean;
@@ -63,7 +61,8 @@ export function useComposerKeyboard({
     dismiss: () => void;
   };
   onSubmit: (delivery: InputDelivery) => void;
-  onInsertQueued?: () => boolean;
+  /** Defined only when pressing Ctrl+Enter / macOS Cmd+Enter should insert the first queued message. */
+  onInsertQueued?: () => void;
   onStop: () => void;
   onNavigateHistory: (direction: 1 | -1) => boolean;
   onRemoveSkill?: () => void;
@@ -166,7 +165,7 @@ export function useComposerKeyboard({
     const delivery = submitDelivery(event);
     if (delivery) {
       event.preventDefault();
-      if (delivery === "current_run" && !hasDraft && onInsertQueued) {
+      if (delivery === "current_run" && onInsertQueued) {
         if (!event.repeat) onInsertQueued();
         return;
       }
@@ -183,23 +182,21 @@ export function useComposerKeyboard({
     },
     onKeyDown(event: KeyboardEvent<HTMLElement>) {
       if (event.defaultPrevented || inputMethodKey(event)) return;
+      const target = event.target as Element;
       // Nested controls keep their own shortcut semantics, including portals.
       if (
-        (event.target as Element).closest(
+        target.closest(
           '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]',
         )
       )
         return;
       if (
-        !hasDraft &&
         onInsertQueued &&
-        submitDelivery(event) === "current_run"
+        submitDelivery(event) === "current_run" &&
+        !target.closest(".composer-queue-actions")
       ) {
-        if (event.repeat) {
-          event.preventDefault();
-          return;
-        }
-        if (onInsertQueued()) event.preventDefault();
+        event.preventDefault();
+        if (!event.repeat) onInsertQueued();
         return;
       }
       if (event.key !== "Escape" || !bareKey(event) || !canStop) return;
