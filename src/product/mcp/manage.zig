@@ -45,8 +45,9 @@ pub const Class = enum {
     settled,
     /// An installation of it is under way.
     installing,
-    /// Its installation failed, was cancelled or found no tools: an add of
-    /// its name with the same transport repairs it.
+    /// Its installation failed, was cancelled or found no tools, and the
+    /// user has not since enabled it with tools: an add of its name with
+    /// the same transport repairs it.
     repairable,
 };
 
