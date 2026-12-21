@@ -711,6 +711,9 @@ pub const FakeCore = struct {
     /// latest of them.
     decoded_permission_answers: usize = 0,
     ui_unavailable_callbacks: usize = 0,
+    /// Callbacks that returned `UI_CANCELLED`: a stop or a close ended the
+    /// wait before anyone answered.
+    ui_cancelled_callbacks: usize = 0,
     ui_fatal_callbacks: usize = 0,
     permission_response_valid: bool = false,
     callback_signal: ?*CallbackSignal = null,
@@ -2883,6 +2886,8 @@ pub fn sessionRunInput(
                 fake_core.permission_callback_count += 1;
             if (callback_status == wire.UI_UNAVAILABLE)
                 fake_core.ui_unavailable_callbacks += 1;
+            if (callback_status == wire.UI_CANCELLED)
+                fake_core.ui_cancelled_callbacks += 1;
             if (callback_status == wire.UI_FATAL)
                 fake_core.ui_fatal_callbacks += 1;
             fake_core.unlock();

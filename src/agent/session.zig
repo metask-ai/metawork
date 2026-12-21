@@ -2066,7 +2066,8 @@ pub const Session = struct {
     /// no way to ask: the callback returns `UI_UNAVAILABLE`, AgentCore denies
     /// the step with its own "nobody could be asked" text, and the Run goes
     /// on. Nothing is encoded and no termination is requested. The caller
-    /// (Product) decides when nobody is going to answer.
+    /// (Product) decides when nobody is going to answer. A stop or a close
+    /// ends a wait as `UI_CANCELLED` instead (`handleUiRequest`).
     pub fn releaseUiUnanswered(self: *Session, run_id: u64, request_id: u64) Error!void {
         self.lock();
         defer self.unlock();
@@ -4932,13 +4933,35 @@ pub const Session = struct {
         // respond paths). The Agent never expires a human decision on its
         // own; only Product, which knows whether anyone is there, releases
         // one unanswered (`releaseUiUnanswered`).
+        //
+        // What ended the wait decides the status:
+        // - an answer (`respondPermission`): `UI_ANSWERED`;
+        // - `releaseUiUnanswered`, Product's judgement that nobody will
+        //   answer: `UI_UNAVAILABLE`, AgentCore's "no way to ask" denial;
+        // - a termination of this Run (`requestTermination`,
+        //   `requestControlledTermination`) or a close (`close`, which
+        //   Runtime shutdown also reaches): `UI_CANCELLED`. The Run's
+        //   termination or the close cut the wait short: the request got
+        //   no answer, but that is neither a refusal nor a lack of anyone
+        //   to ask, so the "no way to ask" denial does not fit. AgentCore's
+        //   interrupt-or-close text says just that; it does not say that
+        //   anyone saw the request, which an automatic review may not have
+        //   shown yet. A termination for a Host failure cuts the wait short
+        //   the same way, and the terminal result carries that failure. An
+        //   answer racing the abort is dropped, as before;
+        // - a broken Core identity (`failCoreIdentityLocked`,
+        //   `failUiRequestIdentityContract`) or a failed notification of
+        //   the request: `UI_FATAL`, whatever else happened.
+        // Only permission requests wait here (`capabilities.allowsUiRequest`).
+        // A question would map the same way: AgentCore ends a cancelled one
+        // as `InputAborted` and an unavailable one as `NotATty`.
         self.lock();
         while (self.ui_active and self.state == .waiting_ui)
             self.wait();
         if (self.state == .waiting_ui) self.state = .running;
         const identity_healthy = self.coreIdentityHealthyLocked();
-        const answered = self.ui_answered and identity_healthy and
-            self.termination_signal == null and self.state != .closing;
+        const cancelled = self.termination_signal != null or self.state == .closing;
+        const answered = self.ui_answered and identity_healthy and !cancelled;
         const response = self.ui_response_json;
         self.ui_response_json = null;
         const request_copy = self.ui_request_json.?;
@@ -4964,10 +4987,8 @@ pub const Session = struct {
             return wire.UI_ANSWERED;
         }
         if (response) |bytes| self.agent_runtime.allocator.free(bytes);
-        return if (notification_failed or !identity_healthy)
-            wire.UI_FATAL
-        else
-            wire.UI_UNAVAILABLE;
+        if (notification_failed or !identity_healthy) return wire.UI_FATAL;
+        return if (cancelled) wire.UI_CANCELLED else wire.UI_UNAVAILABLE;
     }
 
     pub fn releaseUiResponse(context: ?*anyopaque, out: ?*wire.OwnedBytesV1) callconv(.c) void {
