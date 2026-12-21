@@ -1520,6 +1520,7 @@ export const zhCN: Record<MessageId, string> = {
   "media.reason.quota_exhausted": "授权额度已用完",
   "media.reason.content_rejected": "内容不符合服务商要求",
   "media.reason.timeout": "生成超时",
+  "media.reason.previous_outcome_unknown": "上一个视频结果未知，未重复提交",
   "process.deliver_file.running": "正在交付",
   "process.deliver_file.completed": "已交付",
   "process.deliver_file.failed": "交付失败",

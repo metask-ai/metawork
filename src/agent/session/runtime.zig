@@ -232,6 +232,8 @@ pub const Runtime = struct {
     delivery_results_outstanding: std.atomic.Value(usize) = .init(0),
     mcp_results_outstanding: std.atomic.Value(usize) = .init(0),
     video_results_outstanding: std.atomic.Value(usize) = .init(0),
+    /// ViewImage working memory, held by calls first come first served.
+    vision_budget: image.Budget = .{ .limit = 0 },
     io: std.Io,
     allocator: std.mem.Allocator,
     api: sdk.Api,
@@ -312,7 +314,8 @@ pub const Runtime = struct {
             limits.event_bytes == 0 or limits.per_session_event_capacity == 0 or
             limits.per_session_event_bytes == 0 or limits.max_event_bytes == 0 or
             limits.max_ui_request_bytes == 0 or
-            limits.max_ui_response_bytes == 0 or limits.max_terminal_diagnostic_bytes == 0)
+            limits.max_ui_response_bytes == 0 or limits.max_terminal_diagnostic_bytes == 0 or
+            limits.vision_memory_bytes < root.view_image.read_bytes + root.view_image.call_bytes)
             return error.InvalidLimits;
         if (image_test) |options| if (!options.limits.validate()) return error.InvalidLimits;
         const mcp_owner_id = try allocateMcpOwnerId();
@@ -459,6 +462,7 @@ pub const Runtime = struct {
             .permission_rules = permission_rules,
             .image_test = image_test,
             .image_budget = .{ .limit = if (image_test) |options| options.limits.memory_bytes else image.production_limits.memory_bytes },
+            .vision_budget = .{ .limit = limits.vision_memory_bytes },
             .io = io,
             .allocator = allocator,
             .api = api,
@@ -1803,6 +1807,7 @@ pub const Runtime = struct {
         std.debug.assert(self.delivery_results_outstanding.load(.acquire) == 0);
         std.debug.assert(self.mcp_results_outstanding.load(.acquire) == 0);
         std.debug.assert(self.video_results_outstanding.load(.acquire) == 0);
+        std.debug.assert(self.vision_budget.used.load(.acquire) == 0);
         self.events.deinit();
         self.mcp_servers.deinit();
         for (self.retired_mcp_servers.items) |*servers| servers.deinit();

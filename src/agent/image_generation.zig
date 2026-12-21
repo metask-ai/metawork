@@ -3,7 +3,6 @@ const std = @import("std");
 const image_metadata = @import("metawork_image_metadata");
 const http = @import("agent_http_transport");
 
-pub const max_active_calls = 4;
 // At most six JSON bytes per path byte, plus fixed fields and a usize decimal.
 pub const min_result_bytes = Receipt.max_path_bytes * 6 + 128;
 pub const ResultHeader = struct { allocation_len: usize };
@@ -13,24 +12,39 @@ pub const Limits = struct {
     image_bytes: usize = 64 * 1024,
     result_bytes: usize = min_result_bytes,
     memory_bytes: usize = 4 * 1024 * 1024,
-    sends_per_run: usize = 4,
+    /// From when the call has its memory, not while it waits for it.
     timeout_ms: u32 = 10_000,
+    /// The first wait before sending again after the gateway refused a
+    /// request for concurrency; the waits double up to ten times this.
+    retry_delay_ms: u32 = 1_000,
 
     pub fn validate(self: Limits) bool {
         return self.prompt_bytes > 0 and self.prompt_bytes <= production_limits.prompt_bytes and
             self.response_bytes > 0 and self.response_bytes <= production_limits.response_bytes and
             self.image_bytes > 0 and self.image_bytes <= production_limits.image_bytes and self.image_bytes <= self.response_bytes and
             self.result_bytes >= min_result_bytes and self.result_bytes <= 4096 and
-            self.sends_per_run > 0 and self.sends_per_run <= production_limits.sends_per_run and
             self.timeout_ms > 0 and self.timeout_ms <= production_limits.timeout_ms and
+            self.retry_delay_ms > 0 and self.retry_delay_ms <= production_limits.retry_delay_ms and
             self.memory_bytes <= production_limits.memory_bytes and self.memory_bytes >= self.workingBytes();
     }
 
     pub fn workingBytes(self: Limits) usize {
-        // Request, response/JSON scratch, image, and the result allocated before effects.
-        return self.prompt_bytes * 7 + 8192 + self.response_bytes * 5 + self.image_bytes + self.result_bytes + @sizeOf(ResultHeader);
+        // Request, response, image, and the result allocated before effects.
+        // The response is decoded in place: no scratch beside it.
+        return self.prompt_bytes * 7 + 8192 + self.response_bytes + self.image_bytes + self.result_bytes + @sizeOf(ResultHeader);
+    }
+
+    pub fn retryDelayNs(self: Limits, refusals: u32) i96 {
+        return concurrencyRetryDelayNs(self.retry_delay_ms, refusals);
     }
 };
+
+/// The wait before sending again after `refusals` concurrency refusals:
+/// 1, 2, 4 and 8 times the first delay, then ten times it each.
+pub fn concurrencyRetryDelayNs(first_ms: u32, refusals: u32) i96 {
+    const factor: u32 = @min(10, @as(u32, 1) << @intCast(@min(refusals, 4)));
+    return @as(i96, first_ms) * factor * std.time.ns_per_ms;
+}
 
 pub const production_limits: Limits = .{
     .response_bytes = 16 * 1024 * 1024,
@@ -50,6 +64,68 @@ pub const Failure = enum {
     invalid_response,
     unsupported_output,
 };
+
+/// Why a generation failed, beside its status, when the model and the user
+/// can act on it. Every other failure names none.
+pub const Reason = enum {
+    insufficient_balance,
+    quota_exhausted,
+    content_rejected,
+    /// The call ran out of time, or it is unknown what became of a request
+    /// already sent. Never for a call the Run stopped.
+    timeout,
+    /// GenerateVideo did not submit: an earlier call of the Run submitted a
+    /// job whose outcome is unknown, which may still be charged.
+    previous_outcome_unknown,
+};
+
+/// The gateway's error codes this codec acts on, from the error body
+/// `{"error":{"type":…,"code":…,"message":…}}`.
+const GatewayCode = enum {
+    /// 429: the key's concurrent requests are at their limit. The gateway
+    /// refused the request before any provider saw it.
+    concurrency_limited,
+    /// 402: the account's balance and plans are spent.
+    insufficient_balance,
+    /// 402: the key's own quota is spent.
+    key_quota_exhausted,
+    /// 400: the provider's content moderation refused the prompt or the
+    /// picture; Metask's data plane answers every such refusal with it.
+    content_policy_violation,
+};
+
+/// Error bodies are short; anything longer is not the gateway's.
+const max_error_body_bytes = 16 * 1024;
+
+fn gatewayCode(body: []const u8) ?GatewayCode {
+    if (body.len > max_error_body_bytes) return null;
+    var storage: [1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const Body = struct { @"error": struct { code: ?[]const u8 = null } };
+    const parsed = std.json.parseFromSliceLeaky(Body, fixed.allocator(), body, .{ .ignore_unknown_fields = true }) catch return null;
+    return std.meta.stringToEnum(GatewayCode, parsed.@"error".code orelse return null);
+}
+
+/// What a refusal says the user can act on: the balance or the key's quota
+/// is spent, or moderation refused the content.
+pub fn rejectionReason(status: u16, body: []const u8) ?Reason {
+    const code = gatewayCode(body) orelse return null;
+    return switch (status) {
+        402 => switch (code) {
+            .insufficient_balance => .insufficient_balance,
+            .key_quota_exhausted => .quota_exhausted,
+            else => null,
+        },
+        400 => if (code == .content_policy_violation) .content_rejected else null,
+        else => null,
+    };
+}
+
+/// The gateway refused the request for concurrency before any provider saw
+/// it: nothing was generated or charged, and it may be sent again.
+pub fn concurrencyLimited(status: u16, body: []const u8) bool {
+    return status == 429 and gatewayCode(body) == .concurrency_limited;
+}
 
 pub const Format = enum {
     png,
@@ -238,26 +314,72 @@ pub fn validateTestEndpoint(value: []const u8) !void {
     if (port == 0) return error.InvalidBinding;
 }
 
+/// A bounded amount shared by calls across Sessions. A call that does not
+/// fit waits for room, first come first served, instead of failing.
 pub const Budget = struct {
     limit: usize,
     used: std.atomic.Value(usize) = .init(0),
+    mutex: std.Io.Mutex = .init,
+    condition: std.Io.Condition = .init,
+    /// Calls waiting for room, oldest first. Only the oldest takes room, so
+    /// a later, smaller call never overtakes it.
+    queue: std.DoublyLinkedList = .{},
 
-    pub fn acquire(self: *Budget, amount: usize) bool {
+    /// Takes `amount` now, if it fits and no call waits before it.
+    pub fn tryAcquire(self: *Budget, io: std.Io, amount: usize) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.queue.first == null and self.take(amount);
+    }
+
+    /// Waits its turn for `amount`. Takes nothing once `cancellation` is
+    /// requested; whoever requests it then calls `wake`.
+    pub fn acquire(self: *Budget, io: std.Io, amount: usize, cancellation: *const http.Cancellation) error{ Cancelled, TooLarge }!void {
+        if (amount > self.limit) return error.TooLarge;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var turn: std.DoublyLinkedList.Node = .{};
+        self.queue.append(&turn);
+        defer {
+            self.queue.remove(&turn);
+            // The call after it may fit now.
+            self.condition.broadcast(io);
+        }
+        while (!cancellation.isRequested()) {
+            if (self.queue.first == &turn and self.take(amount)) return;
+            self.condition.waitUncancelable(io, &self.mutex);
+        }
+        return error.Cancelled;
+    }
+
+    pub fn release(self: *Budget, io: std.Io, amount: usize) void {
+        std.debug.assert(self.used.fetchSub(amount, .acq_rel) >= amount);
+        self.wake(io);
+    }
+
+    /// Has every waiting call look at its room and its cancellation again.
+    pub fn wake(self: *Budget, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.condition.broadcast(io);
+    }
+
+    fn take(self: *Budget, amount: usize) bool {
         var old = self.used.load(.acquire);
         while (old <= self.limit and amount <= self.limit - old) {
             old = self.used.cmpxchgWeak(old, old + amount, .acq_rel, .acquire) orelse return true;
         }
         return false;
     }
-
-    pub fn release(self: *Budget, amount: usize) void {
-        std.debug.assert(self.used.fetchSub(amount, .acq_rel) >= amount);
-    }
 };
 
 pub const Call = struct {
+    /// Where the Session that runs the call keeps it, to stop it.
+    node: std.DoublyLinkedList.Node = .{},
     cancellation: http.Cancellation,
     finished: std.atomic.Value(bool) = .init(false),
+    /// Set when the deadline, not the Run, stopped the call.
+    expired: std.atomic.Value(bool) = .init(false),
     deadline_ns: i96,
     io: std.Io,
     sent: bool = false,
@@ -265,13 +387,58 @@ pub const Call = struct {
     /// failure's record. Never the URL or anything signed in it.
     http_status: ?u16 = null,
     transport_error: ?TransportError = null,
+    /// Why the call failed, for its result.
+    reason: ?Reason = null,
 
     pub fn watchdog(self: *Call) void {
         while (std.Io.Timestamp.now(self.io, .awake).nanoseconds < self.deadline_ns) {
             if (self.finished.load(.acquire) or self.cancellation.isRequested()) return;
             std.Io.Timeout.sleep(.{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake } }, self.io) catch break;
         }
-        if (!self.finished.load(.acquire)) self.cancellation.request();
+        if (self.finished.load(.acquire) or self.cancellation.isRequested()) return;
+        self.expired.store(true, .release);
+        self.cancellation.request();
+    }
+
+    /// Whether the Run stopped the call: Stop, close or shutdown, not its
+    /// deadline.
+    pub fn stopped(self: *const Call) bool {
+        return self.cancellation.isRequested() and !self.expired.load(.acquire);
+    }
+
+    /// Whether the call ran out of time: its deadline stopped it, or passed
+    /// while it waited.
+    pub fn timedOut(self: *const Call) bool {
+        if (self.expired.load(.acquire)) return true;
+        return !self.cancellation.isRequested() and std.Io.Timestamp.now(self.io, .awake).nanoseconds >= self.deadline_ns;
+    }
+
+    /// Waits `duration_ns`. False when the call is stopped or reaches its
+    /// deadline first.
+    pub fn pause(self: *Call, duration_ns: i96) bool {
+        const end = std.Io.Timestamp.now(self.io, .awake).nanoseconds + duration_ns;
+        while (!self.cancellation.isRequested()) {
+            const now = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
+            if (now >= self.deadline_ns) return false;
+            const remaining = @min(end, self.deadline_ns) - now;
+            if (remaining <= 0) return true;
+            std.Io.Timeout.sleep(.{ .duration = .{ .raw = .fromNanoseconds(@min(remaining, 50 * std.time.ns_per_ms)), .clock = .awake } }, self.io) catch return false;
+        }
+        return false;
+    }
+
+    /// The call ends without knowing what became of a request it sent.
+    pub fn unknown(self: *Call) Outcome {
+        self.reason = if (self.stopped()) null else .timeout;
+        return .{ .failed = .outcome_unknown };
+    }
+
+    /// The call ends before any request reached a provider: stopped, or out
+    /// of time.
+    fn unsent(self: *Call) Outcome {
+        if (self.stopped()) return .{ .failed = .cancelled };
+        self.reason = .timeout;
+        return .{ .failed = .not_sent };
     }
 };
 
@@ -292,7 +459,7 @@ fn transportError(err: anyerror) TransportError {
 }
 
 pub fn perform(allocator: std.mem.Allocator, network: http.Transport, binding: *const OwnedBinding, prompt: []const u8, limits: Limits, call: *Call) Outcome {
-    if (call.cancellation.isRequested()) return .{ .failed = .cancelled };
+    if (call.cancellation.isRequested()) return call.unsent();
     const request = std.json.Stringify.valueAlloc(allocator, .{
         .model = binding.model,
         .prompt = prompt,
@@ -300,6 +467,26 @@ pub fn perform(allocator: std.mem.Allocator, network: http.Transport, binding: *
         .response_format = "b64_json",
     }, .{}) catch return .{ .failed = .capacity };
     defer allocator.free(request);
+    const buffer = allocator.alloc(u8, limits.response_bytes) catch return .{ .failed = .capacity };
+    defer {
+        std.crypto.secureZero(u8, buffer);
+        allocator.free(buffer);
+    }
+    // A request the gateway refused for concurrency reached no provider: it
+    // is sent again until the call is stopped or out of time.
+    var refusals: u32 = 0;
+    while (true) {
+        if (attempt(allocator, network, binding, request, buffer, limits, call)) |outcome| return outcome;
+        if (!call.pause(limits.retryDelayNs(refusals))) return call.unsent();
+        refusals +|= 1;
+    }
+}
+
+/// One request and what follows from its answer; null when the gateway
+/// refused it for concurrency.
+fn attempt(allocator: std.mem.Allocator, network: http.Transport, binding: *const OwnedBinding, request: []const u8, buffer: []u8, limits: Limits, call: *Call) ?Outcome {
+    if (call.cancellation.isRequested()) return call.unsent();
+    // Read for every request: a long wait may outlast the copy read before.
     var current: [4096]u8 = undefined;
     defer std.crypto.secureZero(u8, &current);
     const stored = if (binding.credential_reader) |reader| live: {
@@ -320,12 +507,7 @@ pub fn perform(allocator: std.mem.Allocator, network: http.Transport, binding: *
         std.crypto.secureZero(u8, bearer);
         allocator.rawFree(bearer, .of(u8), @returnAddress());
     }
-    const buffer = allocator.alloc(u8, limits.response_bytes) catch return .{ .failed = .capacity };
-    defer {
-        std.crypto.secureZero(u8, buffer);
-        allocator.free(buffer);
-    }
-    if (call.cancellation.isRequested()) return .{ .failed = .cancelled };
+    if (call.cancellation.isRequested()) return call.unsent();
     const result = network.performWithEvidence(.{
         .url = binding.endpoint,
         .headers = &.{ .{ .name = "Content-Type", .value = "application/json" }, .{ .name = "Authorization", .value = bearer, .sensitive = true } },
@@ -338,22 +520,30 @@ pub fn perform(allocator: std.mem.Allocator, network: http.Transport, binding: *
     call.sent = result.evidence.send == .may_have_been_sent;
     const response = result.outcome catch |err| {
         if (err != error.Cancelled) call.transport_error = transportError(err);
-        return .{ .failed = if (call.sent) .outcome_unknown else if (err == error.Cancelled) .cancelled else .not_sent };
+        if (call.sent) return call.unknown();
+        return if (err == error.Cancelled) call.unsent() else .{ .failed = .not_sent };
     };
     call.http_status = response.status;
-    if (call.cancellation.isRequested()) return .{ .failed = .outcome_unknown };
-    if (response.status < 200 or response.status >= 300) return .{ .failed = .provider_rejected };
-    const decoded = decode(allocator, response.body, limits) catch |err| return .{ .failed = if (call.cancellation.isRequested()) .outcome_unknown else switch (err) {
+    if (concurrencyLimited(response.status, response.body)) {
+        call.sent = false;
+        return null;
+    }
+    if (call.cancellation.isRequested()) return call.unknown();
+    if (response.status < 200 or response.status >= 300) {
+        call.reason = rejectionReason(response.status, response.body);
+        return .{ .failed = .provider_rejected };
+    }
+    const decoded = decode(allocator, response.body, limits) catch |err| return if (call.cancellation.isRequested()) call.unknown() else .{ .failed = switch (err) {
         error.UnsupportedOutput => .unsupported_output,
         else => .invalid_response,
     } };
     defer allocator.free(decoded.bytes);
-    if (call.cancellation.isRequested()) return .{ .failed = .outcome_unknown };
+    if (call.cancellation.isRequested()) return call.unknown();
     return switch (binding.output.commit_fn(binding.output.context, decoded.bytes, decoded.format, &call.cancellation)) {
         .saved => |receipt| .{ .saved = receipt },
         .failed => |failure| if (failure.code != .cleanup_incomplete and
             (failure.code == .cancelled or call.cancellation.isRequested()))
-            .{ .failed = .outcome_unknown }
+            call.unknown()
         else
             .{ .output_failure = failure },
     };
@@ -361,28 +551,197 @@ pub fn perform(allocator: std.mem.Allocator, network: http.Transport, binding: *
 
 pub const Decoded = struct { bytes: []const u8, format: Format };
 
+/// Decodes `{"data":[{"b64_json":"…"}]}` without parsing it into memory:
+/// the response is read twice in place, once to size the image and once to
+/// decode it, and only the image itself is allocated.
 pub fn decode(allocator: std.mem.Allocator, body: []const u8, limits: Limits) !Decoded {
     if (body.len > limits.response_bytes) return error.InvalidResponse;
-    const scratch = try allocator.alloc(u8, limits.response_bytes * 4);
-    defer allocator.free(scratch);
-    var arena = std.heap.FixedBufferAllocator.init(scratch);
-    const Wire = struct { data: []const struct { b64_json: ?[]const u8 = null, url: ?[]const u8 = null } };
-    const wire = try std.json.parseFromSliceLeaky(Wire, arena.allocator(), body, .{
-        .ignore_unknown_fields = true,
-        .duplicate_field_behavior = .@"error",
-        .max_value_len = limits.response_bytes,
-    });
-    if (wire.data.len != 1) return error.InvalidResponse;
-    const item = wire.data[0];
-    if (item.url != null) return error.UnsupportedOutput;
-    const encoded = item.b64_json orelse return error.InvalidResponse;
-    const size = try std.base64.standard.Decoder.calcSizeForSlice(encoded);
+    var counted: EncodedSize = .{};
+    const shape = try scan(body, &counted);
+    if (shape.items != 1) return error.InvalidResponse;
+    if (shape.url) return error.UnsupportedOutput;
+    if (!shape.image) return error.InvalidResponse;
+    const size = try counted.decodedSize();
     if (size == 0 or size > limits.image_bytes) return error.InvalidResponse;
     const image = try allocator.alloc(u8, size);
     errdefer allocator.free(image);
-    try std.base64.standard.Decoder.decode(image, encoded);
+    var decoder: Base64Stream = .{ .out = image, .encoded_len = counted.len };
+    _ = try scan(body, &decoder);
+    if (decoder.written != size) return error.InvalidResponse;
     return .{ .bytes = image, .format = try validateImage(image) };
 }
+
+/// What a scan found: the number of `data` items, and whether the first has
+/// a URL or an image.
+const Shape = struct { items: usize = 0, url: bool = false, image: bool = false };
+
+/// Reads the response as the codec admits it: an object whose `data` member,
+/// present once, is an array of objects; in each, `b64_json` and `url` are
+/// strings or null and present at most once. Other members are skipped.
+/// The first item's `b64_json` goes to `sink` piece by piece, escapes
+/// resolved. Only nesting takes memory, and that from the stack.
+fn scan(body: []const u8, sink: anytype) !Shape {
+    var nesting: [256]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&nesting);
+    var scanner = std.json.Scanner.initCompleteInput(fixed.allocator(), body);
+    var shape: Shape = .{};
+    if (try scanner.next() != .object_begin) return error.InvalidResponse;
+    var data = false;
+    while (true) {
+        const token = try scanner.next();
+        if (token == .object_end) break;
+        if (try member(&scanner, token) != .data) {
+            try scanner.skipValue();
+            continue;
+        }
+        if (data) return error.InvalidResponse;
+        data = true;
+        if (try scanner.next() != .array_begin) return error.InvalidResponse;
+        while (true) {
+            const item = try scanner.next();
+            if (item == .array_end) break;
+            if (item != .object_begin) return error.InvalidResponse;
+            const first = shape.items == 0;
+            try scanItem(&scanner, if (first) sink else null, if (first) &shape else null);
+            shape.items += 1;
+        }
+    }
+    if (!data or try scanner.next() != .end_of_document) return error.InvalidResponse;
+    return shape;
+}
+
+fn scanItem(scanner: *std.json.Scanner, sink: anytype, shape: ?*Shape) !void {
+    var image = false;
+    var url = false;
+    while (true) {
+        const token = try scanner.next();
+        if (token == .object_end) return;
+        switch (try member(scanner, token)) {
+            .b64_json => {
+                if (image) return error.InvalidResponse;
+                image = true;
+                const value = try scanner.next();
+                if (value == .null) continue;
+                try stringValue(scanner, value, sink);
+                if (shape) |found| found.image = true;
+            },
+            .url => {
+                if (url) return error.InvalidResponse;
+                url = true;
+                const value = try scanner.next();
+                if (value == .null) continue;
+                try stringValue(scanner, value, @as(?*EncodedSize, null));
+                if (shape) |found| found.url = true;
+            },
+            .data, .other => try scanner.skipValue(),
+        }
+    }
+}
+
+const Member = enum { data, b64_json, url, other };
+
+/// The name of the member that `first` starts.
+fn member(scanner: *std.json.Scanner, first: std.json.Token) !Member {
+    var name: [8]u8 = undefined;
+    var len: usize = 0;
+    var long = false;
+    var token = first;
+    while (true) {
+        const piece = try stringPiece(&token);
+        if (long or len + piece.len > name.len) long = true else {
+            @memcpy(name[len..][0..piece.len], piece);
+            len += piece.len;
+        }
+        if (token == .string) break;
+        token = try scanner.next();
+    }
+    if (long) return .other;
+    return std.meta.stringToEnum(Member, name[0..len]) orelse .other;
+}
+
+/// Hands every piece of the string value `first` starts to `sink`.
+fn stringValue(scanner: *std.json.Scanner, first: std.json.Token, sink: anytype) !void {
+    var token = first;
+    while (true) {
+        const piece = try stringPiece(&token);
+        if (sink) |target| try target.piece(piece);
+        if (token == .string) return;
+        token = try scanner.next();
+    }
+}
+
+fn stringPiece(token: *std.json.Token) ![]const u8 {
+    return switch (token.*) {
+        .string, .partial_string => |bytes| bytes,
+        .partial_string_escaped_1 => |*bytes| bytes,
+        .partial_string_escaped_2 => |*bytes| bytes,
+        .partial_string_escaped_3 => |*bytes| bytes,
+        .partial_string_escaped_4 => |*bytes| bytes,
+        else => error.InvalidResponse,
+    };
+}
+
+/// The first scan: how long the encoded image is, and its last two
+/// characters, which may be padding.
+const EncodedSize = struct {
+    len: usize = 0,
+    tail: [2]u8 = .{ 0, 0 },
+
+    fn piece(self: *EncodedSize, bytes: []const u8) !void {
+        for (bytes) |byte| {
+            self.tail = .{ self.tail[1], byte };
+        }
+        self.len += bytes.len;
+    }
+
+    fn decodedSize(self: *const EncodedSize) !usize {
+        if (self.len % 4 != 0) return error.InvalidResponse;
+        var size = self.len / 4 * 3;
+        if (self.len >= 1 and self.tail[1] == '=') size -= 1;
+        if (self.len >= 2 and self.tail[0] == '=') size -= 1;
+        return size;
+    }
+};
+
+/// The second scan: standard, padded base64 decoded as it streams by. Only
+/// the last group of four may carry padding.
+const Base64Stream = struct {
+    out: []u8,
+    encoded_len: usize,
+    seen: usize = 0,
+    written: usize = 0,
+    group: [4]u8 = undefined,
+    group_len: usize = 0,
+
+    fn piece(self: *Base64Stream, bytes: []const u8) !void {
+        var rest = bytes;
+        if (self.group_len != 0) {
+            const taken = @min(4 - self.group_len, rest.len);
+            @memcpy(self.group[self.group_len..][0..taken], rest[0..taken]);
+            self.group_len += taken;
+            rest = rest[taken..];
+            if (self.group_len < 4) return;
+            self.group_len = 0;
+            try self.decode(&self.group);
+        }
+        const whole = rest.len - rest.len % 4;
+        if (whole != 0) try self.decode(rest[0..whole]);
+        @memcpy(self.group[0 .. rest.len - whole], rest[whole..]);
+        self.group_len = rest.len - whole;
+    }
+
+    fn decode(self: *Base64Stream, groups: []const u8) !void {
+        const decoder = std.base64.standard.Decoder;
+        self.seen += groups.len;
+        if (self.seen > self.encoded_len) return error.InvalidResponse;
+        // Padding ends the string: before its end it is no group's tail.
+        if (self.seen < self.encoded_len and groups[groups.len - 1] == '=') return error.InvalidResponse;
+        const size = try decoder.calcSizeForSlice(groups);
+        if (size > self.out.len - self.written) return error.InvalidResponse;
+        try decoder.decode(self.out[self.written..][0..size], groups);
+        self.written += size;
+    }
+};
 
 pub fn validateImage(bytes: []const u8) !Format {
     const info = image_metadata.read(bytes) catch |err| return switch (err) {
@@ -434,24 +793,84 @@ test "image credential reader failure never sends the initial credential" {
     try std.testing.expect(!call.sent);
 }
 
-test "production image limits bound every input and allow two maximum working reservations" {
+test "production image limits bound every input and allow nine maximum working reservations" {
+    const io = std.testing.io;
     try std.testing.expect(production_limits.validate());
     try std.testing.expect((Limits{}).validate());
-    inline for (.{ "prompt_bytes", "response_bytes", "image_bytes", "memory_bytes", "sends_per_run", "timeout_ms" }) |field| {
+    inline for (.{ "prompt_bytes", "response_bytes", "image_bytes", "memory_bytes", "timeout_ms", "retry_delay_ms" }) |field| {
         var oversized = production_limits;
         @field(oversized, field) += 1;
         try std.testing.expect(!oversized.validate());
     }
-    var budget: Budget = .{ .limit = production_limits.memory_bytes };
+    // A 16 MiB response, a 10 MiB image and the request: about 26 MiB.
     const working = production_limits.workingBytes();
-    try std.testing.expect(budget.acquire(working));
-    try std.testing.expect(budget.acquire(working));
-    try std.testing.expect(!budget.acquire(working));
-    budget.release(working);
-    try std.testing.expect(budget.acquire(working));
-    budget.release(working);
-    budget.release(working);
+    try std.testing.expect(working > 26 * 1024 * 1024 and working < 27 * 1024 * 1024);
+    var budget: Budget = .{ .limit = production_limits.memory_bytes };
+    for (0..9) |_| try std.testing.expect(budget.tryAcquire(io, working));
+    try std.testing.expect(!budget.tryAcquire(io, working));
+    budget.release(io, working);
+    try std.testing.expect(budget.tryAcquire(io, working));
+    for (0..9) |_| budget.release(io, working);
     try std.testing.expectEqual(@as(usize, 0), budget.used.load(.acquire));
+}
+
+test "image memory is handed out first come first served and a stopped wait takes nothing" {
+    const io = std.testing.io;
+    const Waiter = struct {
+        budget: *Budget,
+        amount: usize,
+        cancellation: http.Cancellation = .{},
+        outcome: ?error{ Cancelled, TooLarge }!void = null,
+        done: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            self.outcome = self.budget.acquire(std.testing.io, self.amount, &self.cancellation);
+            self.done.store(true, .release);
+        }
+        /// Until `count` calls wait or `self` is done: never both.
+        fn queuedOrDone(self: *@This(), count: usize) !void {
+            while (!self.done.load(.acquire)) {
+                self.budget.mutex.lockUncancelable(std.testing.io);
+                var queued: usize = 0;
+                var node = self.budget.queue.first;
+                while (node) |next| : (node = next.next) queued += 1;
+                self.budget.mutex.unlock(std.testing.io);
+                if (queued == count) return;
+                std.Io.Timeout.sleep(.{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } }, std.testing.io) catch {};
+            }
+            return error.DidNotWait;
+        }
+    };
+    var budget: Budget = .{ .limit = 10 };
+    try std.testing.expect(budget.tryAcquire(io, 8));
+    // The first waits for 6. The second, though its 2 fit, waits behind it.
+    var first: Waiter = .{ .budget = &budget, .amount = 6 };
+    const first_thread = try std.Thread.spawn(.{}, Waiter.run, .{&first});
+    try first.queuedOrDone(1);
+    var second: Waiter = .{ .budget = &budget, .amount = 2 };
+    const second_thread = try std.Thread.spawn(.{}, Waiter.run, .{&second});
+    try second.queuedOrDone(2);
+    try std.testing.expect(!budget.tryAcquire(io, 1));
+    // A third is stopped while it waits: it leaves with nothing.
+    var third: Waiter = .{ .budget = &budget, .amount = 1 };
+    const third_thread = try std.Thread.spawn(.{}, Waiter.run, .{&third});
+    try third.queuedOrDone(3);
+    third.cancellation.request();
+    budget.wake(io);
+    third_thread.join();
+    try std.testing.expectError(error.Cancelled, third.outcome.?);
+    try std.testing.expectEqual(@as(usize, 8), budget.used.load(.acquire));
+    try std.testing.expect(!first.done.load(.acquire) and !second.done.load(.acquire));
+    budget.release(io, 8);
+    first_thread.join();
+    second_thread.join();
+    try first.outcome.?;
+    try second.outcome.?;
+    try std.testing.expectEqual(@as(usize, 8), budget.used.load(.acquire));
+    try std.testing.expectError(error.TooLarge, budget.acquire(io, 11, &first.cancellation));
+    budget.release(io, 6);
+    budget.release(io, 2);
+    try std.testing.expectEqual(@as(usize, 0), budget.used.load(.acquire));
+    try std.testing.expect(budget.queue.first == null);
 }
 
 test "production target structure and isolated fixture admission remain separate" {
@@ -717,4 +1136,213 @@ test "PNG animation is a fact without changing generated PNG acceptance" {
     try std.testing.expectEqual(Format.png, try validateImage(&apng));
     apng[41] ^= 1;
     try std.testing.expectError(error.InvalidImage, image_metadata.read(&apng));
+}
+
+test "image decoding allocates only the image and reads escapes, padding and members strictly" {
+    const png = @embedFile("testdata/generated.png");
+    var encoded: [std.base64.standard.Encoder.calcSize(png.len)]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&encoded, png);
+    const Counting = struct {
+        allocations: usize = 0,
+        largest: usize = 0,
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
+        }
+        fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.allocations += 1;
+            self.largest = @max(self.largest, len);
+            return std.testing.allocator.rawAlloc(len, alignment, ra);
+        }
+        fn free(_: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            std.testing.allocator.rawFree(bytes, alignment, ra);
+        }
+    };
+    const allocator = std.testing.allocator;
+    // Escaped slashes, as some encoders write them, and members around it.
+    var escaped: std.Io.Writer.Allocating = .init(allocator);
+    defer escaped.deinit();
+    try escaped.writer.writeAll("{\"created\":1,\"data\":[{\"revised_prompt\":\"a \\\"red\\\" pixel\",\"url\":null,\"b64_json\":\"");
+    for (encoded) |byte| if (byte == '/') try escaped.writer.writeAll("\\/") else try escaped.writer.writeByte(byte);
+    try escaped.writer.writeAll("\"}],\"usage\":{\"total_tokens\":3}}");
+    var counting: Counting = .{};
+    const decoded = try decode(counting.allocator(), escaped.written(), .{});
+    defer allocator.free(decoded.bytes);
+    try std.testing.expectEqualSlices(u8, png, decoded.bytes);
+    try std.testing.expectEqual(@as(usize, 1), counting.allocations);
+    try std.testing.expectEqual(png.len, counting.largest);
+
+    const body = try std.json.Stringify.valueAlloc(allocator, .{ .data = .{.{ .b64_json = &encoded }} }, .{});
+    defer allocator.free(body);
+    const start = std.mem.indexOf(u8, body, &encoded).?;
+    // Padding before the end, and a string that is not whole groups.
+    var padded = try allocator.dupe(u8, body);
+    defer allocator.free(padded);
+    padded[start + 3] = '=';
+    try std.testing.expect(std.meta.isError(decode(allocator, padded, .{})));
+    var middle = try allocator.dupe(u8, body);
+    defer allocator.free(middle);
+    @memcpy(middle[start + 4 ..][0..4], "AA==");
+    try std.testing.expect(std.meta.isError(decode(allocator, middle, .{})));
+    const short = try std.mem.concat(allocator, u8, &.{ body[0 .. start + encoded.len - 1], body[start + encoded.len ..] });
+    defer allocator.free(short);
+    try std.testing.expectError(error.InvalidResponse, decode(allocator, short, .{}));
+    const image = "{\"b64_json\":\"" ++ "iVBORw0KGgo=" ++ "\"}";
+    for ([_][]const u8{
+        "{\"data\":[" ++ image ++ "]} trailing",
+        "{\"data\":[" ++ image ++ "],\"data\":[" ++ image ++ "]}",
+        "{\"data\":[{\"b64_json\":\"iVBORw0KGgo=\",\"b64_json\":\"iVBORw0KGgo=\"}]}",
+        "{\"data\":[{\"url\":null,\"url\":null,\"b64_json\":\"iVBORw0KGgo=\"}]}",
+        "{\"data\":[" ++ image ++ "," ++ image ++ "]}",
+        "{\"data\":[{\"b64_json\":null}]}",
+        "{\"data\":[{\"b64_json\":7}]}",
+        "{\"data\":[7]}",
+        "{\"data\":{}}",
+        "{\"other\":[" ++ image ++ "]}",
+        "[" ++ image ++ "]",
+    }) |invalid| try std.testing.expect(std.meta.isError(decode(allocator, invalid, .{})));
+    try std.testing.expectError(error.UnsupportedOutput, decode(allocator, "{\"data\":[{\"b64_json\":\"iVBORw0KGgo=\",\"url\":\"https://other.test/a.png\"}]}", .{}));
+}
+
+test "gateway refusals name the reason the user can act on and nothing else" {
+    const body = struct {
+        fn of(comptime code: []const u8) []const u8 {
+            return "{\"error\":{\"type\":\"" ++ code ++ "\",\"code\":\"" ++ code ++ "\",\"message\":\"可用余额不足\"}}";
+        }
+    }.of;
+    try std.testing.expectEqual(Reason.insufficient_balance, rejectionReason(402, body("insufficient_balance")).?);
+    try std.testing.expectEqual(Reason.quota_exhausted, rejectionReason(402, body("key_quota_exhausted")).?);
+    try std.testing.expectEqual(Reason.content_rejected, rejectionReason(400, "{\"error\":{\"message\":\"the prompt was rejected by the image model's safety system\",\"type\":\"invalid_request_error\",\"code\":\"content_policy_violation\"}}").?);
+    for ([_]struct { u16, []const u8 }{
+        .{ 402, body("payment_required") },
+        .{ 400, body("insufficient_balance") },
+        .{ 429, body("concurrency_limited") },
+        .{ 400, body("unsupported_content") },
+        .{ 403, body("content_policy_violation") },
+        .{ 402, "{\"error\":{\"code\":null}}" },
+        .{ 402, "insufficient_balance" },
+        .{ 402, "{\"error\":\"insufficient_balance\"}" },
+    }) |case| try std.testing.expectEqual(@as(?Reason, null), rejectionReason(case[0], case[1]));
+    try std.testing.expect(concurrencyLimited(429, body("concurrency_limited")));
+    try std.testing.expect(!concurrencyLimited(429, body("rate_limited")));
+    try std.testing.expect(!concurrencyLimited(429, "synthetic-image-key"));
+    try std.testing.expect(!concurrencyLimited(503, body("concurrency_limited")));
+    var waits: [6]i96 = undefined;
+    for (&waits, 0..) |*wait, refusals| wait.* = production_limits.retryDelayNs(@intCast(refusals));
+    try std.testing.expectEqualSlices(i96, &.{ 1, 2, 4, 8, 10, 10 }, &.{
+        @divExact(waits[0], std.time.ns_per_s), @divExact(waits[1], std.time.ns_per_s), @divExact(waits[2], std.time.ns_per_s),
+        @divExact(waits[3], std.time.ns_per_s), @divExact(waits[4], std.time.ns_per_s), @divExact(waits[5], std.time.ns_per_s),
+    });
+    try std.testing.expectEqual(production_limits.retryDelayNs(9), production_limits.retryDelayNs(std.math.maxInt(u32)));
+}
+
+test "a concurrency refusal is sent again unsent until it succeeds, and nothing else is" {
+    const png = @embedFile("testdata/generated.png");
+    var encoded: [std.base64.standard.Encoder.calcSize(png.len)]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&encoded, png);
+    const success = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .data = .{.{ .b64_json = &encoded }} }, .{});
+    defer std.testing.allocator.free(success);
+    const limited = "{\"error\":{\"type\":\"concurrency_limited\",\"code\":\"concurrency_limited\",\"message\":\"该授权的并发已达上限，请稍后重试\"}}";
+    const Answer = struct { u16, []const u8 };
+    const Fixture = struct {
+        answers: []const Answer,
+        success: []const u8,
+        requests: usize = 0,
+        writes: usize = 0,
+        /// Stops the call once this many requests were answered.
+        stop_after: ?usize = null,
+        call: ?*Call = null,
+        fn fetch(context: ?*anyopaque, _: http.HttpRequest, _: *const http.Cancellation, buffer: []u8) http.Error!http.Response {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            defer self.requests += 1;
+            if (self.stop_after) |count| if (self.requests + 1 == count) self.call.?.cancellation.request();
+            const status, const body = if (self.requests < self.answers.len) self.answers[self.requests] else Answer{ 200, self.success };
+            @memcpy(buffer[0..body.len], body);
+            return .{ .status = status, .body = buffer[0..body.len] };
+        }
+        fn output(context: *anyopaque, bytes: []const u8, format: Format, _: *const http.Cancellation) OutputResult {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.writes += 1;
+            return .{ .saved = Receipt.init("generated-images/retried.png", bytes.len, format) catch unreachable };
+        }
+    };
+    const Case = struct {
+        answers: []const Answer,
+        requests: usize,
+        outcome: union(enum) { saved, failed: Failure },
+        reason: ?Reason = null,
+        status: u16,
+        stop_after: ?usize = null,
+        deadline_ms: ?u32 = null,
+    };
+    const limits: Limits = .{ .retry_delay_ms = 1 };
+    for ([_]Case{
+        // Refused twice for concurrency, then answered: sent three times.
+        .{ .answers = &.{ .{ 429, limited }, .{ 429, limited } }, .requests = 3, .outcome = .saved, .status = 200 },
+        // Every other refusal ends the call at once.
+        .{ .answers = &.{.{ 429, "{\"error\":{\"code\":\"rate_limited\"}}" }}, .requests = 1, .outcome = .{ .failed = .provider_rejected }, .status = 429 },
+        .{ .answers = &.{.{ 402, "{\"error\":{\"code\":\"insufficient_balance\"}}" }}, .requests = 1, .outcome = .{ .failed = .provider_rejected }, .reason = .insufficient_balance, .status = 402 },
+        .{ .answers = &.{.{ 402, "{\"error\":{\"code\":\"key_quota_exhausted\"}}" }}, .requests = 1, .outcome = .{ .failed = .provider_rejected }, .reason = .quota_exhausted, .status = 402 },
+        .{ .answers = &.{.{ 400, "{\"error\":{\"code\":\"content_policy_violation\"}}" }}, .requests = 1, .outcome = .{ .failed = .provider_rejected }, .reason = .content_rejected, .status = 400 },
+        .{ .answers = &.{.{ 503, limited }}, .requests = 1, .outcome = .{ .failed = .provider_rejected }, .status = 503 },
+        // Stopped between refusals: nothing was sent.
+        .{ .answers = &.{ .{ 429, limited }, .{ 429, limited } }, .requests = 2, .outcome = .{ .failed = .cancelled }, .status = 429, .stop_after = 2 },
+        // Out of time while refused: nothing was sent, and it timed out.
+        .{ .answers = &([_]Answer{.{ 429, limited }} ** 64), .requests = 0, .outcome = .{ .failed = .not_sent }, .reason = .timeout, .status = 429, .deadline_ms = 30 },
+    }) |case| {
+        var fixture: Fixture = .{ .answers = case.answers, .success = success, .stop_after = case.stop_after };
+        const transport: http.Transport = .{ .context = &fixture, .perform_fn = Fixture.fetch };
+        var binding = try OwnedBinding.initForTesting(std.testing.allocator, .{ .endpoint = "http://127.0.0.1:1/v1/images/generations", .source = "fixture-source", .model = "fixture-image", .credential = "synthetic-image-key", .output = .{ .context = &fixture, .commit_fn = Fixture.output } });
+        defer binding.deinit(std.testing.allocator);
+        const now = std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds;
+        var call: Call = .{
+            .cancellation = http.Cancellation.init(transport),
+            .deadline_ns = now + @as(i96, case.deadline_ms orelse 10_000) * std.time.ns_per_ms,
+            .io = std.testing.io,
+        };
+        fixture.call = &call;
+        const outcome = perform(std.testing.allocator, transport, &binding, "red pixel", limits, &call);
+        switch (case.outcome) {
+            .saved => try std.testing.expectEqual(png.len, outcome.saved.size_bytes),
+            .failed => |failure| try std.testing.expectEqual(failure, outcome.failed),
+        }
+        if (case.requests != 0) try std.testing.expectEqual(case.requests, fixture.requests) else try std.testing.expect(fixture.requests > 1);
+        try std.testing.expectEqual(case.reason, call.reason);
+        try std.testing.expectEqual(@as(?u16, case.status), call.http_status);
+        // A refusal for concurrency leaves nothing sent; any other answer may be charged.
+        try std.testing.expectEqual(case.outcome == .saved or case.outcome.failed == .provider_rejected, call.sent);
+        try std.testing.expectEqual(@as(usize, if (case.outcome == .saved) 1 else 0), fixture.writes);
+    }
+}
+
+test "an unknown outcome is a timeout unless the Run stopped the call" {
+    const Fixture = struct {
+        fn fetch(_: ?*anyopaque, _: http.HttpRequest, token: *const http.Cancellation, _: []u8) http.Error!http.Response {
+            // Sent, and the answer lost, or stopped while it was awaited.
+            if (token.isRequested()) return error.Cancelled;
+            return error.ReadFailed;
+        }
+        fn output(_: *anyopaque, _: []const u8, _: Format, _: *const http.Cancellation) OutputResult {
+            @panic("no image arrives");
+        }
+    };
+    var context: u8 = 0;
+    const transport: http.Transport = .{ .context = &context, .perform_fn = Fixture.fetch };
+    var binding = try OwnedBinding.initForTesting(std.testing.allocator, .{ .endpoint = "http://127.0.0.1:1/v1/images/generations", .source = "fixture-source", .model = "fixture-image", .credential = "synthetic-image-key", .output = .{ .context = &context, .commit_fn = Fixture.output } });
+    defer binding.deinit(std.testing.allocator);
+    for ([_]enum { lost, expired, stopped }{ .lost, .expired, .stopped }) |case| {
+        var call: Call = .{ .cancellation = http.Cancellation.init(transport), .deadline_ns = 0, .io = std.testing.io };
+        const outcome = switch (case) {
+            .lost => perform(std.testing.allocator, transport, &binding, "red pixel", .{}, &call),
+            .expired, .stopped => stopped: {
+                // What remains once the request is out: the answer is lost.
+                call.sent = true;
+                if (case == .expired) call.expired.store(true, .release);
+                call.cancellation.request();
+                break :stopped call.unknown();
+            },
+        };
+        try std.testing.expectEqual(Failure.outcome_unknown, outcome.failed);
+        try std.testing.expectEqual(@as(?Reason, if (case == .stopped) null else .timeout), call.reason);
+    }
 }

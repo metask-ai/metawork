@@ -34,6 +34,7 @@ pub const max_outputs_per_run = session_impl.max_outputs_per_run;
 pub const outputTool = session_impl.outputTool;
 pub const generationTool = session_impl.generationTool;
 pub const max_shown_outputs_per_run = session_impl.max_shown_outputs_per_run;
+pub const max_generated_outputs_per_run = session_impl.max_generated_outputs_per_run;
 pub const stream_retry_budget = session_impl.stream_retry_budget;
 pub const Status = session_impl.Status;
 pub const StopReason = session_impl.StopReason;

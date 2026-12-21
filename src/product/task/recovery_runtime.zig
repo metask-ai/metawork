@@ -745,7 +745,7 @@ pub fn startRebindCloseWorker(self: *Runtime, task: *task_state.Task, notifier: 
             return err;
         }
     }
-    return startCloseWorker(task, notifier, retrying);
+    return startCloseWorker(self.close_threads, task, notifier, retrying);
 }
 
 /// Advances preparation on the composition thread. Core export/restore,

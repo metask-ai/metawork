@@ -2843,3 +2843,328 @@ test "a child the reaper has collected is not signalled: its pid may already nam
     }
     try std.testing.expect(!host.terminate());
 }
+
+// ---------------------------------------------------------------------------
+// A brief shortage, ridden out
+// ---------------------------------------------------------------------------
+//
+// A window refuses every allocation and every thread start the link makes,
+// as a machine out of commit does for a second: in the execution process (the
+// fixture's `--starve-on`), in this one (the Owner's allocator and thread
+// gate), or in both at once. Nothing runs short for real. Two Runs are held in
+// flight over there throughout, and the heartbeat is the real one.
+
+const starvation = @import("starvation");
+const task_state = lifecycle.product_task.testing.state_module;
+
+const shortage_limits: product_control.Limits = .{
+    .worker_count = 4,
+    .queue_capacity = 4,
+    .max_tasks = 4,
+    .max_runs_per_task = 3,
+};
+
+/// What this side records of a shortage and of a loss.
+const ShortageLog = struct {
+    mutex: std.Io.Mutex = .init,
+    shortages: usize = 0,
+    shortage: log.Fields = undefined,
+    shortage_level: log.Level = undefined,
+    losses: usize = 0,
+    loss: log.Fields = undefined,
+    pid: u32 = 0,
+
+    fn sink(self: *ShortageLog) log.Sink {
+        return log.testing.sink(self, collect);
+    }
+
+    fn collect(context: *anyopaque, level: log.Level, event: log.Event, fields: *const log.Fields) void {
+        const self: *ShortageLog = @ptrCast(@alignCast(context));
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        switch (event) {
+            .@"execution.shortage_ended" => {
+                self.shortages += 1;
+                self.shortage = fields.*;
+                self.shortage_level = level;
+            },
+            .@"execution.lost" => {
+                self.losses += 1;
+                self.loss = fields.*;
+            },
+            .@"execution.started" => {
+                const Started = struct { pid: u32 };
+                const parsed = std.json.parseFromSlice(Started, allocator, fields.json(), .{ .ignore_unknown_fields = true }) catch return;
+                defer parsed.deinit();
+                self.pid = parsed.value.pid;
+            },
+            else => {},
+        }
+    }
+
+    fn snapshot(self: *ShortageLog) ShortageLog {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var copy = self.*;
+        copy.mutex = .init;
+        return copy;
+    }
+};
+
+/// A shortage summary's fields, as both halves log them.
+const ShortageSummary = struct {
+    outcome: []const u8,
+    span_ms: u64,
+    waited_ms: u64,
+    read_buffer: ?u32 = null,
+    send_copy: ?u32 = null,
+    receive_copy: ?u32 = null,
+    encode: ?u32 = null,
+    decode: ?u32 = null,
+    bookkeeping: ?u32 = null,
+    event: ?u32 = null,
+    call_thread: ?u32 = null,
+    watch_thread: ?u32 = null,
+    close_thread: ?u32 = null,
+};
+
+fn parseSummary(fields_json: []const u8) !std.json.Parsed(ShortageSummary) {
+    return std.json.parseFromSlice(ShortageSummary, allocator, fields_json, .{ .ignore_unknown_fields = true });
+}
+
+/// The `fields` of the first `event` record in execution process `pid`'s log,
+/// waiting for it to be written. Owned by the caller.
+fn waitExecutionRecord(dir: std.Io.Dir, pid: u32, event: []const u8) ![]u8 {
+    var name_storage: [32]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_storage, "execution.{d}.log", .{pid});
+    var needle_storage: [96]u8 = undefined;
+    const needle = try std.fmt.bufPrint(&needle_storage, "\"event\":\"{s}\"", .{event});
+    var waited: u64 = 0;
+    while (waited < wait_limit_ms) : (waited += 50) {
+        if (dir.readFileAlloc(io, name, allocator, .limited(1 << 20))) |contents| {
+            defer allocator.free(contents);
+            var lines = std.mem.splitScalar(u8, contents, '\n');
+            while (lines.next()) |line| {
+                if (std.mem.indexOf(u8, line, needle) == null) continue;
+                const row = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+                defer row.deinit();
+                return std.json.Stringify.valueAlloc(allocator, row.value.object.get("fields").?, .{});
+            }
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    std.debug.print("never saw {s} in {s}\n", .{ event, name });
+    return error.ExecutionRecordNeverWritten;
+}
+
+fn runPhase(control: *product_control.Runtime, task_id: u64) task_state.RunPhase {
+    return task_state.runPhase(&control.testTask(task_id).?.durable.runs[0].?);
+}
+
+/// Turns the loop until the Task's first Run has a terminal phase.
+fn waitRunEnded(control: *product_control.Runtime, owner: *execution_client.Owner, task_id: u64) !task_state.RunPhase {
+    var waited: u64 = 0;
+    while (waited < wait_limit_ms) : (waited += wait_tick_ms) {
+        try turn(control, owner);
+        const phase = runPhase(control, task_id);
+        if (task_state.isTerminalPhase(phase)) return phase;
+        try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
+    }
+    printSnapshot(control);
+    return error.RunNeverEnded;
+}
+
+const ShortageCase = struct {
+    /// The execution process's window, opened by the file it waits for.
+    execution_ms: ?u64 = null,
+    /// This process's window.
+    window_ms: ?u64 = null,
+    /// Ask for a third Task's Run while the execution process's window is
+    /// open: a Session made and a request thread started in the shortage.
+    third_task: bool = false,
+    /// Whether one side's allowance is spent before its window closes.
+    exhausted: enum { neither, execution, window } = .neither,
+};
+
+fn rideOutShortage(case: ShortageCase) !void {
+    const logging = @import("app_logging");
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var logs = std.testing.tmpDir(.{});
+    defer logs.cleanup();
+    const directory = try logs.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(directory);
+    const trigger = try std.fs.path.join(allocator, &.{ directory, "starve-now" });
+    defer allocator.free(trigger);
+    const starve_argument = try std.fmt.allocPrint(allocator, "--starve-on={s}:{d}", .{ trigger, case.execution_ms orelse 0 });
+    defer allocator.free(starve_argument);
+    const argv: []const []const u8 = if (case.execution_ms != null)
+        &.{ fixture, "--with-runtime", "--hold-every-run", starve_argument }
+    else
+        &.{ fixture, "--with-runtime", "--hold-every-run" };
+
+    var window: starvation.Starvation = .{ .child = allocator };
+    starvation.process = &window;
+    defer starvation.process = null;
+    var wake: Wake = .{};
+    var owner: execution_client.Owner = undefined;
+    try owner.init(io, window.allocator(), .{
+        .identity = matching_identity,
+        .message_limits = fixture_message_limits,
+        .queue_limits = .{},
+        .spawn = .{ .explicit = argv },
+        .wake = wake.notifier(),
+        .refuse_thread = starvation.refuseThread,
+        .logging = .{ .directory = directory, .session = logging.newSession(io) },
+    });
+    var recorded: ShortageLog = .{};
+    owner.options.log_sink = recorded.sink();
+    defer owner.deinit();
+    defer window.finish();
+
+    var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), shortage_limits, lifecycle.productControlConfiguration());
+    defer control.deinit();
+    // Two Runs in flight, each held inside `execute` over there.
+    const first = try createRunningTask(&control, "first");
+    try waitEvents(&owner, 1);
+    const second = try createRunningTask(&control, "second");
+    try waitEvents(&owner, 2);
+    const process = owner.currentProcess().?;
+    const pid = recorded.snapshot().pid;
+    try std.testing.expect(pid != 0);
+
+    // The shortage: the execution process's first, so that a request this
+    // side sends late in its own reaches that one still short.
+    if (case.execution_ms != null) {
+        const file = try logs.dir.createFile(io, "starve-now", .{});
+        file.close(io);
+        // It looks for the file every 10 ms. Gone again before anything
+        // could start another process, which would find it too.
+        try std.Io.sleep(io, .fromMilliseconds(100), .awake);
+        try logs.dir.deleteFile(io, "starve-now");
+    }
+    if (case.window_ms) |ms| try window.openFor(io, ms);
+    // What crosses the link while it lasts: a Stop, both ways, and the
+    // events and terminal it brings back.
+    try control.stopTask(first, &.{});
+    const third: ?u64 = if (case.third_task) try createRunningTask(&control, "third") else null;
+
+    switch (case.exhausted) {
+        .neither => {
+            // The Stop's Run ends as stopped, not cut off.
+            const stopped = try waitRunEnded(&control, &owner, first);
+            try std.testing.expect(stopped != .interrupted);
+            if (third != null) try waitEvents(&owner, 3);
+            window.finish();
+            // The same process, never given up, and the other Runs in flight.
+            try std.testing.expectEqual(@as(?u32, process), owner.currentProcess());
+            try std.testing.expectEqual(@as(usize, 0), recorded.snapshot().losses);
+            try std.testing.expectEqual(task_state.RunPhase.running, runPhase(&control, second));
+            if (third) |id| try std.testing.expectEqual(task_state.RunPhase.running, runPhase(&control, id));
+
+            // Each side that was short logs one summary once it is quiet.
+            if (case.execution_ms != null) {
+                const fields = try waitExecutionRecord(logs.dir, pid, "execution.shortage_ended");
+                defer allocator.free(fields);
+                const summary = try parseSummary(fields);
+                defer summary.deinit();
+                try std.testing.expectEqualStrings("recovered", summary.value.outcome);
+                // The request copy the reader could not make, waited out.
+                try std.testing.expect((summary.value.receive_copy orelse 0) >= 1);
+                try std.testing.expect(summary.value.waited_ms >= 100);
+            }
+            if (case.window_ms != null) {
+                var waited: u64 = 0;
+                while (recorded.snapshot().shortages == 0) : (waited += wait_tick_ms) {
+                    if (waited >= wait_limit_ms) return error.ShortageNeverSummarized;
+                    try turn(&control, &owner);
+                    try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
+                }
+                const observed = recorded.snapshot();
+                try std.testing.expectEqual(@as(usize, 1), observed.shortages);
+                try std.testing.expectEqual(log.Level.warn, observed.shortage_level);
+                const summary = try parseSummary(observed.shortage.json());
+                defer summary.deinit();
+                try std.testing.expectEqualStrings("recovered", summary.value.outcome);
+                // The Stop's request, encoded once the window closed.
+                try std.testing.expect((summary.value.encode orelse 0) >= 1);
+                try std.testing.expect(summary.value.waited_ms >= 100);
+            }
+
+            // After it, the link answers as it always did.
+            try control.stopTask(second, &.{});
+            try std.testing.expect(try waitRunEnded(&control, &owner, second) != .interrupted);
+            if (third) |id| {
+                try control.stopTask(id, &.{});
+                try std.testing.expect(try waitRunEnded(&control, &owner, id) != .interrupted);
+            }
+            try std.testing.expectEqual(@as(?u32, process), owner.currentProcess());
+            try std.testing.expectEqual(@as(usize, 0), recorded.snapshot().losses);
+        },
+        .execution => {
+            // Past its allowance the execution process ends as it always
+            // did, and its Runs are cut off with it.
+            try std.testing.expectEqual(task_state.RunPhase.interrupted, try waitRunEnded(&control, &owner, second));
+            window.finish();
+            const observed = recorded.snapshot();
+            try std.testing.expectEqual(@as(usize, 1), observed.losses);
+            const Loss = struct { reason: []const u8 };
+            const loss = try std.json.parseFromSlice(Loss, allocator, observed.loss.json(), .{ .ignore_unknown_fields = true });
+            defer loss.deinit();
+            try std.testing.expectEqualStrings("link_closed", loss.value.reason);
+            const fields = try waitExecutionRecord(logs.dir, pid, "execution.shortage_ended");
+            defer allocator.free(fields);
+            const summary = try parseSummary(fields);
+            defer summary.deinit();
+            try std.testing.expectEqualStrings("exhausted", summary.value.outcome);
+            try std.testing.expect(summary.value.span_ms >= 1_500);
+            const exiting = try waitExecutionRecord(logs.dir, pid, "execution.exiting");
+            defer allocator.free(exiting);
+            try std.testing.expect(std.mem.indexOf(u8, exiting, "\"reason\":\"resource_unavailable\"") != null);
+        },
+        .window => {
+            // Past this side's allowance the process is given up, as a call
+            // that could not be sent always gave it up.
+            try std.testing.expectEqual(task_state.RunPhase.interrupted, try waitRunEnded(&control, &owner, second));
+            window.finish();
+            const observed = recorded.snapshot();
+            try std.testing.expectEqual(@as(usize, 1), observed.losses);
+            const Loss = struct { reason: []const u8 };
+            const loss = try std.json.parseFromSlice(Loss, allocator, observed.loss.json(), .{ .ignore_unknown_fields = true });
+            defer loss.deinit();
+            try std.testing.expectEqualStrings("call_failed", loss.value.reason);
+            try std.testing.expectEqual(@as(usize, 1), observed.shortages);
+            try std.testing.expectEqual(log.Level.@"error", observed.shortage_level);
+            const summary = try parseSummary(observed.shortage.json());
+            defer summary.deinit();
+            try std.testing.expectEqualStrings("exhausted", summary.value.outcome);
+            try std.testing.expect(summary.value.span_ms >= 1_500);
+        },
+    }
+}
+
+test "a second-long shortage in the execution process is waited out: no Run is cut off and the link answers after it" {
+    try rideOutShortage(.{ .execution_ms = 1_000, .third_task = true });
+}
+
+test "a second-long shortage in the window's own process is waited out without giving the execution process up" {
+    try rideOutShortage(.{ .window_ms = 1_000 });
+}
+
+test "a shortage in both processes at once is waited out on each side, inside the heartbeat's deadline" {
+    // The window's own opens 100 ms into the execution process's and ends
+    // 400 ms before it, so the Stop it holds back reaches that process still
+    // short: each side waits in turn, inside one shortage of both.
+    try rideOutShortage(.{ .execution_ms = 1_500, .window_ms = 1_000 });
+}
+
+test "an execution process still short when its allowance is spent ends as before, after logging the shortage" {
+    try rideOutShortage(.{ .execution_ms = 2_500, .exhausted = .execution });
+}
+
+test "a window still short when its allowance is spent gives the process up as before, after logging the shortage" {
+    try rideOutShortage(.{ .window_ms = 2_500, .exhausted = .window });
+}

@@ -306,6 +306,7 @@ const foundationEngines = [
   "metawork_select_start",
   "metawork_storage_sqlite",
   "metawork_commit_headroom",
+  "metawork_thread",
 ];
 
 /**
@@ -450,6 +451,13 @@ const foundationSystemSymbols = new Map([
   [
     "src/foundation/commit_headroom.zig",
     { kernel32: ["K32GetPerformanceInfo"] },
+  ],
+  [
+    "src/foundation/thread.zig",
+    {
+      kernel32: ["GetCurrentThreadStackLimits"],
+      ntdll: ["NtTerminateThread"],
+    },
   ],
 ]);
 

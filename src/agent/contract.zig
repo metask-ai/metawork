@@ -193,8 +193,9 @@ pub const decodePermissionRequest = wire.decodePermissionRequest;
 pub const image_generation_limits = image_generation.production_limits;
 /// The most outputs one Run can have: the distinct files presented or added
 /// by the user, and what GenerateImage and GenerateVideo save besides.
-pub const max_outputs_per_run = outputs.max_shown_per_run + image_generation.production_limits.sends_per_run + 1;
+pub const max_outputs_per_run = outputs.max_shown_per_run + outputs.max_generated_per_run;
 pub const max_shown_outputs_per_run = outputs.max_shown_per_run;
+pub const max_generated_outputs_per_run = outputs.max_generated_per_run;
 
 /// Whether a successful result of this Host tool may carry output receipts:
 /// the tool shows files or saves new ones.

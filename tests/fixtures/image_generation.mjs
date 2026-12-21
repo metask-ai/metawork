@@ -63,6 +63,7 @@ let dialogueCalls = 0;
 let videoPolls = 0;
 let videoDownloads = 0;
 const pending = [];
+let paired = false;
 // The gateway's own error answer (writeOAIError): JSON, code null.
 function gatewayError(response, status, type, message) {
   response.writeHead(status, { "content-type": "application/json" });
@@ -247,9 +248,15 @@ const server = createServer(async (request, response) => {
       });
       if (mode === "hold") return;
       if (mode === "deadline-mixed" && imageCalls === 1) return;
+      // A request after the first pair, which waited for its memory, is
+      // answered at once.
+      if (mode === "concurrent-quota" && paired) return image(response);
       if (["concurrent", "concurrent-quota", "cross-session"].includes(mode)) {
         pending.push(response);
-        if (pending.length === 2) pending.splice(0).forEach(image);
+        if (pending.length === 2) {
+          paired = true;
+          pending.splice(0).forEach(image);
+        }
         return;
       }
       if (mode === "drop-first" && imageCalls === 1)
@@ -1202,7 +1209,11 @@ const server = createServer(async (request, response) => {
     let body;
     if (seen < count) {
       body = protocolToolSse("anthropic", seen + 1, "GenerateImage", args);
-      if (["concurrent", "concurrent-quota", "deadline-mixed"].includes(mode)) {
+      if (
+        ["concurrent", "concurrent-quota", "deadline-mixed", "queued"].includes(
+          mode,
+        )
+      ) {
         const events = body
           .trim()
           .split("\n\n")

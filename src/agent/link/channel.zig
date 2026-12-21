@@ -16,21 +16,33 @@
 //! method whose answer needs the main thread to consume first.
 //!
 //! `trySubmit` never waits, and is for what may not: a frame sent under a lock
-//! the writer's progress could need, or from a thread that must keep its
-//! cadence -- the credit and ping frames.
+//! the writer's progress could need.
 //!
 //! Control messages have their own queue and their own reserved capacity, and
 //! the writer drains it between fragments rather than between messages. That
 //! is what makes "a Stop waits behind at most one fragment" true rather than
 //! aspirational: without it, a Stop queued behind an 11 MB Run input would
-//! wait for all of it.
+//! wait for all of it. A control message is a few bytes, kept in a slot set
+//! aside when the link starts, so queueing one never allocates and never
+//! waits -- it is what a thread on a clock sends.
 //!
-//! One control frame needs neither: the last one a process sends as it ends
-//! for want of memory (`queueFinal`). It lives in a buffer the queue owns
-//! from the start, goes ahead of everything queued -- between fragments, like
-//! any control frame -- and is waited for only until a deadline the ending
-//! process chooses, so a writer stuck on a peer that does not read costs that
-//! frame and nothing else.
+//! The heartbeat -- a ping one way, its pong the other -- has one slot of its
+//! own beside that queue, which the writer takes first. A newer heartbeat
+//! replaces one still unwritten, so it is never refused for room and never
+//! waits behind other control: the peer judges this side alive by the latest
+//! answer, not by every one. Like the rest of the link it may be late while
+//! the writer is blocked on a peer that does not read.
+//!
+//! A copy refused for lack of memory -- the writer's copy of a message, the
+//! reader's room to reassemble one -- is waited out within the process's
+//! allowance for a shortage (`shortage.zig`), when the link has one.
+//!
+//! The last control frame a process sends as it ends for want of memory
+//! (`queueFinal`) has a slot of its own too, taken before the heartbeat, so
+//! it goes ahead of everything queued -- between fragments, like any control
+//! frame. Its sender waits for it to be written only until a deadline it
+//! chooses, so a writer stuck on a peer that does not read costs that frame
+//! and nothing else.
 //!
 //! `Inbound` reads frames and reassembles messages. It needs one reassembly
 //! buffer, because the writer sends one data message at a time, and one small
@@ -42,6 +54,7 @@
 
 const std = @import("std");
 const frame = @import("frame.zig");
+const shortage = @import("shortage.zig");
 
 /// Stack for a thread that only moves bytes: the writer, a reader, a reaper.
 ///
@@ -60,23 +73,22 @@ pub const initial_assembly_bytes: usize = 64 * 1024;
 /// A buffer above this is given back once the message it held is delivered.
 pub const retained_assembly_bytes: usize = 1024 * 1024;
 
-/// Room for the last control frame, `queueFinal`'s.
-pub const final_payload_bytes: usize = 64;
+/// The largest control payload this side sends: a control frame is a tag
+/// and at most two integers (`rpc.Control`), and each queued one is kept in a
+/// slot of this size, set aside when the link starts.
+pub const max_control_payload_bytes: usize = 32;
 
 pub const Limits = struct {
     /// Queued data messages, excluding the control reservation.
     data_count: usize = 256,
     /// Queued data payload bytes, excluding the control reservation.
     data_bytes: usize = 24 * 1024 * 1024,
-    /// Control slots, which data can never occupy.
+    /// Control slots, which data can never occupy. The heartbeat's slot is
+    /// apart from these.
     control_count: usize = 32,
-    /// Control payload bytes, which data can never occupy.
-    control_bytes: usize = 64 * 1024,
 
     pub fn valid(self: Limits) bool {
-        return self.data_count > 0 and self.data_bytes > 0 and
-            self.control_count > 0 and self.control_bytes > 0 and
-            self.control_bytes >= frame.max_fragment_payload_bytes;
+        return self.data_count > 0 and self.data_bytes > 0 and self.control_count > 0;
     }
 };
 
@@ -95,6 +107,25 @@ const Message = struct {
     payload: []u8,
 };
 
+/// A control message, by value: the writer takes a copy under the lock, so
+/// its slot is free again the moment it is taken.
+const ControlMessage = struct {
+    correlation: u64,
+    len: u8,
+    bytes: [max_control_payload_bytes]u8,
+
+    fn init(correlation: u64, payload: []const u8) ControlMessage {
+        std.debug.assert(payload.len <= max_control_payload_bytes);
+        var message: ControlMessage = .{ .correlation = correlation, .len = @intCast(payload.len), .bytes = undefined };
+        @memcpy(message.bytes[0..payload.len], payload);
+        return message;
+    }
+
+    fn slice(self: *const ControlMessage) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
 pub const Outbound = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -105,18 +136,22 @@ pub const Outbound = struct {
     condition: std.Io.Condition = .init,
 
     data: Ring,
-    control: Ring,
+    control: ControlRing,
+    /// The newest heartbeat not yet written.
+    heartbeat: ?ControlMessage = null,
     closing: bool = false,
     failed: bool = false,
     writer: ?std.Thread = null,
+    /// The process's allowance for a shortage, which a refused copy waits
+    /// within. Set before the link is used; none means a refusal is final.
+    shortage: ?*shortage.Shortage = null,
     /// Fragments written since start, for the ordering tests.
     fragments_written: u64 = 0,
 
-    /// The last control frame, under `mutex` until the writer takes it and
-    /// unchanged from then on.
-    final: [final_payload_bytes]u8 = undefined,
-    final_len: usize = 0,
-    final_state: enum { none, queued, taken } = .none,
+    /// The last control frame, until the writer takes it; `final_put` once
+    /// one has been put, which happens once.
+    final: ?ControlMessage = null,
+    final_put: bool = false,
     /// Set once the last frame is written, or once the writer has stopped
     /// without writing it.
     final_settled: std.Io.Event = .unset,
@@ -148,6 +183,28 @@ pub const Outbound = struct {
         }
     };
 
+    const ControlRing = struct {
+        slots: []ControlMessage,
+        head: usize = 0,
+        tail: usize = 0,
+        queued: usize = 0,
+
+        fn push(self: *ControlRing, message: ControlMessage) void {
+            std.debug.assert(self.queued < self.slots.len);
+            self.slots[self.tail] = message;
+            self.tail = (self.tail + 1) % self.slots.len;
+            self.queued += 1;
+        }
+
+        fn pop(self: *ControlRing) ?ControlMessage {
+            if (self.queued == 0) return null;
+            const message = self.slots[self.head];
+            self.head = (self.head + 1) % self.slots.len;
+            self.queued -= 1;
+            return message;
+        }
+    };
+
     pub const StartError = error{InvalidLimits} ||
         std.mem.Allocator.Error || std.Thread.SpawnError;
 
@@ -162,9 +219,8 @@ pub const Outbound = struct {
         const data_slots = try allocator.alloc(?Message, limits.data_count);
         errdefer allocator.free(data_slots);
         @memset(data_slots, null);
-        const control_slots = try allocator.alloc(?Message, limits.control_count);
+        const control_slots = try allocator.alloc(ControlMessage, limits.control_count);
         errdefer allocator.free(control_slots);
-        @memset(control_slots, null);
         self.* = .{
             .io = io,
             .allocator = allocator,
@@ -190,7 +246,6 @@ pub const Outbound = struct {
         if (self.writer) |thread| thread.join();
         self.writer = null;
         self.mutex.lockUncancelable(self.io);
-        while (self.control.pop()) |message| self.release(message);
         while (self.data.pop()) |message| self.release(message);
         self.mutex.unlock(self.io);
         self.allocator.free(self.data.slots);
@@ -206,19 +261,39 @@ pub const Outbound = struct {
         self.allocator.free(message.payload);
     }
 
-    fn ring(self: *Outbound, kind: frame.Kind) *Ring {
-        return if (kind == .control) &self.control else &self.data;
+    fn admits(self: *Outbound, len: usize) bool {
+        return self.data.queued < self.limits.data_count and
+            self.data.queued_bytes + len <= self.limits.data_bytes;
     }
 
-    fn admits(self: *Outbound, kind: frame.Kind, len: usize) bool {
-        const target = self.ring(kind);
-        const count = if (kind == .control) self.limits.control_count else self.limits.data_count;
-        const bytes = if (kind == .control) self.limits.control_bytes else self.limits.data_bytes;
-        return target.queued < count and target.queued_bytes + len <= bytes;
+    /// A control message: never allocates, never blocks. `busy` when every
+    /// control slot is taken; the senders of control make up a lost one --
+    /// credit carries totals, and a withdrawn callback still gets its answer.
+    pub fn submitControl(self: *Outbound, correlation: u64, payload: []const u8) Submission {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closing or self.failed) return .closed;
+        if (self.control.queued == self.control.slots.len) return .busy;
+        self.control.push(.init(correlation, payload));
+        self.condition.broadcast(self.io);
+        return .queued;
     }
 
-    /// Never blocks: `busy` when there is no room now. For a frame that must
-    /// not wait for the writer -- one sent under a lock, or on a clock.
+    /// The heartbeat: a ping on the UI half, its pong on the execution half.
+    /// Never allocates, never blocks, and never `busy`: it replaces a
+    /// heartbeat still unwritten.
+    pub fn submitHeartbeat(self: *Outbound, payload: []const u8) Submission {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closing or self.failed) return .closed;
+        self.heartbeat = .init(0, payload);
+        self.condition.broadcast(self.io);
+        return .queued;
+    }
+
+    /// Never blocks: `busy` when there is no room now, and a refused copy is
+    /// not waited out. For a frame that must not wait for the writer -- one
+    /// sent under a lock.
     pub fn trySubmit(
         self: *Outbound,
         kind: frame.Kind,
@@ -230,7 +305,9 @@ pub const Outbound = struct {
 
     /// Blocks until there is room, the link closes, or the message cannot be
     /// admitted at all. Room comes as the writer moves on; a link that fails
-    /// wakes every waiter with `closed`.
+    /// wakes every waiter with `closed`. A copy refused for lack of memory is
+    /// waited out within the link's allowance; `OutOfMemory` is a refusal
+    /// that outlasted it.
     pub fn submitWaiting(
         self: *Outbound,
         kind: frame.Kind,
@@ -240,18 +317,17 @@ pub const Outbound = struct {
         return self.submit(kind, correlation, payload, true);
     }
 
-    /// Puts `payload` ahead of everything queued as the last control frame
-    /// this link sends. Copies it into room the queue already owns, so it
-    /// allocates nothing, and never waits. False when the link has closed or
-    /// failed, or a last frame was already put.
+    /// Puts `payload` ahead of everything queued, the heartbeat included,
+    /// as the last control frame this link sends. Like any control message
+    /// it is kept by value in a slot of its own, so this allocates nothing,
+    /// and it never waits. False when the link has closed or failed, or a
+    /// last frame was already put.
     pub fn queueFinal(self: *Outbound, payload: []const u8) bool {
-        std.debug.assert(payload.len <= final_payload_bytes);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.closing or self.failed or self.final_state != .none) return false;
-        @memcpy(self.final[0..payload.len], payload);
-        self.final_len = payload.len;
-        self.final_state = .queued;
+        if (self.closing or self.failed or self.final_put) return false;
+        self.final = .init(0, payload);
+        self.final_put = true;
         self.condition.broadcast(self.io);
         return true;
     }
@@ -271,8 +347,14 @@ pub const Outbound = struct {
         wait: bool,
     ) std.mem.Allocator.Error!Submission {
         std.debug.assert(!kind.empty() or payload.len == 0);
-        std.debug.assert(kind != .control or payload.len <= frame.max_fragment_payload_bytes);
-        const owned = try self.allocator.dupe(u8, payload);
+        // Control goes through its own slots.
+        std.debug.assert(kind != .control);
+        const owned = copy: while (true) {
+            break :copy self.allocator.dupe(u8, payload) catch |err| {
+                if (wait and shortage.waitOut(self.shortage, .send_copy)) continue :copy;
+                return err;
+            };
+        };
         var keep = false;
         defer if (!keep) {
             std.crypto.secureZero(u8, owned);
@@ -281,69 +363,71 @@ pub const Outbound = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         // A message larger than the whole bound would wait forever.
-        const bytes = if (kind == .control) self.limits.control_bytes else self.limits.data_bytes;
-        if (payload.len > bytes) return .busy;
+        if (payload.len > self.limits.data_bytes) return .busy;
         while (true) {
             if (self.closing or self.failed) return .closed;
-            if (self.admits(kind, owned.len)) break;
+            if (self.admits(owned.len)) break;
             if (!wait) return .busy;
             self.condition.waitUncancelable(self.io, &self.mutex);
         }
-        self.ring(kind).push(.{ .kind = kind, .correlation = correlation, .payload = owned });
+        self.data.push(.{ .kind = kind, .correlation = correlation, .payload = owned });
         keep = true;
         self.condition.broadcast(self.io);
         return .queued;
     }
 
-    const Next = union(enum) { final, message: Message };
+    const Taken = union(enum) {
+        final: ControlMessage,
+        control: ControlMessage,
+        data: Message,
+    };
 
-    fn take(self: *Outbound) ?Next {
+    fn take(self: *Outbound) ?Taken {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         while (true) {
-            if (self.takeFinalLocked()) return .final;
-            if (self.control.pop()) |message| {
-                self.condition.broadcast(self.io);
-                return .{ .message = message };
-            }
+            if (self.takeFinalLocked()) |message| return .{ .final = message };
+            if (self.takeControlLocked()) |message| return .{ .control = message };
             if (self.data.pop()) |message| {
                 self.condition.broadcast(self.io);
-                return .{ .message = message };
+                return .{ .data = message };
             }
             if (self.closing or self.failed) return null;
             self.condition.waitUncancelable(self.io, &self.mutex);
         }
     }
 
+    /// The heartbeat first, then the control queue.
+    fn takeControlLocked(self: *Outbound) ?ControlMessage {
+        if (self.heartbeat) |message| {
+            self.heartbeat = null;
+            return message;
+        }
+        return self.control.pop();
+    }
+
     /// Control queued while a data message is mid-flight, taken between
     /// fragments.
-    fn takeControl(self: *Outbound) ?Message {
+    fn takeControl(self: *Outbound) ?ControlMessage {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const message = self.control.pop() orelse return null;
-        self.condition.broadcast(self.io);
+        return self.takeControlLocked();
+    }
+
+    fn takeFinalLocked(self: *Outbound) ?ControlMessage {
+        const message = self.final orelse return null;
+        self.final = null;
         return message;
     }
 
-    fn takeFinalLocked(self: *Outbound) bool {
-        if (self.final_state != .queued) return false;
-        self.final_state = .taken;
-        return true;
-    }
-
-    fn takeFinal(self: *Outbound) bool {
+    fn takeFinal(self: *Outbound) ?ControlMessage {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         return self.takeFinalLocked();
     }
 
-    fn writeFinal(self: *Outbound) bool {
-        const written = self.writeFrame(.{
-            .kind = .control,
-            .final = true,
-            .correlation = 0,
-            .payload_len = @intCast(self.final_len),
-        }, self.final[0..self.final_len]);
+    fn writeFinal(self: *Outbound, message: ControlMessage) bool {
+        const written = self.writeControl(message);
         self.final_written.store(written, .release);
         self.final_settled.set(self.io);
         return written;
@@ -360,21 +444,30 @@ pub const Outbound = struct {
         // Whoever waits for the last frame stops waiting once nothing will
         // write it.
         defer self.final_settled.set(self.io);
-        while (self.take()) |next| {
-            switch (next) {
-                .final => if (!self.writeFinal()) return self.fail(),
-                .message => |message| {
-                    var current = message;
-                    if (!self.writeMessage(current)) {
-                        self.release(current);
-                        self.fail();
-                        return;
-                    }
-                    self.release(current);
-                    current = undefined;
+        while (self.take()) |taken| {
+            const written = switch (taken) {
+                .final => |message| self.writeFinal(message),
+                .control => |message| self.writeControl(message),
+                .data => |message| written: {
+                    const ok = self.writeMessage(message);
+                    self.release(message);
+                    break :written ok;
                 },
+            };
+            if (!written) {
+                self.fail();
+                return;
             }
         }
+    }
+
+    fn writeControl(self: *Outbound, message: ControlMessage) bool {
+        return self.writeFrame(.{
+            .kind = .control,
+            .final = true,
+            .correlation = message.correlation,
+            .payload_len = message.len,
+        }, message.slice());
     }
 
     fn writeMessage(self: *Outbound, message: Message) bool {
@@ -393,11 +486,9 @@ pub const Outbound = struct {
             offset += take_bytes;
             if (final) break;
             // Between fragments, and only here, a control message may pass.
-            if (self.takeFinal() and !self.writeFinal()) return false;
+            if (self.takeFinal()) |last| if (!self.writeFinal(last)) return false;
             while (self.takeControl()) |control| {
-                const ok = self.writeMessage(control);
-                self.release(control);
-                if (!ok) return false;
+                if (!self.writeControl(control)) return false;
             }
         }
         return true;
@@ -499,6 +590,9 @@ pub const Inbound = struct {
     in_progress: ?struct { kind: frame.Kind, correlation: u64 } = null,
     /// A control frame's payload, read apart from any reassembly.
     control: []u8,
+    /// The process's allowance for a shortage, which room refused for a
+    /// message waits within. Set before `run`; none means a refusal is final.
+    shortage: ?*shortage.Shortage = null,
 
     pub const InitError = error{InvalidLimits} || std.mem.Allocator.Error;
 
@@ -590,7 +684,13 @@ pub const Inbound = struct {
             }
             if (self.assembled + header.payload_len > limit)
                 return .{ .violation = .message_too_large };
-            self.reserve(self.assembled + header.payload_len) catch return .out_of_memory;
+            while (true) {
+                self.reserve(self.assembled + header.payload_len) catch {
+                    if (shortage.waitOut(self.shortage, .read_buffer)) continue;
+                    return .out_of_memory;
+                };
+                break;
+            }
             if (header.payload_len != 0) {
                 self.reader.readSliceAll(
                     self.assembly[self.assembled..][0..header.payload_len],
@@ -865,14 +965,12 @@ test "the data bound is enforced without blocking the caller that cannot wait" {
         .data_count = 1,
         .data_bytes = 8,
         .control_count = 1,
-        .control_bytes = frame.max_fragment_payload_bytes,
     };
     var outbound: Outbound = build: {
         const data_slots = try allocator.alloc(?Message, limits.data_count);
         errdefer allocator.free(data_slots);
         @memset(data_slots, null);
-        const control_slots = try allocator.alloc(?Message, limits.control_count);
-        @memset(control_slots, null);
+        const control_slots = try allocator.alloc(ControlMessage, limits.control_count);
         break :build .{
             .io = io,
             .allocator = allocator,
@@ -903,10 +1001,14 @@ test "the data bound is enforced without blocking the caller that cannot wait" {
         try outbound.trySubmit(.request, 3, "0123456789"),
     );
     // Control keeps its own capacity even while data is at its bound.
-    try testing.expectEqual(
-        Submission.queued,
-        try outbound.trySubmit(.control, 0, "stop"),
-    );
+    try testing.expectEqual(Submission.queued, outbound.submitControl(0, "stop"));
+    // Until its own slots are taken.
+    try testing.expectEqual(Submission.busy, outbound.submitControl(0, "more"));
+    // The heartbeat is never refused for room: a newer one replaces the
+    // one still unwritten.
+    try testing.expectEqual(Submission.queued, outbound.submitHeartbeat("ping 1"));
+    try testing.expectEqual(Submission.queued, outbound.submitHeartbeat("ping 2"));
+    try testing.expectEqualStrings("ping 2", outbound.heartbeat.?.slice());
 }
 
 test "a closed outbound reports closed rather than accepting bytes it cannot send" {
@@ -936,9 +1038,8 @@ test "control overtakes a fragmented data message instead of waiting for it" {
     // `writeMessage` directly, with the control message already queued. That
     // is the exact code path the writer thread runs, and the one that has to
     // check the control queue between fragments rather than between messages.
-    const control_slots = try allocator.alloc(?Message, 4);
+    const control_slots = try allocator.alloc(ControlMessage, 4);
     defer allocator.free(control_slots);
-    @memset(control_slots, null);
     const data_slots = try allocator.alloc(?Message, 4);
     defer allocator.free(data_slots);
     @memset(data_slots, null);
@@ -953,11 +1054,7 @@ test "control overtakes a fragmented data message instead of waiting for it" {
     const big = try allocator.alloc(u8, frame.max_fragment_payload_bytes * 4);
     defer allocator.free(big);
     @memset(big, 7);
-    outbound.control.push(.{
-        .kind = .control,
-        .correlation = 0,
-        .payload = try allocator.dupe(u8, "stop"),
-    });
+    outbound.control.push(.init(0, "stop"));
     try testing.expect(outbound.writeMessage(.{
         .kind = .event,
         .correlation = 0,
@@ -999,9 +1096,10 @@ test "the last control frame goes out between fragments while every allocation f
     defer file.close(io);
 
     // A queue whose allocator refuses everything, as a process out of
-    // memory has. Driven by hand, as above, so the order is not a race.
+    // memory has, and no allowance to wait one out. Driven by hand, as
+    // above, so the order is not a race.
     var refusing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
-    var control_slots: [4]?Message = @splat(null);
+    var control_slots: [4]ControlMessage = undefined;
     var data_slots: [4]?Message = @splat(null);
     var outbound: Outbound = .{
         .io = io,
@@ -1011,8 +1109,12 @@ test "the last control frame goes out between fragments while every allocation f
         .data = .{ .slots = &data_slots },
         .control = .{ .slots = &control_slots },
     };
-    // An ordinary control frame cannot be queued now; the last one can, once.
-    try testing.expectError(error.OutOfMemory, outbound.trySubmit(.control, 0, "pong"));
+    // A data message needs a copy and cannot be queued now. Control lives in
+    // slots of its own and still can; the last frame goes ahead of both it
+    // and the heartbeat, and is put once.
+    try testing.expectError(error.OutOfMemory, outbound.trySubmit(.request, 1, "call"));
+    try testing.expectEqual(Submission.queued, outbound.submitControl(0, "stop"));
+    try testing.expectEqual(Submission.queued, outbound.submitHeartbeat("pong"));
     try testing.expect(outbound.queueFinal("last word"));
     try testing.expect(!outbound.queueFinal("again"));
 
@@ -1029,21 +1131,25 @@ test "the last control frame goes out between fragments while every allocation f
     const replay = try tmp.dir.openFile(io, "link", .{});
     defer replay.close(io);
     var reader = replay.readerStreaming(io, read_buffer);
-    var kinds: [4]frame.Kind = undefined;
-    var final_payload: [final_payload_bytes]u8 = undefined;
-    var final_len: usize = 0;
+    var kinds: [6]frame.Kind = undefined;
+    var controls: [3][max_control_payload_bytes]u8 = undefined;
+    var control_lens: [3]usize = undefined;
+    var control_count: usize = 0;
     for (&kinds) |*kind| {
         var header_bytes: [frame.header_bytes]u8 = undefined;
         try reader.interface.readSliceAll(&header_bytes);
         const header = try frame.decode(&header_bytes);
         kind.* = header.kind;
         if (header.kind == .control) {
-            final_len = header.payload_len;
-            try reader.interface.readSliceAll(final_payload[0..final_len]);
+            control_lens[control_count] = header.payload_len;
+            try reader.interface.readSliceAll(controls[control_count][0..header.payload_len]);
+            control_count += 1;
         } else try reader.interface.discardAll(header.payload_len);
     }
-    try testing.expectEqual([_]frame.Kind{ .event, .control, .event, .event }, kinds);
-    try testing.expectEqualStrings("last word", final_payload[0..final_len]);
+    try testing.expectEqual([_]frame.Kind{ .event, .control, .control, .control, .event, .event }, kinds);
+    try testing.expectEqualStrings("last word", controls[0][0..control_lens[0]]);
+    try testing.expectEqualStrings("pong", controls[1][0..control_lens[1]]);
+    try testing.expectEqualStrings("stop", controls[2][0..control_lens[2]]);
 }
 
 test "a writer that cannot write costs the last frame, not the wait for it" {
@@ -1159,7 +1265,7 @@ test "a control frame queued mid-message travels between its fragments over a re
         std.Thread.yield() catch {};
     };
     try testing.expect(!writer_failed);
-    try testing.expectEqual(Submission.queued, try outbound.trySubmit(.control, 0, "ping"));
+    try testing.expectEqual(Submission.queued, outbound.submitControl(0, "ping"));
 
     // Only now does anything read.
     const Checking = struct {
@@ -1389,7 +1495,7 @@ test "a truncated payload is a close, not a short message" {
 
 test "limits reject a shape the link could not honour" {
     try testing.expect(!(Limits{ .data_count = 0 }).valid());
-    try testing.expect(!(Limits{ .control_bytes = 1 }).valid());
+    try testing.expect(!(Limits{ .control_count = 0 }).valid());
     try testing.expect((Limits{}).valid());
     try testing.expect(!(MessageLimits{
         .event = 0,
@@ -1402,4 +1508,173 @@ test "limits reject a shape the link could not honour" {
         frame.max_fragment_payload_bytes,
         test_message_limits.forKind(.control),
     );
+}
+
+/// Refuses the next `refusals` allocations, or every one while `all` is set,
+/// and passes the rest to `child`. Frees always pass.
+const Starving = struct {
+    child: std.mem.Allocator,
+    refusals: std.atomic.Value(usize) = .init(0),
+    all: std.atomic.Value(bool) = .init(false),
+    refused: std.atomic.Value(usize) = .init(0),
+
+    fn allocator(self: *Starving) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+
+    fn refuse(self: *Starving) bool {
+        if (self.all.load(.acquire)) {
+            _ = self.refused.fetchAdd(1, .monotonic);
+            return true;
+        }
+        var left = self.refusals.load(.acquire);
+        while (left > 0) : (left = self.refusals.load(.acquire)) {
+            if (self.refusals.cmpxchgWeak(left, left - 1, .acq_rel, .acquire) == null) {
+                _ = self.refused.fetchAdd(1, .monotonic);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const self: *Starving = @ptrCast(@alignCast(context));
+        if (self.refuse()) return null;
+        return self.child.rawAlloc(len, alignment, ret);
+    }
+
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
+        const self: *Starving = @ptrCast(@alignCast(context));
+        if (new_len > memory.len and self.refuse()) return false;
+        return self.child.rawResize(memory, alignment, new_len, ret);
+    }
+
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
+        const self: *Starving = @ptrCast(@alignCast(context));
+        if (new_len > memory.len and self.refuse()) return null;
+        return self.child.rawRemap(memory, alignment, new_len, ret);
+    }
+
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const self: *Starving = @ptrCast(@alignCast(context));
+        self.child.rawFree(memory, alignment, ret);
+    }
+};
+
+/// An allowance short enough for a test to spend in real time.
+const test_policy: shortage.Policy = .{ .budget_ms = 200, .interval_ms = 10, .quiet_ms = 400 };
+
+test "the heartbeat and control cross both ways while every allocation is refused" {
+    // Started with memory, then starved: neither the writer's slots nor the
+    // reader's control buffer is allocated after the link starts, so a ping
+    // or pong in a shortage is never the frame that ends the link.
+    const io = testing.io;
+    var starving: Starving = .{ .child = testing.allocator };
+    const allocator = starving.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "link", .{ .read = true, .truncate = true });
+    defer file.close(io);
+
+    var outbound: Outbound = undefined;
+    try outbound.start(io, allocator, file, .{});
+    const read_buffer = try testing.allocator.alloc(u8, 4096);
+    defer testing.allocator.free(read_buffer);
+    var collector: Collector = .{ .allocator = testing.allocator };
+    defer collector.records.deinit(testing.allocator);
+
+    starving.all.store(true, .release);
+    try testing.expectEqual(Submission.queued, outbound.submitHeartbeat("pong 1"));
+    try testing.expectEqual(Submission.queued, outbound.submitControl(9, "cancel"));
+    // Data still needs a copy, and without an allowance the refusal is final.
+    try testing.expectError(error.OutOfMemory, outbound.submitWaiting(.request, 1, "data"));
+    outbound.stop();
+    try testing.expect(starving.refused.load(.acquire) >= 1);
+
+    // Reading back, still starved after the reader started.
+    starving.all.store(false, .release);
+    const replay = try tmp.dir.openFile(io, "link", .{});
+    defer replay.close(io);
+    var reader = replay.readerStreaming(io, read_buffer);
+    var inbound: Inbound = undefined;
+    try inbound.init(io, allocator, &reader.interface, test_message_limits, collector.sink());
+    defer inbound.deinit();
+    starving.all.store(true, .release);
+    try testing.expectEqual(Stopped.peer_closed, inbound.run());
+    starving.all.store(false, .release);
+
+    try testing.expectEqual(@as(usize, 2), collector.records.items.len);
+    // The heartbeat goes first, and nothing else was written.
+    try testing.expectEqual(frame.Kind.control, collector.records.items[0].kind);
+    try testing.expectEqual(@as(u8, 'p'), collector.records.items[0].first);
+    try testing.expectEqual(frame.Kind.control, collector.records.items[1].kind);
+    try testing.expectEqual(@as(u64, 9), collector.records.items[1].correlation);
+}
+
+test "a refused copy is waited out within the allowance, and stays refused once it is spent" {
+    const io = testing.io;
+    var starving: Starving = .{ .child = testing.allocator };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "link", .{ .read = true, .truncate = true });
+    defer file.close(io);
+    var allowance = shortage.Shortage.init(io, .{ .policy = test_policy });
+
+    var outbound: Outbound = undefined;
+    try outbound.start(io, starving.allocator(), file, .{});
+    defer outbound.stop();
+    outbound.shortage = &allowance;
+
+    // Three refusals, then room: queued, after three waits.
+    starving.refusals.store(3, .release);
+    try testing.expectEqual(Submission.queued, try outbound.submitWaiting(.request, 1, "first"));
+    try testing.expectEqual(@as(usize, 3), starving.refused.load(.acquire));
+    // `trySubmit` never waits, so its refusal is final at once.
+    starving.refusals.store(1, .release);
+    try testing.expectError(error.OutOfMemory, outbound.trySubmit(.request, 2, "second"));
+    // Refused throughout: the allowance runs out and the refusal comes back.
+    starving.all.store(true, .release);
+    try testing.expectError(error.OutOfMemory, outbound.submitWaiting(.request, 3, "third"));
+    starving.all.store(false, .release);
+}
+
+test "the reader waits out room refused for a message, within the allowance" {
+    const io = testing.io;
+    const allocator = testing.allocator;
+    var starving: Starving = .{ .child = allocator };
+    // A message larger than the starting buffer, so reading it needs room.
+    const large = try allocator.alloc(u8, frame.max_fragment_payload_bytes);
+    defer allocator.free(large);
+    @memset(large, 0x44);
+    var storage: std.ArrayList(u8) = .empty;
+    defer storage.deinit(allocator);
+    // Two fragments: the second one is what needs the buffer to grow.
+    const fragment = frame.max_fragment_payload_bytes;
+    try appendFrame(&storage, allocator, .{ .kind = .request, .final = false, .correlation = 4, .payload_len = @intCast(fragment) }, large[0..fragment]);
+    try appendFrame(&storage, allocator, .{ .kind = .request, .final = true, .correlation = 4, .payload_len = @intCast(fragment) }, large[0..fragment]);
+
+    var allowance = shortage.Shortage.init(io, .{ .policy = test_policy });
+    for ([_]struct { refusals: usize, all: bool, stopped: Stopped }{
+        .{ .refusals = 2, .all = false, .stopped = .peer_closed },
+        .{ .refusals = 0, .all = true, .stopped = .out_of_memory },
+    }) |case| {
+        var reader = std.Io.Reader.fixed(storage.items);
+        var collector: Collector = .{ .allocator = allocator };
+        defer collector.records.deinit(allocator);
+        var inbound: Inbound = undefined;
+        try inbound.init(io, starving.allocator(), &reader, test_message_limits, collector.sink());
+        defer inbound.deinit();
+        inbound.shortage = &allowance;
+        starving.refused.store(0, .release);
+        starving.refusals.store(case.refusals, .release);
+        starving.all.store(case.all, .release);
+        try testing.expectEqual(case.stopped, inbound.run());
+        starving.all.store(false, .release);
+        starving.refusals.store(0, .release);
+        // The room was refused, and asked for again.
+        try testing.expect(starving.refused.load(.acquire) >= @max(case.refusals, 2));
+        try testing.expectEqual(@as(usize, if (case.stopped == .peer_closed) 1 else 0), collector.records.items.len);
+    }
 }

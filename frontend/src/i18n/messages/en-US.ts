@@ -1712,6 +1712,8 @@ export const enUS = {
   "media.reason.content_rejected":
     "Content doesn't meet the provider's requirements",
   "media.reason.timeout": "Generation timed out",
+  "media.reason.previous_outcome_unknown":
+    "Not sent: the previous video's outcome is unknown",
   "process.deliver_file.running": "Delivering",
   "process.deliver_file.completed": "Delivered",
   "process.deliver_file.failed": "Delivery failed",
