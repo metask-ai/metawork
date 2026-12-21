@@ -4228,15 +4228,17 @@ test("Native SDK use needs no compatibility seam", () => {
   ])
     assert.ok(!existsSync(new URL(path, root)), `retired: ${path}`);
   assert.doesNotMatch(read("build.zig"), /test-installed-host/);
-  // HTML outputs go to the default browser through Runtime.defaultApp and
-  // Runtime.openPath.
+  // HTML outputs go to the default browser. One in the Workspace root goes
+  // as a file, through Runtime.defaultApp and Runtime.openPath. One in a
+  // folder goes as its local web site, through the system opener and only
+  // with the URL the site owner built: http://127.0.0.1:<port>/<name>.
   const platformAdapter = read("src/app/platform.zig");
   assert.doesNotMatch(
     platformAdapter,
     /AssocQueryString|ShellExecute|LSCopyDefaultApplication|LSOpenFromURLSpec|metawork_output_browser_handoff/,
   );
   const browserOpen = platformAdapter.match(
-    /\.browser => \{[\s\S]*?\n {16}\},/,
+    /\.browser => if \(inFolder\(self\.relative\)\) try self\.openSite\(\) else \{[\s\S]*?\n {16}\},/,
   )?.[0];
   assert.ok(browserOpen);
   assert.match(
@@ -4244,6 +4246,50 @@ test("Native SDK use needs no compatibility seam", () => {
     /runtime\.defaultApp\("https", &browser\)[\s\S]*runtime\.openPath\(path, app\)/,
   );
   assert.doesNotMatch(browserOpen, /openExternalUrl|services_value/);
+  const siteOpen = platformAdapter.match(
+    /\n {8}fn openSite\(self: \*FileEffect\) !void \{[\s\S]*?\n {8}\}\n/,
+  )?.[0];
+  assert.ok(siteOpen);
+  assert.match(
+    siteOpen,
+    /const url = sites\.activate\(site\) catch[\s\S]*services_value\.openExternalUrl\(url\) catch/,
+  );
+  assert.doesNotMatch(
+    siteOpen,
+    /openPath|defaultApp|directoryFileUrl|absolutePath|nativePath|"http/,
+  );
+  // The adapter activates a site in that one place, with what its worker
+  // prepared; the URL is built only from the site owner's port and the name
+  // the request rules accept.
+  assert.equal([...platformAdapter.matchAll(/\.activate\(/g)].length, 1);
+  assert.match(
+    platformAdapter,
+    /self\.site = try sites\.prepare\(self\.root, self\.relative, cancelled\)/,
+  );
+  // What the files run, before their tests.
+  const production = (file) =>
+    read(file).split("\nconst testing = std.testing;")[0];
+  const siteOwner = production("src/app/web_site.zig");
+  const siteRules = production("src/app/web_site_request.zig");
+  assert.match(siteRules, /pub const loopback_host = "127\.0\.0\.1";/);
+  assert.equal([...siteRules.matchAll(/"http:\/\//g)].length, 1);
+  assert.doesNotMatch(siteOwner.replace('"http://".len', ""), /"http:\/\//);
+  assert.match(
+    siteRules,
+    /writer\.print\("http:\/\/" \+\+ loopback_host \+\+ ":\{d\}\/", \.\{port\}\)/,
+  );
+  // A site listens on the loopback address only, never answers with CORS,
+  // and hands nothing to the system itself.
+  assert.match(siteOwner, /\.ip4 = \.loopback\(port\)/);
+  assert.doesNotMatch(
+    siteOwner + siteRules,
+    /openExternalUrl|openPath|Access-Control-Allow|\.unspecified|0\.0\.0\.0|INADDR_ANY/,
+  );
+  // The Bridge and the Renderer never name a site, its port or its URL.
+  assert.doesNotMatch(
+    read("src/bridge/dispatcher.zig") + read("src/bridge.zig"),
+    /web_site|WebSite|web-sites/,
+  );
   // The WebView engine comes from the SDK, no process reads the system
   // language, and ⌘Q is an ordinary shutdown.
   assert.doesNotMatch(
