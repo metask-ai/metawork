@@ -533,47 +533,51 @@ test("a failed tile says why while the turn works and is gone once it ended, wit
   await waitFor(() => assert.equal(tiles(mounted.container).length, 0));
 });
 
-test("a failed generation's process row says the reason, never its result's JSON", async () => {
+test("a failed step's process row says why in words, never its result's JSON, which its details keep", async () => {
+  const viewed = generation(4, "failed", {
+    id: "view-4",
+    name: "ViewImage",
+    content: '{"status":"size_limit"}',
+  });
   const run = turn({
     phase: "completed",
     tools: [
       failedWith(2, { status: "provider_rejected", reason: "quota_exhausted" }),
       failedWith(3, { status: "provider_rejected" }),
+      viewed,
     ],
   });
-  const mounted = render(
-    view(
-      createElement(RunProcess, {
-        segment: run.process.segments[0],
-        toolSource: {
-          taskId: "3",
-          runId: "7",
-          securityEpoch: "1",
-          cache: runToolsCacheFor({ id: "3", runs: [run] }, "1"),
-          revision: run.process.revision,
-        },
-        terminal: true,
-        expandedToolIds: new Set(),
-        onToolExpandedChange: () => {},
-      }),
-    ),
-  );
+  const props = (expandedToolIds) => ({
+    segment: run.process.segments[0],
+    toolSource: {
+      taskId: "3",
+      runId: "7",
+      securityEpoch: "1",
+      cache: runToolsCacheFor({ id: "3", runs: [run] }, "1"),
+      revision: run.process.revision,
+    },
+    terminal: true,
+    expandedToolIds,
+    onToolExpandedChange: () => {},
+  });
+  const mounted = render(view(createElement(RunProcess, props(new Set()))));
   await waitFor(() =>
-    assert.equal(mounted.container.querySelectorAll("li").length, 2),
+    assert.equal(mounted.container.querySelectorAll("li").length, 3),
   );
-  const rows = [...mounted.container.querySelectorAll("li")];
-  assert.equal(
-    rows[0].querySelector(".run-process-tool-failure").textContent,
+  const rows = () => [...mounted.container.querySelectorAll("li")];
+  const reasons = rows().map(
+    (row) => row.querySelector(".run-process-tool-failure")?.textContent ?? "",
+  );
+  assert.deepEqual(reasons, [
     "Authorized quota used up",
-  );
-  // Without a reason the row's own "failed" says it.
-  assert.ok(
-    rows[1].querySelector(".run-process-tool-failure") === null,
-    "no reason to show",
-  );
-  for (const row of rows) {
-    assert.match(row.textContent, /^Image generation failed/);
-    assert.doesNotMatch(row.textContent, /[{}"]/);
-  }
+    "Generation failed",
+    "Image too large to view",
+  ]);
+  for (const row of rows()) assert.doesNotMatch(row.textContent, /[{}"]/);
+  // Opened, the step still shows what the tool returned.
+  mounted.rerender(view(createElement(RunProcess, props(new Set(["view-4"])))));
+  const detail = rows()[2].querySelector('[role="region"]');
+  assert.ok(detail !== null, "the step's details are open");
+  assert.match(detail.textContent, /\{"status":"size_limit"\}/);
   await act(async () => {});
 });

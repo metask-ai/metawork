@@ -1692,6 +1692,16 @@ export const enUS = {
   "process.generate_video.failed": "Video generation failed",
   "process.generate_video.count": "{n} videos generated",
   "process.generate_video.one": "{n} video generated",
+  "process.failure.failed": "Failed",
+  "process.failure.stopped": "Stopped",
+  "process.failure.view_image.size_limit": "Image too large to view",
+  "process.failure.view_image.unsupported_format": "Unsupported image format",
+  "process.failure.view_image.missing": "Image not found",
+  "process.failure.view_image.path_denied":
+    "No permission to view this location",
+  "process.failure.view_image.vision_unavailable":
+    "Can't view images right now",
+  "process.failure.view_image.failed": "Couldn't view the image",
   "media.generating": "Generating",
   "media.generating_image": "Generating an image",
   "media.generating_video": "Generating a video",
