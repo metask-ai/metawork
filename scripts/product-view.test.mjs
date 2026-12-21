@@ -400,11 +400,20 @@ test("Output wire consumes only bounded trusted metadata and rejects path author
   const duplicate = structuredClone(value);
   duplicate.taskPage.task.runs[0].outputs.push(structuredClone(runOutput));
   assert.throws(() => decodeAppSnapshot(duplicate));
+  // The Host's bound: 64 presented or added, and 64 generated.
+  const outputs = (length) =>
+    Array.from({ length }, (_, i) => ({
+      ...runOutput,
+      id: (i + 1).toString(16).padStart(32, "0"),
+    }));
+  const full = structuredClone(value);
+  full.taskPage.task.runs[0].outputs = outputs(128);
+  assert.equal(
+    decodeAppSnapshot(full).taskPage.task.runs[0].outputs.length,
+    128,
+  );
   const over = structuredClone(value);
-  over.taskPage.task.runs[0].outputs = Array.from({ length: 70 }, (_, i) => ({
-    ...runOutput,
-    id: (i + 1).toString(16).padStart(32, "0"),
-  }));
+  over.taskPage.task.runs[0].outputs = outputs(129);
   assert.throws(() => decodeAppSnapshot(over));
   const hidden = structuredClone(value);
   delete hidden.taskPage.task.runs[0].outputs[0].open;

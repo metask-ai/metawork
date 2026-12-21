@@ -19,6 +19,14 @@ const catalog_snapshot = @import("metawork_product_skill").catalog;
 const view_cache = @import("view_cache.zig");
 
 pub const default_attachment_file_bytes: usize = 100_000_000;
+
+// ViewImage reads a whole attachment-sized file, decodes it into one pixel
+// buffer and scales and encodes the model image from that: the Agent's
+// per-read reservation must hold all three.
+comptime {
+    std.debug.assert(default_attachment_file_bytes + 2 * 4 * product_attachment.max_image_preview_pixels +
+        product_attachment.max_image_preview_bytes <= lifecycle.view_image.read_bytes);
+}
 pub const default_attachment_count: usize = product_attachment.max_files_per_message;
 
 pub fn persistenceLimits(limits: Limits, workspace_slots: usize) task_persistence.Limits {

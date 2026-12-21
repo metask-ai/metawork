@@ -1356,7 +1356,7 @@ test "GenerateImage callback holding lease before registration observes close an
     work.result.?.deinit();
     try std.testing.expectEqual(wire.HOST_FAILED, invocation.status);
     try std.testing.expectEqual(@as(usize, 0), network.calls);
-    try std.testing.expectEqual(@as(usize, 0), session.image_sends);
+    try std.testing.expectEqual(@as(usize, 0), session.generated);
     try std.testing.expectEqual(@as(usize, 0), runtime.image_budget.used.load(.acquire));
 }
 
@@ -1378,7 +1378,7 @@ test "GenerateImage preallocates result before sending and performs no allocatio
             self.commits += 1;
             // The minimum budget is still held, including result capacity.
             std.testing.expectEqual(self.runtime.image_budget.limit, self.runtime.image_budget.used.load(.acquire)) catch return .{ .failed = .{ .code = .write_failed } };
-            std.testing.expect(!self.runtime.image_budget.acquire(1)) catch return .{ .failed = .{ .code = .write_failed } };
+            std.testing.expect(!self.runtime.image_budget.tryAcquire(std.testing.io, 1)) catch return .{ .failed = .{ .code = .write_failed } };
             // Everything after commit must succeed with all future allocations disabled.
             self.allocator.fail_index = self.allocator.alloc_index;
             return .{ .saved = lifecycle.ImageGenerationReceipt.init("saved.png", bytes.len, .png) catch unreachable };
@@ -1430,16 +1430,470 @@ test "GenerateImage preallocates result before sending and performs no allocatio
     try std.testing.expectEqual(@as(usize, 1), probe.commits);
     try std.testing.expect(std.mem.indexOf(u8, try sdk.borrowedBytes(.{ .ptr = invocation.result.ptr, .len = invocation.result.len }), "\"status\":\"saved\"") != null);
     try std.testing.expect(runtime.image_budget.used.load(.acquire) > 0);
+    // A retained result leaves too little working memory: the next call
+    // waits for it, and sends once it is released.
+    failing.fail_index = std.math.maxInt(usize);
     var blocked: ImageInvocation = .{ .tool = invocation.tool, .identity = invocation.identity };
-    blocked.execute(); // A retained result leaves insufficient working capacity.
-    try std.testing.expectEqual(wire.HOST_FAILED, blocked.status);
-    try std.testing.expectEqualStrings("{\"status\":\"capacity\"}", try sdk.borrowedBytes(.{ .ptr = blocked.result.ptr, .len = blocked.result.len }));
+    const blocked_thread = try std.Thread.spawn(.{}, ImageInvocation.execute, .{&blocked});
+    waitForImageQueue(runtime, 1);
     try std.testing.expectEqual(@as(usize, 1), probe.requests);
-    blocked.release();
     invocation.release();
+    blocked_thread.join();
+    try std.testing.expectEqual(wire.HOST_OK, blocked.status);
+    try std.testing.expectEqual(@as(usize, 2), probe.requests);
+    try std.testing.expectEqual(@as(usize, 2), probe.commits);
+    failing.fail_index = std.math.maxInt(usize);
+    blocked.release();
     try std.testing.expectEqual(@as(usize, 0), runtime.image_budget.used.load(.acquire));
     try std.testing.expectEqual(@as(usize, 3), runtime.image_results_created.load(.acquire));
     try std.testing.expectEqual(@as(usize, 3), runtime.image_results_released.load(.acquire));
+}
+
+/// Until `count` image calls wait for memory. Polls the queue the calls
+/// themselves join; they never leave it without an answer.
+fn waitForImageQueue(runtime: *lifecycle.Runtime, count: usize) void {
+    while (true) {
+        runtime.image_budget.mutex.lockUncancelable(std.testing.io);
+        var queued: usize = 0;
+        var node = runtime.image_budget.queue.first;
+        while (node) |next| : (node = next.next) queued += 1;
+        runtime.image_budget.mutex.unlock(std.testing.io);
+        if (queued == count) return;
+        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+}
+
+/// An image endpoint that holds every request until the call is stopped,
+/// or, once `answer` is set, answers each with `body`.
+const HeldImageTransport = struct {
+    body: []const u8,
+    requests: std.atomic.Value(usize) = .init(0),
+    answer: std.atomic.Value(bool) = .init(false),
+    /// Whether a held request may end only when the test lets it, past its
+    /// cancellation.
+    ignore_cancellation: bool = false,
+    released: std.Io.Event = .unset,
+    fn perform(context: ?*anyopaque, _: lifecycle.CompletionHttpRequest, token: *const lifecycle.CompletionCancellation, buffer: []u8) lifecycle.CompletionTransportError!lifecycle.CompletionTransportResponse {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        _ = self.requests.fetchAdd(1, .acq_rel);
+        if (!self.answer.load(.acquire)) {
+            if (self.ignore_cancellation) self.released.waitUncancelable(std.testing.io) else token.wait(std.testing.io);
+            return error.Cancelled;
+        }
+        @memcpy(buffer[0..self.body.len], self.body);
+        return .{ .status = 200, .body = buffer[0..self.body.len] };
+    }
+    fn commit(_: *anyopaque, bytes: []const u8, format: lifecycle.ImageGenerationFormat, _: *const lifecycle.CompletionCancellation) lifecycle.ImageGenerationOutputResult {
+        return .{ .saved = lifecycle.ImageGenerationReceipt.init("saved.png", bytes.len, format) catch unreachable };
+    }
+};
+
+fn imageResponseBody() ![]u8 {
+    const png = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/agent/testdata/generated.png", std.testing.allocator, .limited(1024));
+    defer std.testing.allocator.free(png);
+    const b64 = try std.testing.allocator.alloc(u8, std.base64.standard.Encoder.calcSize(png.len));
+    defer std.testing.allocator.free(b64);
+    _ = std.base64.standard.Encoder.encode(b64, png);
+    return std.json.Stringify.valueAlloc(std.testing.allocator, .{ .data = .{.{ .b64_json = b64 }} }, .{});
+}
+
+test "GenerateImage calls beyond the memory wait in turn, however many, and Stop ends the waits without sending" {
+    const body = try imageResponseBody();
+    defer std.testing.allocator.free(body);
+    var network: HeldImageTransport = .{ .body = body };
+    fake_core.reset();
+    fake_core.setNextPlan(.controlled);
+    var limits: lifecycle.ImageGenerationLimits = .{};
+    // Memory for two calls; nothing else limits how many a Session runs.
+    limits.memory_bytes = 2 * limits.workingBytes() + 10_000;
+    const runtime = try lifecycle.Runtime.initImageGenerationWithApiForTesting(std.testing.io, std.testing.allocator, &fake_api, .{ .max_sessions = 1 }, .{ .transport = .{ .context = &network, .perform_fn = HeldImageTransport.perform }, .limits = limits });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const session = try openSession(runtime);
+    try session.configureImageGenerationForTesting(.{ .endpoint = "http://127.0.0.1:1/v1/images/generations", .source = "fixture-source", .model = "fixture-image", .credential = "synthetic-image-key", .output = .{ .context = &network, .commit_fn = HeldImageTransport.commit } });
+    const id = try session.prepareRun(.{ .text = "five pictures at once" });
+    var work: ImageRunWork = .{ .session = session, .id = id };
+    const run_thread = try std.Thread.spawn(.{}, ImageRunWork.execute, .{&work});
+    fake_core.waitRunEntered();
+    var invocations: [7]ImageInvocation = undefined;
+    var threads: [7]std.Thread = undefined;
+    for (&invocations, &threads) |*invocation, *thread| {
+        invocation.* = .{ .tool = fake_core.image_tool.?, .identity = imageIdentity(session, id) };
+        thread.* = try std.Thread.spawn(.{}, ImageInvocation.execute, .{invocation});
+    }
+    // Two send and five wait for memory.
+    waitForImageQueue(runtime, 5);
+    while (network.requests.load(.acquire) != 2) std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    _ = try session.requestTermination(id, .{ .interrupted = .user_cancel });
+    for (threads) |thread| thread.join();
+    var unknown: usize = 0;
+    var cancelled: usize = 0;
+    for (&invocations) |*invocation| {
+        try std.testing.expectEqual(wire.HOST_FAILED, invocation.status);
+        const text = try sdk.borrowedBytes(.{ .ptr = invocation.result.ptr, .len = invocation.result.len });
+        // Stopped, not timed out: no reason.
+        if (std.mem.eql(u8, text, "{\"status\":\"outcome_unknown\"}")) unknown += 1 else {
+            try std.testing.expectEqualStrings("{\"status\":\"cancelled\"}", text);
+            cancelled += 1;
+        }
+        invocation.release();
+    }
+    try std.testing.expectEqual(@as(usize, 2), unknown);
+    try std.testing.expectEqual(@as(usize, 5), cancelled);
+    try std.testing.expectEqual(@as(usize, 2), network.requests.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), session.generated);
+    try std.testing.expectEqual(@as(usize, 0), runtime.image_budget.used.load(.acquire));
+    fake_core.releaseControlled();
+    run_thread.join();
+    work.result.?.deinit();
+    try std.testing.expectEqual(runtime.image_results_created.load(.acquire), runtime.image_results_released.load(.acquire));
+}
+
+test "GenerateImage time spent waiting for memory is not the call's, and a call its deadline ends names a timeout" {
+    const body = try imageResponseBody();
+    defer std.testing.allocator.free(body);
+    var network: HeldImageTransport = .{ .body = body, .ignore_cancellation = true };
+    fake_core.reset();
+    fake_core.setNextPlan(.controlled);
+    var limits: lifecycle.ImageGenerationLimits = .{ .timeout_ms = 200 };
+    limits.memory_bytes = limits.workingBytes() + 10_000;
+    const runtime = try lifecycle.Runtime.initImageGenerationWithApiForTesting(std.testing.io, std.testing.allocator, &fake_api, .{ .max_sessions = 1 }, .{ .transport = .{ .context = &network, .perform_fn = HeldImageTransport.perform }, .limits = limits });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const session = try openSession(runtime);
+    try session.configureImageGenerationForTesting(.{ .endpoint = "http://127.0.0.1:1/v1/images/generations", .source = "fixture-source", .model = "fixture-image", .credential = "synthetic-image-key", .output = .{ .context = &network, .commit_fn = HeldImageTransport.commit } });
+    const id = try session.prepareRun(.{ .text = "one after the other" });
+    var work: ImageRunWork = .{ .session = session, .id = id };
+    const run_thread = try std.Thread.spawn(.{}, ImageRunWork.execute, .{&work});
+    defer {
+        fake_core.releaseControlled();
+        run_thread.join();
+        work.result.?.deinit();
+    }
+    fake_core.waitRunEntered();
+    var first: ImageInvocation = .{ .tool = fake_core.image_tool.?, .identity = imageIdentity(session, id) };
+    const first_thread = try std.Thread.spawn(.{}, ImageInvocation.execute, .{&first});
+    while (network.requests.load(.acquire) == 0) std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    var second: ImageInvocation = .{ .tool = first.tool, .identity = first.identity };
+    const second_thread = try std.Thread.spawn(.{}, ImageInvocation.execute, .{&second});
+    waitForImageQueue(runtime, 1);
+    // The second waits longer than its own deadline before it has memory.
+    std.testing.io.sleep(.fromMilliseconds(2 * limits.timeout_ms + 100), .awake) catch {};
+    network.answer.store(true, .release);
+    network.released.set(std.testing.io);
+    first_thread.join();
+    try std.testing.expectEqual(wire.HOST_FAILED, first.status);
+    try std.testing.expectEqualStrings("{\"status\":\"outcome_unknown\",\"reason\":\"timeout\"}", try sdk.borrowedBytes(.{ .ptr = first.result.ptr, .len = first.result.len }));
+    first.release();
+    second_thread.join();
+    try std.testing.expectEqual(wire.HOST_OK, second.status);
+    try std.testing.expect(std.mem.indexOf(u8, try sdk.borrowedBytes(.{ .ptr = second.result.ptr, .len = second.result.len }), "\"status\":\"saved\"") != null);
+    second.release();
+    try std.testing.expectEqual(@as(usize, 2), network.requests.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), session.generated);
+    try std.testing.expectEqual(@as(usize, 0), runtime.image_budget.used.load(.acquire));
+}
+
+/// A Host tool call made from a test thread, with fixed arguments.
+const ToolInvocation = struct {
+    tool: wire.HostToolV1,
+    identity: wire.RunContextV1,
+    arguments: []const u8,
+    result: wire.OwnedBytesV1 = .{ .ptr = null, .len = 0 },
+    status: u32 = wire.HOST_FATAL,
+    fn execute(self: *@This()) void {
+        self.status = self.tool.execute.?(self.tool.ctx, &self.identity, sdk.bytesView(self.arguments), &self.result);
+    }
+    fn text(self: *const @This()) ![]const u8 {
+        return sdk.borrowedBytes(.{ .ptr = self.result.ptr, .len = self.result.len });
+    }
+    fn release(self: *@This()) void {
+        self.tool.release_result.?(self.tool.ctx, &self.result);
+    }
+};
+
+/// A vision route whose reads the test holds and counts.
+const HeldVision = struct {
+    /// Reads wait for this; with `stop_only`, only for their cancellation.
+    released: std.Io.Event = .unset,
+    stop_only: bool = false,
+    reads: std.atomic.Value(usize) = .init(0),
+    reading: std.atomic.Value(usize) = .init(0),
+    most_reading: std.atomic.Value(usize) = .init(0),
+    requests: std.atomic.Value(usize) = .init(0),
+
+    fn read(context: *anyopaque, a: std.mem.Allocator, _: []const u8, cancel: *const lifecycle.CompletionCancellation) lifecycle.view_image.Read {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        _ = self.reads.fetchAdd(1, .acq_rel);
+        const now = self.reading.fetchAdd(1, .acq_rel) + 1;
+        defer _ = self.reading.fetchSub(1, .acq_rel);
+        _ = self.most_reading.fetchMax(now, .acq_rel);
+        if (self.stop_only) {
+            cancel.wait(std.testing.io);
+            return .{ .failed = .cancelled };
+        }
+        self.released.waitUncancelable(std.testing.io);
+        return .{ .image = .{ .format = .png, .bytes = a.dupe(u8, "fixture-image") catch return .{ .failed = .{ .size_limit = .resource } } } };
+    }
+    fn reply(context: ?*anyopaque, _: lifecycle.CompletionHttpRequest, _: *const lifecycle.CompletionCancellation, _: []u8) lifecycle.CompletionTransportError!lifecycle.CompletionTransportResponse {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        _ = self.requests.fetchAdd(1, .acq_rel);
+        return .{ .status = 200, .body = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"A tree\"}}]}" };
+    }
+    fn credential(_: *anyopaque, buffer: []u8) ?usize {
+        @memcpy(buffer[0..13], "synthetic-key");
+        return 13;
+    }
+    fn input(self: *@This()) lifecycle.view_image.Input {
+        return .{
+            .target = .{ .provider_id = "fixture-source", .protocol = .openai_chat_completions, .base_url = "https://fixture.example.test/v1/chat/completions", .model = "fixture-vision" },
+            .transport = .{ .context = self, .perform_fn = reply },
+            .credential = .{ .context = self, .read_fn = credential },
+            .context = self,
+            .read_fn = read,
+        };
+    }
+};
+
+fn waitForVisionQueue(runtime: *lifecycle.Runtime, count: usize) void {
+    while (true) {
+        runtime.vision_budget.mutex.lockUncancelable(std.testing.io);
+        var queued: usize = 0;
+        var node = runtime.vision_budget.queue.first;
+        while (node) |next| : (node = next.next) queued += 1;
+        runtime.vision_budget.mutex.unlock(std.testing.io);
+        if (queued == count) return;
+        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+}
+
+test "ViewImage calls beyond the memory for reading wait in turn and all describe" {
+    const view = lifecycle.view_image;
+    for ([_]usize{ 1, 2 }) |reads| {
+        var vision: HeldVision = .{};
+        var network: ImageNoEffects = .{};
+        fake_core.reset();
+        fake_core.setNextPlan(.controlled);
+        const runtime = try lifecycle.Runtime.initImageGenerationWithApiForTesting(std.testing.io, std.testing.allocator, &fake_api, .{ .max_sessions = 1, .vision_memory_bytes = reads * (view.read_bytes + view.call_bytes) }, .{ .transport = .{ .context = &network, .perform_fn = ImageNoEffects.perform } });
+        defer {
+            runtime.shutdown() catch unreachable;
+            runtime.deinit();
+        }
+        const session = try openSession(runtime);
+        const id = try session.prepareRunWithVision(.{ .text = "seven pictures" }, null, null, null, null, vision.input());
+        var work: ImageRunWork = .{ .session = session, .id = id };
+        const run_thread = try std.Thread.spawn(.{}, ImageRunWork.execute, .{&work});
+        fake_core.waitRunEntered();
+        var invocations: [7]ToolInvocation = undefined;
+        var threads: [7]std.Thread = undefined;
+        for (&invocations, &threads) |*invocation, *thread| {
+            invocation.* = .{ .tool = fake_core.vision_tool.?, .identity = imageIdentity(session, id), .arguments = "{\"path\":\"a.png\"}" };
+            thread.* = try std.Thread.spawn(.{}, ToolInvocation.execute, .{invocation});
+        }
+        // As many read as the memory holds; the others wait, none fails.
+        waitForVisionQueue(runtime, 7 - reads);
+        while (vision.reading.load(.acquire) != reads) std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+        vision.released.set(std.testing.io);
+        for (threads) |thread| thread.join();
+        for (&invocations) |*invocation| {
+            try std.testing.expectEqual(wire.HOST_OK, invocation.status);
+            try std.testing.expect(std.mem.indexOf(u8, try invocation.text(), "A tree") != null);
+            invocation.release();
+        }
+        try std.testing.expectEqual(@as(usize, 7), vision.reads.load(.acquire));
+        try std.testing.expectEqual(reads, vision.most_reading.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 7), vision.requests.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), runtime.vision_budget.used.load(.acquire));
+        fake_core.releaseControlled();
+        run_thread.join();
+        work.result.?.deinit();
+    }
+    // Less than one call's share is no Runtime at all.
+    var network: ImageNoEffects = .{};
+    try std.testing.expectError(error.InvalidLimits, lifecycle.Runtime.initImageGenerationWithApiForTesting(std.testing.io, std.testing.allocator, &fake_api, .{ .max_sessions = 1, .vision_memory_bytes = view.read_bytes + view.call_bytes - 1 }, .{ .transport = .{ .context = &network, .perform_fn = ImageNoEffects.perform } }));
+}
+
+test "ViewImage Stop ends the reads and the waits for memory, and nothing is described" {
+    const view = lifecycle.view_image;
+    var vision: HeldVision = .{ .stop_only = true };
+    var network: ImageNoEffects = .{};
+    fake_core.reset();
+    fake_core.setNextPlan(.controlled);
+    const runtime = try lifecycle.Runtime.initImageGenerationWithApiForTesting(std.testing.io, std.testing.allocator, &fake_api, .{ .max_sessions = 1, .vision_memory_bytes = 2 * (view.read_bytes + view.call_bytes) }, .{ .transport = .{ .context = &network, .perform_fn = ImageNoEffects.perform } });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const session = try openSession(runtime);
+    const id = try session.prepareRunWithVision(.{ .text = "four pictures" }, null, null, null, null, vision.input());
+    var work: ImageRunWork = .{ .session = session, .id = id };
+    const run_thread = try std.Thread.spawn(.{}, ImageRunWork.execute, .{&work});
+    fake_core.waitRunEntered();
+    var invocations: [4]ToolInvocation = undefined;
+    var threads: [4]std.Thread = undefined;
+    for (&invocations, &threads) |*invocation, *thread| {
+        invocation.* = .{ .tool = fake_core.vision_tool.?, .identity = imageIdentity(session, id), .arguments = "{\"path\":\"a.png\"}" };
+        thread.* = try std.Thread.spawn(.{}, ToolInvocation.execute, .{invocation});
+    }
+    waitForVisionQueue(runtime, 2);
+    while (vision.reading.load(.acquire) != 2) std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    _ = try session.requestTermination(id, .{ .interrupted = .user_cancel });
+    for (threads) |thread| thread.join();
+    for (&invocations) |*invocation| {
+        try std.testing.expectEqual(wire.HOST_FAILED, invocation.status);
+        try std.testing.expectEqualStrings("{\"status\":\"cancelled\"}", try invocation.text());
+        invocation.release();
+    }
+    try std.testing.expectEqual(@as(usize, 2), vision.reads.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), vision.requests.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), runtime.vision_budget.used.load(.acquire));
+    fake_core.releaseControlled();
+    run_thread.join();
+    work.result.?.deinit();
+}
+
+/// A Metask video gateway whose job completes at once, with a fault on the
+/// first create request, and the output that saves what it streams.
+const VideoGateway = struct {
+    const mp4 = "\x00\x00\x00\x10ftypisom\x00\x00\x00\x00";
+    first_create: enum { answered, not_sent, lost } = .answered,
+    /// Answered create requests are held until this many have arrived.
+    together: usize = 1,
+    creates: std.atomic.Value(usize) = .init(0),
+    answered: std.atomic.Value(usize) = .init(0),
+    saved: std.atomic.Value(usize) = .init(0),
+    arrived: std.Io.Event = .unset,
+
+    fn perform(context: ?*anyopaque, request: lifecycle.CompletionHttpRequest, _: *const lifecycle.CompletionCancellation, buffer: []u8) lifecycle.CompletionTransportError!lifecycle.CompletionTransportResponse {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        if (request.method == .post) {
+            const index = self.creates.fetchAdd(1, .acq_rel);
+            if (index == 0) switch (self.first_create) {
+                .answered => {},
+                .not_sent => {
+                    request.evidence.?.* = .{ .send = .not_sent };
+                    return error.ConnectFailed;
+                },
+                .lost => return error.ReadFailed,
+            };
+            if (self.answered.fetchAdd(1, .acq_rel) + 1 >= self.together) self.arrived.set(std.testing.io) else self.arrived.waitUncancelable(std.testing.io);
+            const body = "{\"task_id\":\"video_fixture\",\"status\":\"completed\"}";
+            @memcpy(buffer[0..body.len], body);
+            return .{ .status = 200, .body = buffer[0..body.len] };
+        }
+        const stream = request.stream orelse return error.Unexpected;
+        var reader: std.Io.Reader = .fixed(mp4);
+        stream.receive_fn(stream.context, "video/mp4", mp4.len, &reader);
+        return .{ .status = 200, .body = &.{} };
+    }
+    fn commit(context: *anyopaque, reader: *std.Io.Reader, _: ?u64, _: *const lifecycle.CompletionCancellation) lifecycle.VideoGenerationOutcome {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        const size = reader.discardRemaining() catch return .{ .failed = .{ .output_failed = .filesystem } };
+        var name: [32]u8 = undefined;
+        const index = self.saved.fetchAdd(1, .acq_rel);
+        const path = std.fmt.bufPrint(&name, "clips/{d}.mp4", .{index}) catch unreachable;
+        return .{ .saved = lifecycle.VideoGenerationReceipt.init(path, size) catch return .{ .failed = .{ .output_failed = .filesystem } } };
+    }
+    fn credential(_: *anyopaque, buffer: []u8) ?usize {
+        @memcpy(buffer[0..13], "synthetic-key");
+        return 13;
+    }
+    fn input(self: *@This()) lifecycle.VideoGenerationRunInput {
+        return .{
+            .endpoint = "https://videos.example.test/v1/videos",
+            .source = "fixture-source",
+            .model = "fixture-video",
+            .credential = .{ .context = self, .read_fn = credential },
+            .transport = .{ .context = self, .perform_fn = perform },
+            .output = .{ .context = self, .commit_fn = commit },
+            .poll_interval_ms = 1,
+            .max_poll_backoff_ms = 1,
+        };
+    }
+};
+
+fn expectSecondVideo(first: @FieldType(VideoGateway, "first_create"), statuses: [2][]const u8, creates: usize, saved: usize) !void {
+    var gateway: VideoGateway = .{ .first_create = first };
+    var network: ImageNoEffects = .{};
+    fake_core.reset();
+    fake_core.setNextPlan(.controlled);
+    const runtime = try lifecycle.Runtime.initImageGenerationWithApiForTesting(std.testing.io, std.testing.allocator, &fake_api, .{ .max_sessions = 1 }, .{ .transport = .{ .context = &network, .perform_fn = ImageNoEffects.perform } });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const session = try openSession(runtime);
+    const id = try session.prepareRunWithTools(.{ .text = "two clips" }, null, null, null, gateway.input());
+    var work: ImageRunWork = .{ .session = session, .id = id };
+    const run_thread = try std.Thread.spawn(.{}, ImageRunWork.execute, .{&work});
+    defer {
+        fake_core.releaseControlled();
+        run_thread.join();
+        work.result.?.deinit();
+    }
+    fake_core.waitRunEntered();
+    for (statuses) |status| {
+        var invocation: ToolInvocation = .{ .tool = fake_core.video_tool.?, .identity = imageIdentity(session, id), .arguments = "{\"prompt\":\"a clip\"}" };
+        invocation.execute();
+        // A status alone is the whole result; a saved one says more.
+        if (std.mem.endsWith(u8, status, "}"))
+            try std.testing.expectEqualStrings(status, try invocation.text())
+        else
+            try std.testing.expect(std.mem.startsWith(u8, try invocation.text(), status));
+        invocation.release();
+    }
+    try std.testing.expectEqual(creates, gateway.creates.load(.acquire));
+    try std.testing.expectEqual(saved, gateway.saved.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), runtime.video_results_outstanding.load(.acquire));
+}
+
+test "GenerateVideo submits again after a saved video and after one that was not sent" {
+    try expectSecondVideo(.answered, .{ "{\"status\":\"saved\"", "{\"status\":\"saved\"" }, 2, 2);
+    try expectSecondVideo(.not_sent, .{ "{\"status\":\"not_sent\"}", "{\"status\":\"saved\"" }, 2, 1);
+}
+
+test "GenerateVideo does not submit again after a job whose outcome is unknown, and says why" {
+    try expectSecondVideo(.lost, .{ "{\"status\":\"outcome_unknown\",\"reason\":\"timeout\"}", "{\"status\":\"not_sent\",\"reason\":\"previous_outcome_unknown\"}" }, 1, 0);
+}
+
+test "GenerateVideo calls of one Session run side by side" {
+    var gateway: VideoGateway = .{ .together = 3 };
+    var network: ImageNoEffects = .{};
+    fake_core.reset();
+    fake_core.setNextPlan(.controlled);
+    const runtime = try lifecycle.Runtime.initImageGenerationWithApiForTesting(std.testing.io, std.testing.allocator, &fake_api, .{ .max_sessions = 1 }, .{ .transport = .{ .context = &network, .perform_fn = ImageNoEffects.perform } });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const session = try openSession(runtime);
+    const id = try session.prepareRunWithTools(.{ .text = "three clips at once" }, null, null, null, gateway.input());
+    var work: ImageRunWork = .{ .session = session, .id = id };
+    const run_thread = try std.Thread.spawn(.{}, ImageRunWork.execute, .{&work});
+    defer {
+        fake_core.releaseControlled();
+        run_thread.join();
+        work.result.?.deinit();
+    }
+    fake_core.waitRunEntered();
+    // Each create request is held until all three have arrived.
+    var invocations: [3]ToolInvocation = undefined;
+    var threads: [3]std.Thread = undefined;
+    for (&invocations, &threads) |*invocation, *thread| {
+        invocation.* = .{ .tool = fake_core.video_tool.?, .identity = imageIdentity(session, id), .arguments = "{\"prompt\":\"a clip\"}" };
+        thread.* = try std.Thread.spawn(.{}, ToolInvocation.execute, .{invocation});
+    }
+    for (threads) |thread| thread.join();
+    for (&invocations) |*invocation| {
+        try std.testing.expectEqual(wire.HOST_OK, invocation.status);
+        invocation.release();
+    }
+    try std.testing.expectEqual(@as(usize, 3), gateway.saved.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 3), session.generated);
 }
 
 test "active input correlates adoption before receipt and never changes the Run" {

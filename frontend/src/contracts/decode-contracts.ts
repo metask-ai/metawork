@@ -3725,8 +3725,12 @@ function decodeRun(value: unknown, path: string): RunView {
     outputs: decodeRunOutputs(item.outputs, `${path}.outputs`),
   };
 }
-/** A Run's own outputs, at most the Host's bound, then any earlier output it updated. */
-const maxOutputsPerRun = 64 + 4 + 1;
+/**
+ * A Run's own outputs, at most the Host's bound, then any earlier output it
+ * updated: 64 files presented or added, and 64 saved by GenerateImage and
+ * GenerateVideo together.
+ */
+const maxOutputsPerRun = 64 + 64;
 function decodeRunOutputs(value: unknown, path: string): RunView["outputs"] {
   if (!Array.isArray(value)) fail(path, "expected outputs");
   const ids = new Set<string>();
