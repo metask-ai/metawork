@@ -967,6 +967,22 @@ pub const ModelErrorWire = struct {
     }
 };
 
+/// The name of a tool a recovery note calls unknown (#701): a JSON string
+/// only, never the bytes of an array, which std.json would otherwise read
+/// into a slice.
+pub const UnfinishedToolName = struct {
+    value: []const u8,
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !UnfinishedToolName {
+        if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
+        return .{ .value = try std.json.innerParse([]const u8, allocator, source, options) };
+    }
+
+    pub fn jsonStringify(self: UnfinishedToolName, writer: anytype) !void {
+        try writer.write(self.value);
+    }
+};
+
 pub const RunWire = struct {
     id: u64,
     coverage: []const u8,
@@ -979,13 +995,15 @@ pub const RunWire = struct {
     recovery_source_run_id: ?u64 = null,
     /// Why the execution process that took this Run's turn went, when it did.
     execution_loss: ?[]const u8 = null,
-    /// Whether Core was handed this Run's input, saved once its terminal is
-    /// (#701). Null before then, and in history from before it was kept.
+    /// Whether the Agent began this Run, handing Core its input (#701):
+    /// true once it did, false when a terminal proves it never did (stopped
+    /// before it began, a failed begin, an executor that did not take it),
+    /// null while unknown and in history from before it was kept.
     core_received_input: ?bool = null,
     /// Tools that never reported a result, by name, kept from the first
     /// restore that dropped their records through every later save, for a
     /// recovery note to call unknown (#701).
-    unfinished_tools: []const []const u8 = &.{},
+    unfinished_tools: []const UnfinishedToolName = &.{},
     generation: u64,
     execution_generation: u64,
     execution_protocol: []const u8,
@@ -1514,6 +1532,7 @@ pub fn deinitTaskWires(allocator: std.mem.Allocator, tasks: []TaskWire) void {
             allocator.free(run.additional_inputs);
             allocator.free(run.thinking);
             allocator.free(run.tools);
+            allocator.free(run.unfinished_tools);
             if (run.file_changes) |changes| {
                 for (changes) |change| if (change.artifact) |artifact|
                     allocator.free(@constCast(artifact.digest));
@@ -1574,6 +1593,7 @@ pub fn projectTask(
         allocator.free(run.additional_inputs);
         allocator.free(run.thinking);
         allocator.free(run.tools);
+        allocator.free(run.unfinished_tools);
         if (run.file_changes) |changes| {
             for (changes) |change| if (change.artifact) |artifact|
                 allocator.free(@constCast(artifact.digest));
@@ -2012,6 +2032,9 @@ fn projectRun(
             value
     else
         null;
+    // Allocated last: nothing after it can fail and leave it behind.
+    const unfinished_tools = try allocator.alloc(UnfinishedToolName, run.unfinished_tools.len);
+    for (unfinished_tools, run.unfinished_tools) |*saved, name| saved.* = .{ .value = name };
     return .{
         .id = run.id,
         .coverage = @tagName(run.coverage),
@@ -2019,9 +2042,12 @@ fn projectRun(
         .superseded_by_run_id = run.superseded_by_run_id,
         .recovery_source_run_id = run.recovery_source_run_id,
         .execution_loss = if (task_state.executionLoss(run)) |cause| @tagName(cause) else null,
-        // Written with the terminal as soon as there is one, published or not.
-        .core_received_input = if (task_state.terminalPayload(run)) |payload| payload.core_received_input else null,
-        .unfinished_tools = run.unfinished_tools,
+        .core_received_input = switch (run.core_handoff.load(.acquire)) {
+            .handed => true,
+            .not_handed => false,
+            .unknown => null,
+        },
+        .unfinished_tools = unfinished_tools,
         .generation = run.generation,
         .execution_generation = run.execution_generation,
         .execution_protocol = @tagName(run.execution_protocol),
@@ -2598,8 +2624,8 @@ fn restoreRun(projection: RestoreProjection, task_id: u64, wire: RunWire) Restor
         projection.allocator.free(unfinished_tools);
     }
     for (wire.unfinished_tools) |name| {
-        if (name.len == 0) return error.TaskStoreCorrupt;
-        unfinished_tools[restored_unfinished] = try projection.copy(name, projection.limits.max_tool_field_bytes);
+        if (name.value.len == 0) return error.TaskStoreCorrupt;
+        unfinished_tools[restored_unfinished] = try projection.copy(name.value, projection.limits.max_tool_field_bytes);
         restored_unfinished += 1;
     }
     for (wire.tools) |tool| {
@@ -2704,13 +2730,12 @@ fn restoreRun(projection: RestoreProjection, task_id: u64, wire: RunWire) Restor
         if (!task_state.executionLossBelongsTo(outcome, cause)) return error.TaskStoreCorrupt;
         break :loss parseEnum(task_state.ExecutionLoss, value) orelse return error.TaskStoreCorrupt;
     } else null;
-    const core_received_input = wire.core_received_input orelse if (interrupted)
-        // Saved before Core answered: a Run Core was running had its input;
-        // one still queued or being stopped may not have.
-        std.mem.eql(u8, wire.phase, "running") or std.mem.eql(u8, wire.phase, "waiting_ui")
+    // Only the saved fact says: no phase is read for it, and history from
+    // before it was kept stays unknown, which offers no continue.
+    const core_handoff: task_state.CoreHandoff = if (wire.core_received_input) |received|
+        if (received) .handed else .not_handed
     else
-        // History from before the fact was kept cannot say.
-        false;
+        .unknown;
     return .{
         .id = wire.id,
         .coverage = if (persisted_coverage == .pending) .excluded else persisted_coverage,
@@ -2718,6 +2743,8 @@ fn restoreRun(projection: RestoreProjection, task_id: u64, wire: RunWire) Restor
         .superseded_by_run_id = wire.superseded_by_run_id,
         .recovery_source_run_id = recovery_source_run_id,
         .execution_loss = execution_loss,
+        .core_handoff = .init(core_handoff),
+        .core_handoff_saved = true,
         .unfinished_tools = unfinished_tools,
         .generation = wire.generation,
         .execution_generation = wire.execution_generation,
@@ -2767,7 +2794,6 @@ fn restoreRun(projection: RestoreProjection, task_id: u64, wire: RunWire) Restor
         .terminal_publication = .init(.published),
         .terminal_payload = .{
             .exclude_on_product_terminal = false,
-            .core_received_input = core_received_input,
             .phase = phase,
             .outcome = outcome,
             .cause = cause,
@@ -4473,7 +4499,7 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
                 parseEnum(task_state.ExecutionLoss, value) == null) return error.Invalid;
         }
         if (run.unfinished_tools.len > task_state.max_unfinished_tool_names) return error.Invalid;
-        for (run.unfinished_tools) |name| if (!validText(name, limits.max_tool_field_bytes, false)) return error.Invalid;
+        for (run.unfinished_tools) |name| if (!validText(name.value, limits.max_tool_field_bytes, false)) return error.Invalid;
         if (run.submission) |metadata| {
             _ = restoreSubmission(metadata) catch return error.Invalid;
         }
@@ -7715,13 +7741,22 @@ test "a continuation names an earlier Run of its own Task" {
     }
     // The unreported tools a restore kept are a bounded list of names.
     runs[1].recovery_source_run_id = 1;
-    runs[1].unfinished_tools = &.{""};
+    runs[1].unfinished_tools = &.{.{ .value = "" }};
     try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
-    const many: [task_state.max_unfinished_tool_names + 1][]const u8 = @splat("Bash");
+    const many: [task_state.max_unfinished_tool_names + 1]UnfinishedToolName = @splat(.{ .value = "Bash" });
     runs[1].unfinished_tools = &many;
     try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
     runs[1].unfinished_tools = many[0..task_state.max_unfinished_tool_names];
     try validateTask(task, testLimits());
+    // Each name is a JSON string, wherever the wire is read from: the bytes
+    // of an array are refused, as an identity's are.
+    const names = try std.json.parseFromSlice([]const UnfinishedToolName, std.testing.allocator, "[\"Bash\",\"Write\"]", .{});
+    defer names.deinit();
+    try std.testing.expectEqualStrings("Write", names.value[1].value);
+    try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice([]const UnfinishedToolName, std.testing.allocator, "[[66,97,115,104]]", .{}));
+    const written = try std.json.Stringify.valueAlloc(std.testing.allocator, names.value, .{});
+    defer std.testing.allocator.free(written);
+    try std.testing.expectEqualStrings("[\"Bash\",\"Write\"]", written);
 }
 
 test "a Run ended by the environment-fault breaker keeps the fault AgentCore named" {

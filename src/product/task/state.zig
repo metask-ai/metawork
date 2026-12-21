@@ -472,6 +472,18 @@ pub const EventProjectionFailure = enum {
 };
 pub const AgentHandoffState = enum(u8) { queued, starting, running, finishing };
 
+/// Whether a Run's input was handed to Core (#701): what a continue of the
+/// turn rests on.
+pub const CoreHandoff = enum(u8) {
+    /// Not known: not yet begun, or history saved before it said.
+    unknown,
+    /// The Agent began the Run, and Core has its input.
+    handed,
+    /// It ended without ever beginning: stopped before it began, a begin
+    /// that failed, or an executor that did not take it.
+    not_handed,
+};
+
 pub const RunTerminationDispatch = enum {
     pending,
     requested,
@@ -513,11 +525,6 @@ pub const RunModelError = struct {
 pub const TerminalPayload = struct {
     /// Applied by the main thread only when the terminal event drain completes.
     exclude_on_product_terminal: bool,
-    /// Whether Core was handed this turn's input (#701). False for a Run
-    /// stopped before it began, one whose begin failed or one the executor
-    /// could not take; such a turn has nothing to continue. Saved with the
-    /// terminal; history from before it says nothing, and is read as false.
-    core_received_input: bool,
     phase: RunPhase,
     outcome: RunOutcome,
     cause: ?RunCause,
@@ -1570,6 +1577,14 @@ pub const RunRecord = struct {
     credential_views: std.ArrayList([]const u8) = .empty,
     next_activity_order: u64 = 1,
     agent_handoff: std.atomic.Value(AgentHandoffState) = .init(.queued),
+    /// Set by the worker to `handed` once the Agent began the Run, before it
+    /// publishes the Run as running, and to `not_handed` by a terminal that
+    /// proves it never began; read on the main thread, saved with the Run.
+    /// Never inferred from a phase or from Core's status code (#701).
+    core_handoff: std.atomic.Value(CoreHandoff) = .init(.unknown),
+    /// Main thread only: the handoff went out with a required history
+    /// commit, or came from one.
+    core_handoff_saved: bool = false,
     pending_termination: std.atomic.Value(PendingInterruption) = .init(.none),
     checkpoint: CheckpointPostprocess = .{},
 
@@ -3599,7 +3614,6 @@ test "event drain withholds terminal facts and assistant suffix until finalizati
     defer run.assistant.list.deinit(std.testing.allocator);
     run.terminal_payload = .{
         .exclude_on_product_terminal = false,
-        .core_received_input = true,
         .phase = .completed,
         .outcome = .completed,
         .cause = null,
@@ -3672,7 +3686,6 @@ test "event drain applies Conversation exclusion even after queued cancellation 
             .terminal_observed = true,
             .terminal_payload = .{
                 .exclude_on_product_terminal = exclude,
-                .core_received_input = !exclude,
                 .phase = .cancelled,
                 .outcome = .cancelled,
                 .cause = .user_cancel,
@@ -3761,7 +3774,6 @@ test "event drain advances the final commentary boundary with the committed suff
     run.assistant.committed_len = 3;
     run.terminal_payload = .{
         .exclude_on_product_terminal = false,
-        .core_received_input = true,
         .phase = .completed,
         .outcome = .completed,
         .cause = null,
@@ -3825,7 +3837,6 @@ test "event drain does not infer Core protocol faults from local retained state"
         defer run.output_segment.list.deinit(std.testing.allocator);
         run.terminal_payload = .{
             .exclude_on_product_terminal = false,
-            .core_received_input = true,
             .phase = .completed,
             .outcome = .completed,
             .cause = null,

@@ -1573,7 +1573,9 @@ export const zhCN: Record<MessageId, string> = {
   "input.resend": "重新发送",
   "input.delete": "删除",
   "queue.edit_kept_stopped":
-    "输入框里已有新内容，这条消息作为已停止的消息留在对话里，可以在那里重新发送或删除。",
+    "输入框里已有新内容，这条消息作为已停止的消息留在对话里。",
+  "queue.edit_copy_kept":
+    "这条消息已放进输入框；草稿还没有保存，对话里那条已停止的副本先保留。",
   "execution.restart_shutting_down": "MetaWork 正在退出，无法重新启动。",
   "mutation.reason.continue_unavailable": "这一轮现在不能继续。",
   "run.review_draft": "检查当前草稿",

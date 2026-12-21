@@ -5050,16 +5050,17 @@ pub const Dispatcher = struct {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
         try self.requireWindow(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(handlers.TaskQueuedInput, invocation.request.payload);
+        var parsed = try handlers.parsePayload(handlers.TaskInputRef, invocation.request.payload);
         defer parsed.deinit();
-        const request = parsed.value;
-        const task_id = try handlers.parseWireId(request.taskId);
+        const task_text = parsed.value.taskId.value;
+        const operation_id = parsed.value.operationId.value;
+        const task_id = try handlers.parseWireId(task_text);
         if (task_id == 0) return error.InvalidBridgePayload;
-        try handlers.validateInputOperationId(request.operationId);
+        try handlers.validateInputOperationId(operation_id);
         const control = try self.requireProductControl();
-        const outcome = control.stopTaskInput(task_id, request.operationId);
+        const outcome = control.stopTaskInput(task_id, operation_id);
         self.notifyCommitted();
-        return encodeQueuedInputResult(output, task_id, request.operationId, "stopped", if (outcome == .stopped) null else @tagName(outcome));
+        return encodeQueuedInputResult(output, task_id, operation_id, "stopped", if (outcome == .stopped) null else @tagName(outcome));
     }
 
     fn deleteInput(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -5067,16 +5068,17 @@ pub const Dispatcher = struct {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
         try self.requireWindow(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(handlers.TaskQueuedInput, invocation.request.payload);
+        var parsed = try handlers.parsePayload(handlers.TaskInputRef, invocation.request.payload);
         defer parsed.deinit();
-        const request = parsed.value;
-        const task_id = try handlers.parseWireId(request.taskId);
+        const task_text = parsed.value.taskId.value;
+        const operation_id = parsed.value.operationId.value;
+        const task_id = try handlers.parseWireId(task_text);
         if (task_id == 0) return error.InvalidBridgePayload;
-        try handlers.validateInputOperationId(request.operationId);
+        try handlers.validateInputOperationId(operation_id);
         const control = try self.requireProductControl();
-        const outcome = control.deleteTaskInput(task_id, request.operationId);
+        const outcome = control.deleteTaskInput(task_id, operation_id);
         self.notifyCommitted();
-        return encodeQueuedInputResult(output, task_id, request.operationId, "deleted", if (outcome == .deleted) null else @tagName(outcome));
+        return encodeQueuedInputResult(output, task_id, operation_id, "deleted", if (outcome == .deleted) null else @tagName(outcome));
     }
 
     fn recoverRun(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -5088,11 +5090,11 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parseTaskRecover(invocation.request.payload);
         defer parsed.deinit();
         const request = parsed.value;
-        const task_id = try handlers.parseWireId(request.taskId);
-        const source_run_id = try handlers.parseWireId(request.sourceRunId);
+        const task_id = try handlers.parseWireId(request.taskId.value);
+        const source_run_id = try handlers.parseWireId(request.sourceRunId.value);
         if (task_id == 0 or source_run_id == 0) return error.InvalidBridgePayload;
         const control = try self.requireProductControl();
-        const result = control.recoverTaskRun(task_id, source_run_id, request.operationId, request.text) catch |err| switch (err) {
+        const result = control.recoverTaskRun(task_id, source_run_id, request.operationId.value, request.text.value) catch |err| switch (err) {
             error.InvalidInput => return error.InvalidBridgePayload,
             else => return err,
         };
@@ -6633,7 +6635,7 @@ pub const Dispatcher = struct {
         _ = self.delivery.connectedGeneration() orelse return error.NoConnection;
         var parsed = try handlers.parseTaskStop(invocation.request.payload);
         defer parsed.deinit();
-        const task_id = try handlers.parseWireId(parsed.value.taskId);
+        const task_id = try handlers.parseWireId(parsed.value.taskId.value);
         if (task_id == 0) return error.InvalidBridgePayload;
         try (try self.requireProductControl()).stopTask(task_id);
         self.notifyCommitted();

@@ -1188,6 +1188,11 @@ test "a process killed under a running Task leaves Product up and the cut Run in
         try std.testing.expect(cut.event_projection_failure != null);
         try std.testing.expect(cut.coverage == .excluded);
         try std.testing.expect(owner.currentProcess() == null);
+        // The Agent had begun the Run when its process went: Core had the
+        // input, so the turn is offered to continue with MetaWork's account
+        // of it (#701), whatever the lost process's terminal could report.
+        try std.testing.expectEqual(task_state.CoreHandoff.handed, cut.core_handoff.load(.acquire));
+        try waitSnapshot(&control, &owner, "\"recovery\":{\"action\":\"continue\",\"blocker\":null}");
 
         try expectLoss(&losses, .@"error", "link_closed", null);
 

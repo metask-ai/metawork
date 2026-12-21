@@ -2643,7 +2643,7 @@ test "a Run keeps the turn it continues, why its process went, whether Core had 
     run.execution_loss = "resource_exhaustion";
     run.recovery_source_run_id = run.id - 1;
     run.core_received_input = true;
-    const unfinished = [_][]const u8{ "Bash", "Write" };
+    const unfinished = [_]history.wire.UnfinishedToolName{ .{ .value = "Bash" }, .{ .value = "Write" } };
     run.unfinished_tools = &unfinished;
     // A source must be one of the Task's own Runs: no save takes one that
     // is not.
@@ -2662,7 +2662,7 @@ test "a Run keeps the turn it continues, why its process went, whether Core had 
         try std.testing.expectEqualStrings("resource_exhaustion", loaded.execution_loss.?);
         try std.testing.expectEqual(@as(?bool, true), loaded.core_received_input);
         try std.testing.expectEqual(@as(usize, 2), loaded.unfinished_tools.len);
-        try std.testing.expectEqualStrings("Write", loaded.unfinished_tools[1]);
+        try std.testing.expectEqualStrings("Write", loaded.unfinished_tools[1].value);
     }
 
     // The store's own check is the order: a source precedes its Run.
@@ -2689,6 +2689,11 @@ test "a Run keeps the turn it continues, why its process went, whether Core had 
         const mutation: sql.Mutation = .{ .statement = .{ .sql = text } };
         try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{mutation}));
     }
+    // The store's own check is the shape; that each name is a JSON string
+    // is held where the column is read, so bytes are never read as a name.
+    const bytes: sql.Mutation = .{ .statement = .{ .sql = "UPDATE runs SET unfinished_tool_names_json='[[66,97,115,104]]'" } };
+    try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{bytes}));
+    try std.testing.expectError(error.UnexpectedToken, history.load(a, db.capability()));
     const valid: sql.Mutation = .{ .statement = .{ .sql = "UPDATE runs SET execution_loss='unexpected',recovery_source_run_id=NULL,core_received_input=0,unfinished_tool_names_json=NULL" } };
     try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{valid}));
     // A failed turn may end with its Session's close; it carries no loss.

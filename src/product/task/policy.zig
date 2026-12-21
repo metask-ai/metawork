@@ -1423,7 +1423,7 @@ pub fn recoveryTarget(task: *const task_state.Task, run: *const task_state.RunRe
 /// continue: a resend is its recovery, if any.
 pub fn turnTakenIn(run: *const task_state.RunRecord) bool {
     const payload = task_state.terminalPayload(run) orelse return false;
-    if (!payload.core_received_input or payload.exclude_on_product_terminal or run.retryableBudgetRefusal()) return false;
+    if (run.core_handoff.load(.acquire) != .handed or payload.exclude_on_product_terminal or run.retryableBudgetRefusal()) return false;
     if (payload.cause) |cause| switch (cause) {
         .stale_catalog, .skill_not_found, .invalid_skill_arguments, .skill_policy_violation, .skill_unavailable, .image_input_unsupported, .admission_budget_unknown, .resource_limit => return false,
         .conversation_too_large, .checkpoint_item_too_large, .edit_and_rerun, .user_cancel, .approval_mode_change, .account_logout, .timeout, .session_close, .app_shutdown, .event_pipeline_failure, .event_payload_too_large, .queue_capacity_failure, .ui_pipeline_failure, .permission_required, .agent_failure, .provider_failure, .tool_failure, .environment_unavailable, .max_turns, .dependency_contract_failure => {},
@@ -2118,7 +2118,6 @@ fn terminalRun(id: u64, coverage: task_state.ConversationCoverage) task_state.Ru
         .terminal_publication = .init(.published),
         .terminal_payload = .{
             .exclude_on_product_terminal = false,
-            .core_received_input = true,
             .phase = .completed,
             .outcome = .completed,
             .cause = null,
@@ -2127,6 +2126,7 @@ fn terminalRun(id: u64, coverage: task_state.ConversationCoverage) task_state.Ru
         .terminal_observed = true,
         .event_stream_finalized = true,
         .terminal_diagnostic = @constCast(""),
+        .core_handoff = .init(.handed),
     };
 }
 
@@ -2253,16 +2253,19 @@ test "a turn that never reached Core, or would meet the same limit again, is not
     // A Run that ended before Core took its input: a resend, if anything.
     runs[0] = endedRun(4, .excluded, .cancelled, .user_cancel, "use the skill");
     runs[0].?.terminal_payload.exclude_on_product_terminal = true;
-    runs[0].?.terminal_payload.core_received_input = false;
+    runs[0].?.core_handoff = .init(.not_handed);
     try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, run, open_facts));
     // The same from the saved fact alone, as a restart reads it: a Run
     // stopped before it began, or one the executor could not take, ends
-    // excluded with the Session's close, and still never reached Core.
+    // excluded with the Session's close, and still never reached Core; a
+    // Run whose handoff is not known offers nothing either.
     for ([_]task_state.RunCause{ .user_cancel, .queue_capacity_failure, .session_close }) |cause| {
         runs[0] = endedRun(4, .excluded, .interrupted, cause, "use the skill");
-        runs[0].?.terminal_payload.core_received_input = false;
-        try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, run, open_facts));
-        runs[0].?.terminal_payload.core_received_input = true;
+        for ([_]task_state.CoreHandoff{ .not_handed, .unknown }) |handoff| {
+            runs[0].?.core_handoff = .init(handoff);
+            try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, run, open_facts));
+        }
+        runs[0].?.core_handoff = .init(.handed);
         try std.testing.expectEqual(RecoveryDecision{ .@"continue" = .note }, recoveryDecision(&task, run, open_facts));
     }
     // A completed turn, and an explicit Skill run, whose child Conversation
@@ -2426,7 +2429,7 @@ test "a continuation Core never took in stands for the turn it was continuing" {
     }) |case| {
         runs[1] = endedRun(7, .excluded, if (case.cause == .admission_budget_unknown) .failed else .interrupted, case.cause, "Continue");
         runs[1].?.recovery_source_run_id = 4;
-        runs[1].?.terminal_payload.core_received_input = case.received;
+        runs[1].?.core_handoff = .init(if (case.received) .handed else .not_handed);
         try std.testing.expect(recoveryTarget(&task, latest).? == source);
         try std.testing.expectEqual(RecoveryDecision{ .@"continue" = .note }, recoveryDecision(&task, latest, open_facts));
         try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, source, open_facts));
@@ -2445,7 +2448,7 @@ test "a continuation Core never took in stands for the turn it was continuing" {
     // A source the record no longer holds offers nothing.
     runs[1] = endedRun(7, .excluded, .interrupted, .user_cancel, "Continue");
     runs[1].?.recovery_source_run_id = 5;
-    runs[1].?.terminal_payload.core_received_input = false;
+    runs[1].?.core_handoff = .init(.not_handed);
     try std.testing.expect(recoveryTarget(&task, latest) == null);
     try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, latest, open_facts));
 }

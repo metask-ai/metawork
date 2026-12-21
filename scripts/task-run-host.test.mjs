@@ -842,6 +842,32 @@ test("a resend whose answer is lost in a newer generation asks no receipt and re
   assert.equal(notices(t("feedback.unconfirmed")), 0);
 });
 
+test("a continue cut off by a new generation keeps its operation id for the next click", async (ctx) => {
+  const app = await renderApp(ctx, { setup: continuableTask });
+  const resume = await screen.findByRole("button", { name: t("run.continue") });
+  fireEvent.click(resume);
+  await waitFor(() => assert.equal(app.named(command.recover).length, 1));
+  const first = app.named(command.recover)[0][1].operationId;
+  // The answer arrives in a generation the request did not start in: it
+  // ends there, unread, and asks no receipt.
+  const views = await newGeneration(app);
+  await app.fail(command.recover, new Error("lost"));
+  assert.equal(app.receiptReads.length, 0);
+  assert.equal(app.refreshes.length, views);
+  // The new generation shows the Task again. Asking again names the same
+  // operation: the Host answers it with the continuation the first one may
+  // have started.
+  fireEvent.click(document.querySelector('.task-list [data-task-id="3"]'));
+  await app.publish();
+  await app.viewsRead();
+  fireEvent.click(
+    await screen.findByRole("button", { name: t("run.continue") }),
+  );
+  await waitFor(() => assert.equal(app.named(command.recover).length, 2));
+  assert.equal(app.named(command.recover)[1][1].operationId, first);
+  await app.answer(command.recover, accepted("3", first));
+});
+
 test("a discard answered in a newer generation reads no view", async (ctx) => {
   const app = await renderApp(ctx, {
     setup: (task) => (task.inputSubmissions = [failedInput()]),

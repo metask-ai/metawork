@@ -673,11 +673,12 @@ export function useComposer(input: ComposerInput) {
   }
   /**
    * A message an edit stopped goes into the composer if that is still
-   * empty, and its stopped copy leaves the conversation. A composer that
+   * empty, and its stopped copy leaves the conversation once the Host has
+   * recorded the draft: until then the copy is the message's only durable
+   * form, so a draft the Host did not record keeps it. A composer that
    * filled while the Host answered leaves the message in the conversation
-   * as stopped, with its own resend and delete, and says so once: nothing
-   * is merged, sent or dropped (#701). Its files come back to be chosen
-   * again, as on every edit.
+   * as stopped, and says so once: nothing is merged, sent or dropped
+   * (#701). Its files come back to be chosen again, as on every edit.
    */
   async function editStopped(taskId: string, message: QueuedMessage) {
     const operationId = message.submission.operationId;
@@ -700,10 +701,17 @@ export function useComposer(input: ComposerInput) {
       );
       return;
     }
-    taskDrafts.setDraft(taskId, edited.draft);
+    const recorded = taskDrafts.persistDraft(taskId, edited.draft);
     composer.current?.focus({ preventScroll: true });
-    // A copy the Host still keeps stays a stopped message the user can
-    // delete; nothing is lost either way.
+    if (!(await recorded.catch(() => false))) {
+      observeLocalFeedback(
+        key,
+        attentionStatus("queue.edit_copy_kept", audience),
+      );
+      return;
+    }
+    // A copy the Host still keeps after a lost delete stays a stopped
+    // message the user can delete; nothing is lost either way.
     await client.tasks.deleteInput(taskId, operationId).catch(() => undefined);
   }
 

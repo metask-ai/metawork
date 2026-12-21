@@ -9977,7 +9977,7 @@ test "a refused Office answer is logged with its reason, a refused continuation 
     try std.testing.expect(control.office_python.report(recovery.recover, .{ .finished = .{ .ready = ("generation-" ++ "a" ** 32).* } }));
     // The Run that asked completed.
     const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
-    run.terminal_payload = .{ .exclude_on_product_terminal = false, .core_received_input = true, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+    run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
     run.terminal_publication.store(.published, .release);
     run.terminal_observed = true;
     run.event_stream_finalized = true;
@@ -10531,7 +10531,6 @@ fn commitTerminal(
         );
         run.terminal_payload = .{
             .exclude_on_product_terminal = false,
-            .core_received_input = true,
             .phase = phase,
             .outcome = outcome,
             .cause = cause,
@@ -17629,7 +17628,7 @@ test "Run elapsed projection samples an injected clock without publishing revisi
     try std.testing.expectEqual(revision, control.revision);
     try std.testing.expectEqual(@as(?u64, null), task_test_state.runElapsedMs(run, 999));
     try std.testing.expectEqual(@as(?u64, null), task_test_state.runElapsedMs(run, null));
-    run.terminal_payload = .{ .exclude_on_product_terminal = false, .core_received_input = true, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+    run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
     run.terminal_publication.store(.published, .release);
     try std.testing.expectEqual(@as(?u64, 134000), task_test_state.runElapsedMs(run, now));
     run.terminal_observed = true;
@@ -20015,7 +20014,6 @@ fn maximumProjectionFixtureWithTools(control: *Runtime, tool_inputs: bool, limit
                 .terminal_publication = .init(.published),
                 .terminal_payload = .{
                     .exclude_on_product_terminal = false,
-                    .core_received_input = true,
                     .phase = .completed,
                     .outcome = .completed,
                     .cause = null,

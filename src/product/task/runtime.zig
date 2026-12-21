@@ -831,6 +831,8 @@ pub const PreparedRun = struct {
             task_execution.cancelPreparedRunOrPanic(self.job.sessionAccess(), self.run_id);
             self.job.destroy();
             task_state.excludeRunFromConversation(self.task, run_record);
+            // The executor did not take it: Core never had its input.
+            run_record.core_handoff.store(.not_handed, .release);
             _ = task_execution.commitRunTerminal(
                 self.effects.worker.projector,
                 run_record,
@@ -841,7 +843,6 @@ pub const PreparedRun = struct {
                 "",
                 false,
                 true,
-                false,
                 null,
                 null,
                 false,
@@ -5922,6 +5923,15 @@ pub const Runtime = struct {
                 task.durable.runs,
                 task.runtime.active_run_id,
             ) orelse continue;
+            // The Agent began this Run: Core has its input. The fact goes out
+            // with this pass's required commit, the one that saves the Run
+            // running; a restart before it lands reads it as unknown and
+            // offers no continue (#701).
+            if (!run.core_handoff_saved and run.core_handoff.load(.acquire) == .handed) {
+                run.core_handoff_saved = true;
+                result.changed = true;
+                result.durable_changed = true;
+            }
             if (task_state.productTerminalFacts(run) != null) {
                 const terminal_changed = self.settleActiveRunTerminal(task);
                 result.changed = terminal_changed or result.changed;
@@ -8250,7 +8260,7 @@ test "a restore attempt that ends gives back its Task's quiescent Run effects as
     run.execution = try std.testing.allocator.create(task_state.RunExecution);
     run.execution.?.* = .{};
     defer if (run.execution) |execution| std.testing.allocator.destroy(execution);
-    run.terminal_payload = .{ .exclude_on_product_terminal = false, .core_received_input = true, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+    run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
     run.terminal_publication.store(.published, .release);
     run.terminal_observed = true;
     run.event_stream_finalized = true;
@@ -10892,7 +10902,7 @@ test "Run execution reclamation waits for every publication and lease then prese
     @memset(run.additional_inputs, null);
     defer allocator.free(run.additional_inputs);
     run.additional_inputs[1] = .{ .id = 2, .after_output_count = 0, .operation_id_len = 0, .text = @constCast("retained constraint"), .redacted = false, .state = .adopted };
-    run.terminal_payload = .{ .exclude_on_product_terminal = false, .core_received_input = true, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+    run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
     run.terminal_publication.store(.published, .release);
     run.terminal_observed = true;
     var projection: InputTestProjection = .{ .allocator = allocator };
@@ -10987,7 +10997,7 @@ test "Host search pages bounded matching work without copying history or exposin
     }
     try std.testing.expect(pages >= 3 and pages < 12);
     try std.testing.expectEqual(@as(usize, 1), hits);
-    run.terminal_payload = .{ .exclude_on_product_terminal = false, .core_received_input = true, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+    run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
     run.terminal_publication.store(.published, .release);
     run.terminal_observed = true;
     run.event_stream_finalized = true;
@@ -11082,7 +11092,7 @@ test "Host search retains readable Skill attachment and paragraph boundaries acr
             run.commentary_count = 2;
             run.assistant_output_start = 11;
             run.assistant_output_kind = .final;
-            run.terminal_payload = .{ .exclude_on_product_terminal = false, .core_received_input = true, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+            run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
             run.terminal_publication.store(.published, .release);
             run.terminal_observed = true;
             run.event_stream_finalized = true;
@@ -11176,7 +11186,7 @@ test "archived summary projects the last visible terminal reply time" {
     task.durable.runs = &runs;
     for (&runs, 1..) |*entry, id| {
         const run = &entry.*.?;
-        run.terminal_payload = .{ .exclude_on_product_terminal = false, .core_received_input = true, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+        run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
         run.terminal_publication.store(.published, .release);
         run.terminal_observed = true;
         run.event_stream_finalized = true;
@@ -11413,13 +11423,13 @@ test "Schedule terminal observation stays with the initial Run after later Runs 
     first.permission_profile = .full_access;
     task.durable.permission_profile = .approval_required;
     first.event_stream_finalized = true;
-    first.terminal_payload = .{ .exclude_on_product_terminal = false, .core_received_input = true, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+    first.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
     first.terminal_publication.store(.published, .release);
     first.terminal_observed = true;
     try std.testing.expectEqual(task_state.RunOutcome.completed, runtime.initialRunTerminalSummary(1).?.outcome);
     const later = &runs[0].?;
     later.event_stream_finalized = true;
-    later.terminal_payload = .{ .exclude_on_product_terminal = false, .core_received_input = true, .phase = .failed, .outcome = .failed, .cause = .permission_required, .session_disposition_at_completion = .reusable };
+    later.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .failed, .outcome = .failed, .cause = .permission_required, .session_disposition_at_completion = .reusable };
     later.terminal_publication.store(.published, .release);
     later.terminal_observed = true;
     // A step a later Run could not get approved is not the occurrence's.
@@ -11478,7 +11488,6 @@ fn publishTerminalTestRun(run: *task_state.RunRecord, outcome: task_state.RunOut
     run.event_stream_finalized = true;
     run.terminal_payload = .{
         .exclude_on_product_terminal = false,
-        .core_received_input = true,
         .phase = if (outcome == .completed) .completed else .failed,
         .outcome = outcome,
         .cause = null,
@@ -12423,13 +12432,14 @@ const ArenaRestore = struct {
 };
 
 /// A turn that ended, published and drained.
-fn endedHistoryRun(id: u64, message: []const u8, outcome: task_state.RunOutcome, cause: ?task_state.RunCause, core_received_input: bool) task_state.RunRecord {
+fn endedHistoryRun(id: u64, message: []const u8, outcome: task_state.RunOutcome, cause: ?task_state.RunCause, handoff: task_state.CoreHandoff) task_state.RunRecord {
     var run = reviewHistoryTestRun(id, message);
     run.coverage = .excluded;
     run.event_stream_finalized = true;
+    run.core_handoff = .init(handoff);
+    run.core_handoff_saved = true;
     run.terminal_payload = .{
         .exclude_on_product_terminal = false,
-        .core_received_input = core_received_input,
         .phase = switch (outcome) {
             .cancelled => .cancelled,
             .interrupted => .interrupted,
@@ -12452,41 +12462,122 @@ fn historyTool(id: []const u8, name: []const u8, order: u64, state: task_state.T
 
 const open_recovery: task_policy.RecoveryFacts = .{ .accepts_input = true };
 
-test "whether Core took a turn's input is read back after each restart, and decides its continue the same way" {
+test "whether Core had a turn's input is read back after each restart, and decides its continue the same way" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var restore: ArenaRestore = .{ .arena = arena.allocator() };
-    const Case = struct { outcome: task_state.RunOutcome, cause: task_state.RunCause, received: bool, expected: task_policy.RecoveryDecision };
+    const note: task_policy.RecoveryDecision = .{ .@"continue" = .note };
+    const Case = struct { outcome: task_state.RunOutcome, cause: task_state.RunCause, handoff: task_state.CoreHandoff, expected: task_policy.RecoveryDecision };
     for ([_]Case{
-        // Stopped before the Run began, and not taken by the executor: in
-        // this process the excluded terminal said so; after a restart only
-        // the saved fact can.
-        .{ .outcome = .cancelled, .cause = .user_cancel, .received = false, .expected = .none },
-        .{ .outcome = .interrupted, .cause = .queue_capacity_failure, .received = false, .expected = .none },
+        // Stopped before the Run began, a begin that failed, and a Run the
+        // executor did not take: in this process the excluded terminal said
+        // so; after a restart only the saved fact can.
+        .{ .outcome = .cancelled, .cause = .user_cancel, .handoff = .not_handed, .expected = .none },
+        .{ .outcome = .failed, .cause = .dependency_contract_failure, .handoff = .not_handed, .expected = .none },
+        .{ .outcome = .interrupted, .cause = .queue_capacity_failure, .handoff = .not_handed, .expected = .none },
         // A turn Core had, lost with its process.
-        .{ .outcome = .interrupted, .cause = .session_close, .received = true, .expected = .{ .@"continue" = .note } },
+        .{ .outcome = .interrupted, .cause = .session_close, .handoff = .handed, .expected = note },
+        // Not known: no continue.
+        .{ .outcome = .interrupted, .cause = .session_close, .handoff = .unknown, .expected = .none },
     }) |case| {
         var task = testModelIntentTask();
-        var runs = [_]?task_state.RunRecord{endedHistoryRun(1, "deploy it", case.outcome, case.cause, case.received)};
+        var runs = [_]?task_state.RunRecord{endedHistoryRun(1, "deploy it", case.outcome, case.cause, case.handoff)};
         task.durable.runs = &runs;
         try std.testing.expectEqual(case.expected, task_policy.recoveryDecision(&task, &runs[0].?, open_recovery));
         var restored = try restore.restart(&task);
-        try std.testing.expectEqual(case.received, restored.durable.runs[0].?.terminal_payload.core_received_input);
+        try std.testing.expectEqual(case.handoff, restored.durable.runs[0].?.core_handoff.load(.acquire));
         try std.testing.expectEqual(case.expected, task_policy.recoveryDecision(&restored, &restored.durable.runs[0].?, open_recovery));
         var again = try restore.restart(&restored);
         try std.testing.expectEqual(case.expected, task_policy.recoveryDecision(&again, &again.durable.runs[0].?, open_recovery));
     }
-    // History from before the fact was kept says nothing: no continue.
+    // Saved while it still ran, and the app went before its terminal: the
+    // fact is whatever the Run had then, never its phase. A Run the Agent
+    // had begun is continued whether it was running or being stopped; one
+    // not known to have begun is not, whether queued or saved running.
+    const Unfinished = struct { phase: task_state.ActiveRunPhase, handoff: task_state.CoreHandoff, expected: task_policy.RecoveryDecision };
+    for ([_]Unfinished{
+        .{ .phase = .stopping, .handoff = .handed, .expected = note },
+        .{ .phase = .running, .handoff = .handed, .expected = note },
+        .{ .phase = .waiting_ui, .handoff = .handed, .expected = note },
+        .{ .phase = .running, .handoff = .unknown, .expected = .none },
+        .{ .phase = .queued, .handoff = .unknown, .expected = .none },
+    }) |case| {
+        var task = testModelIntentTask();
+        var run = reviewHistoryTestRun(1, "deploy it");
+        run.active_phase = case.phase;
+        run.core_handoff = .init(case.handoff);
+        var runs = [_]?task_state.RunRecord{run};
+        task.durable.runs = &runs;
+        var restored = try restore.restart(&task);
+        const back = &restored.durable.runs[0].?;
+        try std.testing.expectEqual(task_state.RunOutcome.interrupted, task_state.productTerminalFacts(back).?.outcome);
+        try std.testing.expectEqual(case.expected, task_policy.recoveryDecision(&restored, back, open_recovery));
+    }
+    // A Run stopped before it began, saved before its events drained: its
+    // terminal said it never began, and that is what is saved.
+    {
+        var task = testModelIntentTask();
+        var run = endedHistoryRun(1, "deploy it", .cancelled, .user_cancel, .not_handed);
+        run.event_stream_finalized = false;
+        run.core_handoff_saved = false;
+        var runs = [_]?task_state.RunRecord{run};
+        task.durable.runs = &runs;
+        var restored = try restore.restart(&task);
+        try std.testing.expectEqual(task_state.CoreHandoff.not_handed, restored.durable.runs[0].?.core_handoff.load(.acquire));
+        try std.testing.expectEqual(task_policy.RecoveryDecision.none, task_policy.recoveryDecision(&restored, &restored.durable.runs[0].?, open_recovery));
+    }
+    // History from before the fact was kept says nothing: no continue,
+    // and no phase is read in its place.
     var task = testModelIntentTask();
-    var runs = [_]?task_state.RunRecord{endedHistoryRun(1, "deploy it", .interrupted, .session_close, true)};
+    var runs = [_]?task_state.RunRecord{endedHistoryRun(1, "deploy it", .interrupted, .session_close, .handed)};
     task.durable.runs = &runs;
     var wire = try task_persistence.projectTask(restore.arena, &task, null);
     const old = try restore.arena.dupe(task_persistence.RunWire, wire.runs);
     old[0].core_received_input = null;
     wire.runs = old;
     var legacy = try task_persistence.restoreTask(restore.projection(), wire);
-    try std.testing.expect(!legacy.durable.runs[0].?.terminal_payload.core_received_input);
+    try std.testing.expectEqual(task_state.CoreHandoff.unknown, legacy.durable.runs[0].?.core_handoff.load(.acquire));
     try std.testing.expectEqual(task_policy.RecoveryDecision.none, task_policy.recoveryDecision(&legacy, &legacy.durable.runs[0].?, open_recovery));
+    old[0].phase = "running";
+    old[0].outcome = null;
+    old[0].cause = null;
+    var legacy_running = try task_persistence.restoreTask(restore.projection(), wire);
+    try std.testing.expectEqual(task_policy.RecoveryDecision.none, task_policy.recoveryDecision(&legacy_running, &legacy_running.durable.runs[0].?, open_recovery));
+}
+
+test "the first pass that sees the Agent begin a Run saves that Core has its input" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    defer runtime.tasks[0] = null;
+    const task = runtime.find(1).?;
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(1, "deploy it")};
+    task.durable.runs = &runs;
+    defer task.durable.runs = &.{};
+    task.runtime.active_operation = .{ .run = 1 };
+    task.runtime.active_run_id = 1;
+    defer task.runtime.active_operation = .none;
+    const run = &runs[0].?;
+    var pending: usize = 0;
+    const drain: EventDrainStatus = .{
+        .context = &pending,
+        .pending_fn = struct {
+            fn count(context: *anyopaque, _: u64, _: ?u64) usize {
+                const value: *usize = @ptrCast(@alignCast(context));
+                return value.*;
+            }
+        }.count,
+    };
+    // Not begun yet: nothing to save for it.
+    try std.testing.expect(!runtime.syncOperationRecords(drain).durable_changed);
+    // The worker began it: the next pass makes that a required commit,
+    // with the Run now running, and only that pass.
+    run.core_handoff.store(.handed, .release);
+    run.agent_handoff.store(.running, .seq_cst);
+    try std.testing.expect(runtime.syncOperationRecords(drain).durable_changed);
+    try std.testing.expect(run.core_handoff_saved);
+    try std.testing.expect(!runtime.syncOperationRecords(drain).durable_changed);
 }
 
 test "the names of tools that never reported last through every later save, across lost turns" {
@@ -12495,7 +12586,7 @@ test "the names of tools that never reported last through every later save, acro
     var restore: ArenaRestore = .{ .arena = arena.allocator() };
     var task = testModelIntentTask();
     var tools = [_]?task_state.ToolView{ historyTool("read", "Read", 1, .completed), historyTool("bash", "Bash", 2, .running) };
-    var runs = [_]?task_state.RunRecord{endedHistoryRun(1, "deploy it", .interrupted, .session_close, true)};
+    var runs = [_]?task_state.RunRecord{endedHistoryRun(1, "deploy it", .interrupted, .session_close, .handed)};
     runs[0].?.tools = &tools;
     task.durable.runs = &runs;
     var storage: [2048]u8 = undefined;
@@ -12516,7 +12607,7 @@ test "the names of tools that never reported last through every later save, acro
     // Its continuation is lost too, with a tool of its own running: both
     // turns' unknown tools are told, through two more restarts.
     var later_tools = [_]?task_state.ToolView{historyTool("write", "Write", 1, .running)};
-    var chain = [_]?task_state.RunRecord{ third.durable.runs[0].?, endedHistoryRun(2, "Continue", .interrupted, .session_close, true) };
+    var chain = [_]?task_state.RunRecord{ third.durable.runs[0].?, endedHistoryRun(2, "Continue", .interrupted, .session_close, .handed) };
     chain[1].?.tools = &later_tools;
     chain[1].?.recovery_source_run_id = 1;
     third.durable.runs = &chain;

@@ -1766,7 +1766,9 @@ export const enUS = {
   "input.resend": "Resend",
   "input.delete": "Delete",
   "queue.edit_kept_stopped":
-    "The composer had new content, so the message stays in the conversation as stopped. Resend or delete it there.",
+    "The composer had new content, so the message stays in the conversation as stopped.",
+  "queue.edit_copy_kept":
+    "The message is in the composer. Its draft is not saved yet, so its stopped copy stays in the conversation.",
   "execution.restart_shutting_down":
     "MetaWork is quitting and cannot restart it.",
   "mutation.reason.continue_unavailable": "This turn cannot be continued now.",

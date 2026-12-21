@@ -319,8 +319,10 @@ export function useTaskRun(input: TaskRunInput) {
       await refreshSnapshot().catch(() => undefined);
     }
   }
-  // A continue whose answer was lost keeps its operation id until the Host
-  // answers for it, so asking again names the same operation (#701).
+  // A continue keeps its operation id from the moment it is sent until the
+  // Host answers for it -- a reply, or a receipt read after a lost one --
+  // so asking again after a lost answer or a reconnection names the same
+  // operation (#701).
   const unconfirmedContinues = useRef(new Map<string, string>());
   /**
    * Continues an ended turn (#701). `text` is the message the user sees, in
@@ -338,6 +340,7 @@ export function useTaskRun(input: TaskRunInput) {
     const token = feedback.begin(key, audience);
     const operationId =
       unconfirmedContinues.current.get(key) ?? newOperationId();
+    unconfirmedContinues.current.set(key, operationId);
     let current = true;
     try {
       const outcome = await request.run(() =>
@@ -386,7 +389,6 @@ export function useTaskRun(input: TaskRunInput) {
           () => false,
         );
       if (observed) unconfirmedContinues.current.delete(key);
-      else unconfirmedContinues.current.set(key, operationId);
       feedback.settle(
         token,
         observed ? null : attentionStatus("feedback.unconfirmed", audience),

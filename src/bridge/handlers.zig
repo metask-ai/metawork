@@ -596,7 +596,9 @@ pub const TaskRun = struct {
 };
 /// Every queued message stays in the record as stopped; none goes back to a
 /// draft (#701).
-pub const TaskStop = struct { taskId: []const u8 };
+// The commands #701 added take their identities and text as JSON strings
+// only: std.json would otherwise read an array of numbers as the bytes.
+pub const TaskStop = struct { taskId: WireText };
 
 pub fn parseTaskStop(payload: []const u8) !std.json.Parsed(TaskStop) {
     return parsePayloadWithLimit(TaskStop, payload, 1024);
@@ -604,15 +606,15 @@ pub fn parseTaskStop(payload: []const u8) !std.json.Parsed(TaskStop) {
 
 /// Continue an ended turn (#701). `text` is the message the user sees, in
 /// the interface's language; `action` names what was offered.
-pub const TaskRecover = struct { operationId: []const u8, taskId: []const u8, sourceRunId: []const u8, action: []const u8, text: []const u8 };
+pub const TaskRecover = struct { operationId: WireText, taskId: WireText, sourceRunId: WireText, action: WireText, text: WireText };
 pub const max_recover_text_bytes = 1024;
 
 pub fn parseTaskRecover(payload: []const u8) !std.json.Parsed(TaskRecover) {
     var parsed = try parsePayloadWithLimit(TaskRecover, payload, 4 * 1024);
     errdefer parsed.deinit();
-    try validateInputOperationId(parsed.value.operationId);
-    if (!std.mem.eql(u8, parsed.value.action, "continue")) return error.InvalidBridgePayload;
-    const text = parsed.value.text;
+    try validateInputOperationId(parsed.value.operationId.value);
+    if (!std.mem.eql(u8, parsed.value.action.value, "continue")) return error.InvalidBridgePayload;
+    const text = parsed.value.text.value;
     if (text.len == 0 or text.len > max_recover_text_bytes or !std.unicode.utf8ValidateSlice(text) or
         std.mem.trim(u8, text, " \t\r\n").len == 0) return error.InvalidBridgePayload;
     return parsed;
@@ -623,6 +625,8 @@ pub const InputDelivery = enum { next_run, current_run };
 pub const TaskSendInput = struct { operationId: []const u8, taskId: []const u8, input: std.json.Value, delivery: InputDelivery };
 /// A queued message, by identity only: insert it, or take it back.
 pub const TaskQueuedInput = struct { taskId: []const u8, operationId: []const u8 };
+/// A stopped or queued message `stopInput` and `deleteInput` name (#701).
+pub const TaskInputRef = struct { taskId: WireText, operationId: WireText };
 pub const TaskRetryInput = struct { operationId: []const u8, originalOperationId: []const u8, taskId: []const u8 };
 /// `runId` is the Run whose own input is being replaced. Product reads the
 /// Conversation position it recorded for that Run; the Renderer never sends
@@ -1880,7 +1884,7 @@ test "queued message payloads name a delivery, an identity or a place for the qu
         \\{"taskId":"3"}
     );
     defer stop.deinit();
-    try std.testing.expectEqualStrings("3", stop.value.taskId);
+    try std.testing.expectEqualStrings("3", stop.value.taskId.value);
     const invalid_sends = [_][]const u8{
         \\{"operationId":"op-1","taskId":"3","input":{"kind":"text","text":"later"}},
         \\{"operationId":"op-1","taskId":"3","input":{"kind":"text","text":"later"},"delivery":"now"},
@@ -1899,8 +1903,24 @@ test "queued message payloads name a delivery, an identity or a place for the qu
         \\{"taskId":"3","returnToDraft":["op-1"]},
         \\{"taskId":"3","queuedInputs":"keep"},
         \\{"taskId":"3","runId":"4"},
+        // An identity is a JSON string, never the bytes of an array.
+        \\{"taskId":[51]},
     };
     for (invalid_stops) |payload| try std.testing.expectError(error.InvalidBridgePayload, parseTaskStop(payload));
+    // A message `stopInput` or `deleteInput` names is named by strings only.
+    var named = try parsePayload(TaskInputRef,
+        \\{"taskId":"3","operationId":"op-1"}
+    );
+    defer named.deinit();
+    try std.testing.expectEqualStrings("3", named.value.taskId.value);
+    try std.testing.expectEqualStrings("op-1", named.value.operationId.value);
+    for ([_][]const u8{
+        \\{"taskId":[49],"operationId":[65]},
+        \\{"taskId":"3","operationId":[65]},
+        \\{"taskId":3,"operationId":"op-1"},
+        \\{"taskId":"3"},
+        \\{"taskId":"3","operationId":"op-1","runId":"4"},
+    }) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(TaskInputRef, payload));
 }
 
 test "a recovery names the turn, the action offered and the sentence the user sees, exactly" {
@@ -1908,8 +1928,8 @@ test "a recovery names the turn, the action offered and the sentence the user se
         \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"continue","text":"继续"}
     );
     defer recover.deinit();
-    try std.testing.expectEqualStrings("7", recover.value.sourceRunId);
-    try std.testing.expectEqualStrings("继续", recover.value.text);
+    try std.testing.expectEqualStrings("7", recover.value.sourceRunId.value);
+    try std.testing.expectEqualStrings("继续", recover.value.text.value);
     const invalid = [_][]const u8{
         \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"retry","text":"Continue"},
         \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"continue","text":""},
@@ -1917,6 +1937,11 @@ test "a recovery names the turn, the action offered and the sentence the user se
         \\{"operationId":"op 1","taskId":"3","sourceRunId":"7","action":"continue","text":"Continue"},
         \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"continue"},
         \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"continue","text":"Continue","note":"x"},
+        // Every field is a JSON string, never the bytes of an array.
+        \\{"operationId":"op-1","taskId":[51],"sourceRunId":"7","action":"continue","text":"Continue"},
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":[55],"action":"continue","text":"Continue"},
+        \\{"operationId":[111,112],"taskId":"3","sourceRunId":"7","action":"continue","text":"Continue"},
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"continue","text":[67,111]},
     };
     for (invalid) |payload| try std.testing.expectError(error.InvalidBridgePayload, parseTaskRecover(payload));
     var long: std.Io.Writer.Allocating = .init(std.testing.allocator);

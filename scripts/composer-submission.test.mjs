@@ -670,11 +670,14 @@ test("a queued message taken back to edit stops on the Host, fills only an empty
       ),
   );
   const deletions = [];
+  // What the Host had of the Task's draft when the stopped copy went.
+  const draftAtDeletion = [];
   ctx.mock.method(
     TaskRequests.prototype,
     "deleteInput",
     async (taskId, operationId) => {
       deletions.push([taskId, operationId]);
+      draftAtDeletion.push(fixture.drafts.get(`task:${taskId}`)?.draft.text);
       return { taskId, operationId, deleted: true, reason: null };
     },
   );
@@ -717,6 +720,8 @@ test("a queued message taken back to edit stops on the Host, fills only an empty
   await waitFor(() =>
     assert.deepEqual(deletions, [[fixture.task.id, "queued-a"]]),
   );
+  // The copy went only once the Host had the draft.
+  assert.deepEqual(draftAtDeletion, ["first"]);
   assert.equal(fixture.inputs.length, 0);
 
   // The composer filled while the Host answered: nothing is merged and
@@ -744,7 +749,7 @@ test("a queued message taken back to edit stops on the Host, fills only an empty
   await waitFor(() =>
     assert.ok(
       screen.queryAllByText(
-        "The composer had new content, so the message stays in the conversation as stopped. Resend or delete it there.",
+        "The composer had new content, so the message stays in the conversation as stopped.",
       ).length > 0,
     ),
   );
@@ -768,6 +773,7 @@ test("a queued message taken back to edit stops on the Host, fills only an empty
   await waitFor(() =>
     assert.deepEqual(deletions[1], [fixture.task.id, "queued-c"]),
   );
+  assert.equal(draftAtDeletion[1], "third");
   // A record still waiting proves it did not stop: the composer stays
   // empty and the result is only unconfirmed. Nothing is read from a
   // record that cannot be found.
@@ -789,6 +795,66 @@ test("a queued message taken back to edit stops on the Host, fills only an empty
   assert.equal(deletions.length, 2);
   assert.equal(fixture.inputs.length, 0);
   assert.equal(withdrawals.length, 0);
+});
+
+test("a queued message taken back to edit keeps its stopped copy until the Host has recorded the draft", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { active: true });
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+  const queued = {
+    submission: {
+      operationId: "queued-a",
+      receivedAtUnixMs: "1792390000000",
+      presentationOrder: null,
+      anchorRunId: fixture.task.runs[0].id,
+      afterOutputCount: 0,
+    },
+    input: { kind: "text", text: "first", redacted: false },
+    state: "waiting",
+    reason: null,
+    queue: { phase: "queued", insertBlocker: null, insertNotice: null },
+  };
+  fixture.task.inputSubmissions = [queued];
+  await fixture.publish();
+  await screen.findByText("first");
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "stopInput",
+    async (taskId, operationId) => {
+      fixture.task.inputSubmissions = [
+        { ...queued, state: "cancelled", queue: null, retryAvailable: true },
+      ];
+      return { taskId, operationId, stopped: true, reason: null };
+    },
+  );
+  const deletions = [];
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "deleteInput",
+    async (taskId, operationId) => {
+      deletions.push([taskId, operationId]);
+      return { taskId, operationId, deleted: true, reason: null };
+    },
+  );
+  // The Host cannot record drafts now.
+  ctx.mock.method(BridgeClient.prototype, "writeDraft", async () => {
+    throw new Error("draft store unavailable");
+  });
+  const edit = within(
+    screen.getByRole("list", { name: "Queued messages" }),
+  ).getByRole("button", { name: "Edit" });
+  fireEvent.click(edit);
+  await waitFor(() => assert.equal(fixture.textarea.value, "first"));
+  // The draft lives in this window only, so the stopped copy stays the
+  // message's durable form, and the user is told.
+  await waitFor(() =>
+    assert.ok(
+      screen.queryAllByText(
+        "The message is in the composer. Its draft is not saved yet, so its stopped copy stays in the conversation.",
+      ).length > 0,
+    ),
+  );
+  assert.equal(deletions.length, 0);
+  assert.equal(fixture.inputs.length, 0);
 });
 
 test("a sent draft stays on the Host until its input is accepted", async (ctx) => {

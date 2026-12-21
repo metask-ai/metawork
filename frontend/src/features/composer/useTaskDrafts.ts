@@ -259,8 +259,23 @@ export function useTaskDrafts(
       drafts.pruneDraftCache(new Set(validTaskIds)),
     [drafts.pruneDraftCache],
   );
+  /**
+   * Sets a Task's draft and resolves once the Host has recorded it, past
+   * the debounce (`HostDraftStore.persist`): false when it did not, or when
+   * the draft is past the Host's limits and lives in this window only.
+   */
+  const persistDraft = useCallback(
+    async (taskId: string, value: ComposerDraft) => {
+      drafts.setDraft(taskId, value);
+      const slot = { kind: "task" as const, taskId };
+      if (!composerDraftHasContent(value)) return store.persist(slot, null);
+      const draft = persistedDraft(value);
+      return draft ? store.persist(slot, { draft }) : false;
+    },
+    [drafts.setDraft, store],
+  );
 
-  return { ...drafts, pruneDrafts };
+  return { ...drafts, pruneDrafts, persistDraft };
 }
 
 export function useNewTaskDrafts(

@@ -845,7 +845,8 @@ fn readRun(row: Record) !wire.RunWire {
     v.recovery_source_run_id = try row.ou("recovery_source_run_id");
     v.execution_loss = try row.ot("execution_loss");
     v.core_received_input = if (try row.isNull("core_received_input")) null else try row.boolean("core_received_input");
-    v.unfinished_tools = try row.ojson([]const []const u8, "unfinished_tool_names_json") orelse &.{};
+    // Each name is a JSON string: an array of byte values is refused.
+    v.unfinished_tools = try row.ojson([]const wire.UnfinishedToolName, "unfinished_tool_names_json") orelse &.{};
     v.generation = try row.u("generation");
     v.execution_generation = try row.u("execution_generation");
     v.execution_protocol = try row.t("execution_protocol");

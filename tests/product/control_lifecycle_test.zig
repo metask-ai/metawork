@@ -12124,7 +12124,7 @@ test "Product Control coverage saves queued Run cancellation before and after th
     try std.testing.expect(task_state.terminalPayload(run).?.exclude_on_product_terminal);
     // Stopped before it began: Core never had its input, which history keeps
     // so a restart offers no continue either (#701).
-    try std.testing.expect(!task_state.terminalPayload(run).?.core_received_input);
+    try std.testing.expectEqual(task_state.CoreHandoff.not_handed, run.core_handoff.load(.acquire));
     try std.testing.expect(control.history_writer.health == .ready);
     const commits_after_cancel = persistence.count;
     try control.cancel(target_id, run_id);
@@ -12300,7 +12300,7 @@ fn expectWorkerFailureCoverage(compact_operation: bool) !void {
         const terminal = task_state.terminalPayload(run).?;
         try std.testing.expect(terminal.exclude_on_product_terminal);
         // A begin that failed never handed Core the input (#701).
-        try std.testing.expect(!terminal.core_received_input);
+        try std.testing.expectEqual(task_state.CoreHandoff.not_handed, run.core_handoff.load(.acquire));
         try std.testing.expectEqual(task_state.RunOutcome.dependency_contract_failure, terminal.outcome);
         try std.testing.expect(!run.event_stream_finalized);
         try std.testing.expect(!task_execution.commitRunTerminal(
@@ -12313,7 +12313,6 @@ fn expectWorkerFailureCoverage(compact_operation: bool) !void {
             "",
             false,
             false,
-            true,
             null,
             null,
             false,

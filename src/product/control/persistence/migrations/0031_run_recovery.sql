@@ -3,9 +3,10 @@
 -- still leads back to what the user asked for. A Run the execution process
 -- took with it keeps why the process went (`execution_loss`), read from the
 -- loss when it happened, never from the process's state later. Whether Core
--- was handed the Run's input (`core_received_input`) is saved with its
--- terminal: a turn that never reached Core has nothing to continue, and a
--- Run from before this column says nothing, so it offers no continue. The
+-- was handed the Run's input (`core_received_input`) is saved once the Agent
+-- began the Run, or once a terminal proves it never did: a turn that never
+-- reached Core has nothing to continue, and a Run from before this column,
+-- or saved before the fact was known, says nothing and offers no continue. The
 -- tools that never reported a result keep their names
 -- (`unfinished_tool_names_json`) through every save after the restore that
 -- dropped their records, for the account a continuation gives of the turn.
