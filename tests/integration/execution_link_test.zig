@@ -452,6 +452,13 @@ test "a child that stops reading with its pipe full is ended within the grace, a
     // grace period started only after joining the writer would never end.
     // Bounded from outside, so a regression fails here instead of hanging
     // the test process: past the bound the test ends the child itself.
+    //
+    // No upper bound on the time the stop takes beyond that: what follows
+    // the grace -- the system ending the child, the pipe closing under the
+    // writer, the joins -- is the machine's, and a runner stalled for a few
+    // seconds made a margin of 3 s over the grace fail with nothing wrong.
+    // That the grace ran from the start of the stop shows instead as the
+    // child ended by the stop's own deadline, no sooner than the grace.
     const fixture = try fixturePath();
     defer allocator.free(fixture);
     var host: execution_host.Host = undefined;
@@ -482,13 +489,15 @@ test "a child that stops reading with its pipe full is ended within the grace, a
     var stop: Stop = .{};
     const started = std.Io.Timestamp.now(io, .awake);
     const thread = try std.Thread.spawn(.{}, Stop.run, .{ &stop, &host });
-    const returned = execution_host.setWithin(io, &stop.done, execution_host.stop_grace_ms + 10_000);
+    const returned = execution_host.setWithin(io, &stop.done, execution_host.stop_grace_ms + wait_limit_ms);
     if (!returned) _ = host.terminate();
     thread.join();
     const elapsed_ms = started.durationTo(.now(io, .awake)).toMilliseconds();
+    if (!returned) std.debug.print("the stop had not returned {d} ms after it began\n", .{elapsed_ms});
     try std.testing.expect(returned);
     try std.testing.expectEqual(execution_host.Stopped.killed, stop.result);
-    try std.testing.expect(elapsed_ms < @as(i64, @intCast(execution_host.stop_grace_ms + 3_000)));
+    try std.testing.expect(host.terminatedByUs());
+    try std.testing.expect(elapsed_ms >= @as(i64, @intCast(execution_host.stop_grace_ms)));
 }
 
 test "a child that leaves by itself is reported as exited even when the deadline passes after it is collected" {
