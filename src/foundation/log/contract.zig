@@ -132,6 +132,7 @@ pub const Event = enum {
     @"execution.reaped",
     @"execution.start_held",
     @"execution.exiting",
+    @"execution.shortage_ended",
     @"execution.serving",
     @"execution.mcp_replay_failed",
     @"execution.fault_reported",

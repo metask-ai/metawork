@@ -2657,6 +2657,8 @@ fn wireAgentCore(
     });
     metawork_log_contract.addImport("metawork_http_contract", metawork_http_contract);
     agent_contract.addImport("metawork_log_contract", metawork_log_contract);
+    // A shortage on the link is summed up in one record when it ends.
+    agent_link.addImport("metawork_log_contract", metawork_log_contract);
     session.addImport("metawork_log_contract", metawork_log_contract);
     app_execution_client.addImport("metawork_log_contract", metawork_log_contract);
     app_execution_server.addImport("metawork_log_contract", metawork_log_contract);
