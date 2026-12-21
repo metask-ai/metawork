@@ -24,7 +24,12 @@
 //!   * `--starve-on=<path>:<ms>` -- once a file appears at `path`, for `ms`
 //!     every allocation the link makes and every request thread it starts is
 //!     refused, as a machine out of commit refuses them; nothing runs short
-//!     for real. The fake Core's own allocations are not the link's.
+//!     for real. The fake Core's own allocations are not the link's. Once
+//!     the window is open, the process makes a file at `path` + `.open`: the
+//!     test knows from it that the window is open.
+//!   * `--starve-refusals=<n>` -- with `--starve-on`, the window closes once
+//!     it has refused `n` requests instead of after `ms`: however late the
+//!     first request comes, it finds the process short.
 //!   * `--complete-after-approval` -- return naturally after one Host answer.
 //!   * `--lose-mode-reply` -- exit after accepting a live update, before its RPC replies.
 //!   * `--repeated-approval` -- request two permissions with a provenance event between them.
@@ -86,6 +91,7 @@ pub const canonical_core_flag = "--canonical-core";
 pub const hold_runs_flag = "--hold-runs";
 pub const hold_every_run_flag = "--hold-every-run";
 pub const starve_on_flag = "--starve-on=";
+pub const starve_refusals_flag = "--starve-refusals=";
 pub const text_events_flag = "--text-events";
 pub const slow_events_flag = "--slow-events";
 pub const checkpoint_bytes_flag = "--checkpoint-bytes=";
@@ -121,6 +127,7 @@ const Flags = struct {
     hold_every_run: bool = false,
     starve_trigger: ?[]u8 = null,
     starve_ms: u64 = 0,
+    starve_refusals: u64 = 0,
     repeated_approval: bool = false,
     complete_after_approval: bool = false,
     lose_mode_reply: bool = false,
@@ -165,6 +172,8 @@ fn readFlags(init: std.process.Init) Flags {
                 flags.starve_trigger = init.gpa.dupe(u8, value[0..colon]) catch null;
             }
         }
+        if (std.mem.startsWith(u8, argument, starve_refusals_flag))
+            flags.starve_refusals = std.fmt.parseInt(u64, argument[starve_refusals_flag.len..], 10) catch 0;
         if (std.mem.eql(u8, argument, "--complete-after-approval")) flags.complete_after_approval = true;
         if (std.mem.eql(u8, argument, "--lose-mode-reply")) flags.lose_mode_reply = true;
         if (std.mem.eql(u8, argument, "--repeated-approval")) flags.repeated_approval = true;
@@ -580,13 +589,21 @@ const StopReading = struct {
     }
 };
 
-/// Opens the window once the test's file appears.
-fn watchStarveTrigger(window: *starvation.Starvation, io: std.Io, trigger: []const u8, duration_ms: u64) void {
+/// Opens the window once the test's file appears, and says so with a file
+/// of its own.
+fn watchStarveTrigger(window: *starvation.Starvation, io: std.Io, trigger: []const u8, duration_ms: u64, refusals: u64) void {
     while (true) {
         if (std.Io.Dir.accessAbsolute(io, trigger, .{})) break else |_| {}
         std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
     }
-    window.openFor(io, duration_ms) catch return;
+    if (refusals != 0)
+        window.openForRefusals(refusals)
+    else
+        window.openFor(io, duration_ms) catch return;
+    var path_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    if (std.fmt.bufPrint(&path_storage, "{s}.open", .{trigger})) |opened| {
+        if (std.Io.Dir.createFileAbsolute(io, opened, .{})) |file| file.close(io) else |_| {}
+    } else |_| {}
     window.finish();
 }
 
@@ -684,7 +701,7 @@ pub fn main(init: std.process.Init) !void {
     var window: starvation.Starvation = .{ .child = std.heap.c_allocator };
     if (flags.starve_trigger) |trigger| {
         starvation.process = &window;
-        const watcher = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, watchStarveTrigger, .{ &window, init.io, trigger, flags.starve_ms });
+        const watcher = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, watchStarveTrigger, .{ &window, init.io, trigger, flags.starve_ms, flags.starve_refusals });
         watcher.detach();
     }
     const server_options: execution_server.Options = .{

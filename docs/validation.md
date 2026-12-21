@@ -51,17 +51,17 @@ npm run check
 npm test
 ```
 
-[CI](../.github/workflows/ci.yml) 在 PR 打开、重新打开、更新或从 Draft 转为 Ready 时，以及 `main` 收到新提交时，并行运行 Ubuntu 格式与 Renderer TypeScript 检查、Windows x64 和 macOS arm64 的 `npm run test:node`（含 Bridge 生成一致性）。推送到 `main` 还会自动在两平台运行 `npm run check:sdk`、`npm run test:native`（完整 Native 测试图）与无签名打包。
+[CI](../.github/workflows/ci.yml) 在 PR 打开、重新打开、更新或从 Draft 转为 Ready 时，以及 `main` 收到新提交时，并行运行 Ubuntu 格式与 Renderer TypeScript 检查和 Windows x64 的 `npm run test:node`（含 Bridge 生成一致性）。推送到 `main` 还会自动在两平台运行 `npm run check:sdk`、`npm run test:native`（完整 Native 测试图）与无签名打包；PR 上这些作业按下段的差异判定运行。macOS arm64 的 `npm run test:node` 在 macOS 的 Native 作业里、Native 测试图之后运行，Native 失败时照样运行，这样一次运行只占一台 macOS 机器；因此只改无关文档的 PR 和 Draft PR 不跑 macOS 的 Node 测试。
 
-非 Draft PR 的自动检查比较合并候选与其目标分支父提交的完整差异。依赖与产品身份、Zig 依赖声明、AgentCore 包解析和 CI 发布入口的改动会同时触发双平台全量 Native 与无签名打包。Native 测试入口或直接打包输入的改动各自触发对应作业。判定作业记录命中的文件，缺少合并候选或无法读取差异时明确失败。Draft PR 的重检查推迟到转为 Ready，再次更新时自动按新候选判断。
+非 Draft PR 的自动检查比较合并候选与其目标分支父提交的完整差异。只要有一个改动文件不是无关文档，就在两平台运行 `npm run check:sdk` 与 `npm run test:native`，不按语言或目录挑选。无关文档只指没有任何构建步骤、测试或 guard 读取的文档：`docs/` 下的 Markdown（`docs/architecture.md` 除外）与根目录的 `README.md`、`CONTRIBUTING.md`；`AGENTS.md` 与链接到它的 `CLAUDE.md` 是 Workspace 的项目指令，Native 测试把仓库当作 Workspace，因此不算无关。清单与不列入的理由见 [`classify-ci-inputs.mjs`](../scripts/classify-ci-inputs.mjs)。依赖与产品身份、Zig 依赖声明、AgentCore 包解析和 CI 发布入口的改动以及直接打包输入还会触发无签名打包，Windows 安装与更新路径的改动另外触发对应验收。判定作业记录命中的文件，缺少合并候选或无法读取差异时明确失败。Draft PR 的重检查推迟到转为 Ready，再次更新时自动按新候选判断。
 
-需要针对 PR 的合并候选额外补跑时，可添加 `full-native` 或 `unsigned-package` 标签触发对应作业。合并候选更新后如果还需手动验证，移除对应标签再重新添加。普通 PR 检查、手动 Native 和手动打包各自取消同类旧运行。
+CI 不由标签触发。同一 PR 的新推送取消它尚未结束的旧运行；推送到 `main` 的每次运行都跑完，不被后来的推送取消。
 
 无签名打包作业执行发布使用的同一组打包脚本：Windows x64 先安装固定版本的 NSIS，再执行 `npm run package:windows -- x64 --signing none`；macOS arm64 在 `macos-26` 镜像上执行 `npm run package:macos -- arm64 --signing none`，该镜像由 Icon Composer 的 actool 构建号允许列表决定，与测试作业故意落后一档的 `macos-15` 不构成漂移。两个平台共同覆盖 AgentCore 平台包版本校验、ReleaseSafe 构建、AgentCore 运行资源 staging 与复核；Windows 另外覆盖 automation isolation、主包禁入内容、用固定编译器产出安装器并度量其摘要与字节，macOS 另外覆盖 Icon Composer 编译与 actool 版本闸门、最低系统版本、托盘图标身份、单架构检查、Mach-O section 比对与 .app 结构验证。安装器字节数只上报到 run summary，不作断言。Windows 安装器相关 PR 和发布标签还在同一 x64 作业验证真实 Inno 安装迁移（含别的应用的 WebView2 进程在运行时）、跨卷 profile、进程占用、快捷方式与卸载；已发布的正式版 0.3.9 安装包（大小和 SHA-256 钉在脚本里）装在自选目录后，用本次的安装包不带 `/D` 静默原地升级，核对仍装在原目录、`app` 与本次构建的安装镜像逐文件一致、开始菜单、`metawork://`、卸载项、数据目录和界面状态不变、只剩一个卸载项且默认目录里没有第二份、卸载项写着发布者，0.3.9 全程不启动；退役开发身份的 0.3.x NSIS 安装时，用同一镜像另打的旧身份安装包覆盖各种目录与中断情形，用已发布的 0.3.7、0.3.8 安装包验证静默装进原目录被拒、旧版运行中返回 2、就地运行其签名的旧卸载程序，并在退役一份用过的 0.3.8 之后启动一次正式版（这时 Account 和反馈服务的域名在 hosts 里指向 0.0.0.0，自动上报关闭，不向线上服务发任何请求），核对它在真实凭据管理器上搬走 Account 的凭据并完成身份迁移；向导预选目录和交互重试由创建者最后确认。生产签名、公证和 DMG 由发布机验证；Windows arm64 与 macOS x64 仍只在发布 tag 上由 [Release](../.github/workflows/release.yml) 的打包作业覆盖，macOS 13.0 最低系统与完整分发矩阵的缺口不因此关闭。
 
 Node、Native 与打包作业从 `node_modules` 取目标的 [npm 平台包](agentcore-abi-v1.md#11-官方发布来源与手动更新)，按 resolved target 检查已安装版本。校验或安装失败使对应作业失败。
 
-Node、Native 与打包作业共用 Zig 依赖包缓存。Native 编译缓存按平台、工具链和依赖区分。推送到 `main` 时，若缓存恢复步骤成功且主键未命中，Native 测试图成功或失败（含单测超时）后均保存编译缓存。作业取消或测试步骤跳过时跳过保存。PR 的 Native 作业只读恢复。打包作业每次从零编译。缓存未命中时由正常验证入口准备依赖并编译。四个作业还共用按平台与 lock 区分的 node_modules 缓存：命中时跳过 `npm ci`（该命令会先删除已安装目录再安装，跳过才能用上恢复结果），未命中或没有该缓存步骤时照常安装。
+Node、Native 与打包作业共用 Zig 依赖包缓存。Native 编译缓存按平台、工具链、依赖和提交号区分，恢复时取同一平台、工具链和依赖下最新的一份，因此缓存随 `main` 逐次前进。推送到 `main` 时，若缓存恢复步骤成功且本提交还没有保存过，Native 测试图成功或失败（含单测超时）后均保存编译缓存。作业取消或测试步骤跳过时跳过保存。Zig 不清理自己的缓存，逐次保存会让缓存越来越大，所以 `main` 恢复到的缓存超过平台上限（`ci.yml` 矩阵里的 `native-cache-limit-mib`）时先清空，从零编译一次，再保存新的一份。每次运行在 run summary 里报告恢复的大小和运行后的大小。PR 的 Native 作业只读恢复。打包作业每次从零编译。缓存未命中时由正常验证入口准备依赖并编译。四个作业还共用按平台与 lock 区分的 node_modules 缓存：命中时跳过 `npm ci`（该命令会先删除已安装目录再安装，跳过才能用上恢复结果），未命中或没有该缓存步骤时照常安装。
 
 `npm run dev` 先验证 canonical AgentCore bundle 与平台前置条件，在独立目录构建 Renderer 资源和 Debug Host，完成所需签名，再启动自有 Vite server 与新 primary Host。Host 通过 Native SDK 加载本次 Vite 地址，前端 UI 使用 HMR；Zig、Bridge wire/语义或构建配置变化后必须退出并重新运行该入口，不承诺运行中 Host 与已修改合同的 Renderer 兼容。Vite 仅使用已有的本机开发 origin；端口占用、构建、依赖、签名或服务启动失败必须明确失败，不连接其他实例或启动旧产物。Host 退出或启动失败后关闭本次 Vite server；正常退出清理自有运行目录，异常退出无法证明后代停止时保留资源。启动时若已有实例，开发入口应明确提示先退出该实例。验证非交互转交时设置 `METAWORK_NONINTERACTIVE=1`。开发脚本的 Node 回归负责真实 HMR 消息、服务清理、端口冲突与开发/发布 CSP 隔离；真实 WebView 中的更新、Bridge 可达性和平台退出行为仍须由对应平台实测。
 
