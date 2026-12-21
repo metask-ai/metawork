@@ -1197,6 +1197,12 @@ test("queued and stopped message commands name the message, and Stop names only 
       withdrawn: true,
       reason: null,
     },
+    "metawork.tasks.stopInput": {
+      taskId: "1",
+      operationId: "input-1",
+      stopped: true,
+      reason: null,
+    },
     "metawork.tasks.deleteInput": {
       taskId: "1",
       operationId: "input-1",
@@ -1219,6 +1225,11 @@ test("queued and stopped message commands name the message, and Stop names only 
     await client.tasks.withdrawInput("1", "input-1"),
     answers["metawork.tasks.withdrawInput"],
   );
+  // An edit stops the message; the Host keeps it until it is deleted.
+  assert.deepEqual(
+    await client.tasks.stopInput("1", "input-1"),
+    answers["metawork.tasks.stopInput"],
+  );
   assert.deepEqual(
     await client.tasks.deleteInput("1", "input-1"),
     answers["metawork.tasks.deleteInput"],
@@ -1236,6 +1247,10 @@ test("queued and stopped message commands name the message, and Stop names only 
       payload: { taskId: "1", operationId: "input-1" },
     },
     {
+      command: "metawork.tasks.stopInput",
+      payload: { taskId: "1", operationId: "input-1" },
+    },
+    {
       command: "metawork.tasks.deleteInput",
       payload: { taskId: "1", operationId: "input-1" },
     },
@@ -1244,6 +1259,8 @@ test("queued and stopped message commands name the message, and Stop names only 
   // An answer about another message is not this one's.
   answers["metawork.tasks.withdrawInput"].operationId = "input-2";
   await assert.rejects(client.tasks.withdrawInput("1", "input-1"));
+  answers["metawork.tasks.stopInput"].operationId = "input-2";
+  await assert.rejects(client.tasks.stopInput("1", "input-1"));
   answers["metawork.tasks.deleteInput"].operationId = "input-2";
   await assert.rejects(client.tasks.deleteInput("1", "input-1"));
   answers["metawork.tasks.deleteInput"] = {

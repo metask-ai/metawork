@@ -630,7 +630,7 @@ test("Stop names only its Task: the queued messages stay in the conversation as 
   assert.equal(document.querySelector(".composer-bar textarea").value, "");
 });
 
-test("a queued message is taken back to edit only into an empty composer, and goes back to the queue if the composer filled meanwhile", async (ctx) => {
+test("a queued message taken back to edit stops on the Host, fills only an empty composer, and otherwise stays stopped", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { active: true });
   const queued = (operationId, text) => ({
     submission: {
@@ -645,28 +645,51 @@ test("a queued message is taken back to edit only into an empty composer, and go
     reason: null,
     queue: { phase: "queued", insertBlocker: null, insertNotice: null },
   });
+  // What the Host keeps of a message an edit stopped.
+  const stopped = (operationId, text) => ({
+    ...queued(operationId, text),
+    state: "cancelled",
+    queue: null,
+    retryAvailable: true,
+  });
   fixture.task.inputSubmissions = [
     queued("queued-a", "first"),
     queued("queued-b", "second"),
+    queued("queued-c", "third"),
+    queued("queued-d", "fourth"),
   ];
   await fixture.publish();
   await screen.findByText("second");
-  const withdrawals = [];
+  const stops = [];
   ctx.mock.method(
     TaskRequests.prototype,
-    "withdrawInput",
+    "stopInput",
     (taskId, operationId) =>
-      new Promise((resolve) =>
-        withdrawals.push({ taskId, operationId, resolve }),
+      new Promise((resolve, reject) =>
+        stops.push({ taskId, operationId, resolve, reject }),
       ),
   );
+  const deletions = [];
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "deleteInput",
+    async (taskId, operationId) => {
+      deletions.push([taskId, operationId]);
+      return { taskId, operationId, deleted: true, reason: null };
+    },
+  );
+  const withdrawals = [];
+  ctx.mock.method(TaskRequests.prototype, "withdrawInput", async (...args) => {
+    withdrawals.push(args);
+    throw new Error("an edit removes nothing outright");
+  });
   const queue = () =>
     within(screen.getByRole("list", { name: "Queued messages" }));
   const editButtons = () => queue().getAllByRole("button", { name: "Edit" });
-  const withdrawn = (operationId) => ({
+  const answer = (operationId) => ({
     taskId: fixture.task.id,
     operationId,
-    withdrawn: true,
+    stopped: true,
     reason: null,
   });
 
@@ -674,44 +697,98 @@ test("a queued message is taken back to edit only into an empty composer, and go
   fireEvent.change(fixture.textarea, { target: { value: "typing" } });
   assert.equal(editButtons()[0].disabled, true);
   assert.equal(editButtons()[0].title, "The composer has unsent content");
-  // Into an empty composer the message comes back as it was.
+  // Into an empty composer the message comes back as it was, and its
+  // stopped copy leaves the conversation.
   fireEvent.change(fixture.textarea, { target: { value: "" } });
   await waitFor(() => assert.equal(editButtons()[0].disabled, false));
   fireEvent.click(editButtons()[0]);
   assert.deepEqual(
-    withdrawals.map(({ taskId, operationId }) => [taskId, operationId]),
+    stops.map(({ taskId, operationId }) => [taskId, operationId]),
     [[fixture.task.id, "queued-a"]],
   );
-  fixture.task.inputSubmissions = [queued("queued-b", "second")];
-  await act(async () => withdrawals[0].resolve(withdrawn("queued-a")));
+  fixture.task.inputSubmissions = [
+    stopped("queued-a", "first"),
+    queued("queued-b", "second"),
+    queued("queued-c", "third"),
+    queued("queued-d", "fourth"),
+  ];
+  await act(async () => stops[0].resolve(answer("queued-a")));
   await waitFor(() => assert.equal(fixture.textarea.value, "first"));
+  await waitFor(() =>
+    assert.deepEqual(deletions, [[fixture.task.id, "queued-a"]]),
+  );
   assert.equal(fixture.inputs.length, 0);
 
-  // The composer filled while the Host answered: nothing is merged, and the
-  // message goes back to the end of the queue as a new one.
+  // The composer filled while the Host answered: nothing is merged and
+  // nothing is sent. The message stays in the conversation as stopped,
+  // with its own resend and delete, and the user is told once.
+  fixture.task.inputSubmissions = [
+    queued("queued-b", "second"),
+    queued("queued-c", "third"),
+    queued("queued-d", "fourth"),
+  ];
+  await fixture.publish();
+  fireEvent.change(fixture.textarea, { target: { value: "" } });
+  await waitFor(() => assert.equal(editButtons().length, 3));
+  await waitFor(() => assert.equal(editButtons()[0].disabled, false));
+  fireEvent.click(editButtons()[0]);
+  assert.equal(stops.length, 2);
+  assert.equal(stops[1].operationId, "queued-b");
+  fireEvent.change(fixture.textarea, { target: { value: "new words" } });
+  fixture.task.inputSubmissions = [
+    stopped("queued-b", "second"),
+    queued("queued-c", "third"),
+    queued("queued-d", "fourth"),
+  ];
+  await act(async () => stops[1].resolve(answer("queued-b")));
+  await waitFor(() =>
+    assert.ok(
+      screen.queryAllByText(
+        "The composer had new content, so the message stays in the conversation as stopped. Resend or delete it there.",
+      ).length > 0,
+    ),
+  );
+  assert.equal(fixture.textarea.value, "new words");
+  assert.equal(fixture.inputs.length, 0);
+  assert.equal(deletions.length, 1);
+
+  // An answer that is lost is read back by the message's own operation id:
+  // the record says it stopped, so it comes into the empty composer.
+  fireEvent.change(fixture.textarea, { target: { value: "" } });
+  await waitFor(() => assert.equal(editButtons()[0].disabled, false));
+  fireEvent.click(editButtons()[0]);
+  assert.equal(stops[2].operationId, "queued-c");
+  fixture.task.inputSubmissions = [
+    stopped("queued-b", "second"),
+    stopped("queued-c", "third"),
+    queued("queued-d", "fourth"),
+  ];
+  await act(async () => stops[2].reject(new Error("answer lost")));
+  await waitFor(() => assert.equal(fixture.textarea.value, "third"));
+  await waitFor(() =>
+    assert.deepEqual(deletions[1], [fixture.task.id, "queued-c"]),
+  );
+  // A record still waiting proves it did not stop: the composer stays
+  // empty and the result is only unconfirmed. Nothing is read from a
+  // record that cannot be found.
+  fixture.task.inputSubmissions = [
+    stopped("queued-b", "second"),
+    queued("queued-d", "fourth"),
+  ];
+  await fixture.publish();
   fireEvent.change(fixture.textarea, { target: { value: "" } });
   await waitFor(() => assert.equal(editButtons().length, 1));
   await waitFor(() => assert.equal(editButtons()[0].disabled, false));
   fireEvent.click(editButtons()[0]);
-  assert.equal(withdrawals.length, 2);
-  assert.equal(withdrawals[1].operationId, "queued-b");
-  fireEvent.change(fixture.textarea, { target: { value: "new words" } });
-  fixture.task.inputSubmissions = [];
-  await act(async () => withdrawals[1].resolve(withdrawn("queued-b")));
-  await waitFor(() => assert.equal(fixture.inputs.length, 1));
-  assert.deepEqual(fixture.inputs[0], [
-    fixture.task.id,
-    null,
-    { kind: "text", text: "second" },
-  ]);
-  assert.deepEqual(fixture.deliveries, ["next_run"]);
-  assert.notEqual(fixture.operationIds[0], "queued-b");
-  assert.equal(fixture.textarea.value, "new words");
-  await fixture.settle({ accepted: true });
-  // The re-queue was accepted: nothing calls for the user's attention, and
-  // what they wrote meanwhile stays.
-  assert.ok(screen.queryByText(/result not yet confirmed/) === null);
-  assert.equal(fixture.textarea.value, "new words");
+  assert.equal(stops[3].operationId, "queued-d");
+  await act(async () => stops[3].reject(new Error("answer lost")));
+  await waitFor(() =>
+    assert.ok(screen.queryAllByText(/result not yet confirmed/).length > 0),
+  );
+  assert.equal(fixture.textarea.value, "");
+  assert.equal(deletions.length, 2);
+  assert.equal(fixture.inputs.length, 0);
+  assert.equal(withdrawals.length, 0);
 });
 
 test("a sent draft stays on the Host until its input is accepted", async (ctx) => {

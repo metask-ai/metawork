@@ -413,9 +413,9 @@ fn writeTerminal(writer: *std.Io.Writer, text: TextProjection, run: *const task_
 /// because the answer needs the whole Task: null when nothing is offered and
 /// nothing needs saying; otherwise `action` is `continue`, or null with the
 /// `blocker` that keeps a lost turn from being continued.
-fn writeRecovery(writer: *std.Io.Writer, task: *const task_state.Task, run: *const task_state.RunRecord, resend_admitted: bool) Error!void {
+fn writeRecovery(writer: *std.Io.Writer, task: *const task_state.Task, run: *const task_state.RunRecord, facts: task_policy.RecoveryFacts) Error!void {
     writer.writeAll(",\"recovery\":") catch return error.SnapshotTooLarge;
-    switch (task_policy.recoveryDecision(task, run, .{ .accepts_input = resend_admitted })) {
+    switch (task_policy.recoveryDecision(task, run, facts)) {
         .none => writer.writeAll("null") catch return error.SnapshotTooLarge,
         .@"continue" => writer.writeAll("{\"action\":\"continue\",\"blocker\":null}") catch return error.SnapshotTooLarge,
         .blocked => |blocker| writer.print("{{\"action\":null,\"blocker\":\"{s}\"}}", .{@tagName(blocker)}) catch return error.SnapshotTooLarge,
@@ -807,6 +807,7 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
             projection,
             resendAdmitted(task, input.shutting_down),
             editAdmitted(task, run, input.shutting_down),
+            .{ .accepts_input = input.input_acceptance_reason == null },
             input.now_ms,
             input.output_path_validator,
             input.file_open,
@@ -1291,6 +1292,8 @@ pub fn writeRun(
     projection: task_state.RunProjectionFacts,
     resend_admitted: bool,
     edit_admitted: bool,
+    /// What a continue is decided on: the Task's own `inputAcceptance`.
+    recovery_facts: task_policy.RecoveryFacts,
     now_ms: ?u64,
     output_path_validator: ?*const fn ([]const u8) error{InvalidOutputPath}!void,
     file_open: ?FileOpen,
@@ -1312,7 +1315,7 @@ pub fn writeRun(
     }) catch return error.SnapshotTooLarge;
     try text_projection.writeJson(writer, run.execution_model);
     writer.writeByte('}') catch return error.SnapshotTooLarge;
-    try writeRecovery(writer, task, run, resend_admitted);
+    try writeRecovery(writer, task, run, recovery_facts);
     writer.writeAll(",\"elapsedMs\":") catch return error.SnapshotTooLarge;
     if (task_state.runElapsedMs(run, now_ms)) |elapsed|
         writer.print("\"{d}\"", .{elapsed}) catch return error.SnapshotTooLarge

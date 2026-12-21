@@ -10,6 +10,7 @@ import {
 } from "./test-support/decode-product-state-fixture.mjs";
 import {
   decodeDeleteInputResult,
+  decodeStopInputResult,
   decodeExecutionRestartResult,
   decodeInsertInputResult,
   decodeSendInputResult,
@@ -2264,6 +2265,35 @@ test("an execution loss is recorded only for the turn a lost execution process t
     () => decodeAppSnapshot(missing),
     /terminal: expected keys mismatch; missing \(1\): executionLoss/,
   );
+});
+
+test("the Renderer allows an execution loss exactly where the Host's history and restore do", () => {
+  // The same table the Host's restore is tested against
+  // (src/product/task/persistence.zig), and the rule its store's triggers
+  // hold: a loss belongs to a turn that ended interrupted because its
+  // Session closed.
+  const cases = JSON.parse(
+    readFileSync(
+      new URL(
+        "../src/product/task/execution_loss_terminals.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  assert.ok(cases.length >= 8);
+  for (const { phase, outcome, cause, executionLoss, legal } of cases) {
+    const value = endedFixture(phase, {
+      ...terminal(outcome, cause),
+      executionLoss,
+    });
+    if (legal)
+      assert.equal(
+        decodeAppSnapshot(value).tasks[0].runs[0].terminal.executionLoss,
+        executionLoss,
+      );
+    else assert.throws(() => decodeAppSnapshot(value));
+  }
 });
 
 test("a Run's recovery is the Host's offer to continue or why a lost turn cannot be, and only for an ended turn", () => {
@@ -6303,6 +6333,24 @@ test("insert, withdraw and delete results name the message and say why not", () 
     ).reason,
     "starting",
   );
+  // A queued message taken back to edit stops, or says why not.
+  assert.deepEqual(
+    decodeStopInputResult(
+      { ...identity, stopped: true, reason: null },
+      "3",
+      "op-1",
+    ),
+    { ...identity, stopped: true, reason: null },
+  );
+  for (const reason of ["not_waiting", "starting", "task_unavailable"])
+    assert.equal(
+      decodeStopInputResult(
+        { ...identity, stopped: false, reason },
+        "3",
+        "op-1",
+      ).reason,
+      reason,
+    );
   // A message the user stopped is deleted from the record, or says why not.
   assert.deepEqual(
     decodeDeleteInputResult(
@@ -6324,6 +6372,7 @@ test("insert, withdraw and delete results name the message and say why not", () 
   for (const [decode, done, reason] of [
     [decodeInsertInputResult, "accepted", "skill_run"],
     [decodeWithdrawInputResult, "withdrawn", "starting"],
+    [decodeStopInputResult, "stopped", "starting"],
     [decodeDeleteInputResult, "deleted", "not_stopped"],
   ])
     for (const invalid of [

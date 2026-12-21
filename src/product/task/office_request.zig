@@ -176,6 +176,7 @@ pub fn completedRun(id: u64) task_state.RunRecord {
         .terminal_publication = .init(.published),
         .terminal_payload = .{
             .exclude_on_product_terminal = false,
+            .core_received_input = true,
             .phase = .completed,
             .outcome = .completed,
             .cause = null,

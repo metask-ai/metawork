@@ -513,6 +513,11 @@ pub const RunModelError = struct {
 pub const TerminalPayload = struct {
     /// Applied by the main thread only when the terminal event drain completes.
     exclude_on_product_terminal: bool,
+    /// Whether Core was handed this turn's input (#701). False for a Run
+    /// stopped before it began, one whose begin failed or one the executor
+    /// could not take; such a turn has nothing to continue. Saved with the
+    /// terminal; history from before it says nothing, and is read as false.
+    core_received_input: bool,
     phase: RunPhase,
     outcome: RunOutcome,
     cause: ?RunCause,
@@ -2223,9 +2228,16 @@ pub fn productTerminalPayload(run: *const RunRecord) ?*const TerminalPayload {
 /// Why the execution process that took this Run's turn went, when that is
 /// how the Run ended: it ended `session_close`, and the loss of its Session's
 /// process was recorded for it. Null for every other Run.
+/// When a Run may carry why its execution process went (#701): it ended
+/// interrupted because its Session closed. History's triggers, restore, the
+/// projection and the Renderer's decoder all hold this one rule.
+pub fn executionLossBelongsTo(outcome: RunOutcome, cause: ?RunCause) bool {
+    return outcome == .interrupted and cause == .session_close;
+}
+
 pub fn executionLoss(run: *const RunRecord) ?ExecutionLoss {
     const terminal = productTerminalFacts(run) orelse return null;
-    if (terminal.cause != .session_close) return null;
+    if (!executionLossBelongsTo(terminal.outcome, terminal.cause)) return null;
     return run.execution_loss;
 }
 
@@ -3587,6 +3599,7 @@ test "event drain withholds terminal facts and assistant suffix until finalizati
     defer run.assistant.list.deinit(std.testing.allocator);
     run.terminal_payload = .{
         .exclude_on_product_terminal = false,
+        .core_received_input = true,
         .phase = .completed,
         .outcome = .completed,
         .cause = null,
@@ -3659,6 +3672,7 @@ test "event drain applies Conversation exclusion even after queued cancellation 
             .terminal_observed = true,
             .terminal_payload = .{
                 .exclude_on_product_terminal = exclude,
+                .core_received_input = !exclude,
                 .phase = .cancelled,
                 .outcome = .cancelled,
                 .cause = .user_cancel,
@@ -3747,6 +3761,7 @@ test "event drain advances the final commentary boundary with the committed suff
     run.assistant.committed_len = 3;
     run.terminal_payload = .{
         .exclude_on_product_terminal = false,
+        .core_received_input = true,
         .phase = .completed,
         .outcome = .completed,
         .cause = null,
@@ -3810,6 +3825,7 @@ test "event drain does not infer Core protocol faults from local retained state"
         defer run.output_segment.list.deinit(std.testing.allocator);
         run.terminal_payload = .{
             .exclude_on_product_terminal = false,
+            .core_received_input = true,
             .phase = .completed,
             .outcome = .completed,
             .cause = null,

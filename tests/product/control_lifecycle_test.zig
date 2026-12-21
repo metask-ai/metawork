@@ -11361,7 +11361,7 @@ test "a turn the Conversation lost is continued with MetaWork's account of it" {
     fake_core.lock();
     defer fake_core.unlock();
     const block = fake_core.recovery_block orelse return error.TestExpectedRecoveryBlock;
-    try std.testing.expect(std.mem.startsWith(u8, block, "The previous turn ended before it finished because MetaWork lost the process that was running it"));
+    try std.testing.expect(std.mem.startsWith(u8, block, "The previous turn ended before it finished, and the conversation history does not contain that turn. What MetaWork recorded about it:\n"));
     try std.testing.expect(std.mem.indexOf(u8, block, "- The user's request: Summarize the release notes\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, block, "Then continue the user's request."));
 }
@@ -12122,6 +12122,9 @@ test "Product Control coverage saves queued Run cancellation before and after th
     try std.testing.expect(run.terminal_observed);
     try std.testing.expect(!run.event_stream_finalized);
     try std.testing.expect(task_state.terminalPayload(run).?.exclude_on_product_terminal);
+    // Stopped before it began: Core never had its input, which history keeps
+    // so a restart offers no continue either (#701).
+    try std.testing.expect(!task_state.terminalPayload(run).?.core_received_input);
     try std.testing.expect(control.history_writer.health == .ready);
     const commits_after_cancel = persistence.count;
     try control.cancel(target_id, run_id);
@@ -12296,6 +12299,8 @@ fn expectWorkerFailureCoverage(compact_operation: bool) !void {
         const run = task_state.findRun(task.durable.runs, operation_id).?;
         const terminal = task_state.terminalPayload(run).?;
         try std.testing.expect(terminal.exclude_on_product_terminal);
+        // A begin that failed never handed Core the input (#701).
+        try std.testing.expect(!terminal.core_received_input);
         try std.testing.expectEqual(task_state.RunOutcome.dependency_contract_failure, terminal.outcome);
         try std.testing.expect(!run.event_stream_finalized);
         try std.testing.expect(!task_execution.commitRunTerminal(
@@ -12308,6 +12313,7 @@ fn expectWorkerFailureCoverage(compact_operation: bool) !void {
             "",
             false,
             false,
+            true,
             null,
             null,
             false,

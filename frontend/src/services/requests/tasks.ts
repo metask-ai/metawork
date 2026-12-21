@@ -32,6 +32,7 @@ import {
   decodeTaskPinnedResult,
   decodeTaskProjectResult,
   decodeWithdrawInputResult,
+  decodeStopInputResult,
   decodeDeleteInputResult,
   decodeExecutionRestartResult,
 } from "../../contracts/decode-contracts.ts";
@@ -328,7 +329,18 @@ export class TaskRequests {
       operationId,
     );
   }
-  /** Takes a queued message back, to edit or delete it. */
+  /**
+   * Takes a queued message back to edit it: the Host keeps it as stopped,
+   * with its one resend, until the composer has it (#701).
+   */
+  async stopInput(taskId: string, operationId: string) {
+    return decodeStopInputResult(
+      await this.#invoke(commands.stopInput, { taskId, operationId }),
+      taskId,
+      operationId,
+    );
+  }
+  /** Deletes a queued message. */
   async withdrawInput(taskId: string, operationId: string) {
     return decodeWithdrawInputResult(
       await this.#invoke(commands.withdrawInput, { taskId, operationId }),

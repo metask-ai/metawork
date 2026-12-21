@@ -1572,11 +1572,8 @@ export const zhCN: Record<MessageId, string> = {
     "这一轮的记录太长或含有无法发送的内容，无法自动继续。",
   "input.resend": "重新发送",
   "input.delete": "删除",
-  "queue.edit_requeued": "输入框里已有新内容，这条消息已放回队列末尾。",
-  "queue.edit_requeued_without_files":
-    "输入框里已有新内容，这条消息已放回队列末尾，附件没有随之放回，需要的话请重新发送。",
-  "queue.edit_files_dropped":
-    "输入框里已有新内容，取回的这条消息的附件没能放回，需要的话请重新选择。",
+  "queue.edit_kept_stopped":
+    "输入框里已有新内容，这条消息作为已停止的消息留在对话里，可以在那里重新发送或删除。",
   "execution.restart_shutting_down": "MetaWork 正在退出，无法重新启动。",
   "mutation.reason.continue_unavailable": "这一轮现在不能继续。",
   "run.review_draft": "检查当前草稿",

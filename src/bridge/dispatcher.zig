@@ -731,6 +731,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.discard_input_retry, .function = discardInputRetry },
             .{ .name = commands.insert_input, .function = insertInput },
             .{ .name = commands.withdraw_input, .function = withdrawInput },
+            .{ .name = commands.stop_input, .function = stopInput },
             .{ .name = commands.delete_input, .function = deleteInput },
             .{ .name = commands.recover_run, .function = recoverRun },
             .{ .name = commands.restart_execution, .function = restartExecution },
@@ -5042,6 +5043,23 @@ pub const Dispatcher = struct {
         const outcome = control.withdrawTaskInput(task_id, request.operationId);
         self.notifyCommitted();
         return encodeQueuedInputResult(output, task_id, request.operationId, "withdrawn", if (outcome == .withdrawn) null else @tagName(outcome));
+    }
+
+    fn stopInput(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.TaskQueuedInput, invocation.request.payload);
+        defer parsed.deinit();
+        const request = parsed.value;
+        const task_id = try handlers.parseWireId(request.taskId);
+        if (task_id == 0) return error.InvalidBridgePayload;
+        try handlers.validateInputOperationId(request.operationId);
+        const control = try self.requireProductControl();
+        const outcome = control.stopTaskInput(task_id, request.operationId);
+        self.notifyCommitted();
+        return encodeQueuedInputResult(output, task_id, request.operationId, "stopped", if (outcome == .stopped) null else @tagName(outcome));
     }
 
     fn deleteInput(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {

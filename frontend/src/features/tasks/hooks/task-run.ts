@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   AppSnapshot,
   FilePreviewLoadOptions,
@@ -319,12 +319,16 @@ export function useTaskRun(input: TaskRunInput) {
       await refreshSnapshot().catch(() => undefined);
     }
   }
+  // A continue whose answer was lost keeps its operation id until the Host
+  // answers for it, so asking again names the same operation (#701).
+  const unconfirmedContinues = useRef(new Map<string, string>());
   /**
    * Continues an ended turn (#701). `text` is the message the user sees, in
    * the interface language. The Host decides again whether the turn may be
-   * continued and how; a repeated click, a lost answer or a reconnection is
-   * answered with the one continuation it already started, whatever the
-   * operation id.
+   * continued and how, and answers a repeated command with the one
+   * continuation it already took. An answer that is lost is reconciled by
+   * this operation's receipt, as a lost resend is; nothing is sent again by
+   * itself.
    */
   async function continueRun(taskId: string, runId: string, text: string) {
     const key = `recover:${taskId}:${runId}`;
@@ -332,7 +336,8 @@ export function useTaskRun(input: TaskRunInput) {
     inputRetryActions.add(key);
     const audience = { scope: "task" as const, taskId };
     const token = feedback.begin(key, audience);
-    const operationId = newOperationId();
+    const operationId =
+      unconfirmedContinues.current.get(key) ?? newOperationId();
     let current = true;
     try {
       const outcome = await request.run(() =>
@@ -343,6 +348,7 @@ export function useTaskRun(input: TaskRunInput) {
         return;
       }
       if (outcome.kind === "settled") {
+        unconfirmedContinues.current.delete(key);
         feedback.settle(
           token,
           outcome.value.outcome === "accepted"
@@ -354,11 +360,36 @@ export function useTaskRun(input: TaskRunInput) {
         );
         return;
       }
+      if (outcome.kind !== "failed") {
+        feedback.settle(token, null);
+        return;
+      }
+      const observed = await client
+        .fetchSnapshot({
+          taskId: null,
+          beforeRunId: null,
+          runLimit: 1,
+          management: "none",
+          search: false,
+          searchQuery: "",
+          searchCursor: null,
+          receipts: [{ taskId, operationId }],
+        })
+        .then(
+          (snapshot) =>
+            snapshot.receipts.some(
+              (receipt) =>
+                receipt.taskId === taskId &&
+                receipt.operationId === operationId &&
+                receipt.observed,
+            ),
+          () => false,
+        );
+      if (observed) unconfirmedContinues.current.delete(key);
+      else unconfirmedContinues.current.set(key, operationId);
       feedback.settle(
         token,
-        outcome.kind === "failed"
-          ? attentionStatus("feedback.unconfirmed", audience)
-          : null,
+        observed ? null : attentionStatus("feedback.unconfirmed", audience),
       );
     } finally {
       inputRetryActions.delete(key);

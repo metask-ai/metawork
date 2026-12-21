@@ -83,6 +83,7 @@ import {
   insertBlockers,
   insertNotices,
   withdrawInputReasons,
+  stopInputReasons,
   deleteInputReasons,
   executionRestartOutcomes,
   type DeleteInputResult,
@@ -93,6 +94,7 @@ import {
   type WaitingInputQueue,
   type InsertInputResult,
   type WithdrawInputResult,
+  type StopInputResult,
   type AdditionalInputView,
 } from "./contracts.ts";
 import {
@@ -3089,6 +3091,8 @@ function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
           ),
         };
         const { guidance, reason } = result.feedback;
+        // The rule history's triggers and the Host's restore hold too
+        // (src/product/task/execution_loss_terminals.fixture).
         if (
           result.executionLoss !== null &&
           (result.outcome !== "interrupted" || result.cause !== "session_close")
@@ -9908,6 +9912,34 @@ export function decodeWithdrawInputResult(
     ...identity,
     withdrawn: false,
     reason: enumValue(item.reason, "$.reason", withdrawInputReasons),
+  };
+}
+
+/** `{ taskId, operationId, stopped, reason }` of `tasks.stopInput`. */
+export function decodeStopInputResult(
+  value: unknown,
+  expectedTaskId: string,
+  expectedOperationId: string,
+): StopInputResult {
+  const item = object(value, "$", [
+    "taskId",
+    "operationId",
+    "stopped",
+    "reason",
+  ]);
+  const identity = queuedInputIdentity(
+    item,
+    expectedTaskId,
+    expectedOperationId,
+  );
+  if (booleanValue(item.stopped, "$.stopped")) {
+    if (item.reason !== null) fail("$", "a stopped input has no reason");
+    return { ...identity, stopped: true, reason: null };
+  }
+  return {
+    ...identity,
+    stopped: false,
+    reason: enumValue(item.reason, "$.reason", stopInputReasons),
   };
 }
 

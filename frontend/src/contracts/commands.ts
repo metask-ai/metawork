@@ -133,6 +133,7 @@ export const commands = {
   discardInputRetry: "metawork.tasks.discardInputRetry",
   insertInput: "metawork.tasks.insertInput",
   withdrawInput: "metawork.tasks.withdrawInput",
+  stopInput: "metawork.tasks.stopInput",
   deleteInput: "metawork.tasks.deleteInput",
   recoverRun: "metawork.tasks.recover",
   restartExecution: "metawork.execution.restart",

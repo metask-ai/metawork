@@ -1765,12 +1765,8 @@ export const enUS = {
     "The record of this turn is too long or holds content that cannot be sent, so it cannot be continued automatically.",
   "input.resend": "Resend",
   "input.delete": "Delete",
-  "queue.edit_requeued":
-    "The composer already had new content, so the message went back to the end of the queue.",
-  "queue.edit_requeued_without_files":
-    "The composer already had new content, so the message went back to the end of the queue without its files. Send them again if they are needed.",
-  "queue.edit_files_dropped":
-    "The composer already had new content, so the files of the message you took back could not be put back. Choose them again if they are needed.",
+  "queue.edit_kept_stopped":
+    "The composer had new content, so the message stays in the conversation as stopped. Resend or delete it there.",
   "execution.restart_shutting_down":
     "MetaWork is quitting and cannot restart it.",
   "mutation.reason.continue_unavailable": "This turn cannot be continued now.",

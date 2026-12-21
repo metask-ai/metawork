@@ -4787,9 +4787,25 @@ pub const Runtime = struct {
         return outcome;
     }
 
+    pub const StopInputOutcome = task_runtime.Runtime.StopInputOutcome;
+
+    /// The user takes a queued message back to edit it: it stays in the
+    /// record as stopped, with its one resend, until the Renderer has put it
+    /// in an empty composer and deleted it (#701 §3).
+    // guard: reentry-root
+    pub fn stopTaskInput(self: *Runtime, task_id: u64, operation_id: []const u8) StopInputOutcome {
+        _ = self.syncLifecycleFacts();
+        const outcome = self.task_runtime.stopQueuedInput(task_id, operation_id);
+        if (outcome != .stopped) return outcome;
+        self.reapTaskInputResources();
+        self.history_writer.commitProjection();
+        self.bumpRevision();
+        return outcome;
+    }
+
     pub const WithdrawOutcome = task_runtime.Runtime.WithdrawOutcome;
 
-    /// The user takes a queued message back, to edit or delete it.
+    /// The user deletes a queued message.
     // guard: reentry-root
     pub fn withdrawTaskInput(self: *Runtime, task_id: u64, operation_id: []const u8) WithdrawOutcome {
         _ = self.syncLifecycleFacts();
@@ -5066,7 +5082,10 @@ pub const Runtime = struct {
         var effects = self.inputOperationEffects(task_id);
         effects.limits.rejected_size = rejected_size;
         effects.input_catalog = try self.workspaceCatalog(workspace_id);
-        return self.task_runtime.receiveRecovery(task_id, operation_id, source_run_id, text, self.shutting_down, effects);
+        // The facts the Task's card was offered on, read again now.
+        const view_text = self.liveViewText();
+        const facts = self.task_runtime.recoveryFacts(task_id, self.taskRuntimeProjectionEffects(&view_text));
+        return self.task_runtime.receiveRecovery(task_id, operation_id, source_run_id, text, facts, effects);
     }
 
     pub fn discardTaskInputRetry(self: *Runtime, task_id: u64, original: []const u8) bool {
@@ -9958,7 +9977,7 @@ test "a refused Office answer is logged with its reason, a refused continuation 
     try std.testing.expect(control.office_python.report(recovery.recover, .{ .finished = .{ .ready = ("generation-" ++ "a" ** 32).* } }));
     // The Run that asked completed.
     const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
-    run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+    run.terminal_payload = .{ .exclude_on_product_terminal = false, .core_received_input = true, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
     run.terminal_publication.store(.published, .release);
     run.terminal_observed = true;
     run.event_stream_finalized = true;
@@ -10512,6 +10531,7 @@ fn commitTerminal(
         );
         run.terminal_payload = .{
             .exclude_on_product_terminal = false,
+            .core_received_input = true,
             .phase = phase,
             .outcome = outcome,
             .cause = cause,
@@ -17609,7 +17629,7 @@ test "Run elapsed projection samples an injected clock without publishing revisi
     try std.testing.expectEqual(revision, control.revision);
     try std.testing.expectEqual(@as(?u64, null), task_test_state.runElapsedMs(run, 999));
     try std.testing.expectEqual(@as(?u64, null), task_test_state.runElapsedMs(run, null));
-    run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+    run.terminal_payload = .{ .exclude_on_product_terminal = false, .core_received_input = true, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
     run.terminal_publication.store(.published, .release);
     try std.testing.expectEqual(@as(?u64, 134000), task_test_state.runElapsedMs(run, now));
     run.terminal_observed = true;
@@ -19995,6 +20015,7 @@ fn maximumProjectionFixtureWithTools(control: *Runtime, tool_inputs: bool, limit
                 .terminal_publication = .init(.published),
                 .terminal_payload = .{
                     .exclude_on_product_terminal = false,
+                    .core_received_input = true,
                     .phase = .completed,
                     .outcome = .completed,
                     .cause = null,

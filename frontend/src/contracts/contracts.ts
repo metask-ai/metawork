@@ -1689,6 +1689,12 @@ export type WithdrawInputResult = { taskId: string; operationId: string } & (
   | { withdrawn: true; reason: null }
   | { withdrawn: false; reason: (typeof withdrawInputReasons)[number] }
 );
+/** Why a queued message taken back to edit was not stopped (#701). */
+export const stopInputReasons = withdrawInputReasons;
+export type StopInputResult = { taskId: string; operationId: string } & (
+  | { stopped: true; reason: null }
+  | { stopped: false; reason: (typeof stopInputReasons)[number] }
+);
 export const deleteInputReasons = ["not_stopped", "task_unavailable"] as const;
 export type DeleteInputResult = { taskId: string; operationId: string } & (
   | { deleted: true; reason: null }

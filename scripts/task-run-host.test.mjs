@@ -621,19 +621,23 @@ test("Continue goes once at a time; a refusal says why, a lost answer is unconfi
   await app.viewsRead();
   fireEvent.click(resume);
   await waitFor(() => assert.equal(app.named(command.recover).length, 2));
+  const lost = app.named(command.recover)[1][1].operationId;
   await app.fail(command.recover, new Error("lost"));
-  // The Host answers a repeated continuation with the one it started, so a
-  // lost answer asks for no receipt.
-  assert.equal(app.receiptReads.length, 0);
+  // A lost answer is read back by this operation's receipt, as a lost
+  // resend is; unobserved, it stays unconfirmed and nothing is sent again.
+  await waitFor(() => assert.equal(app.receiptReads.length, 1));
+  assert.deepEqual(app.receiptReads[0].receipts, [
+    { taskId: "3", operationId: lost },
+  ]);
   assert.equal(notices(t("feedback.unconfirmed")), 1);
+  assert.equal(app.named(command.recover).length, 2);
   assert.equal(app.refreshes.length, before + 2);
   await app.viewsRead();
+  // Asking again names the same operation until the Host answers for it.
   fireEvent.click(resume);
   await waitFor(() => assert.equal(app.named(command.recover).length, 3));
-  await app.answer(
-    command.recover,
-    accepted("3", app.named(command.recover)[2][1].operationId),
-  );
+  assert.equal(app.named(command.recover)[2][1].operationId, lost);
+  await app.answer(command.recover, accepted("3", lost));
   assert.equal(app.refreshes.length, before + 3);
   assert.equal(composerInput().value, "");
 });

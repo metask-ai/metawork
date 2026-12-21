@@ -886,12 +886,43 @@ fn dropInsert(self: *Runtime, task_id: u64, index: usize, notice: ?task_state.In
     record.size_limit = null;
 }
 
+/// What a stop of one queued message found (docs/renderer-bridge-contract.md).
+pub const StopInputOutcome = enum { stopped, not_waiting, starting, task_unavailable };
+
+/// The user takes a queued message back to edit it (#701 §3). It does not
+/// leave the record: it stops where the Conversation ends, as every message
+/// a Stop ends does, with its copy for one resend while the shared budget
+/// has room. The Renderer then puts it in the composer if that is still
+/// empty, and deletes it; a composer that filled meanwhile leaves it in the
+/// conversation as stopped, to be resent or deleted. Nothing is sent,
+/// dropped or merged on the way, and an answer that is lost is read back
+/// from this record by its operation id.
+pub fn stopQueuedInput(self: *Runtime, task_id: u64, operation_id: []const u8) StopInputOutcome {
+    const task = find(self, task_id) orelse return .task_unavailable;
+    const index = queuedIndexOf(task, operation_id) orelse return .not_waiting;
+    if (task_policy.queuedInputStarting(task, &task.input_submissions.items[index])) return .starting;
+    // Its preparation ticket, if it was the head, belongs to no one now.
+    for (task.input_submissions.items, 0..) |record, position| if (record.state == .waiting and record.payload != null) {
+        if (position == index) task.skill_preparation = null;
+        break;
+    };
+    const record = &task.input_submissions.items[index];
+    stopWaitingInput(self, record);
+    anchorAtTail(task, &record.submission);
+    if (self.log_sink) |sink| sink.record(.info, .@"input.stopped", .{
+        .task_id = task_id,
+        .input_order = record.submission.presentation_order,
+        .origin = log.Origin.user,
+    });
+    return .stopped;
+}
+
 /// What a withdraw command found (docs/renderer-bridge-contract.md).
 pub const WithdrawOutcome = enum { withdrawn, not_waiting, starting, task_unavailable };
 
-/// The user takes a queued message back, to edit it or to delete it. Only
-/// a message still in the queue can be: once it started or joined a Run,
-/// Core has it and nothing can take it back.
+/// The user deletes a queued message. Only a message still in the queue
+/// can be: once it started or joined a Run, Core has it and nothing can
+/// take it back. An edit stops the message instead (`stopQueuedInput`).
 pub fn withdrawInput(self: *Runtime, task_id: u64, operation_id: []const u8, effects: ReleaseEffects) WithdrawOutcome {
     const task = find(self, task_id) orelse return .task_unavailable;
     const index = queuedIndexOf(task, operation_id) orelse return .not_waiting;
@@ -1090,7 +1121,10 @@ pub fn finishWaitingInput(self: *Runtime, task_id: u64, index: usize, run_id: u6
             }
         }
     }
-    if (input_id == null and run.durable_budget != null and (!run.event_stream_finalized or run.retryableBudgetRefusal())) {
+    // A continuation keeps no copy to resend: its own text says nothing
+    // without the turn it continues, and that turn is offered again in its
+    // place (#701, `task_policy.recoveryTarget`).
+    if (input_id == null and record.recovery == null and run.durable_budget != null and (!run.event_stream_finalized or run.retryableBudgetRefusal())) {
         run.unsent_input = record.payload;
         record.payload = null;
         // Task history now owns these files. A resend uses the very same
@@ -1607,32 +1641,42 @@ pub const RecoveryReceipt = union(enum) {
     accepted: Submission,
 };
 
-/// The user asked to continue `source_run_id`'s ended turn. The decision is
-/// made again here, on the Task as it is now (`task_policy.recoveryDecision`),
-/// and one turn is continued at most once: a waiting continuation of it, or
-/// a Run that recorded it as its source, answers a repeated command with its
-/// own submission. `text` is the message the user sees, in the interface's
+/// The user asked to continue the ended turn of `source_run_id`, the Run
+/// whose card offered it. The decision is made again here, on the Task as
+/// it is now and on the facts Control read for it
+/// (`task_policy.recoveryDecision`). The turn continued is that Run's own,
+/// or, for a continuation Core never took in, the turn it stands for
+/// (`task_policy.recoveryTarget`). One turn is continued at most once at a
+/// time: a waiting continuation of it, or a Run continuing it that Core
+/// took in or still holds, answers a repeated command with its own
+/// submission. `text` is the message the user sees, in the interface's
 /// language; it is taken as an ordinary input, and a lost turn's account
 /// goes with it when its Run is prepared.
-pub fn receiveRecovery(self: *Runtime, task_id: u64, operation_id: []const u8, source_run_id: u64, text: []const u8, shutting_down: bool, effects: OperationEffects) RunError!RecoveryReceipt {
+pub fn receiveRecovery(self: *Runtime, task_id: u64, operation_id: []const u8, source_run_id: u64, text: []const u8, facts: task_policy.RecoveryFacts, effects: OperationEffects) RunError!RecoveryReceipt {
     const task = find(self, task_id) orelse return error.UnknownTask;
+    const named = task_state.findRunConst(task.durable.runs, source_run_id) orelse return error.RunRecoveryUnavailable;
+    const target = task_policy.recoveryTarget(task, named) orelse return error.RunRecoveryUnavailable;
     for (task.input_submissions.items) |record| if (record.recovery) |recovery| {
-        if (recovery.source_run_id == source_run_id and record.state == .waiting) return .{ .existing = record.submission };
+        if (recovery.source_run_id == target.id and record.state == .waiting) return .{ .existing = record.submission };
     };
     for (task.durable.runs) |entry| if (entry) |run| {
-        if (run.recovery_source_run_id == source_run_id) if (run.submission) |submission| return .{ .existing = submission };
+        if (run.recovery_source_run_id != target.id) continue;
+        // One Core never took in stands for the turn again.
+        if (task_state.terminalPayload(&run) != null and !task_policy.turnTakenIn(&run)) continue;
+        if (run.submission) |submission| return .{ .existing = submission };
     };
-    const source = task_state.findRunConst(task.durable.runs, source_run_id) orelse return error.RunRecoveryUnavailable;
-    const kind = switch (task_policy.recoveryDecision(task, source, task_policy.recoveryFacts(task, shutting_down))) {
+    const kind = switch (task_policy.recoveryDecision(task, named, facts)) {
         .@"continue" => |value| value,
         .none, .blocked => return error.RunRecoveryUnavailable,
     };
+    const target_id = target.id;
     const submission = try self.receiveInput(task_id, operation_id, .{ .text = text }, effects);
     const record = &task.input_submissions.items[task.input_submissions.items.len - 1];
     std.debug.assert(std.mem.eql(u8, record.submission.operationId(), submission.operationId()));
-    record.recovery = .{ .source_run_id = source_run_id, .kind = kind };
-    // The turn's own offer changes now; a reader holding it reads again.
+    record.recovery = .{ .source_run_id = target_id, .kind = kind };
+    // The offers change now; a reader holding them reads again.
     if (task_state.findRun(task.durable.runs, source_run_id)) |run| run.noteProjectionChange();
+    if (task_state.findRun(task.durable.runs, target_id)) |run| run.noteProjectionChange();
     return .{ .accepted = submission };
 }
 

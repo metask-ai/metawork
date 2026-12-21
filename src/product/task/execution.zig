@@ -436,6 +436,7 @@ pub fn cancelRun(context: *anyopaque) void {
         "",
         false,
         true,
+        false,
         null,
         null,
         false,
@@ -516,6 +517,7 @@ pub fn commitRunTerminal(
     diagnostic: []const u8,
     source_diagnostic_truncated: bool,
     exclude_on_product_terminal: bool,
+    core_received_input: bool,
     model_error: ?state.RunModelError,
     environment_fault: ?agent.EnvironmentFault,
     event_delivery_lost: bool,
@@ -528,6 +530,7 @@ pub fn commitRunTerminal(
         const diagnostic_len = terminal_rules.legalTextLength(run.terminal_diagnostic[0..projected.len], run.terminal_diagnostic.len);
         run.terminal_payload = .{
             .exclude_on_product_terminal = exclude_on_product_terminal,
+            .core_received_input = core_received_input,
             .phase = ended.phase,
             .outcome = ended.outcome,
             .cause = cause,
@@ -630,6 +633,7 @@ fn commitAgentTerminal(projector: TextProjector, run: *state.RunRecord, result: 
         diagnostic,
         truncated,
         false,
+        result.coreWasInvoked(),
         if (result.model_error) |detail| projectModelError(projector, detail, &run.initialRedactionSecrets()) else null,
         observed.environment_fault,
         result.event_delivery_lost,
@@ -648,6 +652,7 @@ fn commitBeginFailure(projector: TextProjector, run: *state.RunRecord, failure: 
         "",
         false,
         true,
+        false,
         null,
         null,
         false,
@@ -953,7 +958,7 @@ test "terminal values Task keeps when it accepts a Run's terminal are pinned (S2
             .terminal_diagnostic = &storage,
         };
         const fault: ?agent.EnvironmentFault = if (row.fault) |value| .init(value.tool, value.code, 3, 3) else null;
-        try std.testing.expect(commitRunTerminal(.{ .project_fn = projectSanitized }, &record, row.phase, row.outcome, row.cause, .reusable, row.diagnostic, false, false, null, fault, false));
+        try std.testing.expect(commitRunTerminal(.{ .project_fn = projectSanitized }, &record, row.phase, row.outcome, row.cause, .reusable, row.diagnostic, false, false, true, null, fault, false));
         const terminal = state.terminalPayload(&record).?;
         try std.testing.expectEqual(row.kept_phase, terminal.phase);
         try std.testing.expectEqual(row.kept_outcome, terminal.outcome);

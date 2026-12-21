@@ -96,7 +96,12 @@ export type SkillStartResult =
 type ComposerHost = {
   tasks: Pick<
     BridgeClient["tasks"],
-    "selectModel" | "insertInput" | "withdrawInput" | "sendInput"
+    | "selectModel"
+    | "insertInput"
+    | "withdrawInput"
+    | "stopInput"
+    | "deleteInput"
+    | "sendInput"
   >;
   workspaces: Pick<BridgeClient["workspaces"], "refreshSkillCatalog">;
   skills: Pick<BridgeClient["skills"], "refreshCatalog">;
@@ -615,98 +620,91 @@ export function useComposer(input: ComposerInput) {
         );
         return;
       }
-      const result = await client.tasks.withdrawInput(taskId, operationId);
-      if (!result.withdrawn) {
+      if (action === "remove") {
+        const result = await client.tasks.withdrawInput(taskId, operationId);
         settleOperationFeedback(
           feedbackToken,
-          attentionStatus(`queue.withdraw.${result.reason}`, audience),
+          result.withdrawn
+            ? null
+            : attentionStatus(`queue.withdraw.${result.reason}`, audience),
         );
         return;
       }
-      settleOperationFeedback(feedbackToken, null);
-      if (action === "edit") editTakenBack(taskId, message);
+      // An edit stops the message on the Host first (#701): it stays in the
+      // record, with its one resend, until the composer has it.
+      let stopped = false;
+      try {
+        const result = await client.tasks.stopInput(taskId, operationId);
+        settleOperationFeedback(
+          feedbackToken,
+          result.stopped
+            ? null
+            : attentionStatus(`queue.withdraw.${result.reason}`, audience),
+        );
+        stopped = result.stopped;
+      } catch {
+        // The answer was lost: the record says, by this message's
+        // operation id, whether it stopped. Its absence proves nothing.
+        await refreshSnapshot().catch(() => undefined);
+        stopped =
+          snapshotStore
+            .get()
+            ?.tasks.find((candidate) => candidate.id === taskId)
+            ?.inputSubmissions.some(
+              (record) =>
+                record.submission.operationId === operationId &&
+                record.state === "cancelled",
+            ) === true;
+        settleOperationFeedback(
+          feedbackToken,
+          stopped ? null : attentionStatus("feedback.unconfirmed", audience),
+        );
+      }
+      if (stopped) await editStopped(taskId, message);
     } catch {
       settleOperationFeedback(
         feedbackToken,
         attentionStatus("feedback.unconfirmed", audience),
       );
-      // The answer was lost: an edit whose message the Task no longer has
-      // took it back all the same, and its text must not be lost with it.
-      if (action === "edit") {
-        await refreshSnapshot().catch(() => undefined);
-        const task = snapshotStore
-          .get()
-          ?.tasks.find((candidate) => candidate.id === taskId);
-        if (task && !taskHasSubmission(task, operationId))
-          editTakenBack(taskId, message);
-      }
     } finally {
       queueActions.current.delete(key);
       await refreshSnapshot().catch(() => undefined);
     }
   }
   /**
-   * A message taken back to edit goes into the composer, which was empty
-   * when the user asked. Should the user have written something while the
-   * Host answered, nothing is merged: the message goes back to the end of
-   * the queue instead of disappearing, with its text or Skill as the
-   * composer would have shown them. Its files were consumed by the queue,
-   * as on every edit; the notice says when they could not come along
-   * (#701).
+   * A message an edit stopped goes into the composer if that is still
+   * empty, and its stopped copy leaves the conversation. A composer that
+   * filled while the Host answered leaves the message in the conversation
+   * as stopped, with its own resend and delete, and says so once: nothing
+   * is merged, sent or dropped (#701). Its files come back to be chosen
+   * again, as on every edit.
    */
-  function editTakenBack(taskId: string, message: QueuedMessage) {
-    const restored = composerDraftFromRunInput(message.input);
+  async function editStopped(taskId: string, message: QueuedMessage) {
+    const operationId = message.submission.operationId;
+    const key = `queue-edit:${taskId}:${operationId}`;
+    const audience: StatusAudience = { scope: "task", taskId };
     const edited = queuedMessageEdit(
       message,
       taskDrafts.getDraft(taskId),
-      () => restored,
+      (queued) => composerDraftFromRunInput(queued.input),
     );
-    if ("draft" in edited) {
-      taskDrafts.setDraft(taskId, edited.draft);
-      composer.current?.focus({ preventScroll: true });
-      return;
-    }
-    if (!restored) return;
-    const key = `queue-edit:${taskId}:${message.submission.operationId}`;
-    const audience: StatusAudience = { scope: "task", taskId };
-    const filesLeft =
-      "attachmentsReloadRequired" in restored &&
-      restored.attachmentsReloadRequired === true;
-    const runInput = composerDraftHasContent(restored)
-      ? composerDraftToRunInput(restored)
-      : null;
-    if (!runInput) {
-      if (filesLeft)
-        observeLocalFeedback(
-          key,
-          attentionStatus("queue.edit_files_dropped", audience),
-        );
-      return;
-    }
-    void client.tasks
-      .sendInput(newComposerOperationId(), taskId, runInput, "next_run")
-      .then(
-        (result) =>
-          observeLocalFeedback(
-            key,
-            result.outcome === "accepted"
-              ? attentionStatus(
-                  filesLeft
-                    ? "queue.edit_requeued_without_files"
-                    : "queue.edit_requeued",
-                  audience,
-                )
-              : attentionStatus(
-                  mutationReasonMessageId(result.reason),
-                  audience,
-                ),
-          ),
-        () =>
-          observeLocalFeedback(
-            key,
-            attentionStatus("feedback.unconfirmed", audience),
-          ),
+    if (!("draft" in edited)) {
+      observeLocalFeedback(
+        key,
+        attentionStatus(
+          edited.blocked === "queue.edit_blocked.draft"
+            ? "queue.edit_kept_stopped"
+            : edited.blocked,
+          audience,
+        ),
       );
+      return;
+    }
+    taskDrafts.setDraft(taskId, edited.draft);
+    composer.current?.focus({ preventScroll: true });
+    // A copy the Host still keeps stays a stopped message the user can
+    // delete; nothing is lost either way.
+    await client.tasks.deleteInput(taskId, operationId).catch(() => undefined);
   }
 
   function composerDraftFromRunInput(
