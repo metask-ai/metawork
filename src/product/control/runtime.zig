@@ -954,11 +954,16 @@ pub const skillMutationReason = skill_runtime.mutationReason;
 pub const skillDetailReason = skill_runtime.detailReason;
 pub const skillMutationMayHaveCommitted = skill_runtime.mutationMayHaveCommitted;
 
+/// A Session's close, for the thread Application starts it on.
+pub const CloseWork = task_runtime.CloseWork;
+
 pub const Configuration = struct {
     log_sink: ?product_log.Sink = null,
     process_number_for_session: ?*const fn (u64) ?u32 = null,
     run_clock: task_runtime.RunClock = .{},
     run_trace: task_runtime.RunTrace = .{},
+    /// How a Session's close gets its thread.
+    close_threads: task_runtime.CloseThreads = .{},
     change_notifier: ChangeNotifier = .{},
     directories: AppDirectories = .{},
     schedule_timer: ScheduleTimer = .{},
@@ -2114,6 +2119,7 @@ pub const Runtime = struct {
         product_tasks.log_sink = configuration.log_sink;
         product_tasks.log_clock = configuration.run_clock;
         product_tasks.process_number_for_session = configuration.process_number_for_session;
+        product_tasks.close_threads = configuration.close_threads;
         if (configuration.directories.product_data_root) |data_root|
             try product_tasks.setProtectedWriteRoot(data_root, configuration.directories.automatic_workspace_system_root);
         try product_tasks.setSensitivePlaces(configuration.directories.sensitive_places, configuration.directories.attachments_root);

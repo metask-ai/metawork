@@ -41,6 +41,8 @@ Foundation 的 `image/` 族只有纯合同：从有界的编码图片读出元�
 
 Foundation 的 `fs/` 族补 std 没有或不能跨平台保证的文件系统能力：持久化的原子替换、独占发布与独占改名、流式写入后提交、目录项落盘、临时文件的命名与清扫、不跟随链接的打开、目录独占锁和单级名字校验。`fs/contract.zig` 定义名字与临时名规则、全为枚举的失败事实和 `Files` 端口；`fs/engine.zig` 实现端口，平台差异只在它的 `windows.zig`、`macos.zig` 中，其他目标在编译期拒绝。Application 组合引擎，其他 owner 只消费合同与注入的端口；文件格式、隔离与恢复政策仍归各存储 owner。语义见[文件系统合同](filesystem.md)。
 
+Foundation 的顶层成员 `thread.zig` 是引擎：启动一个线程，栈按给定大小只预留地址空间、随使用逐页提交。Zig 0.16 的 `std.Thread.spawn` 在 Windows 上把栈大小整份提交，整机提交内存紧张时线程就起不来；POSIX 本来就按需提交，在那里它就是 `std.Thread.spawn`。栈大小在各平台都是上限。返回的是普通 `std.Thread`；系统没有余量时报 `SystemResources`，调用方可以等它过去。Application 组合它，Product 经 Application 注入的端口使用。
+
 每个 `*.zig` module root 只显式发布消费者需要的类型、函数或窄 namespace。内部文件不得通过无边界 `usingnamespace`、barrel 或 forwarding facade 重新暴露；build graph 中为隔离测试或依赖形成的 leaf module 不因此取得新的 owner 身份。
 
 ### Renderer

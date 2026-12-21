@@ -47,7 +47,7 @@ pub fn releaseIdleSession(self: *Runtime, except_task_id: ?u64, notifier: task_e
     const attached = task.runtime.attached().?;
     task.runtime.restore_catalog = attached.pinned_catalog;
     attached.pinned_catalog = null;
-    startCloseWorker(task, notifier, false) catch |err| {
+    startCloseWorker(self.close_threads, task, notifier, false) catch |err| {
         task.runtime.attached().?.pinned_catalog = task.runtime.restore_catalog;
         task.runtime.restore_catalog = null;
         task.runtime.parked_capabilities.?.release() catch {};
@@ -138,7 +138,7 @@ pub fn beginDetach(
     task.runtime.close_requested = true;
     task.runtime.permission_review.invalidate();
     if (closeReady(task))
-        try startCloseWorker(task, effects.worker.notifier, retrying);
+        try startCloseWorker(self.close_threads, task, effects.worker.notifier, retrying);
     if (cancelled_ui) |record| switch (pushUiRecord(task, record)) {
         .inserted => task_permission.recordPermissionAnswer(self, task.durable.id, &record),
         .already_resolved => {},

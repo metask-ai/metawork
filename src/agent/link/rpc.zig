@@ -25,8 +25,9 @@
 //!   * `response` -- `[u16 status]` then, when the status is zero, the
 //!     method's response. Any other status is the error's registered number.
 //!   * `event`    -- an `Event`, from the execution half.
-//!   * `control`  -- a `Control`: credit and pings from the UI half, pongs and
-//!     cancellations from the execution half.
+//!   * `control`  -- a `Control`: credit and pings from the UI half; pongs,
+//!     cancellations and a last word on a resource failure from the
+//!     execution half.
 
 const std = @import("std");
 const contract = @import("agent_contract");
@@ -363,6 +364,18 @@ pub const Control = union(enum) {
     /// Execution half to UI half: the callback under this correlation is no
     /// longer wanted. Its answer still comes.
     cancel: u64,
+    /// Execution half to UI half, as the last frame it sends: it is ending
+    /// because memory or a thread could not be had. Encoded and sent without
+    /// allocating, and lost if it does not leave before the process ends.
+    /// Since revision 22.
+    resource_failure: ResourceFailure,
+};
+
+/// The machine's commit headroom when the execution half failed, in bytes;
+/// both null where it had no reading.
+pub const ResourceFailure = struct {
+    available_bytes: ?u64,
+    limit_bytes: ?u64,
 };
 
 pub const SessionRoute = struct {
@@ -1197,7 +1210,14 @@ test "a callback is read with the callback set, and a control frame says which i
     defer testing.allocator.free(none);
     try testing.expect((try decodeResponse(Callback.python_runtime, arena.allocator(), none)).ok == null);
 
-    for ([_]Control{ .{ .ping = 3 }, .{ .pong = 3 }, .{ .cancel = 77 }, .{ .credit = .{ .count = 1, .bytes = 2 } } }) |sent| {
+    for ([_]Control{
+        .{ .ping = 3 },
+        .{ .pong = 3 },
+        .{ .cancel = 77 },
+        .{ .credit = .{ .count = 1, .bytes = 2 } },
+        .{ .resource_failure = .{ .available_bytes = 110 << 20, .limit_bytes = 74 << 30 } },
+        .{ .resource_failure = .{ .available_bytes = null, .limit_bytes = null } },
+    }) |sent| {
         const encoded = try payload.encodeAlloc(Control, testing.allocator, sent);
         defer testing.allocator.free(encoded);
         try testing.expectEqualDeep(sent, try payload.decodeExact(Control, arena.allocator(), encoded));

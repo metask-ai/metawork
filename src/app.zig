@@ -58,8 +58,10 @@ const fault = @import("app_fault");
 const execution_host = @import("app_execution_host");
 const execution_mode = @import("app_execution_mode");
 const execution_client = @import("app_execution_client");
+const thread_start = @import("metawork_thread");
 const execution_server = @import("app_execution_server");
 const agent_link = @import("metawork_agent_link");
+const commit_headroom = @import("metawork_commit_headroom");
 const event_pump = @import("event_pump");
 const app_stores = @import("app/stores.zig");
 const app_window = @import("app/window.zig");
@@ -821,6 +823,25 @@ const App = struct {
         const coordinator = if (self.feedback) |*value| value else return error.FeedbackUnavailable;
         return coordinator.stage(key, offset, text);
     }
+    /// A Session's close, on a thread whose stack is reserved and committed
+    /// as it grows: the depth std gives a thread, without charging all of it
+    /// to the system's commit when the close starts.
+    fn startCloseThread(_: ?*anyopaque, work: product_control.CloseWork) std.Thread.SpawnError!std.Thread {
+        return thread_start.spawn(.{ .stack_size = std.Thread.SpawnConfig.default_stack_size }, product_control.CloseWork.run, .{work});
+    }
+
+    /// A close whose thread the system had no room for is started again
+    /// shortly, within the window's allowance for a brief shortage -- the
+    /// one the execution link's sites share -- on a timer, never by waiting
+    /// on the main thread. Past the allowance, the close fails as before and
+    /// waits for the user's retry.
+    fn deferCloseThread(context: ?*anyopaque) bool {
+        const self: *App = @ptrCast(@alignCast(context.?));
+        const owner = self.execution orelse return false;
+        const pause_ms = owner.shortage.later(.close_thread) orelse return false;
+        return self.platform.armCloseRetryTimer(pause_ms);
+    }
+
     fn automaticReportsAllowed(context: *const anyopaque) bool {
         const self: *const App = @ptrCast(@alignCast(context));
         const store = self.settings orelse return false;
@@ -1284,6 +1305,14 @@ const App = struct {
                     }
                     return;
                 }
+                if (timer.id == app_platform.close_retry_timer_id) {
+                    if (self.control) |control| {
+                        control.syncLifecycle();
+                        if (self.dispatcher) |dispatcher|
+                            try dispatcher.emitProductChanged();
+                    }
+                    return;
+                }
                 if (timer.id == app_platform.history_readback_timer_id) {
                     if (self.control) |control| {
                         control.onHistoryReadbackTimer();
@@ -1371,6 +1400,15 @@ const App = struct {
                     );
                     if (summary.len != 0) logging.record(.@"execution.fault_reported", .{ .pid = range.process_id, .report_bytes = summary.len });
                 }
+                // Which Sessions, and so which interrupted Runs, the loss
+                // took, and why, side by side: what the Runs' interruption
+                // is read against until Product carries the cause itself.
+                const processes = range.processes();
+                logging.record(.@"execution.sessions_abandoned", .{
+                    .first_process_number = processes.first,
+                    .last_process_number = processes.last,
+                    .cause = range.cause,
+                });
                 control.abandonSessionsInRouteRange(range.first, range.end);
                 control.expireMcpCatalog();
                 control.expireSkillCatalogs();
@@ -1527,6 +1565,7 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
         .log_sink = logging.sink(),
         .factory = .{ .context = &factory, .create_fn = Factory.create },
         .run_breadcrumbs = if (capturing) .{ .begin_fn = fault.beginRun, .finish_fn = fault.finishRun } else null,
+        .commit_headroom = link_commit_headroom,
     };
     const exit = execution_mode.run(init.io, std.heap.c_allocator, .{
         .identity = link_identity,
@@ -1536,6 +1575,16 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
     });
     logging.finish(exit, logging.deadline(init.io, 50));
     execution_server.hardExit(@intFromEnum(exit));
+}
+
+/// The machine's commit headroom in bytes, for a shortage's summary on
+/// either half of the execution link: the same reading the restart policy
+/// and the execution half's last report take.
+const link_commit_headroom: agent_link.shortage.Headroom = .{ .read_fn = readCommitHeadroom };
+
+fn readCommitHeadroom(_: ?*anyopaque) ?u64 {
+    const reading = commit_headroom.system.read() orelse return null;
+    return reading.available_bytes;
 }
 
 /// The execution half's build identity. It is the same four facts the fault
@@ -1798,6 +1847,7 @@ pub fn run(init: std.process.Init) !void {
         .log_sink = logging.sink(),
         .wake = app.agent_events.notifier(),
         .data_root = paths_state.dataDir(),
+        .commit_headroom = link_commit_headroom,
     });
     // After Product has let go of every Session, which the teardown below
     // does first: deferred calls run in reverse.
@@ -1934,6 +1984,11 @@ pub fn run(init: std.process.Init) !void {
         .run_trace = .{
             .begin_fn = beginRunBreadcrumb,
             .finish_fn = finishRunBreadcrumb,
+        },
+        .close_threads = .{
+            .context = &app,
+            .start_fn = App.startCloseThread,
+            .defer_fn = App.deferCloseThread,
         },
         .mcp_refresh_timer = .{
             .context = &app.platform,

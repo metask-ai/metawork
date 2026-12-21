@@ -19,6 +19,11 @@
 //! and a release or a cancellation with success: those are the facts, not
 //! answers chosen so that Product's never-fails paths keep not failing.
 //!
+//! An allocation or a thread this half needs for the link, refused for want
+//! of room, is waited out first, within the one allowance the window has for
+//! a brief shortage (`agent_link.shortage`), apart from the execution
+//! process's own. Only a refusal that outlasts it gives the process up.
+//!
 //! ## Names
 //!
 //! A Session is a `RemoteSession`: the handle its process gave it, the
@@ -99,6 +104,9 @@ const checkpoint = @import("agent_checkpoint");
 const checkpoint_restore = @import("agent_checkpoint_restore");
 const agent_link = @import("metawork_agent_link");
 const execution_host = @import("app_execution_host");
+const supervision = @import("app_execution_supervision");
+const commit_headroom = @import("metawork_commit_headroom");
+const thread_start = @import("metawork_thread");
 
 const log = @import("metawork_log_contract");
 const rpc = agent_link.rpc;
@@ -106,6 +114,8 @@ const shapes = agent_link.shapes;
 const payload = agent_link.payload;
 const channel = agent_link.channel;
 const error_code = agent_link.error_code;
+const Shortage = agent_link.shortage.Shortage;
+const Site = agent_link.shortage.Site;
 
 const port = contract.port;
 const surface = contract.surface;
@@ -159,18 +169,9 @@ pub const default_heartbeat_interval_ms: u64 = 1_000;
 /// that a UI thread waiting on a stopped process is released.
 pub const default_heartbeat_deadline_ms: u64 = 5_000;
 
-/// A process that ends within this of starting counts towards holding the
-/// next start back.
-const quick_loss_ms: i64 = 10_000;
-/// Quick losses in a row before starts are held back.
-const quick_losses_allowed: u32 = 3;
-/// How long the first hold lasts; each further quick loss doubles it, up to
-/// the cap.
-const start_hold_first_ms: i64 = 2_000;
-const start_hold_cap_ms: i64 = 60_000;
-
 /// Stack for a thread that performs a callback: an MCP exchange over stdio
-/// or HTTP, as an AgentCore tool thread performs it in process.
+/// or HTTP, as an AgentCore tool thread performs it in process. Reserved, and
+/// committed as the thread uses it.
 const callback_stack_bytes: usize = 4 * 1024 * 1024;
 
 pub const RouteRange = struct {
@@ -181,6 +182,20 @@ pub const RouteRange = struct {
     /// and a later start, which an older record of a reused id does not.
     process_id: u32 = 0,
     spawned_unix_ms: i64 = 0,
+    /// Why the processes in the range were lost: their common cause, or
+    /// `unexpected` when they differ. It is the cause for every Session whose
+    /// route id is in `[first, end)`, and so for every Run those Sessions
+    /// carried when the process went.
+    cause: supervision.Cause = .unexpected,
+
+    /// The numbers of the first and last process the range covers, as
+    /// `processNumberForSession` and the Run logs name them.
+    pub fn processes(self: RouteRange) struct { first: u32, last: u32 } {
+        return .{
+            .first = @intCast(execution_host.processNumber(self.first)),
+            .last = @intCast(execution_host.processNumber(self.end - 1)),
+        };
+    }
 };
 
 pub const Spawn = union(enum) {
@@ -216,6 +231,16 @@ pub const Options = struct {
     /// clock, so a test can end a hold when it chooses rather than count the
     /// asks that fit into one.
     restart_clock: ?RestartClock = null,
+    /// Where the restart policy reads the machine's commit headroom, and
+    /// its limit, when it judges a loss and while it defers a start: the
+    /// system, or a stand-in a test controls.
+    headroom: commit_headroom.Source = commit_headroom.system,
+    /// The system's commit headroom, which a shortage's summary records at
+    /// its start and end. Unread without one.
+    commit_headroom: ?agent_link.shortage.Headroom = null,
+    /// Tests only: whether starting a callback's or a watch's thread is
+    /// refused, as the system refuses one it has no room for.
+    refuse_thread: ?*const fn () bool = null,
 };
 
 pub const RestartClock = struct {
@@ -245,13 +270,14 @@ pub const Owner = struct {
     current: ?*Generation = null,
     generations: std.ArrayList(*Generation) = .empty,
     started: u32 = 0,
-    /// Processes that ended soon after they started, in a row, and the time
-    /// before which no new one is started because of them. Whatever asks for
-    /// a process -- a catalog refresh after a loss, a schedule, an apply, a
-    /// message -- asks here, so this is where a process that dies on every
-    /// start stops being started on every ask.
-    quick_losses: u32 = 0,
-    starts_held_until_ms: i64 = 0,
+    /// What holds the next start back: a hold after quick losses, a deferral
+    /// after a loss judged the machine's, a pause after a loop of losses.
+    /// Whatever asks for a process -- a catalog refresh after a loss, a
+    /// schedule, an apply, a message -- asks here, so this is where a process
+    /// that dies on every start stops being started on every ask.
+    policy: supervision.Policy = .{},
+    /// Why the latest process was lost, if one was.
+    last_cause: ?supervision.Cause = null,
     loss: ?RouteRange = null,
     shutting_down: bool = false,
     /// Every event the reader has put in the pump, for tests.
@@ -266,6 +292,11 @@ pub const Owner = struct {
     /// Its registry generation; zero until one is applied.
     mcp_generation: u64 = 0,
 
+    /// The window's allowance for a brief shortage, shared by every site on
+    /// this side of every process's link. Its summary goes to whatever log
+    /// the Owner records to when it ends.
+    shortage: Shortage,
+
     pub fn init(self: *Owner, io: std.Io, allocator: std.mem.Allocator, options: Options) !void {
         var applied = try mcp_runtime.Servers.init(allocator, &.{});
         errdefer applied.deinit();
@@ -275,7 +306,27 @@ pub const Owner = struct {
             .options = options,
             .pump = try event_pump.EventPump.init(io, allocator, pumpLimits(options.session_slots)),
             .mcp_applied = applied,
+            .shortage = .init(io, .{
+                .log_sink = &self.options.log_sink,
+                .headroom = options.commit_headroom,
+            }),
         };
+    }
+
+    /// Starts `function(args)` on a thread whose stack is reserved and
+    /// committed as it grows, waiting out a start refused for want of room.
+    /// The last refusal when the allowance is spent, or any other.
+    fn startThread(self: *Owner, site: Site, stack_size: usize, comptime function: anytype, args: anytype) thread_start.SpawnError!std.Thread {
+        while (true) {
+            const refused = if (self.options.refuse_thread) |refuse| refuse() else false;
+            return (if (refused)
+                error.SystemResources
+            else
+                thread_start.spawn(.{ .stack_size = stack_size }, function, args)) catch |err| {
+                if (agent_link.shortage.recoverable(err) and self.shortage.wait(site)) continue;
+                return err;
+            };
+        }
     }
 
     pub fn runtimePort(self: *Owner) port.RuntimePort {
@@ -376,8 +427,10 @@ pub const Owner = struct {
             // one to hand out, and `lose` unpublishes only itself.
             self.current = null;
         }
-        // Held back: the answer is the one a process that died would give.
-        if (now(self) < self.starts_held_until_ms) {
+        // Held back: the answer is the one a process that died would give,
+        // and it is given now. A pause, a deferral or a hold is a state and a
+        // time, never a wait under this lock.
+        if (!self.admitLocked()) {
             self.mutex.unlock(self.io);
             return null;
         }
@@ -388,7 +441,7 @@ pub const Owner = struct {
         const generation = Generation.start(self, number) orelse {
             // A process that never started is lost as soon as it is asked for.
             self.mutex.lockUncancelable(self.io);
-            self.noteLossLocked(0);
+            self.noteLossLocked(0, .unexpected);
             self.mutex.unlock(self.io);
             return null;
         };
@@ -471,24 +524,112 @@ pub const Owner = struct {
         return generation;
     }
 
-    /// Counts a process that lived `lived_ms`, and holds the next start back
-    /// once enough of them in a row ended soon after starting. One that lived
-    /// longer clears the count: it was not dying at start.
-    fn noteLossLocked(self: *Owner, lived_ms: i64) void {
-        if (lived_ms >= quick_loss_ms) {
-            self.quick_losses = 0;
-            return;
-        }
-        self.quick_losses +|= 1;
-        if (self.quick_losses < quick_losses_allowed) return;
-        const doublings: u6 = @intCast(@min(self.quick_losses - quick_losses_allowed, 5));
-        const hold_ms = @min(start_hold_first_ms << doublings, start_hold_cap_ms);
-        self.starts_held_until_ms = now(self) + hold_ms;
-        if (self.options.log_sink) |sink| sink.record(.warn, .@"execution.start_held", .{
+    /// Counts a process lost `lived_ms` after it started, or a start that
+    /// failed, and says what that holds back.
+    fn noteLossLocked(self: *Owner, lived_ms: i64, cause: supervision.Cause) void {
+        const change = self.policy.noteLoss(now(self), lived_ms, cause);
+        self.last_cause = cause;
+        const sink = self.options.log_sink orelse return;
+        if (change.hold_ms) |hold_ms| sink.record(.warn, .@"execution.start_held", .{
             .origin = .unknown,
-            .quick_losses = self.quick_losses,
+            .quick_losses = self.policy.quick_losses,
             .hold_ms = hold_ms,
         });
+        if (change.deferred) sink.record(.warn, .@"execution.start_deferred", .{
+            .origin = .environment,
+            .cap_ms = supervision.deferral_cap_ms,
+        });
+        if (change.paused) sink.record(.@"error", .@"execution.starts_paused", .{
+            .origin = .unknown,
+            .losses = change.losses,
+            .window_ms = supervision.loop_window_ms,
+        });
+    }
+
+    /// Whether a start may happen now. Called and returns under `mutex`; a
+    /// reading of the machine, which a deferral needs, is taken without it.
+    /// Never waits for anything to change.
+    fn admitLocked(self: *Owner) bool {
+        var at = now(self);
+        var reading: ?commit_headroom.Headroom = null;
+        if (self.policy.wantsReading(at)) {
+            self.mutex.unlock(self.io);
+            reading = self.options.headroom.read();
+            self.mutex.lockUncancelable(self.io);
+            at = now(self);
+        }
+        const decision = self.policy.admit(at, reading);
+        if (decision.resumed) |resumed| if (self.options.log_sink) |sink| {
+            const recovered: ?commit_headroom.Headroom = if (resumed == .recovered) resumed.recovered else null;
+            sink.record(.info, .@"execution.start_resumed", .{
+                .reason = std.meta.activeTag(resumed),
+                .commit_available_mib = if (recovered) |value| @as(?u64, value.available_bytes >> 20) else null,
+                .commit_limit_mib = if (recovered) |value| @as(?u64, value.limit_bytes >> 20) else null,
+            });
+        };
+        return decision.admission == .start;
+    }
+
+    pub const Status = struct {
+        /// What an ask for a process meets now: `available` starts one when
+        /// none is running; `held`, `deferred` and `paused` are answered as
+        /// a process that died would answer, at once.
+        availability: supervision.Availability,
+        /// Whether `restart` would let an ask start a process that it would
+        /// not start now: something holds starts back, and the owner is not
+        /// shutting down.
+        restart_available: bool,
+        /// Why the latest process was lost, if one was.
+        last_loss: ?supervision.Cause,
+    };
+
+    /// Whether starts are held back now, and why the latest process went.
+    ///
+    /// Any thread, the main thread included. Takes only the owner's short
+    /// lock, never the spawn lock, so a start under way -- which can hold
+    /// that for as long as a process takes to agree on identity -- does not
+    /// hold this up; nor does it read the machine.
+    pub fn status(self: *Owner) Status {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const availability = self.policy.availability(now(self));
+        return .{
+            .availability = availability,
+            .restart_available = !self.shutting_down and availability != .available,
+            .last_loss = self.last_cause,
+        };
+    }
+
+    pub const RestartOutcome = enum {
+        /// Something held starts back -- a pause, a deferral or a hold --
+        /// and nothing does now.
+        resumed,
+        /// Nothing held starts back. The counts were cleared all the same.
+        not_held,
+        /// The owner is shutting down and starts nothing any more.
+        shutting_down,
+    };
+
+    /// Someone asked, in so many words, for the process to be started
+    /// again: every count that holds a start back starts over -- the pause,
+    /// the deferral, the hold and the losses counted towards them.
+    ///
+    /// Starts nothing itself: the next ask starts a process, as every start
+    /// is made on demand. Any thread, the main thread included, and never
+    /// waits, for the same reason as `status`.
+    pub fn restart(self: *Owner) RestartOutcome {
+        self.mutex.lockUncancelable(self.io);
+        if (self.shutting_down) {
+            self.mutex.unlock(self.io);
+            return .shutting_down;
+        }
+        const previous = self.policy.availability(now(self));
+        self.policy.restart();
+        self.mutex.unlock(self.io);
+        if (self.options.log_sink) |sink| sink.record(.info, .@"execution.restart_requested", .{
+            .previous = previous,
+        });
+        return if (previous == .available) .not_held else .resumed;
     }
 
     fn sendCreditLocked(self: *Owner, generation: *Generation, force: bool) void {
@@ -498,12 +639,13 @@ pub const Owner = struct {
         const owed_bytes = generation.granted.bytes - generation.announced.bytes;
         if (owed_count == 0 and owed_bytes == 0) return;
         if (!force and owed_count < credit_batch_count and owed_bytes < credit_batch_bytes) return;
-        var bytes: [32]u8 = undefined;
+        var bytes: [channel.max_control_payload_bytes]u8 = undefined;
         const written = payload.encode(rpc.Control, .{ .credit = generation.granted }, &bytes);
-        // Never waits: this runs on the main thread. A frame that does not
-        // fit now is made up by the next one, because it carries totals.
-        const submitted = generation.host.outbound.trySubmit(.control, 0, bytes[0..written]) catch return;
-        if (submitted == .queued) generation.announced = generation.granted;
+        // Never waits and never allocates: this runs on the main thread. A
+        // frame that does not fit now is made up by the next one, because it
+        // carries totals.
+        if (generation.host.outbound.submitControl(0, bytes[0..written]) == .queued)
+            generation.announced = generation.granted;
     }
 };
 
@@ -557,6 +699,10 @@ const Generation = struct {
     started_ms: i64 = 0,
     /// Just before it was spawned, on the wall clock a fault record uses.
     spawned_unix_ms: i64 = 0,
+    /// The process's own report that it is ending for want of memory or a
+    /// thread: written once by the reader, then `reported` is set.
+    report: supervision.Report = .{ .headroom = null },
+    reported: std.atomic.Value(bool) = .init(false),
 
     fn start(owner: *Owner, number: u32) ?*Generation {
         var failure: execution_host.StartFailure = .resource_unavailable;
@@ -656,6 +802,7 @@ const Generation = struct {
             return null;
         }
         self.host.settle = .{ .context = self, .settle_fn = settleReader };
+        self.host.outbound.shortage = &owner.shortage;
         self.started_ms = now(owner);
         if (owner.options.log_sink) |sink| sink.record(.info, .@"execution.started", .{
             .process_number = number,
@@ -676,11 +823,7 @@ const Generation = struct {
         };
         self.answered_ms.store(heartbeatNow(owner.io), .release);
         // A process nobody can watch is one nobody can give up on.
-        self.watch = std.Thread.spawn(
-            .{ .stack_size = channel.io_thread_stack_bytes },
-            watchMain,
-            .{self},
-        ) catch {
+        self.watch = owner.startThread(.watch_thread, channel.io_thread_stack_bytes, watchMain, .{self}) catch {
             self.lose(.call_failed);
             return self;
         };
@@ -695,6 +838,24 @@ const Generation = struct {
         });
     }
 
+    /// The process says it is ending for want of memory or a thread. The
+    /// first report is the one kept; it is the last frame a process sends.
+    fn noteReport(self: *Generation, failure: rpc.ResourceFailure) void {
+        if (self.reported.load(.acquire)) return;
+        const headroom: ?commit_headroom.Headroom = if (failure.available_bytes != null and failure.limit_bytes != null)
+            .{ .available_bytes = failure.available_bytes.?, .limit_bytes = failure.limit_bytes.? }
+        else
+            null;
+        self.report = .{ .headroom = headroom };
+        self.reported.store(true, .release);
+        if (self.owner.options.log_sink) |sink| sink.record(.warn, .@"execution.resource_failure_reported", .{
+            .origin = .internal,
+            .process_number = self.number,
+            .commit_available_mib = if (failure.available_bytes) |value| @as(?u64, value >> 20) else null,
+            .commit_limit_mib = if (failure.limit_bytes) |value| @as(?u64, value >> 20) else null,
+        });
+    }
+
     /// The process is gone, or is about to be: say so once.
     fn lose(self: *Generation, reason: Loss) void {
         if (self.lost.swap(true, .acq_rel)) return;
@@ -703,13 +864,23 @@ const Generation = struct {
         // given for this process is true of a process that is ending.
         if (!stopping) _ = self.host.terminate();
         const owner = self.owner;
+        // Why, from the facts this half has, each kept as it was had: the
+        // process's own report, if it arrived, and the machine as this half
+        // reads it now. An orderly stop is not a loss to judge.
+        const reported: ?supervision.Report = if (self.reported.load(.acquire)) self.report else null;
+        const sampled: ?commit_headroom.Headroom = if (stopping) null else owner.options.headroom.read();
+        const cause: ?supervision.Cause = if (stopping) null else supervision.judge(.{ .reported = reported, .sampled = sampled });
         if (owner.options.log_sink) |sink| sink.record(if (stopping) .info else .@"error", .@"execution.lost", .{
             .process_number = self.number,
             .pid = self.host.pid,
             .lived_ms = now(owner) - self.started_ms,
             .reason = std.meta.activeTag(reason),
             .silent_ms = if (reason == .heartbeat_timeout) @as(?i64, reason.heartbeat_timeout) else null,
-            .origin = if (stopping) null else @as(?log.Origin, .unknown),
+            .self_reported = reported != null,
+            .commit_available_mib = if (sampled) |value| @as(?u64, value.available_bytes >> 20) else null,
+            .commit_limit_mib = if (sampled) |value| @as(?u64, value.limit_bytes >> 20) else null,
+            .cause = cause,
+            .origin = if (cause) |value| @as(?log.Origin, if (value == .resource_exhaustion) .environment else .unknown) else null,
         });
         self.pending.close();
         self.watch_stop.set(self.owner.io);
@@ -720,19 +891,21 @@ const Generation = struct {
         self.calls_mutex.unlock(self.owner.io);
         owner.mutex.lockUncancelable(owner.io);
         if (owner.current == self) owner.current = null;
-        if (!stopping) {
-            owner.noteLossLocked(now(owner) - self.started_ms);
+        if (cause) |value| {
+            owner.noteLossLocked(now(owner) - self.started_ms, value);
             const range: RouteRange = .{
                 .first = self.floor,
                 .end = self.floor + generation_span,
                 .process_id = self.host.pid,
                 .spawned_unix_ms = self.spawned_unix_ms,
+                .cause = value,
             };
             owner.loss = if (owner.loss) |earlier| .{
                 .first = @min(earlier.first, range.first),
                 .end = @max(earlier.end, range.end),
                 .process_id = range.process_id,
                 .spawned_unix_ms = range.spawned_unix_ms,
+                .cause = if (earlier.cause == range.cause) range.cause else .unexpected,
             } else range;
         }
         owner.mutex.unlock(owner.io);
@@ -874,13 +1047,20 @@ fn readerMain(self: *Generation) void {
         _ = self.owner.options.wake.notify();
     }
     var inbound: channel.Inbound = undefined;
-    inbound.init(
-        self.owner.io,
-        self.owner.allocator,
-        &self.host.reader.interface,
-        self.owner.options.message_limits,
-        .{ .context = self, .deliver_fn = deliverFrame },
-    ) catch return self.lose(.call_failed);
+    while (true) {
+        inbound.init(
+            self.owner.io,
+            self.owner.allocator,
+            &self.host.reader.interface,
+            self.owner.options.message_limits,
+            .{ .context = self, .deliver_fn = deliverFrame },
+        ) catch {
+            if (self.owner.shortage.wait(.read_buffer)) continue;
+            return self.lose(.call_failed);
+        };
+        break;
+    }
+    inbound.shortage = &self.owner.shortage;
     const end = inbound.run();
     inbound.deinit();
     switch (end) {
@@ -940,11 +1120,15 @@ fn watchMain(self: *Generation) void {
         switch (heartbeat.check(heartbeatNow(io), self.answered_ms.load(.acquire), options.log_sink)) {
             .lost => |silent_ms| return self.lose(.{ .heartbeat_timeout = silent_ms }),
             .ping => |number| {
-                var bytes: [32]u8 = undefined;
+                // The heartbeat's own slot: never refused for room, never an
+                // allocation, so a shortage cannot cost the ping.
+                var bytes: [channel.max_control_payload_bytes]u8 = undefined;
                 const written = payload.encode(rpc.Control, .{ .ping = number }, &bytes);
-                _ = self.host.outbound.trySubmit(.control, 0, bytes[0..written]) catch {};
+                _ = self.host.outbound.submitHeartbeat(bytes[0..written]);
             },
         }
+        // The window's clock for a shortage that has gone quiet.
+        self.owner.shortage.poll();
     }
 }
 
@@ -957,30 +1141,50 @@ fn deliverFrame(context: ?*anyopaque, kind: agent_link.Kind, correlation: u64, b
     return .ok;
 }
 
+/// `function(args)`, which has no effect when it fails, until it returns
+/// anything but a refusal for want of memory, or the allowance is spent.
+fn waitingOut(owner: *Owner, site: Site, comptime function: anytype, args: anytype) @TypeOf(@call(.auto, function, args)) {
+    while (true) return @call(.auto, function, args) catch |err| {
+        if (err == error.OutOfMemory and owner.shortage.wait(site)) continue;
+        return err;
+    };
+}
+
+fn copyBytes(allocator: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error![]u8 {
+    return allocator.dupe(u8, bytes);
+}
+
 fn receiveFrame(self: *Generation, kind: agent_link.Kind, correlation: u64, bytes: []const u8) !void {
     const owner = self.owner;
     switch (kind) {
         .response => {
-            const owned = try owner.allocator.dupe(u8, bytes);
+            const owned = try waitingOut(owner, .receive_copy, copyBytes, .{ owner.allocator, bytes });
             self.pending.deposit(correlation, owned);
         },
         .request => {
             _ = try rpc.decodeHeader(rpc.Callback, bytes);
-            const callback = try owner.allocator.create(Callback);
+            const callback = try waitingOut(owner, .bookkeeping, std.mem.Allocator.create, .{ owner.allocator, Callback });
             callback.* = .{ .generation = self, .correlation = correlation, .bytes = undefined };
-            callback.bytes = owner.allocator.dupe(u8, bytes) catch {
+            callback.bytes = waitingOut(owner, .receive_copy, copyBytes, .{ owner.allocator, bytes }) catch {
                 owner.allocator.destroy(callback);
                 return error.OutOfMemory;
             };
             self.calls_mutex.lockUncancelable(owner.io);
-            self.callbacks.put(owner.allocator, correlation, callback) catch {
-                self.calls_mutex.unlock(owner.io);
-                callback.destroy(owner.allocator);
-                return error.OutOfMemory;
-            };
+            while (true) {
+                self.callbacks.put(owner.allocator, correlation, callback) catch {
+                    self.calls_mutex.unlock(owner.io);
+                    if (owner.shortage.wait(.bookkeeping)) {
+                        self.calls_mutex.lockUncancelable(owner.io);
+                        continue;
+                    }
+                    callback.destroy(owner.allocator);
+                    return error.OutOfMemory;
+                };
+                break;
+            }
             self.callback_threads += 1;
             self.calls_mutex.unlock(owner.io);
-            const thread = std.Thread.spawn(.{ .stack_size = callback_stack_bytes }, serveCallback, .{callback}) catch {
+            const thread = owner.startThread(.call_thread, callback_stack_bytes, serveCallback, .{callback}) catch {
                 callback.finish();
                 return error.DispatchFailed;
             };
@@ -997,6 +1201,7 @@ fn receiveFrame(self: *Generation, kind: agent_link.Kind, correlation: u64, byte
                     if (self.callbacks.get(target)) |callback| callback.withdraw();
                     self.calls_mutex.unlock(owner.io);
                 },
+                .resource_failure => |failure| self.noteReport(failure),
                 .credit, .ping => return error.InvalidControl,
             }
         },
@@ -1008,8 +1213,8 @@ fn receiveFrame(self: *Generation, kind: agent_link.Kind, correlation: u64, byte
             // and buildEvent copies them into the event it owns.
             var arena = std.heap.ArenaAllocator.init(owner.allocator);
             defer arena.deinit();
-            const value = try payload.decodeExact(rpc.Event, arena.allocator(), bytes);
-            var event = try buildEvent(owner.allocator, value);
+            const value = try waitingOut(owner, .event, payload.decodeExact, .{ rpc.Event, arena.allocator(), bytes });
+            var event = try waitingOut(owner, .event, buildEvent, .{ owner.allocator, value });
             // Never waits: the grant guarantees room. A refusal means the far
             // side sent past its grant, which ends the link.
             errdefer event.deinit();
@@ -1144,7 +1349,8 @@ fn serveCallback(callback: *Callback) void {
     const arena = arena_state.allocator();
     const answer = switch (header.method) {
         inline else => |method| answer: {
-            const request = rpc.decodeRequest(method, arena, header.body) catch |err| return generation.lose(Loss.decoding(err));
+            const request = waitingOut(generation.owner, .decode, rpc.decodeRequest, .{ method, arena, header.body }) catch |err|
+                return generation.lose(Loss.decoding(err));
             break :answer performCallback(callback, method, header.handle, request) catch |err| return generation.lose(Loss.decoding(err));
         },
     };
@@ -1154,6 +1360,12 @@ fn serveCallback(callback: *Callback) void {
     }
     // `.closed` is the process already gone; nobody waits for this answer.
     _ = generation.host.outbound.submitWaiting(.response, callback.correlation, answer) catch {};
+}
+
+/// A callback's answer, encoded after its effect: a refusal is waited out
+/// here, never by performing the effect again.
+fn encodeAnswer(generation: *Generation, comptime method: rpc.Callback, value: rpc.Response(method)) std.mem.Allocator.Error![]u8 {
+    return waitingOut(generation.owner, .encode, rpc.encodeOk, .{ method, generation.owner.allocator, value });
 }
 
 /// The encoded answer, or InvalidHandle when the request names nothing this process
@@ -1221,7 +1433,7 @@ fn performCallback(
                 generation.calls_mutex.unlock(io);
                 if (done) transport.destroy(allocator);
             }
-            return rpc.encodeOk(method, allocator, opened);
+            return encodeAnswer(generation, method, opened);
         },
         .mcp_request, .mcp_notify => {
             const connection = beginExchange(generation, handle) orelse return error.InvalidHandle;
@@ -1233,19 +1445,19 @@ fn performCallback(
                     // The same fail-closed scan the in-process connector
                     // applies, here where the secrets are.
                     if (member.containsSecret(request.bytes))
-                        break :encoded rpc.encodeOk(method, allocator, .{ .failure = .fatal });
+                        break :encoded encodeAnswer(generation, method, .{ .failure = .fatal });
                     const exchange = if (request.tool) transport.tool_request_fn orelse transport.request_fn else transport.request_fn;
                     const outcome = exchange(connection.backend, allocator, request.bytes, request.timeout_ms, callback.cancellation());
                     break :encoded switch (outcome) {
-                        .failure => |failure| rpc.encodeOk(method, allocator, .{ .failure = failure }),
+                        .failure => |failure| encodeAnswer(generation, method, .{ .failure = failure }),
                         .response => |response| response: {
                             defer if (response.body.len != 0) {
                                 std.crypto.secureZero(u8, response.body);
                                 allocator.free(response.body);
                             };
                             if (member.containsSecret(response.body))
-                                break :response rpc.encodeOk(method, allocator, .{ .failure = .fatal });
-                            break :response rpc.encodeOk(method, allocator, .{ .response = .{
+                                break :response encodeAnswer(generation, method, .{ .failure = .fatal });
+                            break :response encodeAnswer(generation, method, .{ .response = .{
                                 .http_status = response.http_status,
                                 .body = response.body,
                             } });
@@ -1254,8 +1466,8 @@ fn performCallback(
                 },
                 .mcp_notify => encoded: {
                     if (member.containsSecret(request.bytes))
-                        break :encoded rpc.encodeOk(method, allocator, .fatal);
-                    break :encoded rpc.encodeOk(method, allocator, transport.notify_fn(
+                        break :encoded encodeAnswer(generation, method, .fatal);
+                    break :encoded encodeAnswer(generation, method, transport.notify_fn(
                         connection.backend,
                         request.bytes,
                         request.timeout_ms,
@@ -1277,10 +1489,10 @@ fn performCallback(
             if (now_closing) _ = generation.connections.remove(handle);
             generation.calls_mutex.unlock(io);
             if (now_closing) generation.closeConnection(connection);
-            return rpc.encodeOk(method, allocator, {});
+            return encodeAnswer(generation, method, {});
         },
         .mcp_manage => {
-            const capability = mcpManageOf(generation, handle) orelse return rpc.encodeOk(method, allocator, switch (request) {
+            const capability = mcpManageOf(generation, handle) orelse return encodeAnswer(generation, method, switch (request) {
                 .list => .{ .list = null },
                 .add, .remove => .{ .answer = .{ .refused = .unavailable } },
             });
@@ -1288,7 +1500,7 @@ fn performCallback(
                 .list => {
                     const list = capability.list_fn(capability.context, allocator);
                     defer if (list) |bytes| allocator.free(bytes);
-                    return rpc.encodeOk(method, allocator, .{ .list = list });
+                    return encodeAnswer(generation, method, .{ .list = list });
                 },
                 .add, .remove => {
                     var run: contract.McpManageRunIdentity = undefined;
@@ -1306,7 +1518,7 @@ fn performCallback(
                     }
                     // The Host's own copy, in the allocator its capability names.
                     const copy = capability.allocator.dupe(u8, bytes) catch
-                        return rpc.encodeOk(method, allocator, .{ .answer = .{ .refused = .unavailable } });
+                        return encodeAnswer(generation, method, .{ .answer = .{ .refused = .unavailable } });
                     const owned: contract.mcp_manage.OwnedBytes = .{ .allocator = capability.allocator, .bytes = copy };
                     const submission: contract.McpManageSubmission = if (request == .add) .{ .add = owned } else .{ .remove = owned };
                     const answer = capability.submit_fn(capability.context, run, submission);
@@ -1314,16 +1526,16 @@ fn performCallback(
                         var refused = submission;
                         refused.deinit();
                     }
-                    return rpc.encodeOk(method, allocator, .{ .answer = answer });
+                    return encodeAnswer(generation, method, .{ .answer = answer });
                 },
             }
         },
         .scheduled_tasks => {
             const capability = scheduledTasksOf(generation, handle) orelse
-                return rpc.encodeOk(method, allocator, contract.scheduled_tasks.Submitted.unavailable);
+                return encodeAnswer(generation, method, contract.scheduled_tasks.Submitted.unavailable);
             // The Host's own copy, in the allocator its capability names.
             const copy = capability.allocator.dupe(u8, request.arguments) catch
-                return rpc.encodeOk(method, allocator, contract.scheduled_tasks.Submitted.unavailable);
+                return encodeAnswer(generation, method, contract.scheduled_tasks.Submitted.unavailable);
             var submission: contract.scheduled_tasks.Submission = .{
                 .request_id = request.request_id,
                 .arguments = .{ .allocator = capability.allocator, .bytes = copy },
@@ -1334,14 +1546,14 @@ fn performCallback(
                 .generation = request.generation,
             }, submission);
             if (answer != .queued) submission.arguments.deinit();
-            return rpc.encodeOk(method, allocator, answer);
+            return encodeAnswer(generation, method, answer);
         },
         .memory => {
             const capability = memoryOf(generation, handle) orelse
-                return rpc.encodeOk(method, allocator, contract.manage_memory.Submitted.unavailable);
+                return encodeAnswer(generation, method, contract.manage_memory.Submitted.unavailable);
             // The Host's own copy, in the allocator its capability names.
             const copy = capability.allocator.dupe(u8, request.arguments) catch
-                return rpc.encodeOk(method, allocator, contract.manage_memory.Submitted.unavailable);
+                return encodeAnswer(generation, method, contract.manage_memory.Submitted.unavailable);
             var submission: contract.manage_memory.Submission = .{
                 .request_id = request.request_id,
                 .arguments = .{ .allocator = capability.allocator, .bytes = copy },
@@ -1352,7 +1564,7 @@ fn performCallback(
                 .generation = request.generation,
             }, submission);
             if (answer != .queued) submission.arguments.deinit();
-            return rpc.encodeOk(method, allocator, answer);
+            return encodeAnswer(generation, method, answer);
         },
         .mcp_connection_lost => {
             generation.calls_mutex.lockUncancelable(io);
@@ -1369,50 +1581,50 @@ fn performCallback(
             generation.calls_mutex.unlock(io);
             defer member.release();
             if (member.transport().connection_lost) |lost| lost.notify();
-            return rpc.encodeOk(method, allocator, {});
+            return encodeAnswer(generation, method, {});
         },
         .mcp_manage_wake => {
             if (mcpManageOf(generation, handle)) |capability| capability.wake_fn(capability.context);
-            return rpc.encodeOk(method, allocator, {});
+            return encodeAnswer(generation, method, {});
         },
         .office_read => {
             const loan = EffectsLoan.take(generation, handle, request.run_id) orelse
-                return rpc.encodeOk(method, allocator, .{ .failed = .unavailable });
+                return encodeAnswer(generation, method, .{ .failed = .unavailable });
             defer loan.giveBack();
-            const input = loan.effects.office orelse return rpc.encodeOk(method, allocator, .{ .failed = .unavailable });
-            if (!request.args.valid()) return rpc.encodeOk(method, allocator, .{ .failed = .invalid_arguments });
+            const input = loan.effects.office orelse return encodeAnswer(generation, method, .{ .failed = .unavailable });
+            if (!request.args.valid()) return encodeAnswer(generation, method, .{ .failed = .invalid_arguments });
             const result = input.read_fn(input.context, allocator, request.args, &callback.cancelled);
             defer if (result == .page) allocator.free(result.page);
-            return rpc.encodeOk(method, allocator, result);
+            return encodeAnswer(generation, method, result);
         },
         .python_runtime => {
             const loan = EffectsLoan.take(generation, handle, request.run_id) orelse
-                return rpc.encodeOk(method, allocator, null);
+                return encodeAnswer(generation, method, null);
             defer loan.giveBack();
-            const input = loan.effects.office orelse return rpc.encodeOk(method, allocator, null);
-            const load = input.python_runtime_fn orelse return rpc.encodeOk(method, allocator, null);
+            const input = loan.effects.office orelse return encodeAnswer(generation, method, null);
+            const load = input.python_runtime_fn orelse return encodeAnswer(generation, method, null);
             var arena = std.heap.ArenaAllocator.init(allocator);
             defer arena.deinit();
-            return rpc.encodeOk(method, allocator, load(input.context, arena.allocator(), request.run_id));
+            return encodeAnswer(generation, method, load(input.context, arena.allocator(), request.run_id));
         },
         .vision_read => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
             defer if (loan) |value| value.giveBack();
             const input = (if (loan) |value| value.effects.vision else null) orelse
-                return rpc.encodeOk(method, allocator, .{ .failed = .vision_unavailable });
+                return encodeAnswer(generation, method, .{ .failed = .vision_unavailable });
             var cancel: contract.CompletionCancellation = .{};
             callback.watchHttp(&cancel);
             defer callback.unwatchHttp();
             const result = input.read_fn(input.context, allocator, request.path, &cancel);
             defer if (result == .image) allocator.free(result.image.bytes);
-            return rpc.encodeOk(method, allocator, result);
+            return encodeAnswer(generation, method, result);
         },
         .delivery_inspect => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
             defer if (loan) |value| value.giveBack();
             const input = (if (loan) |value| value.effects.delivery else null) orelse
-                return rpc.encodeOk(method, allocator, .{ .failed = .unavailable });
-            return rpc.encodeOk(method, allocator, input.inspect_fn(input.context, request.path, &callback.cancelled));
+                return encodeAnswer(generation, method, .{ .failed = .unavailable });
+            return encodeAnswer(generation, method, input.inspect_fn(input.context, request.path, &callback.cancelled));
         },
         .media_credential_read => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
@@ -1422,39 +1634,39 @@ fn performCallback(
                 .vision => if (value.effects.vision) |vision| vision.credential else null,
                 .video => if (value.effects.video) |video| video.credential else null,
             } else null;
-            const source = reader orelse return rpc.encodeOk(method, allocator, null);
-            const buffer = allocator.alloc(u8, request.capacity) catch return rpc.encodeOk(method, allocator, null);
+            const source = reader orelse return encodeAnswer(generation, method, null);
+            const buffer = allocator.alloc(u8, request.capacity) catch return encodeAnswer(generation, method, null);
             defer {
                 std.crypto.secureZero(u8, buffer);
                 allocator.free(buffer);
             }
-            const count = source.read_fn(source.context, buffer) orelse return rpc.encodeOk(method, allocator, null);
-            if (count > buffer.len) return rpc.encodeOk(method, allocator, null);
-            return rpc.encodeOk(method, allocator, buffer[0..count]);
+            const count = source.read_fn(source.context, buffer) orelse return encodeAnswer(generation, method, null);
+            if (count > buffer.len) return encodeAnswer(generation, method, null);
+            return encodeAnswer(generation, method, buffer[0..count]);
         },
         .media_perform => return performMedia(callback, handle, request),
         .image_commit => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
             defer if (loan) |value| value.giveBack();
             const image = (if (loan) |value| value.effects.image else null) orelse
-                return rpc.encodeOk(method, allocator, .{ .failed = .{ .code = .unavailable } });
+                return encodeAnswer(generation, method, .{ .failed = .{ .code = .unavailable } });
             var cancellation: contract.http_transport.Cancellation = .{};
             callback.watchHttp(&cancellation);
             defer callback.unwatchHttp();
             const output = image.binding.output;
-            return rpc.encodeOk(method, allocator, output.commit_fn(output.context, request.bytes, request.format, &cancellation));
+            return encodeAnswer(generation, method, output.commit_fn(output.context, request.bytes, request.format, &cancellation));
         },
         .video_commit => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
             defer if (loan) |value| value.giveBack();
             const video = (if (loan) |value| value.effects.video else null) orelse
-                return rpc.encodeOk(method, allocator, .{ .failed = .{ .output_failed = .resource } });
+                return encodeAnswer(generation, method, .{ .failed = .{ .output_failed = .resource } });
             var cancellation: contract.http_transport.Cancellation = .{};
             callback.watchHttp(&cancellation);
             defer callback.unwatchHttp();
             var reader = std.Io.Reader.fixed(request.bytes);
             const output = video.output;
-            return rpc.encodeOk(method, allocator, output.commit_fn(output.context, &reader, request.length, &cancellation));
+            return encodeAnswer(generation, method, output.commit_fn(output.context, &reader, request.length, &cancellation));
         },
         .mcp_release => {
             generation.calls_mutex.lockUncancelable(io);
@@ -1467,7 +1679,7 @@ fn performCallback(
             if (done) _ = generation.transports.remove(handle);
             generation.calls_mutex.unlock(io);
             if (done) transport.destroy(allocator);
-            return rpc.encodeOk(method, allocator, {});
+            return encodeAnswer(generation, method, {});
         },
     }
 }
@@ -1539,6 +1751,10 @@ const StreamCapture = struct {
     }
 };
 
+fn allocBytes(allocator: std.mem.Allocator, count: usize) std.mem.Allocator.Error![]u8 {
+    return allocator.alloc(u8, count);
+}
+
 /// One media HTTP request, performed by the transport Product prepared, with
 /// what it streamed read whole so the answer can carry it.
 fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callback.media_perform)) std.mem.Allocator.Error![]u8 {
@@ -1552,12 +1768,12 @@ fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callb
         .image => if (value.effects.image) |image| image.transport else null,
         .vision => if (value.effects.vision) |vision| vision.transport else null,
         .video => if (value.effects.video) |video| video.transport else null,
-    } else null) orelse return rpc.encodeOk(method, allocator, .{ .evidence = .{ .send = .not_sent }, .outcome = .{ .failure = .Unexpected } });
+    } else null) orelse return encodeAnswer(generation, method, .{ .evidence = .{ .send = .not_sent }, .outcome = .{ .failure = .Unexpected } });
     // What one answer can carry, less room for the rest of it.
     const limit = owner.options.message_limits.response -| 64 * 1024;
     var capture: StreamCapture = .{ .allocator = allocator, .limit = limit };
     defer capture.deinit();
-    const buffer = try allocator.alloc(u8, @min(request.response_capacity, limit));
+    const buffer = try waitingOut(owner, .bookkeeping, allocBytes, .{ allocator, @min(request.response_capacity, limit) });
     defer allocator.free(buffer);
     var cancellation = contract.http_transport.Cancellation.init(transport);
     callback.watchHttp(&cancellation);
@@ -1578,11 +1794,11 @@ fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callb
         const failure: rpc.HttpFailure = switch (err) {
             inline else => |tag| @field(rpc.HttpFailure, @errorName(tag)),
         };
-        return rpc.encodeOk(method, allocator, .{ .evidence = result.evidence, .outcome = .{ .failure = failure } });
+        return encodeAnswer(generation, method, .{ .evidence = result.evidence, .outcome = .{ .failure = failure } });
     };
     if (capture.failed or capture.bytes.len >= limit and capture.received)
-        return rpc.encodeOk(method, allocator, .{ .evidence = result.evidence, .outcome = .{ .failure = .ResponseTooLarge } });
-    return rpc.encodeOk(method, allocator, .{ .evidence = result.evidence, .outcome = .{ .response = .{
+        return encodeAnswer(generation, method, .{ .evidence = result.evidence, .outcome = .{ .failure = .ResponseTooLarge } });
+    return encodeAnswer(generation, method, .{ .evidence = result.evidence, .outcome = .{ .response = .{
         .status = response.status,
         .body = response.body,
         .stream = if (capture.received) .{
@@ -1680,7 +1896,7 @@ fn call(
 ) ?Reply(method) {
     if (generation.lost.load(.acquire)) return null;
     const allocator = generation.owner.allocator;
-    const bytes = rpc.encodeRequest(method, allocator, handle, request) catch {
+    const bytes = waitingOut(generation.owner, .encode, rpc.encodeRequest, .{ method, allocator, handle, request }) catch {
         generation.lose(.call_failed);
         return null;
     };
@@ -1711,7 +1927,7 @@ fn call(
                 .answer = undefined,
                 .allocator = allocator,
             };
-            reply.answer = rpc.decodeResponse(method, reply.arena.allocator(), response) catch |err| {
+            reply.answer = waitingOut(generation.owner, .decode, rpc.decodeResponse, .{ method, reply.arena.allocator(), response }) catch |err| {
                 reply.deinit();
                 generation.lose(Loss.decoding(err));
                 return null;
