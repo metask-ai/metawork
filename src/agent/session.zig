@@ -4900,13 +4900,15 @@ pub const Session = struct {
         //   answer: `UI_UNAVAILABLE`, AgentCore's "no way to ask" denial;
         // - a termination of this Run (`requestTermination`,
         //   `requestControlledTermination`) or a close (`close`, which
-        //   Runtime shutdown also reaches): `UI_CANCELLED`. The person saw
-        //   the request and the Run is being aborted before they answered,
-        //   which is what AgentCore's interrupt-or-close text says. A
-        //   termination for a Host failure is such an abort too: the
-        //   terminal result carries that failure, and the person neither
-        //   declined the request nor lacked a way to answer it. An answer
-        //   racing the abort is dropped, as before;
+        //   Runtime shutdown also reaches): `UI_CANCELLED`. The Run's
+        //   termination or the close cut the wait short: the request got
+        //   no answer, but that is neither a refusal nor a lack of anyone
+        //   to ask, so the "no way to ask" denial does not fit. AgentCore's
+        //   interrupt-or-close text says just that; it does not say that
+        //   anyone saw the request, which an automatic review may not have
+        //   shown yet. A termination for a Host failure cuts the wait short
+        //   the same way, and the terminal result carries that failure. An
+        //   answer racing the abort is dropped, as before;
         // - a broken Core identity (`failCoreIdentityLocked`,
         //   `failUiRequestIdentityContract`) or a failed notification of
         //   the request: `UI_FATAL`, whatever else happened.
