@@ -365,7 +365,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 命令的原因只由 Product Control 决定（`task_rejection.zig`），Bridge 只编码；没有原因的错误由 Bridge 当作命令失败返回，由 `bridge.command_failed` 记，Product 不再记第二次。`task.create_rejected` 也照此只记有原因的拒绝。
 - 定时任务「立即运行」因 Host 时钟不可用而没能开始时，`bridge.command_failed` 记一次，`origin=environment`；以前这个错误被当作正常结果跳过。
 - 运行中追加的消息没能续上当前 Run 时，Task 记一条 `input.failed`，带 `kind=additional` 和原因背后的 `error`；级别和 `origin` 与排队消息失败的规则相同。
-- 用户把排队的消息「立即插入」当前 Run 时，Task 记一条 info 的 `input.insert_requested`，带 Task、Run 和消息的展示序号，`origin=user`；同一轮重复请求不再记。用户撤回排队的消息（编辑或删除）时记一条 info 的 `input.withdrawn`，带 Task 和展示序号，`origin=user`。插入没能进行而回到下一轮时不另记事件。
+- 用户把排队的消息「立即插入」当前 Run 时，Task 记一条 info 的 `input.insert_requested`，带 Task、Run 和消息的展示序号，`origin=user`；同一轮重复请求不再记。用户撤回排队的消息（编辑或删除）时记一条 info 的 `input.withdrawn`，带 Task 和展示序号，`origin=user`。用户删除一条已停止、没有执行过的消息时记一条 info 的 `input.deleted`，字段相同。继续一轮的命令（#701）未被接收时照普通消息记 `input.rejected`，动作为 `recover`。插入没能进行而回到下一轮时不另记事件。
 - 用户要求恢复历史库或定时任务存储而恢复失败时，记一次 `storage.recovery_failed`：`store`、`stage`（历史库分回读、投影、构建、凭据检查、恢复；定时任务分复制、分配、编码、凭据检查、恢复）、步骤返回的 `error`、`origin`。恢复后存储健康状态不变，`storage.health_changed` 不会再记。
 - Session 关不掉时，Task 记一次 `task.session_close_failed`：`task_id`、`stage`（关闭、关闭后释放、起不了关闭线程）、`error`、关闭结果 `completion`、`origin`。关闭线程把阶段和错误写进附着状态，再发布完成标志；记录在主线程合并完成时做。恢复会话丢弃候选时关不掉，由 `task.recovery_finished` 记，不在这里重复。
 - 删除任务失败时，Product Control 在删除流程得知失败的地方记一次 `task.delete_failed`：`task_id`、`stage`（释放 Session、写历史）、写历史的结果、释放失败的 `error`、`origin`。用户的删除命令和之后的生命周期轮次都在这一处记；命令以 `TaskPersistenceFailed` 或 `TaskPersistenceOutcomeUnknown` 回答时，Bridge 不再记。Session 关不掉导致删除失败的，已由 `task.session_close_failed` 记。
