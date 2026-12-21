@@ -252,6 +252,7 @@ async function renderSubmissionApp(
     resolveRun = resolve;
   });
   const inputs = [],
+    deliveries = [],
     targets = [],
     operationIds = [],
     cancellations = [];
@@ -303,8 +304,9 @@ async function renderSubmissionApp(
     "tasks.stop": async (taskId) => {
       cancellations.push([taskId]);
     },
-    "tasks.sendInput": (operationId, taskId, input) => {
+    "tasks.sendInput": (operationId, taskId, input, delivery) => {
       inputs.push([taskId, null, input]);
+      deliveries.push(delivery);
       targets.push({ taskId });
       operationIds.push(operationId);
       return running.then((result) => {
@@ -365,6 +367,7 @@ async function renderSubmissionApp(
     snapshot,
     task,
     inputs,
+    deliveries,
     targets,
     operationIds,
     cancellations,
@@ -5161,4 +5164,196 @@ test("the reply links to all outputs beneath its files while the header remains 
   await app.fixture.publish();
   await screen.findByText("No outputs yet. Generated files will appear here.");
   assert.equal(document.querySelector(".run-outputs-link"), null);
+});
+
+function withNavigatorPlatform(platform, fn) {
+  const previous = Object.getOwnPropertyDescriptor(navigator, "platform");
+  Object.defineProperty(navigator, "platform", {
+    configurable: true,
+    value: platform,
+  });
+  return Promise.resolve()
+    .then(fn)
+    .finally(() => {
+      if (previous) Object.defineProperty(navigator, "platform", previous);
+      else delete navigator.platform;
+    });
+}
+
+test("Enter queues during an active run with a Ctrl+Enter hint, and Ctrl+Enter / Cmd+Enter inserts when the draft is empty", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { active: true });
+  await fixture.settle({ accepted: true });
+
+  const queuedRecord = (
+    operationId,
+    text,
+    queueOverrides = {
+      phase: "queued",
+      insertBlocker: null,
+      insertNotice: null,
+    },
+  ) => ({
+    submission: {
+      operationId,
+      receivedAtUnixMs: "1792390000000",
+      presentationOrder: null,
+      anchorRunId: fixture.task.runs[0].id,
+      afterOutputCount: 0,
+    },
+    input: { kind: "text", text, redacted: false },
+    state: "waiting",
+    reason: null,
+    queue: queueOverrides,
+  });
+
+  // Plain Enter during an active run queues the message for the next run.
+  fireEvent.change(fixture.textarea, { target: { value: "first queued" } });
+  fireEvent.keyDown(fixture.textarea, { key: "Enter" });
+  await waitFor(() => assert.equal(fixture.inputs.length, 1));
+  assert.equal(fixture.deliveries[0], "next_run");
+  assert.equal(fixture.textarea.value, "");
+
+  const firstId = fixture.operationIds[0];
+  fixture.task.inputSubmissions = [
+    queuedRecord("blocked-msg", "cannot insert", {
+      phase: "queued",
+      insertBlocker: "unsupported_input",
+      insertNotice: null,
+    }),
+    queuedRecord(firstId, "first queued"),
+    queuedRecord("second-queued", "second queued"),
+    queuedRecord("third-queued", "third queued"),
+  ];
+  await fixture.publish();
+  await screen.findByText("third queued");
+
+  // Hint appears only on the first insertable queued item, keeping aria-label stable.
+  const hints = screen.getAllByText("Queued · Ctrl+Enter to insert now");
+  assert.equal(hints.length, 1);
+  assert.ok(
+    hints[0]
+      .closest(".composer-queue-item")
+      .textContent.includes("first queued"),
+  );
+  const insertButtons = screen.getAllByRole("button", { name: "Insert now" });
+  assert.equal(insertButtons.length, 4);
+  assert.equal(insertButtons[0].disabled, true);
+  assert.equal(insertButtons[1].disabled, false);
+  assert.equal(insertButtons[1].title, "Insert now (Ctrl+Enter)");
+  assert.equal(insertButtons[2].title, "Insert now");
+
+  const inserts = [];
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "insertInput",
+    async (taskId, opId) => {
+      inserts.push([taskId, opId]);
+      return { taskId, operationId: opId, accepted: true, reason: null };
+    },
+  );
+
+  // Windows/Linux: Ctrl+Enter with an empty draft inserts the first insertable queued message.
+  await withNavigatorPlatform("Win32", async () => {
+    await act(async () => {
+      fireEvent.keyDown(fixture.textarea, { key: "Enter", ctrlKey: true });
+    });
+    await waitFor(() => assert.equal(inserts.length, 1));
+    assert.deepEqual(inserts[0], [fixture.task.id, firstId]);
+    assert.equal(fixture.inputs.length, 1);
+  });
+
+  // Once the first message is inserting, the shortcut target and hint advance FIFO.
+  fixture.task.inputSubmissions[1] = queuedRecord(firstId, "first queued", {
+    phase: "inserting",
+    insertBlocker: null,
+    insertNotice: null,
+  });
+  await fixture.publish();
+  await waitFor(() => {
+    const nextHint = screen.getByText("Queued · Ctrl+Enter to insert now");
+    assert.ok(
+      nextHint
+        .closest(".composer-queue-item")
+        .textContent.includes("second queued"),
+    );
+  });
+
+  // macOS: both Ctrl+Enter and Cmd+Enter insert the next insertable queued message.
+  await withNavigatorPlatform("MacIntel", async () => {
+    await act(async () => {
+      fireEvent.keyDown(fixture.textarea, { key: "Enter", ctrlKey: true });
+    });
+    await waitFor(() => assert.equal(inserts.length, 2));
+    assert.deepEqual(inserts[1], [fixture.task.id, "second-queued"]);
+
+    fixture.task.inputSubmissions[2] = queuedRecord(
+      "second-queued",
+      "second queued",
+      { phase: "inserting", insertBlocker: null, insertNotice: null },
+    );
+    await fixture.publish();
+    await waitFor(() => {
+      const nextHint = screen.getByText("Queued · Ctrl+Enter to insert now");
+      assert.ok(
+        nextHint
+          .closest(".composer-queue-item")
+          .textContent.includes("third queued"),
+      );
+    });
+
+    // Also works with Meta+Enter and when focus is inside the composer footer outside textarea.
+    const stopButton = screen.getByRole("button", { name: "Stop task" });
+    await act(async () => {
+      fireEvent.keyDown(stopButton, { key: "Enter", metaKey: true });
+    });
+    await waitFor(() => assert.equal(inserts.length, 3));
+    assert.deepEqual(inserts[2], [fixture.task.id, "third-queued"]);
+  });
+
+  assert.equal(fixture.inputs.length, 1);
+});
+
+test("Ctrl+Enter with draft content submits the draft to current_run without inserting queued messages", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { active: true });
+  await fixture.settle({ accepted: true });
+  fixture.task.inputSubmissions = [
+    {
+      submission: {
+        operationId: "already-queued",
+        receivedAtUnixMs: "1792390000000",
+        presentationOrder: null,
+        anchorRunId: fixture.task.runs[0].id,
+        afterOutputCount: 0,
+      },
+      input: { kind: "text", text: "queued message", redacted: false },
+      state: "waiting",
+      reason: null,
+      queue: { phase: "queued", insertBlocker: null, insertNotice: null },
+    },
+  ];
+  await fixture.publish();
+  await screen.findByText("queued message");
+
+  const inserts = [];
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "insertInput",
+    async (taskId, opId) => {
+      inserts.push([taskId, opId]);
+      return { taskId, operationId: opId, accepted: true, reason: null };
+    },
+  );
+
+  await withNavigatorPlatform("MacIntel", async () => {
+    fireEvent.change(fixture.textarea, {
+      target: { value: "direct mid-run draft" },
+    });
+    await act(async () => {
+      fireEvent.keyDown(fixture.textarea, { key: "Enter", ctrlKey: true });
+    });
+    await waitFor(() => assert.equal(fixture.inputs.length, 1));
+    assert.equal(fixture.inputs[0][2].text, "direct mid-run draft");
+    assert.equal(fixture.deliveries[0], "current_run");
+    assert.equal(inserts.length, 0);
+  });
 });

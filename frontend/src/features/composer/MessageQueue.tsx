@@ -2,6 +2,7 @@ import { Button } from "../../components/ui/button.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import {
+  firstInsertableQueuedMessage,
   insertUnavailable,
   queuedMessageEdit,
   queuedMessageSummary,
@@ -35,12 +36,16 @@ export function MessageQueue({
 }) {
   const { t } = useI18n();
   if (messages.length === 0 && sending.length === 0) return null;
+  const firstInsertableId =
+    firstInsertableQueuedMessage(messages)?.submission.operationId ?? null;
   return (
     <ol className="composer-queue" aria-label={t("queue.label")}>
       {messages.map((message) => {
         const summary = queuedMessageSummary(message);
         const phase = message.queue.phase;
         const insertBlocked = insertUnavailable(message);
+        const isInsertShortcutTarget =
+          message.submission.operationId === firstInsertableId;
         const edit = queuedMessageEdit(message, draft, draftOf);
         const editBlocked = "blocked" in edit ? edit.blocked : null;
         return (
@@ -65,11 +70,15 @@ export function MessageQueue({
                   )}
                 </p>
               )}
-              {message.queue.insertNotice && (
+              {message.queue.insertNotice ? (
                 <p className="composer-queue-notice">
                   {t(`queue.notice.${message.queue.insertNotice}`)}
                 </p>
-              )}
+              ) : isInsertShortcutTarget ? (
+                <p className="composer-queue-notice">
+                  {t("queue.insert_hint", { shortcut: "Ctrl+Enter" })}
+                </p>
+              ) : null}
             </div>
             <div className="composer-queue-actions">
               {phase === "queued" ? (
@@ -78,7 +87,15 @@ export function MessageQueue({
                   variant="ghost"
                   size="icon"
                   aria-label={t("queue.insert_now")}
-                  title={t(insertBlocked ?? "queue.insert_now")}
+                  title={
+                    insertBlocked
+                      ? t(insertBlocked)
+                      : isInsertShortcutTarget
+                        ? t("queue.insert_now_shortcut", {
+                            shortcut: "Ctrl+Enter",
+                          })
+                        : t("queue.insert_now")
+                  }
                   disabled={insertBlocked !== null}
                   onClick={() => onAction(message, "insert")}
                 >

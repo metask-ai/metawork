@@ -24,7 +24,10 @@ import type { ComposerDrafts } from "./hooks/drafts.ts";
 import type { ModelMenuActions } from "./ModelSelector.tsx";
 import { automaticWorkspaceOptionId } from "./WorkspaceContextSelector.tsx";
 import { MessageQueue } from "./MessageQueue.tsx";
-import { queuedMessages } from "./message-queue.ts";
+import {
+  firstInsertableQueuedMessage,
+  queuedMessages,
+} from "./message-queue.ts";
 
 function taskModelSelectionMessageId(
   availability: TaskModelSelectionAvailability | undefined,
@@ -204,6 +207,9 @@ export function TaskComposer({
   const composerCatalogFeedback =
     statuses.entries[`composer-catalog:${composerDraftScope}`];
   const modelsCatalogFeedback = statuses.entries["models:catalog"];
+  const queued =
+    activeTask && !newTaskDraftActive ? queuedMessages(activeTask) : [];
+  const nextInsertableQueued = firstInsertableQueuedMessage(queued);
   return (
     <>
       {activeTask?.sessionCloseRetryAvailable && (
@@ -496,7 +502,7 @@ export function TaskComposer({
         queue={
           activeTask && !newTaskDraftActive ? (
             <MessageQueue
-              messages={queuedMessages(activeTask)}
+              messages={queued}
               sending={submission.queued}
               draft={currentComposerDraft}
               draftOf={queuedMessageDraft}
@@ -539,6 +545,14 @@ export function TaskComposer({
         securityEpoch={snapshot.securityEpoch}
         onOpenAttachment={onOpenAttachment}
         onSubmit={(delivery) => void submitRun(delivery)}
+        onInsertQueued={
+          activeTask && nextInsertableQueued
+            ? () => {
+                void queueAction(activeTask.id, nextInsertableQueued, "insert");
+                return true;
+              }
+            : undefined
+        }
         onStop={() => void submission.cancelRun()}
         onSlashCommand={runSlashCommand}
         onRefreshSkillCatalog={() => void refreshComposerSkillCatalog()}

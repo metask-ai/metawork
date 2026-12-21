@@ -3608,12 +3608,35 @@ for (const kind of ["text", "skill"]) {
     assert.equal(composer.submissions(), 1);
   });
 
-  test(`Composer ${kind} submits only bare or platform-primary Enter`, () => {
+  test(`Composer ${kind} submits only bare Enter, Ctrl+Enter, or macOS Cmd+Enter`, () => {
     const saved = Object.getOwnPropertyDescriptor(navigator, "platform");
     try {
-      for (const [platform, primary, other] of [
-        ["MacIntel", "metaKey", "ctrlKey"],
-        ["Win32", "ctrlKey", "metaKey"],
+      for (const { platform, accepted, rejected } of [
+        {
+          platform: "MacIntel",
+          accepted: [{ metaKey: true }, { ctrlKey: true }],
+          rejected: [
+            { shiftKey: true },
+            { altKey: true },
+            { metaKey: true, shiftKey: true },
+            { metaKey: true, altKey: true },
+            { ctrlKey: true, shiftKey: true },
+            { ctrlKey: true, altKey: true },
+            { metaKey: true, ctrlKey: true },
+          ],
+        },
+        {
+          platform: "Win32",
+          accepted: [{ ctrlKey: true }],
+          rejected: [
+            { shiftKey: true },
+            { altKey: true },
+            { metaKey: true },
+            { ctrlKey: true, shiftKey: true },
+            { ctrlKey: true, altKey: true },
+            { metaKey: true, ctrlKey: true },
+          ],
+        },
       ]) {
         Object.defineProperty(navigator, "platform", {
           configurable: true,
@@ -3622,19 +3645,13 @@ for (const kind of ["text", "skill"]) {
         const composer =
           kind === "skill" ? renderSkillComposer() : renderComposer();
         const input = composer.input ?? composer.textarea;
-        for (const keys of [
-          { shiftKey: true },
-          { altKey: true },
-          { [other]: true },
-          { [primary]: true, shiftKey: true },
-          { [primary]: true, altKey: true },
-          { metaKey: true, ctrlKey: true },
-        ])
+        for (const keys of rejected)
           fireEvent.keyDown(input, { key: "Enter", ...keys });
         assert.equal(composer.submissions(), 0);
-        fireEvent.keyDown(input, { key: "Enter", [primary]: true });
+        for (const keys of accepted)
+          fireEvent.keyDown(input, { key: "Enter", ...keys });
         fireEvent.keyDown(input, { key: "Enter" });
-        assert.equal(composer.submissions(), 2);
+        assert.equal(composer.submissions(), accepted.length + 1);
         cleanup();
 
         const disabled =
@@ -3642,7 +3659,7 @@ for (const kind of ["text", "skill"]) {
             ? renderSkillComposer({ canSubmit: false })
             : renderComposer({ canSubmit: false });
         const original = disabled.textarea.value;
-        for (const keys of [{}, { [primary]: true }]) {
+        for (const keys of [{}, ...accepted]) {
           assert.equal(
             fireEvent.keyDown(disabled.textarea, { key: "Enter", ...keys }),
             false,
