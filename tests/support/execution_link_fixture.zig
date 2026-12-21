@@ -93,6 +93,10 @@ pub const spawn_grandchild_flag = "--spawn-grandchild=";
 pub const linger_flag = "--linger";
 pub const hang_before_hello_flag = "--hang-before-hello=";
 pub const stop_reading_flag = "--stop-reading";
+/// Once a Session has opened, every allocation the execution half's server
+/// makes fails, as on a machine that has run out of commit: the next one,
+/// registering that Session, ends the process for want of memory.
+pub const refuse_memory_after_open_flag = "--refuse-memory-after-open";
 
 /// The fault record identity this fixture installs with. The version is the
 /// link's own, so a test can tell this process's record from any other.
@@ -125,6 +129,7 @@ const Flags = struct {
     linger: bool = false,
     hang_before_hello_ms: u64 = 0,
     stop_reading: bool = false,
+    refuse_memory_after_open: bool = false,
     session_id_floor: u64 = 0,
 };
 
@@ -156,6 +161,7 @@ fn readFlags(init: std.process.Init) Flags {
         if (std.mem.eql(u8, argument, crash_in_run_flag)) flags.crash_in_run = true;
         if (std.mem.eql(u8, argument, linger_flag)) flags.linger = true;
         if (std.mem.eql(u8, argument, stop_reading_flag)) flags.stop_reading = true;
+        if (std.mem.eql(u8, argument, refuse_memory_after_open_flag)) flags.refuse_memory_after_open = true;
         if (std.mem.startsWith(u8, argument, spawn_grandchild_flag))
             flags.grandchild_pid_path = init.gpa.dupe(u8, argument[spawn_grandchild_flag.len..]) catch null;
         if (std.mem.startsWith(u8, argument, hang_before_hello_flag))
@@ -250,10 +256,11 @@ const FakeRuntime = struct {
         self.runtime = runtime;
         if (self.flags.fail_catalog_release) lifecycle_fixture.fake_core.catalog_release_failures = 1;
         var runtime_port = runtime.runtimePort();
-        if (self.flags.exercise_mcp or self.flags.exercise_effects or self.flags.crash_in_run) {
+        if (self.flags.exercise_mcp or self.flags.exercise_effects or self.flags.crash_in_run or self.flags.refuse_memory_after_open) {
             exercising_vtable = runtime_port.vtable.*;
             if (self.flags.exercise_mcp) exercising_vtable.apply_mcp_configuration = applyExercised;
             if (self.flags.exercise_effects or self.flags.crash_in_run) exercising_vtable.create_session_route = createExercised;
+            if (self.flags.refuse_memory_after_open) exercising_vtable.create_session_route = createThenRefuse;
             exercise_effects = self.flags.exercise_effects;
             crash_in_run = self.flags.crash_in_run;
             runtime_port.vtable = &exercising_vtable;
@@ -285,6 +292,13 @@ const FakeRuntime = struct {
 
     const CreateFn = @FieldType(agent.RuntimePort.VTable, "create_session_route");
     const CreateResult = @typeInfo(@typeInfo(CreateFn).pointer.child).@"fn".return_type.?;
+
+    fn createThenRefuse(context: ?*anyopaque, options: agent.SessionOpenOptions) CreateResult {
+        const runtime: *agent.Runtime = @ptrCast(@alignCast(context.?));
+        const route = try runtime.runtimePort().createSessionRoute(options);
+        refusing.refusing.store(true, .release);
+        return route;
+    }
 
     fn createExercised(context: ?*anyopaque, options: agent.SessionOpenOptions) CreateResult {
         const runtime: *agent.Runtime = @ptrCast(@alignCast(context.?));
@@ -568,6 +582,44 @@ fn spawnGrandchild(io: std.Io, pid_path: []const u8) !void {
     try file.writeStreamingAll(io, try std.fmt.bufPrint(&text, "{d}", .{pid}));
 }
 
+/// The server's allocator under `--refuse-memory-after-open`: the C heap until
+/// told to refuse, nothing at all afterwards.
+const Refusing = struct {
+    refusing: std.atomic.Value(bool) = .init(false),
+
+    fn allocator(self: *Refusing) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *Refusing = @ptrCast(@alignCast(context));
+        if (self.refusing.load(.acquire)) return null;
+        return std.heap.c_allocator.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *Refusing = @ptrCast(@alignCast(context));
+        if (self.refusing.load(.acquire) and new_len > memory.len) return false;
+        return std.heap.c_allocator.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *Refusing = @ptrCast(@alignCast(context));
+        if (self.refusing.load(.acquire) and new_len > memory.len) return null;
+        return std.heap.c_allocator.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        std.heap.c_allocator.rawFree(memory, alignment, ret_addr);
+    }
+};
+var refusing: Refusing = .{};
+
 pub fn main(init: std.process.Init) !void {
     const flags = readFlags(init);
     logging.installExecution(init, @import("app_execution_host").processNumber(flags.session_id_floor));
@@ -603,7 +655,7 @@ pub fn main(init: std.process.Init) !void {
         .run_breadcrumbs = if (fault.isInstalled()) .{ .begin_fn = fault.beginRun, .finish_fn = fault.finishRun } else null,
     };
 
-    const exit = execution_mode.run(init.io, std.heap.c_allocator, .{
+    const exit = execution_mode.run(init.io, if (flags.refuse_memory_after_open) refusing.allocator() else std.heap.c_allocator, .{
         .identity = .{
             .version = version,
             .core_manifest_sha256 = digest,
