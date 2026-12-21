@@ -11171,6 +11171,57 @@ test "run.stop_requested records the first reason once for a running Run" {
     try std.testing.expect(std.mem.indexOf(u8, records.entries[0].fields.json(), "\"origin\"") == null);
 }
 
+test "a normal quit keeps the turn Core was running in the Conversation the next start restores" {
+    // Core ends the aborted Run with its Session still usable, so the Run's
+    // job exports a checkpoint before the execution link is shut down, and
+    // the barrier after the join adopts it: the turn is covered, not
+    // excluded, and a continuation after the restart sees it.
+    fake_core.reset();
+    fake_core.setNextPlan(.controlled);
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_storage);
+    var checkpoint_store = try product_task.checkpoint_store.FileStore.init(std.testing.io, root_storage[0..root_len]);
+    defer checkpoint_store.deinit();
+    const persistence_storage = try std.testing.allocator.alloc(u8, product_task.history.max_store_bytes);
+    defer std.testing.allocator.free(persistence_storage);
+    var persistence = TaskPersistenceProbe{ .storage = persistence_storage };
+    var configuration = productControlConfiguration();
+    configuration.task_persistence = persistence.capability();
+    configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .max_tasks = 1,
+        .max_runs_per_task = 1,
+    }, configuration);
+    defer control.deinit();
+    try installControlExecution(&control);
+
+    const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, task_id, .{ .text = "still working when the app quits" });
+    fake_core.waitRunEntered();
+    control.beginShutdown();
+    control.shutdownExecutor();
+
+    const run = &control.testTask(task_id).?.durable.runs[0].?;
+    const terminal = task_state.productTerminalFacts(run).?;
+    try std.testing.expectEqual(task_state.RunOutcome.interrupted, terminal.outcome);
+    try std.testing.expectEqual(@as(?task_state.RunCause, .app_shutdown), terminal.cause);
+    fake_core.lock();
+    const exports = fake_core.checkpoint_exports;
+    fake_core.unlock();
+    try std.testing.expectEqual(@as(usize, 1), exports);
+    try std.testing.expectEqual(task_state.ConversationCoverage.covered, run.coverage);
+    // What the next start reads: the saved Run says covered.
+    const saved = persistence_storage[0..persistence.len];
+    try std.testing.expect(std.mem.indexOf(u8, saved, "\"coverage\":\"covered\"") != null);
+}
+
 test "Task deletion releases an idle Session without blocking the caller" {
     fake_core.reset();
     fake_core.setNextPlan(.controlled);
