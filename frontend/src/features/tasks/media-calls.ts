@@ -1,0 +1,156 @@
+import type {
+  OutputView,
+  ProcessToolKind,
+  ToolView,
+} from "../../contracts/contracts.ts";
+import type { MessageId } from "../../i18n/context.ts";
+
+export type MediaKind = "image" | "video";
+export const mediaKinds: readonly MediaKind[] = ["image", "video"];
+
+const toolNames: Record<MediaKind, string> = {
+  image: "GenerateImage",
+  video: "GenerateVideo",
+};
+export const mediaToolKinds: Record<MediaKind, ProcessToolKind> = {
+  image: "generate_image",
+  video: "generate_video",
+};
+
+/** The reasons a generation's result can name that a person can act on. */
+const knownReasons = [
+  "insufficient_balance",
+  "quota_exhausted",
+  "content_rejected",
+  "timeout",
+] as const;
+type MediaFailureReason = (typeof knownReasons)[number];
+
+/** One GenerateImage or GenerateVideo call, as its Tool record says. */
+export type MediaCall = {
+  /** When the call started, in the Task's presentation order. */
+  order: string;
+  state: "generating" | "saved" | "failed" | "stopped";
+  /** The files its result referenced: a saved one shows in its place. */
+  paths: readonly string[];
+  /** Only for a failed call whose result names a known reason. */
+  reason: MediaFailureReason | null;
+};
+
+/** The Tool records of one kind of generation, by the record's tool name. */
+export function isMediaCall(tool: ToolView, kind: MediaKind): boolean {
+  return tool.name === toolNames[kind];
+}
+
+function resultFields(content: string): Record<string, unknown> {
+  try {
+    const value: unknown = JSON.parse(content);
+    return value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : {};
+  } catch {
+    // A redacted or truncated result names nothing.
+    return {};
+  }
+}
+
+export function mediaCall(tool: ToolView): MediaCall {
+  const paths = tool.fileRefs
+    .map((reference) => reference.displayPath)
+    .filter(Boolean);
+  if (tool.state === "running")
+    return { order: tool.order, state: "generating", paths, reason: null };
+  const result = resultFields(tool.content);
+  if (result.status === "cancelled")
+    return { order: tool.order, state: "stopped", paths, reason: null };
+  if (tool.state === "completed" && !tool.isError)
+    return { order: tool.order, state: "saved", paths, reason: null };
+  const reason = knownReasons.find((known) => known === result.reason) ?? null;
+  return { order: tool.order, state: "failed", paths, reason };
+}
+
+/**
+ * What a failed or stopped call says, in its tile and on its process row:
+ * the reason its result names, or the plain failure when it names none or
+ * one this version does not know.
+ */
+export function mediaCallFailure(call: MediaCall): MessageId {
+  if (call.state === "stopped") return "media.stopped";
+  return call.reason ? `media.reason.${call.reason}` : "media.failed";
+}
+
+export type MediaTile =
+  { key: string; output: OutputView } | { key: string; call: MediaCall };
+
+function compareOrder(left: string | null, right: string | null) {
+  if (left === right) return 0;
+  if (left === null) return 1;
+  if (right === null) return -1;
+  const a = BigInt(left);
+  const b = BigInt(right);
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * The tiles of one kind in one turn. Every generation holds its tile from
+ * the moment it starts, in the order the calls started, and its file takes
+ * that tile once saved. A file no generation made (presented, or written by
+ * a script) joins where the Host placed it. Once the turn ended only files
+ * remain: a call that failed, stopped or never finished leaves no tile.
+ * Without the calls (not read yet, or unreadable) files read where the Host
+ * placed them.
+ */
+export function mediaTiles(
+  outputs: readonly OutputView[],
+  calls: readonly MediaCall[] | null,
+  terminal: boolean,
+): MediaTile[] {
+  const byPath = new Map<string, OutputView>();
+  for (const output of outputs)
+    if (!output.redacted) byPath.set(output.displayPath, output);
+  // A path saved again keeps one record: it shows where it was saved last.
+  const savedBy = new Map<string, string>();
+  const ordered = [...(calls ?? [])].sort((a, b) =>
+    compareOrder(a.order, b.order),
+  );
+  for (const call of ordered) {
+    if (call.state !== "saved") continue;
+    const output = call.paths
+      .map((path) => byPath.get(path))
+      .find((found) => found !== undefined);
+    if (output) savedBy.set(output.id, call.order);
+  }
+  const placed: { order: string | null; tile: MediaTile }[] = [];
+  for (const call of ordered) {
+    const key = `call:${call.order}`;
+    if (call.state === "saved") {
+      const output = call.paths
+        .map((path) => byPath.get(path))
+        .find((found) => found !== undefined);
+      if (output) {
+        if (savedBy.get(output.id) === call.order)
+          placed.push({ order: call.order, tile: { key, output } });
+        continue;
+      }
+      // Saved, and its file not registered yet: it is still on its way.
+      if (!terminal)
+        placed.push({
+          order: call.order,
+          tile: { key, call: { ...call, state: "generating" } },
+        });
+      continue;
+    }
+    if (!terminal) placed.push({ order: call.order, tile: { key, call } });
+  }
+  for (const output of outputs) {
+    if (output.redacted || savedBy.has(output.id)) continue;
+    placed.push({
+      order: output.anchor?.presentationOrder ?? null,
+      tile: { key: `output:${output.id}`, output },
+    });
+  }
+  return placed
+    .map((entry, index) => ({ ...entry, index }))
+    .sort((a, b) => compareOrder(a.order, b.order) || a.index - b.index)
+    .map(({ tile }) => tile);
+}

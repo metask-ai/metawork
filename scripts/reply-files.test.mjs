@@ -833,7 +833,7 @@ async function shownImage(handler, resource) {
   };
 }
 
-test("a picture alone in a reply fits 480 × 360 before and after decoding", async (t) => {
+test("a picture alone in a reply is one square tile before and after decoding", async (t) => {
   installImageEncoding(t, { decode: async () => {} });
   const resource = imageResource();
   Object.assign(resource.image, { width: 1200, height: 2400 });
@@ -841,14 +841,51 @@ test("a picture alone in a reply fits 480 × 360 before and after decoding", asy
     handlerFixture().handler,
     resource,
   );
-  assert.equal(button.style.width, "180px");
-  assert.match(button.style.aspectRatio, /1200 ?\/ ?2400/);
-  // The displayed image's decoded dimensions take precedence over its header.
+  // The tile's size is the grid's, never the picture's own proportions.
+  const tile = () => {
+    const tiles = document.querySelectorAll(
+      ".reply-media-grid > .reply-media-tile",
+    );
+    assert.equal(tiles.length, 1);
+    assert.ok(tiles[0].contains(button));
+    assert.equal(button.getAttribute("style"), null);
+  };
+  tile();
   await decode();
-  assert.equal(button.style.width, "400px");
-  assert.match(button.style.aspectRatio, /400 ?\/ ?200/);
+  tile();
   // A picture alone has nothing to step through in the reply.
   assert.ok(document.querySelector(".reply-image-choice") === null);
+});
+
+test("a reply's tiles are 200 px squares 10 px apart with 12 px corners that crop to fill and wrap", () => {
+  const css = readFileSync(
+    join(process.cwd(), "frontend", "src", "index.css"),
+    "utf8",
+  );
+  const rule = (selector) => {
+    const start = css.indexOf(`\n${selector} {\n`);
+    assert.ok(start >= 0, selector);
+    return css.slice(start, css.indexOf("}", start));
+  };
+  const grid = rule(".reply-media-grid");
+  assert.match(grid, /--media-tile: 200px;/);
+  assert.match(grid, /--media-gap: 10px;/);
+  assert.match(grid, /--media-radius: 12px;/);
+  assert.match(grid, /flex-wrap: wrap;/);
+  const tile = rule(".reply-media-tile");
+  // Narrower than one tile, it shrinks to the reply.
+  assert.match(tile, /width: min\(var\(--media-tile\), 100%\);/);
+  assert.match(tile, /aspect-ratio: 1;/);
+  assert.match(
+    rule(".reply-media-grid .reply-image-open img"),
+    /object-fit: cover;/,
+  );
+  assert.match(rule(".reply-video-open canvas"), /object-fit: cover;/);
+  // A placeholder only moves when motion is welcome.
+  assert.match(
+    css,
+    /@media \(prefers-reduced-motion: reduce\) \{\n  \.reply-media-status\[data-state="generating"\] \{\n    animation: none;/,
+  );
 });
 
 test("copying an image is offered first, on an image alone, once it is shown", async (t) => {
@@ -1081,15 +1118,17 @@ test("a reply shows each output by its kind at once and asks only about cards an
     layout(),
     "reply-image reply-image reply-video card:notes.md card:report.docx",
   );
-  assert.ok(mounted.container.querySelector(".reply-image-strip"));
+  assert.ok(
+    mounted.container.querySelector(".reply-image-group.reply-media-grid"),
+  );
   assert.ok(!mounted.container.querySelector('li[aria-busy="true"]'));
   assert.ok(
     screen.getByRole("button", { name: "Preview notes.md, 1.5 KB" }) !== null,
   );
-  // The place described older history takes is its own before it is loaded.
+  // Described older history takes a tile like any other image.
   const old = screen.getByRole("button", { name: "Preview results/old.txt" });
-  assert.equal(old.style.width, "40px");
-  assert.match(old.style.aspectRatio, /40 ?\/ ?20/);
+  assert.ok(old.closest(".reply-media-tile"));
+  assert.equal(old.getAttribute("style"), null);
 });
 
 // The Host's reduced image of a large original: its own pixels, and the
@@ -1117,7 +1156,7 @@ function outputsView(handler, outputs, props = {}) {
   );
 }
 
-test("three wallpapers past the WebView limits read as one strip, never as cards", async () => {
+test("three wallpapers past the WebView limits read as one grid of tiles, never as cards", async () => {
   const { handler } = handlerFixture();
   const reduced = {
     uhd: reducedOf("uhd", 1024, 576, { width: 3840, height: 2160 }),
@@ -1147,20 +1186,21 @@ test("three wallpapers past the WebView limits read as one strip, never as cards
       3,
     ),
   );
-  const strip = mounted.container.querySelector(".reply-image-strip");
-  assert.ok(strip !== null, "one strip");
-  assert.equal(strip.querySelectorAll(".reply-media-tile").length, 3);
+  const grid = mounted.container.querySelector(".reply-media-grid");
+  assert.ok(grid !== null, "one grid");
+  assert.equal(grid.querySelectorAll(".reply-media-tile").length, 3);
   assert.ok(mounted.container.querySelector(".file-card") === null, "no card");
   assert.deepEqual(asked, []);
+  // Every tile is the same square, whatever the picture's proportions.
   assert.deepEqual(
-    [...strip.querySelectorAll(".reply-image-open")].map((button) =>
-      button.style.aspectRatio.replaceAll(" ", ""),
+    [...grid.querySelectorAll(".reply-image-open")].map((button) =>
+      button.getAttribute("style"),
     ),
-    ["1024/576", "1024/1024", "1024/1024"],
+    [null, null, null],
   );
 });
 
-test("two generated and two presented images of a reply share one strip, one box rule, one viewer and one menu", async () => {
+test("two generated and two presented images of a reply share one grid, one tile, one viewer and one menu", async () => {
   const { handler } = handlerFixture();
   const paths = [
     "generated-images/one.png",
@@ -1194,7 +1234,7 @@ test("two generated and two presented images of a reply share one strip, one box
     ),
   );
   assert.equal(
-    mounted.container.querySelectorAll(".reply-image-strip").length,
+    mounted.container.querySelectorAll(".reply-media-grid").length,
     1,
   );
   const buttons = [...mounted.container.querySelectorAll(".reply-image-open")];
@@ -1203,14 +1243,13 @@ test("two generated and two presented images of a reply share one strip, one box
     buttons.map((button) => button.getAttribute("aria-label")),
     paths.map((path) => `Preview ${path}`),
   );
-  // The same box for each.
-  assert.equal(
-    new Set(
-      buttons.map(
-        (button) => `${button.style.width}|${button.style.aspectRatio}`,
-      ),
-    ).size,
-    1,
+  // The same tile for each.
+  assert.deepEqual(
+    buttons.map((button) => [
+      button.getAttribute("style"),
+      button.closest(".reply-media-tile") !== null,
+    ]),
+    buttons.map(() => [null, true]),
   );
   // The same menu for each.
   const menus = [];
@@ -2311,7 +2350,9 @@ const readingFlow = (run) =>
     .flow;
 const shownOutputs = (flow) =>
   flow.flatMap((entry) =>
-    entry.kind === "outputs" ? entry.outputs.map((item) => item.id) : [],
+    entry.kind === "outputs" || entry.kind === "media"
+      ? entry.outputs.map((item) => item.id)
+      : [],
   );
 
 test("a reply shows each of its outputs once, wherever it reads", () => {
@@ -2341,7 +2382,7 @@ test("a reply shows each of its outputs once, wherever it reads", () => {
   }
 });
 
-test("the outputs of a reply follow its answer and come before what supplements it", () => {
+test("the media and files of a reply follow its answer and come before what supplements it", () => {
   const flow = readingFlow(
     readingRun({
       outputs: [
@@ -2355,20 +2396,27 @@ test("the outputs of a reply follow its answer and come before what supplements 
       ],
     }),
   );
-  assert.deepEqual(
-    flow.map((entry) => entry.kind),
-    ["fold", "assistant", "outputs", "supplement"],
-  );
-  const block = flow.find((entry) => entry.kind === "outputs");
   // Images, then videos, then files.
   assert.deepEqual(
-    block.outputs.map((o) => o.id),
-    ["1", "3", "2"],
+    flow.map((entry) => [
+      entry.kind,
+      entry.identity,
+      entry.outputs?.map((o) => o.id),
+    ]),
+    [
+      ["fold", "fold:9", undefined],
+      ["assistant", "9:output:0", undefined],
+      ["media", "9:media:image", ["1"]],
+      ["media", "9:media:video", ["3"]],
+      ["outputs", "9:outputs:2", ["2"]],
+      ["supplement", "9:supplement", undefined],
+    ],
   );
-  assert.equal(block.identity, "9:outputs:1");
   // Nothing to show is no entry at all.
   assert.equal(
-    readingFlow(readingRun()).some((entry) => entry.kind === "outputs"),
+    readingFlow(readingRun()).some(
+      (entry) => entry.kind === "outputs" || entry.kind === "media",
+    ),
     false,
   );
 });

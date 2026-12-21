@@ -5250,17 +5250,21 @@ test("older history's output shapes are read in one module and named only where 
  * Outputs are shown by their kind and place alone (docs/ui-design.md §12.3).
  * The Renderer code that places outputs in a reply, lays them out and lists
  * them never names how one was made, and a reply reaches its pictures and
- * videos only through RunFiles, so an image or a video takes one path
- * whatever made it.
+ * videos only through RunFiles and a turn's media component, so an image or
+ * a video takes one path whatever made it. A generation call only holds the
+ * tile its file then takes.
  */
 const outputPresentationFiles = [
   "frontend/src/features/tasks/assistant-output.ts",
   "frontend/src/features/tasks/TaskContent.tsx",
   "frontend/src/features/tasks/RunFiles.tsx",
+  "frontend/src/features/tasks/RunMedia.tsx",
+  "frontend/src/features/tasks/media-calls.ts",
+  "frontend/src/features/tasks/MediaStatusTile.tsx",
   "frontend/src/features/tasks/ReplyImage.tsx",
   "frontend/src/features/tasks/ReplyVideo.tsx",
   "frontend/src/features/tasks/DescribedFileCard.tsx",
-  "frontend/src/features/tasks/media-strip.ts",
+  "frontend/src/features/tasks/media-grid.ts",
   "frontend/src/features/tasks/RunOutputs.tsx",
   "frontend/src/features/task-panel/TaskSidePanel.tsx",
 ];
