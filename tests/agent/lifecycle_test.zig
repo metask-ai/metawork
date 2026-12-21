@@ -1735,12 +1735,16 @@ test "ViewImage Stop ends the reads and the waits for memory, and nothing is des
     fake_core.waitRunEntered();
     var invocations: [4]ToolInvocation = undefined;
     var threads: [4]std.Thread = undefined;
-    for (&invocations, &threads) |*invocation, *thread| {
+    for (&invocations, &threads, 0..) |*invocation, *thread, index| {
         invocation.* = .{ .tool = fake_core.vision_tool.?, .identity = imageIdentity(session, id), .arguments = "{\"path\":\"a.png\"}" };
         thread.* = try std.Thread.spawn(.{}, ToolInvocation.execute, .{invocation});
+        // The two that read are the Run's first calls and the two that wait
+        // come after them, so the Stop reaches a reader first: one that gives
+        // its room back while a call that waits for it is still to be
+        // stopped. A waiting call must not take that room.
+        if (index == 1) while (vision.reading.load(.acquire) != 2) std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
     waitForVisionQueue(runtime, 2);
-    while (vision.reading.load(.acquire) != 2) std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     _ = try session.requestTermination(id, .{ .interrupted = .user_cancel });
     for (threads) |thread| thread.join();
     for (&invocations) |*invocation| {

@@ -26,6 +26,44 @@ fn fetch(operation: *http.Operation, url: []const u8, body: ?[]const u8, output:
     return .{ .status = @intFromEnum(response.head.status), .length = bytes.len };
 }
 
+/// The reply of a call the case needs completed. A call that failed instead
+/// fails the case naming its error and phase, rather than reading the union
+/// field that is not active.
+fn completedReply(result: anytype) !Reply {
+    switch (result.outcome) {
+        .completed => |value| return value,
+        .failed => |err| {
+            std.debug.print("the call failed with {s} in phase {s}\n", .{ @errorName(err), if (result.diagnostic) |diagnostic| @tagName(diagnostic.phase) else "none" });
+            return error.CallFailed;
+        },
+    }
+}
+
+/// Moves a frozen clock the way a case says. Each step waits until
+/// `attempts` connection attempts have started and, with `sleeper_ms`, until
+/// one of the engine's sleeps that ends there has begun; then it moves the
+/// clock to `to_ms`. It waits on those events, never on time.
+const Driver = struct {
+    const Step = struct { attempts: usize = 0, sleeper_ms: ?i64 = null, to_ms: i64 };
+    steps: []const Step,
+    /// Steps whose events came. A case that ends with fewer did not go the
+    /// way its steps describe.
+    done: std.atomic.Value(usize) = .init(0),
+
+    fn run(self: *Driver) Io.Cancelable!void {
+        for (self.steps) |step| {
+            while (true) {
+                const seen = Faults.changes.load(.acquire);
+                if (Faults.attempts.load(.acquire) >= step.attempts and
+                    (step.sleeper_ms == null or Faults.hasSleeperUntil(step.sleeper_ms.?))) break;
+                try std.testing.io.futexWait(u32, &Faults.changes.raw, seen);
+            }
+            _ = self.done.fetchAdd(1, .release);
+            Faults.advanceTo(step.to_ms);
+        }
+    }
+};
+
 test "HTTP fixed execution closes controls and consumes a real response" {
     const GetServer = struct {
         listener: *Io.net.Server,
@@ -74,7 +112,7 @@ test "HTTP fixed execution closes controls and consumes a real response" {
 }
 
 const Faults = struct {
-    const Mode = enum { first_v4, first_v6, two_stalled, late_connect, slow_dns, refused, slow_single, tls_then_refused, tls_then_stall, stalled_single };
+    const Mode = enum { direct, first_v4, first_v6, two_stalled, late_connect, slow_dns, refused, slow_single, tls_then_refused, tls_then_stall, stalled_single };
     var original: Io = undefined;
     var mode: Mode = .first_v4;
     var active: std.atomic.Value(usize) = .init(0);
@@ -101,6 +139,25 @@ const Faults = struct {
     /// TLS peer's is the only real one, so this marks the engine having seen
     /// that peer refuse its handshake.
     var closed: Io.Event = .unset;
+    /// `.frozen`: the awake and boot clocks the engine reads move only when
+    /// the case moves them (`advanceTo`), and every sleep the engine takes --
+    /// its deadline and budget waiters, an attempt's cap, the pacing between
+    /// attempts -- waits for that clock. Whatever the machine does, a
+    /// deadline, a cap or a start falls where the case puts it: a runner
+    /// stalled for seconds slows the case down and decides nothing.
+    var clock: enum { real, frozen } = .real;
+    var frozen_awake: Io.Timestamp = undefined;
+    var frozen_boot: Io.Timestamp = undefined;
+    /// How far the frozen clock has been moved.
+    var frozen_ns: std.atomic.Value(i64) = .init(0);
+    /// Bumped, and woken, whenever the frozen clock moves, a frozen sleep
+    /// begins or an attempt starts: what a sleeper or a driving case looks
+    /// at again.
+    var changes: std.atomic.Value(u32) = .init(0);
+    var sleeper_lock: Io.Mutex = .init;
+    /// When each frozen sleep in progress ends, in nanoseconds on the frozen
+    /// clock.
+    var sleepers: [32]?i64 = @splat(null);
 
     fn reset(io: Io, selected: Mode) void {
         original = io;
@@ -116,6 +173,74 @@ const Faults = struct {
         arrival = .clock;
         arrived = .unset;
         closed = .unset;
+        clock = .real;
+        frozen_ns.store(0, .release);
+        changes.store(0, .release);
+        sleepers = @splat(null);
+    }
+
+    /// From now on the engine's clocks move only through `advanceTo`.
+    fn freeze() void {
+        frozen_awake = original.vtable.now(original.userdata, .awake);
+        frozen_boot = original.vtable.now(original.userdata, .boot);
+        clock = .frozen;
+    }
+
+    /// Moves the frozen clock to `ms` after it was frozen.
+    fn advanceTo(ms: i64) void {
+        frozen_ns.store(ms * std.time.ns_per_ms, .release);
+        changed();
+    }
+
+    /// Moves the frozen clock on by `duration`: what a fixture that takes
+    /// that long does instead of sleeping.
+    fn advanceBy(duration: Io.Duration) void {
+        _ = frozen_ns.fetchAdd(@intCast(duration.nanoseconds), .acq_rel);
+        changed();
+    }
+
+    fn changed() void {
+        _ = changes.fetchAdd(1, .release);
+        original.futexWake(u32, &changes.raw, std.math.maxInt(u32));
+    }
+
+    fn frozenBase(which: Io.Clock) ?Io.Timestamp {
+        return switch (which) {
+            .awake => frozen_awake,
+            .boot => frozen_boot,
+            else => null,
+        };
+    }
+
+    fn hasSleeperUntil(ms: i64) bool {
+        sleeper_lock.lockUncancelable(original);
+        defer sleeper_lock.unlock(original);
+        for (sleepers) |target| if (target == ms * std.time.ns_per_ms) return true;
+        return false;
+    }
+
+    /// A sleep on the frozen clock, until `target` on it.
+    fn frozenSleep(target: i64) Io.Cancelable!void {
+        const slot = slot: {
+            sleeper_lock.lockUncancelable(original);
+            defer sleeper_lock.unlock(original);
+            for (&sleepers, 0..) |*entry, index| if (entry.* == null) {
+                entry.* = target;
+                break :slot index;
+            };
+            @panic("more frozen sleepers than the fixture tracks");
+        };
+        defer {
+            sleeper_lock.lockUncancelable(original);
+            sleepers[slot] = null;
+            sleeper_lock.unlock(original);
+        }
+        changed();
+        while (true) {
+            const seen = changes.load(.acquire);
+            if (frozen_ns.load(.acquire) >= target) return;
+            try original.futexWait(u32, &changes.raw, seen);
+        }
     }
 
     /// The engine's `.deadline` waits are the call's deadline and connect
@@ -127,12 +252,21 @@ const Faults = struct {
             jumped.store(true, .release);
             return;
         }
+        if (clock == .frozen) switch (timeout) {
+            .none => {},
+            .duration => |duration| if (frozenBase(duration.clock) != null)
+                return frozenSleep(frozen_ns.load(.acquire) +| @as(i64, @intCast(duration.raw.nanoseconds))),
+            .deadline => |deadline| if (frozenBase(deadline.clock)) |base|
+                return frozenSleep(@intCast(deadline.raw.nanoseconds - base.nanoseconds)),
+        };
         return original.vtable.sleep(userdata, timeout);
     }
 
-    fn now(userdata: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
-        const base = original.vtable.now(userdata, clock);
-        return if (clock == .boot and jumped.load(.acquire)) base.addDuration(.fromSeconds(60)) else base;
+    fn now(userdata: ?*anyopaque, which: Io.Clock) Io.Timestamp {
+        if (clock == .frozen) if (frozenBase(which)) |base|
+            return base.addDuration(.fromNanoseconds(frozen_ns.load(.acquire)));
+        const base = original.vtable.now(userdata, which);
+        return if (which == .boot and jumped.load(.acquire)) base.addDuration(.fromSeconds(60)) else base;
     }
 
     fn write(userdata: ?*anyopaque, handle: Io.net.Socket.Handle, header: []const u8, data: []const []const u8, splat: usize) Io.net.Stream.Writer.Error!usize {
@@ -147,6 +281,14 @@ const Faults = struct {
     fn close(userdata: ?*anyopaque, handles: []const Io.net.Socket.Handle) void {
         original.vtable.netClose(userdata, handles);
         closed.set(original);
+    }
+
+    /// `duration` passing: on a frozen clock, the case moves it on;
+    /// otherwise a real sleep.
+    fn elapse(duration: Io.Duration) Io.Cancelable!void {
+        if (duration.nanoseconds == 0) return;
+        if (clock == .frozen) return advanceBy(duration);
+        try Io.sleep(original, duration, .awake);
     }
 
     fn startedSince(origin: Io.Clock.Timestamp, index: usize) i64 {
@@ -191,7 +333,8 @@ const Faults = struct {
         _ = active.fetchAdd(1, .monotonic);
         defer _ = active.fetchSub(1, .monotonic);
         const index = attempts.fetchAdd(1, .monotonic);
-        if (index < starts.len) starts[index] = .now(original, .awake);
+        if (index < starts.len) starts[index] = .{ .raw = now(original.userdata, .awake), .clock = .awake };
+        changed();
         if (mode == .late_connect) {
             // Connect first, then hold the connection back: a cancel arrives
             // only once no connect() is in flight. On POSIX, std retries a
@@ -210,7 +353,7 @@ const Faults = struct {
         if (mode == .refused) return error.ConnectionRefused;
         if (address.* == .ip4 and address.ip4.bytes[3] == 4) return error.ConnectionRefused;
         // A slow but healthy only address: TCP alone exceeds three seconds.
-        if (mode == .slow_single) try Io.sleep(original, .fromMilliseconds(3500), .awake);
+        if (mode == .slow_single) try elapse(.fromMilliseconds(3500));
         if (address.* == .ip6 or address.ip4.bytes[3] != 1) {
             if (arrival == .stall) {
                 // The stall's own 30 s stays the bound: a TLS peer the engine
@@ -264,11 +407,11 @@ test "HTTP races both same-family and dual-stack addresses with async quota zero
     for ([_]Faults.Mode{ .first_v4, .first_v6, .two_stalled }) |mode| {
         var threaded: Io.Threaded = .init(std.testing.allocator, .{ .async_limit = .nothing });
         defer threaded.deinit();
-        Faults.reset(threaded.io(), mode);
-        var vtable = threaded.io().vtable.*;
-
-        vtable.netConnectIp = Faults.connect;
-        const io: Io = .{ .userdata = threaded.io().userdata, .vtable = &vtable };
+        var vtable: Io.VTable = undefined;
+        const io = faultIo(&threaded, &vtable, mode);
+        // The race, not the machine's speed, is the case: the deadline, the
+        // caps and the pacing wait for a clock only the driver below moves.
+        Faults.freeze();
         var engine: http.Engine = undefined;
         engine.init(std.testing.allocator, io);
         engine.lookup = Faults.lookup;
@@ -282,9 +425,17 @@ test "HTTP races both same-family and dual-stack addresses with async quota zero
         const url = try std.fmt.allocPrint(std.testing.allocator, "http://fixture.test:{d}/post", .{listener.socket.address.getPort()});
         defer std.testing.allocator.free(url);
         var output: [8]u8 = undefined;
+        // The first address stalls; the next starts once the first start is
+        // 250 ms old. With two stalled, the last waits for a lane: the first
+        // attempt's cap, max(2 s, 5 s / 3), frees one at 2 s.
+        const second: Driver.Step = .{ .sleeper_ms = 250, .to_ms = 250 };
+        const steps: []const Driver.Step = if (mode == .two_stalled) &.{ second, .{ .attempts = 2, .to_ms = 2000 } } else &.{second};
+        var driver: Driver = .{ .steps = steps };
+        var driving = try std.testing.io.concurrent(Driver.run, .{&driver});
+        defer driving.cancel(std.testing.io) catch {};
         const result = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .boot }) } }, fetch, .{ url, "body", &output });
-        try std.testing.expect(result.outcome == .completed);
-        try std.testing.expectEqual(@as(u16, 200), (try result.outcome.completed).status);
+        try std.testing.expectEqual(@as(u16, 200), (try completedReply(result)).status);
+        try std.testing.expectEqual(steps.len, driver.done.load(.acquire));
         serving.await(std.testing.io);
         try std.testing.expectEqual(@as(?anyerror, null), server.failure);
         try std.testing.expectEqual(@as(usize, 1), server.requests);
@@ -355,7 +506,8 @@ const TlsReject = struct {
             _ = reader.interface.discardRemaining() catch {};
             return;
         }
-        try Io.sleep(std.testing.io, self.delay, .awake);
+        // On a frozen clock the delay moves it on instead of passing.
+        try Faults.elapse(self.delay);
         try writer.interface.writeAll(&.{ 21, 3, 3, 0, 2, 2, 40 });
         try writer.interface.flush();
     }
@@ -385,6 +537,9 @@ test "HTTP only address keeps the whole remaining budget beyond three seconds" {
         defer threaded.deinit();
         var vtable: Io.VTable = undefined;
         const io = faultIo(&threaded, &vtable, .slow_single);
+        // The slow connect moves a frozen clock on 3.5 s instead of sleeping:
+        // the 6 s budget is never reached by a machine that stalls.
+        Faults.freeze();
         var engine: http.Engine = undefined;
         engine.init(std.testing.allocator, io);
         engine.lookup = Faults.lookup;
@@ -405,30 +560,33 @@ test "HTTP only address keeps the whole remaining budget beyond three seconds" {
         const elapsed = started.untilNow(io).raw.toMilliseconds();
         // A reply proves the fixture accepted the connection. If the client
         // gave up earlier, cancel the pending accept before leaving.
-        const reply = switch (result.outcome) {
-            .completed => |value| try value,
-            .failed => |err| return err,
-        };
+        const reply = try completedReply(result);
         serving.await(std.testing.io);
         try std.testing.expectEqual(@as(?anyerror, null), server.failure);
         try std.testing.expectEqual(@as(u16, 200), reply.status);
         try std.testing.expectEqual(@as(usize, 1), Faults.attempts.load(.acquire));
-        // The fixture's own 3500 ms connect is not a clock contract. What this
-        // case holds is that an only address is never cut down to a share of the
-        // budget: `ConnectRace.cap` splits what remains among the addresses not
-        // yet started, so one more address behind this one would have left it
-        // this fixture's share of 6 s / 2 = 3 s, above the two-second floor.
-        // Outliving that share, with the completed 200 and the single attempt,
-        // is the proof. Demanding the fixture's exact delay instead compares the
-        // kernel timer that ends the sleep against the QPC the clock reads, with
-        // no margin.
-        try std.testing.expect(elapsed >= 3000);
+        // What this case holds is that an only address is never cut down to
+        // a share of the budget: `ConnectRace.cap` splits what remains among
+        // the addresses not yet started, so one more address behind this one
+        // would have left it this fixture's share of 6 s / 2 = 3 s, above the
+        // two-second floor. Outliving that share, with the completed 200 and
+        // the single attempt, is the proof. On the frozen clock the connect
+        // took exactly the 3.5 s it moved it on.
+        try std.testing.expectEqual(@as(i64, 3500), elapsed);
     }
 }
 
 test "HTTP slow TLS rejection on the only address stays a TLS failure" {
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var vtable: Io.VTable = undefined;
+    const io = faultIo(&threaded, &vtable, .direct);
+    // The peer's 3.5 s before it refuses moves a frozen clock on: the 6 s
+    // deadline cannot pass first because the machine stalled, which ended
+    // the call as DeadlineExceeded instead of the TLS failure.
+    Faults.freeze();
     var engine: http.Engine = undefined;
-    engine.init(std.testing.allocator, std.testing.io);
+    engine.init(std.testing.allocator, io);
     defer engine.deinit();
     const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try address.listen(std.testing.io, .{});
@@ -442,11 +600,11 @@ test "HTTP slow TLS rejection on the only address stays a TLS failure" {
     const started: Io.Clock.Timestamp = .now(engine.io, .awake);
     const result = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = .fromNow(engine.io, .{ .raw = .fromSeconds(6), .clock = .awake }) } }, fetch, .{ url, "body", &output });
     const elapsed = started.untilNow(engine.io).raw.toMilliseconds();
-    try std.testing.expectError(error.TlsFailed, result.outcome.completed);
+    try std.testing.expectError(error.TlsFailed, completedReply(result));
     serving.await(std.testing.io);
     try std.testing.expectEqual(@as(?anyerror, null), server.failure);
     try std.testing.expectEqual(contract.Send.not_sent, result.send);
-    try std.testing.expect(elapsed >= 3500);
+    try std.testing.expectEqual(@as(i64, 3500), elapsed);
 }
 
 test "HTTP established TCP with a stalled TLS handshake reports tls and not_sent" {
@@ -516,6 +674,9 @@ test "HTTP starts later addresses 250 ms apart and caps only attempts with addre
     var vtable: Io.VTable = undefined;
     // Two stalled addresses, then a reachable one.
     const io = faultIo(&threaded, &vtable, .two_stalled);
+    // Starts, caps and pacing are read on a frozen clock the driver below
+    // moves: a runner stalled for seconds no longer reaches the 6 s deadline.
+    Faults.freeze();
     var engine: http.Engine = undefined;
     engine.init(std.testing.allocator, io);
     engine.lookup = Faults.lookup;
@@ -535,8 +696,14 @@ test "HTTP starts later addresses 250 ms apart and caps only attempts with addre
     // as for any other.
     const called: Io.Clock.Timestamp = .now(io, .awake);
     // 6 s over three addresses: the first attempt is capped at max(2 s, 6 s / 3).
+    // The driver lets the second lane's pacing end at 250 ms, then, with both
+    // attempts stalled, the first one's cap at 2 s.
+    var driver: Driver = .{ .steps = &.{ .{ .sleeper_ms = 250, .to_ms = 250 }, .{ .attempts = 2, .to_ms = 2000 } } };
+    var driving = try std.testing.io.concurrent(Driver.run, .{&driver});
+    defer driving.cancel(std.testing.io) catch {};
     const result = engine.run(.{ .consumer = .metask, .isolation = .public, .budget = .{ .deadline = called.addDuration(.{ .raw = .fromSeconds(6), .clock = .awake }) } }, fetch, .{ url, "body", &output });
-    try std.testing.expectEqual(@as(u16, 200), (try result.outcome.completed).status);
+    try std.testing.expectEqual(@as(u16, 200), (try completedReply(result)).status);
+    try std.testing.expectEqual(driver.steps.len, driver.done.load(.acquire));
     serving.await(std.testing.io);
     try std.testing.expectEqual(@as(?anyerror, null), server.failure);
     try std.testing.expectEqual(@as(usize, 3), Faults.attempts.load(.acquire));
