@@ -159,6 +159,20 @@ function renderIdentity(callbacks, accountView = account, locale = "en-US") {
   return render(identityElement(callbacks, accountView, locale));
 }
 
+/** The update marker above the account entry, whatever its name says. */
+function updateMarkerButton() {
+  return document.querySelector(".account-update-trigger");
+}
+
+/** The marker's icons, by the glyph class Lucide puts on each. */
+function markerIcons(marker) {
+  return [...marker.querySelectorAll("svg")].map((svg) =>
+    ["download", "refresh-cw"].find((glyph) =>
+      svg.classList.contains(`lucide-${glyph}`),
+    ),
+  );
+}
+
 function assertFocused(target) {
   const active = document.activeElement;
   // A pending focus change must not make assert format entire React DOM trees.
@@ -701,7 +715,7 @@ test("the menu offers settings and feedback while the updater is not configured"
       feedbackRequests += 1;
     },
   });
-  assert.equal(screen.queryByRole("button", { name: "View the update" }), null);
+  assert.equal(updateMarkerButton(), null);
   await user.click(
     screen.getByRole("button", { name: "Account and application menu" }),
   );
@@ -830,10 +844,12 @@ test("the marker follows the SDK state: a new version, its download and a ready 
   const accountTrigger = screen.getByRole("button", {
     name: "Account and application menu",
   });
-  const marker = screen.getByRole("button", { name: "View the update" });
+  // An icon only: the state is the button's name and tooltip.
+  const marker = screen.getByRole("button", { name: "New version v9.0.0" });
   assert.equal(marker.parentElement, accountTrigger.parentElement);
   assert.equal(marker.parentElement.firstElementChild, marker);
-  assert.equal(marker.textContent, "New version");
+  assert.equal(marker.textContent, "");
+  assert.deepEqual(markerIcons(marker), ["download"]);
   await user.click(marker);
   const dialog = await screen.findByRole("dialog", { name: "MetaWork" });
   assert.match(dialog.textContent, /New version v9\.0\.0 is available/u);
@@ -861,7 +877,9 @@ test("the marker follows the SDK state: a new version, its download and a ready 
       },
     }),
   );
-  assert.equal(marker.textContent, "New version");
+  // A download in progress keeps the new-version marker.
+  assert.equal(marker.getAttribute("aria-label"), "New version v9.0.0");
+  assert.deepEqual(markerIcons(marker), ["download"]);
   assert.match(dialog.textContent, /Downloading v9\.0\.040%/u);
   assert.equal(
     within(dialog).getByRole("progressbar").getAttribute("aria-valuenow"),
@@ -875,7 +893,12 @@ test("the marker follows the SDK state: a new version, its download and a ready 
     }),
   );
   // The open dialog hides the rest of the page from the accessibility tree.
-  assert.equal(marker.textContent, "Restart to update");
+  assert.equal(
+    marker.getAttribute("aria-label"),
+    "Restart to update to v9.0.0",
+  );
+  assert.equal(marker.textContent, "");
+  assert.deepEqual(markerIcons(marker), ["refresh-cw"]);
   assert.match(dialog.textContent, /v9\.0\.0 is ready to install/u);
   assert.match(dialog.textContent, /the next time you open it/u);
   await user.click(
@@ -884,17 +907,17 @@ test("the marker follows the SDK state: a new version, its download and a ready 
   assert.deepEqual(updates.acted, ["download", "cancel", "restart"]);
   await user.keyboard("{Escape}");
   await waitFor(() => assert.equal(screen.queryByRole("dialog"), null));
+  assert.equal(
+    screen.getByRole("button", { name: "Restart to update to v9.0.0" }),
+    marker,
+  );
   for (const text of [upToDate, release("error", "error network\n")]) {
     rendered.rerender(
       identityElement({
         updates: { ...updates, status: decodeUpdateStatus(text) },
       }),
     );
-    assert.equal(
-      screen.queryByRole("button", { name: "View the update" }),
-      null,
-      text,
-    );
+    assert.equal(updateMarkerButton(), null, text);
   }
 });
 
@@ -902,7 +925,7 @@ test("a protected macOS install asks before downloading and says what a restart 
   const user = userEvent.setup({ document: dom.window.document });
   const updates = updatesWith(release("available", "authorization required\n"));
   const rendered = renderIdentity({ updates });
-  await user.click(screen.getByRole("button", { name: "View the update" }));
+  await user.click(screen.getByRole("button", { name: "New version v9.0.0" }));
   const dialog = await screen.findByRole("dialog", { name: "MetaWork" });
   assert.match(
     dialog.textContent,
@@ -954,7 +977,9 @@ test("a restart while tasks are running asks first", async () => {
   );
   const updates = updatesWith(release("ready"));
   renderIdentity({ updates }, account, "zh-CN");
-  await user.click(screen.getByRole("button", { name: "查看版本更新" }));
+  const marker = screen.getByRole("button", { name: "重启以更新到 v9.0.0" });
+  assert.deepEqual(markerIcons(marker), ["refresh-cw"]);
+  await user.click(marker);
   const dialog = await screen.findByRole("dialog", { name: "MetaWork" });
   await user.click(within(dialog).getByRole("button", { name: "重启以更新" }));
   const confirm = await screen.findByRole("alertdialog", {
@@ -1083,42 +1108,28 @@ test("an install that cannot update itself explains why, and a refused action sa
   renderIdentity({
     updates: updatesWith(release("ready"), { refused: "restart" }),
   });
-  await user.click(screen.getByRole("button", { name: "View the update" }));
+  await user.click(
+    screen.getByRole("button", { name: "Restart to update to v9.0.0" }),
+  );
   assert.equal(
     (await screen.findByRole("alert")).textContent,
     "Couldn't restart to finish the update. Try again later.",
   );
 });
 
-test("the launch after an update says so until About is opened", async () => {
+test("the launch after an update shows no marker; the menu names the version", async () => {
   const user = userEvent.setup({ document: dom.window.document });
-  const opened = [];
   renderIdentity({
     updates: updatesWith(`${upToDate}last updated 0.1.0 ${productVersion}\n`),
-    onOpenWebsite: () => opened.push("website"),
   });
-  const marker = screen.getByRole("button", { name: "View the update" });
-  assert.equal(marker.textContent, `Updated to v${productVersion}`);
-  await user.click(marker);
-  const dialog = await screen.findByRole("dialog", { name: "MetaWork" });
-  assert.equal(
-    within(dialog).getByRole("status").textContent,
-    "You're up to date",
+  assert.equal(updateMarkerButton(), null);
+  await user.click(
+    screen.getByRole("button", { name: "Account and application menu" }),
   );
-  // About is not where a check was just made: it still offers one.
-  assert.deepEqual(
-    within(dialog)
-      .getAllByRole("button")
-      .map((button) => button.textContent),
-    ["", "Check for updates"],
-  );
-  assert.deepEqual(opened, []);
-  await user.keyboard("{Escape}");
-  await waitFor(() =>
-    assert.equal(
-      screen.queryByRole("button", { name: "View the update" }),
-      null,
-    ),
+  assert.ok(
+    await screen.findByRole("menuitem", {
+      name: `Check for updates v${productVersion}`,
+    }),
   );
 });
 

@@ -1716,8 +1716,18 @@ test("Account identity and its menu stay compact without shrinking the hit targe
   );
   assert.match(
     stylesheet,
-    /\.account-identity-trigger,\s*\.account-update-trigger\s*\{[^}]*min-width: 44px;[^}]*min-height: 44px;/s,
+    /\.account-identity-trigger\s*\{[^}]*min-width: 44px;[^}]*min-height: 44px;/s,
   );
+  // The update marker is a 44 × 44 icon button, styled by one rule, with
+  // no text to overflow it.
+  const updateMarkerRules = stylesheet.match(
+    /^\.account-update-trigger\s*\{[^}]*\}/gm,
+  );
+  assert.equal(updateMarkerRules?.length, 1);
+  assert.match(updateMarkerRules[0], /^\s*width: 44px;/m);
+  assert.match(updateMarkerRules[0], /^\s*height: 44px;/m);
+  assert.match(updateMarkerRules[0], /flex-shrink: 0;/);
+  assert.doesNotMatch(stylesheet, /\.account-update-trigger\s*>\s*span/);
   assert.match(
     stylesheet,
     /\.account-menu\s*\{[^}]*width: min\(224px, calc\(100vw - 24px\)\);/s,
