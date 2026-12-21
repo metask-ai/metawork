@@ -1948,7 +1948,7 @@ pub fn run(init: std.process.Init) !void {
             .finish_fn = finishRunBreadcrumb,
         },
         .close_threads = .{
-            .context = app,
+            .context = &app,
             .start_fn = App.startCloseThread,
             .defer_fn = App.deferCloseThread,
         },
