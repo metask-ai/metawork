@@ -35,6 +35,7 @@ const app_paths = @import("app/paths.zig");
 const sensitive_places = @import("app/sensitive_places.zig");
 const office_skill_root = @import("app/office_skill_root.zig");
 const app_platform = @import("app/platform.zig");
+const web_site = @import("app/web_site.zig");
 const attachment_images = @import("app/attachment_images.zig");
 const instance = @import("metawork_app_instance");
 const instance_lease = @import("app/instance_lease.zig");
@@ -533,6 +534,7 @@ const App = struct {
         control_storage.setFileDeliveryPreparation(.{ .context = self, .prepare_fn = prepareFileDelivery, .validate_path_fn = output_file.validatePath });
         control_storage.setFileEffects(self.platform.fileEffects());
         control_storage.setFileSave(self.platform.fileSave());
+        if (self.platform.web_sites) |sites| control_storage.setWorkspaceRevocation(.{ .context = sites, .revoke_fn = web_site.Sites.revokeWorkspaceContext });
         models_management.setProbeNotifier(.{
             .context = &self.platform,
             .notify_fn = app_platform.Adapter.notifyRequired,
@@ -987,6 +989,9 @@ const App = struct {
             coordinator.drain();
         };
         if (self.control) |control| control.shutdownExecutor();
+        // Every file action has ended above. What is still served from the
+        // Workspaces stops before the platform's services are released.
+        if (self.platform.web_sites) |sites| sites.shutdown();
         // Required-wake producers are joined above. Release the relay and
         // platform references even if Agent shutdown reports an error.
         defer self.platform.stop(native_runtime);
@@ -1854,6 +1859,17 @@ pub fn run(init: std.process.Init) !void {
     };
     defer settings_state.deinit();
     app.settings = &settings_state;
+    // HTML outputs in a folder of their Workspace open as local web sites.
+    // Nothing is read or bound until the first one opens.
+    var web_sites_state: web_site.Sites = undefined;
+    web_sites_state.init(std.heap.c_allocator, .{
+        .files = fs_engine_state.files(@intFromEnum(fs_clients.Client.web_sites)),
+        .data_root = paths_state.dataDir(),
+        .ports = web_site.portsFor(app_identity.artifact_kind),
+        .log_sink = log_sink,
+    });
+    defer web_sites_state.deinit();
+    app.platform.web_sites = &web_sites_state;
     app.drafts_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.drafts));
     app.drafts_data_root = paths_state.dataDir();
     app.memory_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.memory));
@@ -2439,6 +2455,9 @@ test {
     std.testing.refAllDecls(models_automation_vault);
     std.testing.refAllDecls(models_coordinator);
     std.testing.refAllDecls(attachment_images);
+    _ = web_site;
+    _ = @import("app/web_site_request.zig");
+    _ = @import("app/web_site_registry.zig");
 }
 
 test "automation Models vault is bounded, overwrites securely, and deletes idempotently" {
