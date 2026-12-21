@@ -201,11 +201,9 @@ export function FilePreviewView({
 
       <div className="task-panel-resource-body">
         {status === "loading" ? (
+          // Loading shows nothing: only screen readers hear it.
           <div className="task-panel-resource-state">
-            <span>
-              <Icon name="loading" />
-              {t("file_preview.loading")}
-            </span>
+            <span className="sr-only">{t("file_preview.loading")}</span>
           </div>
         ) : ready && state.preview ? (
           <>

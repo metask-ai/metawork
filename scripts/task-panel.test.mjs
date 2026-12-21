@@ -14846,14 +14846,23 @@ test("a panel thumbnail loads only its reference and opens the existing preview"
     [imageTarget("host-image-1")],
   );
   assert.equal(calls[0][1].priority, "prefetch");
-  assert.match(view.container.textContent, /Loading preview/);
+  // Decoding shows no text: only screen readers hear it.
+  const decoding = () => {
+    assert.ok(
+      !view.container.querySelector(".file-preview-image-feedback"),
+      "the thumbnail shows text while it decodes",
+    );
+    return view.container.querySelector(".file-preview-decoded .sr-only")
+      ?.textContent;
+  };
+  assert.equal(decoding(), "Loading preview…");
   let finishDecode;
   view.container.querySelector("img").decode = () =>
     new Promise((resolve) => {
       finishDecode = resolve;
     });
   await act(async () => fireEvent.load(view.container.querySelector("img")));
-  assert.match(view.container.textContent, /Loading preview/);
+  assert.equal(decoding(), "Loading preview…");
   await act(async () => finishDecode());
   assert.equal(view.container.textContent, "");
   assert.match(

@@ -2874,23 +2874,21 @@ test("the viewer shows no loading text while it reads and decodes the original, 
     "a visible state message shows while the original is read",
   );
 
-  // While it decodes, the stylesheet hides the image's own loading text in
-  // the viewer and leaves it to screen readers.
+  // While it decodes, the image's own loading text is for screen readers too.
   await act(async () => reads[0]({ state: "ready", image }));
   assert.ok(
     !reading.isConnected,
     "the reading status stays after the original arrived",
   );
-  const decoding =
-    '.media-lightbox-image .file-preview-decoded[data-ready="false"] > .file-preview-image-feedback';
-  assert.equal(dialog.querySelector(decoding)?.textContent, loading);
-  const stylesheet = readFileSync(
-    new URL("../frontend/src/index.css", import.meta.url),
-    "utf8",
+  const decoding = dialog.querySelector(
+    '.media-lightbox-image .file-preview-decoded[data-ready="false"]',
   );
-  assert.match(
-    stylesheet,
-    /\.media-lightbox-image\s+\.file-preview-decoded\[data-ready="false"\]\s*>\s*\.file-preview-image-feedback\s*\{[^}]*position: absolute;[^}]*min-height: 0;[^}]*clip-path: inset\(50%\);/su,
+  assert.ok(decoding, "the original is not decoding");
+  assert.equal(decoding.getAttribute("aria-busy"), "true");
+  assert.equal(decoding.querySelector(".sr-only")?.textContent, loading);
+  assert.ok(
+    !dialog.querySelector(".file-preview-image-feedback"),
+    "loading text shows while the original decodes",
   );
   const img = within(dialog).getByRole("img", { name: "shot.png" });
   await waitFor(() => assert.equal(img.getAttribute("src"), image.src));
