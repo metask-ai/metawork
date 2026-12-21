@@ -698,13 +698,17 @@ pub fn build(b: *std.Build) void {
         if (spec.root_module == existingImport(test_modules.app, "metawork_http_transport"))
             b.step("test-http-transport", "Run shared HTTP execution and resource tests").dependOn(&b.addRunArtifact(tests).step);
     }
+    // Both measurements are tests and build over the test modules: the normal
+    // graph compiles them in its own Debug, and each measurement runs in the
+    // mode its `-Doptimize` names (docs/validation.md). Over the executable's
+    // modules a build without the flag made the graph compile them ReleaseFast.
     const projection_performance_module = b.createModule(.{
         .root_source_file = b.path("tests/product/projection_performance_test.zig"),
-        .target = modules.product_control.resolved_target.?,
-        .optimize = modules.product_control.optimize.?,
+        .target = test_modules.product_control.resolved_target.?,
+        .optimize = test_modules.product_control.optimize.?,
     });
-    projection_performance_module.addImport("metawork_product_control", modules.product_control);
-    projection_performance_module.addImport("metawork_bridge", modules.bridge);
+    projection_performance_module.addImport("metawork_product_control", test_modules.product_control);
+    projection_performance_module.addImport("metawork_bridge", test_modules.bridge);
     projection_performance_module.link_libc = bundle.link_libc;
     const projection_performance_tests = b.addTest(.{
         .root_module = projection_performance_module,
@@ -716,12 +720,12 @@ pub fn build(b: *std.Build) void {
     b.step("test-projection-performance", "Measure legal maximum scoped Product presentation budgets").dependOn(&b.addRunArtifact(projection_performance_tests).step);
     const skill_import_measurement_module = b.createModule(.{
         .root_source_file = b.path("tests/product/skill_import_performance_test.zig"),
-        .target = modules.product_control.resolved_target.?,
-        .optimize = modules.product_control.optimize.?,
+        .target = test_modules.product_control.resolved_target.?,
+        .optimize = test_modules.product_control.optimize.?,
     });
-    skill_import_measurement_module.addImport("metawork_product_control", modules.product_control);
-    skill_import_measurement_module.addImport("product_skill_management", modules.product_skill_management);
-    skill_import_measurement_module.addImport("product_skill_package", modules.product_skill_package);
+    skill_import_measurement_module.addImport("metawork_product_control", test_modules.product_control);
+    skill_import_measurement_module.addImport("product_skill_management", test_modules.product_skill_management);
+    skill_import_measurement_module.addImport("product_skill_package", test_modules.product_skill_package);
     skill_import_measurement_module.link_libc = bundle.link_libc;
     const skill_import_measurement_tests = b.addTest(.{ .root_module = skill_import_measurement_module, .filters = &.{"Skill file lifecycle isolated measurements"} });
     artifacts.tests.step.dependOn(&skill_import_measurement_tests.step);
@@ -774,10 +778,10 @@ pub fn build(b: *std.Build) void {
     const control_view_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/product/control_view_test.zig"),
-            .target = modules.product_control.resolved_target.?,
-            .optimize = modules.product_control.optimize.?,
+            .target = test_modules.product_control.resolved_target.?,
+            .optimize = test_modules.product_control.optimize.?,
             .link_libc = bundle.link_libc,
-            .imports = &.{.{ .name = "metawork_product_control", .module = modules.product_control }},
+            .imports = &.{.{ .name = "metawork_product_control", .module = test_modules.product_control }},
         }),
     });
     const run_control_view_tests = b.addRunArtifact(control_view_tests);
@@ -871,53 +875,30 @@ pub fn build(b: *std.Build) void {
         .dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.app, .filters = &.{ "Application canonical paths test roots", "canonical user home", "product and automation data roots" } })).step);
     b.step("test-permission-review", "Run the independent permission reviewer tests")
         .dependOn(&b.addRunArtifact(permission_review_tests).step);
-    const review_http_backend = b.createModule(.{ .root_source_file = b.path("src/app/completion_http_transport.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize });
-    review_http_backend.addImport("metawork_agent", modules.agent);
-    review_http_backend.addImport("metawork_http_transport", existingImport(modules.app, "metawork_http_transport"));
-    const completion_http_tests = b.addRunArtifact(b.addTest(.{ .root_module = review_http_backend }));
+    // The evaluation entries build into the executable, so its modules carry
+    // them in its mode; every test of them builds over the test modules
+    // instead, in the tests' mode like the rest of the graph.
+    const review_eval = createPermissionReviewModules(b, modules, bundle.link_libc);
+    const review_eval_tested = createPermissionReviewModules(b, test_modules, bundle.link_libc);
+    const completion_http_tests = b.addRunArtifact(b.addTest(.{ .root_module = review_eval_tested.backend }));
     b.step("test-completion-http-transport", "Run Completion HTTP registration and cancellation tests").dependOn(&completion_http_tests.step);
     artifacts.tests.step.dependOn(&completion_http_tests.step);
     const review_http_options = b.addOptions();
     review_http_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for review HTTP fixture"));
     review_http_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/permission_review_http.mjs"));
-    const review_http_cases = b.createModule(.{ .root_source_file = b.path("tests/permission_review_http.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize, .link_libc = bundle.link_libc });
-    review_http_cases.addImport("metawork_agent", modules.agent);
-    review_http_cases.addImport("permission_review", modules.product_permission_review);
-    review_http_cases.addImport("completion_http_backend", review_http_backend);
-    review_http_cases.addImport("metawork_http_transport", existingImport(modules.app, "metawork_http_transport"));
+    const review_http_cases = b.createModule(.{ .root_source_file = b.path("tests/permission_review_http.zig"), .target = test_modules.agent.resolved_target, .optimize = test_modules.agent.optimize, .link_libc = bundle.link_libc });
+    review_http_cases.addImport("metawork_agent", test_modules.agent);
+    review_http_cases.addImport("permission_review", test_modules.product_permission_review);
+    review_http_cases.addImport("completion_http_backend", review_eval_tested.backend);
+    review_http_cases.addImport("metawork_http_transport", existingImport(test_modules.app, "metawork_http_transport"));
+    review_http_cases.addImport("permission_review_network_trace", review_eval_tested.network_trace);
+    review_http_cases.addImport("permission_review_evaluation", review_eval_tested.evaluation);
     review_http_cases.addOptions("review_http_fixture_options", review_http_options);
     const review_http_run = b.addRunArtifact(b.addTest(.{ .root_module = review_http_cases }));
     b.step("test-permission-review-http", "Verify real HTTP permission review cancellation and response isolation").dependOn(&review_http_run.step);
     artifacts.tests.step.dependOn(&review_http_run.step);
-    const review_eval_module = b.createModule(.{
-        .root_source_file = b.path("tests/permission_review_eval.zig"),
-        .target = modules.agent.resolved_target,
-        .optimize = modules.agent.optimize,
-        .link_libc = bundle.link_libc,
-    });
-    review_eval_module.addImport("metawork_agent", modules.agent);
-    review_eval_module.addImport("permission_review", modules.product_permission_review);
-    const review_network_trace = b.createModule(.{ .root_source_file = b.path("tests/permission_review_network_trace.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize });
-    review_network_trace.addImport("metawork_agent", modules.agent);
-    review_network_trace.addImport("metawork_http_transport", existingImport(modules.app, "metawork_http_transport"));
-    review_eval_module.addImport("permission_review_network_trace", review_network_trace);
-    review_http_cases.addImport("permission_review_network_trace", review_network_trace);
-    review_http_cases.addImport("permission_review_evaluation", review_eval_module);
-    const review_eval_options: std.Build.Module.CreateOptions = .{
-        .root_source_file = b.path("tests/permission_review_eval_main.zig"),
-        .target = modules.agent.resolved_target,
-        .optimize = modules.agent.optimize,
-        .link_libc = bundle.link_libc,
-        .imports = &.{
-            .{ .name = "metawork_agent", .module = modules.agent },
-            .{ .name = "completion_http_backend", .module = review_http_backend },
-            .{ .name = "metawork_http_transport", .module = existingImport(modules.app, "metawork_http_transport") },
-            .{ .name = "permission_review_evaluation", .module = review_eval_module },
-            .{ .name = "permission_review_network_trace", .module = review_network_trace },
-        },
-    };
-    modules.app.addImport("permission_review_evaluation", review_eval_module);
-    modules.app.addImport("permission_review_network_trace", review_network_trace);
+    modules.app.addImport("permission_review_evaluation", review_eval.evaluation);
+    modules.app.addImport("permission_review_network_trace", review_eval.network_trace);
     const schema_probe = b.createModule(.{ .root_source_file = b.path("tests/permission_schema_probe.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize, .link_libc = bundle.link_libc });
     schema_probe.addImport("metawork_agent", modules.agent);
     schema_probe.addImport("permission_review", modules.product_permission_review);
@@ -925,7 +906,7 @@ pub fn build(b: *std.Build) void {
     b.step("test-permission-schema-probe", "Verify the Account-only format capability probe")
         .dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = schema_probe })).step);
     const review_eval_test_step = b.step("test-permission-review-evaluation", "Verify the live evaluation's safe observations and failure stop");
-    review_eval_test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = review_eval_module })).step);
+    review_eval_test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = review_eval_tested.evaluation })).step);
     const account_review_eval = b.option(bool, "permission-review-account-eval", "Build an opt-in Account-owned live permission evaluation instead of the desktop entry") orelse false;
     if (account_review_eval) {
         if (artifact != .development) @panic("Account evaluation requires the development credential owner; automation credentials remain isolated");
@@ -969,10 +950,16 @@ pub fn build(b: *std.Build) void {
         .optimize = modules.agent.optimize,
     });
     modules.app.addImport("memory_evaluation", memory_eval_module);
-    const memory_eval_control = createMemoryEvaluationControl(b, modules.product_control, memory_eval_module);
-    modules.app.addImport("memory_evaluation_control", memory_eval_control);
-    const memory_eval_tests = b.addRunArtifact(b.addTest(.{ .root_module = memory_eval_module }));
-    const memory_eval_control_tests = b.addRunArtifact(b.addTest(.{ .root_module = memory_eval_control }));
+    modules.app.addImport("memory_evaluation_control", createMemoryEvaluationControl(b, modules.product_control, memory_eval_module));
+    // Tested over the test modules, as addMcpInteropTests builds them too,
+    // not over the executable's that the evaluation entry builds into.
+    const memory_eval_tested = b.createModule(.{
+        .root_source_file = b.path("tests/memory_eval.zig"),
+        .target = test_modules.agent.resolved_target,
+        .optimize = test_modules.agent.optimize,
+    });
+    const memory_eval_tests = b.addRunArtifact(b.addTest(.{ .root_module = memory_eval_tested }));
+    const memory_eval_control_tests = b.addRunArtifact(b.addTest(.{ .root_module = createMemoryEvaluationControl(b, test_modules.product_control, memory_eval_tested) }));
     const memory_eval_step = b.step("test-memory-eval", "Verify the opt-in memory evaluation's plan, limits, judgement and lines");
     memory_eval_step.dependOn(&memory_eval_tests.step);
     memory_eval_step.dependOn(&memory_eval_control_tests.step);
@@ -989,18 +976,18 @@ pub fn build(b: *std.Build) void {
         b.step("memory-account-eval", "Install only the memory evaluation executable")
             .dependOn(&b.addInstallArtifact(artifacts.exe, .{}).step);
     }
-    const review_eval = b.addExecutable(.{ .name = "permission-review-eval", .root_module = b.createModule(review_eval_options) });
+    // The live evaluator keeps the executable's mode; its fail-fast regression
+    // is a test, so it builds the same entry over the test modules.
+    const review_eval_entry = b.addExecutable(.{ .name = "permission-review-eval", .root_module = createPermissionReviewEvaluationEntry(b, modules, review_eval, bundle.link_libc) });
     const review_eval_failure_check = b.addSystemCommand(&.{ b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for evaluation regression"), b.pathFromRoot("tests/permission_review_eval_failfast.mjs") });
-    var failfast_options = review_eval_options;
-    failfast_options.optimize = test_modules.agent.optimize;
-    const failfast_eval = b.addExecutable(.{ .name = "permission-review-eval-test", .root_module = b.createModule(failfast_options) });
+    const failfast_eval = b.addExecutable(.{ .name = "permission-review-eval-test", .root_module = createPermissionReviewEvaluationEntry(b, test_modules, review_eval_tested, bundle.link_libc) });
     review_eval_failure_check.addArtifactArg(failfast_eval);
     review_eval_test_step.dependOn(&review_eval_failure_check.step);
     artifacts.tests.step.dependOn(&review_eval_failure_check.step);
     b.step("check-permission-review-eval", "Compile the opt-in live-model permission evaluation")
-        .dependOn(&review_eval.step);
+        .dependOn(&review_eval_entry.step);
     b.step("eval-permission-review", "Run opt-in live-model permission evaluation (requires explicit test credentials)")
-        .dependOn(&b.addRunArtifact(review_eval).step);
+        .dependOn(&b.addRunArtifact(review_eval_entry).step);
     const task_permission_step = b.step("test-task-permission", "Run Task permission state, history and approval tests");
     for ([_]*std.Build.Module{
         test_modules.product_task_attachment,
@@ -2092,6 +2079,51 @@ fn createMemoryEvaluationControl(b: *std.Build, product_control: *std.Build.Modu
     module.addImport("metawork_product_control", product_control);
     module.addImport("memory_evaluation", evaluation);
     return module;
+}
+
+/// The permission review evaluation's own modules over one set of wired
+/// modules, in that set's target and mode.
+const PermissionReviewModules = struct {
+    backend: *std.Build.Module,
+    network_trace: *std.Build.Module,
+    evaluation: *std.Build.Module,
+};
+
+fn createPermissionReviewModules(b: *std.Build, modules: WiredModules, link_libc: bool) PermissionReviewModules {
+    const http_transport = existingImport(modules.app, "metawork_http_transport");
+    const backend = b.createModule(.{ .root_source_file = b.path("src/app/completion_http_transport.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize });
+    backend.addImport("metawork_agent", modules.agent);
+    backend.addImport("metawork_http_transport", http_transport);
+    const network_trace = b.createModule(.{ .root_source_file = b.path("tests/permission_review_network_trace.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize });
+    network_trace.addImport("metawork_agent", modules.agent);
+    network_trace.addImport("metawork_http_transport", http_transport);
+    const evaluation = b.createModule(.{
+        .root_source_file = b.path("tests/permission_review_eval.zig"),
+        .target = modules.agent.resolved_target,
+        .optimize = modules.agent.optimize,
+        .link_libc = link_libc,
+    });
+    evaluation.addImport("metawork_agent", modules.agent);
+    evaluation.addImport("permission_review", modules.product_permission_review);
+    evaluation.addImport("permission_review_network_trace", network_trace);
+    return .{ .backend = backend, .network_trace = network_trace, .evaluation = evaluation };
+}
+
+/// The standalone live permission evaluator's entry over one set of modules.
+fn createPermissionReviewEvaluationEntry(b: *std.Build, modules: WiredModules, review: PermissionReviewModules, link_libc: bool) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("tests/permission_review_eval_main.zig"),
+        .target = modules.agent.resolved_target,
+        .optimize = modules.agent.optimize,
+        .link_libc = link_libc,
+        .imports = &.{
+            .{ .name = "metawork_agent", .module = modules.agent },
+            .{ .name = "completion_http_backend", .module = review.backend },
+            .{ .name = "metawork_http_transport", .module = existingImport(modules.app, "metawork_http_transport") },
+            .{ .name = "permission_review_evaluation", .module = review.evaluation },
+            .{ .name = "permission_review_network_trace", .module = review.network_trace },
+        },
+    });
 }
 
 /// app.zon with the main window created hidden, for an evaluation entry
