@@ -84,9 +84,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # native-cache-limit-mib: the size on disk past which main clears
+          # the restored Native compilation cache. GitHub lists a saved entry
+          # at 1.1 GiB on Windows and 0.7 GiB on macOS, compressed; each limit
+          # is about twice the on-disk size those come from, so an entry is
+          # rebuilt from nothing once it has doubled.
           - name: Windows x64
             runner: windows-2022
             target: x86_64-windows-msvc
+            native-cache-limit-mib: 6144
           # One image behind the macos-26 release.yml and the packaging job
           # pin, deliberately, and not a drift to reconcile: the application's
           # declared macOS baseline is 13.0, no hosted image runs 13 any more,
@@ -97,6 +103,7 @@ jobs:
           - name: macOS arm64
             runner: macos-15
             target: aarch64-macos
+            native-cache-limit-mib: 4096
 
     steps:
       - *checkout
@@ -190,7 +197,29 @@ jobs:
             .zig-cache/global/h
             .zig-cache/global/o
             .zig-cache/global/z
-          key: zig-native-${{ matrix.runner }}-${{ matrix.target }}-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig.zon', 'package-lock.json') }}
+          # Main saves one entry per commit and every run restores the newest
+          # for the same dependencies, so the cache follows main instead of
+          # staying at the first build after a lock change. The restore key
+          # also matches the entries saved before the commit was in the key.
+          key: zig-native-${{ matrix.runner }}-${{ matrix.target }}-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig.zon', 'package-lock.json') }}-${{ github.sha }}
+          restore-keys: zig-native-${{ matrix.runner }}-${{ matrix.target }}-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig.zon', 'package-lock.json') }}
+
+      # Zig never deletes from its cache, and main saves what it restored plus
+      # what it rebuilt, so each entry would grow by every commit's rebuilt
+      # binaries. As setup-zig's cache-size-limit does, main clears a restored
+      # cache over its limit and builds from nothing once, which saves a fresh
+      # entry. Pull requests only read the cache, so they keep what they get.
+      - name: Measure the restored Native compilation cache
+        id: native-cache-size
+        if: steps.native-cache.outcome == 'success'
+        shell: pwsh
+        env:
+          CACHE_PATHS: *native-cache-path
+          CLEAR_ABOVE_MIB: ${{ github.event_name == 'push' && matrix.native-cache-limit-mib || 0 }}
+          MATCHED: ${{ steps.native-cache.outputs.cache-matched-key }}
+        run: |
+          $mib = ./scripts/ci/native-cache-size.ps1 -ClearAboveMiB $env:CLEAR_ABOVE_MIB
+          "Restored $mib MiB from '$env:MATCHED'."
 
       - *cache-zig-packages
       - *prepare-zig-cache
@@ -204,6 +233,10 @@ jobs:
         id: native-tests
         run: npm run test:native
 
+      # cache-hit is 'true' only for an exact match of the key, which now
+      # names the commit: that happens only when a run of this commit is
+      # attempted again, and its entry is already saved. A restore through
+      # the restore key reports 'false', so every other main run saves.
       - name: Save Native compilation cache on main
         if: >-
           !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
@@ -213,6 +246,30 @@ jobs:
         with:
           path: *native-cache-path
           key: ${{ steps.native-cache.outputs.cache-primary-key }}
+
+      # What the cache restored and what the run left in it, for judging the
+      # cache by its effect on the test graph.
+      - name: Report the Native compilation cache
+        if: ${{ !cancelled() && steps.native-cache-size.outcome == 'success' }}
+        shell: pwsh
+        env:
+          CACHE_PATHS: *native-cache-path
+          LEG: ${{ matrix.name }}
+          MATCHED: ${{ steps.native-cache.outputs.cache-matched-key }}
+          RESTORED: ${{ steps.native-cache-size.outputs.mib }}
+          CLEARED: ${{ steps.native-cache-size.outputs.cleared }}
+          LIMIT: ${{ matrix.native-cache-limit-mib }}
+        run: |
+          $after = ./scripts/ci/native-cache-size.ps1
+          $from = if ($env:MATCHED) { $env:MATCHED } else { 'no entry' }
+          $note = if ($env:CLEARED -eq 'true') { ', over the limit, so cleared and built from nothing' } else { '' }
+          @(
+            "### Native compilation cache ($env:LEG)"
+            ''
+            "- Restored: $env:RESTORED MiB from $from$note"
+            "- After the run: $after MiB"
+            "- Main clears a restored cache over $env:LIMIT MiB"
+          ) -join "`n" >> $env:GITHUB_STEP_SUMMARY
 
   packaging:
     needs: pr-check-plan
