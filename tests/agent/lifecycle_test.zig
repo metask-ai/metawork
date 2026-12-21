@@ -5016,6 +5016,8 @@ test "UI request validates identity and close wakes a suspended callback" {
         lifecycle.TerminationSignal{ .interrupted = .session_close },
         closing_terminal.termination_signal.?,
     );
+    // The close cut the wait short: cancelled, not "nobody could be asked".
+    try expectUiCallbacks(.{ .answered = 1, .cancelled = 1 });
 
     fake_core.setNextPlan(.ui_wait);
     const cancelled = try openSession(runtime);
@@ -5029,7 +5031,50 @@ test "UI request validates identity and close wakes a suspended callback" {
         lifecycle.TerminationSignal{ .interrupted = .user_cancel },
         cancelled_terminal.termination_signal.?,
     );
+    try std.testing.expect(cancelled_terminal.failure == null);
+    // So did the stop.
+    try expectUiCallbacks(.{ .answered = 1, .cancelled = 2 });
     try closeSession(cancelled, .session_close);
+}
+
+test "Runtime shutdown ends a suspended UI callback as cancelled" {
+    fake_core.reset();
+    fake_core.setNextPlan(.ui_wait);
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    const session = try openSession(runtime);
+    const run_id = try submitSession(session, "shut down while UI waits");
+    try session.waitForState(.waiting_ui);
+    try shutdownTestComposition(runtime);
+    var terminal = takeTestTerminal(session, run_id);
+    defer terminal.deinit();
+    try std.testing.expectEqual(
+        lifecycle.TerminationSignal{ .interrupted = .app_shutdown },
+        terminal.termination_signal.?,
+    );
+    try expectUiCallbacks(.{ .cancelled = 1 });
+}
+
+/// How the UI callbacks of the fake Core's Runs have returned so far.
+fn expectUiCallbacks(expected: struct {
+    answered: usize = 0,
+    unavailable: usize = 0,
+    cancelled: usize = 0,
+    fatal: usize = 0,
+}) !void {
+    fake_core.lock();
+    const answered = fake_core.ui_answered_callbacks;
+    const unavailable = fake_core.ui_unavailable_callbacks;
+    const cancelled = fake_core.ui_cancelled_callbacks;
+    const fatal = fake_core.ui_fatal_callbacks;
+    fake_core.unlock();
+    try std.testing.expectEqual(expected.answered, answered);
+    try std.testing.expectEqual(expected.unavailable, unavailable);
+    try std.testing.expectEqual(expected.cancelled, cancelled);
+    try std.testing.expectEqual(expected.fatal, fatal);
 }
 
 test "Product UI identity collision fails and poisons the active Run" {
@@ -5056,6 +5101,9 @@ test "Product UI identity collision fails and poisons the active Run" {
         @as(?lifecycle.TerminalFailure, .dependency_contract),
         terminal.failure,
     );
+    // The termination it requests does not make the wait a cancelled one:
+    // a broken identity is fatal.
+    try expectUiCallbacks(.{ .fatal = 1 });
     try std.testing.expectEqual(
         lifecycle.SessionDisposition.poisoned,
         terminal.session_disposition_at_completion,
@@ -5142,13 +5190,11 @@ test "an unanswered release ends the wait as unavailable, encodes nothing and le
     try std.testing.expect(session.pendingUiRequest() == null);
 
     fake_core.lock();
-    const answered_callbacks = fake_core.ui_answered_callbacks;
-    const unavailable_callbacks = fake_core.ui_unavailable_callbacks;
     const decoded_answers = fake_core.decoded_permission_answers;
     fake_core.unlock();
-    try std.testing.expectEqual(@as(usize, 0), answered_callbacks);
-    try std.testing.expectEqual(@as(usize, 1), unavailable_callbacks);
     try std.testing.expectEqual(@as(usize, 0), decoded_answers);
+    // Product judged that nobody would answer: unavailable, not cancelled.
+    try expectUiCallbacks(.{ .unavailable = 1 });
     try closeSession(session, .session_close);
 }
 

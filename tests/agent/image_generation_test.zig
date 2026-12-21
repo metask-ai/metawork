@@ -917,12 +917,11 @@ test "GenerateImage accept_edits denial and an unanswered release have zero effe
         thread.join();
         if (work.result) |*result| result.deinit();
     }
+    var observed: UnansweredRequest = .{};
+    defer observed.deinit();
     var released = false;
     for (0..20_000) |_| {
-        while (h.runtime.takeEvent()) |value| {
-            var event = value;
-            event.deinit();
-        }
+        try observed.drain(h.runtime);
         if (work.done.load(.acquire)) break;
         if (!released) if (session.pendingUiRequest()) |request| {
             try session.releaseUiUnanswered(work.id, request);
@@ -931,6 +930,12 @@ test "GenerateImage accept_edits denial and an unanswered release have zero effe
         try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
     try std.testing.expect(released and work.done.load(.acquire));
+    try observed.drain(h.runtime);
+    try observed.expect(
+        .unavailable,
+        false,
+        "'GenerateImage' was denied without asking: this session has no way to ask for permission and wait for the answer. This is not the user's decision; the user never saw the request.",
+    );
     try std.testing.expectEqual(@as(?agent.TerminalFailure, null), work.result.?.failure);
     try std.testing.expect(work.result.?.termination_signal == null);
     try std.testing.expectEqual(@as(?agent.StopReason, .end_turn), work.result.?.stop_reason);
@@ -938,6 +943,95 @@ test "GenerateImage accept_edits denial and an unanswered release have zero effe
     try std.testing.expectEqual(@as(usize, 0), h.sink.attempts);
     try h.evidence(0, 0, "");
 }
+
+test "GenerateImage stopped while its approval waits is cancelled, not denied for want of anyone to ask" {
+    var h: Harness = undefined;
+    try h.init("success", .{});
+    defer h.deinit();
+    const session = try h.session(.accept_edits, true);
+    var work: Work = .{ .session = session, .id = try session.prepareRun(.{ .text = "Generate the fixture image." }) };
+    const thread = try std.Thread.spawn(.{}, Work.run, .{&work});
+    defer {
+        if (!work.done.load(.acquire)) _ = session.requestTermination(work.id, .{ .interrupted = .user_cancel }) catch {};
+        thread.join();
+        if (work.result) |*result| result.deinit();
+    }
+    var observed: UnansweredRequest = .{};
+    defer observed.deinit();
+    var stopped = false;
+    for (0..20_000) |_| {
+        try observed.drain(h.runtime);
+        if (work.done.load(.acquire)) break;
+        // The user stops the Run while the approval card is showing.
+        if (!stopped and session.pendingUiRequest() != null) {
+            try session.requestTermination(work.id, .{ .interrupted = .user_cancel });
+            stopped = true;
+        }
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(stopped and work.done.load(.acquire));
+    try observed.drain(h.runtime);
+    try observed.expect(
+        .user_cancelled,
+        true,
+        "'GenerateImage' did not run: an interrupt or a close cancelled its permission request before anyone answered. The user did not decline it; you may offer to ask again.",
+    );
+    const terminal = &work.result.?;
+    try std.testing.expectEqual(agent.TerminationSignal{ .interrupted = .user_cancel }, terminal.termination_signal.?);
+    try std.testing.expectEqual(@as(?agent.TerminalFailure, null), terminal.failure);
+    try std.testing.expectEqual(agent.SessionDisposition.reusable, terminal.session_disposition_at_completion);
+    try std.testing.expect(session.pendingUiRequest() == null);
+    try std.testing.expectEqual(@as(usize, 0), h.sink.attempts);
+    try h.evidence(0, 0, "");
+}
+
+/// What canonical Core said about a GenerateImage permission request that
+/// ended with nobody's answer: the tool's result and the callback outcome in
+/// its permission provenance.
+const UnansweredRequest = struct {
+    result: ?std.json.Parsed(Failure) = null,
+    outcome: ?agent.PermissionCallbackOutcome = null,
+    results: usize = 0,
+    outcomes: usize = 0,
+
+    const Failure = struct { @"error": struct { code: []const u8, detail: []const u8, recoverable: bool } };
+
+    fn drain(self: *UnansweredRequest, runtime: *agent.Runtime) !void {
+        while (runtime.takeEvent()) |value| {
+            var event = value;
+            defer event.deinit();
+            if (event.event.value != .known) continue;
+            switch (event.event.value.known) {
+                .tool_result => |result| if (std.mem.eql(u8, result.name, "GenerateImage")) {
+                    self.results += 1;
+                    try std.testing.expect(result.is_error);
+                    if (self.result == null) self.result = try std.json.parseFromSlice(Failure, std.testing.allocator, result.content, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+                },
+                .permission_provenance => |provenance| if (std.mem.eql(u8, provenance.tool.name, "GenerateImage")) {
+                    if (provenance.callback_outcome) |outcome| {
+                        self.outcomes += 1;
+                        self.outcome = outcome;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn expect(self: *const UnansweredRequest, outcome: agent.PermissionCallbackOutcome, recoverable: bool, detail: []const u8) !void {
+        try std.testing.expectEqual(@as(usize, 1), self.results);
+        try std.testing.expectEqual(@as(usize, 1), self.outcomes);
+        try std.testing.expectEqual(outcome, self.outcome.?);
+        const failure = self.result.?.value.@"error";
+        try std.testing.expectEqualStrings("permission_denied", failure.code);
+        try std.testing.expectEqual(recoverable, failure.recoverable);
+        try std.testing.expectEqualStrings(detail, failure.detail);
+    }
+
+    fn deinit(self: *UnansweredRequest) void {
+        if (self.result) |*parsed| parsed.deinit();
+    }
+};
 
 // Platform prerequisites only. These probes do not certify the future product
 // sink: B2 must use and verify these checks on its actual output path.
