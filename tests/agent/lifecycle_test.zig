@@ -1839,7 +1839,11 @@ fn expectSecondVideo(first: @FieldType(VideoGateway, "first_create"), statuses: 
     for (statuses) |status| {
         var invocation: ToolInvocation = .{ .tool = fake_core.video_tool.?, .identity = imageIdentity(session, id), .arguments = "{\"prompt\":\"a clip\"}" };
         invocation.execute();
-        try std.testing.expect(std.mem.startsWith(u8, try invocation.text(), status));
+        // A status alone is the whole result; a saved one says more.
+        if (std.mem.endsWith(u8, status, "}"))
+            try std.testing.expectEqualStrings(status, try invocation.text())
+        else
+            try std.testing.expect(std.mem.startsWith(u8, try invocation.text(), status));
         invocation.release();
     }
     try std.testing.expectEqual(creates, gateway.creates.load(.acquire));
@@ -1852,9 +1856,8 @@ test "GenerateVideo submits again after a saved video and after one that was not
     try expectSecondVideo(.not_sent, .{ "{\"status\":\"not_sent\"}", "{\"status\":\"saved\"" }, 2, 1);
 }
 
-test "GenerateVideo does not submit again after a job whose outcome is unknown" {
-    // The status still says capacity: a known follow-up, not changed here.
-    try expectSecondVideo(.lost, .{ "{\"status\":\"outcome_unknown\",\"reason\":\"timeout\"}", "{\"status\":\"capacity\"}" }, 1, 0);
+test "GenerateVideo does not submit again after a job whose outcome is unknown, and says why" {
+    try expectSecondVideo(.lost, .{ "{\"status\":\"outcome_unknown\",\"reason\":\"timeout\"}", "{\"status\":\"not_sent\",\"reason\":\"previous_outcome_unknown\"}" }, 1, 0);
 }
 
 test "GenerateVideo calls of one Session run side by side" {

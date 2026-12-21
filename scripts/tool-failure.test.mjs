@@ -134,6 +134,16 @@ test("a generation says the reason its result names, a plain failure without one
     ),
     "授权额度已用完",
   );
+  // A video the Host would not submit after one whose outcome is unknown.
+  const unsent = failed(
+    "GenerateVideo",
+    '{"status":"not_sent","reason":"previous_outcome_unknown"}',
+  );
+  assert.equal(row(unsent), "上一个视频结果未知，未重复提交");
+  assert.equal(
+    row(unsent, "en-US"),
+    "Not sent: the previous video's outcome is unknown",
+  );
 });
 
 test("other Host tools say a plain failure, stopped when cancelled, and nothing twice", () => {

@@ -235,6 +235,13 @@ test("a generation's failure reads as the reason its result names, and as a plai
     says({ status: "outcome_unknown", reason: "timeout" })[1],
     "生成超时",
   );
+  assert.deepEqual(
+    says({ status: "not_sent", reason: "previous_outcome_unknown" }),
+    [
+      "Not sent: the previous video's outcome is unknown",
+      "上一个视频结果未知，未重复提交",
+    ],
+  );
   // Before the Host names reasons, after a reason this version does not
   // know, and from a result that is not readable: a plain failure.
   for (const result of [

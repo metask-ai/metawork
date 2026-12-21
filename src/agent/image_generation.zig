@@ -74,6 +74,9 @@ pub const Reason = enum {
     /// The call ran out of time, or it is unknown what became of a request
     /// already sent. Never for a call the Run stopped.
     timeout,
+    /// GenerateVideo did not submit: an earlier call of the Run submitted a
+    /// job whose outcome is unknown, which may still be charged.
+    previous_outcome_unknown,
 };
 
 /// The gateway's error codes this codec acts on, from the error body

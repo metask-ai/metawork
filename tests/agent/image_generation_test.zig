@@ -3409,7 +3409,7 @@ fn expectVideoFailureAfterCreate(fault: PostCreateFault) !void {
         \\"kind":"video_tool_result","call":1,"status":"download_failed"
     ;
     const second =
-        \\"kind":"video_tool_result","call":2,"status":"capacity"
+        \\"kind":"video_tool_result","call":2,"status":"not_sent"
     ;
     try std.testing.expectEqual(@as(usize, 2), count(trace, "\"kind\":\"video_tool_result\""));
     try std.testing.expect(std.mem.indexOf(u8, trace, first) != null);
@@ -3461,7 +3461,8 @@ test "GenerateVideo canonical Core cannot submit a second request after an uncer
     const trace = try h.trace();
     defer std.testing.allocator.free(trace);
     try std.testing.expectEqual(@as(usize, 1), count(trace, "video_create"));
-    try std.testing.expectEqual(@as(usize, 1), count(trace, "capacity"));
+    try std.testing.expectEqual(@as(usize, 1), count(trace, "previous_outcome_unknown"));
+    try std.testing.expectEqual(@as(usize, 0), count(trace, "capacity"));
     try std.testing.expectEqual(@as(usize, 0), h.runtime.video_results_outstanding.load(.acquire));
 }
 

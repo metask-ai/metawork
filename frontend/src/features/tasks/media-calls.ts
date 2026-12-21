@@ -23,6 +23,7 @@ const knownReasons = [
   "quota_exhausted",
   "content_rejected",
   "timeout",
+  "previous_outcome_unknown",
 ] as const;
 type MediaFailureReason = (typeof knownReasons)[number];
 

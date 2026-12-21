@@ -3445,8 +3445,8 @@ pub const Session = struct {
     /// GenerateVideo calls run side by side: a video holds no more than its
     /// JSON buffer and streams to its file, and the gateway bounds an
     /// account's jobs. Once a call of the Run submitted a job whose video it
-    /// did not get, later calls fail with `capacity` rather than submit
-    /// another that may be charged again.
+    /// did not get, later calls are not sent rather than submit another that
+    /// may be charged again.
     fn performVideo(self: *Session, arguments: wire.BytesViewV1, download: *generate_video.DownloadEvidence, reason: *?image_generation.Reason) VideoGenerationOutcome {
         if (arguments.len > generate_video.max_arguments_bytes) return .{ .failed = .invalid_arguments };
         const bytes = sdk.borrowedBytes(arguments) catch return .{ .failed = .invalid_arguments };
@@ -3464,7 +3464,12 @@ pub const Session = struct {
             self.unlock();
             return .{ .failed = .unavailable };
         };
-        if (self.video_uncertain or self.generated >= contract.max_generated_outputs_per_run) {
+        if (self.video_uncertain) {
+            self.unlock();
+            reason.* = .previous_outcome_unknown;
+            return .{ .failed = .not_sent };
+        }
+        if (self.generated >= contract.max_generated_outputs_per_run) {
             self.unlock();
             return .{ .failed = .capacity };
         }

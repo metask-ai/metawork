@@ -203,7 +203,7 @@ UI callback 的 answered bytes 由官方 encoder 构造并按 SDK ownership 释�
 
 生图和生视频按创建 POST 的发送事实判断是否可能已收费。DNS、TCP 或 TLS 失败且尚未取得发送许可时，工具返回 `not_sent`。取得发送许可后丢失响应时，返回 `outcome_unknown`。执行进程通过媒体 RPC 接收相同的发送事实；RPC 已入队后失去回执也按结果未知处理。视频后续查询和下载沿用创建结果。`GenerateImage` 没有每 Run 的调用次数上限。两个生成工具在一个 Run 中合计至多保存 64 个文件（已保存的和仍可能保存的调用都计入，见 [Product 架构](product-architecture.md#43-workbench-历史存储)），超出时返回 `capacity`；这是快照与历史的边界，不是面向用户的数量限制。
 
-本地并发只按真实的资源约束限制，不设调用数量上限：Session 跟踪在途调用只为停止它们，不限制条数。`GenerateImage` 受进程级图片内存预算约束，预算不足时调用按到达顺序排队（跨 Session 先到先得，后到的即使放得下也不插队），不返回 `capacity`；等待不计入调用期限，期限从拿到内存后才开始；Stop、Session 关闭或 Runtime 关闭立即结束等待，调用返回 `cancelled`，不算发送。`GenerateVideo` 只占 64 KiB JSON 缓冲并流式写入文件，不设本地并发约束，同一 Session 的多个调用并行，账号级并发交给网关。`capacity` 只剩申请内存失败、每 Run 生成文件上限，以及下述视频护栏。
+本地并发只按真实的资源约束限制，不设调用数量上限：Session 跟踪在途调用只为停止它们，不限制条数。`GenerateImage` 受进程级图片内存预算约束，预算不足时调用按到达顺序排队（跨 Session 先到先得，后到的即使放得下也不插队），不返回 `capacity`；等待不计入调用期限，期限从拿到内存后才开始；Stop、Session 关闭或 Runtime 关闭立即结束等待，调用返回 `cancelled`，不算发送。`GenerateVideo` 只占 64 KiB JSON 缓冲并流式写入文件，不设本地并发约束，同一 Session 的多个调用并行，账号级并发交给网关。`capacity` 只剩申请内存失败和每 Run 生成文件上限。
 
 Metask 网关在授权的并发已满时，于转发给服务商之前返回 HTTP 429，错误体 `error.code` 为 `concurrency_limited`。这样的请求未生成也未计费：Agent 视为未发送，等待后重发同一请求（生图）或重新提交创建请求（生视频），直到成功、收到其他答复、Stop 或调用期限。等待从 1 秒起按 1、2、4、8 秒翻倍，之后每次 10 秒；Agent transport 不交出响应头，因此不读 `Retry-After`。其他 429、402、4xx、5xx 都不重发。
 
@@ -215,10 +215,11 @@ Metask 网关在授权的并发已满时，于转发给服务商之前返回 HTT
 | 402，`error.code` 为 `key_quota_exhausted` | `quota_exhausted` |
 | 400，`error.code` 为 `content_policy_violation`（Metask 数据面对服务商内容审核拒绝的统一答复） | `content_rejected` |
 | 调用期限用尽；或请求已发出、结果未知，且不是 Run 停止造成的 | `timeout` |
+| `GenerateVideo` 因下述护栏未提交（`status` 为 `not_sent`） | `previous_outcome_unknown` |
 
 调用期限内一直因 `concurrency_limited` 未能发出的生图返回 `{"status":"not_sent","reason":"timeout"}`。
 
-`GenerateVideo` 只接收 `prompt`。同一 Run 中某次调用已提交创建请求、却没有拿到视频也没有被明确拒绝（结果未知、下载或保存失败等）后，本 Run 的后续调用返回 `capacity`，不再提交，以免同一意图被重复扣费；前一次保存成功、被明确拒绝或明确未发出时，后续调用照常提交。Agent 通过冻结的 Metask target 提交 `model`、`input.prompt` 和 `parameters`，校验有界任务 ID，用同一 target 查询终态并从 `/content` 下载。查询遇到瞬时传输错误、HTTP 429 或 5xx 时在同一调用期限内退避重试，收到有效状态后恢复常规轮询间隔。永久错误、无效响应或任务 ID 不一致结束本地等待。每次请求读取当时有效的 Run 凭据副本。只接纳有界的 MP4 响应，使用 Application 的 Workspace 输出 effect 流式写入，提交后返回相对路径、MIME 与大小。保存成功后 Agent 按下述成果回执规则检查文件，并与成功工具结果精确匹配后交给 Product。提交后 Stop 或超时只结束本地等待和下载，远端结果未知时报告 `outcome_unknown`，禁止重发创建请求。已知生成后，重新下载不会新建任务，也不再计费：遇到 HTTP 409、429、5xx 或传输错误（DNS、连接、TLS、读写）时，从查询的初始间隔起翻倍退避，最多再下载 3 次（默认等待 5、10、20 秒）。这些等待可被 Stop 或关闭取消，也受同一调用期限约束。其他状态码、内容类型或文件头不符时不再下载。重试用尽或不再下载时报告 `download_failed`，本地写入或发布失败报告 `output_failed`，无法确认的清理单独报告。响应附带的媒体 URL 不参与请求目标选择。
+`GenerateVideo` 只接收 `prompt`。同一 Run 中某次调用已提交创建请求、却没有拿到视频也没有被明确拒绝（结果未知、下载或保存失败等）后，本 Run 的后续调用不再提交，返回 `{"status":"not_sent","reason":"previous_outcome_unknown"}`，以免同一意图被重复扣费；前一次保存成功、被明确拒绝或明确未发出时，后续调用照常提交。Agent 通过冻结的 Metask target 提交 `model`、`input.prompt` 和 `parameters`，校验有界任务 ID，用同一 target 查询终态并从 `/content` 下载。查询遇到瞬时传输错误、HTTP 429 或 5xx 时在同一调用期限内退避重试，收到有效状态后恢复常规轮询间隔。永久错误、无效响应或任务 ID 不一致结束本地等待。每次请求读取当时有效的 Run 凭据副本。只接纳有界的 MP4 响应，使用 Application 的 Workspace 输出 effect 流式写入，提交后返回相对路径、MIME 与大小。保存成功后 Agent 按下述成果回执规则检查文件，并与成功工具结果精确匹配后交给 Product。提交后 Stop 或超时只结束本地等待和下载，远端结果未知时报告 `outcome_unknown`，禁止重发创建请求。已知生成后，重新下载不会新建任务，也不再计费：遇到 HTTP 409、429、5xx 或传输错误（DNS、连接、TLS、读写）时，从查询的初始间隔起翻倍退避，最多再下载 3 次（默认等待 5、10、20 秒）。这些等待可被 Stop 或关闭取消，也受同一调用期限约束。其他状态码、内容类型或文件头不符时不再下载。重试用尽或不再下载时报告 `download_failed`，本地写入或发布失败报告 `output_failed`，无法确认的清理单独报告。响应附带的媒体 URL 不参与请求目标选择。
 
 图片 binding 可携带 Host 提供的独立凭据读取 capability，其 context 与 output 一样由 Host 持有到 Run quiescence。Agent 每次图片请求准备时复制到有界请求缓冲区，读取失败不使用初始 key；Agent 不查询 Account、Models 或 Product aggregate。授权、续期资格与旧副本退役由 [Product 架构](product-architecture.md)拥有。
 
