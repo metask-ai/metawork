@@ -51,7 +51,7 @@ npm run check
 npm test
 ```
 
-[CI](../.github/workflows/ci.yml) 在 PR 打开、重新打开、更新或从 Draft 转为 Ready 时，以及 `main` 收到新提交时，并行运行 Ubuntu 格式与 Renderer TypeScript 检查、Windows x64 和 macOS arm64 的 `npm run test:node`（含 Bridge 生成一致性）。推送到 `main` 还会自动在两平台运行 `npm run check:sdk`、`npm run test:native`（完整 Native 测试图）与无签名打包；PR 上这些作业按下段的差异判定运行。
+[CI](../.github/workflows/ci.yml) 在 PR 打开、重新打开、更新或从 Draft 转为 Ready 时，以及 `main` 收到新提交时，并行运行 Ubuntu 格式与 Renderer TypeScript 检查和 Windows x64 的 `npm run test:node`（含 Bridge 生成一致性）。推送到 `main` 还会自动在两平台运行 `npm run check:sdk`、`npm run test:native`（完整 Native 测试图）与无签名打包；PR 上这些作业按下段的差异判定运行。macOS arm64 的 `npm run test:node` 在 macOS 的 Native 作业里、Native 测试图之后运行，Native 失败时照样运行，这样一次运行只占一台 macOS 机器；因此只改无关文档的 PR 和 Draft PR 不跑 macOS 的 Node 测试。
 
 非 Draft PR 的自动检查比较合并候选与其目标分支父提交的完整差异。只要有一个改动文件不是无关文档，就在两平台运行 `npm run check:sdk` 与 `npm run test:native`，不按语言或目录挑选。无关文档只指没有任何构建步骤、测试或 guard 读取的文档：`docs/` 下的 Markdown（`docs/architecture.md` 除外）与根目录的 `README.md`、`CONTRIBUTING.md`；`AGENTS.md` 与链接到它的 `CLAUDE.md` 是 Workspace 的项目指令，Native 测试把仓库当作 Workspace，因此不算无关。清单与不列入的理由见 [`classify-ci-inputs.mjs`](../scripts/classify-ci-inputs.mjs)。依赖与产品身份、Zig 依赖声明、AgentCore 包解析和 CI 发布入口的改动以及直接打包输入还会触发无签名打包，Windows 安装与更新路径的改动另外触发对应验收。判定作业记录命中的文件，缺少合并候选或无法读取差异时明确失败。Draft PR 的重检查推迟到转为 Ready，再次更新时自动按新候选判断。
 
