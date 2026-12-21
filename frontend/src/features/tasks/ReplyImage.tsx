@@ -438,6 +438,11 @@ function ImageFigure({
   });
   const state =
     image || preview?.state === "ready" ? undefined : preview?.state;
+  const message = !enabled
+    ? "file_preview.state.error"
+    : preview?.reason
+      ? (`file_preview.state.${preview.reason}` as const)
+      : state && (`file_preview.state.${state}` as const);
   const content = image ? (
     <PreviewImageView
       image={image}
@@ -446,14 +451,17 @@ function ImageFigure({
       onFailure={onFailure}
     />
   ) : (
-    <span className="reply-image-placeholder" aria-live="polite">
-      {!enabled
-        ? t("file_preview.state.error")
-        : preview?.reason
-          ? t(`file_preview.state.${preview.reason}`)
-          : state
-            ? t(`file_preview.state.${state}`)
-            : t("file_preview.loading")}
+    // Loading keeps the box but shows no text: only screen readers hear it.
+    <span
+      className="reply-image-placeholder"
+      aria-live="polite"
+      aria-busy={!message || undefined}
+    >
+      {message ? (
+        t(message)
+      ) : (
+        <span className="sr-only">{t("file_preview.loading")}</span>
+      )}
     </span>
   );
   return (

@@ -11913,6 +11913,11 @@ button.reply-image-open {
   min-height: 0;
   height: 100%;
 }
+/* Loading shows no text. Before its size is known, a picture keeps an empty
+   box in the 3:2 of a pending picture at the placeholder's minimum height. */
+.reply-image-open:not([style]) .reply-image-placeholder[aria-busy="true"] {
+  width: 120px;
+}
 .reply-image-retry {
   min-height: 44px;
   padding: 8px;
@@ -11964,8 +11969,7 @@ button.reply-image-open {
   display: grid;
   width: 100%;
 }
-.file-preview-decoded > img,
-.file-preview-decoded > .file-preview-image-feedback {
+.file-preview-decoded > img {
   grid-area: 1 / 1;
 }
 .file-preview-decoded[data-ready="false"] > img {

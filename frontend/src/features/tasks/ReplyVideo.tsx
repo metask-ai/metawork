@@ -649,7 +649,11 @@ function VideoGallery({
                 : undefined
             }
           >
-            <p className="media-lightbox-state" role="status">
+            {/* Loading shows no text: only screen readers hear it. */}
+            <p
+              className={source.failed ? "media-lightbox-state" : "sr-only"}
+              role="status"
+            >
               {t(
                 source.failed ? "video_preview.failed" : "file_preview.loading",
               )}

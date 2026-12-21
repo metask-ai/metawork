@@ -14432,7 +14432,13 @@ for (const initiallyOpen of [false, true]) {
     ctx.mock.timers.enable({ apis: ["setTimeout"] });
     fireEvent.click(reply, { detail: 1 });
     const dialog = screen.getByRole("dialog", { name: "scene.png" });
-    assert.ok(within(dialog).getByText("Loading preview…"));
+    // The viewer stays dark while it reads; only screen readers hear it.
+    assert.ok(
+      within(dialog)
+        .getByText("Loading preview…")
+        .classList.contains("sr-only"),
+      "the viewer shows loading text while it reads the original",
+    );
     assert.equal(requests().length, 1);
     const original = requests()[0];
     assert.deepEqual(original.target, imageOutputTarget("scene"));
@@ -14840,14 +14846,23 @@ test("a panel thumbnail loads only its reference and opens the existing preview"
     [imageTarget("host-image-1")],
   );
   assert.equal(calls[0][1].priority, "prefetch");
-  assert.match(view.container.textContent, /Loading preview/);
+  // Decoding shows no text: only screen readers hear it.
+  const decoding = () => {
+    assert.ok(
+      !view.container.querySelector(".file-preview-image-feedback"),
+      "the thumbnail shows text while it decodes",
+    );
+    return view.container.querySelector(".file-preview-decoded .sr-only")
+      ?.textContent;
+  };
+  assert.equal(decoding(), "Loading preview…");
   let finishDecode;
   view.container.querySelector("img").decode = () =>
     new Promise((resolve) => {
       finishDecode = resolve;
     });
   await act(async () => fireEvent.load(view.container.querySelector("img")));
-  assert.match(view.container.textContent, /Loading preview/);
+  assert.equal(decoding(), "Loading preview…");
   await act(async () => finishDecode());
   assert.equal(view.container.textContent, "");
   assert.match(

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { JSDOM } from "jsdom";
@@ -55,8 +56,11 @@ const { FileCard } = await vite.ssrLoadModule(
 const { ReplyImage } = await vite.ssrLoadModule(
   "/src/features/tasks/ReplyImage.tsx",
 );
-const { ReplyVideo } = await vite.ssrLoadModule(
+const { ReplyVideo, ReplyVideoGroup } = await vite.ssrLoadModule(
   "/src/features/tasks/ReplyVideo.tsx",
+);
+const { PreviewImageView } = await vite.ssrLoadModule(
+  "/src/components/PreviewImageView.tsx",
 );
 const { RunFiles } = await vite.ssrLoadModule(
   "/src/features/tasks/RunFiles.tsx",
@@ -1637,6 +1641,184 @@ test("a video the system cannot play keeps its place and its menu", async () => 
     translate("en-US", "video_preview.failed"),
   );
   await closeMenu(await openMenu(group, "menu key"));
+});
+
+const loadingText = translate("en-US", "file_preview.loading");
+/** What a reader sees: the text outside elements only screen readers read. */
+function visibleText(element) {
+  if (element.closest(".sr-only")) return "";
+  const copy = element.cloneNode(true);
+  for (const hidden of copy.querySelectorAll(".sr-only")) hidden.remove();
+  return copy.textContent;
+}
+
+test("a reply picture keeps its box but shows no loading text, and still says why it cannot be shown", async () => {
+  const { handler } = handlerFixture();
+  let answer;
+  const mounted = render(
+    view(
+      handler,
+      createElement(ReplyImage, {
+        target: reference,
+        displayPath: "a.png",
+        enabled: true,
+        loadThumbnail: () =>
+          new Promise((resolve) => {
+            answer = resolve;
+          }),
+        describe: async () => assert.fail("its kind did not change"),
+        onOpen: () => {},
+      }),
+    ),
+  );
+  await waitFor(() => assert.ok(answer, "the picture was not asked for"));
+  const open = mounted.container.querySelector(".reply-image-open");
+  const box = mounted.container.querySelector(".reply-image-placeholder");
+  assert.ok(open && box, "the picture has no box while it loads");
+  // Its size is not known yet: the stylesheet keeps an empty box for it.
+  assert.ok(!open.hasAttribute("style"), "the picture has a size already");
+  assert.match(
+    readFileSync(new URL("../frontend/src/index.css", import.meta.url), "utf8"),
+    /\.reply-image-open:not\(\[style\]\)\s+\.reply-image-placeholder\[aria-busy="true"\]\s*\{[^}]*width: 120px;/su,
+  );
+  assert.equal(box.getAttribute("aria-busy"), "true");
+  assert.equal(box.getAttribute("aria-live"), "polite");
+  assert.equal(visibleText(box), "");
+  assert.equal(box.querySelector(".sr-only")?.textContent, loadingText);
+  await act(async () => answer({ state: "missing" }));
+  // The same live region says why, for everyone.
+  assert.ok(box.isConnected, "the picture lost its box");
+  assert.equal(
+    visibleText(box),
+    translate("en-US", "file_preview.state.missing"),
+  );
+  assert.ok(!box.hasAttribute("aria-busy"), "the picture is still busy");
+});
+
+test("an image shows no text while it decodes and says when it cannot be shown", async () => {
+  const { handler } = handlerFixture();
+  const image = {
+    id: "decoding",
+    src: "data:image/png;base64,AA==",
+    width: 120,
+    height: 80,
+    valid: () => true,
+    subscribe: () => () => {},
+    beginDecode: async () => () => {},
+  };
+  const mounted = render(
+    view(handler, createElement(PreviewImageView, { image, alt: "a.png" })),
+  );
+  const img = mounted.container.querySelector("img");
+  await waitFor(() => assert.equal(img.getAttribute("src"), image.src));
+  const decoding = mounted.container.querySelector(".file-preview-decoded");
+  assert.equal(decoding.getAttribute("aria-busy"), "true");
+  assert.equal(visibleText(decoding), "");
+  assert.equal(decoding.querySelector(".sr-only")?.textContent, loadingText);
+  await act(async () => fireEvent.error(img));
+  assert.equal(
+    visibleText(mounted.container),
+    translate("en-US", "file_preview.state.error"),
+  );
+});
+
+test("the panel shows nothing while a file loads and says why it cannot show it", () => {
+  const { handler } = handlerFixture();
+  const panelState = (phase, preview) =>
+    createElement(FilePreviewView, {
+      state: {
+        selected: {
+          id: reference.fileReferenceId,
+          title: "",
+          displayPath: "a.md",
+        },
+        phase,
+        preview,
+      },
+      file: menuFile(reference, "a.md"),
+      mode: "preview",
+      scrollTop: 0,
+      onModeChange() {},
+      onScrollTopChange() {},
+      onRetry() {},
+      webLink: { failedLabel: "", onOpen: async () => true },
+    });
+  const mounted = render(view(handler, panelState("loading")));
+  const region = mounted.container.querySelector(".task-panel-resource-view");
+  assert.equal(region.getAttribute("aria-busy"), "true");
+  const box = region.querySelector(".task-panel-resource-state");
+  assert.ok(box, "the panel has no loading area");
+  assert.ok(!box.querySelector("svg"), "the panel shows a loading icon");
+  assert.equal(visibleText(box), "");
+  assert.equal(box.querySelector(".sr-only")?.textContent, loadingText);
+  mounted.rerender(
+    view(
+      handler,
+      panelState("settled", {
+        state: "missing",
+        content: "",
+        truncated: false,
+        redacted: false,
+      }),
+    ),
+  );
+  assert.equal(region.getAttribute("aria-busy"), "false");
+  assert.equal(
+    visibleText(region.querySelector(".task-panel-resource-state")),
+    translate("en-US", "file_preview.state.missing"),
+  );
+});
+
+test("the video viewer shows no text while the video loads and says when it cannot play", async () => {
+  const { handler } = handlerFixture();
+  let refuse;
+  render(
+    view(
+      handler,
+      createElement(ReplyVideoGroup, {
+        items: [
+          {
+            target: outputTarget("wave"),
+            displayPath: "generated-videos/wave.mp4",
+          },
+          {
+            target: outputTarget("lake"),
+            displayPath: "generated-videos/lake.mp4",
+          },
+        ],
+        // Covers never arrive; the selected video is asked for on opening.
+        load: (_target, options) =>
+          new Promise((_resolve, reject) => {
+            if (options.priority === "interactive") refuse = reject;
+          }),
+        describe: async () => assert.fail("they are still videos"),
+      }),
+    ),
+  );
+  await act(async () =>
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Preview generated-videos/lake.mp4",
+      }),
+    ),
+  );
+  const dialog = await screen.findByRole("dialog", { name: "lake.mp4" });
+  await waitFor(() => assert.ok(refuse, "the video was not asked for"));
+  const status = dialog.querySelector("p[role=status]");
+  assert.ok(status, "the viewer has no status while the video loads");
+  assert.ok(
+    status.classList.contains("sr-only"),
+    "the viewer shows text while the video loads",
+  );
+  assert.equal(status.textContent, loadingText);
+  await act(async () => refuse(new Error("unreadable")));
+  assert.ok(status.isConnected, "the viewer replaced its status");
+  assert.ok(
+    status.classList.contains("media-lightbox-state") &&
+      !status.classList.contains("sr-only"),
+    "the viewer does not say why the video cannot play",
+  );
+  assert.equal(status.textContent, translate("en-US", "video_preview.failed"));
 });
 
 const workspaceTarget = (path) => ({

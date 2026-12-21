@@ -91,6 +91,7 @@ export function MediaLightbox<T>({
 
   const image = preview?.state === "ready" ? preview.image : undefined;
   const failure = preview?.state === "ready" ? "unsupported" : preview?.state;
+  const reason = preview?.reason ?? failure;
   return (
     <Dialog.Root
       open={target !== null && !closing}
@@ -132,12 +133,16 @@ export function MediaLightbox<T>({
         }
       >
         {!image && (
-          <p className="media-lightbox-state" aria-live="polite">
-            {preview?.reason
-              ? t(`file_preview.state.${preview.reason}`)
-              : failure
-                ? t(`file_preview.state.${failure}`)
-                : t("file_preview.loading")}
+          // The original opens quickly: while it is read the viewer stays
+          // dark and only screen readers hear that it is loading. The same
+          // live region then shows why it cannot be shown.
+          <p
+            className={reason ? "media-lightbox-state" : "sr-only"}
+            aria-live="polite"
+          >
+            {reason
+              ? t(`file_preview.state.${reason}`)
+              : t("file_preview.loading")}
           </p>
         )}
       </MediaLightboxPopup>

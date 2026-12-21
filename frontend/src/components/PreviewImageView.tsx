@@ -123,11 +123,9 @@ function DecodedPreviewImage({
           }, reject);
         }}
       />
-      {!ready && (
-        <span className="file-preview-image-feedback">
-          {t("file_preview.loading")}
-        </span>
-      )}
+      {/* Decoding is quick: the box stays empty and only screen readers hear
+          that it is loading. A failure still shows its message. */}
+      {!ready && <span className="sr-only">{t("file_preview.loading")}</span>}
     </span>
   );
 }

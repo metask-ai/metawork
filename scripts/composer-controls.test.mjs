@@ -2830,6 +2830,104 @@ test("the attachment viewer closes on a click around its failure message, not on
   assert.equal(closed, 2);
 });
 
+test("the viewer shows no loading text while it reads and decodes the original, and still says why it cannot show it", async () => {
+  const loading = translate("en-US", "file_preview.loading");
+  const image = {
+    id: "attachment",
+    src: "data:image/png;base64,AA==",
+    width: 120,
+    height: 80,
+    valid: () => true,
+    subscribe: () => () => {},
+    beginDecode: async () => () => {},
+  };
+  const reads = [];
+  const viewer = (token) =>
+    createElement(
+      I18nContext.Provider,
+      {
+        value: {
+          locale: "en-US",
+          setLocale() {},
+          t: (id, values) => translate("en-US", id, values),
+        },
+      },
+      createElement(MediaLightbox, {
+        target: { media: { kind: "draftAttachment", token }, name: "shot.png" },
+        load: () => new Promise((resolve) => reads.push(resolve)),
+        onClose() {},
+      }),
+    );
+  const view = render(viewer("e".repeat(48)));
+  const dialog = await screen.findByRole("dialog", { name: "shot.png" });
+  await waitFor(() => assert.equal(reads.length, 1));
+
+  // While the original is read, only screen readers hear that it is loading.
+  const reading = within(dialog).getByText(loading);
+  assert.ok(
+    reading.classList.contains("sr-only"),
+    "the loading text shows while the original is read",
+  );
+  assert.equal(reading.getAttribute("aria-live"), "polite");
+  assert.ok(
+    dialog.querySelector(".media-lightbox-state") === null,
+    "a visible state message shows while the original is read",
+  );
+
+  // While it decodes, the image's own loading text is for screen readers too.
+  await act(async () => reads[0]({ state: "ready", image }));
+  assert.ok(
+    !reading.isConnected,
+    "the reading status stays after the original arrived",
+  );
+  const decoding = dialog.querySelector(
+    '.media-lightbox-image .file-preview-decoded[data-ready="false"]',
+  );
+  assert.ok(decoding, "the original is not decoding");
+  assert.equal(decoding.getAttribute("aria-busy"), "true");
+  assert.equal(decoding.querySelector(".sr-only")?.textContent, loading);
+  assert.ok(
+    !dialog.querySelector(".file-preview-image-feedback"),
+    "loading text shows while the original decodes",
+  );
+  const img = within(dialog).getByRole("img", { name: "shot.png" });
+  await waitFor(() => assert.equal(img.getAttribute("src"), image.src));
+  img.decode = async () => {};
+  Object.defineProperties(img, {
+    naturalWidth: { value: 120 },
+    naturalHeight: { value: 80 },
+  });
+  await act(async () => fireEvent.load(img));
+  assert.ok(
+    !dialog.textContent.includes(loading),
+    "loading text stays after the original decoded",
+  );
+
+  // A failure still says why, visibly and in the same live region.
+  for (const [token, failure, message] of [
+    ["f", { state: "error" }, "file_preview.state.error"],
+    [
+      "g",
+      { state: "error", reason: "capacity" },
+      "file_preview.state.capacity",
+    ],
+  ]) {
+    const asked = reads.length;
+    view.rerender(viewer(token.repeat(48)));
+    await waitFor(() => assert.equal(reads.length, asked + 1));
+    const region = within(dialog).getByText(loading);
+    await act(async () => reads.at(-1)(failure));
+    const shown = within(dialog).getByText(translate("en-US", message));
+    assert.ok(shown === region, "the reason left the live region");
+    assert.ok(
+      shown.classList.contains("media-lightbox-state") &&
+        !shown.classList.contains("sr-only"),
+      "the reason is not shown",
+    );
+    assert.equal(shown.getAttribute("aria-live"), "polite");
+  }
+});
+
 test("Composer browses a frozen multiline input history and restores the empty draft", async () => {
   const entries = ["A", "B\nsecond line", "C"];
   const empty = { kind: "text", text: "" };
