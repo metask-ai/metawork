@@ -21,7 +21,8 @@ pub fn prompt(allocator: std.mem.Allocator, arguments: []const u8, limit: usize)
     return allocator.dupe(u8, value);
 }
 
-pub fn result(buffer: []u8, outcome: image.Outcome) ![]const u8 {
+/// A failure names its `reason` beside its status when it has one.
+pub fn result(buffer: []u8, outcome: image.Outcome, reason: ?image.Reason) ![]const u8 {
     var writer = std.Io.Writer.fixed(buffer);
     switch (outcome) {
         .saved => |*receipt| try std.json.Stringify.value(.{
@@ -30,7 +31,10 @@ pub fn result(buffer: []u8, outcome: image.Outcome) ![]const u8 {
             .media_type = receipt.format.mediaType(),
             .size_bytes = receipt.size_bytes,
         }, .{}, &writer),
-        .failed => |failure| try std.json.Stringify.value(.{ .status = @tagName(failure) }, .{}, &writer),
+        .failed => |failure| try std.json.Stringify.value(.{
+            .status = @tagName(failure),
+            .reason = if (reason) |value| @tagName(value) else null,
+        }, .{ .emit_null_optional_fields = false }, &writer),
         .output_failure => |*failure| try std.json.Stringify.value(.{
             .status = "output_failed",
             .reason = @tagName(failure.code),
@@ -52,13 +56,13 @@ test "GenerateImage every valid receipt fits the minimum result budget including
     const path = [_]u8{1} ** image.Receipt.max_path_bytes;
     const receipt = try image.Receipt.init(&path, std.math.maxInt(usize), .jpeg);
     var buffer: [image.min_result_bytes]u8 = undefined;
-    const encoded = try result(&buffer, .{ .saved = receipt });
+    const encoded = try result(&buffer, .{ .saved = receipt }, null);
     const decoded = try std.json.parseFromSlice(struct { status: []const u8, path: []const u8, media_type: []const u8, size_bytes: usize }, std.testing.allocator, encoded, .{});
     defer decoded.deinit();
     try std.testing.expectEqualSlices(u8, &path, decoded.value.path);
     try std.testing.expectEqual(std.math.maxInt(usize), decoded.value.size_bytes);
     const failure = try image.OutputFailure.init(.cleanup_incomplete, &path);
-    const failed = try result(&buffer, .{ .output_failure = failure });
+    const failed = try result(&buffer, .{ .output_failure = failure }, null);
     const failure_json = try std.json.parseFromSlice(struct { status: []const u8, reason: []const u8, attempted_path: []const u8 }, std.testing.allocator, failed, .{});
     defer failure_json.deinit();
     try std.testing.expectEqualStrings("cleanup_incomplete", failure_json.value.reason);
@@ -67,6 +71,18 @@ test "GenerateImage every valid receipt fits the minimum result budget including
     var limits: image.Limits = .{};
     limits.memory_bytes = limits.workingBytes();
     try std.testing.expect(limits.validate());
+}
+
+test "GenerateImage failures name a reason only when they have one" {
+    var buffer: [image.min_result_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("{\"status\":\"provider_rejected\"}", try result(&buffer, .{ .failed = .provider_rejected }, null));
+    for ([_]struct { image.Failure, image.Reason, []const u8 }{
+        .{ .provider_rejected, .insufficient_balance, "{\"status\":\"provider_rejected\",\"reason\":\"insufficient_balance\"}" },
+        .{ .provider_rejected, .quota_exhausted, "{\"status\":\"provider_rejected\",\"reason\":\"quota_exhausted\"}" },
+        .{ .provider_rejected, .content_rejected, "{\"status\":\"provider_rejected\",\"reason\":\"content_rejected\"}" },
+        .{ .outcome_unknown, .timeout, "{\"status\":\"outcome_unknown\",\"reason\":\"timeout\"}" },
+        .{ .not_sent, .timeout, "{\"status\":\"not_sent\",\"reason\":\"timeout\"}" },
+    }) |case| try std.testing.expectEqualStrings(case[2], try result(&buffer, .{ .failed = case[0] }, case[1]));
 }
 
 test "GenerateImage says the saved image is already a result and its material's file is presented" {

@@ -308,6 +308,14 @@ fn executeWorker(session: *agent.Session) !void {
     try std.testing.expectEqual(@as(?agent.StopReason, .end_turn), work.result.?.stop_reason);
 }
 
+/// ViewImage memory for calls made outside a Session: room for every call.
+var vision_memory: struct {
+    budget: agent.view_image.Budget = .{ .limit = agent.view_image.memory_bytes },
+    fn memory(self: *@This()) agent.view_image.Memory {
+        return .{ .budget = &self.budget, .io = std.testing.io };
+    }
+} = .{};
+
 fn count(trace: []const u8, needle: []const u8) usize {
     return std.mem.count(u8, trace, needle);
 }
@@ -1250,9 +1258,9 @@ test "GenerateImage missing binding and permission refusal produce zero image re
     try h.evidence(2, 2, "saved");
 }
 
-test "GenerateImage unknown outcome permits new intent while quota resets next Run" {
+test "GenerateImage unknown outcome permits new intent in the same Run and the next" {
     var h: Harness = undefined;
-    try h.init("drop-first", .{ .sends_per_run = 2 });
+    try h.init("drop-first", .{});
     defer h.deinit();
     const session = try h.session(.full_access, true);
     try execute(session);
@@ -1261,35 +1269,43 @@ test "GenerateImage unknown outcome permits new intent while quota resets next R
     try h.evidence(4, 3, "saved");
 }
 
-test "GenerateImage reserves concurrent sending quota before HTTP and isolates sessions" {
+test "GenerateImage sends every call of a Run and keeps sessions apart" {
     var h: Harness = undefined;
-    try h.init("quota", .{ .sends_per_run = 1 });
+    try h.init("quota", .{});
     defer h.deinit();
     const first = try h.session(.full_access, true);
     const second = try h.session(.full_access, false);
     try execute(first);
-    try h.evidence(1, 1, "capacity");
+    try h.evidence(2, 2, "saved");
     try execute(second);
-    try h.evidence(1, 1, "unavailable");
+    try h.evidence(2, 2, "unavailable");
     try execute(first);
-    try h.evidence(2, 2, "capacity");
-}
-
-test "GenerateImage parallel quota reservation never sends a third request" {
-    var h: Harness = undefined;
-    try h.init("concurrent-quota", .{ .sends_per_run = 2 });
-    defer h.deinit();
-    try execute(try h.session(.full_access, true));
-    try h.evidence(2, 2, "capacity");
+    try h.evidence(4, 4, "saved");
     const trace = try h.trace();
     defer std.testing.allocator.free(trace);
+    try std.testing.expectEqual(@as(usize, 0), count(trace, "capacity"));
+}
+
+test "GenerateImage parallel calls beyond the working memory wait their turn and all send" {
+    var limits: agent.ImageGenerationLimits = .{};
+    limits.memory_bytes = 2 * limits.workingBytes() + 10_000;
+    var h: Harness = undefined;
+    try h.init("concurrent-quota", limits);
+    defer h.deinit();
+    try execute(try h.session(.full_access, true));
+    try h.evidence(3, 3, "saved");
+    const trace = try h.trace();
+    defer std.testing.allocator.free(trace);
+    // Two ran together; the third started only once memory was free.
     try std.testing.expect(std.mem.indexOf(u8, trace, "\"active\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "\"active\":3") == null);
+    try std.testing.expectEqual(@as(usize, 0), count(trace, "capacity"));
     try std.testing.expectEqual(@as(usize, 3), h.runtime.image_results_created.load(.acquire));
 }
 
 test "GenerateImage owns binding buffers and concurrent sessions keep distinct output owners" {
     var h: Harness = undefined;
-    try h.init("cross-session", .{ .sends_per_run = 1 });
+    try h.init("cross-session", .{});
     defer h.deinit();
     const first = try h.session(.full_access, true);
     try h.tmp.dir.createDir(std.testing.io, "second", .default_dir);
@@ -1487,14 +1503,19 @@ test "GenerateImage committed fact survives cancellation and long receipt is del
     try std.testing.expect(std.mem.indexOf(u8, trace, &name) != null);
 }
 
-test "GenerateImage Runtime working budget bounds parallel calls and returns to zero" {
-    var limits: agent.ImageGenerationLimits = .{ .timeout_ms = 300 };
+test "GenerateImage Runtime working budget runs parallel calls one at a time and returns to zero" {
+    var limits: agent.ImageGenerationLimits = .{};
     limits.memory_bytes = limits.workingBytes() + 10_000;
     var h: Harness = undefined;
-    try h.init("concurrent", limits);
+    try h.init("queued", limits);
     defer h.deinit();
     try execute(try h.session(.full_access, true));
-    try h.evidence(1, 0, "capacity");
+    try h.evidence(2, 2, "saved");
+    const trace = try h.trace();
+    defer std.testing.allocator.free(trace);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "\"active\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "\"active\":2") == null);
+    try std.testing.expectEqual(@as(usize, 0), count(trace, "capacity"));
 }
 
 test "GenerateImage unavailable permission callback sends nothing and closes normally" {
@@ -2288,10 +2309,48 @@ test "ViewImage requests the vision budget and only disables reasoning when decl
         input.can_disable_reasoning = disable;
         var usage: agent.view_image.Usage = .{};
         var cancellation: agent.CompletionCancellation = .init(input.transport);
-        const outcome = agent.view_image.inspect(arena.allocator(), input, "{\"path\":\"a\"}", &cancellation, &usage);
+        const outcome = agent.view_image.inspect(arena.allocator(), input, "{\"path\":\"a\"}", &cancellation, &usage, vision_memory.memory());
         try std.testing.expect(outcome == .described);
         try std.testing.expectEqualStrings("A tree", outcome.described.description);
         try std.testing.expect(!outcome.described.truncated);
+    }
+}
+
+test "ViewImage sends again while the gateway refuses for concurrency and no other refusal" {
+    const Gateway = struct {
+        refusal: []const u8,
+        refusals: usize,
+        requests: usize = 0,
+        fn perform(context: ?*anyopaque, _: agent.CompletionHttpRequest, _: *const agent.CompletionCancellation, _: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.requests += 1;
+            if (self.requests <= self.refusals) return .{ .status = 429, .body = self.refusal };
+            return .{ .status = 200, .body = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"A tree\"}}]}" };
+        }
+    };
+    const limited = "{\"error\":{\"type\":\"concurrency_limited\",\"code\":\"concurrency_limited\",\"message\":\"该授权的并发已达上限，请稍后重试\"}}";
+    for ([_]struct { []const u8, usize, bool }{
+        .{ limited, 2, true },
+        .{ "{\"error\":{\"code\":\"rate_limited\"}}", 1, false },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var fixture: VisionBudgetFixture = .{ .body = "" };
+        var gateway: Gateway = .{ .refusal = case[0], .refusals = case[1] };
+        var input = fixture.input(.openai_chat_completions, "https://fixture.example.test/v1/chat/completions");
+        input.transport = .{ .context = &gateway, .perform_fn = Gateway.perform };
+        input.retry_delay_ms = 1;
+        var usage: agent.view_image.Usage = .{};
+        var cancellation: agent.CompletionCancellation = .init(input.transport);
+        const outcome = agent.view_image.inspect(arena.allocator(), input, "{\"path\":\"a\"}", &cancellation, &usage, vision_memory.memory());
+        if (case[2]) {
+            try std.testing.expectEqualStrings("A tree", outcome.described.description);
+            try std.testing.expectEqual(case[1] + 1, gateway.requests);
+        } else {
+            try std.testing.expectEqual(@as(u16, 429), outcome.completion_failed.provider_rejected.status);
+            try std.testing.expectEqual(@as(usize, 1), gateway.requests);
+        }
+        try std.testing.expectEqual(@as(usize, 0), vision_memory.budget.used.load(.acquire));
     }
 }
 
@@ -2303,7 +2362,7 @@ test "ViewImage clips descriptions at a UTF-8 boundary within 32 KiB" {
     const input = fixture.input(.openai_chat_completions, "https://fixture.example.test/v1/chat/completions");
     var usage: agent.view_image.Usage = .{};
     var cancellation: agent.CompletionCancellation = .init(input.transport);
-    const outcome = agent.view_image.inspect(arena.allocator(), input, "{\"path\":\"a\"}", &cancellation, &usage);
+    const outcome = agent.view_image.inspect(arena.allocator(), input, "{\"path\":\"a\"}", &cancellation, &usage, vision_memory.memory());
     try std.testing.expectEqualStrings(prefix, outcome.described.description);
     try std.testing.expect(outcome.described.truncated);
 }
@@ -2326,7 +2385,7 @@ test "ViewImage returns bounded failure facts to the calling model" {
         const input = fixture.input(.openai_chat_completions, "https://fixture.example.test/v1/chat/completions");
         var usage: agent.view_image.Usage = .{};
         var cancellation: agent.CompletionCancellation = .init(input.transport);
-        const outcome = agent.view_image.inspect(allocator, input, "{\"path\":\"a\"}", &cancellation, &usage);
+        const outcome = agent.view_image.inspect(allocator, input, "{\"path\":\"a\"}", &cancellation, &usage, vision_memory.memory());
         try std.testing.expectEqualStrings(case.expected, try std.json.Stringify.valueAlloc(allocator, outcome, .{}));
     }
 }
@@ -2342,12 +2401,12 @@ test "ViewImage distinguishes invalid arguments from input size limits" {
     var cancellation = agent.CompletionCancellation.init(input.transport);
     var usage: agent.view_image.Usage = .{};
     for ([_][]const u8{ "{", "[]", "{}", "{\"path\":3}", "{\"path\":\"\"}", "{\"path\":\"a\",\"other\":0}", "{\"path\":\"a\",\"path\":\"b\"}", "{\"path\":\"a\",\"question\":false}" }) |raw|
-        try std.testing.expectEqual(agent.view_image.Failure.invalid_arguments, agent.view_image.inspect(a, input, raw, &cancellation, &usage).failed);
-    try std.testing.expectEqual(agent.view_image.Failure{ .size_limit = .input }, agent.view_image.inspect(a, input, "{\"path\":\"" ++ "a" ** 4097 ++ "\"}", &cancellation, &usage).failed);
-    try std.testing.expectEqual(agent.view_image.Failure{ .size_limit = .input }, agent.view_image.inspect(a, input, "{\"path\":\"a\",\"question\":\"" ++ "x" ** 4097 ++ "\"}", &cancellation, &usage).failed);
+        try std.testing.expectEqual(agent.view_image.Failure.invalid_arguments, agent.view_image.inspect(a, input, raw, &cancellation, &usage, vision_memory.memory()).failed);
+    try std.testing.expectEqual(agent.view_image.Failure{ .size_limit = .input }, agent.view_image.inspect(a, input, "{\"path\":\"" ++ "a" ** 4097 ++ "\"}", &cancellation, &usage, vision_memory.memory()).failed);
+    try std.testing.expectEqual(agent.view_image.Failure{ .size_limit = .input }, agent.view_image.inspect(a, input, "{\"path\":\"a\",\"question\":\"" ++ "x" ** 4097 ++ "\"}", &cancellation, &usage, vision_memory.memory()).failed);
     try std.testing.expectEqual(@as(usize, 0), fixture.requests);
     for ([_][]const u8{ "{\"path\":\"a\"}", "{\"path\":\"a\",\"question\":null}" }) |raw| {
-        const result = agent.view_image.inspect(a, input, raw, &cancellation, &usage);
+        const result = agent.view_image.inspect(a, input, raw, &cancellation, &usage, vision_memory.memory());
         try std.testing.expectEqualStrings("A tree", result.described.description);
     }
 }

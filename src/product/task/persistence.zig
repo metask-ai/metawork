@@ -4318,8 +4318,8 @@ fn validatePresentation(task: TaskWire, limits: Limits) !void {
         for (run.additional_inputs) |input| {
             if (input.submission) |record| try validatePresentationItem(task, record.presentation_state, record.presentation_order, record.after_output_count, limits, &seen);
         }
-        var generated_images: usize = 0;
-        var generated_video = false;
+        // What GenerateImage and GenerateVideo saved in the Run, together.
+        var generated: usize = 0;
         for (run.tools) |tool| if (tool.file_refs) |refs| {
             for (refs) |ref| {
                 const video = ref.isGeneratedVideo();
@@ -4328,15 +4328,11 @@ fn validatePresentation(task: TaskWire, limits: Limits) !void {
                     if (ref.presentation_anchor != null) return error.Invalid;
                     continue;
                 }
-                if (video) {
-                    if (generated_video or ref.generated_image or ref.presentation_anchor == null or
-                        !std.mem.eql(u8, ref.locator_kind, "workspace_path") or
-                        !std.mem.endsWith(u8, ref.locator, ".mp4")) return error.Invalid;
-                    generated_video = true;
-                } else {
-                    generated_images += 1;
-                    if (generated_images > agent.image_generation_limits.sends_per_run) return error.Invalid;
-                }
+                if (video and (ref.generated_image or ref.presentation_anchor == null or
+                    !std.mem.eql(u8, ref.locator_kind, "workspace_path") or
+                    !std.mem.endsWith(u8, ref.locator, ".mp4"))) return error.Invalid;
+                generated += 1;
+                if (generated > agent.max_generated_outputs_per_run) return error.Invalid;
                 try validatePresentationItem(task, ref.presentation_state, if (ref.presentation_anchor) |a| a.presentation_order else null, if (ref.presentation_anchor) |a| a.after_output_count else 0, limits, &seen);
             }
         };
@@ -7473,6 +7469,41 @@ test "presentation format distinguishes legacy from missing anchors and preserve
     runs[0] = run;
     try validatePresentation(task, testLimits());
     run.submission.?.presentation_state = null;
+    runs[0] = run;
+    try std.testing.expectError(error.Invalid, validatePresentation(task, testLimits()));
+}
+
+test "a Run's generated images and videos read up to their one bound together, as history written under the old bounds does" {
+    const bound = agent.max_generated_outputs_per_run;
+    // Never below what history was written under: four images and a video.
+    try std.testing.expect(bound >= 5);
+    try std.testing.expect(agent.max_outputs_per_run >= agent.max_shown_outputs_per_run + 5);
+    var refs: [bound + 1]FileReferenceWire = undefined;
+    var tools: [bound + 1]ToolWire = undefined;
+    var paths: [bound + 1][16]u8 = undefined;
+    for (&refs, &tools, &paths, 0..) |*ref, *tool, *path, index| {
+        // Every third a video: more than one in a Run.
+        const video = index % 3 == 0;
+        const locator = std.fmt.bufPrint(path, "g/{d}.{s}", .{ index, if (video) "mp4" else "png" }) catch unreachable;
+        ref.* = .{ .generated_image = !video, .generated_video = if (video) true else null, .presentation_state = "anchored", .presentation_anchor = .{ .after_output_count = 0, .presentation_order = index + 1 }, .id = "ref", .title = "", .display_path = locator, .kind = if (video) "video" else "image", .locator_kind = "workspace_path", .locator = locator };
+        tool.* = testToolWire("call", ref[0..1]);
+    }
+    var task = reviewTestTask();
+    task.presentation_format = 1;
+    task.next_presentation_order = bound + 2;
+    var run = reviewTestRun();
+    run.submission = .{ .operation_id = "message", .presentation_state = "legacy", .presentation_order = null, .after_output_count = 0 };
+    var runs = [_]RunWire{run};
+    task.runs = &runs;
+    // What the old bounds allowed: four images, then a video.
+    var old_bounds = [_]ToolWire{ tools[1], tools[2], tools[4], tools[5], tools[0] };
+    run.tools = &old_bounds;
+    runs[0] = run;
+    try validatePresentation(task, testLimits());
+    run.tools = tools[0..bound];
+    runs[0] = run;
+    try validatePresentation(task, testLimits());
+    run.tools = &tools;
     runs[0] = run;
     try std.testing.expectError(error.Invalid, validatePresentation(task, testLimits()));
 }

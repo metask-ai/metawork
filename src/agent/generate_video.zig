@@ -46,10 +46,14 @@ pub const Input = struct {
     output: Output,
     poll_interval_ms: u32 = 5_000,
     max_poll_backoff_ms: u32 = 30_000,
+    /// The first wait before submitting again after the gateway refused the
+    /// job for concurrency; the waits double up to ten times this.
+    retry_delay_ms: u32 = 1_000,
 
     pub fn validate(self: Input) !void {
         try images.validateEndpoint(self.endpoint);
         if (self.poll_interval_ms == 0 or self.poll_interval_ms > self.max_poll_backoff_ms) return error.InvalidBinding;
+        if (self.retry_delay_ms == 0 or self.retry_delay_ms > 1_000) return error.InvalidBinding;
         if (!std.mem.endsWith(u8, self.endpoint, "/v1/videos") or self.model.len == 0 or self.model.len > 512 or
             !std.unicode.utf8ValidateSlice(self.model)) return error.InvalidBinding;
     }
@@ -139,7 +143,8 @@ pub fn prompt(allocator: std.mem.Allocator, arguments: []const u8) ![]u8 {
     return allocator.dupe(u8, value);
 }
 
-pub fn result(buffer: []u8, outcome: Outcome) ![]const u8 {
+/// A failure names its `reason` beside its status when it has one.
+pub fn result(buffer: []u8, outcome: Outcome, reason: ?images.Reason) ![]const u8 {
     var writer = std.Io.Writer.fixed(buffer);
     switch (outcome) {
         .saved => |*receipt| {
@@ -151,7 +156,10 @@ pub fn result(buffer: []u8, outcome: Outcome) ![]const u8 {
                 .size_bytes = receipt.size_bytes,
             }, .{}, &writer);
         },
-        .failed => |failure| try std.json.Stringify.value(.{ .status = @tagName(failure) }, .{}, &writer),
+        .failed => |failure| try std.json.Stringify.value(.{
+            .status = @tagName(failure),
+            .reason = if (reason) |value| @tagName(value) else null,
+        }, .{ .emit_null_optional_fields = false }, &writer),
     }
     return writer.buffered();
 }
@@ -218,19 +226,17 @@ fn request(input: Input, call: *images.Call, endpoint: []const u8, body: []const
     return attempt.outcome;
 }
 
-fn waitForPoll(call: *images.Call, interval_ns: i96) bool {
-    const end = std.Io.Timestamp.now(call.io, .awake).nanoseconds + interval_ns;
-    while (!call.cancellation.isRequested()) {
-        const now = std.Io.Timestamp.now(call.io, .awake).nanoseconds;
-        if (now >= call.deadline_ns) return false;
-        const remaining = @min(end, call.deadline_ns) - now;
-        if (remaining <= 0) return true;
-        std.Io.Timeout.sleep(.{ .duration = .{ .raw = .fromNanoseconds(@min(remaining, 50 * std.time.ns_per_ms)), .clock = .awake } }, call.io) catch return false;
-    }
-    return false;
+/// Sets `call.reason` beside the outcome: a call the deadline ended timed
+/// out, and so did one that lost track of a submitted job, unless the Run
+/// stopped it.
+pub fn perform(allocator: std.mem.Allocator, input: Input, value: []const u8, call: *images.Call, evidence: *DownloadEvidence) Outcome {
+    const outcome = submit(allocator, input, value, call, evidence);
+    if (outcome == .failed and call.reason == null and (call.timedOut() or
+        (outcome.failed == .outcome_unknown and !call.stopped()))) call.reason = .timeout;
+    return outcome;
 }
 
-pub fn perform(allocator: std.mem.Allocator, input: Input, value: []const u8, call: *images.Call, evidence: *DownloadEvidence) Outcome {
+fn submit(allocator: std.mem.Allocator, input: Input, value: []const u8, call: *images.Call, evidence: *DownloadEvidence) Outcome {
     const body = std.json.Stringify.valueAlloc(allocator, .{
         .model = input.model,
         .input = .{ .prompt = value },
@@ -244,11 +250,21 @@ pub fn perform(allocator: std.mem.Allocator, input: Input, value: []const u8, ca
         std.crypto.secureZero(u8, buffer);
         allocator.free(buffer);
     }
-    const created = request(input, call, input.endpoint, body, buffer, null) catch |err| return .{ .failed = if (call.sent) .outcome_unknown else switch (err) {
-        error.Cancelled => .cancelled,
-        error.CredentialUnavailable => .unavailable,
-        else => .not_sent,
-    } };
+    // A job the gateway refused for concurrency reached no provider: it is
+    // submitted again until the call is stopped or out of time.
+    var refusals: u32 = 0;
+    const created = while (true) {
+        const response = request(input, call, input.endpoint, body, buffer, null) catch |err| return .{ .failed = if (call.sent) .outcome_unknown else switch (err) {
+            error.Cancelled => if (call.stopped()) .cancelled else .not_sent,
+            error.CredentialUnavailable => .unavailable,
+            else => .not_sent,
+        } };
+        if (!images.concurrencyLimited(response.status, response.body)) break response;
+        call.sent = false;
+        if (!call.pause(images.concurrencyRetryDelayNs(input.retry_delay_ms, refusals))) return .{ .failed = if (call.stopped()) .cancelled else .not_sent };
+        refusals +|= 1;
+    };
+    call.reason = images.rejectionReason(created.status, created.body);
     switch (created.status) {
         200...299 => {},
         400, 401, 403, 404, 422, 429 => return .{ .failed = .provider_rejected },
@@ -262,7 +278,7 @@ pub fn perform(allocator: std.mem.Allocator, input: Input, value: []const u8, ca
     const max_poll_backoff_ns = @as(i96, input.max_poll_backoff_ms) * std.time.ns_per_ms;
     var interval_ns = poll_interval_ns;
     while (state == .pending) {
-        if (!waitForPoll(call, interval_ns)) return .{ .failed = .outcome_unknown };
+        if (!call.pause(interval_ns)) return .{ .failed = .outcome_unknown };
         const queried = request(input, call, query_url, &.{}, buffer, null) catch |err| switch (err) {
             error.DnsFailed, error.ConnectFailed, error.TlsFailed, error.WriteFailed, error.ReadFailed => {
                 interval_ns = @min(interval_ns * 2, max_poll_backoff_ns);
@@ -295,7 +311,7 @@ pub fn perform(allocator: std.mem.Allocator, input: Input, value: []const u8, ca
         }
         if (retries == max_download_retries) return .{ .failed = .download_failed };
         retries += 1;
-        if (!waitForPoll(call, interval_ns)) {
+        if (!call.pause(interval_ns)) {
             const expired = std.Io.Timestamp.now(call.io, .awake).nanoseconds >= call.deadline_ns;
             return .{ .failed = if (expired) .download_failed else .cancelled };
         }
@@ -370,4 +386,82 @@ test "GenerateVideo says the saved video is already a result and its material's 
     for ([_][]const u8{ "wanted the video itself", "hand the saved file over", "DeliverFile", "deliver" }) |retired|
         try std.testing.expect(std.mem.indexOf(u8, description, retired) == null);
     try std.testing.expect(std.mem.indexOf(u8, description, "only if the user explicitly requests") == null);
+}
+
+test "GenerateVideo submits again after a concurrency refusal and names what a refusal says" {
+    const limited = "{\"error\":{\"type\":\"concurrency_limited\",\"code\":\"concurrency_limited\",\"message\":\"该授权的并发已达上限，请稍后重试\"}}";
+    const Answer = struct { u16, []const u8 };
+    const Fixture = struct {
+        answers: []const Answer,
+        requests: usize = 0,
+        stop_after: ?usize = null,
+        call: ?*images.Call = null,
+        fn fetch(context: ?*anyopaque, value: http.HttpRequest, _: *const http.Cancellation, buffer: []u8) http.Error!http.Response {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (value.method != .post) return error.Unexpected;
+            const status, const body = self.answers[@min(self.requests, self.answers.len - 1)];
+            self.requests += 1;
+            if (self.stop_after == self.requests) self.call.?.cancellation.request();
+            @memcpy(buffer[0..body.len], body);
+            return .{ .status = status, .body = buffer[0..body.len] };
+        }
+        fn read(_: *anyopaque, out: []u8) ?usize {
+            @memcpy(out[0..13], "synthetic-key");
+            return 13;
+        }
+        fn commit(_: *anyopaque, _: *std.Io.Reader, _: ?u64, _: *const http.Cancellation) Outcome {
+            @panic("no video arrives");
+        }
+    };
+    const Case = struct {
+        answers: []const Answer,
+        requests: ?usize,
+        failure: std.meta.Tag(Failure),
+        reason: ?images.Reason,
+        stop_after: ?usize = null,
+        deadline_ms: u32 = 10_000,
+    };
+    for ([_]Case{
+        .{ .answers = &.{ .{ 429, limited }, .{ 429, limited }, .{ 400, "{\"error\":{\"code\":\"content_policy_violation\"}}" } }, .requests = 3, .failure = .provider_rejected, .reason = .content_rejected },
+        .{ .answers = &.{.{ 402, "{\"error\":{\"code\":\"insufficient_balance\"}}" }}, .requests = 1, .failure = .outcome_unknown, .reason = .insufficient_balance },
+        .{ .answers = &.{.{ 402, "{\"error\":{\"code\":\"key_quota_exhausted\"}}" }}, .requests = 1, .failure = .outcome_unknown, .reason = .quota_exhausted },
+        .{ .answers = &.{.{ 429, "{\"error\":{\"code\":\"rate_limited\"}}" }}, .requests = 1, .failure = .provider_rejected, .reason = null },
+        .{ .answers = &.{.{ 503, limited }}, .requests = 1, .failure = .outcome_unknown, .reason = .timeout },
+        .{ .answers = &.{.{ 429, limited }}, .requests = 2, .failure = .cancelled, .reason = null, .stop_after = 2 },
+        .{ .answers = &.{.{ 429, limited }}, .requests = null, .failure = .not_sent, .reason = .timeout, .deadline_ms = 30 },
+    }) |case| {
+        var fixture: Fixture = .{ .answers = case.answers, .stop_after = case.stop_after };
+        const transport: http.Transport = .{ .context = &fixture, .perform_fn = Fixture.fetch };
+        const input: Input = .{
+            .endpoint = "https://videos.example.test/v1/videos",
+            .source = "fixture-source",
+            .model = "fixture-video",
+            .credential = .{ .context = &fixture, .read_fn = Fixture.read },
+            .transport = transport,
+            .output = .{ .context = &fixture, .commit_fn = Fixture.commit },
+            .retry_delay_ms = 1,
+        };
+        try input.validate();
+        const now = std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds;
+        var call: images.Call = .{
+            .cancellation = http.Cancellation.init(transport),
+            .deadline_ns = now + @as(i96, case.deadline_ms) * std.time.ns_per_ms,
+            .io = std.testing.io,
+        };
+        fixture.call = &call;
+        var evidence: DownloadEvidence = .{};
+        const outcome = perform(std.testing.allocator, input, "a black screen", &call, &evidence);
+        try std.testing.expectEqual(case.failure, std.meta.activeTag(outcome.failed));
+        try std.testing.expectEqual(case.reason, call.reason);
+        if (case.requests) |count| try std.testing.expectEqual(count, fixture.requests) else try std.testing.expect(fixture.requests > 1);
+        // A refusal for concurrency submitted nothing; any other answer may have.
+        try std.testing.expectEqual(case.failure != .not_sent and case.failure != .cancelled, call.sent);
+        var buffer: [result_bytes]u8 = undefined;
+        const encoded = try result(&buffer, outcome, call.reason);
+        try std.testing.expect(std.mem.startsWith(u8, encoded, "{\"status\":\""));
+        try std.testing.expectEqual(case.reason != null, std.mem.indexOf(u8, encoded, ",\"reason\":\"") != null);
+    }
+    var buffer: [result_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("{\"status\":\"outcome_unknown\",\"reason\":\"insufficient_balance\"}", try result(&buffer, .{ .failed = .outcome_unknown }, .insufficient_balance));
+    try std.testing.expectEqualStrings("{\"status\":\"download_failed\"}", try result(&buffer, .{ .failed = .download_failed }, null));
 }

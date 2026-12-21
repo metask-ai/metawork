@@ -118,6 +118,7 @@ pub const max_outputs_per_run = contract.max_outputs_per_run;
 pub const outputTool = contract.outputTool;
 pub const generationTool = contract.generationTool;
 pub const max_shown_outputs_per_run = contract.max_shown_outputs_per_run;
+pub const max_generated_outputs_per_run = contract.max_generated_outputs_per_run;
 pub const MultimodalInputLimits = multimodal.InputLimits;
 pub const multimodal_input_limits = multimodal.input_limits;
 comptime {
@@ -518,6 +519,9 @@ pub const Limits = struct {
     max_event_bytes: usize = default_event_limits.max_event_bytes,
     max_ui_request_bytes: usize = 256 * 1024,
     max_ui_response_bytes: usize = 256 * 1024,
+    /// ViewImage working memory, Runtime-wide: room for two images being
+    /// read at once and many described. A call waits for its share.
+    vision_memory_bytes: usize = view_image.memory_bytes,
     max_terminal_diagnostic_bytes: usize = 512,
     event_ready_notifier: ?EventReadyNotifier = null,
     /// Every Session and route id this Runtime issues is above this.
@@ -540,17 +544,44 @@ pub const CoreSessionIdentity = union(enum) {
     failed,
 };
 
+/// A ViewImage call in progress, as the Session keeps it to stop it.
+const VisionCall = struct {
+    node: std.DoublyLinkedList.Node = .{},
+    cancellation: *contract.CompletionCancellation,
+};
+
+/// The entry of each call in `list`, a list of `T.node`s.
+fn calls(comptime T: type, list: *const std.DoublyLinkedList) CallIterator(T) {
+    return .{ .next_node = list.first };
+}
+
+fn CallIterator(comptime T: type) type {
+    return struct {
+        next_node: ?*std.DoublyLinkedList.Node,
+        fn next(self: *@This()) ?*T {
+            const node = self.next_node orelse return null;
+            self.next_node = node.next;
+            return @alignCast(@fieldParentPtr("node", node));
+        }
+    };
+}
+
 pub const Session = struct {
     agent_runtime: *Runtime,
     image_fixture_binding: ?image_generation.OwnedBinding = null,
     run_image: ?RunImage = null,
-    image_sends: usize = 0,
-    image_calls: [image_generation.max_active_calls]?*image_generation.Call = @splat(null),
+    /// Files GenerateImage and GenerateVideo saved this Run, and the calls
+    /// that may still save one.
+    generated: usize = 0,
+    /// GenerateImage calls in progress, `image_generation.Call`s: tracked to
+    /// stop them, never counted against anything.
+    image_calls: std.DoublyLinkedList = .{},
     run_office: ?read_office.Input = null,
     office_calls: [2]?*std.atomic.Value(bool) = @splat(null),
     run_vision: ?view_image.Input = null,
     vision_usage: view_image.Usage = .{},
-    vision_calls: [2]?*contract.CompletionCancellation = @splat(null),
+    /// ViewImage calls in progress, `VisionCall`s.
+    vision_calls: std.DoublyLinkedList = .{},
     run_delivery: ?FileDeliveryInput = null,
     run_mcp_manage: ?McpManageInput = null,
     /// Only Runs someone is there to answer have it.
@@ -569,8 +600,11 @@ pub const Session = struct {
     /// of its tools, as Core reads them. Owned; null for a Run with memory.
     run_constraints_json: ?[]u8 = null,
     run_video: ?VideoGenerationRunInput = null,
-    video_attempted: bool = false,
-    video_cancellation: ?*image_http.Cancellation = null,
+    /// A GenerateVideo call of this Run submitted a job whose video it did
+    /// not get: no other job is submitted, so none is charged twice.
+    video_uncertain: bool = false,
+    /// GenerateVideo calls in progress, `image_generation.Call`s.
+    video_calls: std.DoublyLinkedList = .{},
     /// The distinct paths this Run's presentations showed, as the SHA-256
     /// of each path, and the new paths calls are checking now: together never
     /// more than a Run may show. A path that is not shown takes no room.
@@ -788,13 +822,13 @@ pub const Session = struct {
         std.debug.assert(!self.core_call_in_progress);
         std.debug.assert(self.abort_calls_in_progress == 0);
         std.debug.assert(self.input_calls_in_progress == 0);
-        for (self.image_calls) |call| std.debug.assert(call == null);
+        std.debug.assert(self.image_calls.first == null and self.video_calls.first == null and self.vision_calls.first == null);
         for (self.delivery_calls) |call| std.debug.assert(call == null);
         std.debug.assert(self.run_delivery == null);
         std.debug.assert(self.run_image == null);
         self.run_image = image.*;
         image.* = null;
-        self.image_sends = 0;
+        self.generated = 0;
         self.run_office = office;
         self.run_vision = vision;
         self.vision_usage = .{};
@@ -810,9 +844,9 @@ pub const Session = struct {
         // listed, and its executor refuses every call.
         if (memory == null and self.agent_runtime.api.session().runInputConstrained() != null)
             self.run_constraints_json = self.memoryOffConstraintsLocked();
-        std.debug.assert(self.run_video == null and self.video_cancellation == null);
+        std.debug.assert(self.run_video == null);
         self.run_video = video;
-        self.video_attempted = false;
+        self.video_uncertain = false;
         std.debug.assert(self.presenting == 0);
         self.presented_paths.clearRetainingCapacity();
         self.pending_outputs.clearRetainingCapacity();
@@ -2988,7 +3022,7 @@ pub const Session = struct {
     }
 
     fn clearRunToolsLocked(self: *Session) void {
-        for (self.image_calls) |call| std.debug.assert(call == null);
+        std.debug.assert(self.image_calls.first == null and self.video_calls.first == null and self.vision_calls.first == null);
         for (self.delivery_calls) |call| std.debug.assert(call == null);
         if (self.run_image) |*image| image.deinit(self.agent_runtime.allocator);
         self.run_image = null;
@@ -3000,7 +3034,6 @@ pub const Session = struct {
         self.run_memory = null;
         if (self.run_constraints_json) |json| self.agent_runtime.allocator.free(json);
         self.run_constraints_json = null;
-        std.debug.assert(self.video_cancellation == null);
         self.run_video = null;
     }
 
@@ -3177,7 +3210,7 @@ pub const Session = struct {
         return wire.HOST_FAILED;
     }
 
-    const ImageEvidence = struct { http_status: ?u16 = null, transport_error: ?image_generation.TransportError = null };
+    const ImageEvidence = struct { http_status: ?u16 = null, transport_error: ?image_generation.TransportError = null, reason: ?image_generation.Reason = null };
 
     pub fn executeImage(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return wire.HOST_FATAL));
@@ -3186,40 +3219,65 @@ pub const Session = struct {
         defer self.releaseCoreCallback();
         const result_out = out orelse return self.failHostCallback();
         if (self.rejectClosingHostCallback()) return wire.HOST_FATAL;
-        // Keep working and result capacity in one reservation through publication.
-        // Allocate the owned result before sending or committing anything.
-        const limits = self.imageLimits();
-        if (!runtime.image_budget.acquire(limits.workingBytes()))
-            return self.staticImageFailure(raw_run.?.run_id, result_out, .capacity);
-        var reserved = limits.workingBytes();
-        defer runtime.image_budget.release(reserved);
-        const allocation_len = @sizeOf(ImageResultHeader) + limits.result_bytes;
-        const allocation = runtime.allocator.alloc(u8, allocation_len) catch
-            return self.staticImageFailure(raw_run.?.run_id, result_out, .capacity);
-        var transferred = false;
-        defer if (!transferred) runtime.allocator.free(allocation);
+        const run_id = raw_run.?.run_id;
+        // Working memory and the result are one reservation, kept through
+        // publication. The owned result is allocated before anything is
+        // sent or committed.
+        var reservation: ImageReservation = .{};
+        defer {
+            if (reservation.result) |allocation| runtime.allocator.free(allocation);
+            if (reservation.bytes != 0) runtime.image_budget.release(runtime.io, reservation.bytes);
+        }
         var evidence: ImageEvidence = .{};
-        const outcome = self.performImage(arguments, &evidence);
+        const outcome = self.performImage(arguments, &reservation, &evidence);
+        // A call that ended before it had memory answers with fixed text.
+        const allocation = reservation.result orelse return self.staticImageFailure(run_id, result_out, outcome.failed);
         // The Host's own result buffer could not hold the answer: the model
         // hears the outcome is unknown, and the record says it was MetaWork's.
-        const encoded = generate_image.result(allocation[@sizeOf(ImageResultHeader)..], outcome) catch
-            return self.staticImageFailureRecorded(raw_run.?.run_id, result_out, .outcome_unknown, .capacity);
+        const encoded = generate_image.result(allocation[@sizeOf(ImageResultHeader)..], outcome, evidence.reason) catch
+            return self.staticImageFailureRecorded(run_id, result_out, .outcome_unknown, .capacity);
         if (outcome == .saved) self.holdSavedOutput(generate_image.name, outcome.saved.pathView(), encoded);
-        reserved -= allocation_len;
-        transferred = true;
-        std.mem.bytesAsValue(ImageResultHeader, allocation[0..@sizeOf(ImageResultHeader)]).* = .{ .allocation_len = allocation_len };
+        reservation.bytes -= allocation.len;
+        reservation.result = null;
+        std.mem.bytesAsValue(ImageResultHeader, allocation[0..@sizeOf(ImageResultHeader)]).* = .{ .allocation_len = allocation.len };
         result_out.* = .{ .ptr = @constCast(encoded.ptr), .len = encoded.len };
         _ = runtime.image_results_created.fetchAdd(1, .monotonic);
         return switch (outcome) {
             .saved => wire.HOST_OK,
-            .failed => |reason| self.imageToolFailed(raw_run.?.run_id, reason, evidence),
-            .output_failure => |failure| self.toolFailed(raw_run.?.run_id, failure.code),
+            .failed => |reason| self.imageToolFailed(run_id, reason, evidence),
+            .output_failure => |failure| self.toolFailed(run_id, failure.code),
         };
     }
 
     const ImageResultHeader = image_generation.ResultHeader;
-    const image_capacity_result = "{\"status\":\"capacity\"}";
-    const image_unknown_result = "{\"status\":\"outcome_unknown\"}";
+
+    /// What a GenerateImage call holds until its result is published.
+    const ImageReservation = struct {
+        /// Of the Runtime's image memory budget.
+        bytes: usize = 0,
+        /// The owned result, its header first.
+        result: ?[]u8 = null,
+    };
+
+    /// Answers of a generation that ended before it had memory, and of a
+    /// result the Host could not encode. Never freed.
+    const static_failures = [_][]const u8{
+        "{\"status\":\"capacity\"}",
+        "{\"status\":\"cancelled\"}",
+        "{\"status\":\"unavailable\"}",
+        "{\"status\":\"invalid_arguments\"}",
+        "{\"status\":\"outcome_unknown\"}",
+    };
+
+    fn staticFailure(status: []const u8) []const u8 {
+        for (static_failures) |text| if (std.mem.eql(u8, text["{\"status\":\"".len .. text.len - "\"}".len], status)) return text;
+        unreachable;
+    }
+
+    fn isStaticFailure(ptr: [*]const u8) bool {
+        for (static_failures) |text| if (text.ptr == ptr) return true;
+        return false;
+    }
 
     fn staticImageFailure(self: *Session, run_id: u64, output: *wire.OwnedBytesV1, reason: image_generation.Failure) u32 {
         return self.staticImageFailureRecorded(run_id, output, reason, reason);
@@ -3227,11 +3285,7 @@ pub const Session = struct {
 
     /// The model hears `shown`; the record names `recorded`.
     fn staticImageFailureRecorded(self: *Session, run_id: u64, output: *wire.OwnedBytesV1, shown: image_generation.Failure, recorded: image_generation.Failure) u32 {
-        const bytes: []const u8 = switch (shown) {
-            .capacity => image_capacity_result,
-            .outcome_unknown => image_unknown_result,
-            else => unreachable,
-        };
+        const bytes = staticFailure(@tagName(shown));
         output.* = .{ .ptr = @constCast(bytes.ptr), .len = bytes.len };
         _ = self.agent_runtime.image_results_created.fetchAdd(1, .monotonic);
         return self.toolFailed(run_id, recorded);
@@ -3241,7 +3295,7 @@ pub const Session = struct {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return));
         const result_out = out orelse return;
         const ptr = result_out.ptr orelse return;
-        if (ptr == image_capacity_result.ptr or ptr == image_unknown_result.ptr) {
+        if (isStaticFailure(ptr)) {
             _ = runtime.image_results_released.fetchAdd(1, .monotonic);
             result_out.* = emptyOwnedBytes();
             return;
@@ -3249,61 +3303,77 @@ pub const Session = struct {
         const allocation_ptr = ptr - @sizeOf(ImageResultHeader);
         const header = std.mem.bytesAsValue(ImageResultHeader, allocation_ptr[0..@sizeOf(ImageResultHeader)]).*;
         runtime.allocator.free(allocation_ptr[0..header.allocation_len]);
-        runtime.image_budget.release(header.allocation_len);
+        runtime.image_budget.release(runtime.io, header.allocation_len);
         _ = runtime.image_results_released.fetchAdd(1, .monotonic);
         result_out.* = emptyOwnedBytes();
     }
 
-    fn performImage(self: *Session, arguments: wire.BytesViewV1, evidence: *ImageEvidence) image_generation.Outcome {
+    /// Whether this Run's generations must stop: it was stopped, or the
+    /// Session or the Runtime is closing.
+    fn generationsEndedLocked(self: *const Session) bool {
+        return self.termination_signal != null or self.state == .closing or self.state == .closed or
+            self.agent_runtime.shutting_down.load(.acquire);
+    }
+
+    /// A call waits for its memory, first come first served across the
+    /// Runtime's Sessions, before anything else. The wait does not count
+    /// against its deadline; Stop or close ends it. A call that ends before
+    /// it has memory leaves `reservation.result` null.
+    fn performImage(self: *Session, arguments: wire.BytesViewV1, reservation: *ImageReservation, evidence: *ImageEvidence) image_generation.Outcome {
         const runtime = self.agent_runtime;
         const limits = self.imageLimits();
         if (arguments.len > limits.prompt_bytes * 6 + 64) return .{ .failed = .invalid_arguments };
         const bytes = sdk.borrowedBytes(arguments) catch return .{ .failed = .invalid_arguments };
-        const prompt = generate_image.prompt(runtime.allocator, bytes, limits.prompt_bytes) catch return .{ .failed = .invalid_arguments };
-        defer runtime.allocator.free(prompt);
         self.lock();
-        if (self.state == .closing or self.state == .closed or self.termination_signal != null) {
+        if (self.generationsEndedLocked()) {
             self.unlock();
             return .{ .failed = .cancelled };
         }
+        // Kept for the Run while the call is in `image_calls`.
         const image = if (self.run_image) |*value| value else {
             self.unlock();
             return .{ .failed = .unavailable };
         };
-        const transport = image.transport;
-        var call: image_generation.Call = .{
-            .cancellation = image_http.Cancellation.init(transport),
-            .deadline_ns = std.Io.Timestamp.now(runtime.io, .awake).nanoseconds + @as(i96, limits.timeout_ms) * std.time.ns_per_ms,
-            .io = runtime.io,
-        };
-        defer evidence.* = .{ .http_status = call.http_status, .transport_error = call.transport_error };
-        var slot: ?usize = null;
-        for (self.image_calls, 0..) |active, i| if (active == null) {
-            slot = i;
-            break;
-        };
-        if (slot == null or self.image_sends >= limits.sends_per_run) {
+        if (self.generated >= contract.max_generated_outputs_per_run) {
             self.unlock();
             return .{ .failed = .capacity };
         }
-        self.image_calls[slot.?] = &call;
-        self.image_sends += 1;
+        var call: image_generation.Call = .{
+            .cancellation = image_http.Cancellation.init(image.transport),
+            .deadline_ns = 0,
+            .io = runtime.io,
+        };
+        defer evidence.* = .{ .http_status = call.http_status, .transport_error = call.transport_error, .reason = call.reason };
+        self.image_calls.append(&call.node);
+        self.generated += 1;
         self.unlock();
+        var saved = false;
         defer {
             self.lock();
-            self.image_calls[slot.?] = null;
-            if (!call.sent) self.image_sends -= 1;
+            self.image_calls.remove(&call.node);
+            if (!saved) self.generated -= 1;
             self.unlock();
         }
+        runtime.image_budget.acquire(runtime.io, limits.workingBytes(), &call.cancellation) catch |err| return .{ .failed = switch (err) {
+            error.Cancelled => .cancelled,
+            error.TooLarge => .capacity,
+        } };
+        reservation.bytes = limits.workingBytes();
+        reservation.result = runtime.allocator.alloc(u8, @sizeOf(ImageResultHeader) + limits.result_bytes) catch
+            return .{ .failed = .capacity };
+        const prompt = generate_image.prompt(runtime.allocator, bytes, limits.prompt_bytes) catch return .{ .failed = .invalid_arguments };
+        defer runtime.allocator.free(prompt);
+        call.deadline_ns = std.Io.Timestamp.now(runtime.io, .awake).nanoseconds + @as(i96, limits.timeout_ms) * std.time.ns_per_ms;
         const watchdog = std.Thread.spawn(.{}, image_generation.Call.watchdog, .{&call}) catch return .{ .failed = .capacity };
         defer {
             call.finished.store(true, .release);
             watchdog.join();
         }
-        return image_generation.perform(runtime.allocator, transport, &image.binding, prompt, limits, &call);
+        const outcome = image_generation.perform(runtime.allocator, image.transport, &image.binding, prompt, limits, &call);
+        saved = outcome == .saved;
+        return outcome;
     }
 
-    const video_capacity_result = "{\"status\":\"capacity\"}";
     const VideoResultBuffer = [generate_video.result_bytes]u8;
 
     pub fn executeVideo(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
@@ -3313,27 +3383,27 @@ pub const Session = struct {
         defer self.releaseCoreCallback();
         const result_out = out orelse return self.failHostCallback();
         if (self.rejectClosingHostCallback()) return wire.HOST_FATAL;
-
-        result_out.* = .{ .ptr = @constCast(video_capacity_result.ptr), .len = video_capacity_result.len };
-        const previous = runtime.video_results_outstanding.fetchAdd(1, .acq_rel);
+        const run_id = raw_run.?.run_id;
+        // The owned result, allocated before anything is submitted.
+        const allocation = runtime.allocator.create(VideoResultBuffer) catch {
+            const bytes = staticFailure("capacity");
+            result_out.* = .{ .ptr = @constCast(bytes.ptr), .len = bytes.len };
+            return self.toolFailed(run_id, @as(generate_video.Failure, .capacity));
+        };
+        _ = runtime.video_results_outstanding.fetchAdd(1, .acq_rel);
         var transferred = false;
         defer if (!transferred) {
+            runtime.allocator.destroy(allocation);
             _ = runtime.video_results_outstanding.fetchSub(1, .acq_rel);
         };
-        if (previous >= runtime.sessions.len * 4) return self.toolFailed(raw_run.?.run_id, @as(generate_video.Failure, .capacity));
-        const allocation = runtime.allocator.create(VideoResultBuffer) catch return self.toolFailed(raw_run.?.run_id, @as(generate_video.Failure, .capacity));
-        defer if (!transferred) runtime.allocator.destroy(allocation);
-
         var download: generate_video.DownloadEvidence = .{};
-        const outcome = self.performVideo(arguments, &download);
-        const encoded = generate_video.result(allocation, outcome) catch {
-            result_out.* = emptyOwnedBytes();
-            return self.failHostCallback();
-        };
+        var reason: ?image_generation.Reason = null;
+        const outcome = self.performVideo(arguments, &download, &reason);
+        const encoded = generate_video.result(allocation, outcome, reason) catch return self.failHostCallback();
         if (outcome == .saved) self.holdSavedOutput(generate_video.name, outcome.saved.pathView(), encoded);
         result_out.* = .{ .ptr = @constCast(encoded.ptr), .len = encoded.len };
         transferred = true;
-        return if (outcome == .saved) wire.HOST_OK else self.videoToolFailed(raw_run.?.run_id, outcome.failed, download);
+        return if (outcome == .saved) wire.HOST_OK else self.videoToolFailed(run_id, outcome.failed, download);
     }
 
     /// Once a content request was made, the failure also names what the last
@@ -3364,7 +3434,7 @@ pub const Session = struct {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return));
         const result_out = out orelse return;
         const ptr = result_out.ptr orelse return;
-        if (ptr != video_capacity_result.ptr) {
+        if (!isStaticFailure(ptr)) {
             runtime.allocator.destroy(@as(*VideoResultBuffer, @ptrCast(ptr)));
             const previous = runtime.video_results_outstanding.fetchSub(1, .acq_rel);
             std.debug.assert(previous > 0);
@@ -3372,36 +3442,48 @@ pub const Session = struct {
         result_out.* = emptyOwnedBytes();
     }
 
-    fn performVideo(self: *Session, arguments: wire.BytesViewV1, download: *generate_video.DownloadEvidence) VideoGenerationOutcome {
+    /// GenerateVideo calls run side by side: a video holds no more than its
+    /// JSON buffer and streams to its file, and the gateway bounds an
+    /// account's jobs. Once a call of the Run submitted a job whose video it
+    /// did not get, later calls fail with `capacity` rather than submit
+    /// another that may be charged again.
+    fn performVideo(self: *Session, arguments: wire.BytesViewV1, download: *generate_video.DownloadEvidence, reason: *?image_generation.Reason) VideoGenerationOutcome {
         if (arguments.len > generate_video.max_arguments_bytes) return .{ .failed = .invalid_arguments };
         const bytes = sdk.borrowedBytes(arguments) catch return .{ .failed = .invalid_arguments };
-        const allocator = self.agent_runtime.allocator;
+        const runtime = self.agent_runtime;
+        const allocator = runtime.allocator;
         const prompt = generate_video.prompt(allocator, bytes) catch |err|
             return .{ .failed = if (err == error.OutOfMemory) .capacity else .invalid_arguments };
         defer allocator.free(prompt);
-
-        var call: image_generation.Call = undefined;
-        const input = input: {
-            self.lock();
-            defer self.unlock();
-            if (self.state == .closing or self.state == .closed or self.termination_signal != null)
-                return .{ .failed = .cancelled };
-            const input = self.run_video orelse return .{ .failed = .unavailable };
-            if (self.video_attempted) return .{ .failed = .capacity };
-            const io = self.agent_runtime.io;
-            call = .{
-                .cancellation = image_http.Cancellation.init(input.transport),
-                .deadline_ns = std.Io.Timestamp.now(io, .awake).nanoseconds + generate_video.timeout_ns,
-                .io = io,
-            };
-            self.video_attempted = true;
-            self.video_cancellation = &call.cancellation;
-            break :input input;
+        self.lock();
+        if (self.generationsEndedLocked()) {
+            self.unlock();
+            return .{ .failed = .cancelled };
+        }
+        const input = self.run_video orelse {
+            self.unlock();
+            return .{ .failed = .unavailable };
         };
+        if (self.video_uncertain or self.generated >= contract.max_generated_outputs_per_run) {
+            self.unlock();
+            return .{ .failed = .capacity };
+        }
+        var call: image_generation.Call = .{
+            .cancellation = image_http.Cancellation.init(input.transport),
+            .deadline_ns = std.Io.Timestamp.now(runtime.io, .awake).nanoseconds + generate_video.timeout_ns,
+            .io = runtime.io,
+        };
+        defer reason.* = call.reason;
+        self.video_calls.append(&call.node);
+        self.generated += 1;
+        self.unlock();
+        var settled: enum { saved, refused, other } = .other;
         defer {
             self.lock();
-            self.video_cancellation = null;
-            if (!call.sent) self.video_attempted = false;
+            self.video_calls.remove(&call.node);
+            if (settled != .saved) self.generated -= 1;
+            // A refused job made nothing; any other one may be charged.
+            if (call.sent and settled == .other) self.video_uncertain = true;
             self.unlock();
         }
         const watchdog = std.Thread.spawn(.{}, image_generation.Call.watchdog, .{&call}) catch return .{ .failed = .capacity };
@@ -3409,7 +3491,12 @@ pub const Session = struct {
             call.finished.store(true, .release);
             watchdog.join();
         }
-        return generate_video.perform(allocator, input, prompt, &call, download);
+        const outcome = generate_video.perform(allocator, input, prompt, &call, download);
+        settled = switch (outcome) {
+            .saved => .saved,
+            .failed => |failure| if (failure == .provider_rejected) .refused else .other,
+        };
+        return outcome;
     }
 
     const McpResultHeader = struct { allocation_len: usize };
@@ -4006,20 +4093,18 @@ pub const Session = struct {
             self.unlock();
             return .{ .failed = .vision_unavailable };
         };
-        const slot = for (&self.vision_calls) |*slot| {
-            if (slot.* == null) break slot;
-        } else {
-            self.unlock();
-            return .{ .failed = .{ .size_limit = .resource } };
-        };
         var cancel = contract.CompletionCancellation.init(input.transport);
-        slot.* = &cancel;
+        // Tracked to stop it; the Runtime's memory budget alone bounds how
+        // many run at once.
+        var call: VisionCall = .{ .cancellation = &cancel };
+        self.vision_calls.append(&call.node);
         self.unlock();
         var usage: view_image.Usage = .{};
-        const outcome = view_image.inspect(arena, input, raw, &cancel, &usage);
+        const runtime = self.agent_runtime;
+        const outcome = view_image.inspect(arena, input, raw, &cancel, &usage, .{ .budget = &runtime.vision_budget, .io = runtime.io });
         self.lock();
         defer self.unlock();
-        slot.* = null;
+        self.vision_calls.remove(&call.node);
         var sum: view_image.Usage = undefined;
         inline for (@typeInfo(view_image.Usage).@"struct".fields) |field| {
             @field(sum, field.name) = std.math.add(u64, @field(self.vision_usage, field.name), @field(usage, field.name)) catch return .{ .completion_failed = .resource_limit };
@@ -5019,11 +5104,19 @@ fn recordHostFailureLocked(self: *Session, signal: TerminationSignal) void {
 fn setTerminationSignalLocked(self: *Session, signal: TerminationSignal) void {
     recordHostFailureLocked(self, signal);
     if (self.termination_signal == null) self.termination_signal = signal;
-    for (self.image_calls) |call| if (call) |active| active.cancellation.request();
+    const runtime = self.agent_runtime;
+    var image_calls = calls(image_generation.Call, &self.image_calls);
+    while (image_calls.next()) |active| active.cancellation.request();
     for (self.office_calls) |call| if (call) |active| active.store(true, .release);
-    for (self.vision_calls) |call| if (call) |active| active.request();
+    var vision_calls = calls(VisionCall, &self.vision_calls);
+    while (vision_calls.next()) |active| active.cancellation.request();
     for (self.delivery_calls) |call| if (call) |active| active.store(true, .release);
-    if (self.video_cancellation) |active| active.request();
+    var video_calls = calls(image_generation.Call, &self.video_calls);
+    while (video_calls.next()) |active| active.cancellation.request();
+    // A call waiting for memory stops waiting. The budgets' locks come after
+    // the Session's.
+    if (self.image_calls.first != null) runtime.image_budget.wake(runtime.io);
+    if (self.vision_calls.first != null) runtime.vision_budget.wake(runtime.io);
     // A ManageScheduledTasks or ManageMemory call stops waiting for the
     // Host's answer.
     if (self.scheduled_tasks_wait != null or self.memory_wait != null) self.broadcast();
@@ -5487,7 +5580,7 @@ test "an output receipt crosses only with the exact successful result of the cal
     const image = try OutputReceipt.init(@splat(1), "generated-images/real.jpg", facts);
     const delivered = try OutputReceipt.init(@splat(3), "outputs/final.docx", .{ .size_bytes = 9, .sha256 = @splat(4), .kind = .file, .modified_ns = 8 });
     var buffer: [4096]u8 = undefined;
-    const content = try generate_image.result(&buffer, .{ .saved = try image_generation.Receipt.init(image.pathView(), 123, .jpeg) });
+    const content = try generate_image.result(&buffer, .{ .saved = try image_generation.Receipt.init(image.pathView(), 123, .jpeg) }, null);
     var event: sdk.DecodedCoreEvent = .{ .known = .{ .tool_result = .{ .id = "call", .name = generate_image.name, .input = "{}", .content = content, .is_error = false } } };
     try std.testing.expect((try session.matchOutputs(event)) == null);
     try session.holdOutputsLocked(generate_image.name, content, &.{image});

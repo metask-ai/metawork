@@ -582,6 +582,8 @@ pub const FakeCore = struct {
     image_tool_seen: bool = false,
     image_tool: ?wire.HostToolV1 = null,
     delivery_tool: ?wire.HostToolV1 = null,
+    video_tool: ?wire.HostToolV1 = null,
+    vision_tool: ?wire.HostToolV1 = null,
     product_allowlist_seen: bool = false,
     last_allowed_tool_count: usize = 0,
     last_allowed_tool_names: [max_recorded_allowed_tools][32]u8 = [_][32]u8{.{0} ** 32} ** max_recorded_allowed_tools,
@@ -1271,6 +1273,8 @@ pub fn runtimeCreate(
     fake_core.runtime_created += 1;
     fake_core.image_tool = if (config.?.host_tool_count == 9) config.?.host_tools.?[0] else null;
     fake_core.delivery_tool = if (config.?.host_tool_count == 9) config.?.host_tools.?[1] else null;
+    fake_core.video_tool = if (config.?.host_tool_count == 9) config.?.host_tools.?[3] else null;
+    fake_core.vision_tool = if (config.?.host_tool_count == 9) config.?.host_tools.?[4] else null;
     fake_core.image_tool_seen = if (config.?.host_tools) |tools|
         config.?.host_tool_count == 9 and
             config.?.builtin_tools != null and config.?.builtin_tool_count == 10 and

@@ -5,9 +5,13 @@ const std = @import("std");
 
 /// Distinct files a Run's presentations and the user's additions may make
 /// outputs of that Run. Every Run's outputs are in the Product snapshot, so
-/// its budget sets this. What generation tools save is bounded by their own
-/// limits instead.
+/// its budget sets this. What generation tools save is bounded apart.
 pub const max_shown_per_run = 64;
+
+/// Files GenerateImage and GenerateVideo may save in one Run, together. A
+/// bound for the snapshot and history, not a limit anyone is meant to meet:
+/// each generation takes tens of seconds and is charged.
+pub const max_generated_per_run = 64;
 
 /// What a file is, judged from its content by the Host's one rule.
 pub const Kind = enum { image, video, file };
