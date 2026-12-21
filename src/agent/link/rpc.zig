@@ -948,6 +948,23 @@ test "a Run's selected Skill crosses with its parts" {
     }
 }
 
+test "a recovery Run's message and note cross together" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const bytes = try encodeRequest(.prepare_run, testing.allocator, 9, .{
+        .input = .{ .recovery = .{ .text = "Continue", .note = "The previous turn ended before it finished." } },
+        .mcp_manage = null,
+        .image = null,
+        .video = null,
+        .delivery = false,
+    });
+    defer testing.allocator.free(bytes);
+    const received = try decodeRequestHeader(bytes);
+    const value = try decodeRequest(.prepare_run, arena.allocator(), received.body);
+    try testing.expectEqualStrings("Continue", value.input.recovery.text);
+    try testing.expectEqualStrings("The previous turn ended before it finished.", value.input.recovery.note);
+}
+
 test "user instruction documents cross whole, both at their limit, and the answer says what Core took" {
     const path = "/home/user/.metawork/AGENTS.md";
     const text = try testing.allocator.alloc(u8, surface.max_instruction_text_bytes);

@@ -614,6 +614,9 @@ pub const FakeCore = struct {
     /// The last Run's `Selected Skill` block text (#201); null when it had none.
     selected_skill_block: ?[]const u8 = null,
     selected_skill_block_storage: [512]u8 = undefined,
+    /// The note the last text Run carried as its recovery block (#701).
+    recovery_block: ?[]const u8 = null,
+    recovery_block_storage: [64 * 1024]u8 = undefined,
     session_destroy_probe: ?struct { context: *anyopaque, observe_fn: *const fn (*anyopaque) void } = null,
     session_destroy_failures: usize = 0,
     permission_mode_updates: usize = 0,
@@ -2545,22 +2548,28 @@ pub fn sessionRunInput(
     // the text, multimodal and Skill paths that share the Host's RunOptions.
     std.debug.assert(run_options.stream_retry_budget == lifecycle.stream_retry_budget);
     if (run_options.struct_size != @sizeOf(wire.RunOptionsV1)) return wire.STATUS_INVALID_ARGUMENT;
-    // The Host sends one context block, and only for a multimodal message the
-    // user selected a Skill for (#201); any other block fails the Run.
+    // The Host sends one context block: for a multimodal message the user
+    // selected a Skill for (#201), or for a text Run that continues a turn
+    // the Conversation lost (#701). Any other block fails the Run.
     var selected_skill_block: ?[]const u8 = null;
+    var recovery_block: ?[]const u8 = null;
     if (run_options.context_block_count != 0 or run_options.context_blocks != null) {
         const blocks = run_options.context_blocks orelse return wire.STATUS_INVALID_ARGUMENT;
-        if (run_options.context_block_count != 1 or typed_input.kind_code != wire.RUN_INPUT_MULTIMODAL)
-            return wire.STATUS_INVALID_ARGUMENT;
+        if (run_options.context_block_count != 1) return wire.STATUS_INVALID_ARGUMENT;
         const block = blocks[0];
         const label = sdk.borrowedBytes(block.label) catch return wire.STATUS_INVALID_ARGUMENT;
         const text = sdk.borrowedBytes(block.text) catch return wire.STATUS_INVALID_ARGUMENT;
         if (block.struct_size != @sizeOf(wire.ContextBlockV1) or block.reserved0 != 0 or
-            !std.mem.allEqual(u64, &block.reserved, 0) or
-            !std.mem.eql(u8, label, "Selected Skill") or text.len == 0 or
-            text.len > fake_core.selected_skill_block_storage.len)
+            !std.mem.allEqual(u64, &block.reserved, 0) or text.len == 0)
             return wire.STATUS_INVALID_ARGUMENT;
-        selected_skill_block = text;
+        if (typed_input.kind_code == wire.RUN_INPUT_MULTIMODAL and std.mem.eql(u8, label, "Selected Skill") and
+            text.len <= fake_core.selected_skill_block_storage.len)
+            selected_skill_block = text
+        else if (typed_input.kind_code == wire.RUN_INPUT_TEXT and std.mem.eql(u8, label, "MetaWork recovery") and
+            text.len <= fake_core.recovery_block_storage.len)
+            recovery_block = text
+        else
+            return wire.STATUS_INVALID_ARGUMENT;
     }
     {
         fake_core.lock();
@@ -2568,6 +2577,10 @@ pub fn sessionRunInput(
         fake_core.selected_skill_block = if (selected_skill_block) |text| copy: {
             @memcpy(fake_core.selected_skill_block_storage[0..text.len], text);
             break :copy fake_core.selected_skill_block_storage[0..text.len];
+        } else null;
+        fake_core.recovery_block = if (recovery_block) |text| copy: {
+            @memcpy(fake_core.recovery_block_storage[0..text.len], text);
+            break :copy fake_core.recovery_block_storage[0..text.len];
         } else null;
     }
     switch (typed_input.kind_code) {
