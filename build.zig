@@ -551,6 +551,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-account-loopback", .root_module = test_modules.account_loopback },
         .{ .name = "metawork-oauth-loopback-transport", .root_module = test_modules.metawork_oauth_loopback_transport },
         .{ .name = "metawork-select-start", .root_module = existingImport(test_modules.metawork_oauth_loopback_transport, "metawork_select_start") },
+        .{ .name = "metawork-thread", .root_module = existingImport(test_modules.app_execution_server, "metawork_thread") },
         .{ .name = "metawork-http-memory", .root_module = existingImport(test_modules.app, "metawork_http_memory") },
         .{ .name = "metawork-http-transport", .root_module = existingImport(test_modules.app, "metawork_http_transport") },
         .{ .name = "metawork-http-sse", .root_module = existingImport(test_modules.agent_mcp_http, "metawork_http_sse") },
@@ -695,6 +696,8 @@ pub fn build(b: *std.Build) void {
             b.step("test-oauth-loopback-transport", "Run real OAuth callback concurrency and cancellation tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == existingImport(test_modules.metawork_oauth_loopback_transport, "metawork_select_start"))
             b.step("test-select-start", "Run partial Select registration cleanup tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == existingImport(test_modules.app_execution_server, "metawork_thread"))
+            b.step("test-thread", "Run the reserved-stack thread start tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == existingImport(test_modules.app, "metawork_http_transport"))
             b.step("test-http-transport", "Run shared HTTP execution and resource tests").dependOn(&b.addRunArtifact(tests).step);
     }
@@ -2618,6 +2621,16 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    // Threads whose stacks are reserved and committed as they grow: the
+    // execution link's request and callback threads, and the window's
+    // Session close threads.
+    const metawork_thread = b.createModule(.{
+        .root_source_file = b.path("src/foundation/thread.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    app_execution_server.addImport("metawork_thread", metawork_thread);
+    app_execution_client.addImport("metawork_thread", metawork_thread);
     // A module of its own, not a relative import, because the fault-capture
     // child fixture has to link the same code the Application installs.
     const app_fault = b.createModule(.{
@@ -3801,6 +3814,7 @@ fn wireAgentCore(
     // and, started with `--execution-host`, the process that runs AgentCore.
     app.addImport("app_execution_client", app_execution_client);
     app.addImport("app_execution_server", app_execution_server);
+    app.addImport("metawork_thread", metawork_thread);
     app.addImport("event_pump", event_pump);
     app.addImport("metawork_product_office_component", office_component);
     if (target.result.os.tag == .macos)
