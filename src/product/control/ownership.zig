@@ -131,6 +131,7 @@ const control_fields = [_]Field{
     .{ .name = "file_actions", .type_name = "file_action.Lane", .category = .lane },
     .{ .name = "file_effects", .type_name = "?ports.FileEffects", .category = .component },
     .{ .name = "file_save", .type_name = "?ports.FileSave", .category = .component },
+    .{ .name = "workspace_revocation", .type_name = "?ports.WorkspaceRevocation", .category = .component },
     .{ .name = "pending_file_saves", .type_name = "[2]?runtime.Runtime__struct_#", .category = .lane },
     .{ .name = "permission_jobs", .type_name = "completion.auxiliary.Jobs(permission_job.Work,8)", .category = .lane },
     .{ .name = "automatic_title_jobs", .type_name = "completion.auxiliary.Jobs(title_job.Work,8)", .category = .lane },

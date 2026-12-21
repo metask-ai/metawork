@@ -475,6 +475,14 @@ pub const FileEffects = struct {
     prepare_fn: *const fn (*anyopaque, []const u8, []const u8, FileEffect) anyerror!OwnedFileEffect,
 };
 
+/// Application's effect when Product starts revoking a Workspace: whatever
+/// it still serves from files below `root` stops before this returns. A
+/// leaf: it answers nothing, cannot refuse, and never calls back into Product.
+pub const WorkspaceRevocation = struct {
+    context: *anyopaque,
+    revoke_fn: *const fn (*anyopaque, root: []const u8) void,
+};
+
 pub const OwnedFileEffect = struct {
     context: *anyopaque,
     inspect_fn: *const fn (*anyopaque, *const std.atomic.Value(bool)) anyerror!void,
