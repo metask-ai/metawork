@@ -534,8 +534,7 @@ summary::-webkit-details-marker {
   padding: 4px 0 calc(4px + env(safe-area-inset-bottom, 0px));
 }
 
-.account-identity-trigger,
-.account-update-trigger {
+.account-identity-trigger {
   display: grid;
   place-items: center;
   min-width: 44px;
@@ -551,42 +550,34 @@ summary::-webkit-details-marker {
   overflow-wrap: anywhere;
 }
 
-.account-update-trigger:disabled {
-  opacity: 0.5;
-}
-
+/* An icon only: the state is in its accessible name and tooltip. Its hover
+   is the shared sidebar hover rule. */
 .account-update-trigger {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
   width: 44px;
-  min-height: 48px;
-  padding: 5px 2px;
-  align-content: center;
-  gap: 3px;
+  height: 44px;
+  padding: 0;
   border: 1px solid
     color-mix(in srgb, var(--ui-action-primary) 20%, transparent);
+  border-radius: 8px;
   color: var(--ui-action-primary);
   background: color-mix(
     in srgb,
     var(--ui-action-primary) 5%,
     var(--ui-surface-canvas)
   );
-  font-size: var(--text-micro);
-  font-weight: 400;
-  line-height: 14px;
   cursor: pointer;
 }
 
-.account-update-trigger:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--ui-action-primary) 35%, transparent);
-  background: var(--ui-action-hover-surface);
+.account-update-trigger:disabled {
+  opacity: 0.5;
 }
 
 .account-update-trigger svg {
   width: 16px;
   height: 16px;
-}
-
-.account-update-trigger > span {
-  white-space: nowrap;
 }
 
 .account-avatar,

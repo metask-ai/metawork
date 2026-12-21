@@ -60,13 +60,18 @@ export function AccountIdentity({
   const [confirmSignOut, setConfirmSignOut] = useState(false);
   const aboutReturnFocus = useRef<HTMLButtonElement | null>(null);
   const [checkOpen, setCheckOpen] = useState(false);
-  // The launch that switched to a new release says so once, until the
-  // person opens About.
-  const [updatedSeen, setUpdatedSeen] = useState(false);
   const status = updates.status;
   const marker = updateMarker(status);
-  const updatedTo =
-    marker === null && !updatedSeen ? (status?.lastUpdated?.to ?? null) : null;
+  // The marker is an icon only; what it means is its name and tooltip.
+  const markerLabel =
+    marker === null
+      ? null
+      : t(
+          marker === "ready"
+            ? "updates.marker_ready"
+            : "updates.marker_available",
+          { version: status?.version ?? "" },
+        );
   const checkShown = updatesShown(status);
   // Opening the dialog on a download or a ready release shows it rather
   // than starting a check the SDK would refuse.
@@ -208,33 +213,23 @@ export function AccountIdentity({
               </Menu.Popup>
             </Menu.Positioner>
           </Menu.Portal>
-          {(marker !== null || updatedTo !== null) && (
+          {markerLabel !== null && (
             <Tooltip.Root>
               <Tooltip.Trigger
                 type="button"
                 className="account-update-trigger focus-ring"
-                aria-label={t("updates.open")}
+                aria-label={markerLabel}
                 aria-haspopup="dialog"
                 onClick={(event) => {
                   aboutReturnFocus.current = event.currentTarget;
-                  choose(() => {
-                    setUpdatedSeen(true);
-                    setAboutOpen(true);
-                  });
+                  choose(() => setAboutOpen(true));
                 }}
               >
-                <Icon name="download" />
-                <span>
-                  {marker === "ready"
-                    ? t("updates.restart_to_install")
-                    : marker === "available"
-                      ? t("updates.badge")
-                      : t("updates.updated_to", { version: updatedTo! })}
-                </span>
+                <Icon name={marker === "ready" ? "refresh" : "download"} />
               </Tooltip.Trigger>
               <Tooltip.Portal>
                 <Tooltip.Positioner side="right">
-                  <Tooltip.Popup>{t("updates.open")}</Tooltip.Popup>
+                  <Tooltip.Popup>{markerLabel}</Tooltip.Popup>
                 </Tooltip.Positioner>
               </Tooltip.Portal>
             </Tooltip.Root>
