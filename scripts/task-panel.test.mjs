@@ -13912,7 +13912,7 @@ test("consecutive generated videos release their covers and play only the select
     await renderVideoReply(ctx, ["wave", "lake"]);
   const wave = await loadCover("wave");
   const lake = await loadCover("lake", 720, 1280);
-  const strip = wave.closest(".reply-video-group.reply-video-strip");
+  const strip = wave.closest(".reply-video-group.reply-media-grid");
   assert.ok(strip);
   assert.deepEqual(
     Array.from(strip.querySelectorAll("button.reply-video-open"), (button) =>
@@ -13974,7 +13974,7 @@ test("consecutive generated videos release their covers and play only the select
   assert.equal(panel.dataset.rightPanelOpen, "false");
 });
 
-test("a generated video row fits the first four and lets the keyboard open the fifth", async (ctx) => {
+test("a generated video grid shows every cover as a tile and lets the keyboard open the fifth", async (ctx) => {
   const names = ["wave", "lake", "river", "rain", "sea"];
   const { requests, panel, loadCover, user, play } = await renderVideoReply(
     ctx,
@@ -13986,12 +13986,13 @@ test("a generated video row fits the first four and lets the keyboard open the f
   const widths = [600, 300, 400, 300, 900];
   for (const [index, name] of names.entries())
     covers.push(await loadCover(name, widths[index], 400));
-  const strip = covers[0].closest(".reply-video-group.reply-video-strip");
-  assert.ok(strip);
-  assert.equal(strip.querySelectorAll("button.reply-video-open").length, 5);
-  assert.equal(strip.style.getPropertyValue("--strip-ratios"), "4");
-  assert.equal(strip.style.getPropertyValue("--strip-spaces"), "3");
-  assert.equal(strip.querySelectorAll("canvas").length, 5);
+  const grid = covers[0].closest(".reply-video-group.reply-media-grid");
+  assert.ok(grid);
+  assert.equal(grid.querySelectorAll("button.reply-video-open").length, 5);
+  // Each in a tile of its own; the grid sizes none by its video.
+  assert.equal(grid.querySelectorAll(":scope > .reply-media-tile").length, 5);
+  assert.equal(grid.getAttribute("style"), null);
+  assert.equal(grid.querySelectorAll("canvas").length, 5);
   covers[0].focus();
   await user.keyboard("{ArrowRight}");
   assert.ok(document.activeElement === covers[1]);
@@ -14034,7 +14035,7 @@ test("a generated video can play while earlier covers are still loading", async 
     "sea",
   ]);
   const buttons = reply.querySelectorAll(
-    ".reply-video-strip .reply-video-open",
+    ".reply-video-group.reply-media-grid .reply-video-open",
   );
   assert.equal(buttons.length, 5);
   buttons[0].focus();
@@ -14237,21 +14238,26 @@ test("a reply shows each of its outputs once, by kind below its answer, and repe
   const html = renderTaskContent(task({ runs: [completed] }), "en-US", props);
   const content = document.createElement("div");
   content.innerHTML = html;
-  // Once the turn completed its outputs read below the answer as one block,
-  // by kind: the picture, both videos in one strip, then the file.
+  // Once the turn completed its outputs read below the answer by kind: the
+  // turn's pictures, its videos, then its files.
   const response = content.querySelector('[data-output-disposition="final"]');
   const footers = content.querySelectorAll(
     '.message-info-bar[data-role="assistant"]',
   );
   assert.equal(footers.length, 1);
   const details = content.querySelector(".run-process");
+  const pictures = content.querySelector('[data-reading-id="9:media:image"]');
+  const clips = content.querySelector('[data-reading-id="9:media:video"]');
   const block = content.querySelector(
-    `[data-reading-id="9:outputs:${frame.id}"]`,
+    `[data-reading-id="9:outputs:${other.id}"]`,
   );
-  assert.ok(block !== null, "the outputs read as one block");
+  assert.ok(
+    pictures !== null && clips !== null && block !== null,
+    "pictures, videos and files each read once",
+  );
   assert.equal(content.querySelectorAll(".run-files").length, 1);
-  const picture = block.querySelector(".reply-image");
-  const videos = block.querySelector(".reply-video-strip");
+  const picture = pictures.querySelector(".reply-image");
+  const videos = clips.querySelector(".reply-video-group.reply-media-grid");
   const files = block.querySelector(".run-files-list");
   assert.ok(picture !== null && videos !== null && files !== null);
   assert.deepEqual(
@@ -14672,7 +14678,7 @@ test("each generated image opens its own original and only the lightbox shows th
   assert.equal(panel.dataset.rightPanelOpen, "false");
 });
 
-test("a generated image row fits the first four and keeps later pictures keyboard accessible", async (ctx) => {
+test("a generated image grid shows every picture as a square tile and keeps them keyboard accessible", async (ctx) => {
   const { reply, panel, requests, previews } = await replyImageGesture(ctx, [
     "field",
     "city",
@@ -14680,7 +14686,7 @@ test("a generated image row fits the first four and keeps later pictures keyboar
     "moon",
     "forest",
   ]);
-  const group = reply.closest(".reply-image-strip");
+  const group = reply.closest(".reply-image-group.reply-media-grid");
   const pictures = [...group.querySelectorAll("button.reply-image-open")];
   assert.equal(pictures.length, 5);
   const widths = [600, 300, 400, 300, 900];
@@ -14691,8 +14697,15 @@ test("a generated image row fits the first four and keeps later pictures keyboar
       request.resolve(preview);
     }
   });
-  assert.equal(group.style.getPropertyValue("--strip-ratios"), "4");
-  assert.equal(group.style.getPropertyValue("--strip-spaces"), "3");
+  // Whatever their proportions, every picture fills the same tile.
+  assert.deepEqual(
+    pictures.map((picture) => [
+      picture.getAttribute("style"),
+      picture.closest(".reply-media-tile") !== null,
+    ]),
+    pictures.map(() => [null, true]),
+  );
+  assert.equal(group.getAttribute("style"), null);
   const user = userEvent.setup({ document });
   reply.focus();
   await user.keyboard("{ArrowRight}");
@@ -15322,7 +15335,7 @@ test("history anchor refill keeps the visible operation offset when its bubble c
   }
 });
 
-test("Assistant image stays mounted before a pending interjection through later output and terminal", async () => {
+test("a turn's image stays mounted after its content through an interjection, later output and terminal", async () => {
   const reference = {
     id: "stable-picture",
     title: "",
@@ -15415,9 +15428,18 @@ test("Assistant image stays mounted before a pending interjection through later 
     view.container.querySelector(".reply-image") === figure,
     "the picture stays mounted through later output",
   );
-  assert.ok(
-    figure.compareDocumentPosition(user) & Node.DOCUMENT_POSITION_FOLLOWING,
+  // What the model writes after the interjection reads above the picture,
+  // which moves down below it once.
+  const later = view.container.querySelector(
+    '[data-output-identity="9:output:1"]',
   );
+  for (const [earlier, next] of [
+    [user, later],
+    [later, figure],
+  ])
+    assert.ok(
+      earlier.compareDocumentPosition(next) & Node.DOCUMENT_POSITION_FOLLOWING,
+    );
   view.rerender(
     taskContentElement(
       {

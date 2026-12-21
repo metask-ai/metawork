@@ -3176,7 +3176,7 @@ summary::-webkit-details-marker {
 .ai-message .run-files .run-files-list {
   margin: 0;
 }
-.ai-message:has(.run-files) > .message-info-bar {
+.ai-message:has(:is(.run-files, .run-media)) > .message-info-bar {
   margin-top: 8px;
 }
 .run-file-changes-summary {
@@ -11729,80 +11729,108 @@ button.reply-image-open {
 .run-output-media button.reply-image-open {
   cursor: pointer;
 }
-.reply-image-strip {
-  --strip-min-height: 60px;
-}
-.reply-media-strip {
-  --strip-gap: 10px;
-  --strip-scrollbar: transparent;
-  --strip-gaps: calc(var(--strip-spaces) * var(--strip-gap));
-  --strip-max-height: min(320px, 52vh);
-  container-type: inline-size;
+/* A reply’s images and videos: square tiles of one size that wrap, one
+   alone too. A tile shrinks only when the reply is narrower than one. */
+.reply-media-grid {
+  --media-tile: 200px;
+  --media-gap: 10px;
+  --media-radius: 12px;
   display: flex;
-  align-items: center;
-  gap: var(--strip-gap);
-  width: calc(
-    var(--strip-max-height) * var(--strip-ratios) + var(--strip-gaps)
-  );
+  flex-wrap: wrap;
+  gap: var(--media-gap);
   min-width: 0;
   max-width: 100%;
-  overflow-x: auto;
-  overflow-y: hidden;
-  overscroll-behavior-x: contain;
-  scroll-snap-type: x proximity;
-  padding-bottom: 8px;
-  margin-bottom: -8px;
 }
 .reply-media-tile {
+  position: relative;
   flex: none;
-  max-width: 100%;
-  --strip-height: clamp(
-    var(--strip-min-height, 0px),
-    (100cqi - var(--strip-gaps)) / var(--strip-ratios),
-    var(--strip-max-height)
-  );
-  --strip-radius: clamp(10px, calc(var(--strip-height) * 0.06), 15px);
+  width: min(var(--media-tile), 100%);
+  aspect-ratio: 1;
+  border-radius: var(--media-radius);
 }
-.reply-media-tile:first-child {
-  scroll-snap-align: start;
-}
-/* Keep the end aligned as the last lazy preview learns its natural width. */
-.reply-media-tile:last-child {
-  scroll-snap-align: end;
-}
-.reply-media-tile .reply-image-open[style] {
-  max-width: min(100cqi, calc(var(--strip-height) * var(--reply-image-ratio)));
-  border-radius: var(--strip-radius);
+/* A file that cannot show in place reads as its card. */
+.reply-media-tile:has(.file-card) {
+  width: min(288px, 100%);
+  aspect-ratio: auto;
 }
 .reply-media-tile :is(.reply-image-open, .reply-video-open):focus-visible {
   outline-offset: -3px;
 }
-.reply-media-tile .file-card {
-  width: min(288px, 100cqi);
+.reply-media-grid .reply-image {
+  width: 100%;
+  height: 100%;
 }
-/* Keep the scrollbar's space so hovering never shifts the conversation. */
-.reply-media-strip:hover {
-  --strip-scrollbar: var(--ui-content-primary);
+.reply-media-grid .reply-image-open {
+  width: 100%;
+  height: 100%;
+  border-radius: var(--media-radius);
 }
-.reply-media-strip::-webkit-scrollbar {
-  height: 5px;
+.reply-media-grid .reply-image-open .file-preview-decoded {
+  width: 100%;
+  height: 100%;
 }
-.reply-media-strip::-webkit-scrollbar-track {
-  background: color-mix(in srgb, var(--strip-scrollbar) 4%, transparent);
-  border-radius: 999px;
+.reply-media-grid .reply-image-open img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
-.reply-media-strip::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--strip-scrollbar) 15%, transparent);
-  border-radius: 999px;
+.reply-media-grid .reply-image-placeholder,
+.reply-media-grid .file-preview-image-feedback {
+  height: 100%;
+  min-height: 0;
+  box-sizing: border-box;
 }
-.reply-media-strip::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in srgb, var(--ui-content-primary) 28%, transparent);
+.reply-media-grid .reply-image-retry {
+  position: absolute;
+  inset-inline: 0;
+  bottom: 4px;
+  width: fit-content;
+  margin-inline: auto;
 }
-@supports not selector(::-webkit-scrollbar) {
-  .reply-media-strip {
-    scrollbar-width: thin;
-    scrollbar-color: color-mix(in srgb, var(--strip-scrollbar) 18%, transparent)
-      transparent;
+/* A generation with no file to show: a quiet placeholder while it works,
+   and why once it failed or stopped. */
+.reply-media-status {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 4px;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  padding: 12px;
+  border-radius: var(--media-radius);
+  background: var(--ui-surface-panel-2);
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+  line-height: 1.5;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.reply-media-status > strong {
+  font-weight: 400;
+}
+.reply-media-status[data-state="generating"] {
+  background-image: linear-gradient(
+    100deg,
+    transparent 30%,
+    color-mix(in srgb, var(--ui-surface-panel) 72%, transparent) 50%,
+    transparent 70%
+  );
+  background-size: 250% 100%;
+  animation: reply-media-generating 1.8s ease-in-out infinite;
+}
+@keyframes reply-media-generating {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -150% 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .reply-media-status[data-state="generating"] {
+    animation: none;
+    background-image: none;
   }
 }
 .reply-image-choices {
@@ -11917,6 +11945,10 @@ button.reply-image-open {
    box in the 3:2 of a pending picture at the placeholder's minimum height. */
 .reply-image-open:not([style]) .reply-image-placeholder[aria-busy="true"] {
   width: 120px;
+}
+/* A reply's tile is its own size whatever the picture is. */
+.reply-media-grid .reply-image-open .reply-image-placeholder[aria-busy="true"] {
+  width: auto;
 }
 .reply-image-retry {
   min-height: 44px;
@@ -12776,46 +12808,31 @@ button.run-output-file,
 }
 .reply-video {
   position: relative;
-  max-width: min(100%, 576px);
-  aspect-ratio: 16 / 9;
-  max-height: min(60vh, 480px);
   border-radius: 8px;
 }
-
-.reply-video-cover,
-.reply-video-placeholder {
-  display: grid;
-  container-type: inline-size;
-  place-items: center start;
-  width: min(100%, 576px);
+/* A reply’s video is a square tile like its pictures: the cover fills it. */
+.reply-media-grid .reply-video {
+  width: 100%;
+  height: 100%;
+  border-radius: var(--media-radius);
 }
-.reply-video-cover {
-  aspect-ratio: auto;
-}
-.reply-video-strip .reply-video-cover {
-  display: block;
-  container-type: normal;
-  width: auto;
-  max-width: none;
+.reply-media-grid .reply-video-placeholder {
+  background: var(--ui-surface-panel-2);
 }
 .reply-video-open {
   position: relative;
-  width: min(100%, calc(min(60vh, 480px) * var(--video-ratio)));
-  aspect-ratio: var(--video-ratio);
-  overflow: hidden;
-  border-radius: 16px;
-  background: var(--ui-surface-panel-2);
-}
-.reply-video-strip .reply-video-open {
   display: block;
-  width: min(100cqi, calc(var(--strip-height) * var(--video-ratio)));
-  border-radius: var(--strip-radius);
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border-radius: var(--media-radius, 12px);
+  background: var(--ui-surface-panel-2);
 }
 .reply-video-open canvas {
   display: block;
   width: 100%;
   height: 100%;
-  object-fit: contain;
+  object-fit: cover;
 }
 .reply-video-open:enabled {
   cursor: pointer;
@@ -12825,7 +12842,7 @@ button.run-output-file,
   inset: 0;
   width: 100%;
   height: 100%;
-  object-fit: contain;
+  object-fit: cover;
   border-radius: inherit;
   background: #000;
 }
@@ -12833,20 +12850,14 @@ button.run-output-file,
   background: transparent;
 }
 .reply-video-open .reply-video-play-mark svg {
-  width: 48px;
-  height: 48px;
-  padding: 13px;
-  padding-left: 15px;
-  border-radius: 50%;
-  background: rgb(0 0 0 / 52%);
-  box-shadow: 0 2px 12px rgb(0 0 0 / 12%);
-}
-.reply-video-strip .reply-video-play-mark svg {
-  --play-size: clamp(22px, calc(var(--strip-height) * 0.22), 40px);
+  --play-size: 40px;
   width: var(--play-size);
   height: var(--play-size);
   padding: calc(var(--play-size) * 0.26);
   padding-inline-start: calc(var(--play-size) * 0.31);
+  border-radius: 50%;
+  background: rgb(0 0 0 / 52%);
+  box-shadow: 0 2px 12px rgb(0 0 0 / 12%);
 }
 .reply-video-open:hover .reply-video-play-mark svg {
   background: rgb(0 0 0 / 68%);

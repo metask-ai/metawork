@@ -19,6 +19,7 @@ import { useProcessGroup, type RunToolSource } from "./run-tools.ts";
 import type { ProcessSegment } from "./assistant-output.ts";
 import { processToolKinds } from "../../contracts/contracts.ts";
 import { ToolDetailView } from "./ToolDetailView.tsx";
+import { toolFailure } from "./tool-failure.ts";
 
 function toolActivityMessage(name: string | null): MessageId | null {
   switch (name) {
@@ -330,16 +331,9 @@ function ProcessTool({
   const verb = incomplete
     ? t("process.incomplete")
     : t(keyFor(kind, tool.state));
-  const result = tool.bash?.result;
+  const why = toolFailure(tool, kind);
   const failure =
-    tool.state === "failed"
-      ? (
-          result?.stderr.trim() ||
-          tool.errorDetail?.trim() ||
-          tool.content.trim()
-        ).split(/\r?\n/, 1)[0] ||
-        (result && t("process.exit", { code: result.exitCode }))
-      : null;
+    why && ("text" in why ? why.text : t(why.message, why.values));
   const content = (
     <>
       <span className="run-process-tool-mark" aria-hidden="true" />

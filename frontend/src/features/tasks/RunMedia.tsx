@@ -1,0 +1,137 @@
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import type { OutputView, RunProcess } from "../../contracts/contracts.ts";
+import { RunFiles } from "./RunFiles.tsx";
+import type { MediaSlot } from "./media-grid.ts";
+import {
+  isMediaCall,
+  mediaCall,
+  mediaTiles,
+  mediaToolKinds,
+  type MediaKind,
+} from "./media-calls.ts";
+import { ReplyImageGroup, type ReplyImageItem } from "./ReplyImage.tsx";
+import { ReplyVideoGroup, type ReplyVideoItem } from "./ReplyVideo.tsx";
+import type {
+  FileDescriber,
+  FilePreviewLoader,
+  FileThumbnailLoader,
+} from "./reply-files.ts";
+import { useProcessRecords, type RunToolSource } from "./run-tools.ts";
+
+function useNear(root: RefObject<HTMLElement | null>) {
+  const [near, setNear] = useState(typeof IntersectionObserver === "undefined");
+  useEffect(() => {
+    if (!root.current || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => setNear(entries.some((entry) => entry.isIntersecting)),
+      { rootMargin: "240px" },
+    );
+    observer.observe(root.current);
+    return () => observer.disconnect();
+  }, [root]);
+  return near;
+}
+
+/**
+ * A turn's one component of images, or of videos. Each generation holds a
+ * tile from the moment it starts, in the order the calls started; its file
+ * takes that tile once saved. While the turn works a failed or stopped call
+ * says why in its tile; once it ended only files remain.
+ *
+ * The calls come from the Tool records of the groups that ran them, read
+ * like an open group's. A finished turn reads them only to order two or
+ * more files, once the component is near.
+ */
+export function RunMedia({
+  kind,
+  taskId,
+  runId,
+  outputs,
+  segments,
+  toolSource,
+  active,
+  enabled,
+  describe,
+  load,
+  loadThumbnail,
+}: {
+  kind: MediaKind;
+  taskId: string;
+  runId: string;
+  outputs: readonly OutputView[];
+  segments: RunProcess["segments"];
+  toolSource: RunToolSource;
+  active: boolean;
+  enabled: boolean;
+  describe?: FileDescriber;
+  load?: FilePreviewLoader;
+  loadThumbnail?: FileThumbnailLoader;
+}) {
+  const root = useRef<HTMLDivElement>(null);
+  const near = useNear(root);
+  const tool = mediaToolKinds[kind];
+  const ranges = segments.filter(
+    (segment) =>
+      (segment.tools[tool] ?? 0) > 0 || segment.running?.kind === tool,
+  );
+  const records = useProcessRecords(
+    toolSource,
+    ranges,
+    ranges.length > 0 && (active || (near && outputs.length > 1)),
+  );
+  const calls = useMemo(
+    () =>
+      records?.flatMap((entry) =>
+        "id" in entry && isMediaCall(entry, kind) ? [mediaCall(entry)] : [],
+      ) ?? null,
+    [records, kind],
+  );
+  const tiles = mediaTiles(outputs, calls, !active);
+  const items: (ReplyImageItem & ReplyVideoItem)[] = [];
+  const slots: MediaSlot[] = tiles.map((tile) => {
+    if ("call" in tile) return tile;
+    items.push({
+      target: { kind: "output", taskId, runId, outputId: tile.output.id },
+      displayPath: tile.output.displayPath,
+      openable: tile.output.open !== undefined,
+    });
+    return { key: tile.key, item: items.length - 1 };
+  });
+  const identity = `${runId}:${kind}`;
+  return (
+    <div ref={root} className="run-media" data-media={kind}>
+      {kind === "image" ? (
+        <ReplyImageGroup
+          identity={identity}
+          items={items}
+          slots={slots}
+          enabled={enabled}
+          load={load}
+          loadThumbnail={loadThumbnail}
+          describe={describe}
+        />
+      ) : load && enabled ? (
+        <ReplyVideoGroup
+          identity={identity}
+          items={items}
+          slots={slots}
+          load={load}
+          describe={describe}
+        />
+      ) : (
+        // A video that cannot play now still names itself as a card.
+        <RunFiles
+          taskId={taskId}
+          runId={runId}
+          outputs={tiles.flatMap((tile) =>
+            "output" in tile ? [tile.output] : [],
+          )}
+          enabled={enabled}
+          describe={describe}
+          load={load}
+          loadThumbnail={loadThumbnail}
+        />
+      )}
+    </div>
+  );
+}

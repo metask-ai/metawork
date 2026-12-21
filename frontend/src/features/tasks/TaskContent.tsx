@@ -5,6 +5,7 @@ import {
   type FeedbackRequest,
 } from "../../contracts/feedback.ts";
 import { RunFiles } from "./RunFiles.tsx";
+import { RunMedia } from "./RunMedia.tsx";
 import {
   menuFile,
   type FileDescriber,
@@ -82,7 +83,11 @@ import {
   RunElapsed,
   formatElapsedDuration,
 } from "./RunProcess.tsx";
-import { RunToolsCache, type RunToolsLoader } from "./run-tools.ts";
+import {
+  RunToolsCache,
+  type RunToolSource,
+  type RunToolsLoader,
+} from "./run-tools.ts";
 import { RunFileChangesSummary } from "./RunFileChanges.tsx";
 import {
   deriveTaskReadingPlan,
@@ -2015,21 +2020,24 @@ const RunExchange = memo(function RunExchange({
       onReview={(opener) => onReviewFileChanges(taskId, run.id, opener)}
     />
   );
+  function isDelivery(entry: DisplayEntry) {
+    return entry.kind === "outputs" || entry.kind === "media";
+  }
   function isVisibleDelivery(entry: DisplayEntry) {
-    return entry.kind === "outputs" && outputsEnabled;
+    return isDelivery(entry) && outputsEnabled;
   }
   let responseInfoAt: string | undefined = readingFlow[responseIndex]?.identity;
   if (responseInfoAt) {
     for (const entry of readingFlow.slice(responseIndex + 1)) {
       if (isVisibleDelivery(entry)) responseInfoAt = entry.identity;
-      else if (entry.kind !== "outputs") break;
+      else if (!isDelivery(entry)) break;
     }
   } else if (!presentation.showTerminalNotice) {
     responseInfoAt = readingFlow.filter(isVisibleDelivery).at(-1)?.identity;
   }
   const lastDeliveryEntry = [...readingFlow]
     .reverse()
-    .find((entry) => entry.kind === "outputs")?.identity;
+    .find(isDelivery)?.identity;
   const outputsEntry = outputsEnabled &&
     outputsCount > 0 &&
     run.outputs.length > 0 &&
@@ -2121,6 +2129,14 @@ const RunExchange = memo(function RunExchange({
     if (open && presentation.active) processDisclosure.set(touchedKey, true);
     setDisclosureRevision((value) => value + 1);
   }
+  const toolSource: RunToolSource = {
+    loader: loadRunTools,
+    cache: toolsCache,
+    taskId,
+    runId: run.id,
+    securityEpoch,
+    revision: run.process.revision,
+  };
   let runningTool: RunView["process"]["segments"][number]["running"] = null;
   for (const segment of run.process.segments) {
     if (segment.running) runningTool = segment.running;
@@ -2388,14 +2404,7 @@ const RunExchange = memo(function RunExchange({
             onExpandedChange={
               live ? (open) => toggle(entry.identity, open) : undefined
             }
-            toolSource={{
-              loader: loadRunTools,
-              cache: toolsCache,
-              taskId,
-              runId: run.id,
-              securityEpoch,
-              revision: run.process.revision,
-            }}
+            toolSource={toolSource}
             fileChanges={fileChangesEnabled ? run.fileChanges : null}
             expandedToolIds={expandedToolIds}
             onToolExpandedChange={setToolExpanded}
@@ -2495,6 +2504,39 @@ const RunExchange = memo(function RunExchange({
                 onPreviewWorkspaceFile &&
                 ((path, opener) => onPreviewWorkspaceFile(taskId, path, opener))
               }
+            />
+          </section>
+          {entry.identity === lastDeliveryEntry && outputsEntry}
+          {entry.identity === footerAt && responseFooter}
+        </Message>
+      )
+    ) : entry.kind === "media" ? (
+      outputsEnabled && (
+        <Message
+          role="assistant"
+          key={entry.identity}
+          data-reading-id={entry.identity}
+          data-response-info={
+            entry.identity === footerLeft ? "below" : undefined
+          }
+        >
+          <section
+            className="run-deliverables"
+            aria-label={t("process.deliverables")}
+          >
+            <RunMedia
+              key={securityEpoch}
+              kind={entry.media}
+              taskId={taskId}
+              runId={run.id}
+              outputs={entry.outputs}
+              segments={run.process.segments}
+              toolSource={toolSource}
+              active={presentation.active}
+              enabled={Boolean(synchronized && !responseDisabled)}
+              describe={describeFile}
+              load={loadFilePreview}
+              loadThumbnail={loadFileThumbnail}
             />
           </section>
           {entry.identity === lastDeliveryEntry && outputsEntry}
