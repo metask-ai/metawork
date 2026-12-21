@@ -8,6 +8,7 @@ import {
   RunToolsCache,
   runToolsKey,
   useProcessGroup,
+  useProcessRecords,
 } from "../frontend/src/features/tasks/run-tools.ts";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
@@ -353,4 +354,60 @@ test("a collapsed group reads nothing, reopening reuses the matching revision", 
   view.rerender({ open: false });
   view.rerender({ open: true });
   assert.equal(calls, 1);
+});
+
+test("several groups' records read once each, share an open group's pages, and serve while a new group loads", async () => {
+  const cache = new RunToolsCache();
+  const reads = [];
+  let release;
+  const second = new Promise((resolve) => (release = resolve));
+  const source = {
+    cache,
+    taskId: "1",
+    runId: "1",
+    securityEpoch: "1",
+    revision: "4",
+    loader: async (task, run, cursor, through) => {
+      reads.push([cursor, through]);
+      if (through === "60") await second;
+      return page(through === "60" ? [tool(55)] : [tool(21), tool(40)]);
+    },
+  };
+  const first = { firstOrder: "21", lastOrder: "40" };
+  const later = { firstOrder: "55", lastOrder: "60" };
+  // Not asked: nothing is read.
+  const view = renderHook(
+    ({ ranges, enabled }) => useProcessRecords(source, ranges, enabled),
+    { initialProps: { ranges: [first], enabled: false } },
+  );
+  assert.equal(view.result.current, undefined);
+  assert.deepEqual(reads, []);
+  view.rerender({ ranges: [first], enabled: true });
+  await waitFor(() =>
+    assert.deepEqual(
+      view.result.current?.map((entry) => entry.order),
+      ["21", "40"],
+    ),
+  );
+  // An open group of the same range reads nothing more.
+  const group = renderHook(() => useProcessGroup(source, first, true));
+  assert.equal(group.result.current.page?.status, "ready");
+  // A group that just started does not take the first one's records away.
+  view.rerender({ ranges: [first, later], enabled: true });
+  await waitFor(() => assert.equal(reads.length, 2));
+  assert.deepEqual(
+    view.result.current?.map((entry) => entry.order),
+    ["21", "40"],
+  );
+  await act(async () => release());
+  await waitFor(() =>
+    assert.deepEqual(
+      view.result.current?.map((entry) => entry.order),
+      ["21", "40", "55"],
+    ),
+  );
+  assert.deepEqual(reads, [
+    ["20", "40"],
+    ["54", "60"],
+  ]);
 });

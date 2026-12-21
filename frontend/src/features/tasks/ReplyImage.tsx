@@ -1,7 +1,6 @@
 import {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -32,12 +31,10 @@ import {
   type FileThumbnailLoader,
 } from "./reply-files.ts";
 
-import {
-  navigateMedia,
-  revealMedia,
-  stripLayout,
-  type MediaSize,
-} from "./media-strip.ts";
+import { itemSlots, navigateMedia, type MediaSlot } from "./media-grid.ts";
+import { MediaStatusTile } from "./MediaStatusTile.tsx";
+
+type MediaSize = { width: number; height: number };
 type DecodedPicture = MediaSize & { id: string };
 
 export type ReplyImageItem = {
@@ -89,27 +86,19 @@ type ImageProps = ReplyImageItem &
     thumbnail?: boolean;
   };
 
-const pendingSize = { width: 480, height: 320 };
-const imageBounds = {
-  /** A row of the side panel's list. */
-  thumbnail: { width: 48, height: 36 },
-  /** A picture alone in a reply; several share a strip. */
-  reply: { width: 480, height: 360 },
-};
+/** A row of the side panel's list. A reply's tiles are squares in CSS. */
+const thumbnailBounds = { width: 48, height: 36 };
 
-function imageBox(size: MediaSize, bounds: MediaSize): CSSProperties {
-  // The strip fits each picture to a common height in CSS using the
-  // conversation width. Keep the intrinsic width as the upper bound.
+function thumbnailBox(size: MediaSize): CSSProperties {
   const scale = Math.min(
     1,
-    bounds.width / size.width,
-    bounds.height / size.height,
+    thumbnailBounds.width / size.width,
+    thumbnailBounds.height / size.height,
   );
   return {
     width: `${Math.max(1, Math.round(size.width * scale))}px`,
     aspectRatio: `${size.width} / ${size.height}`,
-    "--reply-image-ratio": size.width / size.height,
-  } as CSSProperties;
+  };
 }
 
 const failure: Picture = {
@@ -127,7 +116,8 @@ function ImageRequest({
   root,
   viewerRail,
   index,
-  strip,
+  grid,
+  layout,
   publish,
 }: {
   id: string;
@@ -135,7 +125,9 @@ function ImageRequest({
   root: RefObject<HTMLDivElement | null>;
   viewerRail: HTMLDivElement | null;
   index: number;
-  strip: boolean;
+  grid: boolean;
+  /** The grid's tiles, by key, in order. */
+  layout: string;
   publish: (key: string, value?: Picture) => void;
 }) {
   const [visible, setVisible] = useState(
@@ -144,7 +136,9 @@ function ImageRequest({
   const asCard = useRef(false);
   useEffect(() => {
     if (typeof IntersectionObserver === "undefined") return;
-    const node = strip ? root.current?.children[index] : root.current;
+    const node = grid
+      ? root.current?.querySelector(`:scope > [data-media-item="${index}"]`)
+      : root.current;
     if (!node) return;
     const visibleNodes = new Set<Element>();
     const observer = new IntersectionObserver(
@@ -155,13 +149,14 @@ function ImageRequest({
         }
         setVisible(visibleNodes.size > 0);
       },
-      { rootMargin: strip ? "240px 0px" : "240px" },
+      { rootMargin: "240px" },
     );
     observer.observe(node);
     const choice = viewerRail?.children[index];
-    if (strip && choice) observer.observe(choice);
+    if (grid && choice) observer.observe(choice);
     return () => observer.disconnect();
-  }, [index, root, viewerRail, strip]);
+    // A tile that moved or took a generation's place is a new element.
+  }, [index, root, viewerRail, grid, layout]);
 
   useEffect(() => {
     if (!visible || !load || asCard.current) return;
@@ -218,21 +213,29 @@ export function ReplyImage({
 }
 
 /**
- * The images of a reply, whatever made them: one alone is a picture within
- * 480 × 360, several share a strip. The viewer steps through all of them.
+ * The images of a reply, whatever made them: square tiles that wrap, one
+ * alone too. A turn's group also holds the tiles of its generations
+ * (`slots`). The viewer steps through the images.
  */
 export function ReplyImageGroup(
   props: ImageOptions & {
     items: ReplyImageItem[];
+    /** The tiles in reading order; by default the items in theirs. */
+    slots?: readonly MediaSlot[];
+    /** What the group stays across new tiles; by default its first image. */
+    identity?: string;
     /** One row of the side panel's list, which opens a tab instead. */
     thumbnail?: boolean;
     onOpen?: ImageProps["onOpen"];
   },
 ) {
-  if (!props.items.length) return null;
+  if (!props.items.length && !props.slots?.length) return null;
   return (
     <ImageGroupContent
-      key={JSON.stringify([props.items[0].target, props.enabled])}
+      key={JSON.stringify([
+        props.identity ?? props.items[0]?.target ?? null,
+        props.enabled,
+      ])}
       {...props}
     />
   );
@@ -240,6 +243,7 @@ export function ReplyImageGroup(
 
 function ImageGroupContent({
   items,
+  slots: givenSlots,
   enabled,
   load,
   loadThumbnail,
@@ -255,7 +259,7 @@ function ImageGroupContent({
   const [previews, setPreviews] = useState<ReadonlyMap<string, Picture>>(
     () => new Map(),
   );
-  // Sizes outlive the preview lease so horizontal scrolling never collapses a released tile.
+  // Whether the picture shown is decoded, which a copy of it needs.
   const [decoded, setDecoded] = useState<Record<string, DecodedPicture>>({});
   const [attempts, setAttempts] = useState<Record<string, number>>({});
   const publish = useCallback((key: string, value?: Picture) => {
@@ -268,27 +272,16 @@ function ImageGroupContent({
     });
   }, []);
   const ids = items.map((item) => JSON.stringify(item.target));
-  const strip = !thumbnail && items.length > 1;
-  const bounds = thumbnail ? imageBounds.thumbnail : imageBounds.reply;
-  function pictureSize(key: string, index: number) {
-    const image = previews.get(key)?.image;
-    const known = decoded[key];
-    if (known && (known.id === image?.id || (strip && !image))) return known;
-    return items[index].size ?? image;
-  }
-  const sizes = strip
-    ? ids.map((key, index) => pictureSize(key, index) ?? pendingSize)
-    : [];
+  const grid = !thumbnail;
+  const slots = givenSlots ?? itemSlots(ids);
+  const layout = slots.map((slot) => slot.key).join("\n");
   const selected = selectedId ? Math.max(0, ids.indexOf(selectedId)) : 0;
   const id = ids[selected];
   const item = items[selected];
-  const { target, displayPath, openable } = item;
-  const menu = menuFile(target, displayPath, { openable });
-  useLayoutEffect(() => {
-    if (!strip || !expanded || !root.current || !opener.current) return;
-    revealMedia(root.current, opener.current);
-  }, [strip, expanded, id, previews, decoded]);
-  // Only the viewer steps through a group; in the reply it is a strip.
+  const menu =
+    item &&
+    menuFile(item.target, item.displayPath, { openable: item.openable });
+  // Only the viewer steps through a group; in the reply it is a grid.
   const choices = () =>
     items.length > 1 ? (
       <MediaChoices
@@ -307,7 +300,14 @@ function ImageGroupContent({
     const picture = items[index];
     const key = ids[index];
     const preview = previews.get(key);
-    const size = sizes[index] ?? pictureSize(key, index);
+    const image = preview?.image;
+    // Only a row of the side panel sizes its picture; a tile is a square.
+    const known = decoded[key];
+    const size = thumbnail
+      ? known && known.id === image?.id
+        ? known
+        : (picture.size ?? image)
+      : undefined;
     if (
       preview &&
       previewNotInline(preview) &&
@@ -324,8 +324,8 @@ function ImageGroupContent({
       <ImageFigure
         opener={index === selected ? opener : undefined}
         item={picture}
-        decoded={!!preview?.image && decoded[key]?.id === preview.image.id}
-        style={size && imageBox(size, strip ? size : bounds)}
+        decoded={!!image && known?.id === image.id}
+        style={size ? thumbnailBox(size) : undefined}
         onDecoded={(value) =>
           setDecoded((previous) => ({ ...previous, [key]: value }))
         }
@@ -355,16 +355,11 @@ function ImageGroupContent({
     );
   }
   return (
-    <FileMenuScope className="reply-media" resetKey={id}>
+    <FileMenuScope className="reply-media" resetKey={id ?? layout}>
       <div
         ref={root}
-        className={
-          strip
-            ? "reply-image-group reply-image-strip reply-media-strip"
-            : undefined
-        }
-        onKeyDown={strip ? navigateMedia : undefined}
-        style={strip ? stripLayout(sizes) : undefined}
+        className={grid ? "reply-image-group reply-media-grid" : undefined}
+        onKeyDown={grid ? navigateMedia : undefined}
       >
         {enabled &&
           ids.map((key, index) => (
@@ -375,21 +370,32 @@ function ImageGroupContent({
               root={root}
               viewerRail={viewerRail}
               index={index}
-              strip={strip}
+              grid={grid}
+              layout={layout}
               publish={publish}
             />
           ))}
-        {strip
-          ? ids.map((key, index) => (
-              <div className="reply-media-tile" key={key}>
-                {figure(index)}
-              </div>
-            ))
-          : figure(selected)}
+        {grid
+          ? slots.map((slot) =>
+              "item" in slot ? (
+                <div
+                  className="reply-media-tile"
+                  key={slot.key}
+                  data-media-item={slot.item}
+                >
+                  {figure(slot.item)}
+                </div>
+              ) : (
+                <div className="reply-media-tile" key={slot.key}>
+                  <MediaStatusTile kind="image" call={slot.call} />
+                </div>
+              ),
+            )
+          : item && figure(selected)}
       </div>
-      {expanded && (
+      {expanded && item && menu && (
         <MediaLightbox
-          target={{ media: target, name: fileName(displayPath) }}
+          target={{ media: item.target, name: fileName(item.displayPath) }}
           load={load}
           file={menu}
           finalFocus={opener}

@@ -12,6 +12,7 @@ import type {
 } from "../../contracts/contracts.ts";
 import { deriveRunPresentation } from "./run-presentation.ts";
 import { transferredRunIds } from "../../stores/run-input.ts";
+import { mediaKinds, mediaToolKinds, type MediaKind } from "./media-calls.ts";
 
 export type AssistantOutputDisposition =
   "commentary" | "provisional" | "final" | "partial";
@@ -110,11 +111,22 @@ export type RunReadingEntry =
   | { kind: "input"; identity: string; input: AdditionalInputView }
   | { kind: "submission"; identity: string; input: ReadingSubmission }
   /**
-   * Outputs shown together. While a Run works, adjacent outputs of one kind
-   * at their places; outputs with no place, at the end of its activity. Once
-   * it completed, all of its outputs below the answer, by kind.
+   * Files shown together. While a Run works, adjacent files at their places;
+   * files with no place, at the end of its activity. Once it completed, all
+   * of its files below the answer and its media.
    */
   | { kind: "outputs"; identity: string; outputs: OutputView[] }
+  /**
+   * A turn's one component of images, or of videos: its outputs of that
+   * kind and the generations it started, after the turn's last content
+   * from its first generation on, running or done.
+   */
+  | {
+      kind: "media";
+      identity: string;
+      media: MediaKind;
+      outputs: OutputView[];
+    }
   | { kind: "local"; identity: string; operationId: string }
   | { kind: "supplement"; identity: string };
 
@@ -172,40 +184,46 @@ function runPlan(
   pendingOrder: string | null,
 ) {
   const presentation = deriveRunPresentation(run);
+  const media = runMedia(run, presentation.active);
+  const files = run.outputs.filter((output) => !inMediaComponent(output));
   const entries = deriveRunReadingFlow(
     run.id,
     run.output,
     run.additionalInputs,
     submissions,
-    run.outputs.filter((output) => output.anchor != null),
+    files.filter((output) => output.anchor != null),
     local,
     run.process.segments,
     denials,
     pendingOrder,
     handled,
   );
-  const boundary = presentation.active
-    ? entries.length
-    : entries.reduce(
-        (last, entry, index) =>
-          entry.kind === "assistant" ||
-          entry.kind === "outputs" ||
-          entry.kind === "group" ||
-          entry.kind === "permission-denied" ||
-          entry.kind === "permission-handled"
-            ? index + 1
-            : last,
-        0,
-      );
-  // An output with no place (older history, or an earlier one this Run
+  // The end of the turn's own content: what it wrote, showed and did.
+  const contentEnd = entries.reduce(
+    (last, entry, index) =>
+      entry.kind === "assistant" ||
+      entry.kind === "outputs" ||
+      entry.kind === "group" ||
+      entry.kind === "permission-denied" ||
+      entry.kind === "permission-handled"
+        ? index + 1
+        : last,
+    0,
+  );
+  const boundary = presentation.active ? entries.length : contentEnd;
+  // A file with no place (older history, or an earlier one this Run
   // updated) belongs to the end of the reply.
-  const unplaced = run.outputs.filter((output) => output.anchor == null);
+  const unplaced = files.filter((output) => output.anchor == null);
   entries.splice(
     boundary,
     0,
     ...(unplaced.length > 0 ? [outputsEntry(run.id, unplaced)] : []),
     { kind: "supplement", identity: `${run.id}:supplement` },
   );
+  // Media read after everything the turn wrote so far, so what it writes
+  // next (after an interjection too) reads above them; messages it has not
+  // answered, and the current step, read below.
+  entries.splice(contentEnd, 0, ...media);
   return {
     run,
     presentation,
@@ -220,6 +238,43 @@ function runPlan(
     handled,
     pendingOrder,
   };
+}
+
+/** An image or a video, whose path shows: it reads in its kind's component. */
+function inMediaComponent(output: OutputView) {
+  return (
+    !output.redacted && (output.kind === "image" || output.kind === "video")
+  );
+}
+
+/**
+ * A turn shows a component of a kind once it has an output of that kind,
+ * or, while it works, once it started a generation of that kind. A turn
+ * that ended with none to show has none.
+ */
+function runMedia(run: RunView, active: boolean) {
+  return mediaKinds.flatMap((media): RunReadingEntry[] => {
+    const outputs = run.outputs.filter(
+      (output) => inMediaComponent(output) && output.kind === media,
+    );
+    const tool = mediaToolKinds[media];
+    const generating =
+      active &&
+      run.process.segments.some(
+        (segment) =>
+          (segment.tools[tool] ?? 0) > 0 || segment.running?.kind === tool,
+      );
+    return outputs.length > 0 || generating
+      ? [
+          {
+            kind: "media",
+            identity: `${run.id}:media:${media}`,
+            media,
+            outputs,
+          },
+        ]
+      : [];
+  });
 }
 
 export type ProcessFold = {
@@ -267,6 +322,7 @@ function completedReadingFlow(
   };
   const before: (RunReadingEntry | ProcessFold)[] = [];
   const deliveries: OutputView[] = [];
+  const media: RunReadingEntry[] = [];
   const after: RunReadingEntry[] = [];
   const later: RunReadingEntry[] = [];
   // User messages never change order among themselves: only the ones after
@@ -287,14 +343,17 @@ function completedReadingFlow(
     entries.some(
       (entry, index) =>
         entry.kind === "outputs" ||
+        entry.kind === "media" ||
         (entry.kind === "group" && index < processEnd),
     );
 
   // The finished turn groups the work together without hiding user input or
-  // permission notices. Its outputs gather below the answer.
+  // permission notices. Its media and files gather below the answer.
   for (const [index, entry] of entries.entries()) {
     if (entry.kind === "outputs") {
       deliveries.push(...entry.outputs);
+    } else if (entry.kind === "media") {
+      media.push(entry);
     } else if (
       index < processEnd &&
       index > lastKeptMessage &&
@@ -358,6 +417,7 @@ function completedReadingFlow(
   const block = outputsByKind(deliveries);
   return [
     ...before,
+    ...media,
     ...(block.length > 0 ? [outputsEntry(runId, block)] : []),
     ...after,
   ];

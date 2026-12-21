@@ -1,0 +1,579 @@
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import test from "node:test";
+import { JSDOM } from "jsdom";
+import { createElement } from "react";
+import { createServer } from "vite";
+import { deriveTaskReadingPlan } from "../frontend/src/features/tasks/assistant-output.ts";
+import {
+  mediaCall,
+  mediaCallFailure,
+  mediaTiles,
+} from "../frontend/src/features/tasks/media-calls.ts";
+import { translate } from "../frontend/src/i18n/runtime.ts";
+import {
+  runToolsCacheFor,
+  withToolSummary,
+} from "./test-support/run-tools-fixture.mjs";
+
+const dom = new JSDOM("<!doctype html><html><body></body></html>", {
+  pretendToBeVisual: true,
+  url: "http://localhost/",
+});
+Object.assign(globalThis, {
+  window: dom.window,
+  document: dom.window.document,
+  Node: dom.window.Node,
+  NodeFilter: dom.window.NodeFilter,
+  DocumentFragment: dom.window.DocumentFragment,
+  Element: dom.window.Element,
+  HTMLElement: dom.window.HTMLElement,
+  HTMLButtonElement: dom.window.HTMLButtonElement,
+  MutationObserver: dom.window.MutationObserver,
+  CustomEvent: dom.window.CustomEvent,
+  getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+  requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window),
+  cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
+  CSS: { escape: (value) => value },
+});
+Object.defineProperty(globalThis, "navigator", {
+  configurable: true,
+  value: dom.window.navigator,
+});
+
+const { act, cleanup, render, waitFor } =
+  await import("./renderer-testing-library.mjs");
+const vite = await createServer({
+  root: join(process.cwd(), "frontend"),
+  appType: "custom",
+  logLevel: "silent",
+  server: { middlewareMode: true },
+});
+const { FileMenuProvider } = await vite.ssrLoadModule(
+  "/src/components/FileMenu.tsx",
+);
+const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
+const { RunMedia } = await vite.ssrLoadModule(
+  "/src/features/tasks/RunMedia.tsx",
+);
+const { RunProcess } = await vite.ssrLoadModule(
+  "/src/features/tasks/RunProcess.tsx",
+);
+test.after(() => vite.close());
+test.afterEach(() => cleanup());
+
+const en = (id, values) => translate("en-US", id, values);
+
+// One GenerateImage call as its Tool record says, started at `order`.
+function generation(order, state, values = {}) {
+  const saved = state === "saved";
+  return {
+    afterOutputCount: 1,
+    bash: null,
+    presentation: null,
+    errorDetail: null,
+    id: `call-${order}`,
+    order: String(order),
+    name: "GenerateImage",
+    input: '{"prompt":"the sea"}',
+    progress: "",
+    content: saved
+      ? `{"status":"saved","path":"generated-images/${order}.png"}`
+      : "",
+    state: saved ? "completed" : state,
+    isError: state === "failed",
+    elapsedMs: "1",
+    inputTruncated: false,
+    progressTruncated: false,
+    contentTruncated: false,
+    redacted: false,
+    fileRefs: saved
+      ? [
+          {
+            id: `ref-${order}`,
+            title: "",
+            displayPath: `generated-images/${order}.png`,
+          },
+        ]
+      : [],
+    ...values,
+  };
+}
+const failedWith = (order, result) =>
+  generation(order, "failed", { content: JSON.stringify(result) });
+
+// An image output, registered when its call or presentation finished.
+function image(id, path, order) {
+  return {
+    id,
+    displayPath: path,
+    kind: "image",
+    anchor: { afterOutputCount: 1, presentationOrder: String(order) },
+    sizeBytes: "1",
+    redacted: false,
+  };
+}
+const generated = (order, registered) =>
+  image(`out-${order}`, `generated-images/${order}.png`, registered);
+
+const tileLabels = (tiles) =>
+  tiles.map((tile) =>
+    "output" in tile
+      ? `${tile.key}=${tile.output.id}`
+      : `${tile.key}=${tile.call.state}`,
+  );
+
+test("each generation holds its tile from its start, in the order the calls started, and its image takes that tile", () => {
+  const calls = [
+    generation(2, "running"),
+    generation(3, "running"),
+    generation(4, "running"),
+  ].map(mediaCall);
+  assert.deepEqual(tileLabels(mediaTiles([], calls, false)), [
+    "call:2=generating",
+    "call:3=generating",
+    "call:4=generating",
+  ]);
+  // The third finishes first: its image fills its own tile, in place.
+  const third = [calls[0], calls[1], mediaCall(generation(4, "saved"))];
+  assert.deepEqual(tileLabels(mediaTiles([generated(4, 5)], third, false)), [
+    "call:2=generating",
+    "call:3=generating",
+    "call:4=out-4",
+  ]);
+  // Then the first: still in the order the calls started, not finished.
+  const done = [
+    mediaCall(generation(2, "saved")),
+    calls[1],
+    mediaCall(generation(4, "saved")),
+  ];
+  assert.deepEqual(
+    tileLabels(mediaTiles([generated(4, 5), generated(2, 6)], done, false)),
+    ["call:2=out-2", "call:3=generating", "call:4=out-4"],
+  );
+  // Saved, but its file not registered yet: still on its way.
+  assert.deepEqual(
+    tileLabels(mediaTiles([], [mediaCall(generation(2, "saved"))], false)),
+    ["call:2=generating"],
+  );
+});
+
+test("an image no generation made joins where it was registered", () => {
+  const calls = [generation(2, "running"), generation(6, "running")].map(
+    mediaCall,
+  );
+  const presented = image("shown", "downloads/one.jpg", 4);
+  assert.deepEqual(tileLabels(mediaTiles([presented], calls, false)), [
+    "call:2=generating",
+    "output:shown=shown",
+    "call:6=generating",
+  ]);
+  // Without the calls, every image reads where the Host placed it.
+  assert.deepEqual(
+    tileLabels(
+      mediaTiles([generated(6, 7), presented, generated(2, 9)], null, true),
+    ),
+    ["output:shown=shown", "output:out-6=out-6", "output:out-2=out-2"],
+  );
+  // A path saved twice shows once, where it was saved last.
+  const again = [
+    mediaCall(generation(2, "saved")),
+    mediaCall(
+      generation(5, "saved", {
+        fileRefs: [
+          { id: "r", title: "", displayPath: "generated-images/2.png" },
+        ],
+      }),
+    ),
+  ];
+  assert.deepEqual(tileLabels(mediaTiles([generated(2, 6)], again, true)), [
+    "call:5=out-2",
+  ]);
+});
+
+test("a failed or stopped generation says why while the turn works, and leaves no tile once it ended", () => {
+  const calls = [
+    mediaCall(generation(2, "saved")),
+    mediaCall(failedWith(3, { status: "provider_rejected" })),
+    mediaCall(failedWith(4, { status: "cancelled" })),
+    mediaCall(generation(5, "running")),
+  ];
+  const outputs = [generated(2, 6)];
+  assert.deepEqual(tileLabels(mediaTiles(outputs, calls, false)), [
+    "call:2=out-2",
+    "call:3=failed",
+    "call:4=stopped",
+    "call:5=generating",
+  ]);
+  // Completed, stopped, failed or interrupted alike: images only.
+  assert.deepEqual(tileLabels(mediaTiles(outputs, calls, true)), [
+    "call:2=out-2",
+  ]);
+  // None succeeded: nothing to show.
+  assert.deepEqual(mediaTiles([], calls.slice(1), true), []);
+});
+
+test("a generation's failure reads as the reason its result names, and as a plain failure without one", () => {
+  const says = (result) =>
+    [en, (id) => translate("zh-CN", id)].map((t) =>
+      t(mediaCallFailure(mediaCall(failedWith(3, result)))),
+    );
+  const failed = { status: "provider_rejected" };
+  assert.deepEqual(says({ ...failed, reason: "insufficient_balance" }), [
+    "Insufficient balance",
+    "余额不足",
+  ]);
+  assert.deepEqual(
+    says({ ...failed, reason: "quota_exhausted" })[1],
+    "授权额度已用完",
+  );
+  assert.deepEqual(
+    says({ ...failed, reason: "content_rejected" })[1],
+    "内容不符合服务商要求",
+  );
+  assert.deepEqual(
+    says({ status: "outcome_unknown", reason: "timeout" })[1],
+    "生成超时",
+  );
+  // Before the Host names reasons, after a reason this version does not
+  // know, and from a result that is not readable: a plain failure.
+  for (const result of [
+    failed,
+    { status: "output_failed", reason: "cleanup_incomplete" },
+    { ...failed, reason: "something_new" },
+  ])
+    assert.deepEqual(says(result), ["Generation failed", "生成失败"]);
+  assert.equal(
+    mediaCallFailure(mediaCall(generation(3, "failed", { content: "{" }))),
+    "media.failed",
+  );
+  assert.deepEqual(says({ status: "cancelled" }), ["Stopped", "已停止"]);
+});
+
+// ---- Where a turn's images read --------------------------------------
+
+function output(values = {}) {
+  return {
+    commentary: [],
+    response: "",
+    responseKind: null,
+    provisional: "",
+    redacted: false,
+    provisionalRedacted: false,
+    ...values,
+  };
+}
+function interjection(id, anchor, order, state = "adopted") {
+  const operationId = `send-${id}`;
+  return {
+    id,
+    afterOutputCount: anchor,
+    text: `input ${id}`,
+    redacted: false,
+    operationId,
+    sequence: Number(id),
+    adoptedTurn: null,
+    order: null,
+    state,
+    submission: {
+      operationId,
+      receivedAtUnixMs: null,
+      anchorRunId: "7",
+      afterOutputCount: anchor,
+      presentationOrder: order,
+    },
+  };
+}
+function turn({ phase = "running", tools, outputs = [], ...values }) {
+  const run = withToolSummary({
+    id: "7",
+    submission: null,
+    phase,
+    terminal: phase === "running" ? null : { outcome: phase },
+    activity: null,
+    tools,
+    additionalInputs: [],
+    input: { kind: "text", text: "draw the sea", redacted: false },
+    output: output(),
+    ...values,
+  });
+  run.outputs = outputs;
+  // The generations ran after the first sentence.
+  for (const segment of run.process.segments) segment.afterOutputCount = 1;
+  return run;
+}
+const flowOf = (run) =>
+  deriveTaskReadingPlan({ runs: [run], inputSubmissions: [] }).runs[0].flow;
+const labels = (flow) =>
+  flow.map((entry) =>
+    entry.kind === "assistant"
+      ? entry.parts.map((part) => part.ordinal)
+      : entry.kind === "media"
+        ? `${entry.identity}[${entry.outputs.map((item) => item.id)}]`
+        : entry.kind === "input"
+          ? `user:${entry.input.id}`
+          : entry.kind,
+  );
+
+test("a turn's images read after its content from the first generation on, and stay there once it completed", () => {
+  const drawing = output({ commentary: ["Drawing"] });
+  const started = turn({ output: drawing, tools: [generation(2, "running")] });
+  assert.deepEqual(labels(flowOf(started)), [
+    [0],
+    "group",
+    "7:media:image[]",
+    "supplement",
+  ]);
+  // What the model writes next reads above it.
+  const writing = turn({
+    output: { ...drawing, provisional: "Here it is" },
+    tools: [generation(2, "saved")],
+    outputs: [generated(2, 3)],
+  });
+  assert.deepEqual(labels(flowOf(writing)), [
+    [0],
+    "group",
+    [1],
+    "7:media:image[out-2]",
+    "supplement",
+  ]);
+  // Completed: the same component, still after the answer and above the
+  // reply's status bar.
+  const done = turn({
+    phase: "completed",
+    output: { ...drawing, response: "Here it is", responseKind: "final" },
+    tools: [generation(2, "saved")],
+    outputs: [generated(2, 3)],
+  });
+  assert.deepEqual(labels(flowOf(done)), [
+    "fold",
+    [1],
+    "7:media:image[out-2]",
+    "supplement",
+  ]);
+  // Nothing generated: a turn that ended shows no component.
+  for (const phase of ["completed", "stopped", "failed", "interrupted"])
+    assert.equal(
+      flowOf(
+        turn({
+          phase,
+          output: { ...drawing, response: "Sorry", responseKind: "final" },
+          tools: [failedWith(2, { status: "provider_rejected" })],
+        }),
+      ).some((entry) => entry.kind === "media"),
+      false,
+      phase,
+    );
+});
+
+test("after an interjection the model's reply reads above the images, which move down once", () => {
+  const drawing = output({ commentary: ["Drawing"] });
+  const tools = [generation(2, "running")];
+  const interjected = turn({
+    output: drawing,
+    tools,
+    additionalInputs: [interjection("1", 1, "3")],
+  });
+  assert.deepEqual(labels(flowOf(interjected)), [
+    [0],
+    "group",
+    "7:media:image[]",
+    "user:1",
+    "supplement",
+  ]);
+  const answered = turn({
+    output: { ...drawing, provisional: "Made it bluer" },
+    tools,
+    additionalInputs: [interjection("1", 1, "3")],
+  });
+  assert.deepEqual(labels(flowOf(answered)), [
+    [0],
+    "group",
+    "user:1",
+    [1],
+    "7:media:image[]",
+    "supplement",
+  ]);
+});
+
+// ---- The component ------------------------------------------------------
+
+function view(child) {
+  return createElement(
+    I18nContext.Provider,
+    { value: { locale: "en-US", setLocale: () => {}, t: en } },
+    createElement(
+      FileMenuProvider,
+      {
+        value: {
+          connected: true,
+          canReference: true,
+          perform: async () => null,
+        },
+      },
+      child,
+    ),
+  );
+}
+const picture = (id) => ({
+  state: "ready",
+  image: {
+    id,
+    mediaType: "image/png",
+    width: 1024,
+    height: 576,
+    original: null,
+    securityEpoch: "1",
+    src: `data:image/png;base64,${id}`,
+    valid: () => true,
+    current: () => true,
+    subscribe: () => () => {},
+    beginDecode: async () => () => {},
+  },
+  source: null,
+  release: () => {},
+});
+function media(run) {
+  const task = { id: "3", runs: [run] };
+  const { process } = withToolSummary(run);
+  return view(
+    createElement(RunMedia, {
+      kind: "image",
+      taskId: "3",
+      runId: "7",
+      outputs: run.outputs,
+      segments: run.process.segments,
+      toolSource: {
+        taskId: "3",
+        runId: "7",
+        securityEpoch: "1",
+        cache: runToolsCacheFor(task, "1"),
+        revision: process.revision,
+      },
+      active: run.phase === "running",
+      enabled: true,
+      load: async () => assert.fail("a tile shows the reduced image"),
+      loadThumbnail: async (target) => picture(target.outputId),
+    }),
+  );
+}
+const tiles = (container) => [
+  ...container.querySelectorAll(".reply-media-grid > .reply-media-tile"),
+];
+
+test("a placeholder says it is generating, without progress or time, and its image replaces it in place", async () => {
+  const tools = [generation(2, "running"), generation(3, "running")];
+  const mounted = render(media(turn({ tools })));
+  await waitFor(() => assert.equal(tiles(mounted.container).length, 2));
+  const [first, second] = tiles(mounted.container);
+  for (const tile of [first, second]) {
+    const status = tile.querySelector(".reply-media-status");
+    assert.equal(status.getAttribute("aria-busy"), "true");
+    assert.equal(status.dataset.state, "generating");
+    // Read aloud as generating an image; shown as generating, and nothing
+    // that pretends to know how far along it is.
+    assert.equal(
+      status.querySelector(".sr-only").textContent,
+      "Generating an image",
+    );
+    assert.equal(
+      status.querySelector('[aria-hidden="true"]').textContent,
+      "Generating",
+    );
+    assert.doesNotMatch(status.textContent, /\d/);
+  }
+  // The second call finishes first; its picture fills its own tile.
+  mounted.rerender(
+    media(
+      turn({
+        tools: [tools[0], generation(3, "saved")],
+        outputs: [generated(3, 4)],
+      }),
+    ),
+  );
+  await waitFor(() => assert.ok(second.querySelector("img")));
+  const after = tiles(mounted.container);
+  assert.equal(after.length, 2);
+  assert.ok(after[0] === first, "the first tile stays");
+  assert.ok(after[1] === second, "the same tile, not a new one");
+  assert.ok(first.querySelector(".reply-media-status"));
+  assert.equal(
+    second.querySelector("button.reply-image-open").getAttribute("aria-label"),
+    "Preview generated-images/3.png",
+  );
+});
+
+test("a failed tile says why while the turn works and is gone once it ended, with nothing left when none succeeded", async () => {
+  const tools = [
+    generation(2, "saved"),
+    failedWith(3, {
+      status: "provider_rejected",
+      reason: "insufficient_balance",
+    }),
+    failedWith(4, { status: "provider_rejected" }),
+    failedWith(5, { status: "cancelled" }),
+  ];
+  const outputs = [generated(2, 6)];
+  const mounted = render(media(turn({ tools, outputs })));
+  await waitFor(() => assert.equal(tiles(mounted.container).length, 4));
+  assert.deepEqual(
+    tiles(mounted.container)
+      .slice(1)
+      .map((tile) => tile.textContent),
+    ["Generation failedInsufficient balance", "Generation failed", "Stopped"],
+  );
+  for (const phase of ["completed", "stopped"]) {
+    mounted.rerender(media(turn({ phase, tools, outputs })));
+    await waitFor(() => assert.equal(tiles(mounted.container).length, 1));
+    assert.ok(
+      tiles(mounted.container)[0].querySelector("button.reply-image-open"),
+    );
+  }
+  mounted.rerender(media(turn({ phase: "failed", tools: tools.slice(1) })));
+  await waitFor(() => assert.equal(tiles(mounted.container).length, 0));
+});
+
+test("a failed generation's process row says the reason, never its result's JSON", async () => {
+  const run = turn({
+    phase: "completed",
+    tools: [
+      failedWith(2, { status: "provider_rejected", reason: "quota_exhausted" }),
+      failedWith(3, { status: "provider_rejected" }),
+    ],
+  });
+  const mounted = render(
+    view(
+      createElement(RunProcess, {
+        segment: run.process.segments[0],
+        toolSource: {
+          taskId: "3",
+          runId: "7",
+          securityEpoch: "1",
+          cache: runToolsCacheFor({ id: "3", runs: [run] }, "1"),
+          revision: run.process.revision,
+        },
+        terminal: true,
+        expandedToolIds: new Set(),
+        onToolExpandedChange: () => {},
+      }),
+    ),
+  );
+  await waitFor(() =>
+    assert.equal(mounted.container.querySelectorAll("li").length, 2),
+  );
+  const rows = [...mounted.container.querySelectorAll("li")];
+  assert.equal(
+    rows[0].querySelector(".run-process-tool-failure").textContent,
+    "Authorized quota used up",
+  );
+  // Without a reason the row's own "failed" says it.
+  assert.ok(
+    rows[1].querySelector(".run-process-tool-failure") === null,
+    "no reason to show",
+  );
+  for (const row of rows) {
+    assert.match(row.textContent, /^Image generation failed/);
+    assert.doesNotMatch(row.textContent, /[{}"]/);
+  }
+  await act(async () => {});
+});

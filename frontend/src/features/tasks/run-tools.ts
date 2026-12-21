@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+} from "react";
 import type { RunProcessPage } from "../../contracts/contracts.ts";
 
 export type RunToolsLoader = (
@@ -231,4 +237,82 @@ export function useProcessGroup(
         : undefined,
     retry: () => read(true),
   };
+}
+
+/**
+ * The records of several groups of one Run, read the way an open group
+ * reads them and from the same pages: a group shown open reads nothing
+ * twice. A group that just started adds its records once its first page is
+ * ready, while the others keep theirs; undefined until any page is ready.
+ */
+export function useProcessRecords(
+  source: RunToolSource,
+  ranges: readonly ProcessRange[],
+  enabled: boolean,
+): RunProcessPage["entries"] | undefined {
+  const { taskId, runId, securityEpoch, loader, cache, revision } = source;
+  const base = runToolsKey(taskId, runId, securityEpoch);
+  const identity = JSON.stringify(
+    ranges.map(({ firstOrder, lastOrder }) => [firstOrder, lastOrder]),
+  );
+  const last = useRef<(GroupPage | undefined)[]>([]);
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      const groups = JSON.parse(identity) as [string, string][];
+      const stops = groups.map(([first]) =>
+        cache.subscribe(base + ":" + first, listener),
+      );
+      return () => stops.forEach((stop) => stop());
+    },
+    [cache, base, identity],
+  );
+  const get = useCallback(() => {
+    const groups = JSON.parse(identity) as [string, string][];
+    const pages = groups.map(([first]) => cache.get(base + ":" + first));
+    const previous = last.current;
+    if (
+      pages.length === previous.length &&
+      pages.every((page, index) => page === previous[index])
+    )
+      return previous;
+    return (last.current = pages);
+  }, [cache, base, identity]);
+  const pages = useSyncExternalStore(subscribe, get, get);
+  useEffect(() => {
+    if (!enabled || !loader) return;
+    const timers = (JSON.parse(identity) as [string, string][]).map(
+      ([firstOrder, lastOrder]) => {
+        const read = () =>
+          void cache.read(
+            loader,
+            taskId,
+            runId,
+            securityEpoch,
+            { firstOrder, lastOrder },
+            revision,
+          );
+        const delay = cache.refreshDelay(base + ":" + firstOrder);
+        if (delay === 0) return void read();
+        return setTimeout(read, delay);
+      },
+    );
+    return () => timers.forEach((timer) => clearTimeout(timer));
+  }, [
+    enabled,
+    loader,
+    cache,
+    base,
+    identity,
+    taskId,
+    runId,
+    securityEpoch,
+    revision,
+  ]);
+  // Pages already read serve whether or not this reader asks for more.
+  return useMemo(() => {
+    const ready = pages.filter((page) => page?.status === "ready");
+    return ready.length > 0 || pages.length === 0
+      ? ready.flatMap((page) => page!.entries)
+      : undefined;
+  }, [pages]);
 }

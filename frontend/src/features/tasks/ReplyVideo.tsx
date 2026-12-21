@@ -2,9 +2,9 @@ import {
   useCallback,
   useEffect,
   useRef,
-  useLayoutEffect,
   useState,
   type CSSProperties,
+  type ReactNode,
   type RefObject,
 } from "react";
 import type {
@@ -22,13 +22,9 @@ import { useI18n } from "../../i18n/context.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { DescribedFileCard } from "./DescribedFileCard.tsx";
 import { fileName } from "./FileCard.tsx";
-import {
-  navigateMedia,
-  revealMedia,
-  stripLayout,
-  type MediaSize,
-} from "./media-strip.ts";
+import { itemSlots, navigateMedia, type MediaSlot } from "./media-grid.ts";
 import { MediaChoices } from "./MediaChoices.tsx";
+import { MediaStatusTile } from "./MediaStatusTile.tsx";
 import {
   menuFile,
   previewNotInline,
@@ -45,8 +41,52 @@ type Options = {
   load: FilePreviewLoader;
   describe?: FileDescriber;
 };
-type GroupProps = Options & { items: ReplyVideoItem[] };
+type GroupProps = Options & {
+  items: ReplyVideoItem[];
+  /** The tiles in reading order; by default the items in theirs. */
+  slots?: readonly MediaSlot[];
+  /** What the group stays across new tiles; by default its first video. */
+  identity?: string;
+};
 type Still = HTMLCanvasElement;
+type MediaSize = { width: number; height: number };
+
+/** The grid of a reply's media: each slot a square tile, in order. */
+function MediaGrid({
+  slots,
+  className,
+  gridRef,
+  tile,
+}: {
+  slots: readonly MediaSlot[];
+  className: string;
+  gridRef?: RefObject<HTMLDivElement | null>;
+  tile: (item: number) => ReactNode;
+}) {
+  return (
+    <div
+      ref={gridRef}
+      className={`${className} reply-media-grid`}
+      onKeyDown={navigateMedia}
+    >
+      {slots.map((slot) =>
+        "item" in slot ? (
+          <div
+            key={slot.key}
+            className="reply-media-tile"
+            data-media-item={slot.item}
+          >
+            {tile(slot.item)}
+          </div>
+        ) : (
+          <div key={slot.key} className="reply-media-tile">
+            <MediaStatusTile kind="video" call={slot.call} />
+          </div>
+        ),
+      )}
+    </div>
+  );
+}
 
 function useVisible(root: RefObject<HTMLElement | null>, margin: string) {
   const [visible, setVisible] = useState(
@@ -283,24 +323,38 @@ export function ReplyVideo({
   );
 }
 
+/**
+ * The videos of a reply, whatever made them: square tiles that wrap, one
+ * alone too, with a turn's generations among them (`slots`).
+ */
 export function ReplyVideoGroup(props: GroupProps) {
-  if (!props.items.length) return null;
-  return <VideoGroup key={JSON.stringify(props.items[0].target)} {...props} />;
+  if (!props.items.length && !props.slots?.length) return null;
+  return (
+    <VideoGroup
+      key={props.identity ?? JSON.stringify(props.items[0]?.target ?? null)}
+      {...props}
+    />
+  );
 }
 
-function VideoGroup({ items, load, describe }: GroupProps) {
+function VideoGroup({ items, slots: givenSlots, load, describe }: GroupProps) {
   const root = useRef<HTMLDivElement>(null);
   const near = useVisible(root, "240px");
   const [choice, setChoice] = useState<string>();
   const ids = items.map((item) => JSON.stringify(item.target));
+  const slots = givenSlots ?? itemSlots(ids);
   const index = Math.max(0, ids.indexOf(choice ?? ""));
   const id = ids[index];
   return (
-    <FileMenuScope className="reply-media" resetKey={id}>
+    <FileMenuScope
+      className="reply-media"
+      resetKey={id ?? slots.map((slot) => slot.key).join("\n")}
+    >
       <div ref={root}>
-        {near ? (
+        {near && items.length > 0 ? (
           <VideoGallery
             items={items}
+            slots={slots}
             ids={ids}
             selected={index}
             load={load}
@@ -308,7 +362,12 @@ function VideoGroup({ items, load, describe }: GroupProps) {
             select={(next) => setChoice(ids[next])}
           />
         ) : (
-          <div className="reply-video reply-video-placeholder" />
+          // Tiles keep their places until the covers are near.
+          <MediaGrid
+            slots={slots}
+            className="reply-video-group"
+            tile={() => <div className="reply-video reply-video-placeholder" />}
+          />
         )}
       </div>
     </FileMenuScope>
@@ -330,6 +389,7 @@ function useVideoCovers(
   row: RefObject<HTMLDivElement | null>,
   rail: HTMLDivElement | null,
   load: FilePreviewLoader,
+  layout: string,
   playingId?: string,
 ) {
   const [covers, setCovers] = useState<Map<string, Cover>>(() => new Map());
@@ -337,9 +397,18 @@ function useVideoCovers(
   const count = ids.length;
   useEffect(() => {
     const list = rail ?? row.current;
-    if (!list || typeof IntersectionObserver === "undefined") return;
-    const positions = new Map(
-      Array.from(list.children, (el, index) => [el, index]),
+    // A video alone keeps its own source for its cover: no stills to read.
+    if (count < 2 || !list || typeof IntersectionObserver === "undefined")
+      return;
+    // The viewer lists the videos alone; the reply's grid has generations
+    // among them, and each video's tile names it.
+    const positions = new Map<Element, number>(
+      rail
+        ? Array.from(rail.children, (el, index) => [el, index])
+        : Array.from(list.children).flatMap((el): [Element, number][] => {
+            const item = el.getAttribute("data-media-item");
+            return item === null ? [] : [[el, Number(item)]];
+          }),
     );
     const observer = new IntersectionObserver((entries) => {
       setVisible((previous) => {
@@ -355,7 +424,7 @@ function useVideoCovers(
     });
     for (const element of positions.keys()) observer.observe(element);
     return () => observer.disconnect();
-  }, [count, row, rail]);
+  }, [count, row, rail, layout]);
 
   const pending =
     count > 1
@@ -486,20 +555,24 @@ function VideoCover({
 
 function VideoGallery({
   items,
+  slots,
   load,
   describe,
   selected,
   select,
   ids,
 }: GroupProps & {
+  slots: readonly MediaSlot[];
   selected: number;
   select: (index: number) => void;
   ids: string[];
 }) {
   const { t } = useI18n();
   const item = items[selected];
+  // Several videos keep stills only; one keeps its source to play.
   const strip = items.length > 1;
   const id = ids[selected];
+  const layout = slots.map((slot) => slot.key).join("\n");
   const row = useRef<HTMLDivElement>(null);
   const opener = useRef<HTMLButtonElement>(null);
   const [rail, setRail] = useState<HTMLDivElement | null>(null);
@@ -524,18 +597,12 @@ function VideoGallery({
     pending,
     snapshot,
     source: coverSource,
-  } = useVideoCovers(ids, row, rail, load, viewer ? id : undefined);
-  const sizes = ids.map((key) => {
-    const cover = covers.get(key);
-    return typeof cover === "object" ? cover.size : defaultSize;
-  });
+  } = useVideoCovers(ids, row, rail, load, layout, viewer ? id : undefined);
+  const selectedCover = covers.get(id);
   const size = video && ready?.video === video ? ready.size : undefined;
-  const playerSize = size ?? sizes[selected];
-
-  useLayoutEffect(() => {
-    if (strip && viewer && row.current && opener.current)
-      revealMedia(row.current, opener.current);
-  }, [strip, viewer, id, covers]);
+  const playerSize =
+    size ??
+    (typeof selectedCover === "object" ? selectedCover.size : defaultSize);
   function coverFor(index: number) {
     const key = ids[index];
     const cover = covers.get(key);
@@ -564,22 +631,12 @@ function VideoGallery({
   }
   return (
     <>
-      {strip ? (
-        <div
-          ref={row}
-          className="reply-video-group reply-video-strip reply-media-strip"
-          style={stripLayout(sizes)}
-          onKeyDown={navigateMedia}
-        >
-          {ids.map((key, index) => (
-            <div key={key} className="reply-media-tile">
-              {coverFor(index)}
-            </div>
-          ))}
-        </div>
-      ) : (
-        coverFor(0)
-      )}
+      <MediaGrid
+        gridRef={row}
+        slots={slots}
+        className="reply-video-group"
+        tile={coverFor}
+      />
       {viewer && (
         <Dialog.Root
           open={viewer === "open"}

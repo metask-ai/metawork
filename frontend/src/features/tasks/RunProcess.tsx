@@ -19,6 +19,7 @@ import { useProcessGroup, type RunToolSource } from "./run-tools.ts";
 import type { ProcessSegment } from "./assistant-output.ts";
 import { processToolKinds } from "../../contracts/contracts.ts";
 import { ToolDetailView } from "./ToolDetailView.tsx";
+import { mediaCall, mediaCallFailure } from "./media-calls.ts";
 
 function toolActivityMessage(name: string | null): MessageId | null {
   switch (name) {
@@ -332,14 +333,16 @@ function ProcessTool({
     : t(keyFor(kind, tool.state));
   const result = tool.bash?.result;
   const failure =
-    tool.state === "failed"
-      ? (
-          result?.stderr.trim() ||
-          tool.errorDetail?.trim() ||
-          tool.content.trim()
-        ).split(/\r?\n/, 1)[0] ||
-        (result && t("process.exit", { code: result.exitCode }))
-      : null;
+    tool.state !== "failed"
+      ? null
+      : kind === "generate_image" || kind === "generate_video"
+        ? generationFailure(tool, t)
+        : (
+            result?.stderr.trim() ||
+            tool.errorDetail?.trim() ||
+            tool.content.trim()
+          ).split(/\r?\n/, 1)[0] ||
+          (result && t("process.exit", { code: result.exitCode }));
   const content = (
     <>
       <span className="run-process-tool-mark" aria-hidden="true" />
@@ -408,6 +411,15 @@ function ProcessTool({
       {hasDetails && expanded && <ToolDetailView id={detailId} tool={tool} />}
     </li>
   );
+}
+
+/**
+ * A generation's row says why it failed as its tile does, never its result's
+ * JSON. With no known reason the row's own "failed" already says it all.
+ */
+function generationFailure(tool: ToolView, t: I18nValue["t"]) {
+  const message = mediaCallFailure(mediaCall(tool));
+  return message === "media.failed" ? null : t(message);
 }
 
 function kindForName(name: string): ProcessToolKind {
