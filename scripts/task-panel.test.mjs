@@ -14432,7 +14432,13 @@ for (const initiallyOpen of [false, true]) {
     ctx.mock.timers.enable({ apis: ["setTimeout"] });
     fireEvent.click(reply, { detail: 1 });
     const dialog = screen.getByRole("dialog", { name: "scene.png" });
-    assert.ok(within(dialog).getByText("Loading preview…"));
+    // The viewer stays dark while it reads; only screen readers hear it.
+    assert.ok(
+      within(dialog)
+        .getByText("Loading preview…")
+        .classList.contains("sr-only"),
+      "the viewer shows loading text while it reads the original",
+    );
     assert.equal(requests().length, 1);
     const original = requests()[0];
     assert.deepEqual(original.target, imageOutputTarget("scene"));
