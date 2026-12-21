@@ -765,6 +765,14 @@ pub const InputSubmission = struct {
     restore_failed_revision: ?u64 = null,
 };
 
+/// Why an execution process that took a Run with it went, as the execution
+/// link judged it when it noticed the loss (#701 P3).
+pub const ExecutionLoss = enum { resource_exhaustion, unexpected };
+
+/// At most this many names of tools that never reported a result are kept
+/// for a restored Run's recovery note.
+pub const max_unfinished_tool_names = 32;
+
 /// Where a waiting message goes: a Run of its own, or the Run in flight the
 /// user explicitly inserted it into.
 pub const InputDelivery = union(enum) {
@@ -1414,6 +1422,24 @@ pub const RunRecord = struct {
     /// `task_policy.runSuperseded`, which also knows when a supersession is
     /// not in force.
     superseded_by_run_id: ?u64 = null,
+    /// The earlier Run whose ended turn this Run continues, when a recovery
+    /// command started it (#701). Durable: a continuation that is lost in
+    /// its own turn leads back through it to what the user asked for.
+    recovery_source_run_id: ?u64 = null,
+    /// Why the execution process that took this Run's turn went, recorded
+    /// when the loss was noticed. Durable; null for every other ending. Main
+    /// thread only: the loss can be noticed before or after the Run's own
+    /// terminal arrives, and only `executionLoss` decides whether it is this
+    /// Run's ending.
+    execution_loss: ?ExecutionLoss = null,
+    /// The route id of the Session this Run was prepared on, which a lost
+    /// execution process names in its range. Runtime-only.
+    route_id: ?u64 = null,
+    /// Restored history only: the names of this Run's tools that never
+    /// reported a result. Restore drops their records, and a recovery note
+    /// still names them as unknown. Projected copies, at most
+    /// `max_unfinished_tool_names`.
+    unfinished_tools: [][]u8 = &.{},
     generation: u64,
     execution_generation: u64,
     execution_protocol: Protocol,
@@ -2173,6 +2199,15 @@ pub fn terminalPayload(run: *const RunRecord) ?*const TerminalPayload {
 pub fn productTerminalPayload(run: *const RunRecord) ?*const TerminalPayload {
     if (!run.event_stream_finalized) return null;
     return terminalPayload(run);
+}
+
+/// Why the execution process that took this Run's turn went, when that is
+/// how the Run ended: it ended `session_close`, and the loss of its Session's
+/// process was recorded for it. Null for every other Run.
+pub fn executionLoss(run: *const RunRecord) ?ExecutionLoss {
+    const terminal = productTerminalFacts(run) orelse return null;
+    if (terminal.cause != .session_close) return null;
+    return run.execution_loss;
 }
 
 pub fn productTerminalFacts(run: *const RunRecord) ?ProductTerminalFacts {

@@ -975,6 +975,10 @@ pub const RunWire = struct {
     conversation_position: ?u64 = null,
     /// The Run whose rewind took this one's turn out of the Conversation.
     superseded_by_run_id: ?u64 = null,
+    /// The earlier Run whose lost turn this one continues (#701).
+    recovery_source_run_id: ?u64 = null,
+    /// Why the execution process that took this Run's turn went, when it did.
+    execution_loss: ?[]const u8 = null,
     generation: u64,
     execution_generation: u64,
     execution_protocol: []const u8,
@@ -2005,6 +2009,8 @@ fn projectRun(
         .coverage = @tagName(run.coverage),
         .conversation_position = run.conversation_position,
         .superseded_by_run_id = run.superseded_by_run_id,
+        .recovery_source_run_id = run.recovery_source_run_id,
+        .execution_loss = if (task_state.executionLoss(run)) |cause| @tagName(cause) else null,
         .generation = run.generation,
         .execution_generation = run.execution_generation,
         .execution_protocol = @tagName(run.execution_protocol),
@@ -2562,8 +2568,26 @@ fn restoreRun(projection: RestoreProjection, task_id: u64, wire: RunWire) Restor
     errdefer projection.free(diagnostic);
     @memcpy(diagnostic[0..wire.diagnostic.len], wire.diagnostic);
     var completed_tools: usize = 0;
+    var unfinished_count: usize = 0;
     for (wire.tools) |tool| {
-        if (!std.mem.eql(u8, tool.state, "running")) completed_tools += 1;
+        if (!std.mem.eql(u8, tool.state, "running"))
+            completed_tools += 1
+        else
+            unfinished_count += 1;
+    }
+    // A tool that never reported a result leaves no record, but its name
+    // stays for a recovery note, which calls its result unknown (#701).
+    const unfinished_tools = try projection.allocator.alloc([]u8, @min(unfinished_count, task_state.max_unfinished_tool_names));
+    var restored_unfinished: usize = 0;
+    errdefer {
+        for (unfinished_tools[0..restored_unfinished]) |name| projection.free(name);
+        projection.allocator.free(unfinished_tools);
+    }
+    for (wire.tools) |tool| {
+        if (restored_unfinished == unfinished_tools.len) break;
+        if (!std.mem.eql(u8, tool.state, "running")) continue;
+        unfinished_tools[restored_unfinished] = try projection.copy(tool.name, projection.limits.max_tool_field_bytes);
+        restored_unfinished += 1;
     }
     const tools = try projection.allocator.alloc(
         ?task_state.ToolView,
@@ -2653,11 +2677,22 @@ fn restoreRun(projection: RestoreProjection, task_id: u64, wire: RunWire) Restor
         projection.limits.max_execution_model_bytes,
     );
     errdefer projection.free(execution_model);
+    const recovery_source_run_id = if (wire.recovery_source_run_id) |source| source: {
+        if (source == 0 or source >= wire.id) return error.TaskStoreCorrupt;
+        break :source source;
+    } else null;
+    const execution_loss: ?task_state.ExecutionLoss = if (wire.execution_loss) |value| loss: {
+        if (cause != .session_close) return error.TaskStoreCorrupt;
+        break :loss parseEnum(task_state.ExecutionLoss, value) orelse return error.TaskStoreCorrupt;
+    } else null;
     return .{
         .id = wire.id,
         .coverage = if (persisted_coverage == .pending) .excluded else persisted_coverage,
         .conversation_position = wire.conversation_position,
         .superseded_by_run_id = wire.superseded_by_run_id,
+        .recovery_source_run_id = recovery_source_run_id,
+        .execution_loss = execution_loss,
+        .unfinished_tools = unfinished_tools,
         .generation = wire.generation,
         .execution_generation = wire.execution_generation,
         .execution_protocol = parseEnum(task_state.Protocol, wire.execution_protocol) orelse
@@ -3336,6 +3371,8 @@ fn deinitRestoredRunInput(
 
 fn deinitRestoredRun(projection: RestoreProjection, run: *task_state.RunRecord) void {
     std.debug.assert(run.execution == null);
+    for (run.unfinished_tools) |name| projection.free(name);
+    projection.allocator.free(run.unfinished_tools);
     for (run.tools) |*entry| {
         const tool = &(entry.* orelse continue);
         deinitRestoredTool(projection, tool);

@@ -738,7 +738,10 @@ const product_limits: product_control.Limits = .{
 fn turn(control: *product_control.Runtime, owner: *execution_client.Owner) !void {
     try control.drainAgentEvents();
     if (owner.takeLoss()) |range| {
-        control.abandonSessionsInRouteRange(range.first, range.end);
+        control.abandonSessionsInRouteRange(range.first, range.end, switch (range.cause) {
+            .resource_exhaustion => .resource_exhaustion,
+            .unexpected => .unexpected,
+        });
         control.expireMcpCatalog();
         control.expireSkillCatalogs();
     }
@@ -2473,7 +2476,10 @@ test "an execution process that faults in a Run leaves a record of its own, whic
             try control.drainAgentEvents();
             if (owner.takeLoss()) |range| {
                 lost = range;
-                control.abandonSessionsInRouteRange(range.first, range.end);
+                control.abandonSessionsInRouteRange(range.first, range.end, switch (range.cause) {
+                    .resource_exhaustion => .resource_exhaustion,
+                    .unexpected => .unexpected,
+                });
                 control.expireMcpCatalog();
                 control.expireSkillCatalogs();
             }

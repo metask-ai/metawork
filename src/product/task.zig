@@ -125,6 +125,7 @@ pub const RunAcceptanceEffect = runtime.RunAcceptanceEffect;
 
 pub const Protocol = state.Protocol;
 pub const PermissionProfile = state.PermissionProfile;
+pub const ExecutionLoss = state.ExecutionLoss;
 pub const ApprovalMode = state.ApprovalMode;
 pub const approval_capacity = runtime.approval_job.max_operations;
 pub const ApprovalExecutor = runtime.ExecutorPort;

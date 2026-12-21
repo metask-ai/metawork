@@ -1401,15 +1401,14 @@ const App = struct {
                     if (summary.len != 0) logging.record(.@"execution.fault_reported", .{ .pid = range.process_id, .report_bytes = summary.len });
                 }
                 // Which Sessions, and so which interrupted Runs, the loss
-                // took, and why, side by side: what the Runs' interruption
-                // is read against until Product carries the cause itself.
+                // took, and why. The Runs keep the cause themselves.
                 const processes = range.processes();
                 logging.record(.@"execution.sessions_abandoned", .{
                     .first_process_number = processes.first,
                     .last_process_number = processes.last,
                     .cause = range.cause,
                 });
-                control.abandonSessionsInRouteRange(range.first, range.end);
+                control.abandonSessionsInRouteRange(range.first, range.end, executionLoss(range.cause));
                 control.expireMcpCatalog();
                 control.expireSkillCatalogs();
             }
@@ -3481,4 +3480,12 @@ test "SDK consumption WebView loss revokes the connected generation once" {
     try std.testing.expect(dispatcher.productDelivery().connectedGeneration().? > old);
     host.promptRecovery(&h.runtime);
     try std.testing.expect(!host.recovery_pending and host.recovery_dialog == null);
+}
+
+/// The execution link's judgement of a loss, as the Runs it took keep it.
+fn executionLoss(cause: execution_client.RouteRange.Cause) product_control.ExecutionLoss {
+    return switch (cause) {
+        .resource_exhaustion => .resource_exhaustion,
+        .unexpected => .unexpected,
+    };
 }

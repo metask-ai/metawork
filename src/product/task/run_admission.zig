@@ -223,6 +223,7 @@ pub fn prepareRun(
     run_record.file_readers = readers;
     readers = null;
     run_record.id = run_id;
+    run_record.route_id = task.runtime.routeId();
     run_record.host_input_bytes = input_bytes;
     run_record.durable_budget = effects.limits.durable_budget;
     run_record.instructions = instructions_used;

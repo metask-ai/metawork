@@ -4945,10 +4945,23 @@ pub const Runtime = struct {
     ///
     /// The execution link calls this when it loses the process; a Runtime in
     /// the window's own process could not be gone while the window is up.
-    pub fn abandonSessionsInRouteRange(self: *Runtime, first: u64, end: u64) bool {
+    pub fn abandonSessionsInRouteRange(self: *Runtime, first: u64, end: u64, cause: task_state.ExecutionLoss) bool {
         var changed = false;
         for (self.tasks) |*entry| {
             const task = entry.* orelse continue;
+            // Every Run whose Session lived in the lost process keeps why
+            // it went, whichever arrives first: the loss, or the Run's own
+            // terminal. Only a Run that ends `session_close` shows it
+            // (`task_state.executionLoss`).
+            for (task.durable.runs) |*slot| {
+                const run = &(slot.* orelse continue);
+                const route = run.route_id orelse continue;
+                if (route < first or route >= end or run.execution_loss != null) continue;
+                if (task_state.productTerminalFacts(run)) |terminal| if (terminal.cause != .session_close) continue;
+                run.execution_loss = cause;
+                run.noteProjectionChange();
+                changed = true;
+            }
             const attached = task.runtime.attached() orelse continue;
             const route = task.runtime.routeId();
             if (route < first or route >= end) continue;
@@ -7807,6 +7820,8 @@ pub fn deinitRun(
     for (run.tools) |*entry| if (entry.*) |*tool|
         deinitTool(self, effects, tool);
     self.allocator.free(run.tools);
+    for (run.unfinished_tools) |name| releaseProjectedSlice(self, effects, name);
+    self.allocator.free(run.unfinished_tools);
     for (run.file_changes) |*entry| if (entry.*) |*change|
         deinitFileChange(self, effects, change);
     if (run.file_changes.len != 0) self.allocator.free(run.file_changes);
@@ -8957,11 +8972,11 @@ test "a lost execution process gives up only the Sessions it held" {
         runtime.tasks[1] = null;
     }
 
-    try std.testing.expect(runtime.abandonSessionsInRouteRange(0, span));
+    try std.testing.expect(runtime.abandonSessionsInRouteRange(0, span, .unexpected));
     try std.testing.expectEqual(.session_poisoned, lost.runtime.attached().?.health);
     try std.testing.expectEqual(.available, kept.runtime.attached().?.health);
     // Already given up: nothing more changes.
-    try std.testing.expect(!runtime.abandonSessionsInRouteRange(0, span));
+    try std.testing.expect(!runtime.abandonSessionsInRouteRange(0, span, .unexpected));
 }
 
 test "pending model rebind never hides poisoned or closing attachment truth" {

@@ -747,6 +747,7 @@ const admittedSnapshotBudgetBytes = control_limits.admittedSnapshotBudgetBytes;
 
 pub const Protocol = product_task.Protocol;
 pub const PermissionProfile = product_task.PermissionProfile;
+pub const ExecutionLoss = product_task.ExecutionLoss;
 pub const ApprovalMode = product_task.ApprovalMode;
 pub const PermissionInteraction = product_task.PermissionInteraction;
 // Flipped only when every admitted profile is complete across manual and
@@ -7240,11 +7241,18 @@ pub const Runtime = struct {
     }
 
     /// The Sessions with route ids in `[first, end)` lived in an execution
-    /// process that is gone. Gives them up through the ordinary close, so
-    /// their Tasks restore on the next message. See
+    /// process that is gone, for `cause`. Gives them up through the ordinary
+    /// close, so their Tasks restore on the next message, and every Run they
+    /// carried keeps why its process went. See
     /// `task_runtime.abandonSessionsInRouteRange`.
-    pub fn abandonSessionsInRouteRange(self: *Runtime, first: u64, end: u64) void {
-        if (self.task_runtime.abandonSessionsInRouteRange(first, end)) self.syncLifecycle();
+    pub fn abandonSessionsInRouteRange(self: *Runtime, first: u64, end: u64, cause: ExecutionLoss) void {
+        if (self.task_runtime.abandonSessionsInRouteRange(first, end, cause)) {
+            self.syncLifecycle();
+            self.history_writer.commitProjection();
+        }
+        // A loss can change what starting the process meets even when it
+        // took no Session.
+        self.bumpRevision();
     }
 
     /// The execution process whose Runtime held the MCP catalog is gone, so

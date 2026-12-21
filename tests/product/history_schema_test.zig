@@ -59,6 +59,8 @@ fn temporaryPath(allocator: std.mem.Allocator, dir: std.Io.Dir) ![]const u8 {
 /// out, exactly as the build that wrote that store would have. A migration
 /// that only changes a constraint adds nothing here.
 const added_columns = [_]struct { column: []const u8, version: usize }{
+    .{ .column = "recovery_source_run_id", .version = 31 },
+    .{ .column = "execution_loss", .version = 31 },
     .{ .column = "owned_task_floor", .version = 23 },
     .{ .column = "environment_fault_json", .version = 22 },
     .{ .column = "pinned", .version = 21 },
@@ -2595,6 +2597,75 @@ test "pins migrate unset, persist with their Task and project entry, and need th
     try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{removed}));
     const orphan: sql.Mutation = .{ .statement = .{ .sql = "UPDATE workspaces SET project_pinned=1" } };
     try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{orphan}));
+}
+
+test "a Run keeps the turn it continues and why its process went, and the store refuses either out of place" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    var state = try history.fixture(a);
+    try std.testing.expectEqualStrings("run_recovery", schema.migrations[30].name);
+    {
+        // A store written before 0031 reads with neither.
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..30]);
+        defer old.destroy() catch unreachable;
+        try insertAtVersion(a, old.capability(), state, 30);
+    }
+    const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer db.destroy() catch unreachable;
+    try expectSame(a, db.capability(), state);
+    {
+        const upgraded = try history.load(a, db.capability());
+        for (upgraded.tasks) |task| for (task.runs) |run| {
+            try std.testing.expect(run.recovery_source_run_id == null);
+            try std.testing.expect(run.execution_loss == null);
+        };
+    }
+
+    var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+    defer repo.deinit();
+    try repo.seed(state, .{});
+    const task = &state.tasks[0];
+    const run = &task.runs[0];
+    // A turn the execution process took, which continued an earlier turn.
+    task.completion_seen_run_id = null;
+    run.phase = "interrupted";
+    run.outcome = "interrupted";
+    run.cause = "session_close";
+    run.execution_loss = "resource_exhaustion";
+    run.recovery_source_run_id = run.id - 1;
+    {
+        var tx = try repo.prepare(state, .{}, @splat(1));
+        defer tx.deinit();
+        try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+    }
+    try expectSame(a, db.capability(), state);
+    {
+        const loaded = (try history.load(a, db.capability())).tasks[0].runs[0];
+        try std.testing.expectEqual(run.id - 1, loaded.recovery_source_run_id.?);
+        try std.testing.expectEqualStrings("resource_exhaustion", loaded.execution_loss.?);
+    }
+
+    // A loss belongs to a turn its process took; a source precedes the Run.
+    for ([_][]const u8{
+        "UPDATE runs SET cause='tool_failure'",
+        "UPDATE runs SET execution_loss='out_of_memory'",
+        "UPDATE runs SET execution_loss=X'00'",
+        "UPDATE runs SET recovery_source_run_id=id",
+        "UPDATE runs SET recovery_source_run_id=X'0000000000000000'",
+        "UPDATE runs SET recovery_source_run_id=X'01'",
+    }) |text| {
+        const mutation: sql.Mutation = .{ .statement = .{ .sql = text } };
+        try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{mutation}));
+    }
+    const valid: sql.Mutation = .{ .statement = .{ .sql = "UPDATE runs SET execution_loss='unexpected',recovery_source_run_id=NULL" } };
+    try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{valid}));
+
+    // An older build cannot open the store once 0031 is part of it.
+    try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..30]));
 }
 
 test "environment faults migrate from 0021 unset, round trip with their Run, and read null without one" {
