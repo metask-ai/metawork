@@ -51,11 +51,11 @@ npm run check
 npm test
 ```
 
-[CI](../.github/workflows/ci.yml) 在 PR 打开、重新打开、更新或从 Draft 转为 Ready 时，以及 `main` 收到新提交时，并行运行 Ubuntu 格式与 Renderer TypeScript 检查、Windows x64 和 macOS arm64 的 `npm run test:node`（含 Bridge 生成一致性）。推送到 `main` 还会自动在两平台运行 `npm run check:sdk`、`npm run test:native`（完整 Native 测试图）与无签名打包。
+[CI](../.github/workflows/ci.yml) 在 PR 打开、重新打开、更新或从 Draft 转为 Ready 时，以及 `main` 收到新提交时，并行运行 Ubuntu 格式与 Renderer TypeScript 检查、Windows x64 和 macOS arm64 的 `npm run test:node`（含 Bridge 生成一致性）。推送到 `main` 还会自动在两平台运行 `npm run check:sdk`、`npm run test:native`（完整 Native 测试图）与无签名打包；PR 上这些作业按下段的差异判定运行。
 
-非 Draft PR 的自动检查比较合并候选与其目标分支父提交的完整差异。依赖与产品身份、Zig 依赖声明、AgentCore 包解析和 CI 发布入口的改动会同时触发双平台全量 Native 与无签名打包。Native 测试入口或直接打包输入的改动各自触发对应作业。判定作业记录命中的文件，缺少合并候选或无法读取差异时明确失败。Draft PR 的重检查推迟到转为 Ready，再次更新时自动按新候选判断。
+非 Draft PR 的自动检查比较合并候选与其目标分支父提交的完整差异。只要有一个改动文件不是无关文档，就在两平台运行 `npm run check:sdk` 与 `npm run test:native`，不按语言或目录挑选。无关文档只指没有任何构建步骤、测试或 guard 读取的文档：`docs/` 下的 Markdown（`docs/architecture.md` 除外）与根目录的 `README.md`、`CONTRIBUTING.md`；`AGENTS.md` 与链接到它的 `CLAUDE.md` 是 Workspace 的项目指令，Native 测试把仓库当作 Workspace，因此不算无关。清单与不列入的理由见 [`classify-ci-inputs.mjs`](../scripts/classify-ci-inputs.mjs)。依赖与产品身份、Zig 依赖声明、AgentCore 包解析和 CI 发布入口的改动以及直接打包输入还会触发无签名打包，Windows 安装与更新路径的改动另外触发对应验收。判定作业记录命中的文件，缺少合并候选或无法读取差异时明确失败。Draft PR 的重检查推迟到转为 Ready，再次更新时自动按新候选判断。
 
-需要针对 PR 的合并候选额外补跑时，可添加 `full-native` 或 `unsigned-package` 标签触发对应作业。合并候选更新后如果还需手动验证，移除对应标签再重新添加。普通 PR 检查、手动 Native 和手动打包各自取消同类旧运行。
+CI 不由标签触发。同一 PR 的新推送取消它尚未结束的旧运行；推送到 `main` 的每次运行都跑完，不被后来的推送取消。
 
 无签名打包作业执行发布使用的同一组打包脚本：Windows x64 先安装固定版本的 NSIS，再执行 `npm run package:windows -- x64 --signing none`；macOS arm64 在 `macos-26` 镜像上执行 `npm run package:macos -- arm64 --signing none`，该镜像由 Icon Composer 的 actool 构建号允许列表决定，与测试作业故意落后一档的 `macos-15` 不构成漂移。两个平台共同覆盖 AgentCore 平台包版本校验、ReleaseSafe 构建、AgentCore 运行资源 staging 与复核；Windows 另外覆盖 automation isolation、主包禁入内容、用固定编译器产出安装器并度量其摘要与字节，macOS 另外覆盖 Icon Composer 编译与 actool 版本闸门、最低系统版本、托盘图标身份、单架构检查、Mach-O section 比对与 .app 结构验证。安装器字节数只上报到 run summary，不作断言。Windows 安装器相关 PR 和发布标签还在同一 x64 作业验证真实 Inno 安装迁移（含别的应用的 WebView2 进程在运行时）、跨卷 profile、进程占用、快捷方式与卸载；已发布的正式版 0.3.9 安装包（大小和 SHA-256 钉在脚本里）装在自选目录后，用本次的安装包不带 `/D` 静默原地升级，核对仍装在原目录、`app` 与本次构建的安装镜像逐文件一致、开始菜单、`metawork://`、卸载项、数据目录和界面状态不变、只剩一个卸载项且默认目录里没有第二份、卸载项写着发布者，0.3.9 全程不启动；退役开发身份的 0.3.x NSIS 安装时，用同一镜像另打的旧身份安装包覆盖各种目录与中断情形，用已发布的 0.3.7、0.3.8 安装包验证静默装进原目录被拒、旧版运行中返回 2、就地运行其签名的旧卸载程序，并在退役一份用过的 0.3.8 之后启动一次正式版（这时 Account 和反馈服务的域名在 hosts 里指向 0.0.0.0，自动上报关闭，不向线上服务发任何请求），核对它在真实凭据管理器上搬走 Account 的凭据并完成身份迁移；向导预选目录和交互重试由创建者最后确认。生产签名、公证和 DMG 由发布机验证；Windows arm64 与 macOS x64 仍只在发布 tag 上由 [Release](../.github/workflows/release.yml) 的打包作业覆盖，macOS 13.0 最低系统与完整分发矩阵的缺口不因此关闭。
 

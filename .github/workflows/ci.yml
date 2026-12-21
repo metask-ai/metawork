@@ -2,7 +2,7 @@ name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
@@ -13,21 +13,17 @@ env:
   ZIG_VERSION: 0.16.0
 
 concurrency:
-  # Each manual job and the automatic PR checks supersede only their own runs.
+  # A new push to a pull request supersedes its earlier run; every push to
+  # main keeps its own run to the end.
   group: >-
     ${{ github.workflow }}-${{
-      github.event_name == 'pull_request' && github.event.action != 'labeled' && github.ref ||
-      github.event.action == 'labeled' &&
-      (github.event.label.name == 'full-native' || github.event.label.name == 'unsigned-package') &&
-      format('{0}-{1}', github.ref, github.event.label.name) ||
-      github.run_id
+      github.event_name == 'pull_request' && github.ref || github.run_id
     }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   static:
-    if: &automatic-ci github.event.action != 'labeled'
-    name: ${{ github.event.action == 'labeled' && 'Static checks (label event)' || 'Static checks' }}
+    name: Static checks
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -81,7 +77,6 @@ jobs:
         run: npm --workspace @metawork/renderer run typecheck
 
   node-tests:
-    if: *automatic-ci
     name: Node tests (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
@@ -131,9 +126,7 @@ jobs:
 
   pr-check-plan:
     name: Plan automatic PR checks
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.event.action != 'labeled' && !github.event.pull_request.draft
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -157,11 +150,13 @@ jobs:
 
   native-tests:
     needs: pr-check-plan
-    # The planning job is skipped for main pushes and manual label runs.
+    # The planning job is skipped for main pushes, which run everything, and
+    # for draft pull requests, which wait until they are ready for review. On
+    # a pull request every change except unread documentation selects this
+    # job (scripts/classify-ci-inputs.mjs).
     if: >-
       !cancelled() && (
         github.event_name == 'push' ||
-        (github.event.action == 'labeled' && github.event.label.name == 'full-native') ||
         (needs.pr-check-plan.result == 'success' && needs.pr-check-plan.outputs.native == 'true')
       )
     name: Native tests (${{ matrix.name }})
@@ -224,7 +219,6 @@ jobs:
     if: >-
       !cancelled() && (
         github.event_name == 'push' ||
-        (github.event.action == 'labeled' && github.event.label.name == 'unsigned-package') ||
         (needs.pr-check-plan.result == 'success' && needs.pr-check-plan.outputs.packaging == 'true')
       )
     name: Unsigned package (${{ matrix.name }})
@@ -304,7 +298,7 @@ jobs:
         run: node scripts/ci/check-update-archive.mjs "$ARCHITECTURE"
 
       - name: Verify Windows x64 installation and migration
-        if: runner.os == 'Windows' && (needs.pr-check-plan.outputs.migration == 'true' || github.event.label.name == 'unsigned-package')
+        if: runner.os == 'Windows' && needs.pr-check-plan.outputs.migration == 'true'
         shell: pwsh
         run: ./scripts/ci/windows-migration.ps1
 
@@ -313,7 +307,7 @@ jobs:
       # one built from the image staged above and the released 0.3.7 and
       # 0.3.8. release.yml runs it too. Remove with T2.
       - name: Verify Windows x64 retirement of the 0.3.x installation
-        if: runner.os == 'Windows' && (needs.pr-check-plan.outputs.migration == 'true' || github.event.label.name == 'unsigned-package')
+        if: runner.os == 'Windows' && needs.pr-check-plan.outputs.migration == 'true'
         shell: pwsh
         run: ./scripts/ci/windows-identity-retire.ps1
 
@@ -346,10 +340,8 @@ jobs:
   update-acceptance:
     needs: pr-check-plan
     if: >-
-      !cancelled() && (
-        (github.event.action == 'labeled' && github.event.label.name == 'unsigned-package') ||
-        (needs.pr-check-plan.result == 'success' && needs.pr-check-plan.outputs.updates == 'true')
-      )
+      !cancelled() && needs.pr-check-plan.result == 'success' &&
+      needs.pr-check-plan.outputs.updates == 'true'
     name: Update acceptance (Windows x64)
     runs-on: windows-2022
     # Two packaging runs of up to 10 minutes each, then the scenarios.
