@@ -43,6 +43,8 @@ Foundation 的 `fs/` 族补 std 没有或不能跨平台保证的文件系统能
 
 Foundation 的顶层成员 `thread.zig` 是引擎：启动一个线程，栈按给定大小只预留地址空间、随使用逐页提交。Zig 0.16 的 `std.Thread.spawn` 在 Windows 上把栈大小整份提交，整机提交内存紧张时线程就起不来；POSIX 本来就按需提交，在那里它就是 `std.Thread.spawn`。栈大小在各平台都是上限。返回的是普通 `std.Thread`；系统没有余量时报 `SystemResources`，调用方可以等它过去。Application 组合它，Product 经 Application 注入的端口使用。
 
+Foundation 的顶层成员 `loopback_listen.zig` 是引擎：在 `127.0.0.1` 上独占监听一个端口，返回 std 可以直接 accept 的监听。Zig 0.16 的 `IpAddress.listen` 做不到：Windows 上它经 AFD 以可共享的方式绑定，别人正监听的端口照样绑得上，从不报 `AddressInUse`；POSIX 上不设 `SO_REUSEADDR` 时，本端先关的连接留在 TIME_WAIT 期间端口绑不回，设了又会连带 `SO_REUSEPORT`，别的 socket 就能绑同一地址。所以 Windows 经 Winsock 设 `SO_EXCLUSIVEADDRUSE`，POSIX 只设 `SO_REUSEADDR`。端口被占报 `AddressInUse`，和其他失败分开；监听用它的 `close` 关闭。Application 组合它，HTML 成果的本机网页服务用它。
+
 每个 `*.zig` module root 只显式发布消费者需要的类型、函数或窄 namespace。内部文件不得通过无边界 `usingnamespace`、barrel 或 forwarding facade 重新暴露；build graph 中为隔离测试或依赖形成的 leaf module 不因此取得新的 owner 身份。
 
 ### Renderer
