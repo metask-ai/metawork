@@ -133,8 +133,11 @@ const { TaskContent, createTaskReadingMemory } = await vite.ssrLoadModule(
 const { ReplyImage } = await vite.ssrLoadModule(
   "/src/features/tasks/ReplyImage.tsx",
 );
-const { ReplyVideo } = await vite.ssrLoadModule(
+const { ReplyVideo, ReplyVideoGroup } = await vite.ssrLoadModule(
   "/src/features/tasks/ReplyVideo.tsx",
+);
+const { RunFiles } = await vite.ssrLoadModule(
+  "/src/features/tasks/RunFiles.tsx",
 );
 const { FileChangesView } = await vite.ssrLoadModule(
   "/src/features/task-panel/FileChangesView.tsx",
@@ -9858,9 +9861,8 @@ test("file preview resources load independently and reject closed or switched Ta
   assert.equal(previewTabs.resources[tabs[1].tabId].preview.content, "second");
 
   await act(async () => previewTabs.open("3", "9", references[0]));
-  assert.equal(requests.length, 2);
-  await act(async () => previewTabs.refresh("3", "9", references[0]));
   assert.equal(requests.length, 3);
+  assert.equal(previewTabs.resources[tabs[0].tabId].preview.content, "first");
   await act(async () => previewTabs.close(tabs[0].tabId));
   await act(async () => {
     requests[2].resolve({
@@ -9876,6 +9878,228 @@ test("file preview resources load independently and reject closed or switched Ta
 
   view.rerender(createElement(Harness, { activeTaskId: "4" }));
   await waitFor(() => assert.deepEqual(previewTabs.resources, {}));
+});
+
+function workspaceTabs(paths) {
+  const requests = [];
+  const tabs = paths.map((path) => ({
+    kind: "workspace",
+    tabId: `workspace:${path}`,
+    taskId: "3",
+    workspaceId: "1",
+    workspaceEpoch: "1",
+    path,
+    displayPath: path,
+    title: path,
+  }));
+  const previews = {};
+  function Harness({ activeTaskId }) {
+    previews.current = useFilePreviewTabs(
+      activeTaskId,
+      new Set(tabs.map((tab) => tab.tabId)),
+      (target, options) =>
+        new Promise((resolve, reject) =>
+          requests.push({ target, options, resolve, reject }),
+        ),
+    );
+    return null;
+  }
+  const view = render(createElement(Harness, { activeTaskId: "3" }));
+  return {
+    requests,
+    open: (index = 0) =>
+      act(async () => previews.current.openFile(tabs[index])),
+    close: (index = 0) =>
+      act(async () => previews.current.close(tabs[index].tabId)),
+    showNext: (next) =>
+      act(async () => previews.current.showNext(tabs[0].tabId, next)),
+    switchTask: () =>
+      act(async () =>
+        view.rerender(createElement(Harness, { activeTaskId: "4" })),
+      ),
+    // Comparing a video's bytes takes more than one turn of the loop.
+    answer: (index, preview) =>
+      act(async () => {
+        requests[index].resolve(preview);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }),
+    shown: (index = 0) => previews.current.resources[tabs[index].tabId],
+  };
+}
+
+function fileRead(ctx, content, extra = {}) {
+  return {
+    state: "ready",
+    content,
+    truncated: false,
+    redacted: false,
+    release: ctx.mock.fn(),
+    ...extra,
+  };
+}
+
+test("opening a file again reads it again and keeps what its tab shows until the new read settles", async (ctx) => {
+  const f = workspaceTabs(["weekly.md"]);
+  const v2 = fileRead(ctx, "V2");
+  await f.open();
+  assert.equal(f.shown().kind, "loading");
+  await f.answer(0, v2);
+  assert.equal(f.shown().rereading, false);
+
+  await f.open();
+  assert.equal(f.requests.length, 2);
+  assert.deepEqual(f.requests[1].target, f.requests[0].target);
+  assert.equal(f.shown().preview, v2);
+  assert.equal(f.shown().rereading, true);
+
+  // A click during the read starts another: the first may predate the file.
+  await f.open();
+  assert.equal(f.requests.length, 3);
+  assert.equal(f.requests[1].options.signal.aborted, true);
+  assert.equal(f.shown().preview, v2);
+  const late = fileRead(ctx, "late");
+  const v3 = fileRead(ctx, "V3");
+  await f.answer(2, v3);
+  await f.answer(1, late);
+  assert.equal(f.shown().preview, v3);
+  assert.equal(f.shown().rereading, false);
+  assert.equal(v2.release.mock.callCount(), 1);
+  assert.equal(late.release.mock.callCount(), 1);
+  assert.equal(v3.release.mock.callCount(), 0);
+
+  // The same content leaves what is shown in place.
+  await f.open();
+  const same = fileRead(ctx, "V3");
+  await f.answer(3, same);
+  assert.equal(f.shown().preview, v3);
+  assert.equal(f.shown().rereading, false);
+  assert.equal(same.release.mock.callCount(), 1);
+
+  // A read that fails says so instead of leaving the old content.
+  await f.open();
+  await f.answer(4, { ...fileRead(ctx, ""), state: "missing" });
+  assert.equal(f.shown().kind, "failed");
+  assert.equal(f.shown().preview.state, "missing");
+  assert.equal(v3.release.mock.callCount(), 1);
+  await f.open();
+  assert.equal(f.shown().rereading, true);
+  await act(async () => f.requests[5].reject(new Error("unreachable")));
+  assert.equal(f.shown().preview.state, "error");
+  assert.equal(f.shown().rereading, false);
+});
+
+test("closing a tab or switching Task during a second read releases both results", async (ctx) => {
+  const f = workspaceTabs(["a.md", "b.md"]);
+  const [a, b] = [fileRead(ctx, "a"), fileRead(ctx, "b")];
+  await f.open(0);
+  await f.open(1);
+  await f.answer(0, a);
+  await f.answer(1, b);
+  await f.open(0);
+  await f.open(1);
+  await f.close(0);
+  assert.equal(a.release.mock.callCount(), 1);
+  const lateA = fileRead(ctx, "late a");
+  await f.answer(2, lateA);
+  assert.equal(f.shown(0), undefined);
+  assert.equal(lateA.release.mock.callCount(), 1);
+
+  await f.switchTask();
+  assert.ok(b.release.mock.callCount() > 0);
+  const lateB = fileRead(ctx, "late b");
+  await f.answer(3, lateB);
+  assert.equal(f.shown(1), undefined);
+  assert.equal(lateB.release.mock.callCount(), 1);
+});
+
+test("a picture read again waits until it is decoded, and the one before it is then released", async (ctx) => {
+  const picture = (bytes) =>
+    fileRead(ctx, "", { image: previewImageFixture(bytes) });
+  const f = workspaceTabs(["chart.png"]);
+  const first = picture(generatedPng);
+  await f.open();
+  await f.answer(0, first);
+
+  await f.open();
+  const second = picture("c2Vjb25k");
+  await f.answer(1, second);
+  assert.equal(f.shown().preview, first);
+  assert.equal(f.shown().next, second);
+  assert.equal(f.shown().rereading, true);
+  assert.equal(first.release.mock.callCount(), 0);
+
+  // Opened again before that: the picture not yet shown is dropped.
+  await f.open();
+  assert.equal(second.release.mock.callCount(), 1);
+  assert.equal(f.shown().next, undefined);
+  const third = picture("dGhpcmQ=");
+  await f.answer(2, third);
+  await f.showNext(second);
+  assert.equal(f.shown().preview, first);
+  await f.showNext(third);
+  assert.equal(f.shown().preview, third);
+  assert.equal(f.shown().rereading, false);
+  assert.equal(first.release.mock.callCount(), 1);
+
+  // The same picture is not decoded again.
+  await f.open();
+  const same = picture("dGhpcmQ=");
+  await f.answer(3, same);
+  assert.equal(f.shown().preview, third);
+  assert.equal(same.release.mock.callCount(), 1);
+  await f.open();
+  await f.answer(4, picture("Zm91cnRo"));
+  const pending = f.shown().next;
+  await f.close();
+  assert.equal(third.release.mock.callCount(), 1);
+  assert.equal(pending.release.mock.callCount(), 1);
+});
+
+test("a video read again keeps its player when its bytes are the same and gives up its room when none is left", async (ctx) => {
+  const video = (id, bytes) => {
+    const preview = videoPreviewResult(ctx, id);
+    preview.video.bytes = new Blob([bytes]);
+    return preview;
+  };
+  const f = workspaceTabs(["clip.mp4"]);
+  const first = video("first", "frames");
+  await f.open();
+  await f.answer(0, first);
+  await f.open();
+  const same = video("same", "frames");
+  await f.answer(1, same);
+  assert.equal(f.shown().preview, first);
+  assert.equal(same.release.mock.callCount(), 1);
+
+  // A player that failed gave up its bytes: the next read gets a new one.
+  first.video.bytes = null;
+  await f.open();
+  const retried = video("retried", "frames");
+  await f.answer(2, retried);
+  assert.equal(f.shown().preview, retried);
+  assert.equal(first.release.mock.callCount(), 1);
+
+  await f.open();
+  const changed = video("changed", "FRAMES");
+  await f.answer(3, changed);
+  assert.equal(f.shown().preview, changed);
+  assert.equal(retried.release.mock.callCount(), 1);
+
+  await f.open();
+  const full = { ...fileRead(ctx, ""), state: "error", reason: "capacity" };
+  await f.answer(4, full);
+  assert.equal(changed.release.mock.callCount(), 1);
+  assert.equal(f.shown().kind, "loading");
+  assert.equal(f.requests.length, 6);
+  const last = video("last", "last");
+  await f.answer(5, last);
+  assert.equal(f.shown().preview, last);
+  // Without anything to give up, a full pool is the answer.
+  await f.close();
+  await f.open();
+  await f.answer(6, full);
+  assert.equal(f.shown().kind, "failed");
+  assert.equal(f.requests.length, 7);
 });
 
 test("content targets clear on Task switch and never own layout visibility", () => {
@@ -10990,7 +11214,8 @@ test("App opens unreferenced workspace files in preview tabs and revokes them wi
   );
   assert.ok(screen.getByRole("heading", { name: "Workspace preview" }));
   fireEvent.click(file);
-  assert.equal(reads.length, 1);
+  assert.equal(reads.length, 2);
+  assert.ok(screen.getByRole("heading", { name: "Workspace preview" }));
   assert.equal(
     screen.getAllByRole("tab", { name: "unreferenced.md" }).length,
     1,
@@ -11066,20 +11291,35 @@ test("reply cards open workspace results directly and reuse the same tabs as the
   assert.ok(panel.getByRole("heading", { name: "Results" }));
   await user.click(panel.getByRole("tab", { name: "Source" }));
   assert.ok(!panel.queryByRole("heading", { name: "Results" }));
+  // The file may have been delivered again: a click reads it again, and what
+  // the tab shows stays until then.
   await user.click(notes);
   assert.ok(panel.getByRole("tab", { name: "Preview", selected: true }));
   assert.ok(panel.getByRole("heading", { name: "Results" }));
-  assert.equal(fixture.previews.length, 1);
+  assert.ok(panel.getByRole("button", { name: "Refresh" }).disabled);
+  assert.equal(fixture.previews.length, 2);
+  assert.deepEqual(fixture.previews[1].target, fixture.previews[0].target);
+  await act(async () =>
+    fixture.previews[1].resolve({
+      state: "ready",
+      content: "# Results, delivered again",
+      truncated: false,
+      redacted: false,
+    }),
+  );
+  assert.ok(panel.getByRole("heading", { name: "Results, delivered again" }));
+  assert.ok(!panel.queryByRole("heading", { name: "Results" }));
+  assert.ok(!panel.getByRole("button", { name: "Refresh" }).disabled);
 
   await user.click(report);
   assert.ok(panel.getByRole("tab", { name: "report.docx", selected: true }));
   assert.ok(!panel.queryByRole("tab", { name: "Delivered files" }));
   assert.deepEqual(
-    fixture.previews[1].target,
+    fixture.previews[2].target,
     workspaceTarget("results/report.docx"),
   );
   await act(async () =>
-    fixture.previews[1].resolve({
+    fixture.previews[2].resolve({
       state: "unsupported",
       content: "",
       truncated: false,
@@ -11099,7 +11339,12 @@ test("reply cards open workspace results directly and reuse the same tabs as the
   await user.click(await panel.findByRole("button", { name: "report.docx" }));
   assert.ok(panel.getByRole("tab", { name: "report.docx", selected: true }));
   assert.ok(panel.getByText("This file cannot be previewed"));
-  assert.equal(fixture.previews.length, 2);
+  assert.equal(fixture.previews.length, 4);
+  // Selecting tabs reads nothing.
+  await user.click(panel.getByRole("tab", { name: "notes.md" }));
+  assert.ok(panel.getByRole("heading", { name: "Results, delivered again" }));
+  await user.click(panel.getByRole("tab", { name: "report.docx" }));
+  assert.equal(fixture.previews.length, 4);
 
   fixture.snapshot.workspaces[0].authorization = "unavailable";
   await publishAppFixture(fixture);
@@ -12636,7 +12881,7 @@ test("App keeps preview and Review resources independent and rejects stale respo
   assert.equal(screen.queryByText("loaded while hidden"), null);
   assertTaskPanelShellHidden();
   openPreview();
-  assert.equal(previews.length, 1);
+  assert.equal(previews.length, 2);
   assert.ok(screen.getByText("loaded while hidden"));
   fireEvent.click(fileChangesOpener());
   assert.equal(document.querySelector(".task-panel-code"), null);
@@ -12689,7 +12934,10 @@ test("App keeps preview and Review resources independent and rejects stale respo
   assert.equal(retainedFileToggle.getAttribute("aria-expanded"), "false");
   openPreview();
   assert.ok(screen.getByText("loaded while hidden"));
-  assert.equal(previews.length, 1);
+  assert.equal(previews.length, 3);
+  await act(async () => previews[2].resolve(ready("read on the last click")));
+  await act(async () => previews[1].resolve(ready("late from the one before")));
+  assert.ok(screen.getByText("read on the last click"));
   fireEvent.click(fileChangesOpener());
   assert.ok(screen.getByText("+late a"));
   assert.equal(
@@ -12744,9 +12992,9 @@ test("App keeps preview and Review resources independent and rejects stale respo
       name: "Refresh",
     }),
   );
-  assert.equal(previews.length, 2);
+  assert.equal(previews.length, 4);
   await act(async () => fireEvent.click(recentTaskButton(/Second task/)));
-  await act(async () => previews[1].resolve(ready("late after switch")));
+  await act(async () => previews[3].resolve(ready("late after switch")));
   assert.equal(screen.queryByText("late after switch"), null);
   assert.ok(document.querySelector("#task-panel") !== null);
   const emptyPanel = within(document.querySelector("#task-panel"));
@@ -12944,12 +13192,13 @@ test("App previews exact operation references, rejects superseded reads, and ref
   assert.equal(panel.queryByRole("combobox"), null);
   fireEvent.click(panel.getByRole("button", { name: "Refresh" }));
   assert.deepEqual(previews[2].target, referenceTarget("ref-b"));
-  assert.equal(screen.queryByText("selected reference"), null);
+  assert.ok(screen.getByText("selected reference"));
   await act(async () => previews[2].resolve(ready("refreshed reference")));
   assert.ok(screen.getByText("refreshed reference"));
+  assert.equal(screen.queryByText("selected reference"), null);
   fireEvent.click(screen.getByRole("button", { name: "Hide side panel" }));
   fireEvent.click(openers[1]);
-  assert.equal(previews.length, 3);
+  assert.deepEqual(previews[3].target, referenceTarget("ref-b"));
   assert.ok(screen.getByText("refreshed reference"));
   fireEvent.click(
     within(document.querySelector("#task-panel")).getByRole("button", {
@@ -12961,9 +13210,10 @@ test("App previews exact operation references, rejects superseded reads, and ref
     "false",
   );
   fireEvent.click(openers[1]);
-  assert.deepEqual(previews[3].target, referenceTarget("ref-b"));
+  assert.deepEqual(previews[4].target, referenceTarget("ref-b"));
   assert.equal(screen.queryByText("refreshed reference"), null);
-  await act(async () => previews[3].resolve(ready("explicit reread")));
+  await act(async () => previews[4].resolve(ready("explicit reread")));
+  await act(async () => previews[3].resolve(ready("read before the close")));
   assert.ok(screen.getByText("explicit reread"));
   fireEvent.click(screen.getByRole("button", { name: "Close a.txt" }));
   fireEvent.click(screen.getByRole("button", { name: "Close b.txt" }));
@@ -15891,6 +16141,171 @@ test("reply image releases late previews after reference replacement and unmount
   const late = imagePreviewResult(ctx);
   await act(async () => pending[1](late));
   assert.equal(late.release.mock.callCount(), 1);
+});
+
+test("a picture delivered again in its turn is read again; one that was not keeps its read", async (ctx) => {
+  const reads = [];
+  const output = {
+    id: imageOutputId("chart"),
+    displayPath: "results/chart.png",
+    kind: "image",
+    anchor: { afterOutputCount: 0, presentationOrder: "1" },
+    sizeBytes: "10",
+    redacted: false,
+  };
+  const loadThumbnail = thumbnailFrom(async (target) => {
+    const result = imagePreviewResult(ctx);
+    reads.push({ target, result });
+    return result;
+  });
+  const files = (outputs) =>
+    localizedView(
+      createElement(RunFiles, {
+        taskId: "3",
+        runId: "7",
+        outputs,
+        enabled: true,
+        load: async () => imagePreviewResult(ctx),
+        loadThumbnail,
+        describe: async () => new Promise(() => {}),
+        onOpen() {},
+      }),
+    );
+  const view = render(files([output]));
+  await waitFor(() => assert.equal(reads.length, 1));
+  await waitFor(() => assert.ok(view.container.querySelector("img")));
+  view.rerender(files([{ ...output }]));
+  assert.equal(reads.length, 1);
+
+  // Presented again: the same record, with a later place and a new size.
+  for (const again of [
+    { ...output, sizeBytes: "20" },
+    {
+      ...output,
+      sizeBytes: "20",
+      anchor: { afterOutputCount: 1, presentationOrder: "4" },
+    },
+  ]) {
+    const before = reads.at(-1);
+    const count = reads.length;
+    view.rerender(files([again]));
+    await waitFor(() => assert.equal(reads.length, count + 1));
+    assert.deepEqual(reads.at(-1).target, imageOutputTarget("chart"));
+    await waitFor(() =>
+      assert.equal(before.result.release.mock.callCount(), 1),
+    );
+    await waitFor(() => assert.ok(view.container.querySelector("img")));
+    assert.equal(reads.at(-1).result.release.mock.callCount(), 0);
+  }
+});
+
+test("a video delivered again in its turn is read again for its cover and its player", async (ctx) => {
+  mockVideoPlayback(ctx);
+  const reads = [];
+  const item = (name, showing) => ({
+    target: videoTarget(name),
+    displayPath: `results/${name}.mp4`,
+    showing,
+  });
+  const load = async (target) => {
+    const result = videoPreviewResult(ctx, `read-${reads.length}`);
+    reads.push({ target, result });
+    return result;
+  };
+  const group = (items) =>
+    localizedView(createElement(ReplyVideoGroup, { items, load }));
+  const view = render(group([item("wave", "1")]));
+  const source = () => view.container.querySelector("video")?.src;
+  await waitFor(() => assert.equal(source(), "blob:read-0"));
+  view.rerender(group([item("wave", "1")]));
+  assert.equal(reads.length, 1);
+  view.rerender(group([item("wave", "2")]));
+  await waitFor(() => assert.equal(source(), "blob:read-1"));
+  assert.equal(reads[0].result.release.mock.callCount(), 1);
+  assert.deepEqual(reads[1].target, videoTarget("wave"));
+});
+
+test("a picture that takes over in the file panel was decoded out of sight, with nothing blank between", async () => {
+  const settled = [];
+  const preview = (image) => ({
+    state: "ready",
+    content: "",
+    truncated: false,
+    redacted: false,
+    image,
+  });
+  const [first, second] = [generatedPng, "c2Vjb25k"].map((bytes, index) =>
+    preview(Object.assign(previewImageFixture(bytes), { id: `read-${index}` })),
+  );
+  const panel = (state) =>
+    localizedView(
+      createElement(FilePreviewView, {
+        state: {
+          selected: { id: "image", title: "", displayPath: "ocean.png" },
+          ...state,
+        },
+        mode: "preview",
+        scrollTop: 0,
+        onModeChange() {},
+        onScrollTopChange() {},
+        onRetry() {},
+        onNextSettled: (next) => settled.push(next === second),
+      }),
+    );
+  const decode = async (img) => {
+    img.decode = async () => {};
+    await act(async () => fireEvent.load(img));
+  };
+  const view = render(panel({ phase: "settled", preview: first }));
+  const boxes = () =>
+    Array.from(
+      view.container.querySelectorAll(".task-panel-preview-image"),
+      (box) => [box.hidden, box.querySelector("img").getAttribute("src")],
+    );
+  await waitFor(() =>
+    assert.ok(view.container.querySelector("img").getAttribute("src")),
+  );
+  await decode(view.container.querySelector("img"));
+  view.rerender(panel({ phase: "rereading", preview: first, next: second }));
+  await waitFor(() =>
+    assert.deepEqual(boxes(), [
+      [false, first.image.src],
+      [true, second.image.src],
+    ]),
+  );
+  assert.deepEqual(settled, []);
+  const waiting = view.container.querySelectorAll("img")[1];
+  await decode(waiting);
+  assert.deepEqual(settled, [true]);
+  view.rerender(panel({ phase: "settled", preview: second }));
+  assert.deepEqual(boxes(), [[false, second.image.src]]);
+  assert.ok(view.container.querySelector("img") === waiting);
+  assert.ok(view.container.querySelector('[data-ready="true"]'));
+});
+
+test("a video the file panel cannot play is released, so a refresh starts over", (ctx) => {
+  mockVideoPlayback(ctx);
+  const preview = videoPreviewResult(ctx, "damaged");
+  const view = render(
+    localizedView(
+      createElement(FilePreviewView, {
+        state: {
+          selected: { id: "clip", title: "", displayPath: "clip.mp4" },
+          phase: "settled",
+          preview,
+        },
+        mode: "preview",
+        scrollTop: 0,
+        onModeChange() {},
+        onScrollTopChange() {},
+        onRetry() {},
+      }),
+    ),
+  );
+  fireEvent.error(view.container.querySelector("video"));
+  assert.equal(preview.release.mock.callCount(), 1);
+  assert.ok(view.container.querySelector("video") === null);
+  assert.ok(view.container.querySelector('[role="status"]'));
 });
 
 test("right file panel renders a PNG preview instead of source code", () => {

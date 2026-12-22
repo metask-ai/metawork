@@ -395,6 +395,8 @@ export type FilePreviewImage = {
 };
 export type FilePreviewVideo = {
   readonly src: string;
+  /** What was read, until its release. */
+  readonly bytes: Blob | null;
   valid: () => boolean;
   subscribe: (changed: () => void) => () => void;
 };

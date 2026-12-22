@@ -36,10 +36,19 @@ import { DelimitedTable, parseDelimitedTable } from "./DelimitedTable.tsx";
 import type { FilePreviewMode } from "./useTaskPanelViewStates.ts";
 export type FilePreviewViewState = {
   selected: FileReferenceView;
-  phase: "loading" | "settled";
+  /** `rereading` keeps showing the last read until the new one settles. */
+  phase: "loading" | "rereading" | "settled";
   preview: FilePreview | null;
+  /** A picture just read: decoded out of sight before it takes over. */
+  next?: FilePreview;
 };
-function PreviewedVideo({ video }: { video: FilePreviewVideo }) {
+function PreviewedVideo({
+  video,
+  onFailure,
+}: {
+  video: FilePreviewVideo;
+  onFailure: () => void;
+}) {
   const { t } = useI18n();
   const valid = useSyncExternalStore(video.subscribe, video.valid, video.valid);
   const [failed, setFailed] = useState(false);
@@ -59,7 +68,10 @@ function PreviewedVideo({ video }: { video: FilePreviewVideo }) {
       preload="metadata"
       controlsList="nodownload noremoteplayback"
       disablePictureInPicture
-      onError={() => setFailed(true)}
+      onError={() => {
+        setFailed(true);
+        onFailure();
+      }}
     />
   ) : (
     <p role="status">{t("video_preview.failed")}</p>
@@ -69,11 +81,15 @@ function PreviewedImage({
   image,
   displayPath,
   file,
+  hidden,
+  onReady,
   onFailure,
 }: {
   image: FilePreviewImage;
   displayPath: string;
   file: MenuFile | null;
+  hidden: boolean;
+  onReady?: () => void;
   onFailure: () => void;
 }) {
   const { t } = useI18n();
@@ -92,7 +108,7 @@ function PreviewedImage({
           setExpanded(open);
       }}
     >
-      <div className="task-panel-preview-image">
+      <div className="task-panel-preview-image" hidden={hidden}>
         <Dialog.Trigger
           className="task-panel-preview-image-open"
           aria-label={t("file_preview.enlarge_image", { name: displayPath })}
@@ -102,7 +118,10 @@ function PreviewedImage({
           <PreviewImageView
             image={image}
             alt={displayPath}
-            onReady={() => setDecoded(true)}
+            onReady={() => {
+              setDecoded(true);
+              onReady?.();
+            }}
             onFailure={() => {
               setDecoded(false);
               setExpanded(false);
@@ -136,6 +155,7 @@ export function FilePreviewView({
   onModeChange,
   onScrollTopChange,
   onRetry,
+  onNextSettled,
   webLink,
 }: {
   state: FilePreviewViewState;
@@ -145,13 +165,15 @@ export function FilePreviewView({
   onModeChange: (mode: FilePreviewMode) => void;
   onScrollTopChange: (scrollTop: number) => void;
   onRetry: () => void;
+  /** The next picture is decoded, or cannot be. */
+  onNextSettled?: (next: FilePreview) => void;
   webLink: MarkdownWebLink;
 }) {
   const { t } = useI18n();
   const root = useRef<HTMLDivElement | null>(null);
   const openMenu = useOpenFileMenu();
   const markdown = /\.(?:md|markdown)$/i.test(state.selected.displayPath);
-  const ready = state.phase === "settled" && state.preview?.state === "ready";
+  const ready = state.phase !== "loading" && state.preview?.state === "ready";
   const rows = useMemo(() => {
     const preview = state.preview;
     if (
@@ -187,7 +209,7 @@ export function FilePreviewView({
       onValueChange={(value) => onModeChange(String(value) as FilePreviewMode)}
       className="task-panel-resource-view"
       aria-live="polite"
-      aria-busy={state.phase === "loading"}
+      aria-busy={state.phase !== "settled"}
     >
       {rendered && ready && !state.preview?.image && !state.preview?.video && (
         <Tabs.List
@@ -218,20 +240,32 @@ export function FilePreviewView({
               </div>
             )}
             {state.preview.image ? (
-              <PreviewedImage
-                key={JSON.stringify([
-                  state.selected.id,
-                  state.preview.image.id,
-                ])}
-                image={state.preview.image}
-                displayPath={state.selected.displayPath}
-                file={file}
-                onFailure={() => state.preview?.release?.()}
-              />
+              // The next picture keeps its element when it takes over, so
+              // nothing blank shows between the two.
+              [state.preview, state.next].map((preview, index) => {
+                if (!preview?.image) return null;
+                const settled =
+                  index === 1 ? () => onNextSettled?.(preview) : undefined;
+                return (
+                  <PreviewedImage
+                    key={JSON.stringify([state.selected.id, preview.image.id])}
+                    image={preview.image}
+                    displayPath={state.selected.displayPath}
+                    file={file}
+                    hidden={index === 1}
+                    onReady={settled}
+                    onFailure={() => {
+                      preview.release?.();
+                      settled?.();
+                    }}
+                  />
+                );
+              })
             ) : state.preview.video ? (
               <PreviewedVideo
                 key={state.preview.video.src}
                 video={state.preview.video}
+                onFailure={() => state.preview?.release?.()}
               />
             ) : rendered ? (
               <>
@@ -299,6 +333,7 @@ export function FilePreviewView({
                   type="button"
                   variant="secondary"
                   size="sm"
+                  disabled={state.phase === "rereading"}
                   onClick={onRetry}
                 >
                   {t("file_preview.retry")}
@@ -325,7 +360,7 @@ export function FilePreviewRefreshAction({
       className="task-panel-header-action focus-ring"
       aria-label={t("file_preview.refresh")}
       title={t("file_preview.refresh")}
-      disabled={state.phase === "loading"}
+      disabled={state.phase !== "settled"}
       onClick={onRefresh}
     >
       <Icon name="refresh" />

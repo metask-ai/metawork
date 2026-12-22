@@ -6,6 +6,7 @@ import type {
   FilePreviewLoadOptions,
   FileTarget,
   MediaThumbnailResult,
+  OutputView,
   TaskView,
   WorkspaceView,
 } from "../../contracts/contracts.ts";
@@ -131,6 +132,17 @@ export function fileTargetShown(
         record.id === target.outputId && record.runId === target.runId,
     );
   return Boolean(output && !output.redacted);
+}
+
+/**
+ * What an output's record says of its last showing in its turn. A picture or
+ * a video shown again under the same path is read again for it.
+ */
+export function outputShowing(output: OutputView): string {
+  return JSON.stringify([
+    output.sizeBytes,
+    output.anchor?.presentationOrder ?? null,
+  ]);
 }
 
 /** Why a file has no description to show. */

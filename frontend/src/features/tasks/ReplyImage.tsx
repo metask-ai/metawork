@@ -42,6 +42,8 @@ export type ReplyImageItem = {
   displayPath: string;
   size?: MediaSize;
   openable?: boolean;
+  /** Changes when the turn showed the file again: the picture is read again. */
+  showing?: string;
 };
 
 type ImageOptions = {
@@ -364,7 +366,11 @@ function ImageGroupContent({
         {enabled &&
           ids.map((key, index) => (
             <ImageRequest
-              key={key + ":" + (attempts[key] ?? 0)}
+              key={JSON.stringify([
+                key,
+                attempts[key] ?? 0,
+                items[index].showing,
+              ])}
               id={key}
               load={loadThumbnail}
               root={root}

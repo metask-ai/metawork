@@ -11994,6 +11994,9 @@ button.reply-image-open {
   justify-content: center;
   overflow: auto;
 }
+.task-panel-preview-image[hidden] {
+  display: none;
+}
 .task-panel-preview-image img {
   display: block;
   max-width: 100%;

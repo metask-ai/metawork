@@ -36,6 +36,8 @@ export type ReplyVideoItem = {
   target: FileTarget;
   displayPath: string;
   openable?: boolean;
+  /** Changes when the turn showed the file again: the video is read again. */
+  showing?: string;
 };
 type Options = {
   load: FilePreviewLoader;
@@ -50,6 +52,11 @@ type GroupProps = Options & {
 };
 type Still = HTMLCanvasElement;
 type MediaSize = { width: number; height: number };
+
+/** One read of a video: its file, and the showing it was read for. */
+function sourceId(item: ReplyVideoItem): string {
+  return JSON.stringify([item.target, item.showing]);
+}
 
 /** The grid of a reply's media: each slot a square tile, in order. */
 function MediaGrid({
@@ -135,7 +142,8 @@ function useVideoSource(
       dispose();
       if (!signal.aborted) setAnswer({ id: identity });
     };
-    void load(JSON.parse(identity) as FileTarget, {
+    const [target] = JSON.parse(identity) as [FileTarget];
+    void load(target, {
       signal,
       priority: interactive ? "interactive" : "prefetch",
     }).then((value) => {
@@ -291,7 +299,7 @@ function VideoRow({
       >
         {near && (
           <VideoStill
-            id={JSON.stringify(item.target)}
+            id={sourceId(item)}
             load={load}
             frame={frame}
             publish={setFrame}
@@ -355,7 +363,7 @@ function VideoGroup({ items, slots: givenSlots, load, describe }: GroupProps) {
           <VideoGallery
             items={items}
             slots={slots}
-            ids={ids}
+            ids={items.map(sourceId)}
             selected={index}
             load={load}
             describe={describe}
@@ -659,11 +667,11 @@ function VideoGallery({
                   select={select}
                   onRailChange={setRail}
                   disabled={viewer === "close"}
-                  render={(key, index) => {
-                    const cover = covers.get(key);
+                  render={(_, index) => {
+                    const cover = covers.get(ids[index]);
                     return (
                       <VideoStill
-                        id={key}
+                        id={ids[index]}
                         index={index + 1}
                         frame={
                           typeof cover === "object" ? cover.frame : undefined

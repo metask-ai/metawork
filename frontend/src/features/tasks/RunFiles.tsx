@@ -14,6 +14,7 @@ import { ReplyVideoGroup, type ReplyVideoItem } from "./ReplyVideo.tsx";
 import {
   descriptionFailure,
   menuFile,
+  outputShowing,
   type FileDescriber,
   type FilePreviewLoader,
   type FileThumbnailLoader,
@@ -170,11 +171,17 @@ export function RunFiles({
         // Only a description of older history knows its size in advance.
         size: description?.kind === "image" ? description : undefined,
         openable,
+        showing: outputShowing(output),
       });
       continue;
     }
     if (kind === "video" && load && enabled) {
-      videos.push({ target, displayPath: output.displayPath, openable });
+      videos.push({
+        target,
+        displayPath: output.displayPath,
+        openable,
+        showing: outputShowing(output),
+      });
       continue;
     }
     if (kind === undefined && !result) {
