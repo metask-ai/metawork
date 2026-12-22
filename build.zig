@@ -1211,6 +1211,7 @@ pub fn build(b: *std.Build) void {
         .optimize = test_modules.app_execution_mode.optimize,
     });
     execution_link_fixture_module.addImport("starvation", starvation);
+    execution_link_fixture_module.addImport("hang_report", createHangReport(b, execution_link_fixture_module));
     const execution_link_fixture = b.addExecutable(.{
         .name = "metawork-execution-link-fixture",
         .root_module = execution_link_fixture_module,
@@ -1667,6 +1668,15 @@ const WiredModules = struct {
     product_instructions: *std.Build.Module,
 };
 
+/// Tells where a test hangs before the test timeout kills it.
+fn createHangReport(b: *std.Build, user: *std.Build.Module) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("tests/support/hang_report.zig"),
+        .target = user.resolved_target,
+        .optimize = user.optimize,
+    });
+}
+
 fn createLifecycleFixture(
     b: *std.Build,
     modules: WiredModules,
@@ -2080,6 +2090,9 @@ fn addMcpInteropTests(
     cases.addImport("metawork_product_skill", modules.product_skill);
     cases.addImport("product_models_ports", modules.models_ports);
     cases.addImport("app_execution_client", modules.app_execution_client);
+    const hang_report = createHangReport(b, cases);
+    cases.addImport("hang_report", hang_report);
+    const hang_report_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-hang-report", .root_module = hang_report }));
     // The memory evaluation's hold on Product Control, driven over the
     // fixture model as the evaluation entry drives it over a real one.
     const memory_evaluation = b.createModule(.{ .root_source_file = b.path("tests/memory_eval.zig"), .target = modules.app.resolved_target, .optimize = modules.app.optimize });
@@ -2094,7 +2107,9 @@ fn addMcpInteropTests(
     cases.addImport("native_sdk", existingImport(modules.app, "native_sdk"));
     // The memory cases open the store over the engine Application composes.
     cases.addImport("metawork_fs_engine", existingImport(modules.app, "metawork_fs_engine"));
-    b.step("test-mcp-auto-install", "Run real Coordinator link installation and new Task calls").dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-auto-install", .root_module = cases, .filters = &.{"automatic installation"} })).step);
+    const auto_install_step = b.step("test-mcp-auto-install", "Run real Coordinator link installation and new Task calls");
+    auto_install_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-auto-install", .root_module = cases, .filters = &.{"automatic installation"} })).step);
+    auto_install_step.dependOn(&hang_report_tests.step);
     cases.addOptions("mcp_interop_options", fixture_options);
     const interop_filter = b.option([]const u8, "interop-filter", "MCP interop test name filter");
     const tests = b.addTest(.{
@@ -2103,6 +2118,7 @@ fn addMcpInteropTests(
         .filters = if (interop_filter) |filter| &.{filter} else &.{},
     });
     const run = b.addRunArtifact(tests);
+    run.step.dependOn(&hang_report_tests.step);
     b.step(
         "test-mcp-interop",
         "Run deterministic real-server MCP interoperability tests",

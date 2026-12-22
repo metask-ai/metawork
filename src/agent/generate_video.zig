@@ -414,7 +414,7 @@ test "GenerateVideo submits again after a concurrency refusal and names what a r
     };
     const Case = struct {
         answers: []const Answer,
-        requests: ?usize,
+        requests: usize,
         failure: std.meta.Tag(Failure),
         reason: ?images.Reason,
         stop_after: ?usize = null,
@@ -427,7 +427,8 @@ test "GenerateVideo submits again after a concurrency refusal and names what a r
         .{ .answers = &.{.{ 429, "{\"error\":{\"code\":\"rate_limited\"}}" }}, .requests = 1, .failure = .provider_rejected, .reason = null },
         .{ .answers = &.{.{ 503, limited }}, .requests = 1, .failure = .outcome_unknown, .reason = .timeout },
         .{ .answers = &.{.{ 429, limited }}, .requests = 2, .failure = .cancelled, .reason = null, .stop_after = 2 },
-        .{ .answers = &.{.{ 429, limited }}, .requests = null, .failure = .not_sent, .reason = .timeout, .deadline_ms = 30 },
+        // Sent at 0, 1, 3, 7, 15 and 25 ms; the next would be past the deadline.
+        .{ .answers = &.{.{ 429, limited }}, .requests = 6, .failure = .not_sent, .reason = .timeout, .deadline_ms = 30 },
     }) |case| {
         var fixture: Fixture = .{ .answers = case.answers, .stop_after = case.stop_after };
         const transport: http.Transport = .{ .context = &fixture, .perform_fn = Fixture.fetch };
@@ -441,18 +442,20 @@ test "GenerateVideo submits again after a concurrency refusal and names what a r
             .retry_delay_ms = 1,
         };
         try input.validate();
-        const now = std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds;
+        // The waits alone move the time: how fast the machine runs the test
+        // does not decide how many requests fit before the deadline.
+        const io = images.ManualClock.start(true);
         var call: images.Call = .{
             .cancellation = http.Cancellation.init(transport),
-            .deadline_ns = now + @as(i96, case.deadline_ms) * std.time.ns_per_ms,
-            .io = std.testing.io,
+            .deadline_ns = std.Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, case.deadline_ms) * std.time.ns_per_ms,
+            .io = io,
         };
         fixture.call = &call;
         var evidence: DownloadEvidence = .{};
         const outcome = perform(std.testing.allocator, input, "a black screen", &call, &evidence);
         try std.testing.expectEqual(case.failure, std.meta.activeTag(outcome.failed));
         try std.testing.expectEqual(case.reason, call.reason);
-        if (case.requests) |count| try std.testing.expectEqual(count, fixture.requests) else try std.testing.expect(fixture.requests > 1);
+        try std.testing.expectEqual(case.requests, fixture.requests);
         // A refusal for concurrency submitted nothing; any other answer may have.
         try std.testing.expectEqual(case.failure != .not_sent and case.failure != .cancelled, call.sent);
         var buffer: [result_bytes]u8 = undefined;
