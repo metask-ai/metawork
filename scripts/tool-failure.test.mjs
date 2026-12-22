@@ -10,6 +10,8 @@ function failed(name, content, values = {}) {
     bash: null,
     presentation: null,
     errorDetail: null,
+    mcpToolName: null,
+    connectorNamespace: null,
     id: `tool-${name}`,
     order: "3",
     name,

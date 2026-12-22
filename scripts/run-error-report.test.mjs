@@ -7,6 +7,7 @@ import { JSDOM } from "jsdom";
 import { createElement } from "react";
 import { createServer } from "vite";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
+import { runToolsLoaderFor } from "./test-support/run-tools-fixture.mjs";
 
 const fixture = JSON.parse(
   readFileSync(
@@ -84,6 +85,9 @@ const vite = await createServer({
 });
 const { SkillRequests } = await vite.ssrLoadModule(
   "/src/services/requests/skills.ts",
+);
+const { TaskRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/tasks.ts",
 );
 const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
 const { taskProblemRequest } = await vite.ssrLoadModule(
@@ -163,6 +167,7 @@ async function renderApp(
   let revision;
   let described = 0;
   const sent = [];
+  const scopes = [];
   for (const [name, fn] of Object.entries({
     available: () => true,
     onShortcut: () => () => {},
@@ -175,7 +180,10 @@ async function renderApp(
     connect: async () => "1",
     disconnect: async () => {},
     ping: async () => {},
-    fetchSnapshot: async (scope) => productStateFixture(snapshot, scope),
+    fetchSnapshot: async (scope) => {
+      scopes.push(scope);
+      return productStateFixture(snapshot, scope);
+    },
     "skills.readScope": async () => null,
     submitFeedback: async (report) => {
       sent.push(report);
@@ -221,6 +229,8 @@ async function renderApp(
   return {
     user,
     sent,
+    snapshot,
+    scopes,
     described: () => described,
     open: async (title) =>
       user.click(
@@ -552,6 +562,126 @@ test("the last five turns expand to a hundred without changing the report", asyn
   );
 });
 
+test("the conversation, its fault notice and the report's preview follow a connector's name", async (ctx) => {
+  hostSettings.automaticErrorReports = false;
+  const alias = "mcp__mw310qa__a3a93d9e801b144047ef6e3d9778488c";
+  const app = await renderApp(ctx);
+  const [task] = app.snapshot.tasks;
+  const [run] = task.runs;
+  Object.assign(run.terminal, {
+    outcome: "stopped",
+    cause: "environment_unavailable",
+    modelError: null,
+    environmentFault: {
+      kind: "connector",
+      connectorNamespace: "mw310qa",
+      tool: alias,
+      code: "instance_unavailable",
+    },
+    feedback: { guidance: "review_connector", reason: null },
+  });
+  run.tools = [
+    {
+      id: "call-1",
+      order: "1",
+      afterOutputCount: 0,
+      name: alias,
+      mcpToolName: "qa_stamp",
+      connectorNamespace: "mw310qa",
+      bash: null,
+      presentation: null,
+      errorDetail: `User denied ${alias}`,
+      input: '{"stamp":1}',
+      progress: "",
+      content: `Permission denied for ${alias}`,
+      state: "failed",
+      isError: true,
+      elapsedMs: "1",
+      inputTruncated: false,
+      progressTruncated: false,
+      contentTruncated: false,
+      redacted: false,
+      fileRefs: [],
+    },
+  ];
+  delete run.toolLog;
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "process",
+    runToolsLoaderFor(task.runs, app.snapshot.securityEpoch),
+  );
+  const rename = async (displayName) => {
+    app.snapshot.mcpConnectors = displayName
+      ? [{ namespace: "mw310qa", displayName }]
+      : [];
+    await app.publish();
+  };
+  await rename("MW310QA");
+  await app.open("Failed task");
+  const exchange = () =>
+    document.querySelector(`[data-run-id="${run.id}"]`).textContent;
+  const row = (name) =>
+    screen.findByRole("button", {
+      name: translate("en-US", "run.process.toggle_tool", { name }),
+    });
+  const denied = (name) => exchange().includes(`User denied ${name}`);
+  await app.user.click(await row("MW310QA · qa_stamp"));
+  assert.match(exchange(), /Failure reason/);
+  assert.equal(denied("MW310QA · qa_stamp"), true);
+  const faults = (name) =>
+    exchange().includes(
+      translate("en-US", "run.environment_fault.connector", { name }),
+    );
+  assert.equal(faults("MW310QA"), true);
+
+  await rename("Stamps");
+  await row("Stamps · qa_stamp");
+  assert.equal(denied("Stamps · qa_stamp"), true);
+  assert.doesNotMatch(exchange(), /MW310QA/);
+  assert.equal(faults("Stamps"), true);
+
+  await app.user.click(
+    screen.getByRole("button", { name: "Report a problem" }),
+  );
+  const popup = await screen.findByRole("dialog");
+  await app.user.click(within(popup).getByRole("button", { name: "Preview" }));
+  await app.user.click(await within(popup).findByText("Show conversation"));
+  const titles = () =>
+    [...popup.querySelectorAll(".feedback-tool summary")].map(
+      (title) => title.textContent,
+    );
+  const expected = (name) => [
+    translate("en-US", "report.tool_input", { name }),
+    translate("en-US", "report.tool_error", { name }),
+  ];
+  assert.deepEqual(titles(), expected("Stamps · qa_stamp"));
+  await rename(null);
+  await waitFor(() => assert.deepEqual(titles(), expected("qa_stamp")));
+  // What is sent keeps the name the model called.
+  await app.user.click(
+    within(popup).getByRole("button", { name: "Send report" }),
+  );
+  await waitFor(() => assert.equal(app.sent.length, 1));
+  const uses = app.sent[0].transcript
+    .trim()
+    .split("\n")
+    .flatMap((line) => JSON.parse(line).blocks)
+    .filter((block) => block.type === "tool_use");
+  assert.deepEqual(
+    uses.map((block) => block.name),
+    [alias],
+  );
+  assert.doesNotMatch(app.sent[0].transcript, /Stamps|mcpToolName/);
+
+  assert.equal(denied("qa_stamp"), true);
+  assert.doesNotMatch(exchange(), /Stamps|mcp__/);
+  // The Connectors page never opened: the names came with this one.
+  assert.equal(
+    app.scopes.some((scope) => scope.management === "mcp"),
+    false,
+  );
+});
+
 test("oversized conversations page in both directions without losing text or splitting emoji", async () => {
   const { TranscriptPreview } = await vite.ssrLoadModule(
     "/src/features/feedback/FeedbackReports.tsx",
@@ -573,6 +703,7 @@ test("oversized conversations page in both directions without losing text or spl
           first: 1,
           last: 1,
         },
+        connectorNames: new Map(),
       }),
     ),
   );

@@ -693,6 +693,33 @@ fn writeMcpTool(
     }) catch return error.SnapshotTooLarge;
 }
 
+/// Whether the saved connectors are known: a write whose outcome is unknown
+/// may have left others.
+fn registryTrusted(inspection: mcp_configuration.ManagementInspection) bool {
+    return inspection.health != .outcome_unknown and
+        (inspection.desired_generation != null or inspection.health == .ready);
+}
+
+/// The names tool calls are shown under, by the namespace their records keep,
+/// for every page. A connector without a name that can be shown is left out:
+/// its identity is not one.
+pub fn writeConnectors(writer: *std.Io.Writer, state: *const mcp_state.McpProductState, text: TextProjection) Error!void {
+    writer.writeByte('[') catch return error.SnapshotTooLarge;
+    var count: usize = 0;
+    if (state.management) |*management| if (registryTrusted(management.inspect())) if (management.desiredRegistry()) |registry| for (registry.servers) |server| {
+        // A hidden part would leave the namespace matching no record, or two
+        // of them alike.
+        if (!mcp_configuration.publishableProductText(server.display_name) or text.containsSensitive(server.namespace)) continue;
+        writer.writeAll(if (count == 0) "{\"namespace\":" else ",{\"namespace\":") catch return error.SnapshotTooLarge;
+        count += 1;
+        try text.writeJson(writer, server.namespace);
+        writer.writeAll(",\"displayName\":") catch return error.SnapshotTooLarge;
+        try text.writeJson(writer, server.display_name);
+        writer.writeByte('}') catch return error.SnapshotTooLarge;
+    };
+    writer.writeByte(']') catch return error.SnapshotTooLarge;
+}
+
 pub fn writeProjection(
     writer: *std.Io.Writer,
     input: Input,
@@ -708,8 +735,7 @@ pub fn writeProjection(
         return;
     };
     const inspection = management.inspect();
-    const trusted = inspection.health != .outcome_unknown and
-        (inspection.desired_generation != null or inspection.health == .ready);
+    const trusted = registryTrusted(inspection);
     const registry = if (trusted) management.desiredRegistry() else null;
     const projection_redacted = mcpProjectionRedacted(input.text, mcp, registry);
     writer.print("{{\"availability\":\"{s}\",\"managementHealth\":\"{s}\",\"operation\":\"{s}\",\"configurationApply\":\"{s}\",\"authorizationOperation\":", .{

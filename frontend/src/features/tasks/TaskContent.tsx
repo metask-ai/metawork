@@ -72,6 +72,10 @@ import {
   type MarkdownWebLink,
   Message,
 } from "../../components/ai/index.ts";
+import {
+  noConnectorNames,
+  type ConnectorNames,
+} from "../../components/connector-tool-name.ts";
 import { FileMenuScope } from "../../components/FileMenu.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Menu } from "../../components/ui/menu.tsx";
@@ -288,20 +292,20 @@ function terminalMessage(
  * Connectors page still knows its namespace, else the namespace itself. */
 function faultConnectorName(
   fault: RunEnvironmentFault,
-  connectorName: ((namespace: string) => string | null) | undefined,
+  connectorNames: ConnectorNames,
 ): string {
   const namespace = fault.connectorNamespace ?? fault.tool;
-  return connectorName?.(namespace) ?? namespace;
+  return connectorNames.get(namespace) ?? namespace;
 }
 function environmentFaultLabel(
   fault: RunEnvironmentFault,
   t: I18nValue["t"],
-  connectorName: ((namespace: string) => string | null) | undefined,
+  connectorNames: ConnectorNames,
 ): string {
   switch (fault.kind) {
     case "connector":
       return t("run.environment_fault.connector", {
-        name: faultConnectorName(fault, connectorName),
+        name: faultConnectorName(fault, connectorNames),
       });
     case "working_directory":
       return t("run.environment_fault.working_directory");
@@ -317,7 +321,7 @@ function environmentFaultLabel(
 function terminalNoticeLabel(
   run: RunView,
   t: I18nValue["t"],
-  connectorName?: (namespace: string) => string | null,
+  connectorNames: ConnectorNames = noConnectorNames,
 ): string {
   const terminal = run.terminal;
   if (!terminal) return "";
@@ -332,7 +336,7 @@ function terminalNoticeLabel(
               : "run.provider_failure.title",
         )
       : terminal.cause === "environment_unavailable" && environmentFault
-        ? environmentFaultLabel(environmentFault, t, connectorName)
+        ? environmentFaultLabel(environmentFault, t, connectorNames)
         : terminal.outcome === "stopped" && terminal.cause === "tool_failure"
           ? t("run.stopped.tool_loop")
           : terminal.cause === "session_close" && terminal.executionLoss
@@ -366,7 +370,7 @@ function terminalNoticeLabel(
 export function taskProblemRequest(
   task: TaskView,
   t: I18nValue["t"],
-  connectorName?: (namespace: string) => string | null,
+  connectorNames: ConnectorNames = noConnectorNames,
 ): FeedbackRequest {
   const currentRunId =
     task.currentRunId !== "0" ? task.currentRunId : undefined;
@@ -380,7 +384,7 @@ export function taskProblemRequest(
     return { ...target, kind: "bug", model: task.binding.model };
   return {
     ...target,
-    ...runErrorRequest(last, terminalNoticeLabel(last, t, connectorName)),
+    ...runErrorRequest(last, terminalNoticeLabel(last, t, connectorNames)),
   };
 }
 
@@ -682,8 +686,8 @@ type TaskContentProps = {
   onOpenSettings?: (target: "account" | "models") => void;
   /** Opens the Connectors page, for a Run a connector fault ended. */
   onOpenConnectors?: () => void;
-  /** The display name of the connector with this MCP namespace, if known. */
-  connectorName?: (namespace: string) => string | null;
+  /** The connectors' display names, by MCP namespace. */
+  connectorNames?: ConnectorNames;
   /**
    * Current Account recharge eligibility; never inherited from Run history.
    * The page opens for the Run whose card asked; one that did not open says
@@ -770,7 +774,7 @@ export function TaskContent({
   onEditInput: onEditInputProp,
   onOpenSettings: onOpenSettingsProp,
   onOpenConnectors: onOpenConnectorsProp,
-  connectorName: connectorNameProp,
+  connectorNames = noConnectorNames,
   recharge,
   onPreviewFile: onPreviewFileProp,
   loadRunTools,
@@ -802,7 +806,6 @@ export function TaskContent({
   const onEditInput = useEventCallback(onEditInputProp);
   const onOpenSettings = useEventCallback(onOpenSettingsProp);
   const onOpenConnectors = useEventCallback(onOpenConnectorsProp);
-  const connectorName = useEventCallback(connectorNameProp);
   const onShowOutputs = useEventCallback(onShowOutputsProp);
   const onPreviewFile = useEventCallback(onPreviewFileProp);
   const onPreviewWorkspaceFile = useEventCallback(onPreviewWorkspaceFileProp);
@@ -1836,7 +1839,7 @@ export function TaskContent({
               onDiscardInputRetry={onDiscardInputRetry}
               onOpenSettings={onOpenSettings}
               onOpenConnectors={onOpenConnectors}
-              connectorName={connectorName}
+              connectorNames={connectorNames}
               onPreviewFile={onPreviewFile}
               onReviewFileChanges={onReviewFileChanges}
               loadFilePreview={loadFilePreview}
@@ -1905,7 +1908,7 @@ type RunExchangeProps = Pick<
   | "onDiscardInputRetry"
   | "onOpenSettings"
   | "onOpenConnectors"
-  | "connectorName"
+  | "connectorNames"
   | "onPreviewFile"
   | "onReviewFileChanges"
   | "loadFilePreview"
@@ -1967,7 +1970,7 @@ const RunExchange = memo(function RunExchange({
   onDiscardInputRetry,
   onOpenSettings,
   onOpenConnectors,
-  connectorName,
+  connectorNames = noConnectorNames,
   onPreviewFile,
   onReviewFileChanges,
   loadFilePreview,
@@ -2069,7 +2072,7 @@ const RunExchange = memo(function RunExchange({
     guidance !== "recharge"
       ? guidance === "review_connector" && terminal?.environmentFault
         ? t("run.guidance.review_connector", {
-            name: faultConnectorName(terminal.environmentFault, connectorName),
+            name: faultConnectorName(terminal.environmentFault, connectorNames),
           })
         : terminal?.outcome === "stopped" &&
             terminal.cause === "tool_failure" &&
@@ -2077,7 +2080,7 @@ const RunExchange = memo(function RunExchange({
           ? t("run.guidance.tool_loop")
           : t(`run.guidance.${guidance}`)
       : undefined;
-  const summary = terminalNoticeLabel(run, t, connectorName);
+  const summary = terminalNoticeLabel(run, t, connectorNames);
   const modelError =
     terminal?.cause === "provider_failure" ? terminal.modelError : null;
   const reportError =
@@ -2279,6 +2282,7 @@ const RunExchange = memo(function RunExchange({
           requestingStop={requestingStop}
           reviewingPermission={reviewingPermission}
           runningTool={runningTool}
+          connectorNames={connectorNames}
         />
       )}
       <div className="run-terminal-feedback">
@@ -2504,6 +2508,7 @@ const RunExchange = memo(function RunExchange({
         <Fragment key={entry.identity}>
           <RunProcess
             segment={segment}
+            connectorNames={connectorNames}
             terminal={!live}
             expanded={
               live &&

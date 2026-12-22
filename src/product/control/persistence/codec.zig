@@ -901,6 +901,7 @@ fn writeTool(batch: *Batch, v: wire.ToolWire, task_id: u64, run_id: u64, positio
         .activity_order = try batch.u(v.order),
         .id = b(v.id),
         .name = b(v.name),
+        .mcp_tool_name = ob(v.mcp_tool_name),
         .input = b(v.input),
         .progress = b(v.progress),
         .content = b(v.content),
@@ -921,6 +922,7 @@ fn readTool(row: Record) !wire.ToolWire {
     v.order = try row.u("activity_order");
     v.id = try row.b("id");
     v.name = try row.b("name");
+    v.mcp_tool_name = try row.ob("mcp_tool_name");
     v.input = try row.b("input");
     v.progress = try row.b("progress");
     v.content = try row.b("content");
@@ -1018,7 +1020,7 @@ comptime {
     if (std.meta.fields(wire.RunWire).len != 42) @compileError("Review every history SQL field mapping after RunWire changes");
     // batch.json/row.json preserve the full typed input, including its reading anchor.
     if (std.meta.fields(wire.AdditionalInputWire).len != 11) @compileError("Review history input JSON mapping after AdditionalInputWire changes");
-    if (std.meta.fields(wire.ToolWire).len != 15) @compileError("Review every history SQL field mapping after ToolWire changes");
+    if (std.meta.fields(wire.ToolWire).len != 16) @compileError("Review every history SQL field mapping after ToolWire changes");
     if (std.meta.fields(wire.ThinkingWire).len != 7) @compileError("Review history thinking field mapping");
     if (std.meta.fields(wire.FileChangeWire).len != 11) @compileError("Review every history SQL field mapping after FileChangeWire changes");
     if (std.meta.fields(wire.CompactWire).len != 11) @compileError("Review every history SQL field mapping after CompactWire changes");

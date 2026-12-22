@@ -2838,6 +2838,57 @@ test "a new store takes a whole checkpoint size and refuses any other" {
     try expectSame(a, db.capability(), state);
 }
 
+test "a connector tool's own name migrates from 0033 unset, round trips, and the store refuses any other value" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    var state = try history.fixture(a);
+    try std.testing.expectEqualStrings("run_tool_mcp_name", schema.migrations[33].name);
+    const tool = &state.tasks[0].runs[0].tools[0];
+    tool.name = "mcp__demo__a3a93d9e801b144047ef6e3d9778488c";
+    // What the migration before this one added stays as it was.
+    state.tasks[0].checkpoint.?.context = .{ .source_id = "metask", .used_tokens = 50_023, .window_tokens = 200_000 };
+    {
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..33]);
+        defer old.destroy() catch unreachable;
+        try insertAtVersion(a, old.capability(), state, 33);
+    }
+    const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer db.destroy() catch unreachable;
+    // An older record keeps its alias and says nothing of the name.
+    try expectSame(a, db.capability(), state);
+    try std.testing.expect((try history.load(a, db.capability())).tasks[0].runs[0].tools[0].mcp_tool_name == null);
+
+    var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+    defer repo.deinit();
+    try repo.seed(state, .{});
+    tool.mcp_tool_name = "界" ** 85 ++ "x";
+    {
+        var tx = try repo.prepare(state, .{}, @splat(1));
+        defer tx.deinit();
+        try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+    }
+    try expectSame(a, db.capability(), state);
+    for ([_][]const u8{
+        "UPDATE run_tools SET mcp_tool_name=X''",
+        "UPDATE run_tools SET mcp_tool_name='qa_stamp'",
+        "UPDATE run_tools SET mcp_tool_name=1",
+        "UPDATE run_tools SET mcp_tool_name=zeroblob(257)",
+    }) |text| {
+        const mutation: sql.Mutation = .{ .statement = .{ .sql = text } };
+        try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{mutation}));
+    }
+    try expectSame(a, db.capability(), state);
+    // Bytes that are no text to show are refused where the row is read.
+    const unreadable: sql.Mutation = .{ .statement = .{ .sql = "UPDATE run_tools SET mcp_tool_name=X'61FF'" } };
+    try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{unreadable}));
+    try std.testing.expectError(error.Invalid, history.load(a, db.capability()));
+    try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..33]));
+}
+
 test "environment faults migrate from 0021 unset, round trip with their Run, and read null without one" {
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();

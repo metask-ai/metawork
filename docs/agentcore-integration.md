@@ -38,7 +38,7 @@ Goal/Team 不属于当前产品能力：Runtime 禁用 teams，Session 不传 te
 | `usage`                    | checked delta 累计                                                                                                                                                     | 随 Run history 保存                                                                |
 | `context_warning`          | 更新当前 attached Conversation 的 context pressure，并把已有用量读数的占用改为事件给出的大小                                                                           | 不持久化，不跨 attachment                                                          |
 | `auto_compact`             | 清除 pressure、记录当前 Conversation 最近一次 compact observation，并把已有用量读数改为压缩后的大小；事件没有测得大小时丢弃读数                                        | 不持久化，不跨 attachment                                                          |
-| `permission_provenance`    | 更新 Run/UI permission summary                                                                                                                                         | 随对应 UI history 保存                                                             |
+| `permission_provenance`    | 更新 Run/UI permission summary；MCP 调用另按 `tool_call_id` 把连接器给工具起的原名记到该次调用的 Tool record，事件先于 `tool_start` 到达时有界暂存                                      | 随对应 UI history 保存；工具原名随 Run history 保存                                |
 | `prompt_manifest`          | Agent 使用官方 typed decoder 校验并有界消费；Product 显式忽略，不改变 Task/Run 状态                                                                                    | 不持久化、不投影                                                                   |
 
 unknown observation 继续走官方 unknown 分支并被忽略，不由 MetaWork 猜测其 payload。

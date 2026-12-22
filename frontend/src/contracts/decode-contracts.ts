@@ -172,6 +172,7 @@ import {
   type McpManagementView,
   type McpMutationResult,
   type McpCreateResult,
+  type McpConnector,
   type McpInstallation,
   mcpInstallationPhases,
   mcpInstallationFailures,
@@ -2587,6 +2588,8 @@ function decodeToolEntry(
     "id",
     "order",
     "name",
+    "mcpToolName",
+    "connectorNamespace",
     "input",
     "progress",
     "content",
@@ -2652,6 +2655,14 @@ function decodeToolEntry(
     id: stringValue(item.id, `${path}.id`),
     order: positiveWireId(item.order, `${path}.order`),
     name: stringValue(item.name, `${path}.name`),
+    mcpToolName:
+      item.mcpToolName === null
+        ? null
+        : nonEmptyString(item.mcpToolName, `${path}.mcpToolName`),
+    connectorNamespace:
+      item.connectorNamespace === null
+        ? null
+        : nonEmptyString(item.connectorNamespace, `${path}.connectorNamespace`),
     input: stringValue(item.input, `${path}.input`),
     progress: stringValue(item.progress, `${path}.progress`),
     content: stringValue(item.content, `${path}.content`),
@@ -3230,6 +3241,22 @@ function processAnchor(value: unknown, path: string) {
   return n;
 }
 
+/** The tool a process line names, and the connector it belongs to. */
+function decodeProcessTool(tool: Record<string, unknown>, path: string) {
+  const kind = enumValue(tool.kind, path, processToolKinds);
+  const connectorNamespace =
+    tool.connectorNamespace === null
+      ? null
+      : nonEmptyString(tool.connectorNamespace, path);
+  if (connectorNamespace !== null && kind !== "mcp")
+    fail(path, "only a connector's tool has a connector");
+  return {
+    kind,
+    target: tool.target === null ? null : stringValue(tool.target, path),
+    connectorNamespace,
+  };
+}
+
 function decodeRunProcess(value: unknown, path: string): RunProcess {
   const hasLive = Object.hasOwn(record(value, path), "thinkingLive");
   const obj = object(value, path, [
@@ -3267,15 +3294,13 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
       if (tools[kind] === 0) fail(p, "expected a nonempty tool category");
     }
     const toolCount = Object.values(tools).reduce((sum, n) => sum + n, 0);
-    const first =
-      s.firstTool === null ? null : object(s.firstTool, p, ["kind", "target"]);
     const firstTool =
-      first === null
+      s.firstTool === null
         ? null
-        : {
-            kind: enumValue(first.kind, p, processToolKinds),
-            target: first.target === null ? null : stringValue(first.target, p),
-          };
+        : decodeProcessTool(
+            object(s.firstTool, p, ["kind", "target", "connectorNamespace"]),
+            p,
+          );
     const failed = nonNegativeNumber(s.failed, p);
     const unfinished = nonNegativeNumber(s.unfinished, p);
     const thinking = nonNegativeNumber(s.thinking, p);
@@ -3291,14 +3316,19 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
     const r =
       s.running === null
         ? null
-        : object(s.running, p, ["order", "kind", "target", "startedAtMs"]);
+        : object(s.running, p, [
+            "order",
+            "kind",
+            "target",
+            "connectorNamespace",
+            "startedAtMs",
+          ]);
     const running =
       r === null
         ? null
         : {
+            ...decodeProcessTool(r, p),
             order: positiveU64WireId(r.order, p),
-            kind: enumValue(r.kind, p, processToolKinds),
-            target: r.target === null ? null : stringValue(r.target, p),
             startedAtMs: decodeSubmittedAtUnixMs(r.startedAtMs, p),
           };
     const runningCount = nonNegativeNumber(s.runningCount, p);
@@ -7204,6 +7234,7 @@ export function decodeAppSnapshot(
     "newTaskAdmission",
     "metaskStopTargets",
     "automaticWorkspaceRoot",
+    "mcpConnectors",
     "mcpInstallation",
     "officeComponent",
   ]);
@@ -7802,6 +7833,10 @@ export function decodeAppSnapshot(
       "$.newTaskAdmission",
     ),
     metaskStopTargets,
+    mcpConnectors: decodeMcpConnectors(
+      root.mcpConnectors,
+      "$.context.mcpConnectors",
+    ),
     mcpInstallation: decodeMcpInstallation(
       root.mcpInstallation,
       "$.context.mcpInstallation",
@@ -8579,6 +8614,25 @@ function decodeOfficeRequest(value: unknown, path: string): OfficeRequestView {
 export function decodeOfficeAnswerResult(value: unknown): OfficeAnswerResult {
   const item = object(value, "$", ["accepted"]);
   return { accepted: booleanValue(item.accepted, "$.accepted") };
+}
+
+function decodeMcpConnectors(value: unknown, path: string): McpConnector[] {
+  const connectors = arrayValue(value, path, (item, itemPath) => {
+    const connector = object(item, itemPath, ["namespace", "displayName"]);
+    return {
+      namespace: nonEmptyString(connector.namespace, `${itemPath}.namespace`),
+      displayName: nonEmptyString(
+        connector.displayName,
+        `${itemPath}.displayName`,
+      ),
+    };
+  });
+  if (
+    new Set(connectors.map(({ namespace }) => namespace)).size !==
+    connectors.length
+  )
+    fail(path, "connector namespaces must be unique");
+  return connectors;
 }
 
 export function decodeMcpInstallation(

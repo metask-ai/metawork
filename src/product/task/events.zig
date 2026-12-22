@@ -115,7 +115,10 @@ pub fn findOrCreateEventTool(
 ) task_state.EventProjectionError!*task_state.ToolView {
     const context: *EventContext = @ptrCast(@alignCast(raw_context));
     const digest = toolRouteDigest(id);
-    if (findToolByRouteDigest(run_record.tools, digest)) |tool| return tool;
+    if (findToolByRouteDigest(run_record.tools, digest)) |tool| {
+        takeMcpToolName(context, run_record, tool, name);
+        return tool;
+    }
     const slot = try reserveToolSlot(context.runtime.allocator, run_record);
     const order = run_record.next_activity_order;
     var product_id_storage: [task_state.tool_product_id_capacity]u8 = undefined;
@@ -172,7 +175,25 @@ pub fn findOrCreateEventTool(
         .input_truncated = owned_input.value.len < input.len,
         .redacted = owned_name.redacted or owned_input.redacted,
     };
-    return &run_record.tools[slot].?;
+    const tool = &run_record.tools[slot].?;
+    takeMcpToolName(context, run_record, tool, name);
+    return tool;
+}
+
+/// Moves the name the call's MCP server uses into its record. A record that
+/// has a name, or that another tool's call already took under the same id,
+/// stays as it is. A name the history has no room for, or would have to cut,
+/// is left out and the record stands without it.
+fn takeMcpToolName(context: *EventContext, run: *task_state.RunRecord, tool: *task_state.ToolView, alias: []const u8) void {
+    const index = for (run.pending_mcp_tool_names.items, 0..) |*entry, i| {
+        if (std.mem.eql(u8, &entry.route_digest, &tool.route_digest)) break i;
+    } else return;
+    var pending = run.pending_mcp_tool_names.swapRemove(index);
+    if (tool.mcp_tool_name != null or !std.mem.eql(u8, tool.name, alias)) return;
+    const name = context.effects.text.project(pending.value(), task_state.max_mcp_tool_name_bytes, run.redactionSecrets(), 0) catch return;
+    if (name.truncated) return context.effects.text.discardCandidate(name.value);
+    tool.mcp_tool_name = name.value;
+    tool.redacted = tool.redacted or name.redacted or pending.redacted;
 }
 
 pub fn captureTrackedOutputs(allocator: std.mem.Allocator, task: *const task_state.Task) ![]task_state.TrackedOutput {

@@ -324,6 +324,18 @@ pub fn admittedSnapshotBudgetBytes(limits: Limits) ?usize {
     // reserving another full registry for the secret-free installation subset.
     // The extra allowance is for the installation envelope and notice.
     total = std.math.add(usize, total, 4096) catch return null;
+    // The connectors' names go out on every page, beside the management block
+    // that has them too. A server's stored record is longer than its entry
+    // here, so the registry bounds the list.
+    total = std.math.add(
+        usize,
+        total,
+        std.math.mul(
+            usize,
+            mcp_configuration.max_store_bytes,
+            json_string_expansion,
+        ) catch return null,
+    ) catch return null;
     total = std.math.add(
         usize,
         total,

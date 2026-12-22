@@ -193,18 +193,14 @@ test("historical previews count Runs, including additional inputs and tools, and
   const read = async () => ({
     taskPage: { task: { id: "9", runs }, runManifest: runs },
   });
-  const tools = async () => ({
-    entries: [
-      {
-        id: "read",
-        name: "Read",
-        input: "file",
-        content: "read result",
-        isError: false,
-      },
-    ],
-    nextAfterOrder: null,
-  });
+  const record = {
+    id: "read",
+    name: "Read",
+    input: "file",
+    content: "read result",
+    isError: false,
+  };
+  const tools = async () => ({ entries: [record], nextAfterOrder: null });
   const { text, excerpt } = await buildTranscript("9", read, tools, "6");
   assert.deepEqual(
     [excerpt.first, excerpt.last, excerpt.turns.length],
@@ -218,8 +214,8 @@ test("historical previews count Runs, including additional inputs and tools, and
   assert.deepEqual(excerpt.turns[5], [
     { role: "user", text: "ask 6" },
     { role: "user", text: "follow-up" },
-    { role: "tool_input", name: "Read", text: "file" },
-    { role: "tool_output", name: "Read", text: "read result" },
+    { role: "tool_input", tool: record, text: "file" },
+    { role: "tool_output", tool: record, text: "read result" },
     { role: "assistant", text: "answer 6" },
   ]);
   assert.match(text, /"type":"tool_use".*"type":"tool_result"/s);
