@@ -53,6 +53,9 @@ export function MessageQueue({
           message.submission.operationId === firstInsertableId;
         const edit = queuedMessageEdit(message, draft, draftOf);
         const editBlocked = "blocked" in edit ? edit.blocked : null;
+        // A retry holds no message to insert or edit; it only waits here
+        // until its Run starts, and can be removed meanwhile.
+        const retry = message.input.kind === "retry";
         return (
           <li
             key={message.submission.operationId}
@@ -60,8 +63,10 @@ export function MessageQueue({
             data-phase={phase}
           >
             <div className="composer-queue-copy">
-              {summary.text && (
-                <p className="composer-queue-text">{summary.text}</p>
+              {(retry || summary.text) && (
+                <p className="composer-queue-text">
+                  {retry ? t("run.retry") : summary.text}
+                </p>
               )}
               {(summary.skill !== null || summary.attachments > 0) && (
                 <p className="composer-queue-tags">
@@ -87,25 +92,27 @@ export function MessageQueue({
             </div>
             <div className="composer-queue-actions">
               {phase === "queued" ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  aria-label={t("queue.insert_now")}
-                  title={
-                    insertBlocked
-                      ? t(insertBlocked)
-                      : isInsertShortcutTarget
-                        ? t("queue.insert_now_shortcut", {
-                            shortcut: "Ctrl+Enter",
-                          })
-                        : t("queue.insert_now")
-                  }
-                  disabled={insertBlocked !== null}
-                  onClick={() => onAction(message, "insert")}
-                >
-                  <Icon name="arrow-down" />
-                </Button>
+                retry ? null : (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    aria-label={t("queue.insert_now")}
+                    title={
+                      insertBlocked
+                        ? t(insertBlocked)
+                        : isInsertShortcutTarget
+                          ? t("queue.insert_now_shortcut", {
+                              shortcut: "Ctrl+Enter",
+                            })
+                          : t("queue.insert_now")
+                    }
+                    disabled={insertBlocked !== null}
+                    onClick={() => onAction(message, "insert")}
+                  >
+                    <Icon name="arrow-down" />
+                  </Button>
+                )
               ) : (
                 <span className="composer-queue-status" role="status">
                   {t(
@@ -115,17 +122,19 @@ export function MessageQueue({
                   )}
                 </span>
               )}
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                aria-label={t("queue.edit")}
-                title={t(editBlocked ?? "queue.edit")}
-                disabled={editBlocked !== null}
-                onClick={() => onAction(message, "edit")}
-              >
-                <Icon name="edit" />
-              </Button>
+              {!retry && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label={t("queue.edit")}
+                  title={t(editBlocked ?? "queue.edit")}
+                  disabled={editBlocked !== null}
+                  onClick={() => onAction(message, "edit")}
+                >
+                  <Icon name="edit" />
+                </Button>
+              )}
               <Button
                 type="button"
                 variant="ghost"

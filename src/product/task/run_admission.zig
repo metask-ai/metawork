@@ -141,7 +141,7 @@ pub fn prepareRun(
     // Run's one context block (#701 §4). The Task has stayed idle since the
     // command was accepted, so the account is the one it was offered on;
     // one that cannot be written now refuses the Run.
-    if (recovery) |value| if (value.kind == .note) {
+    if (recovery) |value| if (value.with_note) {
         const source = task_state.findRunConst(task.durable.runs, value.source_run_id) orelse return error.RunRecoveryUnavailable;
         var note: task_policy.RecoveryNoteBuffer = .{ .bytes = try input_arena.allocator().alloc(u8, agent.max_recovery_note_bytes) };
         task_policy.writeRecoveryNote(task, source, &note) catch return error.RunRecoveryUnavailable;
@@ -476,7 +476,7 @@ pub fn compileSkillInput(input: RunInput, selection: ?task_state.SkillSelection,
     if (!skill.enabled) return error.SkillUnavailable;
     const selection_revision = current.selection_revision orelse return error.CatalogUnavailable;
     return switch (input) {
-        .text => unreachable,
+        .text, .retry => unreachable,
         .skill => |value| {
             if (!std.mem.eql(u8, &intent.argument_shape, &product_skill.catalog.argumentShape(skill)))
                 return error.InvalidSkillArguments;
@@ -529,6 +529,8 @@ pub fn checkInputBudget(sink: ?log.Sink, task_id: u64, run_id: ?u64, input: agen
     const bytes: u64 = switch (input) {
         .text => |text| text.len,
         .recovery => |recovery| recovery.text.len + recovery.note.len + agent.recovery_note_label.len,
+        // Nothing is sent: the Conversation already holds the turn.
+        .continue_history => 0,
         .skill => |skill| blk: {
             var size: u64 = skill.skill_id.len + skill.catalog_revision.len;
             for (skill.argument_values) |arg| size += arg.len;
@@ -568,6 +570,7 @@ pub fn validateRunInput(
     image_reference_allocator: ?std.mem.Allocator,
 ) RunError!agent.RunInput {
     return switch (input) {
+        .retry => .continue_history,
         .text => |value| .{ .text = value },
         .multimodal => |multimodal| blk: {
             if (multimodal.attachments.len == 0) return error.InvalidRunInput;
@@ -666,6 +669,7 @@ pub fn copyRunInput(
     effects: OperationEffects,
 ) RunError!task_state.RunInputRecord {
     return switch (input) {
+        .retry => .retry,
         .text => |value| blk: {
             if (value.len > effects.limits.max_user_message_bytes)
                 return error.ProjectionCapacity;

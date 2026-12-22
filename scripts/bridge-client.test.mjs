@@ -1272,7 +1272,7 @@ test("queued and stopped message commands name the message, and Stop names only 
   await assert.rejects(client.tasks.deleteInput("1", "input-1"));
 });
 
-test("continuing a turn sends its Run and the visible text, and is answered like a message", async () => {
+test("continuing a turn sends its Run and the visible text, retrying it no text, and each is answered like a message", async () => {
   const calls = [];
   const answers = {
     "metawork.tasks.recover": {
@@ -1290,9 +1290,15 @@ test("continuing a turn sends its Run and the visible text, and is answered like
     }),
   });
   assert.deepEqual(
-    await client.tasks.recover("recover-1", "1", "7", "Continue"),
+    await client.tasks.recover("recover-1", "1", "7", {
+      action: "continue",
+      text: "Continue",
+    }),
     answers["metawork.tasks.recover"],
   );
+  const retry = { action: "retry", text: null };
+  answers["metawork.tasks.recover"].operationId = "recover-2";
+  await client.tasks.recover("recover-2", "1", "7", retry);
   assert.equal(await client.tasks.restartExecution(), "resumed");
   assert.deepEqual(calls, [
     {
@@ -1305,12 +1311,22 @@ test("continuing a turn sends its Run and the visible text, and is answered like
         text: "Continue",
       },
     },
+    {
+      command: "metawork.tasks.recover",
+      payload: {
+        operationId: "recover-2",
+        taskId: "1",
+        sourceRunId: "7",
+        action: "retry",
+        text: null,
+      },
+    },
     { command: "metawork.execution.restart", payload: {} },
   ]);
   // An answer for another Task, or a restart outcome nobody defined, is
   // not this one's.
   answers["metawork.tasks.recover"].taskId = "2";
-  await assert.rejects(client.tasks.recover("recover-1", "1", "7", "Continue"));
+  await assert.rejects(client.tasks.recover("recover-2", "1", "7", retry));
   answers["metawork.execution.restart"] = { outcome: "restarted" };
   await assert.rejects(client.tasks.restartExecution());
 });

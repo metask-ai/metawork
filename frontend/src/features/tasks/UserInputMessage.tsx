@@ -38,7 +38,8 @@ export function UserInputMessage({
   inputId?: string;
   readingId?: string;
   className?: string;
-  children: ReactNode;
+  /** Absent for a retry, which has no message: only its notice reads. */
+  children?: ReactNode;
   footer?: ReactNode;
   notice?: ReactNode;
 }) {
@@ -51,9 +52,11 @@ export function UserInputMessage({
         readingId ?? (operationId ? `submission:${operationId}` : undefined)
       }
     >
-      <Message role="user" tabIndex={-1} className="focus-ring">
-        {children}
-      </Message>
+      {children && (
+        <Message role="user" tabIndex={-1} className="focus-ring">
+          {children}
+        </Message>
+      )}
       {footer}
       {notice}
     </div>

@@ -85,6 +85,7 @@ pub const SnapshotRead = view_read.Status;
 pub const TaskMcpAuthority = product_task.McpAuthority;
 
 pub const SendInputResult = product_task.InputAcceptance;
+pub const RecoveryRequest = product_task.Runtime.RecoveryRequest;
 pub const InputTarget = union(enum) { idle: ?u64, run: u64 };
 pub const ViewRequest = @import("view_request.zig").Request;
 pub const ViewReceiptQuery = @import("view_request.zig").ReceiptQuery;
@@ -4910,6 +4911,8 @@ pub const Runtime = struct {
     /// The input a resend stages again, naming its retained attachments.
     fn retainedTaskInput(input: task_runtime.RunInput, ids: *[product_attachment.max_files_per_message]u64) TaskRunInput {
         return switch (input) {
+            // No copy of a recovery is kept to resend (`retainRetryInput`).
+            .retry => unreachable,
             .text => |value| .{ .text = value },
             .skill => |skill| .{ .skill = .{
                 .skill_id = skill.skill_id,
@@ -5042,11 +5045,11 @@ pub const Runtime = struct {
         return outcome;
     }
 
-    /// The user asked to continue an ended turn (#701). Answers as a sent
-    /// message does; a repeated command for the same turn answers with the
-    /// continuation it already started, whatever its own operation id.
+    /// The user asked to retry or continue an ended turn (#701). Answers as
+    /// a sent message does; a repeated command for the same turn answers with
+    /// the recovery it already started, whatever its own operation id.
     // guard: reentry-root
-    pub fn recoverTaskRun(self: *Runtime, task_id: u64, source_run_id: u64, operation_id: []const u8, text: []const u8) Error!SendInputResult {
+    pub fn recoverTaskRun(self: *Runtime, task_id: u64, source_run_id: u64, operation_id: []const u8, request: RecoveryRequest) Error!SendInputResult {
         errdefer |err| self.task_runtime.noteInputRejected(task_id, .recover, err);
         if (self.containsKnownCredential(operation_id) or operation_id.len == 0 or operation_id.len > 64) return error.InvalidInput;
         const mcp_refresh_needed = self.syncLifecycleFacts();
@@ -5054,7 +5057,7 @@ pub const Runtime = struct {
         self.reapTaskInputResources();
         var result: SendInputResult = .{ .task_id = task_id, .operation_id_len = @intCast(operation_id.len) };
         @memcpy(result.operation_id[0..operation_id.len], operation_id);
-        const receipt = self.receiveRecovery(task_id, operation_id, source_run_id, text, &result.size_limit) catch |err| {
+        const receipt = self.receiveRecovery(task_id, operation_id, source_run_id, request, &result.size_limit) catch |err| {
             self.task_runtime.rejectInput(task_id, .recover, &result, err);
             return result;
         };
@@ -5074,7 +5077,7 @@ pub const Runtime = struct {
         return result;
     }
 
-    fn receiveRecovery(self: *Runtime, task_id: u64, operation_id: []const u8, source_run_id: u64, text: []const u8, rejected_size: ?*@FieldType(SendInputResult, "size_limit")) Error!task_runtime.Runtime.RecoveryReceipt {
+    fn receiveRecovery(self: *Runtime, task_id: u64, operation_id: []const u8, source_run_id: u64, request: RecoveryRequest, rejected_size: ?*@FieldType(SendInputResult, "size_limit")) Error!task_runtime.Runtime.RecoveryReceipt {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         const workspace_id = self.task_runtime.taskWorkspaceId(task_id) orelse return error.UnknownTask;
         const workspace_epoch = self.task_runtime.taskWorkspaceEpoch(task_id).?;
@@ -5085,7 +5088,7 @@ pub const Runtime = struct {
         // The facts the Task's card was offered on, read again now.
         const view_text = self.liveViewText();
         const facts = self.task_runtime.recoveryFacts(task_id, self.taskRuntimeProjectionEffects(&view_text));
-        return self.task_runtime.receiveRecovery(task_id, operation_id, source_run_id, text, facts, effects);
+        return self.task_runtime.receiveRecovery(task_id, operation_id, source_run_id, request, facts, effects);
     }
 
     pub fn discardTaskInputRetry(self: *Runtime, task_id: u64, original: []const u8) bool {

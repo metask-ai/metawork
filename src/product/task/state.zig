@@ -553,6 +553,10 @@ pub const CompactTerminalPayload = struct {
 };
 
 pub const RunInputRecord = union(enum) {
+    /// The last request to the model service, sent again (#701): nothing
+    /// the user wrote. `recovery_source_run_id` names the Run whose turn it
+    /// takes up, and `task_policy.requestTurns` finds the words.
+    retry,
     text: struct {
         value: []u8,
         redacted: bool = false,
@@ -605,6 +609,9 @@ pub const SkillReference = struct {
 
 /// Borrowed command input. An accepted submission owns its slices separately.
 pub const RunInput = union(enum) {
+    /// Sends the last request to the model service again. Only a recovery
+    /// command makes one (`input_queue.receiveRecovery`).
+    retry,
     text: []const u8,
     skill: struct {
         skill_id: []const u8,
@@ -621,7 +628,7 @@ pub const RunInput = union(enum) {
     /// The exact Skill selection this input makes, if any.
     pub fn skillReference(self: RunInput) ?SkillReference {
         return switch (self) {
-            .text => null,
+            .text, .retry => null,
             .skill => |skill| .{
                 .skill_id = skill.skill_id,
                 .catalog_revision = skill.catalog_revision,
@@ -665,6 +672,7 @@ pub const OwnedRunInput = struct {
     pub fn cloneSelected(allocator: std.mem.Allocator, input: RunInput, budget: usize, selection: ?SkillSelection) error{ OutOfMemory, ProjectionCapacity }!OwnedRunInput {
         var length: usize = 0;
         switch (input) {
+            .retry => {},
             .text => |text| length = text.len,
             .skill => |skill| {
                 length = std.math.add(usize, skill.skill_id.len, skill.catalog_revision.len) catch return error.ProjectionCapacity;
@@ -689,6 +697,7 @@ pub const OwnedRunInput = struct {
         const attachments = try allocator.alloc(MultimodalAttachment, if (input == .multimodal) input.multimodal.attachments.len else 0);
         var offset: usize = 0;
         const owned: RunInput = switch (input) {
+            .retry => .retry,
             .text => |text| .{ .text = copy(bytes, &offset, text) },
             .skill => |skill| blk: {
                 const id = copy(bytes, &offset, skill.skill_id);
@@ -775,21 +784,27 @@ pub const InputSubmission = struct {
     /// message waited: the message does not ask for that restore again
     /// (PA §4.6, no implicit retry). Runtime-only.
     restore_failed_revision: ?u64 = null,
-    /// A continuation the user asked for from an ended turn (#701): the Run
-    /// it continues, and whether that turn is still in the Conversation.
-    /// Its Run records the source. Runtime-only.
+    /// A retry or a continuation the user asked for from an ended turn
+    /// (#701): the Run it takes up, and how. Its Run records the source.
+    /// Runtime-only.
     recovery: ?SubmittedRecovery = null,
 };
 
-/// Which continuation a recovery command asked for (#701). `plain` sends an
-/// ordinary message into a Conversation that still holds the ended turn;
-/// `note` starts a Run that also carries Product's account of a turn the
-/// Conversation no longer holds.
+/// Which continuation an ended turn takes (#701). `plain` sends an ordinary
+/// message into a Conversation that still holds the turn; `note` starts a
+/// Run that also carries Product's account of a turn the Conversation no
+/// longer holds.
 pub const RecoveryKind = enum { plain, note };
+
+/// What the user pressed on an ended turn's card (#701): `retry` sends the
+/// last request to the model service again and says nothing; `continue`
+/// carries the message the user sees, in the interface's language.
+pub const RecoveryRequest = union(enum) { retry, @"continue": []const u8 };
 
 pub const SubmittedRecovery = struct {
     source_run_id: u64,
-    kind: RecoveryKind,
+    /// Whether its Run carries the account of a turn the Conversation lost.
+    with_note: bool,
 };
 
 /// Why an execution process that took a Run with it went, as the execution

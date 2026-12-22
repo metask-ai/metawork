@@ -105,6 +105,9 @@ function inputText(run: RunView) {
       ]
         .filter((part) => part)
         .join("\n");
+    // Its turn follows the one it retried, with no user line of its own.
+    case "retry":
+      return "";
   }
 }
 

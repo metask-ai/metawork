@@ -13,6 +13,7 @@ import {
   pendingRailJumpValid,
   railCurrentRun,
   railEntries,
+  railLoadedFrom,
   railKeyTarget,
   railScrollBehavior,
   railScrollForRow,
@@ -151,6 +152,29 @@ test("rail entries number projected Runs and compare by display facts only", () 
     false,
   );
   assert.equal(sameRailEntries(entries, entries.slice(1)), false);
+});
+
+test("a retry has no row: it belongs to the turn it retried", () => {
+  const entries = railEntries([
+    manifestEntry("4", "first"),
+    manifestEntry("6", ""),
+    manifestEntry("9", "second"),
+    manifestEntry("11", ""),
+  ]);
+  assert.deepEqual(
+    entries.map(({ runId, turn }) => [runId, turn]),
+    [
+      ["4", 1],
+      ["9", 2],
+    ],
+  );
+  assert.equal(railCurrentRun(entries, "6", false), "4");
+  assert.equal(railCurrentRun(entries, "11", false), "9");
+  // Loaded from a retry on, the row before it is not loaded yet.
+  assert.equal(railLoadedFrom(entries, "4"), 0);
+  assert.equal(railLoadedFrom(entries, "6"), 1);
+  assert.equal(railLoadedFrom(entries, "11"), 2);
+  assert.equal(railLoadedFrom(entries, undefined), 0);
 });
 
 test("the rail appears only for several turns that do not already fit", () => {

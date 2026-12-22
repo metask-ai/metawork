@@ -267,6 +267,10 @@ pub const RunInput = union(enum) {
     /// the Run's one Host context block. Product writes the note; nothing
     /// a Renderer sends can name a block (`recovery_note`).
     recovery: RecoveryInput,
+    /// Asks the model again from the Conversation as it stands: Core's
+    /// `RUN_INPUT_CONTINUE_HISTORY` (#701). It adds no message, so it carries
+    /// nothing and takes no context block.
+    continue_history,
 };
 
 pub const RecoveryInput = struct {

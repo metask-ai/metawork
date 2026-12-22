@@ -174,6 +174,7 @@ pub const TransportFailureDecision = runtime_impl.TransportFailureDecision;
 pub const decideTransportFailure = runtime_impl.decideTransportFailure;
 
 pub const SendInputResult = runtime_impl.SendInputResult;
+pub const RecoveryRequest = runtime_impl.RecoveryRequest;
 pub const InputTarget = runtime_impl.InputTarget;
 
 const history_impl = @import("product_control_history_schema");

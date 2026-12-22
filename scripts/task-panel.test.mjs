@@ -5387,6 +5387,111 @@ test("tool-loop feedback offers Continue only while the Host offers it and the T
   assert.equal(continued.length, 1);
 });
 
+test("a failed request offers Retry in Continue's place, and its retry reads under the failed card with no user message", () => {
+  for (const locale of ["zh-CN", "en-US"]) {
+    const failed = run({
+      id: "9",
+      phase: "failed",
+      input: { kind: "text", text: "Check the release", redacted: false },
+      output: {
+        ...run().output,
+        response: "",
+        responseKind: null,
+        provisional: "",
+      },
+      terminal: {
+        ...terminal("failed", "agent_failure"),
+        feedback: { guidance: "none", reason: null },
+      },
+      recovery: { action: "retry", blocker: null },
+    });
+    const value = task({ runs: [failed] });
+    const retried = [];
+    const ready = {
+      synchronized: true,
+      onRetryRun: (...args) => retried.push(args),
+      onContinueRun() {},
+    };
+    const view = render(taskContentElement(value, "1", ready, locale));
+    const button = (id) =>
+      screen.queryByRole("button", { name: translate(locale, id) });
+    assert.ok(button("run.continue") === null);
+    const retry = button("run.retry");
+    assert.equal(retry.dataset.primary, "true");
+    assert.equal(retry.title, translate(locale, "run.retry_help"));
+    fireEvent.click(retry);
+    assert.deepEqual(retried, [[value.id, failed.id]]);
+
+    const users = () =>
+      view.container.querySelectorAll('.ai-message[data-role="user"]').length;
+    assert.equal(users(), 1);
+    const submission = (operationId) => ({
+      operationId,
+      receivedAtUnixMs: null,
+      presentationOrder: null,
+      anchorRunId: failed.id,
+      afterOutputCount: 0,
+    });
+    // One that could not start says why, with nothing to resend or delete.
+    const unstarted = {
+      submission: submission("unstarted"),
+      input: { kind: "retry" },
+      state: "failed",
+      reason: "session_capacity",
+      blockingTaskId: null,
+      retryAvailable: false,
+      inputSize: null,
+      queue: null,
+    };
+    view.rerender(
+      taskContentElement(
+        task({ runs: [failed], inputSubmissions: [unstarted] }),
+        "1",
+        ready,
+        locale,
+      ),
+    );
+    const line = view.container.querySelector(
+      '[data-operation-id="unstarted"]',
+    );
+    assert.ok(line.textContent.includes(translate(locale, "input.unexecuted")));
+    assert.equal(line.querySelectorAll("button").length, 0);
+    assert.equal(users(), 1);
+    assert.ok(button("run.retry") !== null);
+
+    // Its Run: the failed card stays, the reply follows it, and the user's
+    // one message is still the last one the user sent.
+    const reply = run({
+      id: "10",
+      input: { kind: "retry" },
+      submission: submission("retry"),
+      output: { ...run().output, response: "The release is ready" },
+    });
+    view.rerender(
+      taskContentElement(
+        task({ runs: [{ ...failed, recovery: null }, reply] }),
+        "1",
+        ready,
+        locale,
+      ),
+    );
+    assert.equal(users(), 1);
+    const exchanges = [...view.container.querySelectorAll(".ai-exchange")];
+    assert.deepEqual(
+      exchanges.map((node) => node.dataset.runId),
+      ["9", "10"],
+    );
+    assert.equal(
+      exchanges[0].querySelectorAll(".run-terminal-feedback [data-state]")
+        .length,
+      1,
+    );
+    assert.ok(exchanges[1].textContent.includes("The release is ready"));
+    assert.ok(button("run.retry") === null);
+    view.unmount();
+  }
+});
+
 test("model error notices show service text literally and keep settings and retry explicit", async () => {
   const user = userEvent.setup({ document: dom.window.document });
   const detail = JSON.parse(

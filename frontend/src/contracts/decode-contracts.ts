@@ -684,7 +684,12 @@ function decodeRunInput(value: unknown, path: string): RunInputView {
     "text",
     "skill",
     "multimodal",
+    "retry",
   ] as const);
+  if (kind === "retry") {
+    object(value, path, ["kind"]);
+    return { kind };
+  }
   if (kind === "text") {
     const item = object(value, path, ["kind", "text", "redacted"]);
     return {
@@ -3594,10 +3599,10 @@ function decodeExecutionStatus(value: unknown, path: string): ExecutionStatus {
 function decodeRunRecovery(value: unknown, path: string): RunRecovery | null {
   if (value === null) return null;
   const item = object(value, path, ["action", "blocker"]);
-  if (item.action === "continue") {
+  if (item.action === "retry" || item.action === "continue") {
     if (item.blocker !== null)
-      fail(`${path}.blocker`, "an offered continuation has no blocker");
-    return { action: "continue", blocker: null };
+      fail(`${path}.blocker`, "an offered recovery has no blocker");
+    return { action: item.action, blocker: null };
   }
   if (item.action !== null) fail(`${path}.action`, "unknown recovery action");
   return {

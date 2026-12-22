@@ -1554,6 +1554,8 @@ export const zhCN: Record<MessageId, string> = {
   "run.process.tools_failed": "工具调用读取失败。",
   "run.process.tools_retry": "重试",
   "run.process.tools_more": "显示更多调用（剩余 {count} 条）",
+  "run.retry": "重试",
+  "run.retry_help": "重新请求模型，已完成的工具不会重跑。",
   "run.continue": "继续",
   "run.continue_message": "继续",
   "run.continue_help": "让模型接着完成这一轮的请求。",

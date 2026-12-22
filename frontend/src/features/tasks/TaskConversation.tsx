@@ -92,6 +92,7 @@ export function TaskConversation({
         onShowOutputs={given.onShowOutputs}
         onCompact={run.compact}
         onInspectDraft={given.onInspectDraft}
+        onRetryRun={run.retryRun}
         onContinueRun={run.continueRun}
         onRestartExecution={run.restartExecution}
         onRetryInput={run.retryInput}

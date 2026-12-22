@@ -718,7 +718,7 @@ export function useComposer(input: ComposerInput) {
   function composerDraftFromRunInput(
     input: RunInputView,
   ): ComposerDraft | null {
-    if (input.redacted) return null;
+    if (input.kind === "retry" || input.redacted) return null;
     if (input.kind === "text") return { kind: "text", text: input.text };
     // The attachments were consumed by the Run: their files are chosen again,
     // and a selected Skill comes back as a Skill draft holding the text.

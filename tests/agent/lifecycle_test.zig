@@ -241,6 +241,112 @@ test "admitted reusable errors confirm Session health once and BUSY stays reusab
     }
 }
 
+test "a Run that continues from history sends no message and takes added messages like any other" {
+    fake_core.reset();
+    const runtime = try fixture.createTestRuntime(.{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const session = try openSession(runtime);
+    fake_core.setSessionPlan(.model_error);
+    {
+        const id = try session.prepareRun(.{ .text = "the turn the model service failed" });
+        var run = try session.beginRun(id);
+        var terminal = run.execute();
+        run.deinit();
+        defer terminal.deinit();
+        try std.testing.expectEqual(@as(?lifecycle.StopReason, .api_error), terminal.stop_reason);
+        try std.testing.expect(!terminal.refused_before_admission);
+    }
+    const before = try session.conversationBounds();
+    fake_core.input_enabled = true;
+    fake_core.setSessionPlan(.controlled);
+    const id = try session.prepareRun(.continue_history);
+    var work = ImageRunWork{ .session = session, .id = id };
+    {
+        const worker = try std.Thread.spawn(.{}, ImageRunWork.execute, .{&work});
+        defer worker.join();
+        defer fake_core.releaseControlled();
+        fake_core.waitRunEntered();
+        const handle = lifecycle.RunControl{ .block = session.control_block, .run_id = id, .generation = session.active_run_generation };
+        var lease = handle.tryAcquireLease().?;
+        defer lease.deinit();
+        // The fake announces run entry before the starting callback is delivered.
+        while (!lease.inputObservation().ready) std.Thread.yield() catch {};
+        try std.testing.expectEqual(lifecycle.InputSubmission{ .accepted = 1 }, lease.submitInput(1, "also this"));
+    }
+    var terminal = work.result.?;
+    defer terminal.deinit();
+    try std.testing.expectEqual(@as(?lifecycle.TerminalFailure, null), terminal.failure);
+    try std.testing.expectEqual(@as(?lifecycle.StopReason, .end_turn), terminal.stop_reason);
+    try std.testing.expectEqual(@as(usize, 1), fake_core.continue_history_runs);
+    // One reply and no user message of its own.
+    try std.testing.expectEqual(before.message_count + 1, (try session.conversationBounds()).message_count);
+    try session.close(.session_close);
+}
+
+test "only a continue Core refused before admission leaves its Session usable after INVALID_STATE" {
+    const Case = struct {
+        input: lifecycle.RunInput = .continue_history,
+        status: u32 = wire.STATUS_INVALID_STATE,
+        /// What the Session says of itself afterwards.
+        poisoned: bool = false,
+        describe_status: ?u32 = null,
+        refused: bool,
+        usable: bool,
+    };
+    for ([_]Case{
+        .{ .refused = true, .usable = true },
+        .{ .status = wire.STATUS_BUSY, .refused = true, .usable = true },
+        .{ .status = wire.STATUS_STALE_RUN, .refused = true, .usable = true },
+        // A poisoned Session answers INVALID_STATE as well.
+        .{ .poisoned = true, .refused = false, .usable = false },
+        // What the Session is cannot be read: it is taken as poisoned.
+        .{ .describe_status = wire.STATUS_CORE_ERROR, .refused = false, .usable = false },
+        .{ .describe_status = wire.STATUS_BUSY, .refused = false, .usable = false },
+        // Any other input keeps the rule it had.
+        .{ .input = .{ .text = "an ordinary message" }, .refused = false, .usable = false },
+    }) |case| {
+        fake_core.reset();
+        const runtime = try fixture.createTestRuntime(.{ .max_sessions = 1 });
+        defer {
+            runtime.shutdown() catch unreachable;
+            runtime.deinit();
+        }
+        const session = try openSession(runtime);
+        {
+            const id = try session.prepareRun(.{ .text = "an earlier turn" });
+            var run = try session.beginRun(id);
+            var terminal = run.execute();
+            run.deinit();
+            terminal.deinit();
+        }
+        const before = try session.conversationBounds();
+        fake_core.refuse_next_run_before_admission = case.status;
+        fake_core.description_poisoned = case.poisoned;
+        fake_core.forced_checkpoint_describe_status = case.describe_status;
+        const id = try session.prepareRun(case.input);
+        var run = try session.beginRun(id);
+        var terminal = run.execute();
+        run.deinit();
+        defer terminal.deinit();
+        try std.testing.expectEqual(@as(?lifecycle.TerminalFailure, .abi_status), terminal.failure);
+        try std.testing.expectEqual(case.refused, terminal.refused_before_admission);
+        try std.testing.expectEqual(if (case.usable) lifecycle.SessionDisposition.reusable else .poisoned, terminal.session_disposition_at_completion);
+        if (case.usable) {
+            try std.testing.expectEqual(before.message_count, (try session.conversationBounds()).message_count);
+            const next_id = try session.prepareRun(.{ .text = "an ordinary message after it" });
+            var next = try session.beginRun(next_id);
+            var next_terminal = next.execute();
+            next.deinit();
+            defer next_terminal.deinit();
+            try std.testing.expectEqual(@as(?lifecycle.StopReason, .end_turn), next_terminal.stop_reason);
+        } else try std.testing.expectError(error.SessionPoisoned, session.prepareRun(.{ .text = "refused" }));
+        try session.close(.session_close);
+    }
+}
+
 test "Stop and close deliver once at admission after stale or preflight refusal" {
     const Work = struct {
         session: *lifecycle.Session,

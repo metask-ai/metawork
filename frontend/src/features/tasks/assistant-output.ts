@@ -548,16 +548,27 @@ export function deriveTaskReadingPlan(
       run.submission ? [run.submission.operationId] : [],
     ),
   );
+  // A retry holds no message, so it reads nowhere of its own: its reply
+  // follows the turn it retried. Only the last one that failed before its
+  // Run began says so there, until that turn is retried again.
+  const failedRetry = task.inputSubmissions
+    .filter((input) => input.input.kind === "retry")
+    .at(-1);
   const submissions: ReadingSubmission[] = [
     // A queued message is not in the conversation until it leaves the
     // queue: the queue above the composer shows it meanwhile.
     ...task.inputSubmissions.filter(
       (input) =>
         !input.queue &&
+        (input.input.kind !== "retry" ||
+          (input === failedRetry &&
+            input.state === "failed" &&
+            input.submission.anchorRunId === task.runs.at(-1)?.id)) &&
         !rootOperations.has(input.submission.operationId) &&
         !additional.has(input.submission.operationId),
     ),
     ...task.runs.flatMap((run) =>
+      run.input.kind !== "retry" &&
       run.submission?.anchorRunId &&
       ids.has(run.submission.anchorRunId) &&
       !additional.has(run.submission.operationId)
@@ -677,6 +688,7 @@ export function deriveTaskReadingPlan(
     const anchored = byRun.get(run.id) ?? noSubmissions;
     const localInputs = localByRun.get(run.id) ?? noLocal;
     const showRoot =
+      run.input.kind !== "retry" &&
       !transferred.has(run.id) &&
       !(run.submission && additional.has(run.submission.operationId)) &&
       !(run.submission?.anchorRunId && ids.has(run.submission.anchorRunId));

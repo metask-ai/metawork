@@ -965,6 +965,22 @@ test "a recovery Run's message and note cross together" {
     try testing.expectEqualStrings("The previous turn ended before it finished.", value.input.recovery.note);
 }
 
+test "a Run that continues from history crosses with nothing but its kind" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const bytes = try encodeRequest(.prepare_run, testing.allocator, 9, .{
+        .input = .continue_history,
+        .mcp_manage = null,
+        .image = null,
+        .video = null,
+        .delivery = false,
+    });
+    defer testing.allocator.free(bytes);
+    const received = try decodeRequestHeader(bytes);
+    const value = try decodeRequest(.prepare_run, arena.allocator(), received.body);
+    try testing.expect(value.input == .continue_history);
+}
+
 test "user instruction documents cross whole, both at their limit, and the answer says what Core took" {
     const path = "/home/user/.metawork/AGENTS.md";
     const text = try testing.allocator.alloc(u8, surface.max_instruction_text_bytes);
@@ -1127,12 +1143,14 @@ test "a Run's terminal survives the trip with its interruption and lost events" 
         .first_host_failure = null,
         .controlled_callback_close = null,
         .model_error = null,
+        .refused_before_admission = true,
     };
     const bytes = try encodeOk(.run_execute, testing.allocator, sent);
     defer testing.allocator.free(bytes);
     const back = (try decodeResponse(.run_execute, arena.allocator(), bytes)).ok;
     try testing.expectEqualStrings("cut", back.diagnostic);
     try testing.expect(back.event_delivery_lost);
+    try testing.expect(back.refused_before_admission);
     try testing.expectEqual(control.ExternalInterruption.session_close, back.termination_signal.?.interrupted);
     try testing.expectEqual(@as(?control.TerminalFailure, null), back.failure);
 }

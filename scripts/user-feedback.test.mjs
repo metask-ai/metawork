@@ -167,6 +167,25 @@ test("a transcript covers every Run of the Task, not only the loaded page", asyn
   assert.match(previewText(excerpt), /ask 4.*answer 8/s);
 });
 
+test("a retry's turn in a transcript has its reply and no user line", async () => {
+  const runs = ["1", "2"].map(run);
+  runs[1].input = { kind: "retry" };
+  const read = async () => ({
+    taskPage: { task: { id: "9", runs }, runManifest: runs },
+  });
+  const { text, excerpt } = await buildTranscript("9", read, async () => {
+    throw new Error("no tools");
+  });
+  assert.deepEqual(
+    text
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line).role),
+    ["user", "assistant", "assistant"],
+  );
+  assert.deepEqual(excerpt.turns[1], [{ role: "assistant", text: "answer 2" }]);
+});
+
 test("historical previews count Runs, including additional inputs and tools, and preserve the full transcript", async () => {
   const runs = ["1", "2", "3", "4", "5", "6", "7", "8"].map(run);
   runs[5].additionalInputs.push({ state: "adopted", text: "follow-up" });

@@ -261,6 +261,73 @@ test("a queued message is not in the conversation; a failed one is", () => {
   assert.ok(identities.includes("submission:failed"));
 });
 
+test("a retry reads nowhere of its own, except why the last one did not start", () => {
+  const run = (id, input, anchorRunId) =>
+    withToolSummary({
+      id,
+      submission: {
+        operationId: `op-${id}`,
+        receivedAtUnixMs: null,
+        presentationOrder: null,
+        anchorRunId,
+        afterOutputCount: 0,
+      },
+      phase: "completed",
+      terminal: { outcome: "completed" },
+      activity: null,
+      tools: [],
+      outputs: [],
+      additionalInputs: [],
+      input,
+      output: {
+        commentary: [],
+        response: "done",
+        responseKind: "final",
+        provisional: "",
+        redacted: false,
+        provisionalRedacted: false,
+      },
+    });
+  const failed = (operationId, overrides = {}) =>
+    record(
+      operationId,
+      { kind: "retry" },
+      {
+        state: "failed",
+        reason: "session_capacity",
+        queue: null,
+        ...overrides,
+      },
+    );
+  const source = run("7", text("root"), null);
+  const shown = (runs, inputSubmissions) => {
+    const plan = deriveTaskReadingPlan({ runs, inputSubmissions });
+    return JSON.stringify([plan.before, plan.after, plan.runs]).match(
+      /submission:[a-z0-9-]+/g,
+    );
+  };
+  assert.deepEqual(shown([source], [failed("one")]), ["submission:one"]);
+  // Only the last one says so, and one the user stopped says nothing.
+  assert.deepEqual(shown([source], [failed("one"), failed("two")]), [
+    "submission:two",
+  ]);
+  assert.equal(
+    shown([source], [failed("one"), failed("two", { state: "cancelled" })]),
+    null,
+  );
+  // Once the turn is retried its reply is what reads there.
+  const retried = run("8", { kind: "retry" }, "7");
+  assert.equal(shown([source, retried], [failed("one")]), null);
+  const plan = deriveTaskReadingPlan({
+    runs: [source, retried],
+    inputSubmissions: [],
+  });
+  assert.deepEqual(
+    plan.runs.map((item) => item.showRoot),
+    [true, false],
+  );
+});
+
 test("a message still being sent reads in the queue when the Task has work, and at the end of the conversation when it is idle", () => {
   const sending = { taskId: "3", state: "submitting" };
   const idle = { ...task([]), activeOperation: null };

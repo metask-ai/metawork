@@ -13,6 +13,7 @@ const automatic_title_max_codepoints: usize = 32;
 
 pub fn automaticTitleCandidate(input: *const task_state.RunInputRecord) ?[]const u8 {
     return switch (input.*) {
+        .retry => null,
         .text => |text| firstAutomaticTitleLine(text.value),
         .multimodal => |multimodal| if (multimodal.text) |text|
             firstAutomaticTitleLine(text)
@@ -31,6 +32,7 @@ pub fn automaticTitleCandidate(input: *const task_state.RunInputRecord) ?[]const
 
 pub fn automaticTitleCompletionInput(input: *const task_state.RunInputRecord) ?[]const u8 {
     const value = switch (input.*) {
+        .retry => return null,
         .text => |text| text.value,
         .multimodal => |multimodal| multimodal.text orelse
             if (multimodal.attachments.len != 0)
@@ -335,6 +337,9 @@ pub fn classifyAgentTerminal(
     };
     if (result.failure == .dependency_contract) return contract_failure;
     const effective_signal = effectiveTerminationSignal(result);
+    // MetaWork offered a retry Core had nothing to send for: the two
+    // disagree about the Conversation (`retryRefused`).
+    if (result.refused_before_admission and effective_signal == null) return contract_failure;
     if (result.failure == .abi_status) return .{
         .phase = .failed,
         .outcome = .failed,
@@ -1313,6 +1318,8 @@ pub const EditUnavailable = enum {
     compacted,
     /// A rewind already took this turn out of the Conversation.
     superseded,
+    /// A retry: there is no message of its own to edit.
+    no_message,
 };
 
 pub const EditablePosition = union(enum) {
@@ -1330,6 +1337,7 @@ pub fn editablePosition(
     run: *const task_state.RunRecord,
 ) EditablePosition {
     if (runSuperseded(task, run)) return .{ .unavailable = .superseded };
+    if (run.input == .retry) return .{ .unavailable = .no_message };
     const position = run.conversation_position orelse return .{ .unavailable = .no_position };
     if (position <= task.durable.compact_boundary) return .{ .unavailable = .compacted };
     return .{ .position = position };
@@ -1355,6 +1363,9 @@ pub const RecoveryBlocker = enum {
 /// projection and the command's admission both read.
 pub const RecoveryDecision = union(enum) {
     none,
+    /// The model service failed the last request: send the same one again,
+    /// into the Conversation as it stands. Takes the place of `continue`.
+    retry,
     /// Continue: `plain` sends an ordinary message into a Conversation that
     /// still holds the turn; `note` also tells the model what MetaWork
     /// recorded of a turn the Conversation lost.
@@ -1374,16 +1385,18 @@ pub const RecoveryFacts = struct {
     accepts_input: bool,
 };
 
-/// The longest chain of continuations a recovery follows back.
+/// The longest chain of retries and continuations a recovery follows back.
 const max_recovery_chain = 64;
 
 /// Whether `run`'s ended turn may be continued now, and how. Facts only:
 /// a turn that never reached Core, one whose checkpoint has not settled,
 /// a later turn, queued work or a Task that takes no message answer
 /// `.none`; `coverage` alone never decides (#701 review P1-1). A turn the
-/// checkpoint covers continues with a plain message even after a compaction
-/// folded it into a summary: the model reads the turn there. Only an edit
-/// needs the turn's own place in the Conversation (`editablePosition`).
+/// checkpoint covers is retried when a request the model service may yet
+/// answer is what ended it (`retryable`), and continues with a plain message
+/// otherwise. Both hold after a compaction folded the turn into a summary:
+/// the model reads it there. Only an edit needs the turn's own place in the
+/// Conversation (`editablePosition`).
 pub fn recoveryDecision(task: *const task_state.Task, run: *const task_state.RunRecord, facts: RecoveryFacts) RecoveryDecision {
     if (!facts.accepts_input) return .none;
     const terminal = task_state.productTerminalFacts(run) orelse return .none;
@@ -1450,9 +1463,105 @@ fn turnRecovery(task: *const task_state.Task, run: *const task_state.RunRecord) 
     return switch (run.coverage) {
         // Not settled yet: the checkpoint may still cover it or leave it out.
         .pending => .none,
-        .covered => .{ .@"continue" = .plain },
+        .covered => if (retryable(run) and !retryRefused(task, run)) .retry else .{ .@"continue" = .plain },
         .excluded => if (recoveryNoteBlocker(task, run)) |blocker| .{ .blocked = blocker } else .{ .@"continue" = .note },
     };
+}
+
+/// Whether a failed request to the model service is what ended this turn, and
+/// one the same request may get past. Core says so of a limit, an overload or
+/// a server error (`retry`), since those may also mean a used-up quota; a
+/// lost connection says nothing against the request itself. A reason only the
+/// user's account can clear comes first.
+fn retryable(run: *const task_state.RunRecord) bool {
+    const terminal = task_state.productTerminalPayload(run) orelse return false;
+    if (terminal.outcome != .failed or terminal.cause != .provider_failure) return false;
+    const failure = terminal.model_error orelse return false;
+    if (providerReason(failure) != null) return false;
+    return switch (failure.detail.category) {
+        .timeout, .connection, .stream_interrupted => true,
+        .rate_limited, .overloaded, .server_error => failure.detail.retry == .retryable,
+        .authentication, .payment_required, .permission, .not_found, .invalid_request, .context_window, .output_limit, .unknown => false,
+    };
+}
+
+/// Whether Core already refused to retry this turn: it found nothing to send
+/// for it. Offering the retry again would meet the same answer, so the turn
+/// continues with a plain message instead.
+fn retryRefused(task: *const task_state.Task, run: *const task_state.RunRecord) bool {
+    for (task.durable.runs) |*entry| if (entry.*) |*retry| {
+        if (retry.input != .retry or retry.recovery_source_run_id != run.id) continue;
+        const terminal = task_state.productTerminalPayload(retry) orelse continue;
+        if (terminal.cause == .dependency_contract_failure and retry.core_handoff.load(.acquire) == .not_handed) return true;
+    };
+    return false;
+}
+
+/// The turns that worked on one request of the user's, oldest first: the Run
+/// the user wrote it for, then every retry up to the Run asked about. Only
+/// the first has the words; each of them may have taken in messages the user
+/// added. The one place a Run's request is looked up through its retries.
+pub const RequestTurns = struct {
+    storage: [max_recovery_chain]*const task_state.RunRecord = undefined,
+    start: usize = max_recovery_chain,
+
+    pub fn turns(self: *const RequestTurns) []const *const task_state.RunRecord {
+        return self.storage[self.start..];
+    }
+
+    /// The input as the user gave it.
+    pub fn words(self: *const RequestTurns) *const task_state.RunInputRecord {
+        return &self.turns()[0].input;
+    }
+};
+
+/// Null when the record no longer leads back to what the user wrote.
+pub fn requestTurns(runs: []const ?task_state.RunRecord, run: *const task_state.RunRecord) ?RequestTurns {
+    var found: RequestTurns = .{};
+    var turn = run;
+    while (found.start != 0) {
+        found.start -= 1;
+        found.storage[found.start] = turn;
+        if (turn.input != .retry) return found;
+        turn = task_state.findRunConst(runs, turn.recovery_source_run_id orelse return null) orelse return null;
+    }
+    return null;
+}
+
+pub const AdoptedInputs = struct {
+    storage: [agent.max_submitted_inputs]*const task_state.AdditionalInput = undefined,
+    count: usize = 0,
+
+    pub fn items(self: *const AdoptedInputs) []const *const task_state.AdditionalInput {
+        return self.storage[0..self.count];
+    }
+};
+
+/// The messages the model took in during an ended turn, in the order it took
+/// them: Core adopts in the order it accepted them, which each one's receipt
+/// `sequence` records whether or not its adoption event arrived. One whose
+/// fate is unknown may have changed what the user wants, and an unknown order
+/// may read as something else.
+pub fn adoptedInputs(run: *const task_state.RunRecord) error{ InsertionUnknown, RecordUnavailable }!AdoptedInputs {
+    var adopted: AdoptedInputs = .{};
+    for (run.additional_inputs) |*entry| if (entry.*) |*record| switch (record.state) {
+        .pending, .unknown => return error.InsertionUnknown,
+        .adopted => {
+            if (adopted.count == adopted.storage.len or record.sequence == null) return error.RecordUnavailable;
+            adopted.storage[adopted.count] = record;
+            adopted.count += 1;
+        },
+        .unadopted, .transferred => {},
+    };
+    std.mem.sort(*const task_state.AdditionalInput, adopted.storage[0..adopted.count], {}, struct {
+        fn before(_: void, a: *const task_state.AdditionalInput, b: *const task_state.AdditionalInput) bool {
+            return a.sequence.? < b.sequence.?;
+        }
+    }.before);
+    for (adopted.items(), 0..) |record, position| {
+        if (position != 0 and record.sequence.? == adopted.items()[position - 1].sequence.?) return error.RecordUnavailable;
+    }
+    return adopted;
 }
 
 /// Why no note can be written for `run` now, or null when one can.
@@ -1503,7 +1612,9 @@ const recovery_note_closing = "\nBefore continuing, check the current state of a
 /// model took in, the tools by name and how they ended, and the files by the
 /// path the Conversation showed. A turn that continued a lost turn itself
 /// leads back through its source, so the request is the user's own and the
-/// account covers every lost turn in between. Nothing missing is read as not
+/// account covers every lost turn in between; a lost retry leads back to the
+/// message it was sent for even where the Conversation still holds that one,
+/// and brings what the user added to it since. Nothing missing is read as not
 /// having happened, and nothing the user wrote is cut short: a note that
 /// cannot carry it whole is refused.
 pub fn writeRecoveryNote(task: *const task_state.Task, run: *const task_state.RunRecord, sink: anytype) RecoveryNoteError!void {
@@ -1525,49 +1636,21 @@ pub fn writeRecoveryNote(task: *const task_state.Task, run: *const task_state.Ru
         current = source;
     }
     const lost = chain[0..depth];
-    const origin = lost[depth - 1];
+    const request = requestTurns(task.durable.runs, lost[depth - 1]) orelse return error.RequestUnavailable;
 
     try sink.append(recovery_note_opening);
     try sink.append("- The user's request: ");
-    try writeRecoveryRequest(&origin.input, sink);
+    try writeRecoveryRequest(request.words(), sink);
     try sink.append("\n");
 
-    // Messages added during the lost turns that the model took in, in the
-    // order it took them: Core adopts in the order it accepted them, which
-    // each one's receipt `sequence` records whether or not its adoption
-    // event arrived. One whose fate is unknown may have changed what the
-    // user wants, so no note is written; nor is one when the order is not
-    // known.
+    // Messages added during these turns that the model took in, in the order
+    // it took them; the oldest lost turn is the last of the request's own.
     var any_inserted = false;
-    var index = depth;
+    for (request.turns()) |turn| try writeRecoveryInsertions(turn, &any_inserted, sink);
+    var index = depth - 1;
     while (index > 0) {
         index -= 1;
-        const turn = lost[index];
-        var adopted: [64]*const task_state.AdditionalInput = undefined;
-        var count: usize = 0;
-        for (turn.additional_inputs) |*entry| if (entry.*) |*record| switch (record.state) {
-            .pending, .unknown => return error.InsertionUnknown,
-            .adopted => {
-                if (count == adopted.len or record.sequence == null) return error.RecordUnavailable;
-                adopted[count] = record;
-                count += 1;
-            },
-            .unadopted, .transferred => {},
-        };
-        std.mem.sort(*const task_state.AdditionalInput, adopted[0..count], {}, struct {
-            fn before(_: void, a: *const task_state.AdditionalInput, b: *const task_state.AdditionalInput) bool {
-                return a.sequence.? < b.sequence.?;
-            }
-        }.before);
-        for (adopted[0..count], 0..) |record, position| {
-            if (position != 0 and record.sequence.? == adopted[position - 1].sequence.?) return error.RecordUnavailable;
-        }
-        for (adopted[0..count]) |record| {
-            if (record.redacted or agent.containsReservedTag(record.text)) return error.RequestUnavailable;
-            try sink.append(if (any_inserted) "; " else "- Messages the user added during that turn, which it had taken in: ");
-            try sink.append(record.text);
-            any_inserted = true;
-        }
+        try writeRecoveryInsertions(lost[index], &any_inserted, sink);
     }
     if (any_inserted) try sink.append("\n");
 
@@ -1612,6 +1695,15 @@ pub fn writeRecoveryNote(task: *const task_state.Task, run: *const task_state.Ru
     try sink.append(recovery_note_closing);
 }
 
+fn writeRecoveryInsertions(turn: *const task_state.RunRecord, any: *bool, sink: anytype) RecoveryNoteError!void {
+    for ((try adoptedInputs(turn)).items()) |record| {
+        if (record.redacted or agent.containsReservedTag(record.text)) return error.RequestUnavailable;
+        try sink.append(if (any.*) "; " else "- Messages the user added during that turn, which it had taken in: ");
+        try sink.append(record.text);
+        any.* = true;
+    }
+}
+
 fn writeRecoveryTool(name: []const u8, state: []const u8, separated: bool, sink: anytype) RecoveryNoteError!void {
     if (agent.containsReservedTag(name)) return error.RecordUnavailable;
     try sink.append(if (separated) "; " else "- Tools that ran: ");
@@ -1652,8 +1744,9 @@ fn writeRecoveryRequest(input: *const task_state.RunInputRecord, sink: anytype) 
             }
             if (named) try sink.append(")");
         },
-        // An explicit Skill run is never continued with a note.
-        .skill => return error.RequestUnavailable,
+        // An explicit Skill run is never continued with a note, and a retry
+        // has no words: `requestTurns` never names one here.
+        .skill, .retry => return error.RequestUnavailable,
     }
 }
 
@@ -2451,6 +2544,163 @@ test "a continuation Core never took in stands for the turn it was continuing" {
     runs[1].?.core_handoff = .init(.not_handed);
     try std.testing.expect(recoveryTarget(&task, latest) == null);
     try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, latest, open_facts));
+}
+
+fn modelFailure(source: ?task_state.RunModelError.Source, category: agent.ModelError.Category, retry: agent.ModelError.Retry, code: ?[]const u8) !task_state.RunModelError {
+    return .{ .source = source, .detail = try agent.ModelError.init(.{
+        .run_id = 4,
+        .category = category,
+        .code = code,
+        .type = null,
+        .message = "failed",
+        .http_status = null,
+        .request_id = null,
+        .retry = retry,
+        .retry_after_ms = null,
+        .attempts = 1,
+        .truncated = false,
+    }) };
+}
+
+fn retryRun(id: u64, source_id: u64, coverage: task_state.ConversationCoverage, outcome: task_state.RunOutcome, cause: ?task_state.RunCause) task_state.RunRecord {
+    var run = endedRun(id, coverage, outcome, cause, "");
+    run.input = .retry;
+    run.recovery_source_run_id = source_id;
+    return run;
+}
+
+test "a request the model service failed is sent again, where the same request may pass" {
+    var failure: task_state.RunModelError = undefined;
+    var runs = [_]?task_state.RunRecord{endedRun(4, .covered, .failed, .provider_failure, "commit the change")};
+    runs[0].?.terminal_payload.model_error = &failure;
+    var task = recoveryTask(&runs);
+    const run = &task.durable.runs[0].?;
+    const plain: RecoveryDecision = .{ .@"continue" = .plain };
+    for (std.enums.values(agent.ModelError.Category)) |category| for (std.enums.values(agent.ModelError.Retry)) |retry| {
+        failure = try modelFailure(.custom_provider, category, retry, null);
+        const expected: RecoveryDecision = switch (category) {
+            .timeout, .connection, .stream_interrupted => .retry,
+            .rate_limited, .overloaded, .server_error => if (retry == .retryable) .retry else plain,
+            else => plain,
+        };
+        try std.testing.expectEqual(expected, recoveryDecision(&task, run, open_facts));
+    };
+    // What only the user's account can clear comes first.
+    for (metask_error_codes) |entry| {
+        failure = try modelFailure(.metask, .rate_limited, .retryable, entry.code);
+        try std.testing.expectEqual(plain, recoveryDecision(&task, run, open_facts));
+    }
+    failure = try modelFailure(.custom_provider, .connection, .retryable, null);
+    // Retried after a compaction too, but not a turn the Conversation lost:
+    // that request may have run tools nobody saw the end of.
+    task.durable.compact_boundary = 9;
+    try std.testing.expectEqual(RecoveryDecision.retry, recoveryDecision(&task, run, open_facts));
+    runs[0].?.coverage = .excluded;
+    try std.testing.expectEqual(RecoveryDecision{ .@"continue" = .note }, recoveryDecision(&task, run, open_facts));
+    // Nor a Skill run, a turn that is not the latest, or while work waits.
+    runs[0].?.coverage = .covered;
+    try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, run, .{ .accepts_input = false }));
+    try task.input_submissions.append(std.testing.allocator, .{ .submission = .{ .operation_id_len = 1 }, .input = .{ .text = .{ .value = @constCast("queued") } }, .payload = null });
+    defer task.input_submissions.deinit(std.testing.allocator);
+    try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, run, open_facts));
+    task.input_submissions.items[0].state = .cancelled;
+    task.runtime.active_operation = .{ .restore = undefined };
+    try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, run, open_facts));
+    task.runtime.active_operation = .none;
+    var followed = [_]?task_state.RunRecord{ runs[0], endedRun(5, .covered, .completed, null, "next") };
+    const later = recoveryTask(&followed);
+    try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&later, &later.durable.runs[0].?, open_facts));
+    runs[0].?.input = .{ .skill = .{ .skill_id = @constCast("id"), .catalog_revision = @constCast("1"), .invocation_name = @constCast("pdf"), .display_name = @constCast("PDF"), .argument_values = @constCast(&[_][]u8{}) } };
+    try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, run, open_facts));
+}
+
+test "how a retry ended decides whether it, its turn, or a continue is offered next" {
+    var failure = try modelFailure(.metask, .overloaded, .retryable, null);
+    var runs = [_]?task_state.RunRecord{ endedRun(4, .covered, .failed, .provider_failure, "commit the change"), null };
+    runs[0].?.terminal_payload.model_error = &failure;
+    var task = recoveryTask(&runs);
+    // Failed at the model again: retried itself, since it may have gone
+    // further. Stopped by the user after Core took it in: a plain continue.
+    // Lost with its process: a continue that tells the account.
+    for ([_]struct { coverage: task_state.ConversationCoverage, outcome: task_state.RunOutcome, cause: task_state.RunCause, expected: RecoveryDecision }{
+        .{ .coverage = .covered, .outcome = .failed, .cause = .provider_failure, .expected = .retry },
+        .{ .coverage = .covered, .outcome = .cancelled, .cause = .user_cancel, .expected = .{ .@"continue" = .plain } },
+        .{ .coverage = .excluded, .outcome = .interrupted, .cause = .session_close, .expected = .{ .@"continue" = .note } },
+    }) |case| {
+        runs[1] = retryRun(7, 4, case.coverage, case.outcome, case.cause);
+        if (case.cause == .provider_failure) runs[1].?.terminal_payload.model_error = &failure;
+        const latest = &task.durable.runs[1].?;
+        try std.testing.expect(recoveryTarget(&task, latest).? == latest);
+        try std.testing.expectEqual(case.expected, recoveryDecision(&task, latest, open_facts));
+        try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, &task.durable.runs[0].?, open_facts));
+    }
+    // Stopped or refused before Core took it in: the failed turn again.
+    for ([_]task_state.RunCause{ .user_cancel, .queue_capacity_failure, .session_close }) |cause| {
+        runs[1] = retryRun(7, 4, .excluded, .interrupted, cause);
+        runs[1].?.core_handoff = .init(.not_handed);
+        const latest = &task.durable.runs[1].?;
+        try std.testing.expect(recoveryTarget(&task, latest).? == &task.durable.runs[0].?);
+        try std.testing.expectEqual(RecoveryDecision.retry, recoveryDecision(&task, latest, open_facts));
+    }
+    // Core had nothing to send for the turn: another retry would meet the
+    // same answer.
+    runs[1] = retryRun(7, 4, .excluded, .dependency_contract_failure, .dependency_contract_failure);
+    runs[1].?.core_handoff = .init(.not_handed);
+    runs[1].?.terminal_payload.exclude_on_product_terminal = true;
+    try std.testing.expectEqual(RecoveryDecision{ .@"continue" = .plain }, recoveryDecision(&task, &task.durable.runs[1].?, open_facts));
+}
+
+test "a retry finds what the user asked through the turns it retried" {
+    var first_added = [_]?task_state.AdditionalInput{adoptedInput(1, 1, 5, "use the staging branch", .adopted)};
+    var second_added = [_]?task_state.AdditionalInput{adoptedInput(2, 1, 6, "then tag it", .adopted)};
+    var first_tools = [_]?task_state.ToolView{recoveryTool("Edit", .completed, false)};
+    var last_tools = [_]?task_state.ToolView{recoveryTool("Bash", .running, false)};
+    var runs = [_]?task_state.RunRecord{
+        endedRun(4, .covered, .failed, .provider_failure, "release version 2"),
+        retryRun(5, 4, .covered, .failed, .provider_failure),
+        retryRun(6, 5, .excluded, .interrupted, .session_close),
+    };
+    runs[0].?.additional_inputs = &first_added;
+    runs[0].?.tools = &first_tools;
+    runs[1].?.additional_inputs = &second_added;
+    runs[2].?.tools = &last_tools;
+    var task = recoveryTask(&runs);
+    const latest = &task.durable.runs[2].?;
+    const request = requestTurns(&runs, latest).?;
+    try std.testing.expectEqual(@as(usize, 3), request.turns().len);
+    try std.testing.expectEqualStrings("release version 2", request.words().text.value);
+    // The lost retry is told with the user's own words and everything added
+    // since; the tools are only those of the turn that was lost.
+    try std.testing.expectEqual(RecoveryDecision{ .@"continue" = .note }, recoveryDecision(&task, latest, open_facts));
+    var storage: [2048]u8 = undefined;
+    const note = try noteFor(&task, latest, &storage);
+    try std.testing.expect(std.mem.indexOf(u8, note, "- The user's request: release version 2\n" ++
+        "- Messages the user added during that turn, which it had taken in: use the staging branch; then tag it\n" ++
+        "- Tools that ran: Bash \u{2014} result unknown\n") != null);
+    // A continue of the lost retry, lost in turn, still leads back there.
+    var longer = [_]?task_state.RunRecord{ runs[0], runs[1], runs[2], endedRun(8, .excluded, .interrupted, .session_close, "Continue") };
+    longer[3].?.recovery_source_run_id = 6;
+    const again = recoveryTask(&longer);
+    try std.testing.expect(std.mem.indexOf(u8, try noteFor(&again, &again.durable.runs[3].?, &storage), "- The user's request: release version 2\n") != null);
+    // What a message added to a retried turn became is not known, or the
+    // turn is no longer in the record: never told as if nothing was missing.
+    first_added[0].?.state = .unknown;
+    try std.testing.expectEqual(RecoveryDecision{ .blocked = .insertion_unknown }, recoveryDecision(&task, latest, open_facts));
+    first_added[0].?.state = .adopted;
+    runs[1].?.recovery_source_run_id = 3;
+    try std.testing.expect(requestTurns(&runs, latest) == null);
+    try std.testing.expectEqual(RecoveryDecision{ .blocked = .request_unavailable }, recoveryDecision(&task, latest, open_facts));
+}
+
+test "a retry has no message to edit or to take a title from" {
+    var runs = [_]?task_state.RunRecord{ endedRun(4, .covered, .failed, .provider_failure, "release version 2"), retryRun(5, 4, .covered, .completed, null) };
+    runs[0].?.conversation_position = 1;
+    runs[1].?.conversation_position = 2;
+    const task = recoveryTask(&runs);
+    try std.testing.expectEqual(EditablePosition{ .position = 1 }, editablePosition(&task, &task.durable.runs[0].?));
+    try std.testing.expectEqual(EditablePosition{ .unavailable = .no_message }, editablePosition(&task, &task.durable.runs[1].?));
+    try std.testing.expect(automaticTitleCandidate(&runs[1].?.input) == null);
+    try std.testing.expect(automaticTitleCompletionInput(&runs[1].?.input) == null);
 }
 
 test "checkpoint matches covered frontier and permits only excluded Product tail" {
