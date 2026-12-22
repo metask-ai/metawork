@@ -367,6 +367,20 @@ pub fn build(b: *std.Build) void {
     const stall_gate_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-stall-gate", .root_module = stall_gate_cases }));
     b.step("test-stall-gate", "Run canonical Core and Product stall_gate enforcement against a local provider").dependOn(&stall_gate_tests.step);
     artifacts.tests.step.dependOn(&stall_gate_tests.step);
+    const model_retry_options = b.addOptions();
+    model_retry_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the model retry provider fixture"));
+    model_retry_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/model_retry_provider.mjs"));
+    const model_retry_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/model_retry_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    model_retry_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    model_retry_cases.addOptions("model_retry_options", model_retry_options);
+    const model_retry_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-model-retry", .root_module = model_retry_cases }));
+    b.step("test-model-retry", "Run canonical Core and Product retry of a failed model request against a local provider").dependOn(&model_retry_tests.step);
+    artifacts.tests.step.dependOn(&model_retry_tests.step);
 
     // The default Agent contract root already runs the media, MCP and ReadOffice cases.
     const image_unit = b.createModule(.{
