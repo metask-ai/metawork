@@ -18,6 +18,19 @@ pub const Channel = enum { stable };
 
 const max_version_bytes = 64;
 
+const VersionPair = struct {
+    from: []const u8,
+    to: []const u8,
+
+    /// `<word> <from> <to>`, as the SDK writes a switch's result.
+    fn parse(value: []const u8, comptime word: []const u8) ?VersionPair {
+        if (!std.mem.startsWith(u8, value, word ++ " ")) return null;
+        const pair = value[word.len + 1 ..];
+        const gap = std.mem.indexOfScalar(u8, pair, ' ') orelse return null;
+        return .{ .from = pair[0..gap], .to = pair[gap + 1 ..] };
+    }
+};
+
 const Status = struct {
     state: ?State = null,
     installed: ?[]const u8 = null,
@@ -26,7 +39,10 @@ const Status = struct {
     failure: ?engine.Failure = null,
     reason: ?engine.Unsupported = null,
     authorization: ?Authorization = null,
-    last_updated: ?struct { from: []const u8, to: []const u8 } = null,
+    /// The result of the switch before this launch; the SDK writes at most
+    /// one of the two.
+    last_updated: ?VersionPair = null,
+    install_failed: ?VersionPair = null,
 
     fn parse(bytes: []const u8) Status {
         var status: Status = .{};
@@ -50,11 +66,9 @@ const Status = struct {
             } else if (std.mem.eql(u8, key, "authorization")) {
                 status.authorization = std.meta.stringToEnum(Authorization, value);
             } else if (std.mem.eql(u8, key, "last")) {
-                const prefix = "updated ";
-                if (!std.mem.startsWith(u8, value, prefix)) continue;
-                const pair = value[prefix.len..];
-                const gap = std.mem.indexOfScalar(u8, pair, ' ') orelse continue;
-                status.last_updated = .{ .from = pair[0..gap], .to = pair[gap + 1 ..] };
+                status.last_updated = VersionPair.parse(value, "updated");
+            } else if (std.mem.eql(u8, key, "install")) {
+                status.install_failed = VersionPair.parse(value, "failed");
             }
         }
         return status;
@@ -98,7 +112,7 @@ const Recorded = struct {
 const Observer = struct {
     log_sink: ?log.Sink = null,
     recorded: ?Recorded = null,
-    installed_recorded: bool = false,
+    switch_recorded: bool = false,
 
     fn engineSink(self: *Observer) engine.Sink {
         return .{ .context = self, .post = post };
@@ -113,13 +127,22 @@ const Observer = struct {
     fn observe(self: *Observer, bytes: []const u8) void {
         const sink = self.log_sink orelse return;
         const status = Status.parse(bytes);
-        if (!self.installed_recorded) if (status.last_updated) |update| {
-            self.installed_recorded = true;
-            sink.record(.info, .@"update.installed", .{
-                .from_version = version(update.from),
-                .to_version = version(update.to),
-            });
-        };
+        // Every status of this launch repeats the switch's result.
+        if (!self.switch_recorded) {
+            if (status.last_updated) |update| {
+                self.switch_recorded = true;
+                sink.record(.info, .@"update.installed", .{
+                    .from_version = version(update.from),
+                    .to_version = version(update.to),
+                });
+            } else if (status.install_failed) |attempt| {
+                self.switch_recorded = true;
+                sink.record(.warn, .@"update.install_failed", .{
+                    .from_version = version(attempt.from),
+                    .to_version = version(attempt.to),
+                });
+            }
+        }
         const next = Recorded.of(status);
         if (self.recorded) |*previous| if (previous.eql(&next)) return;
         self.recorded = next;
@@ -175,6 +198,12 @@ test "a status record parses into the fields the log keeps" {
     try std.testing.expectEqual(Authorization.pending, status.authorization.?);
     try std.testing.expectEqualStrings("0.3.9", status.last_updated.?.from);
     try std.testing.expectEqualStrings("0.4.0", status.last_updated.?.to);
+    try std.testing.expect(status.install_failed == null);
+    const blocked = Status.parse("state ready\ninstalled 0.4.0\nchannel stable\nversion 0.4.1\nsize 1000\ninstall failed 0.4.0 0.4.1\n");
+    try std.testing.expectEqual(State.ready, blocked.state.?);
+    try std.testing.expectEqualStrings("0.4.0", blocked.install_failed.?.from);
+    try std.testing.expectEqualStrings("0.4.1", blocked.install_failed.?.to);
+    try std.testing.expect(blocked.last_updated == null);
     const unsupported = Status.parse("state unsupported\ninstalled 0.4.0\nreason not_installed\n");
     try std.testing.expectEqual(engine.Unsupported.not_installed, unsupported.reason.?);
     try std.testing.expect(unsupported.version == null and unsupported.channel == null);
@@ -195,6 +224,18 @@ test "only a change in the five compared fields makes a record, and the switch i
     try records.expect(2, .@"update.state", .info, .{ .state = "available", .version = "0.4.1", .installed = "0.4.0", .channel = "stable" });
     try records.expect(3, .@"update.state", .info, .{ .state = "downloading", .version = "0.4.1", .installed = "0.4.0", .channel = "stable" });
     try records.expect(4, .@"update.state", .warn, .{ .state = "error", .version = "0.4.1", .installed = "0.4.0", .channel = "stable", .@"error" = "network" });
+}
+
+test "a switch a held file blocked is recorded once, as a warning, and the release is still ready" {
+    var records: log.testing.Records = .{};
+    var subject: Observer = .{ .log_sink = records.sink() };
+    subject.observe("state ready\ninstalled 0.4.0\nversion 0.4.1\ninstall failed 0.4.0 0.4.1\n");
+    subject.observe("state ready\ninstalled 0.4.0\nversion 0.4.1\ninstall failed 0.4.0 0.4.1\n");
+    subject.observe("state idle\ninstalled 0.4.0\ninstall failed 0.4.0 0.4.1\n");
+    try std.testing.expectEqual(@as(usize, 3), records.count);
+    try records.expect(0, .@"update.install_failed", .warn, .{ .from_version = "0.4.0", .to_version = "0.4.1" });
+    try records.expect(1, .@"update.state", .info, .{ .state = "ready", .version = "0.4.1", .installed = "0.4.0" });
+    try records.expect(2, .@"update.state", .info, .{ .state = "idle", .version = null, .installed = "0.4.0" });
 }
 
 test "a protected install's authorization word is a change of its own" {

@@ -4994,6 +4994,7 @@ test("inbox, update, feedback and startup events expose only reviewed fields", (
     "update.state":
       "state version installed channel error reason authorization",
     "update.installed": "from_version to_version",
+    "update.install_failed": "from_version to_version",
     "feedback.upload_finished":
       "http_status http_request body_bytes outcome origin reason",
     "feedback.archive_finished": "outcome origin reason",
