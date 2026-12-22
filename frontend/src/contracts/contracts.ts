@@ -2243,7 +2243,7 @@ export const skillSourceCheckReasons = [
   "unsupported_entry",
   "changed",
 ] as const;
-export const skillOriginEcosystems = ["agents", "claude", "codex"] as const;
+export const skillOriginEcosystems = ["agents"] as const;
 export const skillOriginScopes = ["personal", "project"] as const;
 export type SkillSourceRootId =
   "agents.user.default" | "agents.workspace.default";

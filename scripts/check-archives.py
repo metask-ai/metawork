@@ -97,9 +97,23 @@ class Archives(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             archive.safe_extract(source, "output")
         self.assertEqual(Path("output/keep").read_bytes(), b"keep")
-        for destination in (".agents", ".CLAUDE", ".codex", "../outside"):
+        for destination in (".agents", ".AGENTS", "../outside"):
             with self.assertRaises((archive.ArchiveError, ValueError)):
                 archive.safe_extract(source, destination)
+
+    def test_other_dot_directories_are_ordinary_destinations(self):
+        source = self.make([("notes.txt", b"hello"), ("nested/data.bin", b"\x00\xff")])
+        extracted = []
+        for parent in ("ordinary", ".claude"):
+            Path(parent).mkdir()
+            result = archive.safe_extract(source, f"{parent}/data")
+            output = Path(result.pop("directory"))
+            self.assertEqual(output, Path(parent, "data").resolve())
+            files = {path.relative_to(output).as_posix(): path.read_bytes()
+                     for path in output.rglob("*") if path.is_file()}
+            extracted.append((result, files))
+        self.assertEqual(extracted[0][1], {"notes.txt": b"hello", "nested/data.bin": b"\x00\xff"})
+        self.assertEqual(extracted[1], extracted[0])
 
     def test_member_metadata_and_declared_byte_budgets(self):
         source = self.make([("one", b"a"), ("two", b"b")])
