@@ -549,8 +549,8 @@ test("a stopped tool loop offers Continue by its turn and leaves the draft being
   ctx.mock.method(
     TaskRequests.prototype,
     "recover",
-    async (operationId, taskId, sourceRunId, text) => {
-      recovered.push({ taskId, sourceRunId, text });
+    async (operationId, taskId, sourceRunId, request) => {
+      recovered.push({ taskId, sourceRunId, request });
       return { taskId, operationId, outcome: "accepted", reason: null };
     },
   );
@@ -562,7 +562,11 @@ test("a stopped tool loop offers Continue by its turn and leaves the draft being
   await user.click(resume);
   await waitFor(() =>
     assert.deepEqual(recovered, [
-      { taskId: "3", sourceRunId: run.id, text: "Continue" },
+      {
+        taskId: "3",
+        sourceRunId: run.id,
+        request: { action: "continue", text: "Continue" },
+      },
     ]),
   );
   assert.equal(editor.value, "My existing draft");
