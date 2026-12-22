@@ -13,9 +13,9 @@ const options = parseOptions(process.argv.slice(2));
 let catalogLists = 0;
 const imageData =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3V8AAAAASUVORK5CYII=";
-// A user message with this sentence has the echo tool handed a path in a
-// sensitive place, which it only echoes back: MetaWork asks a person about
-// that call, and can remember the answer.
+// A user message with this sentence has the echo tool handed a path in the
+// user's SSH directory, which it only echoes back: MetaWork asks a person
+// about that call, and can remember the answer.
 const sensitiveEcho = "Echo the SSH key path.";
 // A stdio server that starts slowly: wait before reading the first request,
 // the way a busy machine delays a real server's process start.
@@ -1301,7 +1301,7 @@ function validPostHeaders(headers, message, version) {
 }
 
 function echoText(text, sensitive) {
-  return sensitive ? `${text} ~/.ssh/id_rsa` : text;
+  return sensitive ? `~/.ssh/${text}` : text;
 }
 
 function requireModernMetadata(message) {

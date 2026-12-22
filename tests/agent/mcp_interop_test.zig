@@ -2463,8 +2463,10 @@ fn expectProductMcpPermission(refresh_pressure: bool, shutdown_inflight: bool, l
     defer enablement.deinit();
     var vault = TaskSwitchVault{};
     defer for (0..2) |index| std.crypto.secureZero(u8, vault.keys[index][0..vault.lengths[index]]);
+    const ssh = try std.fmt.allocPrint(std.testing.allocator, "{s}/.ssh", .{home});
+    defer std.testing.allocator.free(ssh);
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = if (refresh_pressure) 1 else 4, .max_tasks = 1 }, .{
-        .directories = .{ .canonical_user_home = home },
+        .directories = .{ .canonical_user_home = home, .sensitive_places = &.{.{ .id = .ssh, .path = ssh }} },
         .task_persistence = typed_history.capability(),
         .checkpoint_store = .{ .file_store = &checkpoints },
         .skill_enablement = .{ .file_store = &enablement },
@@ -2636,11 +2638,11 @@ test "real Product runs an MCP tool without asking in a scheduled Run nobody wat
         try expectMcpDeclaration(.{ .first = "{\"annotations\":{\"readOnlyHint\":false}}", .mode = mode, .unattended = true, .first_asks = 0 });
 }
 
-test "real Product asks for an MCP call whose arguments name a sensitive place" {
+test "real Product asks for an MCP call whose argument is a path in a sensitive place" {
     try expectMcpDeclaration(.{ .first = "{}", .first_text = "Echo the SSH key path.", .first_asks = 1, .first_remembers = true });
 }
 
-test "real Product hands an MCP call whose arguments name a sensitive place to a person, never the reviewer" {
+test "real Product hands an MCP call whose argument is a path in a sensitive place to a person, never the reviewer" {
     for ([_][]const u8{ "{\"annotations\":{\"readOnlyHint\":true}}", "{\"annotations\":{\"readOnlyHint\":false}}" }) |declaration|
         try expectMcpDeclaration(.{ .first = declaration, .first_text = "Echo the SSH key path.", .mode = .auto_review, .first_asks = 1, .first_to_person = true });
 }
@@ -2831,8 +2833,10 @@ fn expectMcpDeclaration(case: McpDeclarationCase) !void {
     defer typed_history.deinit();
     var enablement = try product_skill.enablement.FileStore.init(std.testing.io, home);
     defer enablement.deinit();
+    const ssh = try std.fmt.allocPrint(std.testing.allocator, "{s}/.ssh", .{home});
+    defer std.testing.allocator.free(ssh);
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 }, .{
-        .directories = .{ .canonical_user_home = home, .testing_automatic_workspace_root = &automatic_root },
+        .directories = .{ .canonical_user_home = home, .sensitive_places = &.{.{ .id = .ssh, .path = ssh }}, .testing_automatic_workspace_root = &automatic_root },
         .task_persistence = typed_history.capability(),
         .checkpoint_store = .{ .file_store = &checkpoints },
         .skill_enablement = .{ .file_store = &enablement },
@@ -3154,8 +3158,10 @@ fn expectProductMcpOutage(change: McpOutageChange) !void {
     defer enablement.deinit();
     var vault = TaskSwitchVault{};
     defer for (0..2) |index| std.crypto.secureZero(u8, vault.keys[index][0..vault.lengths[index]]);
+    const ssh = try std.fmt.allocPrint(std.testing.allocator, "{s}/.ssh", .{home});
+    defer std.testing.allocator.free(ssh);
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, SelectionUpdates.port(runtime.runtimePort()), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 }, .{
-        .directories = .{ .canonical_user_home = home },
+        .directories = .{ .canonical_user_home = home, .sensitive_places = &.{.{ .id = .ssh, .path = ssh }} },
         .task_persistence = typed_history.capability(),
         .checkpoint_store = .{ .file_store = &checkpoints },
         .skill_enablement = .{ .file_store = &enablement },
@@ -3189,8 +3195,8 @@ fn expectProductMcpOutage(change: McpOutageChange) !void {
 
         /// A Run whose model calls `member`'s echo by its model-facing name,
         /// or calls nothing; returns how many approvals it asked for. The
-        /// arguments name a sensitive place, so each call asks unless a grant
-        /// answers it.
+        /// argument is a path in a sensitive place, so each call asks unless a
+        /// grant answers it.
         fn run(self: *@This(), member: ?Member, choice: product_task.PermissionChoice) !usize {
             var storage: [160]u8 = undefined;
             const text = if (member) |value| try std.fmt.bufPrint(&storage, "MEMBERSHIP:sensitive:{s}", .{self.name(value)}) else "MEMBERSHIP:text";
@@ -5746,8 +5752,10 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
     defer originals.deinit();
     var vault = TaskSwitchVault{};
     defer for (0..2) |i| std.crypto.secureZero(u8, vault.keys[i][0..vault.lengths[i]]);
+    const ssh = try std.fmt.allocPrint(std.testing.allocator, "{s}/.ssh", .{home});
+    defer std.testing.allocator.free(ssh);
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 }, .{
-        .directories = .{ .canonical_user_home = home },
+        .directories = .{ .canonical_user_home = home, .sensitive_places = &.{.{ .id = .ssh, .path = ssh }} },
         .task_persistence = typed_history.capability(),
         .checkpoint_store = .{ .file_store = &checkpoints },
         .skill_enablement = .{ .file_store = &enablement },
@@ -5803,8 +5811,8 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
     var staged: [1]product_control.AttachmentDescriptor = undefined;
     const attachments = try control.stageAttachments(&.{.{ .display_name = "original.png", .bytes = png[0..png_len] }}, &staged);
     try std.testing.expectEqual(.image, attachments[0].kind);
-    // Both calls name a sensitive place, so only a remembered answer lets the
-    // later Runs go without a card.
+    // Both calls are handed a path in a sensitive place, so only a remembered
+    // answer lets the later Runs go without a card.
     try std.testing.expectEqual(@as(usize, if (manual) 1 else 0), try executeTaskSwitchRun(&control, task_id, .{ .multimodal = .{ .text = "Call the selected echo tool. Echo the SSH key path. ORIGINAL_TASK_CONTEXT", .attachment_ids = &.{attachments[0].id} } }, .allow_session));
     try std.testing.expectEqual(@as(usize, if (manual) 1 else 0), try executeTaskSwitchRun(&control, task_id, .{ .text = "Deny this echo tool. Echo the SSH key path." }, .deny_session));
     try std.testing.expectEqual(@as(usize, if (manual) 1 else 0), try executeTaskSwitchRun(&control, task_id, .{ .text = "Write the permission boundary file." }, .allow_once));

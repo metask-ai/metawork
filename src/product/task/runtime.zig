@@ -1336,6 +1336,8 @@ pub const Runtime = struct {
     /// `<attachments>/<task id>` by design, though MetaWork's data is a
     /// sensitive place.
     attachments_root_key: ?[]u8 = null,
+    /// Key of the user's home, which `~` stands for in a path.
+    user_home_key: ?[]u8 = null,
 
     pub const testing = if (@import("builtin").is_test) struct {
         pub fn findTask(self: *Runtime, task_id: u64) ?*task_state.Task {
@@ -1531,6 +1533,8 @@ pub const Runtime = struct {
         self.sensitive_places = &.{};
         if (self.attachments_root_key) |key| self.allocator.free(key);
         self.attachments_root_key = null;
+        if (self.user_home_key) |key| self.allocator.free(key);
+        self.user_home_key = null;
     }
 
     pub const SensitivePlace = struct {
@@ -1541,8 +1545,9 @@ pub const Runtime = struct {
     };
 
     /// Composition names the sensitive places, resolved against this user's
-    /// directories, and the attachments directory, once before any Task.
-    pub fn setSensitivePlaces(self: *Runtime, places: []const SensitivePlace, attachments_root: ?[]const u8) std.mem.Allocator.Error!void {
+    /// directories, the attachments directory and the user's home, once
+    /// before any Task.
+    pub fn setSensitivePlaces(self: *Runtime, places: []const SensitivePlace, attachments_root: ?[]const u8, user_home: ?[]const u8) std.mem.Allocator.Error!void {
         var roots: std.ArrayList(permission_decision.sensitive.Root) = .empty;
         errdefer {
             for (roots.items) |root| self.allocator.free(root.key);
@@ -1558,10 +1563,15 @@ pub const Runtime = struct {
         const attachments_key = if (attachments_root) |root| permission_decision.pathKey(&attachments_buffer, root, null, .{}) else null;
         const attachments_owned = if (attachments_key) |key| try self.allocator.dupe(u8, key) else null;
         errdefer if (attachments_owned) |key| self.allocator.free(key);
+        var home_buffer: [task_state.permission_grant_key_capacity]u8 = undefined;
+        const home_key = if (user_home) |home| permission_decision.pathKey(&home_buffer, home, null, .{}) else null;
+        const home_owned = if (home_key) |key| try self.allocator.dupe(u8, key) else null;
+        errdefer if (home_owned) |key| self.allocator.free(key);
         const owned = try roots.toOwnedSlice(self.allocator);
         self.freeSensitivePlaces();
         self.sensitive_places = owned;
         self.attachments_root_key = attachments_owned;
+        self.user_home_key = home_owned;
     }
 
     /// Composition names MetaWork's data directory, and the automatic

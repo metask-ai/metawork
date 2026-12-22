@@ -2144,7 +2144,7 @@ pub const Runtime = struct {
         product_tasks.close_threads = configuration.close_threads;
         if (configuration.directories.product_data_root) |data_root|
             try product_tasks.setProtectedWriteRoot(data_root, configuration.directories.automatic_workspace_system_root);
-        try product_tasks.setSensitivePlaces(configuration.directories.sensitive_places, configuration.directories.attachments_root);
+        try product_tasks.setSensitivePlaces(configuration.directories.sensitive_places, configuration.directories.attachments_root, configuration.directories.canonical_user_home);
         var task_persistence_health: TaskPersistenceHealth =
             if (!configuration.task_persistence.enabled) .unavailable else if (configuration.task_persistence.restore_degraded) .degraded else .ready;
         if (configuration.task_persistence.restore_failed)

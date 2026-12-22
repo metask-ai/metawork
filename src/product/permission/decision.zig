@@ -35,8 +35,8 @@
 //!      allowed. Not allowed here: a tool the server's last complete listing
 //!      declared destructive, which is asked about every time and never
 //!      remembered; one no such listing described, or whose destructive hint
-//!      is malformed; and arguments that name a sensitive place or cannot be
-//!      read.
+//!      is malformed; and arguments that hold a path to a sensitive place or
+//!      cannot be read.
 //!   8. Hard to undo, or a write whose file cannot be keyed: never answered
 //!      from a remembered allow.
 //!   9. Remembered allows of this Task, in every mode.
@@ -126,12 +126,12 @@ pub const Mcp = struct {
     /// answer.
     asked_by_mode: bool = false,
     /// What the arguments name (`argumentsPlace`). A person decides a call
-    /// whose arguments name a sensitive place, or cannot be read; the
+    /// whose arguments hold a path to a sensitive place, or cannot be read; the
     /// reviewer is not asked.
     arguments: ArgumentsPlace = .none,
 };
 
-/// What MCP arguments name, as `argumentsPlace` reads them.
+/// What MCP arguments hold, as `argumentsPlace` reads them.
 pub const ArgumentsPlace = union(enum) {
     /// No sensitive place, or the arguments were not read.
     none,
@@ -173,45 +173,48 @@ fn definitionDigest(digest: []const u8) bool {
 /// Deepest nesting of arguments this module reads; deeper is unreadable.
 const max_argument_depth: usize = 64;
 
-/// The first sensitive place a key or string MCP arguments decode to names:
-/// by the words a command naming one contains, or as an absolute path in a
-/// place or above one. Like the command words, it reads text only: a path
-/// built another way is not seen.
+/// The first sensitive place a string in MCP arguments is a path to: the
+/// place itself or something in it. Only a string that is a path as a whole
+/// counts, absolute or under the user's home (`~/`). Text that mentions a
+/// path does not, nor does a directory above a place, which tools are given
+/// as the place to work in, nor an object's keys. Like a command's words, it
+/// reads text only: a relative path, a URL and a command line are not judged.
 pub fn argumentsPlace(allocator: std.mem.Allocator, arguments_json: []const u8, roots: sensitive.Roots) std.mem.Allocator.Error!ArgumentsPlace {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, arguments_json, .{
         .duplicate_field_behavior = .@"error",
         .parse_numbers = false,
     }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .unreadable;
     defer parsed.deinit();
-    return valuePlace(parsed.value, roots, sensitive.currentPlatform(), 0);
+    return valuePlace(parsed.value, roots, 0);
 }
 
-fn valuePlace(value: std.json.Value, roots: sensitive.Roots, platform: ?sensitive.Platform, depth: usize) ArgumentsPlace {
+fn valuePlace(value: std.json.Value, roots: sensitive.Roots, depth: usize) ArgumentsPlace {
     if (depth > max_argument_depth) return .unreadable;
     switch (value) {
-        .string => |text| if (textPlace(text, roots, platform)) |place| return .{ .place = place },
+        .string => |text| if (textPlace(text, roots)) |place| return .{ .place = place },
         .array => |array| for (array.items) |item| {
-            const found = valuePlace(item, roots, platform, depth + 1);
+            const found = valuePlace(item, roots, depth + 1);
             if (found != .none) return found;
         },
-        .object => |object| {
-            var entries = object.iterator();
-            while (entries.next()) |entry| {
-                if (textPlace(entry.key_ptr.*, roots, platform)) |place| return .{ .place = place };
-                const found = valuePlace(entry.value_ptr.*, roots, platform, depth + 1);
-                if (found != .none) return found;
-            }
+        .object => |object| for (object.values()) |item| {
+            const found = valuePlace(item, roots, depth + 1);
+            if (found != .none) return found;
         },
         else => {},
     }
     return .none;
 }
 
-fn textPlace(text: []const u8, roots: sensitive.Roots, platform: ?sensitive.Platform) ?sensitive.Id {
-    if (platform) |value| if (sensitive.commandPlace(value, text)) |place| return place;
+fn textPlace(text: []const u8, roots: sensitive.Roots) ?sensitive.Id {
+    // Several lines are text, whatever the first one looks like.
+    if (std.mem.indexOfAny(u8, text, "\r\n") != null) return null;
     var buffer: [4096]u8 = undefined;
-    const key = pathKey(&buffer, text, null, .{}) orelse return null;
-    return sensitive.reachedBySearch(roots, key);
+    const under_home = std.mem.startsWith(u8, text, "~/") or std.mem.startsWith(u8, text, "~\\");
+    const key = if (under_home)
+        pathKey(&buffer, std.mem.trimStart(u8, text[2..], "/\\"), roots.home orelse return null, .{})
+    else
+        pathKey(&buffer, text, null, .{});
+    return sensitive.place(roots, key orelse return null);
 }
 
 pub const Request = struct {
@@ -1002,7 +1005,7 @@ test "an MCP tool MetaWork knows too little about, or AgentCore asked about for 
     }
 }
 
-test "an MCP call whose arguments name a sensitive place, or cannot be read, goes to a person in every mode" {
+test "an MCP call whose arguments hold a path to a sensitive place, or cannot be read, goes to a person in every mode" {
     for ([_]Mode{ .approval_required, .full_access }) |mode| for ([_]bool{ true, false }) |observed| {
         const named_request = testMcp(.{ .observed = observed, .asked_by_mode = true, .arguments = .{ .place = .ssh } });
         const named = decide(named_request, .{ .mode = mode });
@@ -1055,36 +1058,84 @@ test "what an MCP server declares of readOnlyHint decides nothing" {
     }
 }
 
-test "MCP arguments name a sensitive place by its words, or by an absolute path in or above it" {
-    const a = testing.allocator;
-    const roots: sensitive.Roots = .{ .roots = &.{
-        .{ .id = .ssh, .key = if (windows_paths) "c:/users/me/.ssh" else "/users/me/.ssh" },
-        .{ .id = .metawork_data, .key = if (windows_paths) "c:/data/workbench" else "/data/workbench" },
-    } };
-    const home = if (windows_paths) "C:/Users/Me" else "/users/me";
-    const data = if (windows_paths) "C:/Data/Workbench/x.sqlite" else "/data/workbench/x.sqlite";
+const mcp_home = if (windows_paths) "C:/Users/Me" else "/users/me";
+const mcp_home_key = if (windows_paths) "c:/users/me" else "/users/me";
+const mcp_places: sensitive.Roots = .{
+    .roots = &.{
+        .{ .id = .ssh, .key = mcp_home_key ++ "/.ssh" },
+        .{ .id = .package_tokens, .key = mcp_home_key ++ "/.npmrc" },
+        .{ .id = .ai_tools, .key = mcp_home_key ++ "/.claude" },
+        .{ .id = .metawork_data, .key = mcp_home_key ++ "/data/workbench" },
+    },
+    .exception = mcp_home_key ++ "/data/workbench/attachments/7",
+    .home = mcp_home_key,
+};
+
+fn argumentPlace(text: []const u8) !ArgumentsPlace {
+    const arguments = try std.json.Stringify.valueAlloc(testing.allocator, .{ .value = text }, .{});
+    defer testing.allocator.free(arguments);
+    return argumentsPlace(testing.allocator, arguments, mcp_places);
+}
+
+test "an MCP argument that is a path to a sensitive place, or into one, names it" {
     const Named = struct { []const u8, sensitive.Id };
-    const named = [_]Named{
-        // Words a command naming the place would contain.
-        .{ "{\"path\":\"~/.ssh/id_rsa\"}", .ssh },
-        .{ "{\"options\":{\"paths\":[\"notes.txt\",\"~/.aws/credentials\"]}}", .aws },
-        .{ "{\"~/.ssh/config\":true}", .ssh },
-        // A path in a place that has no words of its own.
-        .{ "{\"path\":\"" ++ data ++ "\"}", .metawork_data },
-        // A path above a place reaches it.
-        .{ "{\"root\":\"" ++ home ++ "\"}", .ssh },
-    };
-    for (named) |case| try testing.expectEqual(ArgumentsPlace{ .place = case[1] }, try argumentsPlace(a, case[0], roots));
-    // Arguments that do not decode, or nest deeper than MetaWork reads.
-    try testing.expectEqual(ArgumentsPlace.unreadable, try argumentsPlace(a, "{\"path\":", roots));
-    try testing.expectEqual(ArgumentsPlace.unreadable, try argumentsPlace(a, "[" ** 66 ++ "]" ** 66, roots));
-    const plain = [_][]const u8{
-        "{}",
-        "{\"query\":\"weather in Paris\",\"limit\":3}",
-        "{\"path\":\"" ++ home ++ "/project/readme.md\"}",
-        "{\"path\":\"docs/ssh-setup.md\"}",
-    };
-    for (plain) |arguments| try testing.expectEqual(ArgumentsPlace.none, try argumentsPlace(a, arguments, roots));
+    for ([_]Named{
+        .{ mcp_home ++ "/.ssh/id_rsa", .ssh },
+        .{ "~/.ssh/id_rsa", .ssh },
+        .{ "~\\.ssh", .ssh },
+        // The place itself, a directory or a file.
+        .{ mcp_home ++ "/.ssh", .ssh },
+        .{ "~/.ssh/", .ssh },
+        .{ "~/.npmrc", .package_tokens },
+        // A name may hold spaces, and a path may take a detour.
+        .{ "~/.ssh/my old key", .ssh },
+        .{ "~/project/../.ssh/id_rsa", .ssh },
+        .{ mcp_home ++ "/data/workbench/x.sqlite", .metawork_data },
+    }) |case| try testing.expectEqual(ArgumentsPlace{ .place = case[1] }, try argumentPlace(case[0]));
+    if (windows_paths) try testing.expectEqual(ArgumentsPlace{ .place = .ssh }, try argumentPlace("C:\\Users\\Me\\.ssh\\id_rsa"));
+    // Wherever in the arguments the path is.
+    for ([_][]const u8{
+        "{\"paths\":[\"notes.txt\",\"~/.ssh/id_rsa\"]}",
+        "{\"options\":{\"files\":[{\"from\":\"~/.ssh/id_rsa\"}]}}",
+    }) |arguments| try testing.expectEqual(ArgumentsPlace{ .place = .ssh }, try argumentsPlace(testing.allocator, arguments, mcp_places));
+}
+
+test "text that mentions a sensitive place, and a directory above one, name nothing" {
+    for ([_][]const u8{
+        // Prose, and the words a command is judged by.
+        "改 ~/.claude/CLAUDE.md、~/.npmrc 和 ~/.ssh 的说明",
+        "Install the GitHub CLI, then clear the User Data column",
+        "~/.ssh/config\nis where the jump host is set",
+        "cat ~/.ssh/id_rsa",
+        // A project's own `.claude`, and a name that only starts alike.
+        mcp_home ++ "/project/.claude/worktrees/x",
+        "~/.sshd/config",
+        // Directories tools work in, and paths of an interface.
+        mcp_home,
+        "~",
+        "~/",
+        "/",
+        "/users",
+        "C:/",
+        // Not judged: where they lead is not known here.
+        ".ssh/id_rsa",
+        "file:///Users/Me/.ssh/id_rsa",
+        // Read by design.
+        mcp_home ++ "/data/workbench/attachments/7/a.png",
+        "",
+    }) |text| try testing.expectEqual(ArgumentsPlace.none, try argumentPlace(text));
+    // A key is a name, not a value.
+    for ([_][]const u8{ "{}", "{\"~/.ssh/config\":true}", "{\"query\":\"weather in Paris\",\"limit\":3}" }) |arguments|
+        try testing.expectEqual(ArgumentsPlace.none, try argumentsPlace(testing.allocator, arguments, mcp_places));
+    // Without a home, `~` leads nowhere known.
+    var homeless = mcp_places;
+    homeless.home = null;
+    try testing.expectEqual(ArgumentsPlace.none, try argumentsPlace(testing.allocator, "{\"path\":\"~/.ssh/id_rsa\"}", homeless));
+}
+
+test "MCP arguments that do not decode, or nest deeper than MetaWork reads, are unreadable" {
+    try testing.expectEqual(ArgumentsPlace.unreadable, try argumentsPlace(testing.allocator, "{\"path\":", mcp_places));
+    try testing.expectEqual(ArgumentsPlace.unreadable, try argumentsPlace(testing.allocator, "[" ** 66 ++ "]" ** 66, mcp_places));
 }
 
 test "an MCP tool its server declared destructive is asked every time and never remembered" {

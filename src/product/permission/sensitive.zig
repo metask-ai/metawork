@@ -211,6 +211,8 @@ pub const Roots = struct {
     /// Inside the roots but read by design: the attachments of the Task that
     /// asks (`<attachments>/<task id>`). Null when there are none to read.
     exception: ?[]const u8 = null,
+    /// The user's home, which `~` stands for in a path. Null when unknown.
+    home: ?[]const u8 = null,
 };
 
 fn under(key: []const u8, root: []const u8) bool {

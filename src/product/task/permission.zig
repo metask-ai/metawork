@@ -1474,9 +1474,10 @@ pub const PolicyInput = struct {
                 std.fmt.bufPrint(&self.exception, "{s}{s}{d}", .{ root, if (std.mem.endsWith(u8, root, "/")) "" else "/", task.durable.id }) catch null
             else
                 null,
+            .home = runtime.user_home_key,
         };
-        // An MCP tool runs unasked only when its arguments name no sensitive
-        // place; when they do, a person decides.
+        // An MCP tool runs unasked only when no argument is a path to a
+        // sensitive place; when one is, a person decides.
         if (request.mcp) |*mcp|
             mcp.arguments = try permission_decision.argumentsPlace(runtime.allocator, permission.arguments_json, places);
         return permission_decision.decide(request, .{
