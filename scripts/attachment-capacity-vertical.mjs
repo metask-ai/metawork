@@ -221,10 +221,7 @@ export async function runAttachmentCapacityVertical({
           status: "rejected",
           reason: "staging_capacity",
         });
-        await invoke("metawork.tasks.stop", {
-          taskId: task.taskId,
-          returnToDraft: [],
-        });
+        await invoke("metawork.tasks.stop", { taskId: task.taskId });
         releaseProvider();
         await poll(
           async () => {

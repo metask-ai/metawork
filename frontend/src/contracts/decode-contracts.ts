@@ -25,6 +25,11 @@ import {
   modelErrorCategories,
   runGuidances,
   runProviderReasons,
+  executionLosses,
+  executionAvailabilities,
+  recoveryBlockers,
+  type ExecutionStatus,
+  type RunRecovery,
   runEnvironmentFaultKinds,
   type RunEnvironmentFault,
   accountAttemptActions,
@@ -78,12 +83,18 @@ import {
   insertBlockers,
   insertNotices,
   withdrawInputReasons,
+  stopInputReasons,
+  deleteInputReasons,
+  executionRestartOutcomes,
+  type DeleteInputResult,
+  type ExecutionRestartOutcome,
   type SendInputResult,
   type InputSubmission,
   type WaitingInputView,
   type WaitingInputQueue,
   type InsertInputResult,
   type WithdrawInputResult,
+  type StopInputResult,
   type AdditionalInputView,
 } from "./contracts.ts";
 import {
@@ -3012,12 +3023,12 @@ function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
           "environmentFault",
           "recordingIncomplete",
           "feedback",
+          "executionLoss",
         ]);
         const feedbackPath = path + ".feedback";
         const feedback = object(terminalItem.feedback, feedbackPath, [
           "guidance",
           "reason",
-          "offerInputPreparation",
           ...(Object.hasOwn(
             record(terminalItem.feedback, feedbackPath),
             "retryUnsent",
@@ -3049,11 +3060,12 @@ function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
               feedbackPath + ".reason",
               runProviderReasons,
             ),
-            offerInputPreparation: booleanValue(
-              feedback.offerInputPreparation,
-              feedbackPath + ".offerInputPreparation",
-            ),
           },
+          executionLoss: nullableEnum(
+            terminalItem.executionLoss,
+            `${path}.executionLoss`,
+            executionLosses,
+          ),
           recordingIncomplete: booleanValue(
             terminalItem.recordingIncomplete,
             `${path}.recordingIncomplete`,
@@ -3079,6 +3091,16 @@ function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
           ),
         };
         const { guidance, reason } = result.feedback;
+        // The rule history's triggers and the Host's restore hold too
+        // (src/product/task/execution_loss_terminals.fixture).
+        if (
+          result.executionLoss !== null &&
+          (result.outcome !== "interrupted" || result.cause !== "session_close")
+        )
+          fail(
+            `${path}.executionLoss`,
+            "an execution loss belongs to a turn its process took",
+          );
         if (
           result.environmentFault !== null &&
           (result.outcome !== "failed" ||
@@ -3100,10 +3122,7 @@ function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
             (result.outcome === "failed" || result.outcome === "stopped")) ||
           (result.cause === "admission_budget_unknown" &&
             result.outcome === "failed");
-        if (
-          (guidance === "compact_conversation") !== conversationLimit ||
-          (conversationLimit && result.feedback.offerInputPreparation)
-        )
+        if ((guidance === "compact_conversation") !== conversationLimit)
           fail(
             feedbackPath,
             "Conversation budget guidance must match the terminal outcome",
@@ -3554,6 +3573,39 @@ function decodeRunMemory(value: unknown, path: string): RunMemory | null {
   }
 }
 
+function decodeExecutionStatus(value: unknown, path: string): ExecutionStatus {
+  const item = object(value, path, ["availability", "restartAvailable"]);
+  const result = {
+    availability: enumValue(
+      item.availability,
+      `${path}.availability`,
+      executionAvailabilities,
+    ),
+    restartAvailable: booleanValue(
+      item.restartAvailable,
+      `${path}.restartAvailable`,
+    ),
+  };
+  if (result.availability === "available" && result.restartAvailable)
+    fail(path, "nothing holds starts back, so there is nothing to restart");
+  return result;
+}
+
+function decodeRunRecovery(value: unknown, path: string): RunRecovery | null {
+  if (value === null) return null;
+  const item = object(value, path, ["action", "blocker"]);
+  if (item.action === "continue") {
+    if (item.blocker !== null)
+      fail(`${path}.blocker`, "an offered continuation has no blocker");
+    return { action: "continue", blocker: null };
+  }
+  if (item.action !== null) fail(`${path}.action`, "unknown recovery action");
+  return {
+    action: null,
+    blocker: enumValue(item.blocker, `${path}.blocker`, recoveryBlockers),
+  };
+}
+
 function decodeRun(value: unknown, path: string): RunView {
   const fileReferences = Object.hasOwn(record(value, path), "fileReferences");
   const item = object(value, path, [
@@ -3565,6 +3617,7 @@ function decodeRun(value: unknown, path: string): RunView {
     "id",
     "conversationCoverage",
     "editAdmitted",
+    "recovery",
     "phase",
     "permissionProfile",
     "permissionInteraction",
@@ -3608,9 +3661,10 @@ function decodeRun(value: unknown, path: string): RunView {
   const phase = enumValue(item.phase, `${path}.phase`, runPhases);
   const terminal = decodeRunTerminal(item.terminal, `${path}.terminal`);
   const input = decodeRunInput(item.input, `${path}.input`);
-  if (input.redacted && terminal?.feedback.offerInputPreparation)
-    fail(`${path}.terminal.feedback`, "redacted input cannot be prepared");
   validateRunTerminalState(phase, terminal, path);
+  const recovery = decodeRunRecovery(item.recovery, `${path}.recovery`);
+  if (recovery !== null && terminal === null)
+    fail(`${path}.recovery`, "only an ended turn offers a recovery");
   if (terminal?.cause === "provider_failure" && terminal.outcome !== "failed")
     fail(`${path}.terminal`, "provider failure must describe a failed Run");
   const output = decodeRunOutput(item.output, `${path}.output`);
@@ -3673,6 +3727,7 @@ function decodeRun(value: unknown, path: string): RunView {
       ["included", "excluded"] as const,
     ),
     editAdmitted: booleanValue(item.editAdmitted, `${path}.editAdmitted`),
+    recovery,
     phase,
     permissionProfile: enumValue(
       item.permissionProfile,
@@ -5262,11 +5317,14 @@ function decodeTask(
         fail(p, "waiting or restored input has no failure reason");
       if (reason === "session_close_failed" && state !== "failed")
         fail(p, "Session blocker requires failed input");
+      // A message that failed, or one the user stopped, before it started
+      // may keep a copy for one explicit resend.
       if (
         Object.hasOwn(entry, "retryAvailable") &&
-        (entry.retryAvailable !== true || state !== "failed")
+        (entry.retryAvailable !== true ||
+          (state !== "failed" && state !== "cancelled"))
       )
-        fail(p, "Retry requires a failed input");
+        fail(p, "Retry requires a failed or stopped input");
       return {
         ...decodeSessionBlocker(entry, reason, p),
         ...decodeInputSize(
@@ -7113,6 +7171,7 @@ export function decodeAppSnapshot(
   );
   const historyEpoch = positiveU64WireId(view.historyEpoch, "$.historyEpoch");
   const root = object(view.context, "$.context", [
+    "execution",
     "capabilities",
     "permissions",
     "account",
@@ -7861,6 +7920,7 @@ export function decodeAppSnapshot(
   const tasks = taskPage === null ? [] : [taskPage.task];
   return {
     revision,
+    execution: decodeExecutionStatus(root.execution, "$.context.execution"),
     blockVersions,
     securityEpoch,
     historyEpoch,
@@ -9853,6 +9913,70 @@ export function decodeWithdrawInputResult(
     withdrawn: false,
     reason: enumValue(item.reason, "$.reason", withdrawInputReasons),
   };
+}
+
+/** `{ taskId, operationId, stopped, reason }` of `tasks.stopInput`. */
+export function decodeStopInputResult(
+  value: unknown,
+  expectedTaskId: string,
+  expectedOperationId: string,
+): StopInputResult {
+  const item = object(value, "$", [
+    "taskId",
+    "operationId",
+    "stopped",
+    "reason",
+  ]);
+  const identity = queuedInputIdentity(
+    item,
+    expectedTaskId,
+    expectedOperationId,
+  );
+  if (booleanValue(item.stopped, "$.stopped")) {
+    if (item.reason !== null) fail("$", "a stopped input has no reason");
+    return { ...identity, stopped: true, reason: null };
+  }
+  return {
+    ...identity,
+    stopped: false,
+    reason: enumValue(item.reason, "$.reason", stopInputReasons),
+  };
+}
+
+/** `{ taskId, operationId, deleted, reason }` of `tasks.deleteInput`. */
+export function decodeDeleteInputResult(
+  value: unknown,
+  expectedTaskId: string,
+  expectedOperationId: string,
+): DeleteInputResult {
+  const item = object(value, "$", [
+    "taskId",
+    "operationId",
+    "deleted",
+    "reason",
+  ]);
+  const identity = queuedInputIdentity(
+    item,
+    expectedTaskId,
+    expectedOperationId,
+  );
+  if (booleanValue(item.deleted, "$.deleted")) {
+    if (item.reason !== null) fail("$", "a deleted input has no reason");
+    return { ...identity, deleted: true, reason: null };
+  }
+  return {
+    ...identity,
+    deleted: false,
+    reason: enumValue(item.reason, "$.reason", deleteInputReasons),
+  };
+}
+
+/** `{ outcome }` of `execution.restart`. */
+export function decodeExecutionRestartResult(
+  value: unknown,
+): ExecutionRestartOutcome {
+  const item = object(value, "$", ["outcome"]);
+  return enumValue(item.outcome, "$.outcome", executionRestartOutcomes);
 }
 
 function queuedInputIdentity(

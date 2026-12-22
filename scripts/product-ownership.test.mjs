@@ -273,6 +273,10 @@ const TASK_EXPORTS = [
   "LifecycleEffects",
   "Protocol",
   "PermissionProfile",
+  // Why a Run's execution process went (#701): Control hands the cause the
+  // execution link reported to the Runs that process held; the Task keeps
+  // and publishes it.
+  "ExecutionLoss",
   "ApprovalMode",
   "approval_capacity",
   "ApprovalExecutor",

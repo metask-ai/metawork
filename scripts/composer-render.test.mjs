@@ -260,6 +260,7 @@ function renderCompletedSurface(
         id: "9",
         conversationCoverage,
         editAdmitted: false,
+        recovery: null,
         phase: pendingUi ? "waiting_ui" : "completed",
         execution: {
           generation: "1",
@@ -289,13 +290,10 @@ function renderCompletedSurface(
               cause: null,
               diagnosticDisposition: "absent",
               recordingIncomplete,
-              feedback: {
-                guidance: "none",
-                reason: null,
-                offerInputPreparation: false,
-              },
+              feedback: { guidance: "none", reason: null },
               environmentFault: null,
               modelError: null,
+              executionLoss: null,
             },
         usage: { input: "12", output: "5", cacheRead: "0", cacheCreation: "0" },
         tools: [
@@ -337,12 +335,10 @@ function renderCompletedSurface(
         task: withToolSummaries(task),
         runToolsCache: runToolsCacheFor(task),
         revision: "1",
-        composerHasDraft: false,
-        retryAvailable: true,
         responseDisabled: false,
         fileChangesEnabled: false,
         outputsEnabled,
-        onPrepareRetry() {},
+        onContinueRun() {},
         onPreviewFile() {},
         loadAttachmentThumbnail,
         onOpenSentAttachment,
@@ -692,7 +688,6 @@ test("Assistant reply is primary and completed does not add a redundant outcome"
 test("a completed response with a recording gap shows the Host warning once", () => {
   const markup = renderCompletedSurface("Release is ready", undefined, [], {
     recordingIncomplete: true,
-    feedback: { guidance: "none", reason: null, offerInputPreparation: false },
   });
   assert.match(markup, /Release is ready/);
   assert.equal(

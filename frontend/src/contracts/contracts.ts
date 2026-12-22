@@ -1070,7 +1070,6 @@ export const runGuidances = [
   "review_context",
   "revise_instruction",
   "wait",
-  "prepare_retry",
   "review_changes",
   "review_permissions",
   "review_image_input",
@@ -1083,11 +1082,39 @@ export const runProviderReasons = [
   "metask_insufficient_balance",
   "metask_account_suspended",
 ] as const;
+/** Why a Run ended and the one place that can fix it, if any. */
 export type RunFeedback = {
   guidance: (typeof runGuidances)[number];
   reason: (typeof runProviderReasons)[number] | null;
-  offerInputPreparation: boolean;
   retryUnsent?: true;
+};
+/** Why the execution process that took a Run's turn went (#701). */
+export const executionLosses = ["resource_exhaustion", "unexpected"] as const;
+export type ExecutionLoss = (typeof executionLosses)[number];
+/** Why a turn the Conversation lost cannot be continued (#701). */
+export const recoveryBlockers = [
+  "insertion_unknown",
+  "request_unavailable",
+  "record_unavailable",
+] as const;
+export type RecoveryBlocker = (typeof recoveryBlockers)[number];
+/**
+ * What may be done about a Run's ended turn now, decided by the Host on the
+ * whole Task: continue it, or the reason a lost turn cannot be continued.
+ */
+export type RunRecovery =
+  | { action: "continue"; blocker: null }
+  | { action: null; blocker: RecoveryBlocker };
+/** What starting the execution process meets now (#701). */
+export const executionAvailabilities = [
+  "available",
+  "held",
+  "deferred",
+  "paused",
+] as const;
+export type ExecutionStatus = {
+  availability: (typeof executionAvailabilities)[number];
+  restartAvailable: boolean;
 };
 export type RunModelError = {
   agentRunId: string;
@@ -1127,6 +1154,8 @@ export type RunTerminal = {
   modelError: RunModelError | null;
   environmentFault: RunEnvironmentFault | null;
   feedback: RunFeedback;
+  /** Recorded for this Run when its execution process was lost. */
+  executionLoss: ExecutionLoss | null;
 };
 export type RunOutput = {
   commentary: string[];
@@ -1273,6 +1302,8 @@ export type RunView = {
   conversationCoverage: ConversationCoverage;
   /** Whether this run's own message can still be edited and rerun from. */
   editAdmitted: boolean;
+  /** What may be done about this Run's ended turn now; null for nothing. */
+  recovery: RunRecovery | null;
   phase: RunPhase;
   permissionProfile: PermissionProfile;
   permissionInteraction: PermissionInteraction;
@@ -1615,6 +1646,7 @@ export const sendInputReasons = [
   "checkpoint_failed",
   "schedule_failed",
   "previous_run_ended",
+  "continue_unavailable",
 ] as const;
 export type SendInputReason = (typeof sendInputReasons)[number];
 /** What the user chose for a message sent while a Run is running. */
@@ -1657,6 +1689,23 @@ export type WithdrawInputResult = { taskId: string; operationId: string } & (
   | { withdrawn: true; reason: null }
   | { withdrawn: false; reason: (typeof withdrawInputReasons)[number] }
 );
+/** Why a queued message taken back to edit was not stopped (#701). */
+export const stopInputReasons = withdrawInputReasons;
+export type StopInputResult = { taskId: string; operationId: string } & (
+  | { stopped: true; reason: null }
+  | { stopped: false; reason: (typeof stopInputReasons)[number] }
+);
+export const deleteInputReasons = ["not_stopped", "task_unavailable"] as const;
+export type DeleteInputResult = { taskId: string; operationId: string } & (
+  | { deleted: true; reason: null }
+  | { deleted: false; reason: (typeof deleteInputReasons)[number] }
+);
+export const executionRestartOutcomes = [
+  "resumed",
+  "not_held",
+  "shutting_down",
+] as const;
+export type ExecutionRestartOutcome = (typeof executionRestartOutcomes)[number];
 export type InputSizeLimit = { measured: string; limit: string };
 export type SendInputResult = {
   operationId: string;
@@ -1960,6 +2009,7 @@ export const emptyViewVersions: ViewVersions = {
 export type AppSnapshot = {
   inbox: InboxView;
   revision: string;
+  execution: ExecutionStatus;
   blockVersions: ViewVersions;
   securityEpoch: string;
   historyEpoch: string;

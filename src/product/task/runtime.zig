@@ -600,6 +600,7 @@ pub const RunError = agent.Error || std.mem.Allocator.Error || error{
     TaskPersistenceOutcomeUnknown,
     ExecutorShuttingDown,
     QueueFull,
+    RunRecoveryUnavailable,
 };
 
 pub const EditError = error{
@@ -830,6 +831,8 @@ pub const PreparedRun = struct {
             task_execution.cancelPreparedRunOrPanic(self.job.sessionAccess(), self.run_id);
             self.job.destroy();
             task_state.excludeRunFromConversation(self.task, run_record);
+            // The executor did not take it: Core never had its input.
+            run_record.core_handoff.store(.not_handed, .release);
             _ = task_execution.commitRunTerminal(
                 self.effects.worker.projector,
                 run_record,
@@ -2174,12 +2177,30 @@ pub const Runtime = struct {
         return input_queue.invalidateSubmissionBoundary(task, submission);
     }
 
-    pub fn dropWaitingInputsExcept(self: *Runtime, task_id: u64, keep: usize, effects: ReleaseEffects) void {
-        return input_queue.dropWaitingInputsExcept(self, task_id, keep, effects);
+    pub const RecoveryReceipt = input_queue.RecoveryReceipt;
+
+    pub fn receiveRecovery(self: *Runtime, task_id: u64, operation_id: []const u8, source_run_id: u64, text: []const u8, facts: task_policy.RecoveryFacts, effects: OperationEffects) RunError!RecoveryReceipt {
+        return input_queue.receiveRecovery(self, task_id, operation_id, source_run_id, text, facts, effects);
     }
 
-    pub fn stopInputs(self: *Runtime, task_id: u64, return_to_draft: []const []const u8, effects: ReleaseEffects) bool {
-        return input_queue.stopInputs(self, task_id, return_to_draft, effects);
+    /// What a continue of `task_id` is decided on, read from the same
+    /// answer its projection publishes as `inputAcceptance` (#701), with the
+    /// authority Control answers the projection with: the command and the
+    /// card it came from see one set of facts.
+    pub fn recoveryFacts(self: *const Runtime, task_id: u64, effects: ProjectionEffects) task_policy.RecoveryFacts {
+        const task = self.findConst(task_id) orelse return .{ .accepts_input = false };
+        const external = effects.authority(projectionAuthorityQuery(task));
+        return .{ .accepts_input = self.inputAcceptanceReason(task, external, effects.max_pending_inputs_per_task) == null };
+    }
+
+    pub fn stopInputs(self: *Runtime, task_id: u64) bool {
+        return input_queue.stopInputs(self, task_id);
+    }
+
+    pub const DeleteOutcome = input_queue.DeleteOutcome;
+
+    pub fn deleteStoppedInput(self: *Runtime, task_id: u64, operation_id: []const u8, effects: ReleaseEffects) DeleteOutcome {
+        return input_queue.deleteStoppedInput(self, task_id, operation_id, effects);
     }
 
     pub const InsertOutcome = input_queue.InsertOutcome;
@@ -2192,6 +2213,12 @@ pub const Runtime = struct {
 
     pub fn withdrawInput(self: *Runtime, task_id: u64, operation_id: []const u8, effects: ReleaseEffects) WithdrawOutcome {
         return input_queue.withdrawInput(self, task_id, operation_id, effects);
+    }
+
+    pub const StopInputOutcome = input_queue.StopInputOutcome;
+
+    pub fn stopQueuedInput(self: *Runtime, task_id: u64, operation_id: []const u8) StopInputOutcome {
+        return input_queue.stopQueuedInput(self, task_id, operation_id);
     }
 
     pub fn inputFailureLevel(reason: SendInputReason, cause: ?anyerror) log.Level {
@@ -4945,10 +4972,23 @@ pub const Runtime = struct {
     ///
     /// The execution link calls this when it loses the process; a Runtime in
     /// the window's own process could not be gone while the window is up.
-    pub fn abandonSessionsInRouteRange(self: *Runtime, first: u64, end: u64) bool {
+    pub fn abandonSessionsInRouteRange(self: *Runtime, first: u64, end: u64, cause: task_state.ExecutionLoss) bool {
         var changed = false;
         for (self.tasks) |*entry| {
             const task = entry.* orelse continue;
+            // Every Run whose Session lived in the lost process keeps why
+            // it went, whichever arrives first: the loss, or the Run's own
+            // terminal. Only a Run that ends `session_close` shows it
+            // (`task_state.executionLoss`).
+            for (task.durable.runs) |*slot| {
+                const run = &(slot.* orelse continue);
+                const route = run.route_id orelse continue;
+                if (route < first or route >= end or run.execution_loss != null) continue;
+                if (task_state.productTerminalFacts(run)) |terminal| if (terminal.cause != .session_close) continue;
+                run.execution_loss = cause;
+                run.noteProjectionChange();
+                changed = true;
+            }
             const attached = task.runtime.attached() orelse continue;
             const route = task.runtime.routeId();
             if (route < first or route >= end) continue;
@@ -5535,6 +5575,7 @@ pub const Runtime = struct {
                 task_state.runProjectionFacts(run),
                 task_view.resendAdmitted(task, external.shutting_down),
                 task_view.editAdmitted(task, run, external.shutting_down),
+                .{ .accepts_input = self.inputAcceptanceReason(task, external, effects.max_pending_inputs_per_task) == null },
                 effects.now_ms,
                 if (external.workspace_identity_exact and !external.shutting_down) effects.output_path_validator else null,
                 if (external.workspace_identity_exact and !external.shutting_down) effects.file_open else null,
@@ -5882,6 +5923,15 @@ pub const Runtime = struct {
                 task.durable.runs,
                 task.runtime.active_run_id,
             ) orelse continue;
+            // The Agent began this Run: Core has its input. The fact goes out
+            // with this pass's required commit, the one that saves the Run
+            // running; a restart before it lands reads it as unknown and
+            // offers no continue (#701).
+            if (!run.core_handoff_saved and run.core_handoff.load(.acquire) == .handed) {
+                run.core_handoff_saved = true;
+                result.changed = true;
+                result.durable_changed = true;
+            }
             if (task_state.productTerminalFacts(run) != null) {
                 const terminal_changed = self.settleActiveRunTerminal(task);
                 result.changed = terminal_changed or result.changed;
@@ -7807,6 +7857,8 @@ pub fn deinitRun(
     for (run.tools) |*entry| if (entry.*) |*tool|
         deinitTool(self, effects, tool);
     self.allocator.free(run.tools);
+    for (run.unfinished_tools) |name| releaseProjectedSlice(self, effects, name);
+    self.allocator.free(run.unfinished_tools);
     for (run.file_changes) |*entry| if (entry.*) |*change|
         deinitFileChange(self, effects, change);
     if (run.file_changes.len != 0) self.allocator.free(run.file_changes);
@@ -8957,11 +9009,11 @@ test "a lost execution process gives up only the Sessions it held" {
         runtime.tasks[1] = null;
     }
 
-    try std.testing.expect(runtime.abandonSessionsInRouteRange(0, span));
+    try std.testing.expect(runtime.abandonSessionsInRouteRange(0, span, .unexpected));
     try std.testing.expectEqual(.session_poisoned, lost.runtime.attached().?.health);
     try std.testing.expectEqual(.available, kept.runtime.attached().?.health);
     // Already given up: nothing more changes.
-    try std.testing.expect(!runtime.abandonSessionsInRouteRange(0, span));
+    try std.testing.expect(!runtime.abandonSessionsInRouteRange(0, span, .unexpected));
 }
 
 test "pending model rebind never hides poisoned or closing attachment truth" {
@@ -9294,7 +9346,7 @@ test "Task receives ordered owned messages during maintenance and stop only canc
     try std.testing.expectEqualStrings("message A", task.input_submissions.items[0].input.text.value);
     try std.testing.expectEqual(@as(?u64, 1000), task.input_submissions.items[0].submission.received_at_unix_ms);
     try std.testing.expectEqual(InputAction{ .wait = .{ .index = 0, .reason = .session_recovering } }, runtime.inputAction(1));
-    try std.testing.expect(runtime.stopInputs(1, &.{}, effects.release));
+    try std.testing.expect(runtime.stopInputs(1));
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_input_bytes);
     _ = try runtime.receiveInput(1, "C", .{ .text = "after stop" }, effects);
     try std.testing.expectEqual(.cancelled, task.input_submissions.items[0].state);
@@ -9397,7 +9449,7 @@ test "Task message acceptance rejects real limits atomically without depending o
     try std.testing.expectError(error.TaskClosing, runtime.receiveInput(1, "archived", .{ .text = "third" }, effects));
     runtime.find(1).?.durable.archived = false;
     runtime.find(1).?.skill_preparation = .{ .generation = 7, .binding_epoch = 1 };
-    _ = runtime.stopInputs(1, &.{}, effects.release);
+    _ = runtime.stopInputs(1);
     try std.testing.expect(runtime.find(1).?.skill_preparation == null);
     _ = try runtime.receiveInput(1, "after-stop", .{ .text = "new intent" }, effects);
     try std.testing.expectEqual(@as(usize, 1), runtime.find(1).?.input_submissions.items.len);
@@ -10138,7 +10190,41 @@ test "A message the user takes back leaves the queue without a trace, unless it 
     try std.testing.expectEqual(Runtime.WithdrawOutcome.not_waiting, runtime.withdrawInput(1, "A", effects.release));
 }
 
-test "Stop hands back to the draft only the queued messages the Renderer names; the rest stop in the record" {
+test "a queued message taken back to edit stops in the record with its resend, and leaves only when deleted" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    const effects = projection.effects();
+    const task = runtime.find(1).?;
+    _ = try runtime.receiveInput(1, "A", .{ .text = "first" }, effects);
+    _ = try runtime.receiveInput(1, "B", .{ .text = "second" }, effects);
+    // Nothing is dropped on the way to the composer: the message stays as
+    // stopped, with its copy, until the Renderer has it and deletes it, or
+    // the user resends or deletes it from the conversation.
+    try std.testing.expectEqual(Runtime.StopInputOutcome.stopped, runtime.stopQueuedInput(1, "B"));
+    try std.testing.expectEqual(@as(usize, 2), task.input_submissions.items.len);
+    const stopped = &task.input_submissions.items[1];
+    try std.testing.expectEqual(.cancelled, stopped.state);
+    try std.testing.expect(stopped.retry_payload != null);
+    try std.testing.expect(runtime.retrySubmission(1, "B") != null);
+    // The one before it still waits; nothing was sent in its place.
+    try std.testing.expectEqual(.waiting, task.input_submissions.items[0].state);
+    try std.testing.expectEqual(Runtime.StopInputOutcome.not_waiting, runtime.stopQueuedInput(1, "B"));
+    try std.testing.expectEqual(Runtime.StopInputOutcome.task_unavailable, runtime.stopQueuedInput(2, "A"));
+    // The head that asked for a Session restore under way is starting.
+    task.input_submissions.items[0].preparation_attempted = true;
+    task.runtime.active_operation = .{ .restore = .{ .id = 8 } };
+    try std.testing.expectEqual(Runtime.StopInputOutcome.starting, runtime.stopQueuedInput(1, "A"));
+    task.runtime.active_operation = .none;
+    try std.testing.expectEqual(Runtime.DeleteOutcome.deleted, runtime.deleteStoppedInput(1, "B", effects.release));
+    try std.testing.expectEqual(@as(usize, 1), task.input_submissions.items.len);
+    try std.testing.expectEqual(@as(usize, 0), runtime.retry_input_bytes);
+}
+
+test "Stop keeps every queued message in the record as stopped, each with one resend, and delete removes one" {
     var runtime = try Runtime.init(std.testing.allocator, 1);
     defer runtime.deinitStorage();
     var task_fixture = testModelIntentTask();
@@ -10151,30 +10237,38 @@ test "Stop hands back to the draft only the queued messages the Renderer names; 
     _ = try runtime.receiveInput(1, "B", .{ .text = "second" }, effects);
     _ = try runtime.receiveInput(1, "edit", .{ .text = "edited" }, effects);
     task.input_submissions.items[2].rewind_to_position = 4;
-    // The Renderer read only A when the user pressed Stop; B arrived after.
-    // The edited message is no queue item, and an id the Task does not
-    // have names nothing.
-    try std.testing.expect(runtime.stopInputs(1, &.{ "A", "edit", "unknown" }, effects.release));
-    try std.testing.expectEqual(@as(usize, 2), task.input_submissions.items.len);
-    try std.testing.expectEqualStrings("B", task.input_submissions.items[0].submission.operationId());
-    try std.testing.expectEqual(.cancelled, task.input_submissions.items[0].state);
-    try std.testing.expectEqualStrings("edit", task.input_submissions.items[1].submission.operationId());
-    try std.testing.expectEqual(.cancelled, task.input_submissions.items[1].state);
-    // A named message already starting its Run stops in the record too.
-    _ = try runtime.receiveInput(1, "C", .{ .text = "third" }, effects);
-    task.input_submissions.items[2].preparation_attempted = true;
+    // One that asked for a Session restore still stops in the record.
+    task.input_submissions.items[1].preparation_attempted = true;
     task.runtime.active_operation = .{ .restore = .{ .id = 8 } };
-    try std.testing.expect(runtime.stopInputs(1, &.{"C"}, effects.release));
+    try std.testing.expect(runtime.stopInputs(1));
     task.runtime.active_operation = .none;
     try std.testing.expectEqual(@as(usize, 3), task.input_submissions.items.len);
-    try std.testing.expectEqual(.cancelled, task.input_submissions.items[2].state);
-    // A stop that names nothing keeps every message.
-    _ = try runtime.receiveInput(1, "D", .{ .text = "fourth" }, effects);
-    try std.testing.expect(runtime.stopInputs(1, &.{}, effects.release));
-    try std.testing.expectEqual(@as(usize, 4), task.input_submissions.items.len);
-    try std.testing.expectEqual(.cancelled, task.input_submissions.items[3].state);
-    try std.testing.expect(task.input_submissions.items[3].retry_payload == null);
+    for (task.input_submissions.items) |record| {
+        try std.testing.expectEqual(.cancelled, record.state);
+        try std.testing.expect(record.payload == null);
+        // Each keeps a copy for one explicit resend (#701 §3).
+        try std.testing.expect(record.retry_payload != null);
+        try std.testing.expect(!task_policy.inQueue(&record));
+    }
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_input_bytes);
+    try std.testing.expect(runtime.retry_input_bytes != 0);
+    // One window's requests reach the main thread in the order it sent
+    // them (docs/renderer-bridge-contract.md), so a message sent before
+    // the Stop was received before it and stopped above. One received
+    // after it was sent after it: a new intent, which waits.
+    _ = try runtime.receiveInput(1, "C", .{ .text = "third" }, effects);
+    try std.testing.expectEqual(.waiting, task.input_submissions.items[3].state);
+    // A stopped message resends like a failed one; a waiting one does not.
+    try std.testing.expect(runtime.retrySubmission(1, "A") != null);
+    try std.testing.expect(runtime.retrySubmission(1, "C") == null);
+    // Delete removes a stopped message outright, with its copy, and only it.
+    const kept_bytes = runtime.retry_input_bytes;
+    try std.testing.expectEqual(Runtime.DeleteOutcome.deleted, runtime.deleteStoppedInput(1, "B", effects.release));
+    try std.testing.expectEqual(@as(usize, 3), task.input_submissions.items.len);
+    try std.testing.expect(runtime.retry_input_bytes < kept_bytes);
+    try std.testing.expectEqual(Runtime.DeleteOutcome.not_stopped, runtime.deleteStoppedInput(1, "B", effects.release));
+    try std.testing.expectEqual(Runtime.DeleteOutcome.not_stopped, runtime.deleteStoppedInput(1, "C", effects.release));
+    try std.testing.expectEqual(Runtime.DeleteOutcome.task_unavailable, runtime.deleteStoppedInput(2, "A", effects.release));
 }
 
 test "A Run that ended badly keeps one resend for each message queued behind it" {
@@ -12276,6 +12370,255 @@ test "a person's create remembers its mode only once it is open, and its rollbac
         try std.testing.expectEqual(@as(usize, 0), runtime.taskCount());
         try std.testing.expectEqual(@as(usize, 0), projection.charged);
     }
+}
+
+/// Restores into an arena: what a restart reads back, with no owner to
+/// return anything to.
+const ArenaRestore = struct {
+    arena: std.mem.Allocator,
+    fn of(context: *anyopaque) *ArenaRestore {
+        return @ptrCast(@alignCast(context));
+    }
+    fn copy(context: *anyopaque, value: []const u8, max: usize) task_persistence.ProjectionError![]u8 {
+        if (value.len > max) return error.ProjectionCapacity;
+        return of(context).arena.dupe(u8, value);
+    }
+    fn alloc(context: *anyopaque, size: usize) task_persistence.ProjectionError![]u8 {
+        return of(context).arena.alloc(u8, size);
+    }
+    fn append(context: *anyopaque, target: *task_state.TrackedText, value: []const u8, max: usize) task_persistence.ProjectionError!void {
+        if (value.len > max -| target.list.items.len) return error.ProjectionCapacity;
+        try target.list.appendSlice(of(context).arena, value);
+    }
+    fn free(_: *anyopaque, _: []u8) void {}
+    fn freeText(_: *anyopaque, _: *task_state.TrackedText) void {}
+    fn reserve(_: *anyopaque, _: usize) error{ProjectionCapacity}!void {}
+    fn release(_: *anyopaque, _: usize) void {}
+    fn projection(self: *ArenaRestore) task_persistence.RestoreProjection {
+        return .{
+            .context = self,
+            .allocator = self.arena,
+            .limits = .{
+                .max_workspaces = 4,
+                .max_tasks = 4,
+                .max_runs_per_task = 4,
+                .max_compacts_per_task = 4,
+                .max_commentary_segments_per_run = 16,
+                .max_file_refs_per_tool = 4,
+                .max_ui_history_per_task = 4,
+                .max_workspace_bytes = 1024,
+                .max_task_title_bytes = 512,
+                .max_user_message_bytes = 4096,
+                .max_assistant_message_bytes = 4096,
+                .max_tool_field_bytes = 4096,
+                .max_file_ref_field_bytes = 1024,
+                .max_execution_model_bytes = 512,
+                .max_terminal_diagnostic_bytes = 512,
+            },
+            .copy_fn = copy,
+            .alloc_fn = alloc,
+            .append_text_fn = append,
+            .free_fn = free,
+            .free_text_fn = freeText,
+            .reserve_bytes_fn = reserve,
+            .release_bytes_fn = release,
+        };
+    }
+    /// Saves `task` and reads it back, as a restart does.
+    fn restart(self: *ArenaRestore, task: *task_state.Task) !task_state.Task {
+        const wire = try task_persistence.projectTask(self.arena, task, null);
+        return task_persistence.restoreTask(self.projection(), wire);
+    }
+};
+
+/// A turn that ended, published and drained.
+fn endedHistoryRun(id: u64, message: []const u8, outcome: task_state.RunOutcome, cause: ?task_state.RunCause, handoff: task_state.CoreHandoff) task_state.RunRecord {
+    var run = reviewHistoryTestRun(id, message);
+    run.coverage = .excluded;
+    run.event_stream_finalized = true;
+    run.core_handoff = .init(handoff);
+    run.core_handoff_saved = true;
+    run.terminal_payload = .{
+        .exclude_on_product_terminal = false,
+        .phase = switch (outcome) {
+            .cancelled => .cancelled,
+            .interrupted => .interrupted,
+            .stopped => .stopped,
+            .completed => .completed,
+            else => .failed,
+        },
+        .outcome = outcome,
+        .cause = cause,
+        .session_disposition_at_completion = .reusable,
+    };
+    run.terminal_publication.store(.published, .release);
+    run.terminal_observed = true;
+    return run;
+}
+
+fn historyTool(id: []const u8, name: []const u8, order: u64, state: task_state.ToolState) task_state.ToolView {
+    return .{ .route_digest = @splat(0), .id = @constCast(id), .order = order, .name = @constCast(name), .input = @constCast(""), .progress = @constCast(""), .content = @constCast(""), .state = state };
+}
+
+const open_recovery: task_policy.RecoveryFacts = .{ .accepts_input = true };
+
+test "whether Core had a turn's input is read back after each restart, and decides its continue the same way" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var restore: ArenaRestore = .{ .arena = arena.allocator() };
+    const note: task_policy.RecoveryDecision = .{ .@"continue" = .note };
+    const Case = struct { outcome: task_state.RunOutcome, cause: task_state.RunCause, handoff: task_state.CoreHandoff, expected: task_policy.RecoveryDecision };
+    for ([_]Case{
+        // Stopped before the Run began, a begin that failed, and a Run the
+        // executor did not take: in this process the excluded terminal said
+        // so; after a restart only the saved fact can.
+        .{ .outcome = .cancelled, .cause = .user_cancel, .handoff = .not_handed, .expected = .none },
+        .{ .outcome = .failed, .cause = .dependency_contract_failure, .handoff = .not_handed, .expected = .none },
+        .{ .outcome = .interrupted, .cause = .queue_capacity_failure, .handoff = .not_handed, .expected = .none },
+        // A turn Core had, lost with its process.
+        .{ .outcome = .interrupted, .cause = .session_close, .handoff = .handed, .expected = note },
+        // Not known: no continue.
+        .{ .outcome = .interrupted, .cause = .session_close, .handoff = .unknown, .expected = .none },
+    }) |case| {
+        var task = testModelIntentTask();
+        var runs = [_]?task_state.RunRecord{endedHistoryRun(1, "deploy it", case.outcome, case.cause, case.handoff)};
+        task.durable.runs = &runs;
+        try std.testing.expectEqual(case.expected, task_policy.recoveryDecision(&task, &runs[0].?, open_recovery));
+        var restored = try restore.restart(&task);
+        try std.testing.expectEqual(case.handoff, restored.durable.runs[0].?.core_handoff.load(.acquire));
+        try std.testing.expectEqual(case.expected, task_policy.recoveryDecision(&restored, &restored.durable.runs[0].?, open_recovery));
+        var again = try restore.restart(&restored);
+        try std.testing.expectEqual(case.expected, task_policy.recoveryDecision(&again, &again.durable.runs[0].?, open_recovery));
+    }
+    // Saved while it still ran, and the app went before its terminal: the
+    // fact is whatever the Run had then, never its phase. A Run the Agent
+    // had begun is continued whether it was running or being stopped; one
+    // not known to have begun is not, whether queued or saved running.
+    const Unfinished = struct { phase: task_state.ActiveRunPhase, handoff: task_state.CoreHandoff, expected: task_policy.RecoveryDecision };
+    for ([_]Unfinished{
+        .{ .phase = .stopping, .handoff = .handed, .expected = note },
+        .{ .phase = .running, .handoff = .handed, .expected = note },
+        .{ .phase = .waiting_ui, .handoff = .handed, .expected = note },
+        .{ .phase = .running, .handoff = .unknown, .expected = .none },
+        .{ .phase = .queued, .handoff = .unknown, .expected = .none },
+    }) |case| {
+        var task = testModelIntentTask();
+        var run = reviewHistoryTestRun(1, "deploy it");
+        run.active_phase = case.phase;
+        run.core_handoff = .init(case.handoff);
+        var runs = [_]?task_state.RunRecord{run};
+        task.durable.runs = &runs;
+        var restored = try restore.restart(&task);
+        const back = &restored.durable.runs[0].?;
+        try std.testing.expectEqual(task_state.RunOutcome.interrupted, task_state.productTerminalFacts(back).?.outcome);
+        try std.testing.expectEqual(case.expected, task_policy.recoveryDecision(&restored, back, open_recovery));
+    }
+    // A Run stopped before it began, saved before its events drained: its
+    // terminal said it never began, and that is what is saved.
+    {
+        var task = testModelIntentTask();
+        var run = endedHistoryRun(1, "deploy it", .cancelled, .user_cancel, .not_handed);
+        run.event_stream_finalized = false;
+        run.core_handoff_saved = false;
+        var runs = [_]?task_state.RunRecord{run};
+        task.durable.runs = &runs;
+        var restored = try restore.restart(&task);
+        try std.testing.expectEqual(task_state.CoreHandoff.not_handed, restored.durable.runs[0].?.core_handoff.load(.acquire));
+        try std.testing.expectEqual(task_policy.RecoveryDecision.none, task_policy.recoveryDecision(&restored, &restored.durable.runs[0].?, open_recovery));
+    }
+    // History from before the fact was kept says nothing: no continue,
+    // and no phase is read in its place.
+    var task = testModelIntentTask();
+    var runs = [_]?task_state.RunRecord{endedHistoryRun(1, "deploy it", .interrupted, .session_close, .handed)};
+    task.durable.runs = &runs;
+    var wire = try task_persistence.projectTask(restore.arena, &task, null);
+    const old = try restore.arena.dupe(task_persistence.RunWire, wire.runs);
+    old[0].core_received_input = null;
+    wire.runs = old;
+    var legacy = try task_persistence.restoreTask(restore.projection(), wire);
+    try std.testing.expectEqual(task_state.CoreHandoff.unknown, legacy.durable.runs[0].?.core_handoff.load(.acquire));
+    try std.testing.expectEqual(task_policy.RecoveryDecision.none, task_policy.recoveryDecision(&legacy, &legacy.durable.runs[0].?, open_recovery));
+    old[0].phase = "running";
+    old[0].outcome = null;
+    old[0].cause = null;
+    var legacy_running = try task_persistence.restoreTask(restore.projection(), wire);
+    try std.testing.expectEqual(task_policy.RecoveryDecision.none, task_policy.recoveryDecision(&legacy_running, &legacy_running.durable.runs[0].?, open_recovery));
+}
+
+test "the first pass that sees the Agent begin a Run saves that Core has its input" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    defer runtime.tasks[0] = null;
+    const task = runtime.find(1).?;
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(1, "deploy it")};
+    task.durable.runs = &runs;
+    defer task.durable.runs = &.{};
+    task.runtime.active_operation = .{ .run = 1 };
+    task.runtime.active_run_id = 1;
+    defer task.runtime.active_operation = .none;
+    const run = &runs[0].?;
+    var pending: usize = 0;
+    const drain: EventDrainStatus = .{
+        .context = &pending,
+        .pending_fn = struct {
+            fn count(context: *anyopaque, _: u64, _: ?u64) usize {
+                const value: *usize = @ptrCast(@alignCast(context));
+                return value.*;
+            }
+        }.count,
+    };
+    // Not begun yet: nothing to save for it.
+    try std.testing.expect(!runtime.syncOperationRecords(drain).durable_changed);
+    // The worker began it: the next pass makes that a required commit,
+    // with the Run now running, and only that pass.
+    run.core_handoff.store(.handed, .release);
+    run.agent_handoff.store(.running, .seq_cst);
+    try std.testing.expect(runtime.syncOperationRecords(drain).durable_changed);
+    try std.testing.expect(run.core_handoff_saved);
+    try std.testing.expect(!runtime.syncOperationRecords(drain).durable_changed);
+}
+
+test "the names of tools that never reported last through every later save, across lost turns" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var restore: ArenaRestore = .{ .arena = arena.allocator() };
+    var task = testModelIntentTask();
+    var tools = [_]?task_state.ToolView{ historyTool("read", "Read", 1, .completed), historyTool("bash", "Bash", 2, .running) };
+    var runs = [_]?task_state.RunRecord{endedHistoryRun(1, "deploy it", .interrupted, .session_close, .handed)};
+    runs[0].?.tools = &tools;
+    task.durable.runs = &runs;
+    var storage: [2048]u8 = undefined;
+    // The first restart drops the record of the tool that never reported
+    // and keeps its name; the second has only the name to keep, and does.
+    var first = try restore.restart(&task);
+    try std.testing.expectEqual(@as(usize, 1), first.durable.runs[0].?.tools.len);
+    var second = try restore.restart(&first);
+    var third = try restore.restart(&second);
+    for ([_]*task_state.Task{ &first, &second, &third }) |restored| {
+        const run = &restored.durable.runs[0].?;
+        try std.testing.expectEqual(@as(usize, 1), run.unfinished_tools.len);
+        try std.testing.expectEqualStrings("Bash", run.unfinished_tools[0]);
+        var note: task_policy.RecoveryNoteBuffer = .{ .bytes = &storage };
+        try task_policy.writeRecoveryNote(restored, run, &note);
+        try std.testing.expect(std.mem.indexOf(u8, note.written(), "- Tools that ran: Read \u{2014} completed; Bash \u{2014} result unknown\n") != null);
+    }
+    // Its continuation is lost too, with a tool of its own running: both
+    // turns' unknown tools are told, through two more restarts.
+    var later_tools = [_]?task_state.ToolView{historyTool("write", "Write", 1, .running)};
+    var chain = [_]?task_state.RunRecord{ third.durable.runs[0].?, endedHistoryRun(2, "Continue", .interrupted, .session_close, .handed) };
+    chain[1].?.tools = &later_tools;
+    chain[1].?.recovery_source_run_id = 1;
+    third.durable.runs = &chain;
+    var fourth = try restore.restart(&third);
+    var fifth = try restore.restart(&fourth);
+    const latest = &fifth.durable.runs[1].?;
+    try std.testing.expectEqual(task_policy.RecoveryDecision{ .@"continue" = .note }, task_policy.recoveryDecision(&fifth, latest, open_recovery));
+    var note: task_policy.RecoveryNoteBuffer = .{ .bytes = &storage };
+    try task_policy.writeRecoveryNote(&fifth, latest, &note);
+    try std.testing.expect(std.mem.indexOf(u8, note.written(), "- The user's request: deploy it\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, note.written(), "- Tools that ran: Read \u{2014} completed; Bash \u{2014} result unknown; Write \u{2014} result unknown\n") != null);
 }
 
 test {

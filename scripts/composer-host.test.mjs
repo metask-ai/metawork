@@ -12,9 +12,10 @@ import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 // The Composer's commands as the whole App runs them (features/composer):
 // the shown Task's model choice and the refresh of the Composer's Skill
 // catalog, with the feedback each shows and the committed view each reads,
-// and a Run's input copied back into the draft. The AppConnection never
-// talks to a Host: the test raises its callbacks, so a snapshot, a new
-// generation and each wait for a committed view happen where the test says.
+// and the continuation of an ended turn, which leaves the draft alone. The
+// AppConnection never talks to a Host: the test raises its callbacks, so a
+// snapshot, a new generation and each wait for a committed view happen where
+// the test says.
 // The commands are answered at the client's native bridge, by command name,
 // the same however the client sends them.
 
@@ -124,6 +125,7 @@ const command = {
   refreshWorkspaceCatalog: "metawork.workspaces.refreshSkillCatalog",
   archive: "metawork.tasks.archive",
   stop: "metawork.tasks.stop",
+  recover: "metawork.tasks.recover",
 };
 
 function deferred() {
@@ -163,13 +165,10 @@ function finishedRun(overrides = {}) {
       cause: null,
       diagnosticDisposition: "absent",
       recordingIncomplete: false,
-      feedback: {
-        guidance: "none",
-        reason: null,
-        offerInputPreparation: false,
-      },
+      feedback: { guidance: "none", reason: null },
       environmentFault: null,
       modelError: null,
+      executionLoss: null,
     },
     ...overrides,
   });
@@ -466,36 +465,58 @@ test("the Composer's Skill catalog refresh goes once at a time; a refusal says w
   assert.equal(app.refreshes.length, before + 2);
 });
 
-/** Task 3 with a failed last Run that offers its input for a retry. */
+/** Task 3 with a failed last Run the Host offers to continue. */
 function failedRun(task) {
   task.runs = [
     finishedRun({
       phase: "failed",
       input: { kind: "text", text: "Try this again", redacted: false },
-      terminal: {
-        ...finishedRun().terminal,
-        outcome: "failed",
-        feedback: {
-          guidance: "prepare_retry",
-          reason: null,
-          offerInputPreparation: true,
-        },
-      },
+      terminal: { ...finishedRun().terminal, outcome: "failed" },
+      recovery: { action: "continue", blocker: null },
     }),
   ];
 }
 
-test("a failed Run's input goes back into an empty draft; a draft with content stays as it is", async (ctx) => {
+test("Continue sends an ended turn's continuation by its Run and leaves the draft as it is", async (ctx) => {
   const app = await renderApp(ctx, { setup: failedRun });
-  fireEvent.click(
-    await screen.findByRole("button", { name: t("run.prepare_retry") }),
-  );
-  await waitFor(() => assert.equal(composerInput().value, "Try this again"));
   fireEvent.change(composerInput(), { target: { value: "My own words" } });
-  fireEvent.click(
-    await screen.findByRole("button", { name: t("run.review_draft") }),
+  const resume = () => screen.getByRole("button", { name: t("run.continue") });
+  await until(() => !resume().disabled, "Continue can be pressed");
+  fireEvent.click(resume());
+  await app.sent(command.recover);
+  const [[, { operationId, ...payload }]] = app.named(command.recover);
+  assert.ok(operationId);
+  // The Host holds the turn's request: only the turn and the message the
+  // user sees go with it.
+  assert.deepEqual(payload, {
+    taskId: "3",
+    sourceRunId: app.task.runs[0].id,
+    action: "continue",
+    text: t("run.continue_message"),
+  });
+  await app.answer(command.recover, {
+    taskId: "3",
+    operationId,
+    outcome: "accepted",
+    reason: null,
+  });
+  await app.viewsRead();
+  assert.equal(composerInput().value, "My own words");
+  // A continuation the Host no longer offers says why.
+  await until(() => !resume().disabled, "Continue can be pressed again");
+  fireEvent.click(resume());
+  await app.sent(command.recover, 2);
+  await app.answer(command.recover, {
+    taskId: "3",
+    operationId: app.named(command.recover)[1][1].operationId,
+    outcome: "rejected",
+    reason: "continue_unavailable",
+  });
+  await app.viewsRead();
+  assert.ok(
+    notices(t("mutation.reason.continue_unavailable")) > 0,
+    "the refusal is told",
   );
-  await settled();
   assert.equal(composerInput().value, "My own words");
   assert.equal(app.named(command.selectModel).length, 0);
 });

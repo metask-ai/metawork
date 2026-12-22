@@ -747,6 +747,25 @@ const admittedSnapshotBudgetBytes = control_limits.admittedSnapshotBudgetBytes;
 
 pub const Protocol = product_task.Protocol;
 pub const PermissionProfile = product_task.PermissionProfile;
+pub const ExecutionLoss = product_task.ExecutionLoss;
+
+/// What an ask for the execution process meets now (#701 P3), as
+/// Application's supervision answers it: `available` starts one when none
+/// runs; `held`, `deferred` and `paused` are answered at once as a lost
+/// process would be.
+pub const ExecutionAvailability = enum { available, held, deferred, paused };
+pub const ExecutionStatus = struct {
+    availability: ExecutionAvailability,
+    /// Whether `restartExecution` would let an ask start a process that it
+    /// would not start now.
+    restart_available: bool,
+};
+pub const ExecutionRestart = enum { resumed, not_held, shutting_down };
+pub const ExecutionStatusPort = struct {
+    context: *anyopaque,
+    status_fn: *const fn (*anyopaque) ExecutionStatus,
+    restart_fn: *const fn (*anyopaque) ExecutionRestart,
+};
 pub const ApprovalMode = product_task.ApprovalMode;
 pub const PermissionInteraction = product_task.PermissionInteraction;
 // Flipped only when every admitted profile is complete across manual and
@@ -1929,6 +1948,9 @@ pub const Runtime = struct {
     task_persistence: TaskPersistence,
     /// Set by Application once its drafts store runs.
     drafts_port: ?DraftsPort = null,
+    /// Set by Application when an execution link supervises the process
+    /// Runs execute in; null means nothing holds starts back (#701 P3).
+    execution_status: ?ExecutionStatusPort = null,
     /// When Task history is written, and what follows an unknown outcome.
     history_writer: history_writer.Writer = .{},
     task_driver: task_driver.Driver = .{},
@@ -4191,6 +4213,29 @@ pub const Runtime = struct {
         self.drafts_port = port;
     }
 
+    pub fn setExecutionStatusPort(self: *Runtime, port: ?ExecutionStatusPort) void {
+        self.execution_status = port;
+    }
+
+    /// What starting the execution process meets now: whether starts are held
+    /// back, and whether a restart would let one start.
+    pub fn executionStatus(self: *const Runtime) ExecutionStatus {
+        const port = self.execution_status orelse return .{ .availability = .available, .restart_available = false };
+        return port.status_fn(port.context);
+    }
+
+    /// The user asked for the execution process to be started again: every
+    /// count that holds a start back starts over. Starts nothing itself and
+    /// continues no Task: the next ask starts the process.
+    // guard: reentry-root
+    pub fn restartExecution(self: *Runtime) ExecutionRestart {
+        if (self.shutting_down) return .shutting_down;
+        const port = self.execution_status orelse return .not_held;
+        const outcome = port.restart_fn(port.context);
+        self.bumpRevision();
+        return outcome;
+    }
+
     fn checkHandoffAccount(self: *Runtime, binding: u64, account: []const u8) Error!void {
         if (!self.inbox.handoffAccount(binding, account)) return error.HandoffConflict;
     }
@@ -4742,9 +4787,25 @@ pub const Runtime = struct {
         return outcome;
     }
 
+    pub const StopInputOutcome = task_runtime.Runtime.StopInputOutcome;
+
+    /// The user takes a queued message back to edit it: it stays in the
+    /// record as stopped, with its one resend, until the Renderer has put it
+    /// in an empty composer and deleted it (#701 §3).
+    // guard: reentry-root
+    pub fn stopTaskInput(self: *Runtime, task_id: u64, operation_id: []const u8) StopInputOutcome {
+        _ = self.syncLifecycleFacts();
+        const outcome = self.task_runtime.stopQueuedInput(task_id, operation_id);
+        if (outcome != .stopped) return outcome;
+        self.reapTaskInputResources();
+        self.history_writer.commitProjection();
+        self.bumpRevision();
+        return outcome;
+    }
+
     pub const WithdrawOutcome = task_runtime.Runtime.WithdrawOutcome;
 
-    /// The user takes a queued message back, to edit or delete it.
+    /// The user deletes a queued message.
     // guard: reentry-root
     pub fn withdrawTaskInput(self: *Runtime, task_id: u64, operation_id: []const u8) WithdrawOutcome {
         _ = self.syncLifecycleFacts();
@@ -4967,6 +5028,66 @@ pub const Runtime = struct {
         return effects;
     }
 
+    pub const DeleteOutcome = task_runtime.Runtime.DeleteOutcome;
+
+    /// The user deletes a message they stopped before it started (#701 §3).
+    // guard: reentry-root
+    pub fn deleteTaskInput(self: *Runtime, task_id: u64, operation_id: []const u8) DeleteOutcome {
+        _ = self.syncLifecycleFacts();
+        const outcome = self.task_runtime.deleteStoppedInput(task_id, operation_id, self.taskRuntimeReleaseEffects());
+        if (outcome != .deleted) return outcome;
+        self.reapTaskInputResources();
+        self.history_writer.commitProjection();
+        self.bumpRevision();
+        return outcome;
+    }
+
+    /// The user asked to continue an ended turn (#701). Answers as a sent
+    /// message does; a repeated command for the same turn answers with the
+    /// continuation it already started, whatever its own operation id.
+    // guard: reentry-root
+    pub fn recoverTaskRun(self: *Runtime, task_id: u64, source_run_id: u64, operation_id: []const u8, text: []const u8) Error!SendInputResult {
+        errdefer |err| self.task_runtime.noteInputRejected(task_id, .recover, err);
+        if (self.containsKnownCredential(operation_id) or operation_id.len == 0 or operation_id.len > 64) return error.InvalidInput;
+        const mcp_refresh_needed = self.syncLifecycleFacts();
+        defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
+        self.reapTaskInputResources();
+        var result: SendInputResult = .{ .task_id = task_id, .operation_id_len = @intCast(operation_id.len) };
+        @memcpy(result.operation_id[0..operation_id.len], operation_id);
+        const receipt = self.receiveRecovery(task_id, operation_id, source_run_id, text, &result.size_limit) catch |err| {
+            self.task_runtime.rejectInput(task_id, .recover, &result, err);
+            return result;
+        };
+        switch (receipt) {
+            .existing => |submission| {
+                result.operation_id = submission.operation_id;
+                result.operation_id_len = submission.operation_id_len;
+                result.outcome = .accepted;
+                return result;
+            },
+            .accepted => {},
+        }
+        result.outcome = .accepted;
+        self.advanceTaskInputs();
+        self.history_writer.commitProjection();
+        self.bumpRevision();
+        return result;
+    }
+
+    fn receiveRecovery(self: *Runtime, task_id: u64, operation_id: []const u8, source_run_id: u64, text: []const u8, rejected_size: ?*@FieldType(SendInputResult, "size_limit")) Error!task_runtime.Runtime.RecoveryReceipt {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        const workspace_id = self.task_runtime.taskWorkspaceId(task_id) orelse return error.UnknownTask;
+        const workspace_epoch = self.task_runtime.taskWorkspaceEpoch(task_id).?;
+        _ = try self.workspace.taskRunAuthority(workspace_id, workspace_epoch);
+        var effects = self.inputOperationEffects(task_id);
+        effects.limits.rejected_size = rejected_size;
+        effects.input_catalog = try self.workspaceCatalog(workspace_id);
+        // The facts the Task's card was offered on, read again now.
+        const view_text = self.liveViewText();
+        const facts = self.task_runtime.recoveryFacts(task_id, self.taskRuntimeProjectionEffects(&view_text));
+        return self.task_runtime.receiveRecovery(task_id, operation_id, source_run_id, text, facts, effects);
+    }
+
     pub fn discardTaskInputRetry(self: *Runtime, task_id: u64, original: []const u8) bool {
         if (!self.task_runtime.discardRetrySubmission(task_id, original, self.taskRuntimeReleaseEffects())) return false;
         self.bumpRevision();
@@ -5011,16 +5132,14 @@ pub const Runtime = struct {
         if (original) |id| self.task_runtime.finishRetrySubmission(task_id, id, submission);
     }
 
-    /// `return_to_draft` names, by operation id, the queued messages the
-    /// Renderer takes back into its draft; every other one stays in the
-    /// record as stopped. Only the Renderer, which holds the draft, can name
-    /// any: a stop the Host starts passes none.
+    /// Every queued message stays in the record as stopped, each with its one
+    /// resend; none goes back to a draft (#701 §3).
     // guard: reentry-root
-    pub fn stopTask(self: *Runtime, task_id: u64, return_to_draft: []const []const u8) Error!void {
+    pub fn stopTask(self: *Runtime, task_id: u64) Error!void {
         _ = self.syncLifecycleFacts();
         try self.task_runtime.checkStopInputs(task_id);
         defer self.reconcileMcpInstallation(null);
-        _ = self.task_runtime.stopInputs(task_id, return_to_draft, self.taskRuntimeReleaseEffects());
+        _ = self.task_runtime.stopInputs(task_id);
         try self.task_runtime.stopOperation(task_id, self.taskRuntimeOperationEffects());
         self.reapTaskInputResources();
         self.history_writer.commitProjection();
@@ -6975,6 +7094,8 @@ pub const Runtime = struct {
             mcp_runtime.Capabilities{ .management = false, .host = .{} };
         writer.writeByte('{') catch return error.SnapshotTooLarge;
         if (include_revision) writer.print("\"revision\":\"{d}\",", .{self.revision}) catch return error.SnapshotTooLarge;
+        const execution = self.executionStatus();
+        writer.print("\"execution\":{{\"availability\":\"{s}\",\"restartAvailable\":{}}},", .{ @tagName(execution.availability), execution.restart_available }) catch return error.SnapshotTooLarge;
         writer.print("\"capabilities\":{{\"taskHistoryPersistence\":{},\"taskHistoryPersistenceHealth\":\"{s}\",\"taskHistoryRecoveryAvailable\":{},\"retainedTaskHistoryCount\":\"{d}\",\"conversationRecovery\":true,\"executionRebind\":true,\"structuredPlan\":false,\"typedOutputs\":true,\"typedFileChanges\":true,\"persistentWorkspacePermissions\":false,\"permissionProfiles\":{},\"automaticWorkspaces\":{},\"scheduledTasks\":{},\"scheduledTaskPersistence\":{},\"scheduledTaskPersistenceHealth\":\"{s}\",\"scheduledTaskRecoveryAvailable\":{},\"backgroundScheduleWake\":{},\"localSkillManagement\":{},\"skillManagementHealth\":\"{s}\",\"composerSkillVersion\":\"{d}\",\"managementSkillVersion\":\"{d}\",\"customProviderManagement\":{},\"customProviderSecretCapture\":{},\"customModelTest\":{},\"mcpManagement\":{},\"mcpConnectionApproval\":{},\"mcpSecretCapture\":{},\"mcpSecretMaxBytes\":{d},\"mcpOAuth\":{},\"attachments\":{{\"enabled\":{},\"imageFormats\":{s},\"maxFiles\":\"{d}\",\"maxFileBytes\":\"{d}\",\"maxStagedBytes\":\"{d}\"}}}},\"permissions\":{{\"availableProfiles\":", .{
             task_persistence_ready,
             @tagName(self.history_writer.health),
@@ -7240,11 +7361,18 @@ pub const Runtime = struct {
     }
 
     /// The Sessions with route ids in `[first, end)` lived in an execution
-    /// process that is gone. Gives them up through the ordinary close, so
-    /// their Tasks restore on the next message. See
+    /// process that is gone, for `cause`. Gives them up through the ordinary
+    /// close, so their Tasks restore on the next message, and every Run they
+    /// carried keeps why its process went. See
     /// `task_runtime.abandonSessionsInRouteRange`.
-    pub fn abandonSessionsInRouteRange(self: *Runtime, first: u64, end: u64) void {
-        if (self.task_runtime.abandonSessionsInRouteRange(first, end)) self.syncLifecycle();
+    pub fn abandonSessionsInRouteRange(self: *Runtime, first: u64, end: u64, cause: ExecutionLoss) void {
+        if (self.task_runtime.abandonSessionsInRouteRange(first, end, cause)) {
+            self.syncLifecycle();
+            self.history_writer.commitProjection();
+        }
+        // A loss can change what starting the process meets even when it
+        // took no Session.
+        self.bumpRevision();
     }
 
     /// The execution process whose Runtime held the MCP catalog is gone, so
@@ -19486,7 +19614,7 @@ test "model error projection matches the shared Renderer fixture after Host cred
     const feedback = actual.value.object.get("tasks").?.array.items[0].object.get("runs").?.array.items[0].object.get("terminal").?.object.get("feedback").?.object;
     try std.testing.expectEqualStrings("account_settings", feedback.get("guidance").?.string);
     try std.testing.expect(feedback.get("reason").? == .null);
-    try std.testing.expect(feedback.get("offerInputPreparation").?.bool);
+    try std.testing.expectEqual(@as(usize, 2), feedback.count());
 }
 
 test "Metask balance failure projects the first-party reason to the shared Renderer fixture in body and manifest" {
@@ -19533,10 +19661,10 @@ test "Metask balance failure projects the first-party reason to the shared Rende
             try std.testing.expectEqual(expected_detail.get(field).?.bool, detail.get(field).?.bool);
         try std.testing.expectEqual(expected_detail.get("httpStatus").?.integer, detail.get("httpStatus").?.integer);
         const feedback = terminal.get("feedback").?.object;
-        try std.testing.expectEqual(@as(usize, 3), feedback.count());
+        try std.testing.expectEqual(@as(usize, 2), feedback.count());
         inline for (.{ "guidance", "reason" }) |field|
             try std.testing.expectEqualStrings(expected_feedback.get(field).?.string, feedback.get(field).?.string);
-        try std.testing.expectEqual(expected_feedback.get("offerInputPreparation").?.bool, feedback.get("offerInputPreparation").?.bool);
+        try std.testing.expect(terminal.get("executionLoss").? == .null);
     }
 }
 
@@ -23770,7 +23898,7 @@ test "projection gap preserves completion, continuation and completion-seen pers
 }
 
 test "event capacity causes serialize to the shared Renderer fixture" {
-    const cases = try std.json.parseFromSlice([]const struct { outcome: []const u8, cause: []const u8, diagnosticDisposition: []const u8, modelError: ?std.json.Value, environmentFault: ?std.json.Value, recordingIncomplete: bool, feedback: struct { guidance: []const u8, reason: ?[]const u8, offerInputPreparation: bool } }, std.testing.allocator, @embedFile("event_failure.fixture"), .{});
+    const cases = try std.json.parseFromSlice([]const struct { outcome: []const u8, cause: []const u8, diagnosticDisposition: []const u8, modelError: ?std.json.Value, environmentFault: ?std.json.Value, recordingIncomplete: bool, feedback: struct { guidance: []const u8, reason: ?[]const u8 }, executionLoss: ?[]const u8 }, std.testing.allocator, @embedFile("event_failure.fixture"), .{});
     defer cases.deinit();
     for (cases.value) |expected| {
         var control = try testRuntime();
@@ -23792,7 +23920,6 @@ test "event capacity causes serialize to the shared Renderer fixture" {
         const feedback = terminal.get("feedback").?.object;
         try std.testing.expectEqualStrings(expected.feedback.guidance, feedback.get("guidance").?.string);
         try std.testing.expect(expected.feedback.reason == null and feedback.get("reason").? == .null);
-        try std.testing.expectEqual(expected.feedback.offerInputPreparation, feedback.get("offerInputPreparation").?.bool);
     }
 }
 
@@ -23801,7 +23928,7 @@ test "a Run the environment-fault breaker ended shows the fault and where to loo
     for ([_]Case{
         .{ .tool = "mcp__metateam__0123456789abcdef", .code = "instance_unavailable", .kind = "connector", .namespace = "metateam", .guidance = "review_connector" },
         .{ .tool = "Bash", .code = "working_dir_unavailable", .kind = "working_directory", .namespace = null, .guidance = "review_workspace" },
-        .{ .tool = "Bash", .code = "spawn_failed", .kind = "command_start", .namespace = null, .guidance = "prepare_retry" },
+        .{ .tool = "Bash", .code = "spawn_failed", .kind = "command_start", .namespace = null, .guidance = "none" },
     }) |case| {
         var control = try testRuntime();
         defer control.deinit();
@@ -23908,24 +24035,23 @@ test "Product view shares Run feedback and navigation with the index, manifest a
         cause: ?RunCause,
         guidance: []const u8,
         signal: ?[]const u8 = null,
-        offer: bool,
     }{
-        .{ .outcome = .stopped, .cause = .tool_failure, .guidance = "review_changes", .offer = true },
-        .{ .outcome = .stopped, .cause = .resource_limit, .guidance = "none", .offer = false },
-        .{ .outcome = .stopped, .cause = .checkpoint_item_too_large, .guidance = "revise_instruction", .offer = false },
-        .{ .outcome = .stopped, .cause = .max_turns, .guidance = "none", .offer = false },
-        .{ .outcome = .stopped, .cause = .conversation_too_large, .guidance = "compact_conversation", .offer = false },
-        .{ .outcome = .failed, .cause = .conversation_too_large, .guidance = "compact_conversation", .signal = "failed", .offer = false },
-        .{ .outcome = .failed, .cause = .admission_budget_unknown, .guidance = "compact_conversation", .signal = "failed", .offer = false },
-        .{ .outcome = .stopped, .cause = .permission_required, .guidance = "review_permissions", .offer = false },
-        .{ .outcome = .cancelled, .cause = .timeout, .guidance = "prepare_retry", .offer = true },
-        .{ .outcome = .cancelled, .cause = .user_cancel, .guidance = "none", .offer = false },
-        .{ .outcome = .interrupted, .cause = .app_shutdown, .guidance = "prepare_retry", .signal = "interrupted", .offer = true },
-        .{ .outcome = .failed, .cause = .provider_failure, .guidance = "prepare_retry", .signal = "failed", .offer = true },
-        .{ .outcome = .failed, .cause = .image_input_unsupported, .guidance = "review_image_input", .signal = "failed", .offer = true },
-        // A breaker record without its fault still asks for a retry.
-        .{ .outcome = .failed, .cause = .environment_unavailable, .guidance = "prepare_retry", .signal = "failed", .offer = true },
-        .{ .outcome = .completed, .cause = null, .guidance = "none", .offer = false },
+        .{ .outcome = .stopped, .cause = .tool_failure, .guidance = "review_changes" },
+        .{ .outcome = .stopped, .cause = .resource_limit, .guidance = "none" },
+        .{ .outcome = .stopped, .cause = .checkpoint_item_too_large, .guidance = "revise_instruction" },
+        .{ .outcome = .stopped, .cause = .max_turns, .guidance = "none" },
+        .{ .outcome = .stopped, .cause = .conversation_too_large, .guidance = "compact_conversation" },
+        .{ .outcome = .failed, .cause = .conversation_too_large, .guidance = "compact_conversation", .signal = "failed" },
+        .{ .outcome = .failed, .cause = .admission_budget_unknown, .guidance = "compact_conversation", .signal = "failed" },
+        .{ .outcome = .stopped, .cause = .permission_required, .guidance = "review_permissions" },
+        .{ .outcome = .cancelled, .cause = .timeout, .guidance = "none" },
+        .{ .outcome = .cancelled, .cause = .user_cancel, .guidance = "none" },
+        .{ .outcome = .interrupted, .cause = .app_shutdown, .guidance = "none", .signal = "interrupted" },
+        .{ .outcome = .failed, .cause = .provider_failure, .guidance = "none", .signal = "failed" },
+        .{ .outcome = .failed, .cause = .image_input_unsupported, .guidance = "review_image_input", .signal = "failed" },
+        // A breaker record without its fault names no place to look.
+        .{ .outcome = .failed, .cause = .environment_unavailable, .guidance = "none", .signal = "failed" },
+        .{ .outcome = .completed, .cause = null, .guidance = "none" },
     };
     for (cases) |case| {
         var control = try testRuntime();
@@ -23959,8 +24085,13 @@ test "Product view shares Run feedback and navigation with the index, manifest a
             const feedback = entry.object.get("terminal").?.object.get("feedback").?.object;
             try std.testing.expectEqualStrings(case.guidance, feedback.get("guidance").?.string);
             try std.testing.expect(feedback.get("reason").? == .null);
-            try std.testing.expectEqual(case.offer, feedback.get("offerInputPreparation").?.bool);
+            try std.testing.expectEqual(@as(usize, 2), feedback.count());
+            try std.testing.expect(entry.object.get("terminal").?.object.get("executionLoss").? == .null);
         }
+        // What may be done about the turn is beside the Run, never in its
+        // terminal, which the manifest shares.
+        try std.testing.expect(body.get("runs").?.array.items[0].object.get("recovery") != null);
+        try std.testing.expect(page.get("runManifest").?.array.items[0].object.get("recovery") == null);
         const workspace = root.get("workspaces").?.array.items[0].object.get("signals").?.object;
         try std.testing.expectEqual(@as(i64, @intFromBool(case.signal != null)), workspace.get("failedOrInterrupted").?.integer);
         if (case.cause == .tool_failure) {
@@ -23976,7 +24107,6 @@ test "Product view shares Run feedback and navigation with the index, manifest a
             for ([_]std.json.Value{ redacted_run.get("terminal").?, redacted_page.get("runManifest").?.array.items[0].object.get("terminal").? }) |terminal| {
                 const feedback = terminal.object.get("feedback").?.object;
                 try std.testing.expectEqualStrings("review_changes", feedback.get("guidance").?.string);
-                try std.testing.expect(!feedback.get("offerInputPreparation").?.bool);
             }
         }
         if (case.outcome == .completed) {
@@ -24039,7 +24169,7 @@ test "event drain barrier atomically publishes terminal product state" {
     var terminal_storage: [96 * 1024]u8 = undefined;
     const terminal = try control.writeAggregateFixture(&terminal_storage);
     try std.testing.expect(std.mem.indexOf(u8, terminal, "\"phase\":\"failed\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, terminal, "\"terminal\":{\"outcome\":\"failed\",\"cause\":\"timeout\",\"diagnosticDisposition\":\"absent\",\"modelError\":null,\"environmentFault\":null,\"recordingIncomplete\":false,\"feedback\":{\"guidance\":\"none\",\"reason\":null,\"offerInputPreparation\":true}}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, terminal, "\"terminal\":{\"outcome\":\"failed\",\"cause\":\"timeout\",\"diagnosticDisposition\":\"absent\",\"modelError\":null,\"environmentFault\":null,\"recordingIncomplete\":false,\"feedback\":{\"guidance\":\"none\",\"reason\":null},\"executionLoss\":null}") != null);
     try std.testing.expect(std.mem.indexOf(u8, terminal, "\"continuationAvailable\":false") != null);
     try std.testing.expect(std.mem.indexOf(u8, terminal, "final assistant suffix") != null);
 }

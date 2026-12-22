@@ -9,6 +9,9 @@ import {
   decodeRunToolsFixture,
 } from "./test-support/decode-product-state-fixture.mjs";
 import {
+  decodeDeleteInputResult,
+  decodeStopInputResult,
+  decodeExecutionRestartResult,
   decodeInsertInputResult,
   decodeSendInputResult,
   decodeWithdrawInputResult,
@@ -806,10 +809,24 @@ function terminal(outcome, cause = null, diagnosticDisposition = "absent") {
     cause,
     diagnosticDisposition,
     recordingIncomplete: false,
-    feedback: { guidance: "none", reason: null, offerInputPreparation: false },
+    feedback: { guidance: "none", reason: null },
     environmentFault: null,
     modelError: null,
+    executionLoss: null,
   };
+}
+
+// The fixture's Task with its one Run ended in `phase` with `ended`.
+function endedFixture(phase, ended) {
+  const value = clone(fixture);
+  const task = value.tasks[0];
+  Object.assign(task, {
+    activeOperation: null,
+    currentRunId: "0",
+    currentRunPhase: null,
+  });
+  Object.assign(task.runs[0], { phase, activity: null, terminal: ended });
+  return value;
 }
 
 test("collapsed process groups require bounded tool counts, the first target and sampled thinking duration", () => {
@@ -877,11 +894,7 @@ test("Run feedback cannot disagree between a visible Run and its manifest", () =
     activity: null,
     terminal: {
       ...terminal("stopped", "tool_failure"),
-      feedback: {
-        guidance: "review_changes",
-        reason: null,
-        offerInputPreparation: true,
-      },
+      feedback: { guidance: "review_changes", reason: null },
     },
   });
   const view = productViewFixture(value);
@@ -889,11 +902,7 @@ test("Run feedback cannot disagree between a visible Run and its manifest", () =
   const manifestRun = view.taskPage.runManifest[0];
   manifestRun.terminal = {
     ...manifestRun.terminal,
-    feedback: {
-      guidance: "review_changes",
-      reason: null,
-      offerInputPreparation: false,
-    },
+    feedback: { guidance: "wait", reason: null },
   };
   assert.throws(() => decodeScopedSnapshot(view), /manifest/);
 });
@@ -917,11 +926,7 @@ test("model error details accept the Host fixture and reject malformed or author
     ...terminal("failed", "provider_failure"),
     environmentFault: null,
     modelError: detail,
-    feedback: {
-      guidance: "account_settings",
-      reason: null,
-      offerInputPreparation: true,
-    },
+    feedback: { guidance: "account_settings", reason: null },
   };
   assert.deepEqual(
     decodeAppSnapshot(value).tasks[0].runs[0].terminal.modelError,
@@ -951,20 +956,17 @@ test("model error details accept the Host fixture and reject malformed or author
     ...terminal("failed", "agent_failure"),
     environmentFault: null,
     modelError: detail,
-    feedback: {
-      guidance: "prepare_retry",
-      reason: null,
-      offerInputPreparation: true,
-    },
+    feedback: { guidance: "none", reason: null },
   };
   assert.doesNotThrow(() => decodeAppSnapshot(value));
   run.terminal.feedback.guidance = "account_settings";
   assert.throws(() => decodeAppSnapshot(value), /primary model error/);
   for (const feedback of [
-    { guidance: "unknown", reason: null, offerInputPreparation: false },
-    { guidance: "none", reason: null, offerInputPreparation: 1 },
-    { guidance: "none", reason: "future", offerInputPreparation: false },
-    { guidance: "none", offerInputPreparation: false },
+    { guidance: "unknown", reason: null },
+    // Retired: the Renderer no longer prepares a Run's input again.
+    { guidance: "prepare_retry", reason: null },
+    { guidance: "none", reason: null, offerInputPreparation: false },
+    { guidance: "none", reason: "future" },
     { guidance: "none" },
   ]) {
     run.terminal.feedback = feedback;
@@ -994,12 +996,12 @@ test("budget feedback and measured input refusals decode only with the matching 
   run.terminal.feedback = {
     guidance: "compact_conversation",
     reason: null,
-    offerInputPreparation: false,
     retryUnsent: true,
   };
   assert.doesNotThrow(() => decodeAppSnapshot(value));
-  run.terminal.feedback.offerInputPreparation = true;
+  run.terminal.feedback.guidance = "none";
   assert.throws(() => decodeAppSnapshot(value), /budget guidance/);
+  run.terminal.feedback.guidance = "compact_conversation";
   run.terminal.cause = "max_turns";
   assert.throws(() => decodeAppSnapshot(value), /budget-refused/);
 
@@ -1049,7 +1051,7 @@ test("settings guidance names only the page that can fix the model error's sourc
       ...terminal("failed", "provider_failure"),
       environmentFault: null,
       modelError: { ...detail, source, category },
-      feedback: { guidance, reason: null, offerInputPreparation: true },
+      feedback: { guidance, reason: null },
     };
     return decodeAppSnapshot(value).tasks[0].runs[0].terminal.feedback.guidance;
   };
@@ -1145,7 +1147,7 @@ test("Metask balance reason accepts the Host fixture and stays bound to a primar
     run.terminal.feedback = feedback;
     assert.throws(() => decodeAppSnapshot(value), /feedback/);
   }
-  run.terminal.feedback = { guidance: "recharge", offerInputPreparation: true };
+  run.terminal.feedback = { ...sample.feedback, offerInputPreparation: true };
   assert.throws(() => decodeAppSnapshot(value), /expected keys/);
 });
 
@@ -2160,7 +2162,8 @@ test("an environment-breaker terminal names its fault and matching guidance", ()
       modelError: null,
       environmentFault: fault,
       recordingIncomplete: false,
-      feedback: { guidance, reason: null, offerInputPreparation: true },
+      feedback: { guidance, reason: null },
+      executionLoss: null,
     };
     return value;
   };
@@ -2179,11 +2182,8 @@ test("an environment-breaker terminal names its fault and matching guidance", ()
   for (const [fault, guidance] of [
     [connector, "review_connector"],
     [folder, "review_workspace"],
-    [
-      { ...folder, kind: "command_start", code: "spawn_failed" },
-      "prepare_retry",
-    ],
-    [null, "prepare_retry"],
+    [{ ...folder, kind: "command_start", code: "spawn_failed" }, "none"],
+    [null, "none"],
   ]) {
     const value = terminal(fault, guidance);
     assert.deepEqual(
@@ -2195,7 +2195,7 @@ test("an environment-breaker terminal names its fault and matching guidance", ()
     // A fault belongs to the breaker's cause.
     terminal(folder, "review_workspace", "tool_failure"),
     // Guidance follows the fault.
-    terminal(connector, "prepare_retry"),
+    terminal(connector, "none"),
     terminal(null, "review_connector"),
     terminal(folder, "review_connector"),
     // Only a connector names a connector.
@@ -2206,9 +2206,254 @@ test("an environment-breaker terminal names its fault and matching guidance", ()
     terminal({ ...folder, code: "x".repeat(65) }, "review_workspace"),
   ])
     assert.throws(() => decodeAppSnapshot(value));
-  const missing = terminal(null, "prepare_retry");
+  const missing = terminal(null, "none");
   delete missing.tasks[0].runs[0].terminal.environmentFault;
   assert.throws(() => decodeAppSnapshot(missing), /expected keys/);
+});
+
+test("Run feedback is guidance and reason only: the retired input preparation is rejected", () => {
+  const value = endedFixture("failed", terminal("failed", "agent_failure"));
+  const run = value.tasks[0].runs[0];
+  assert.deepEqual(
+    decodeAppSnapshot(value).tasks[0].runs[0].terminal.feedback,
+    { guidance: "none", reason: null },
+  );
+  for (const offerInputPreparation of [true, false]) {
+    run.terminal.feedback = {
+      guidance: "none",
+      reason: null,
+      offerInputPreparation,
+    };
+    assert.throws(
+      () => decodeAppSnapshot(value),
+      /feedback: expected keys mismatch; missing \(0\): none; unexpected fields: 1/,
+    );
+  }
+  run.terminal.feedback = { guidance: "prepare_retry", reason: null };
+  assert.throws(
+    () => decodeAppSnapshot(value),
+    /feedback\.guidance: unexpected value for enum/,
+  );
+});
+
+test("an execution loss is recorded only for the turn a lost execution process took", () => {
+  const ended = (outcome, cause, executionLoss) =>
+    endedFixture(outcome, { ...terminal(outcome, cause), executionLoss });
+  for (const loss of [null, "resource_exhaustion", "unexpected"])
+    assert.equal(
+      decodeAppSnapshot(ended("interrupted", "session_close", loss)).tasks[0]
+        .runs[0].terminal.executionLoss,
+      loss,
+    );
+  for (const value of [
+    ended("interrupted", "app_shutdown", "unexpected"),
+    ended("failed", "agent_failure", "resource_exhaustion"),
+    ended("cancelled", "user_cancel", "unexpected"),
+    ended("completed", null, "resource_exhaustion"),
+  ])
+    assert.throws(
+      () => decodeAppSnapshot(value),
+      /an execution loss belongs to a turn its process took/,
+    );
+  assert.throws(
+    () => decodeAppSnapshot(ended("interrupted", "session_close", "crashed")),
+    /executionLoss: unexpected value for enum/,
+  );
+  const missing = ended("interrupted", "session_close", null);
+  delete missing.tasks[0].runs[0].terminal.executionLoss;
+  assert.throws(
+    () => decodeAppSnapshot(missing),
+    /terminal: expected keys mismatch; missing \(1\): executionLoss/,
+  );
+});
+
+test("the Renderer allows an execution loss exactly where the Host's history and restore do", () => {
+  // The same table the Host's restore is tested against
+  // (src/product/task/persistence.zig), and the rule its store's triggers
+  // hold: a loss belongs to a turn that ended interrupted because its
+  // Session closed.
+  const cases = JSON.parse(
+    readFileSync(
+      new URL(
+        "../src/product/task/execution_loss_terminals.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  assert.ok(cases.length >= 8);
+  for (const { phase, outcome, cause, executionLoss, legal } of cases) {
+    const value = endedFixture(phase, {
+      ...terminal(outcome, cause),
+      executionLoss,
+    });
+    if (legal)
+      assert.equal(
+        decodeAppSnapshot(value).tasks[0].runs[0].terminal.executionLoss,
+        executionLoss,
+      );
+    else assert.throws(() => decodeAppSnapshot(value));
+  }
+});
+
+test("a Run's recovery is the Host's offer to continue or why a lost turn cannot be, and only for an ended turn", () => {
+  const value = endedFixture("interrupted", {
+    ...terminal("interrupted", "session_close"),
+    executionLoss: "unexpected",
+  });
+  const run = value.tasks[0].runs[0];
+  for (const recovery of [
+    null,
+    { action: "continue", blocker: null },
+    { action: null, blocker: "insertion_unknown" },
+    { action: null, blocker: "request_unavailable" },
+    { action: null, blocker: "record_unavailable" },
+  ]) {
+    run.recovery = recovery;
+    assert.deepEqual(
+      decodeAppSnapshot(value).tasks[0].runs[0].recovery,
+      recovery,
+    );
+  }
+  // A Run that simply ended carries its recovery the same way.
+  const failed = endedFixture("failed", terminal("failed", "agent_failure"));
+  failed.tasks[0].runs[0].recovery = { action: "continue", blocker: null };
+  assert.deepEqual(decodeAppSnapshot(failed).tasks[0].runs[0].recovery, {
+    action: "continue",
+    blocker: null,
+  });
+  for (const [recovery, pattern] of [
+    // An offered continuation has nothing blocking it.
+    [
+      { action: "continue", blocker: "insertion_unknown" },
+      /recovery\.blocker: an offered continuation has no blocker/,
+    ],
+    [{ action: null, blocker: null }, /recovery\.blocker/],
+    [{ action: null, blocker: "future" }, /recovery\.blocker/],
+    [{ action: "retry", blocker: null }, /recovery\.action/],
+    [{ action: "continue" }, /recovery: expected keys/],
+    [
+      { action: "continue", blocker: null, text: "go on" },
+      /recovery: expected keys/,
+    ],
+    ["continue", /recovery: expected object/],
+  ]) {
+    run.recovery = recovery;
+    assert.throws(() => decodeAppSnapshot(value), pattern);
+  }
+  delete run.recovery;
+  assert.throws(
+    () => decodeAppSnapshot(value),
+    /expected keys mismatch; missing \(1\): recovery/,
+  );
+  // The running fixture Run has not ended, so nothing can be offered for it.
+  for (const recovery of [
+    { action: "continue", blocker: null },
+    { action: null, blocker: "record_unavailable" },
+  ]) {
+    const running = clone(fixture);
+    running.tasks[0].runs[0].recovery = recovery;
+    assert.throws(
+      () => decodeAppSnapshot(running),
+      /recovery: only an ended turn offers a recovery/,
+    );
+  }
+});
+
+test("the snapshot context says what starting the execution process meets now", () => {
+  for (const availability of ["available", "held", "deferred", "paused"])
+    for (const restartAvailable of availability === "available"
+      ? [false]
+      : [false, true]) {
+      const value = clone(fixture);
+      value.execution = { availability, restartAvailable };
+      assert.deepEqual(decodeAppSnapshot(value).execution, value.execution);
+    }
+  for (const [execution, pattern] of [
+    // Nothing holds starts back, so there is nothing to restart.
+    [
+      { availability: "available", restartAvailable: true },
+      /execution: nothing holds starts back/,
+    ],
+    [
+      { availability: "stopped", restartAvailable: false },
+      /execution\.availability: unexpected value for enum/,
+    ],
+    [
+      { availability: "paused", restartAvailable: "yes" },
+      /execution\.restartAvailable: expected boolean/,
+    ],
+    [{ availability: "paused" }, /execution: expected keys/],
+    [
+      { availability: "paused", restartAvailable: true, reason: "lost" },
+      /execution: expected keys/,
+    ],
+    [null, /execution: expected object/],
+  ]) {
+    const value = clone(fixture);
+    value.execution = execution;
+    assert.throws(() => decodeAppSnapshot(value), pattern);
+  }
+  const view = productViewFixture(fixture);
+  delete view.context.execution;
+  assert.throws(
+    () => decodeScopedSnapshot(view),
+    /\$\.context: expected keys mismatch; missing \(1\): execution/,
+  );
+});
+
+test("a message stopped before it started may keep its copy for one resend, as a failed one may", () => {
+  const value = clone(fixture);
+  const task = value.tasks[0];
+  const submission = (operationId) => ({
+    operationId,
+    receivedAtUnixMs: "1792390000000",
+    presentationOrder: null,
+    anchorRunId: task.runs[0].id,
+    afterOutputCount: 0,
+  });
+  task.inputSubmissions = [
+    {
+      submission: submission("stopped"),
+      input: { kind: "text", text: "later", redacted: false },
+      state: "cancelled",
+      reason: null,
+      queue: null,
+      retryAvailable: true,
+    },
+    {
+      submission: submission("failed"),
+      input: { kind: "text", text: "refused", redacted: false },
+      state: "failed",
+      reason: "previous_run_ended",
+      queue: null,
+      retryAvailable: true,
+    },
+  ];
+  assert.deepEqual(decodeAppSnapshot(value), value);
+  // Without its copy, a stopped message can still be deleted, not resent.
+  const withoutCopy = clone(value);
+  delete withoutCopy.tasks[0].inputSubmissions[0].retryAvailable;
+  assert.deepEqual(decodeAppSnapshot(withoutCopy), withoutCopy);
+  for (const change of [
+    (input) => (input.retryAvailable = false),
+    (input) => (input.state = "interrupted"),
+    (input) => {
+      input.state = "waiting";
+      input.queue = {
+        phase: "queued",
+        insertBlocker: null,
+        insertNotice: null,
+      };
+    },
+  ]) {
+    const invalid = clone(value);
+    change(invalid.tasks[0].inputSubmissions[0]);
+    assert.throws(
+      () => decodeAppSnapshot(invalid),
+      /Retry requires a failed or stopped input/,
+    );
+  }
 });
 
 test("Task model intent is a source-qualified durable fact independent of installed and default models", () => {
@@ -6061,7 +6306,7 @@ test("handoff contracts distinguish an empty confirmed history, ambiguous defaul
   assert.deepEqual(decodeTaskCreateResult(result), result);
 });
 
-test("insert and withdraw results name the queued message and say why not", () => {
+test("insert, withdraw and delete results name the message and say why not", () => {
   const identity = { taskId: "3", operationId: "op-1" };
   assert.deepEqual(
     decodeInsertInputResult(
@@ -6088,9 +6333,47 @@ test("insert and withdraw results name the queued message and say why not", () =
     ).reason,
     "starting",
   );
+  // A queued message taken back to edit stops, or says why not.
+  assert.deepEqual(
+    decodeStopInputResult(
+      { ...identity, stopped: true, reason: null },
+      "3",
+      "op-1",
+    ),
+    { ...identity, stopped: true, reason: null },
+  );
+  for (const reason of ["not_waiting", "starting", "task_unavailable"])
+    assert.equal(
+      decodeStopInputResult(
+        { ...identity, stopped: false, reason },
+        "3",
+        "op-1",
+      ).reason,
+      reason,
+    );
+  // A message the user stopped is deleted from the record, or says why not.
+  assert.deepEqual(
+    decodeDeleteInputResult(
+      { ...identity, deleted: true, reason: null },
+      "3",
+      "op-1",
+    ),
+    { ...identity, deleted: true, reason: null },
+  );
+  for (const reason of ["not_stopped", "task_unavailable"])
+    assert.equal(
+      decodeDeleteInputResult(
+        { ...identity, deleted: false, reason },
+        "3",
+        "op-1",
+      ).reason,
+      reason,
+    );
   for (const [decode, done, reason] of [
     [decodeInsertInputResult, "accepted", "skill_run"],
     [decodeWithdrawInputResult, "withdrawn", "starting"],
+    [decodeStopInputResult, "stopped", "starting"],
+    [decodeDeleteInputResult, "deleted", "not_stopped"],
   ])
     for (const invalid of [
       { ...identity, [done]: true, reason },
@@ -6100,4 +6383,32 @@ test("insert and withdraw results name the queued message and say why not", () =
       { ...identity, [done]: true, reason: null, runId: "4" },
     ])
       assert.throws(() => decode(invalid, "3", "op-1"));
+});
+
+test("a continuation is answered like any message, and refused when the turn cannot be continued", () => {
+  const rejected = {
+    taskId: "3",
+    operationId: "recover-1",
+    outcome: "rejected",
+    reason: "continue_unavailable",
+  };
+  assert.equal(
+    decodeSendInputResult(rejected, "3").reason,
+    "continue_unavailable",
+  );
+  assert.throws(() =>
+    decodeSendInputResult({ ...rejected, reason: "not_continuable" }, "3"),
+  );
+});
+
+test("an execution restart answers only with what it met", () => {
+  for (const outcome of ["resumed", "not_held", "shutting_down"])
+    assert.equal(decodeExecutionRestartResult({ outcome }), outcome);
+  for (const invalid of [
+    { outcome: "restarted" },
+    { outcome: "resumed", taskId: "3" },
+    {},
+    null,
+  ])
+    assert.throws(() => decodeExecutionRestartResult(invalid));
 });

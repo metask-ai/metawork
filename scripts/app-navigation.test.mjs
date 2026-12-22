@@ -6,7 +6,6 @@ import {
   newTaskDraftMoveDecision,
   newTaskDraftStorageId,
   unscopedNewTaskDraftId,
-  prepareRetryDraft,
   persistedDraft,
   persistedNewTaskDraft,
   restoredDraft,
@@ -28,6 +27,7 @@ function run(id, text, assistant, outcome, toolContent = "", cause = null) {
     id,
     conversationCoverage: "included",
     editAdmitted: false,
+    recovery: null,
     phase:
       outcome === null
         ? "running"
@@ -61,10 +61,10 @@ function run(id, text, assistant, outcome, toolContent = "", cause = null) {
             feedback: {
               guidance: "none",
               reason: null,
-              offerInputPreparation: false,
             },
             environmentFault: null,
             modelError: null,
+            executionLoss: null,
           },
     usage: { input: "0", output: "0", cacheRead: "0", cacheCreation: "0" },
     tools: toolContent
@@ -452,33 +452,6 @@ test("Skill drafts persist identity, revision, and positional values together", 
   const { skillPolicyKey, ...unconfirmed } = draft;
   assert.equal(persistedDraft(unconfirmed).skillPolicyKey, null);
   assert.deepEqual(restoredDraft(persistedDraft(unconfirmed)), unconfirmed);
-});
-
-test("preparing a retry never overwrites an existing Composer draft", () => {
-  assert.deepEqual(
-    prepareRetryDraft({ kind: "text", text: "" }, "Run the release checks"),
-    {
-      draft: { kind: "text", text: "Run the release checks" },
-      kind: "prepared",
-    },
-  );
-  assert.deepEqual(
-    prepareRetryDraft(
-      { kind: "text", text: "Current draft" },
-      "Old instruction",
-    ),
-    {
-      draft: { kind: "text", text: "Current draft" },
-      kind: "preserved",
-    },
-  );
-  assert.deepEqual(
-    prepareRetryDraft({ kind: "text", text: "" }, "x".repeat(256 * 1024 + 1)),
-    {
-      draft: { kind: "text", text: "" },
-      kind: "too_long",
-    },
-  );
 });
 
 test("New task draft identities are isolated by Workspace", () => {

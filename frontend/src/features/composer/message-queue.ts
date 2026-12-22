@@ -5,12 +5,7 @@ import type {
 } from "../../contracts/contracts.ts";
 import type { MessageId } from "../../i18n/context.ts";
 import { pendingInputContinuation } from "../../stores/selectors.ts";
-import { taskHasSubmission } from "./submitTaskInstruction.ts";
-import {
-  composerDraftHasContent,
-  composerDraftWithinLimits,
-  type ComposerDraft,
-} from "./slash.ts";
+import { composerDraftHasContent, type ComposerDraft } from "./slash.ts";
 
 /**
  * One message in a Task's queue, as the Host published it. The queue is the
@@ -112,9 +107,8 @@ export function firstInsertableQueuedMessage(
 
 /**
  * The draft editing this message leaves in the composer, or why it cannot
- * be taken back now. The message goes back above what the user is writing;
- * a Skill or attachment draft is the user's own composition and is never
- * merged into.
+ * be taken back now. It is taken back only into an empty composer: what
+ * the user is writing is never merged with it (#701).
  */
 export function queuedMessageEdit(
   message: QueuedMessage,
@@ -125,66 +119,7 @@ export function queuedMessageEdit(
     return { blocked: "queue.edit_blocked.starting" };
   const restored = draftOf(message);
   if (!restored) return { blocked: "queue.edit_blocked.redacted" };
-  if (!composerDraftHasContent(draft)) return { draft: restored };
-  if (draft.kind !== "text" || restored.kind !== "text")
+  if (composerDraftHasContent(draft))
     return { blocked: "queue.edit_blocked.draft" };
-  const merged: ComposerDraft = {
-    ...restored,
-    text: [restored.text, draft.text].join("\n\n"),
-  };
-  return composerDraftWithinLimits(merged)
-    ? { draft: merged }
-    : { blocked: "queue.edit_blocked.draft" };
-}
-
-/**
- * Which queued messages Stop takes back into the draft, as the Task
- * shows them now. All of them when all of them fit there as text, so
- * nothing the user wrote is dropped on the way; otherwise none, and they
- * stay in the conversation as stopped, where the input history still
- * recalls them. The Host takes back only the messages named here: one it
- * accepted after this reading stays in the record as stopped too.
- */
-export function queuedStopPlan(
-  task: TaskView | null | undefined,
-  draft: ComposerDraft,
-): { returnToDraft: string[]; messages: QueuedMessage[] } {
-  const none = { returnToDraft: [], messages: [] };
-  const messages = queuedMessages(task);
-  if (messages.length === 0 || draft.kind !== "text") return none;
-  const texts: string[] = [];
-  for (const message of messages) {
-    if (message.input.kind !== "text" || message.input.redacted) return none;
-    texts.push(message.input.text);
-  }
-  const merged = [...texts, draft.text].filter(
-    (part) => part.trim().length !== 0,
-  );
-  return composerDraftWithinLimits({ kind: "text", text: merged.join("\n\n") })
-    ? {
-        returnToDraft: messages.map(
-          (message) => message.submission.operationId,
-        ),
-        messages,
-      }
-    : none;
-}
-
-/**
- * The text of the queued messages a Stop took out of the Task, read from
- * what the Host published afterwards: a message that is nowhere in the Task
- * any more went back to the draft. Reading the result rather than the
- * acknowledgement means an answer lost on the way loses no text either.
- */
-export function returnedQueuedTexts(
-  messages: readonly QueuedMessage[],
-  task: TaskView | undefined,
-): string[] {
-  if (!task) return [];
-  return messages.flatMap((message) =>
-    message.input.kind === "text" &&
-    !taskHasSubmission(task, message.submission.operationId)
-      ? [message.input.text]
-      : [],
-  );
+  return { draft: restored };
 }

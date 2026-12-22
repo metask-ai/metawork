@@ -262,7 +262,61 @@ pub const RunInput = union(enum) {
         catalog_revision: []const u8,
         argument_values: []const []const u8,
     },
+    /// A Run that continues a turn the Conversation lost (#701): the
+    /// message the user sees, plus Product's account of that turn, sent as
+    /// the Run's one Host context block. Product writes the note; nothing
+    /// a Renderer sends can name a block (`recovery_note`).
+    recovery: RecoveryInput,
 };
+
+pub const RecoveryInput = struct {
+    text: []const u8,
+    note: []const u8,
+};
+
+/// The label of the one block a recovery Run carries.
+pub const recovery_note_label = "MetaWork recovery";
+/// Core's bound for one block's text (AGENTCORE_BINARY_ABI.md,
+/// `RunOptionsV1.context_blocks`).
+pub const max_recovery_note_bytes = 64 * 1024;
+
+pub const RecoveryNoteError = error{InvalidRecoveryNote};
+
+/// What Core accepts as a block's text: non-empty UTF-8 of at most 64 KiB
+/// without a `<system-reminder` tag, opening or closing, in any case.
+pub fn validateRecoveryNote(note: []const u8) RecoveryNoteError!void {
+    if (note.len == 0 or note.len > max_recovery_note_bytes) return error.InvalidRecoveryNote;
+    if (!std.unicode.utf8ValidateSlice(note)) return error.InvalidRecoveryNote;
+    if (containsReservedTag(note)) return error.InvalidRecoveryNote;
+}
+
+/// Whether text holds `<system-reminder` or `</system-reminder`, in any case:
+/// the tag Core wraps context blocks in and refuses inside one.
+pub fn containsReservedTag(text: []const u8) bool {
+    const tag = "system-reminder";
+    var index: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, text, index, '<')) |open| : (index = open + 1) {
+        var start = open + 1;
+        if (start < text.len and text[start] == '/') start += 1;
+        if (text.len - start < tag.len) continue;
+        if (std.ascii.eqlIgnoreCase(text[start..][0..tag.len], tag)) return true;
+    }
+    return false;
+}
+
+test "a recovery note is refused when Core would refuse its block" {
+    try validateRecoveryNote("The previous turn ended.");
+    try std.testing.expectError(error.InvalidRecoveryNote, validateRecoveryNote(""));
+    try std.testing.expectError(error.InvalidRecoveryNote, validateRecoveryNote("bad \xff"));
+    try std.testing.expectError(error.InvalidRecoveryNote, validateRecoveryNote("x <System-Reminder> y"));
+    try std.testing.expectError(error.InvalidRecoveryNote, validateRecoveryNote("x </SYSTEM-REMINDER"));
+    try validateRecoveryNote("a < system-reminder is not the tag");
+    const long = try std.testing.allocator.alloc(u8, max_recovery_note_bytes + 1);
+    defer std.testing.allocator.free(long);
+    @memset(long, 'a');
+    try std.testing.expectError(error.InvalidRecoveryNote, validateRecoveryNote(long));
+    try validateRecoveryNote(long[0..max_recovery_note_bytes]);
+}
 
 pub const OperationIdFloor = struct {
     last_run_id: u64 = 0,

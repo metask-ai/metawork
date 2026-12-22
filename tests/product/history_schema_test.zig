@@ -59,6 +59,10 @@ fn temporaryPath(allocator: std.mem.Allocator, dir: std.Io.Dir) ![]const u8 {
 /// out, exactly as the build that wrote that store would have. A migration
 /// that only changes a constraint adds nothing here.
 const added_columns = [_]struct { column: []const u8, version: usize }{
+    .{ .column = "recovery_source_run_id", .version = 31 },
+    .{ .column = "execution_loss", .version = 31 },
+    .{ .column = "core_received_input", .version = 31 },
+    .{ .column = "unfinished_tool_names_json", .version = 31 },
     .{ .column = "owned_task_floor", .version = 23 },
     .{ .column = "environment_fault_json", .version = 22 },
     .{ .column = "pinned", .version = 21 },
@@ -2595,6 +2599,109 @@ test "pins migrate unset, persist with their Task and project entry, and need th
     try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{removed}));
     const orphan: sql.Mutation = .{ .statement = .{ .sql = "UPDATE workspaces SET project_pinned=1" } };
     try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{orphan}));
+}
+
+test "a Run keeps the turn it continues, why its process went, whether Core had it and its unreported tools, and the store refuses each out of place" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    var state = try history.fixture(a);
+    try std.testing.expectEqualStrings("run_recovery", schema.migrations[30].name);
+    {
+        // A store written before 0031 reads with neither.
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..30]);
+        defer old.destroy() catch unreachable;
+        try insertAtVersion(a, old.capability(), state, 30);
+    }
+    const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer db.destroy() catch unreachable;
+    try expectSame(a, db.capability(), state);
+    {
+        const upgraded = try history.load(a, db.capability());
+        for (upgraded.tasks) |task| for (task.runs) |run| {
+            try std.testing.expect(run.recovery_source_run_id == null);
+            try std.testing.expect(run.execution_loss == null);
+            // Older history cannot say whether Core had the turn.
+            try std.testing.expect(run.core_received_input == null);
+            try std.testing.expectEqual(@as(usize, 0), run.unfinished_tools.len);
+        };
+    }
+
+    var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+    defer repo.deinit();
+    try repo.seed(state, .{});
+    const task = &state.tasks[0];
+    const run = &task.runs[0];
+    // A turn the execution process took, which continued an earlier turn.
+    task.completion_seen_run_id = null;
+    run.phase = "interrupted";
+    run.outcome = "interrupted";
+    run.cause = "session_close";
+    run.execution_loss = "resource_exhaustion";
+    run.recovery_source_run_id = run.id - 1;
+    run.core_received_input = true;
+    const unfinished = [_]history.wire.UnfinishedToolName{ .{ .value = "Bash" }, .{ .value = "Write" } };
+    run.unfinished_tools = &unfinished;
+    // A source must be one of the Task's own Runs: no save takes one that
+    // is not.
+    try std.testing.expect(history.wire.validateCandidate(&state, history.limits) != null);
+    try std.testing.expectError(error.Invalid, repo.prepare(state, .{}, @splat(1)));
+    run.recovery_source_run_id = null;
+    {
+        var tx = try repo.prepare(state, .{}, @splat(1));
+        defer tx.deinit();
+        try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+    }
+    try expectSame(a, db.capability(), state);
+    {
+        const loaded = (try history.load(a, db.capability())).tasks[0].runs[0];
+        try std.testing.expect(loaded.recovery_source_run_id == null);
+        try std.testing.expectEqualStrings("resource_exhaustion", loaded.execution_loss.?);
+        try std.testing.expectEqual(@as(?bool, true), loaded.core_received_input);
+        try std.testing.expectEqual(@as(usize, 2), loaded.unfinished_tools.len);
+        try std.testing.expectEqualStrings("Write", loaded.unfinished_tools[1].value);
+    }
+
+    // The store's own check is the order: a source precedes its Run.
+    const earlier: sql.Mutation = .{ .statement = .{ .sql = "UPDATE runs SET recovery_source_run_id=X'000000000000000A'" } };
+    try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{earlier}));
+    // A loss belongs only to a turn that ended interrupted because its
+    // Session closed, the rule restore and the Renderer hold as well; a
+    // source precedes the Run; Core's receipt is a boolean; the unreported
+    // tools are a short list of names.
+    for ([_][]const u8{
+        "UPDATE runs SET cause='tool_failure'",
+        "UPDATE runs SET phase='failed',outcome='failed'",
+        "UPDATE runs SET execution_loss='out_of_memory'",
+        "UPDATE runs SET execution_loss=X'00'",
+        "UPDATE runs SET recovery_source_run_id=id",
+        "UPDATE runs SET recovery_source_run_id=X'0000000000000000'",
+        "UPDATE runs SET recovery_source_run_id=X'01'",
+        "UPDATE runs SET core_received_input=2",
+        "UPDATE runs SET core_received_input='yes'",
+        "UPDATE runs SET unfinished_tool_names_json='[]'",
+        "UPDATE runs SET unfinished_tool_names_json='{}'",
+        "UPDATE runs SET unfinished_tool_names_json='Bash'",
+    }) |text| {
+        const mutation: sql.Mutation = .{ .statement = .{ .sql = text } };
+        try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{mutation}));
+    }
+    // The store's own check is the shape; that each name is a JSON string
+    // is held where the column is read, so bytes are never read as a name.
+    const bytes: sql.Mutation = .{ .statement = .{ .sql = "UPDATE runs SET unfinished_tool_names_json='[[66,97,115,104]]'" } };
+    try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{bytes}));
+    try std.testing.expectError(error.UnexpectedToken, history.load(a, db.capability()));
+    const valid: sql.Mutation = .{ .statement = .{ .sql = "UPDATE runs SET execution_loss='unexpected',recovery_source_run_id=NULL,core_received_input=0,unfinished_tool_names_json=NULL" } };
+    try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{valid}));
+    // A failed turn may end with its Session's close; it carries no loss.
+    const failed: sql.Mutation = .{ .statement = .{ .sql = "UPDATE runs SET execution_loss=NULL,phase='failed',outcome='failed'" } };
+    try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{failed}));
+
+    // An older build cannot open the store once 0031 is part of it.
+    try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..30]));
 }
 
 test "environment faults migrate from 0021 unset, round trip with their Run, and read null without one" {

@@ -1182,7 +1182,7 @@ test("sendInput addresses Task acceptance and validates its exact operation", as
   }
 });
 
-test("queued message commands name the message, and Stop says where the queue goes", async () => {
+test("queued and stopped message commands name the message, and Stop names only the Task", async () => {
   const calls = [];
   const answers = {
     "metawork.tasks.insertInput": {
@@ -1196,6 +1196,18 @@ test("queued message commands name the message, and Stop says where the queue go
       operationId: "input-1",
       withdrawn: true,
       reason: null,
+    },
+    "metawork.tasks.stopInput": {
+      taskId: "1",
+      operationId: "input-1",
+      stopped: true,
+      reason: null,
+    },
+    "metawork.tasks.deleteInput": {
+      taskId: "1",
+      operationId: "input-1",
+      deleted: false,
+      reason: "not_stopped",
     },
     "metawork.tasks.stop": { taskId: "1", stopRequested: true },
   };
@@ -1213,7 +1225,18 @@ test("queued message commands name the message, and Stop says where the queue go
     await client.tasks.withdrawInput("1", "input-1"),
     answers["metawork.tasks.withdrawInput"],
   );
-  await client.tasks.stop("1", ["input-1"]);
+  // An edit stops the message; the Host keeps it until it is deleted.
+  assert.deepEqual(
+    await client.tasks.stopInput("1", "input-1"),
+    answers["metawork.tasks.stopInput"],
+  );
+  assert.deepEqual(
+    await client.tasks.deleteInput("1", "input-1"),
+    answers["metawork.tasks.deleteInput"],
+  );
+  // Every queued message stays in the record as stopped: Stop takes none
+  // of them back to a draft.
+  await client.tasks.stop("1");
   assert.deepEqual(calls, [
     {
       command: "metawork.tasks.insertInput",
@@ -1224,13 +1247,72 @@ test("queued message commands name the message, and Stop says where the queue go
       payload: { taskId: "1", operationId: "input-1" },
     },
     {
-      command: "metawork.tasks.stop",
-      payload: { taskId: "1", returnToDraft: ["input-1"] },
+      command: "metawork.tasks.stopInput",
+      payload: { taskId: "1", operationId: "input-1" },
     },
+    {
+      command: "metawork.tasks.deleteInput",
+      payload: { taskId: "1", operationId: "input-1" },
+    },
+    { command: "metawork.tasks.stop", payload: { taskId: "1" } },
   ]);
   // An answer about another message is not this one's.
   answers["metawork.tasks.withdrawInput"].operationId = "input-2";
   await assert.rejects(client.tasks.withdrawInput("1", "input-1"));
+  answers["metawork.tasks.stopInput"].operationId = "input-2";
+  await assert.rejects(client.tasks.stopInput("1", "input-1"));
+  answers["metawork.tasks.deleteInput"].operationId = "input-2";
+  await assert.rejects(client.tasks.deleteInput("1", "input-1"));
+  answers["metawork.tasks.deleteInput"] = {
+    taskId: "1",
+    operationId: "input-1",
+    deleted: true,
+    reason: "not_stopped",
+  };
+  await assert.rejects(client.tasks.deleteInput("1", "input-1"));
+});
+
+test("continuing a turn sends its Run and the visible text, and is answered like a message", async () => {
+  const calls = [];
+  const answers = {
+    "metawork.tasks.recover": {
+      taskId: "1",
+      operationId: "recover-1",
+      outcome: "rejected",
+      reason: "continue_unavailable",
+    },
+    "metawork.execution.restart": { outcome: "resumed" },
+  };
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return answers[command];
+    }),
+  });
+  assert.deepEqual(
+    await client.tasks.recover("recover-1", "1", "7", "Continue"),
+    answers["metawork.tasks.recover"],
+  );
+  assert.equal(await client.tasks.restartExecution(), "resumed");
+  assert.deepEqual(calls, [
+    {
+      command: "metawork.tasks.recover",
+      payload: {
+        operationId: "recover-1",
+        taskId: "1",
+        sourceRunId: "7",
+        action: "continue",
+        text: "Continue",
+      },
+    },
+    { command: "metawork.execution.restart", payload: {} },
+  ]);
+  // An answer for another Task, or a restart outcome nobody defined, is
+  // not this one's.
+  answers["metawork.tasks.recover"].taskId = "2";
+  await assert.rejects(client.tasks.recover("recover-1", "1", "7", "Continue"));
+  answers["metawork.execution.restart"] = { outcome: "restarted" };
+  await assert.rejects(client.tasks.restartExecution());
 });
 
 test("editInput decodes a busy Task refusal without sending Stop", async () => {

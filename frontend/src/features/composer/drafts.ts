@@ -57,23 +57,6 @@ export function newTaskDraftMoveDecision(
   return "move" as const;
 }
 
-export function prepareRetryDraft(
-  currentDraft: ComposerDraft,
-  instruction: string,
-): {
-  draft: ComposerDraft;
-  kind: "prepared" | "preserved" | "too_long";
-} {
-  if (composerDraftHasContent(currentDraft))
-    return { draft: currentDraft, kind: "preserved" };
-  if (!composerDraftWithinLimits({ kind: "text", text: instruction }))
-    return { draft: currentDraft, kind: "too_long" };
-  return {
-    draft: { kind: "text", text: instruction },
-    kind: "prepared",
-  };
-}
-
 // Preserve an Inbox message quote alongside the handoff instruction.
 export function appendHandoffQuote(
   currentDraft: ComposerDraft,

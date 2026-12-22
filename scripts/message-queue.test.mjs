@@ -8,8 +8,6 @@ import {
   queuedMessageEdit,
   queuedMessages,
   queuedMessageSummary,
-  queuedStopPlan,
-  returnedQueuedTexts,
   sendingSummary,
 } from "../frontend/src/features/composer/message-queue.ts";
 import { submitDelivery } from "../frontend/src/features/composer/useComposerKeyboard.ts";
@@ -126,24 +124,44 @@ test("a queue row says what the message carries and why it cannot be inserted", 
   );
 });
 
-test("editing takes a message back above the draft, never into a Skill or attachment draft", () => {
+test("editing takes a message back only into an empty composer, never merged with a draft", () => {
   const message = record("a", text("queued"));
   assert.deepEqual(
     queuedMessageEdit(message, { kind: "text", text: "" }, draftOf),
     { draft: { kind: "text", text: "queued" } },
   );
+  // Whitespace is no content of the user's.
   assert.deepEqual(
-    queuedMessageEdit(message, { kind: "text", text: "typing" }, draftOf),
-    { draft: { kind: "text", text: "queued\n\ntyping" } },
+    queuedMessageEdit(message, { kind: "text", text: "  \n" }, draftOf),
+    { draft: { kind: "text", text: "queued" } },
   );
+  // An attachment message comes back whole into an empty composer.
+  const attached = record("m", {
+    kind: "multimodal",
+    text: "look",
+    attachments: [{}],
+    redacted: false,
+  });
   assert.deepEqual(
-    queuedMessageEdit(
-      message,
-      { kind: "multimodal", text: "", attachments: [{}] },
-      draftOf,
-    ),
-    { blocked: "queue.edit_blocked.draft" },
+    queuedMessageEdit(attached, { kind: "text", text: "" }, draftOf),
+    { draft: { kind: "text", text: "", attachmentsReloadRequired: true } },
   );
+  // Anything the user is writing stays as it is: text is not merged either.
+  for (const draft of [
+    { kind: "text", text: "typing" },
+    { kind: "multimodal", text: "", attachments: [{}] },
+    { kind: "multimodal", text: "note", attachments: [] },
+    {
+      kind: "skill",
+      skillId: "review",
+      argumentNames: [],
+      argumentValues: [],
+      maxValues: 0,
+    },
+  ])
+    assert.deepEqual(queuedMessageEdit(message, draft, draftOf), {
+      blocked: "queue.edit_blocked.draft",
+    });
   assert.deepEqual(
     queuedMessageEdit(
       record("a", text("hidden", true)),
@@ -162,55 +180,23 @@ test("editing takes a message back above the draft, never into a Skill or attach
   );
 });
 
-test("Stop returns the queue to the draft only when all of it fits there as text", () => {
-  const queued = task([record("a", text("one")), record("b", text("two"))]);
-  const returned = queuedStopPlan(queued, { kind: "text", text: "draft" });
-  // The Host takes back these messages, by id, and no other.
-  assert.deepEqual(returned.returnToDraft, ["a", "b"]);
-  assert.deepEqual(returned.messages, queuedMessages(queued));
-  for (const [value, draft] of [
-    // An attachment or Skill draft is the user's own composition.
-    [queued, { kind: "multimodal", text: "", attachments: [{}] }],
-    // Anything but plain text would lose part of the message.
-    [
-      task([
-        record("a", text("one")),
-        record("b", { kind: "multimodal", text: "x", attachments: [{}] }),
-      ]),
-      { kind: "text", text: "" },
-    ],
-    [task([record("a", text("secret", true))]), { kind: "text", text: "" }],
-    // Too much text for the draft would drop some of it.
-    [
-      task([record("a", text("x".repeat(256 * 1024)))]),
-      { kind: "text", text: "draft" },
-    ],
-    [task([]), { kind: "text", text: "" }],
-  ])
-    assert.deepEqual(queuedStopPlan(value, draft), {
-      returnToDraft: [],
-      messages: [],
-    });
-});
-
-test("the text a Stop gives back is that of the messages the Task no longer has", () => {
-  const messages = queuedMessages(
-    task([record("gone", text("returned")), record("ran", text("started"))]),
-  );
-  const after = task(
-    [],
-    [{ id: "9", submission: { operationId: "ran" }, additionalInputs: [] }],
-  );
-  assert.deepEqual(returnedQueuedTexts(messages, after), ["returned"]);
-  // The Stop never arrived: the messages are still queued, nothing returns.
+test("a queued message a Stop ended leaves the queue and stays in the conversation as stopped", () => {
+  const stopped = record("stopped", text("later"), {
+    state: "cancelled",
+    reason: null,
+    queue: null,
+    retryAvailable: true,
+  });
+  const waiting = record("waiting", text("next"));
+  const value = task([stopped, waiting]);
+  // The queue holds only what will still run; nothing goes to the draft.
   assert.deepEqual(
-    returnedQueuedTexts(
-      messages,
-      task([record("gone", text("returned")), record("ran", text("started"))]),
-    ),
-    [],
+    queuedMessages(value).map((message) => message.submission.operationId),
+    ["waiting"],
   );
-  assert.deepEqual(returnedQueuedTexts(messages, undefined), []);
+  const identities = JSON.stringify(deriveTaskReadingPlan(value));
+  assert.ok(identities.includes("submission:stopped"));
+  assert.ok(!identities.includes("submission:waiting"));
 });
 
 test("Enter queues and Ctrl+Enter (or Cmd+Enter on macOS) inserts", () => {

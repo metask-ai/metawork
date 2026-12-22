@@ -10,14 +10,16 @@ import { createServer } from "vite";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 
 // The Run's commands as the whole App runs them (features/tasks): the resend
-// and the discard of a failed message, the edit of a message already sent,
-// the retry of a Session close, and the compaction, with the feedback each
-// shows and the committed view each reads. The AppConnection never talks to
-// a Host: the test raises its callbacks, so a snapshot, a new generation and
-// each wait for a committed view happen where the test says. The
-// `metawork.tasks` commands are answered at the client's native bridge, by
-// command name, the same however the client sends them; the receipt read of
-// a lost resend goes through `fetchSnapshot`, which the test answers.
+// and the discard of a failed message, the resend and the delete of a stopped
+// one, the edit of a message already sent, the continuation of an ended turn,
+// the restart of the execution process, the retry of a Session close, and the
+// compaction, with the feedback each shows and the committed view each reads.
+// The AppConnection never talks to a Host: the test raises its callbacks, so
+// a snapshot, a new generation and each wait for a committed view happen
+// where the test says. The Host commands are answered at the client's native
+// bridge, by command name, the same however the client sends them; the
+// receipt read of a lost resend goes through `fetchSnapshot`, which the test
+// answers.
 
 const fixture = JSON.parse(
   readFileSync(
@@ -125,6 +127,9 @@ const command = {
   editInput: "metawork.tasks.editInput",
   retrySessionClose: "metawork.tasks.retrySessionClose",
   compact: "metawork.tasks.compact",
+  recover: "metawork.tasks.recover",
+  deleteInput: "metawork.tasks.deleteInput",
+  restartExecution: "metawork.execution.restart",
 };
 
 function deferred() {
@@ -164,16 +169,24 @@ function finishedRun(overrides = {}) {
       cause: null,
       diagnosticDisposition: "absent",
       recordingIncomplete: false,
-      feedback: {
-        guidance: "none",
-        reason: null,
-        offerInputPreparation: false,
-      },
+      feedback: { guidance: "none", reason: null },
       environmentFault: null,
       modelError: null,
+      executionLoss: null,
     },
     ...overrides,
   });
+}
+
+/** A message the user stopped before it started, its copy kept. */
+function stoppedInput(operationId = "stopped-1") {
+  return {
+    ...failedInput(operationId),
+    input: { kind: "text", text: "Stopped before it ran", redacted: false },
+    state: "cancelled",
+    reason: null,
+    queue: null,
+  };
 }
 
 /** A message the Host did not run and offers to send again. */
@@ -473,7 +486,7 @@ function editableTask(task) {
   );
 }
 
-test("an accepted edit brings back the messages queued behind it; a refused one leaves the draft and says why", async (ctx) => {
+test("an edit leaves the draft as it is: a refused one says why, an accepted one brings nothing back", async (ctx) => {
   const app = await renderApp(ctx, { setup: editableTask });
   const runId = app.task.runs[0].id;
   await edit("Edited request");
@@ -505,9 +518,9 @@ test("an accepted edit brings back the messages queued behind it; a refused one 
     command.editInput,
     accepted("3", app.named(command.editInput)[1][1].operationId),
   );
-  await waitFor(() =>
-    assert.equal(composerInput().value, "Queued first\n\nQueued second"),
-  );
+  // The messages queued behind it stay in the conversation as stopped,
+  // each with its own resend: none of them goes back to the draft.
+  assert.equal(composerInput().value, "");
   // The editor closes once the view the edit waits for is read.
   assert.ok(
     screen.queryByRole("textbox", { name: t("input.edit") }) !== null,
@@ -518,6 +531,162 @@ test("an accepted edit brings back the messages queued behind it; a refused one 
     screen.queryByRole("textbox", { name: t("input.edit") }),
     "the editor",
   );
+});
+
+test("a stopped message resends from its kept copy or is deleted; each reads the view, a lost delete is unconfirmed", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup: (task) => (task.inputSubmissions = [stoppedInput()]),
+  });
+  const before = app.refreshes.length;
+  assertNotShown(
+    screen.queryByRole("button", { name: t("input.retry_original") }),
+    "a failed message's resend",
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: t("input.resend") }),
+  );
+  await waitFor(() => assert.equal(app.named(command.retryInput).length, 1));
+  const [, resend] = app.named(command.retryInput)[0];
+  assert.equal(resend.taskId, "3");
+  assert.equal(resend.originalOperationId, "stopped-1");
+  await app.answer(command.retryInput, accepted("3", resend.operationId));
+  assert.equal(app.refreshes.length, before + 1);
+  await app.viewsRead();
+  const remove = screen.getByRole("button", { name: t("input.delete") });
+  fireEvent.click(remove);
+  fireEvent.click(remove);
+  await waitFor(() => assert.equal(app.named(command.deleteInput).length, 1));
+  assert.deepEqual(app.named(command.deleteInput)[0][1], {
+    taskId: "3",
+    operationId: "stopped-1",
+  });
+  await app.answer(command.deleteInput, {
+    taskId: "3",
+    operationId: "stopped-1",
+    deleted: false,
+    reason: "not_stopped",
+  });
+  assert.equal(notices(t("feedback.unconfirmed")), 0);
+  assert.equal(app.refreshes.length, before + 2);
+  await app.viewsRead();
+  fireEvent.click(remove);
+  await waitFor(() => assert.equal(app.named(command.deleteInput).length, 2));
+  await app.fail(command.deleteInput, new Error("lost"));
+  // A lost delete asks for no receipt.
+  assert.equal(app.receiptReads.length, 0);
+  assert.equal(notices(t("feedback.unconfirmed")), 1);
+  assert.equal(app.refreshes.length, before + 3);
+});
+
+/** Task 3 with a failed last Run the Host offers to continue. */
+function continuableTask(task) {
+  task.runs = [
+    finishedRun({
+      phase: "failed",
+      terminal: { ...finishedRun().terminal, outcome: "failed" },
+      recovery: { action: "continue", blocker: null },
+    }),
+  ];
+}
+
+test("Continue goes once at a time; a refusal says why, a lost answer is unconfirmed, each reads the view", async (ctx) => {
+  const app = await renderApp(ctx, { setup: continuableTask });
+  const runId = app.task.runs[0].id;
+  const before = app.refreshes.length;
+  const resume = await screen.findByRole("button", { name: t("run.continue") });
+  fireEvent.click(resume);
+  fireEvent.click(resume);
+  await waitFor(() => assert.equal(app.named(command.recover).length, 1));
+  const [, payload] = app.named(command.recover)[0];
+  assert.deepEqual(
+    {
+      taskId: payload.taskId,
+      sourceRunId: payload.sourceRunId,
+      action: payload.action,
+      text: payload.text,
+    },
+    {
+      taskId: "3",
+      sourceRunId: runId,
+      action: "continue",
+      text: t("run.continue_message"),
+    },
+  );
+  await app.answer(
+    command.recover,
+    refused("3", payload.operationId, "continue_unavailable"),
+  );
+  assert.equal(notices(t("mutation.reason.continue_unavailable")), 1);
+  assert.equal(app.refreshes.length, before + 1);
+  await app.viewsRead();
+  fireEvent.click(resume);
+  await waitFor(() => assert.equal(app.named(command.recover).length, 2));
+  const lost = app.named(command.recover)[1][1].operationId;
+  await app.fail(command.recover, new Error("lost"));
+  // A lost answer is read back by this operation's receipt, as a lost
+  // resend is; unobserved, it stays unconfirmed and nothing is sent again.
+  await waitFor(() => assert.equal(app.receiptReads.length, 1));
+  assert.deepEqual(app.receiptReads[0].receipts, [
+    { taskId: "3", operationId: lost },
+  ]);
+  assert.equal(notices(t("feedback.unconfirmed")), 1);
+  assert.equal(app.named(command.recover).length, 2);
+  assert.equal(app.refreshes.length, before + 2);
+  await app.viewsRead();
+  // Asking again names the same operation until the Host answers for it.
+  fireEvent.click(resume);
+  await waitFor(() => assert.equal(app.named(command.recover).length, 3));
+  assert.equal(app.named(command.recover)[2][1].operationId, lost);
+  await app.answer(command.recover, accepted("3", lost));
+  assert.equal(app.refreshes.length, before + 3);
+  assert.equal(composerInput().value, "");
+});
+
+/** Task 3 whose last turn was lost with its process, starts paused. */
+function lostTask(task, snapshot) {
+  snapshot.execution = { availability: "paused", restartAvailable: true };
+  task.runs = [
+    finishedRun({
+      phase: "interrupted",
+      terminal: {
+        ...finishedRun().terminal,
+        outcome: "interrupted",
+        cause: "session_close",
+        executionLoss: "resource_exhaustion",
+      },
+    }),
+  ];
+}
+
+test("Restart lets the execution process start again and continues nothing; shutting down is told", async (ctx) => {
+  const app = await renderApp(ctx, { setup: lostTask });
+  assert.ok(
+    (await screen.findByText(t("run.execution_loss.resource_exhaustion"))) !==
+      null,
+  );
+  const before = app.refreshes.length;
+  const restart = screen.getByRole("button", {
+    name: t("run.restart_execution"),
+  });
+  fireEvent.click(restart);
+  fireEvent.click(restart);
+  await waitFor(() =>
+    assert.equal(app.named(command.restartExecution).length, 1),
+  );
+  assert.deepEqual(app.named(command.restartExecution)[0][1], {});
+  await app.answer(command.restartExecution, { outcome: "shutting_down" });
+  assert.equal(notices(t("execution.restart_shutting_down")), 1);
+  assert.equal(app.refreshes.length, before + 1);
+  await app.viewsRead();
+  fireEvent.click(restart);
+  await waitFor(() =>
+    assert.equal(app.named(command.restartExecution).length, 2),
+  );
+  await app.answer(command.restartExecution, { outcome: "resumed" });
+  assert.equal(app.refreshes.length, before + 2);
+  // Nothing was continued: no Task command went with it.
+  assert.equal(app.named(command.recover).length, 0);
+  assert.equal(notices(t("feedback.unconfirmed")), 0);
 });
 
 test("an edit whose answer is lost says it is unconfirmed and leaves the draft", async (ctx) => {
@@ -610,7 +779,7 @@ test("a compaction the Host refuses reads the view before it says why; one that 
 
 // What a new generation does to an answer of an older one.
 
-test("an edit accepted after a new generation began still brings back the queued messages", async (ctx) => {
+test("an edit accepted after a new generation began leaves the draft as it is", async (ctx) => {
   const app = await renderApp(ctx, { setup: editableTask });
   await edit("Edited request");
   await waitFor(() => assert.equal(app.named(command.editInput).length, 1));
@@ -618,13 +787,13 @@ test("an edit accepted after a new generation began still brings back the queued
   fireEvent.click(document.querySelector('.task-list [data-task-id="3"]'));
   await app.publish();
   await app.viewsRead();
+  fireEvent.change(composerInput(), { target: { value: "Written meanwhile" } });
   await app.answer(
     command.editInput,
     accepted("3", app.named(command.editInput)[0][1].operationId),
   );
-  await waitFor(() =>
-    assert.equal(composerInput().value, "Queued first\n\nQueued second"),
-  );
+  await app.viewsRead();
+  assert.equal(composerInput().value, "Written meanwhile");
 });
 
 // D9: an answer of an older generation ends in it. It shows nothing and
@@ -671,6 +840,32 @@ test("a resend whose answer is lost in a newer generation asks no receipt and re
   assert.equal(app.receiptReads.length, 0);
   assert.equal(app.refreshes.length, views);
   assert.equal(notices(t("feedback.unconfirmed")), 0);
+});
+
+test("a continue cut off by a new generation keeps its operation id for the next click", async (ctx) => {
+  const app = await renderApp(ctx, { setup: continuableTask });
+  const resume = await screen.findByRole("button", { name: t("run.continue") });
+  fireEvent.click(resume);
+  await waitFor(() => assert.equal(app.named(command.recover).length, 1));
+  const first = app.named(command.recover)[0][1].operationId;
+  // The answer arrives in a generation the request did not start in: it
+  // ends there, unread, and asks no receipt.
+  const views = await newGeneration(app);
+  await app.fail(command.recover, new Error("lost"));
+  assert.equal(app.receiptReads.length, 0);
+  assert.equal(app.refreshes.length, views);
+  // The new generation shows the Task again. Asking again names the same
+  // operation: the Host answers it with the continuation the first one may
+  // have started.
+  fireEvent.click(document.querySelector('.task-list [data-task-id="3"]'));
+  await app.publish();
+  await app.viewsRead();
+  fireEvent.click(
+    await screen.findByRole("button", { name: t("run.continue") }),
+  );
+  await waitFor(() => assert.equal(app.named(command.recover).length, 2));
+  assert.equal(app.named(command.recover)[1][1].operationId, first);
+  await app.answer(command.recover, accepted("3", first));
 });
 
 test("a discard answered in a newer generation reads no view", async (ctx) => {

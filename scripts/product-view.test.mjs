@@ -234,10 +234,10 @@ test("a history page Run keeps completed MCP groups and must carry its manifest 
       feedback: {
         guidance: "none",
         reason: null,
-        offerInputPreparation: false,
       },
       environmentFault: null,
       modelError: null,
+      executionLoss: null,
     },
   };
   older.process.segments = [

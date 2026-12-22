@@ -57,6 +57,7 @@ import type {
   PendingUi,
   RunInputView,
   RunEnvironmentFault,
+  ExecutionStatus,
   RunManifest,
   RunOutcome,
   RunView,
@@ -333,9 +334,13 @@ function terminalNoticeLabel(
         ? environmentFaultLabel(environmentFault, t, connectorName)
         : terminal.outcome === "stopped" && terminal.cause === "tool_failure"
           ? t("run.stopped.tool_loop")
-          : terminal.cause
-            ? t(`cause.${terminal.cause}`)
-            : null;
+          : terminal.cause === "session_close" && terminal.executionLoss
+            ? // Why its process went, as recorded for this turn when the
+              // loss was noticed, never the process's state now.
+              t(`run.execution_loss.${terminal.executionLoss}`)
+            : terminal.cause
+              ? t(`cause.${terminal.cause}`)
+              : null;
   const outcomeLabel = reason
     ? run.output.responseKind === "partial"
       ? t("run.terminal.partial_reason", { reason })
@@ -642,17 +647,25 @@ type TaskContentProps = {
   synchronized: boolean;
   requestingStop: boolean;
   revision: string;
-  composerHasDraft: boolean;
-  retryAvailable: boolean;
   responseDisabled: boolean;
+  /** What starting the execution process meets now (#701). */
+  execution?: ExecutionStatus;
   fileChangesEnabled: boolean;
   outputsEnabled: boolean;
   webLink: MarkdownWebLink;
   onCompact?: () => void;
   onInspectDraft?: () => void;
-  onPrepareRetry: (input: RunInputView, taskId: string, runId: string) => void;
+  /**
+   * Continues an ended turn the Host offers to continue (#701); `text` is
+   * the message the user sees.
+   */
+  onContinueRun?: (taskId: string, runId: string, text: string) => void;
+  /** Lets the execution process start again after its losses paused it. */
+  onRestartExecution?: (taskId: string) => void;
   onRetryInput?: (taskId: string, operationId: string) => void;
   onDiscardInputRetry?: (taskId: string, operationId: string) => void;
+  /** Deletes a message the user stopped before it started. */
+  onDeleteInput?: (taskId: string, operationId: string) => void;
   /**
    * Replaces one earlier message and reruns the conversation from it. The
    * text is this run's own recorded input as the user edited it; nothing here
@@ -737,18 +750,19 @@ export function TaskContent({
   synchronized = true,
   requestingStop,
   revision,
-  composerHasDraft,
-  retryAvailable,
   responseDisabled,
+  execution,
   fileChangesEnabled,
   outputsEnabled,
   onShowOutputs: onShowOutputsProp,
   webLink,
   onCompact,
   onInspectDraft,
-  onPrepareRetry: onPrepareRetryProp,
+  onContinueRun: onContinueRunProp,
+  onRestartExecution: onRestartExecutionProp,
   onRetryInput: onRetryInputProp,
   onDiscardInputRetry: onDiscardInputRetryProp,
+  onDeleteInput: onDeleteInputProp,
   onEditInput: onEditInputProp,
   onOpenSettings: onOpenSettingsProp,
   onOpenConnectors: onOpenConnectorsProp,
@@ -775,9 +789,11 @@ export function TaskContent({
   memory,
 }: TaskContentProps) {
   const { locale, t } = useI18n();
-  const onPrepareRetry = useEventCallback(onPrepareRetryProp);
+  const onContinueRun = useEventCallback(onContinueRunProp);
+  const onRestartExecution = useEventCallback(onRestartExecutionProp);
   const onRetryInput = useEventCallback(onRetryInputProp);
   const onDiscardInputRetry = useEventCallback(onDiscardInputRetryProp);
+  const onDeleteInput = useEventCallback(onDeleteInputProp);
   const onEditInput = useEventCallback(onEditInputProp);
   const onOpenSettings = useEventCallback(onOpenSettingsProp);
   const onOpenConnectors = useEventCallback(onOpenConnectorsProp);
@@ -884,6 +900,10 @@ export function TaskContent({
     !retryDisabled &&
     task?.activeOperation === null &&
     task?.approvalChange === null;
+  // No recovery is offered while anything else holds the Task (#701).
+  const taskIdle =
+    canEdit &&
+    !task?.inputSubmissions.some((record) => record.state === "waiting");
   const localNodes = new Map(
     localSubmissions?.map((item) => [item.operationId, item.content]),
   );
@@ -1073,7 +1093,38 @@ export function TaskContent({
                     {t("run.review_draft")}
                   </Button>
                 )}
+              {taskId && record.state === "cancelled" && onDeleteInput && (
+                // A message the user stopped before it started: sent again
+                // on its own while its copy is kept, or deleted (#701).
+                <div className="flex flex-wrap gap-2">
+                  {record.retryAvailable && onRetryInput && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={retryDisabled}
+                      onClick={() =>
+                        onRetryInput(taskId, record.submission.operationId)
+                      }
+                    >
+                      {t("input.resend")}
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    disabled={!synchronized}
+                    onClick={() =>
+                      onDeleteInput(taskId, record.submission.operationId)
+                    }
+                  >
+                    {t("input.delete")}
+                  </Button>
+                </div>
+              )}
               {taskId &&
+                record.state === "failed" &&
                 record.retryAvailable &&
                 onRetryInput &&
                 onDiscardInputRetry && (
@@ -1142,6 +1193,7 @@ export function TaskContent({
       synchronized,
       onRetryInput,
       onDiscardInputRetry,
+      onDeleteInput,
       loadAttachmentThumbnail,
       onOpenSentAttachment,
     ],
@@ -1755,8 +1807,8 @@ export function TaskContent({
               localNodes={runPlan.local.length ? localNodes : undefined}
               synchronized={synchronized}
               requestingStop={requestingStop}
-              retryAvailable={retryAvailable}
-              composerHasDraft={composerHasDraft}
+              execution={execution}
+              taskIdle={taskIdle}
               responseDisabled={responseDisabled}
               fileChangesEnabled={fileChangesEnabled}
               outputsEnabled={outputsEnabled}
@@ -1767,7 +1819,10 @@ export function TaskContent({
               workspaceRoot={workspaceRoot}
               onPreviewWorkspaceFile={onPreviewWorkspaceFile}
               onCompact={task.compactBlocker === null ? onCompact : undefined}
-              onPrepareRetry={onPrepareRetry}
+              onContinueRun={onContinueRunProp ? onContinueRun : undefined}
+              onRestartExecution={
+                onRestartExecutionProp ? onRestartExecution : undefined
+              }
               onRetryInput={onRetryInput}
               onDiscardInputRetry={onDiscardInputRetry}
               onOpenSettings={onOpenSettings}
@@ -1824,8 +1879,7 @@ type RunExchangeProps = Pick<
   TaskContentProps,
   | "synchronized"
   | "requestingStop"
-  | "retryAvailable"
-  | "composerHasDraft"
+  | "execution"
   | "responseDisabled"
   | "fileChangesEnabled"
   | "outputsEnabled"
@@ -1835,7 +1889,8 @@ type RunExchangeProps = Pick<
   | "workspaceRoot"
   | "onPreviewWorkspaceFile"
   | "onCompact"
-  | "onPrepareRetry"
+  | "onContinueRun"
+  | "onRestartExecution"
   | "onRetryInput"
   | "onDiscardInputRetry"
   | "onOpenSettings"
@@ -1861,6 +1916,8 @@ type RunExchangeProps = Pick<
   pendingUi?: ReactNode;
   reviewingPermission: boolean;
   retryDisabled: boolean;
+  /** No operation, approval change or queued message holds the Task. */
+  taskIdle: boolean;
   rechargeAvailable?: boolean;
   rechargeBusy?: boolean;
   /** The recharge page this card asked for did not open. */
@@ -1881,8 +1938,8 @@ type DisplayEntry = RunReadingEntry | ProcessFold;
 const RunExchange = memo(function RunExchange({
   synchronized,
   requestingStop,
-  retryAvailable,
-  composerHasDraft,
+  execution,
+  taskIdle,
   responseDisabled,
   fileChangesEnabled,
   outputsEnabled,
@@ -1893,7 +1950,8 @@ const RunExchange = memo(function RunExchange({
   workspaceRoot,
   onPreviewWorkspaceFile,
   onCompact,
-  onPrepareRetry,
+  onContinueRun,
+  onRestartExecution,
   onRetryInput,
   onDiscardInputRetry,
   onOpenSettings,
@@ -1957,14 +2015,32 @@ const RunExchange = memo(function RunExchange({
     Boolean(rechargeAction) ||
     (settingsTarget !== null && onOpenSettings !== undefined) ||
     connectorAction;
-  const canPrepareInput =
+  // The Host decided, on the whole Task, whether this ended turn may be
+  // continued (#701); the Task is idle when the card offers it.
+  const canContinue =
     isCurrent &&
     synchronized &&
-    retryAvailable &&
-    terminal?.feedback.offerInputPreparation &&
-    !run.input.redacted;
-  const prepareInput = () => onPrepareRetry(run.input, taskId, run.id);
-  const prepareInMenu = primarySettingsAction && canPrepareInput;
+    taskIdle &&
+    run.recovery?.action === "continue" &&
+    onContinueRun !== undefined;
+  const continueRun = () =>
+    onContinueRun?.(taskId, run.id, t("run.continue_message"));
+  const continueInMenu = primarySettingsAction && canContinue;
+  const recoveryBlocker = isCurrent ? (run.recovery?.blocker ?? null) : null;
+  // The turn's own record of why its process went; a paused start policy
+  // is lifted from here, which starts nothing by itself.
+  const restartExecution =
+    isCurrent &&
+    terminal?.executionLoss != null &&
+    execution?.availability === "paused" &&
+    execution.restartAvailable &&
+    onRestartExecution !== undefined;
+  // Stop does not hold back the tools of a batch that had not started yet:
+  // they may still have run, so the card says to look before continuing.
+  const stoppedWithTools =
+    terminal?.outcome === "cancelled" &&
+    terminal.cause === "user_cancel" &&
+    run.toolLog.count !== "0";
   const guidanceText =
     guidance &&
     guidance !== "none" &&
@@ -2148,7 +2224,7 @@ const RunExchange = memo(function RunExchange({
     disabled: !synchronized || requestingStop,
   });
   const terminalNotice = presentation.showTerminalNotice && terminal !== null;
-  const runOptions = Boolean(prepareInMenu || reportError);
+  const runOptions = Boolean(continueInMenu || reportError);
   const coverageExcluded = run.conversationCoverage === "excluded";
   // The status bar is the reply's last line: when the supplement shows
   // something, the bar leaves the reply's last message to read below it.
@@ -2209,7 +2285,11 @@ const RunExchange = memo(function RunExchange({
             }
             announce={announceTerminal}
             action={
-              primarySettingsAction || canPrepareInput || compact || unsent ? (
+              primarySettingsAction ||
+              canContinue ||
+              restartExecution ||
+              compact ||
+              unsent ? (
                 <div className="run-terminal-actions">
                   {compact && (
                     <button
@@ -2275,24 +2355,27 @@ const RunExchange = memo(function RunExchange({
                           : "run.model_error.open_models",
                       )}
                     </button>
-                  ) : canPrepareInput ? (
+                  ) : canContinue ? (
                     <button
                       className="ai-activity-retry focus-ring"
-                      data-primary={guidance === "prepare_retry"}
-                      title={t(
-                        composerHasDraft
-                          ? "run.review_draft_help"
-                          : "run.retry_help",
-                      )}
-                      onClick={prepareInput}
+                      data-primary="true"
+                      title={t("run.continue_help")}
+                      disabled={responseDisabled}
+                      onClick={continueRun}
                     >
-                      {t(
-                        composerHasDraft
-                          ? "run.review_draft"
-                          : "run.prepare_retry",
-                      )}
+                      {t("run.continue")}
                     </button>
                   ) : null}
+                  {restartExecution && (
+                    <button
+                      className="ai-activity-retry focus-ring"
+                      title={t("run.restart_execution_help")}
+                      disabled={responseDisabled || !synchronized}
+                      onClick={() => onRestartExecution?.(taskId)}
+                    >
+                      {t("run.restart_execution")}
+                    </button>
+                  )}
                   {rechargeAction && rechargeFailed && (
                     <span className="run-terminal-action-result">
                       {t("account.recharge_open_failed")}
@@ -2303,7 +2386,7 @@ const RunExchange = memo(function RunExchange({
             }
           />
         )}
-        {(prepareInMenu || reportError) && (
+        {(continueInMenu || reportError) && (
           <Menu.Root>
             <Menu.Trigger
               className="icon-button run-options"
@@ -2315,13 +2398,9 @@ const RunExchange = memo(function RunExchange({
             <Menu.Portal>
               <Menu.Positioner>
                 <Menu.Popup>
-                  {prepareInMenu && (
-                    <Menu.Item onClick={prepareInput}>
-                      {t(
-                        composerHasDraft
-                          ? "run.review_draft"
-                          : "run.prepare_retry",
-                      )}
+                  {continueInMenu && (
+                    <Menu.Item onClick={continueRun}>
+                      {t("run.continue")}
                     </Menu.Item>
                   )}
                   {reportError && (
@@ -2341,6 +2420,16 @@ const RunExchange = memo(function RunExchange({
           role="note"
         >
           {t("run.conversation_history_excluded")}
+        </p>
+      )}
+      {isCurrent && stoppedWithTools && (
+        <p className="projection-notice" role="note">
+          {t("run.stopped_tools_may_have_run")}
+        </p>
+      )}
+      {recoveryBlocker && (
+        <p className="projection-notice" role="note">
+          {t(`run.recovery_blocker.${recoveryBlocker}`)}
         </p>
       )}
       {!footerAt && responseFooter}

@@ -175,6 +175,8 @@ pub const default_heartbeat_deadline_ms: u64 = 5_000;
 const callback_stack_bytes: usize = 4 * 1024 * 1024;
 
 pub const RouteRange = struct {
+    pub const Cause = supervision.Cause;
+
     first: u64,
     end: u64,
     /// The latest process lost: its id, and the wall-clock time just before

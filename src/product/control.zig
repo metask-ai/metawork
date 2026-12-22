@@ -11,6 +11,12 @@ pub const durable_budget = runtime_impl.durable_budget;
 pub const checkpoint_export_limits = runtime_impl.checkpoint_export_limits;
 pub const Protocol = runtime_impl.Protocol;
 pub const PermissionProfile = runtime_impl.PermissionProfile;
+/// Why an execution process that took Runs with it went (#701).
+pub const ExecutionLoss = runtime_impl.ExecutionLoss;
+pub const ExecutionAvailability = runtime_impl.ExecutionAvailability;
+pub const ExecutionStatus = runtime_impl.ExecutionStatus;
+pub const ExecutionRestart = runtime_impl.ExecutionRestart;
+pub const ExecutionStatusPort = runtime_impl.ExecutionStatusPort;
 pub const ApprovalMode = runtime_impl.ApprovalMode;
 pub const PermissionInteraction = runtime_impl.PermissionInteraction;
 pub const permission_profiles_available = runtime_impl.permission_profiles_available;

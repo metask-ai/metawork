@@ -528,7 +528,7 @@ test("Global search skips filtered pages and discards a closed search session", 
   );
 });
 
-test("a stopped tool loop prepares a local draft and preserves existing edits", async (ctx) => {
+test("a stopped tool loop offers Continue by its turn and leaves the draft being written as it is", async (ctx) => {
   const run = {
     ...structuredClone(initialSnapshot.tasks[0].runs[0]),
     phase: "stopped",
@@ -540,26 +540,35 @@ test("a stopped tool loop prepares a local draft and preserves existing edits", 
       environmentFault: null,
       modelError: null,
       recordingIncomplete: false,
-      feedback: {
-        guidance: "review_changes",
-        reason: null,
-        offerInputPreparation: true,
-      },
+      feedback: { guidance: "review_changes", reason: null },
+      executionLoss: null,
     },
+    recovery: { action: "continue", blocker: null },
   };
+  const recovered = [];
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "recover",
+    async (operationId, taskId, sourceRunId, text) => {
+      recovered.push({ taskId, sourceRunId, text });
+      return { taskId, operationId, outcome: "accepted", reason: null };
+    },
+  );
   const { user } = await renderApp(ctx, { historyRuns: [run] });
   await user.click(taskRows("3")[0]);
-  await user.click(
-    await screen.findByRole("button", { name: "Copy to input box" }),
-  );
+  const resume = await screen.findByRole("button", { name: "Continue" });
   const editor = document.querySelector(".ai-composer textarea");
-  await waitFor(() => assert.equal(editor.value, run.input.text));
   fireEvent.change(editor, { target: { value: "My existing draft" } });
-  await user.click(
-    await screen.findByRole("button", { name: "Review current draft" }),
+  await user.click(resume);
+  await waitFor(() =>
+    assert.deepEqual(recovered, [
+      { taskId: "3", sourceRunId: run.id, text: "Continue" },
+    ]),
   );
-  await waitFor(() => assertFocused(editor));
   assert.equal(editor.value, "My existing draft");
+  assert.ok(
+    screen.queryByRole("button", { name: "Review current draft" }) === null,
+  );
 });
 
 test("Composer recalls only the current Task's saved text after remount and pages without moving the conversation reader", async (ctx) => {
@@ -576,10 +585,10 @@ test("Composer recalls only the current Task's saved text after remount and page
         feedback: {
           guidance: "none",
           reason: null,
-          offerInputPreparation: false,
         },
         environmentFault: null,
         modelError: null,
+        executionLoss: null,
       },
       input: { kind: "text", text, redacted: false },
       additionalInputs: [],

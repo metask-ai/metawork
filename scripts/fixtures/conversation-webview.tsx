@@ -88,6 +88,7 @@ const base = {
   id: "9",
   conversationCoverage: "included",
   editAdmitted: false,
+  recovery: null,
   phase: "running",
   execution: {
     generation: "7",
@@ -156,8 +157,9 @@ const terminal = {
   cause: null,
   diagnosticDisposition: "absent",
   recordingIncomplete: false,
-  feedback: { guidance: "none", reason: null, offerInputPreparation: false },
+  feedback: { guidance: "none", reason: null },
   modelError: null,
+  executionLoss: null,
 };
 const done = {
   ...base,
@@ -247,13 +249,10 @@ function render(stage: string) {
           snapshotReceivedAt={null}
           synchronized={stage !== "invalidated"}
           requestingStop={false}
-          composerHasDraft={false}
-          retryAvailable={false}
           responseDisabled={false}
           fileChangesEnabled={false}
           outputsEnabled={false}
           webLink={{ open() {} } as never}
-          onPrepareRetry={() => {}}
           onPreviewFile={() => {}}
           loadFilePreview={loadFilePreview as never}
           onReviewFileChanges={() => {}}

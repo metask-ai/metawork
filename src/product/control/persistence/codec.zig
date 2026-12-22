@@ -796,6 +796,10 @@ fn writeRun(batch: *Batch, v: wire.RunWire, task_id: u64, position: usize) !void
         .coverage = t(v.coverage),
         .conversation_position = try batch.ou(v.conversation_position),
         .superseded_by_run_id = try batch.ou(v.superseded_by_run_id),
+        .recovery_source_run_id = try batch.ou(v.recovery_source_run_id),
+        .execution_loss = ot(v.execution_loss),
+        .core_received_input = if (v.core_received_input) |value| boolean(value) else sql.Value.null_value,
+        .unfinished_tool_names_json = if (v.unfinished_tools.len == 0) sql.Value.null_value else try batch.json(v.unfinished_tools),
         .generation = try batch.u(v.generation),
         .execution_generation = try batch.u(v.execution_generation),
         .execution_protocol = t(v.execution_protocol),
@@ -838,6 +842,11 @@ fn readRun(row: Record) !wire.RunWire {
     v.coverage = try row.t("coverage");
     v.conversation_position = try row.ou("conversation_position");
     v.superseded_by_run_id = try row.ou("superseded_by_run_id");
+    v.recovery_source_run_id = try row.ou("recovery_source_run_id");
+    v.execution_loss = try row.ot("execution_loss");
+    v.core_received_input = if (try row.isNull("core_received_input")) null else try row.boolean("core_received_input");
+    // Each name is a JSON string: an array of byte values is refused.
+    v.unfinished_tools = try row.ojson([]const wire.UnfinishedToolName, "unfinished_tool_names_json") orelse &.{};
     v.generation = try row.u("generation");
     v.execution_generation = try row.u("execution_generation");
     v.execution_protocol = try row.t("execution_protocol");
@@ -990,8 +999,10 @@ comptime {
     if (std.meta.fields(wire.TaskWire).len != 33) @compileError("Review every history SQL field mapping after TaskWire changes");
     if (std.meta.fields(wire.ModelIntentWire).len != 3) @compileError("Review every history SQL field mapping after ModelIntentWire changes");
     // model_error and environment_fault are nullable typed JSON values read
-    // and written with their Run.
-    if (std.meta.fields(wire.RunWire).len != 38) @compileError("Review every history SQL field mapping after RunWire changes");
+    // and written with their Run; recovery_source_run_id, execution_loss,
+    // core_received_input and the unfinished tool names are their own
+    // columns (migration 31).
+    if (std.meta.fields(wire.RunWire).len != 42) @compileError("Review every history SQL field mapping after RunWire changes");
     // batch.json/row.json preserve the full typed input, including its reading anchor.
     if (std.meta.fields(wire.AdditionalInputWire).len != 11) @compileError("Review history input JSON mapping after AdditionalInputWire changes");
     if (std.meta.fields(wire.ToolWire).len != 15) @compileError("Review every history SQL field mapping after ToolWire changes");

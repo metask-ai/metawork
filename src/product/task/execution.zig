@@ -220,6 +220,7 @@ pub fn executeRun(context: *anyopaque) void {
     var agent_run = switch (job.sessionAccess().beginRunOutcome(run.id)) {
         .run => |value| value,
         .failure => |failure| {
+            _ = run.core_handoff.cmpxchgStrong(.unknown, .not_handed, .acq_rel, .acquire);
             run.agent_handoff.store(.finishing, .release);
             commitBeginFailure(job.projector, run, failure);
             job.notifier.notify();
@@ -227,6 +228,9 @@ pub fn executeRun(context: *anyopaque) void {
         },
     };
     run.execution.?.run_control = agent_run.control();
+    // The Agent began the Run: its input is Core's from here, whatever ends
+    // it, a lost process included (#701). Published with the handoff below.
+    run.core_handoff.store(.handed, .release);
     // Pair with requestRunTermination so both sides cannot miss the handoff.
     run.agent_handoff.store(.running, .seq_cst);
     if (run.pending_termination.load(.seq_cst) != .none) {
@@ -416,6 +420,8 @@ pub fn cancelRun(context: *anyopaque) void {
     defer job.finish();
     const run = job.run;
     _ = run.pending_termination.cmpxchgStrong(.none, .app_shutdown, .acq_rel, .acquire);
+    // Stopped before it began: Core never had its input.
+    _ = run.core_handoff.cmpxchgStrong(.unknown, .not_handed, .acq_rel, .acquire);
     const signal = policy.pendingTerminationSignal(run);
     const decision = policy.decisionForSignal(signal);
     const interruption = switch (signal) {

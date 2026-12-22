@@ -24,7 +24,6 @@ import { useStore } from "../../../stores/react/use-store.ts";
 import { snapshotStore } from "../../../stores/snapshot.ts";
 import { selectableTask } from "../../../stores/task-visibility.ts";
 import {
-  composerDraftHasContent,
   draftWithoutAttachments,
   emptyComposerDraft,
   runInputSkill,
@@ -39,14 +38,10 @@ import {
   TaskStopFeedbackController,
   type TaskStopFeedback,
 } from "../task-stop-feedback.ts";
-import {
-  localSubmissionQueued,
-  queuedStopPlan,
-  returnedQueuedTexts,
-  taskHasWork,
-} from "../message-queue.ts";
+import { localSubmissionQueued, taskHasWork } from "../message-queue.ts";
 import type { DraftAudience } from "./attachments.ts";
 import type { ComposerDrafts } from "./drafts.ts";
+import { newComposerOperationId } from "../drafts.ts";
 
 /** The Host requests the submission sends itself (D13). */
 type SubmissionHost = {
@@ -84,7 +79,62 @@ export type LocalTaskSubmission = {
   blockingTaskId?: string;
   reusableDraft?: boolean;
   inputSize?: InputSizeLimit;
+  /**
+   * The request it was sent with, kept once the Host refused it or its
+   * answer was lost: a resend reuses it as it is, without the Composer
+   * (#701).
+   */
+  request?: SubmissionSend;
 };
+
+/**
+ * Refusals a resend of the same request meets again: it carries the
+ * choices, catalog and content the Host turned down.
+ */
+const refusalsARepeatMeets: ReadonlySet<string> = new Set([
+  "handoff_changed",
+  "model_selection_changed",
+  "workspace_changed",
+  "stale_catalog",
+  "skill_not_found",
+  "invalid_skill_arguments",
+  "missing_instruction",
+  "invalid_input",
+  "unsupported_input",
+  "unsupported_attachment",
+  "combined_input_too_large",
+]);
+
+/**
+ * Whether a local message may be sent again from its own record (#701): it
+ * did not run, on this connection, for a reason the same request can get
+ * past, and what it names is still held. A refused one keeps its files
+ * unless they were taken back; one whose lost answer the Host's receipt
+ * resolved as not executed holds no files any more, so only its text or
+ * Skill goes again. A result that is unknown waits for its receipt, and a
+ * creation whose outcome is unknown is never made again: such a record
+ * never reads failed.
+ */
+export function localResendAvailable(
+  entry: LocalTaskSubmission,
+  generation: string,
+) {
+  if (
+    entry.state !== "failed" ||
+    entry.request === undefined ||
+    entry.generation !== generation ||
+    entry.inputSize !== undefined ||
+    (entry.reason !== undefined && refusalsARepeatMeets.has(entry.reason))
+  )
+    return false;
+  if (entry.reusableDraft === true)
+    // Files taken back from a refused draft are no longer held.
+    return !(
+      "attachmentsReloadRequired" in entry.draft &&
+      entry.draft.attachmentsReloadRequired
+    );
+  return entry.taskId !== null && entry.request.input.kind !== "multimodal";
+}
 
 function pendingSubmission(entry: LocalTaskSubmission) {
   return (
@@ -150,8 +200,6 @@ export type ComposerSubmissionInput = {
   readingAnchor(task: TaskView | null, sequence: number): LocalSubmissionAnchor;
   /** The Run's: keeps a Task's history back to `runId` (features/tasks). */
   retainHistory(taskId: string, runId: string): void;
-  /** Puts the text of queued messages a Stop took out back in the draft. */
-  returnQueuedText(taskId: string, texts: readonly string[]): void;
 };
 
 /** One message for `send`, after its draft was admitted. */
@@ -191,7 +239,6 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
     newTaskDrafts,
     newTaskDraftId,
     composerDraftRef,
-    updateComposerDraft,
     composerDraftScope,
     composerDraftScopeRef,
     submissionSessions: {
@@ -655,27 +702,24 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
   }
 
   /**
-   * Stops `taskId`. Its queued messages go back to the draft when all of
-   * them fit there as text (D1): the Host takes back the ones this window
-   * read, by id, and the text comes back for each of them the Host then no
-   * longer has, whatever became of the acknowledgement.
+   * Stops `taskId`. Its queued messages stay in the conversation as
+   * stopped, each with its own resend and delete; the draft is untouched
+   * (#701).
    */
   async function stopTask(taskId: string) {
-    const taskOf = () =>
-      snapshotStore.get()?.tasks.find((task) => task.id === taskId);
-    const plan = queuedStopPlan(taskOf(), taskDrafts.getDraft(taskId));
-    try {
-      await client.tasks.stop(taskId, plan.returnToDraft);
-    } finally {
-      if (plan.messages.length !== 0) {
-        await refreshSnapshot().catch(() => undefined);
-        const texts = returnedQueuedTexts(plan.messages, taskOf());
-        if (texts.length !== 0) input.returnQueuedText(taskId, texts);
-      }
-    }
+    await client.tasks.stop(taskId);
   }
 
   async function send(request: SubmissionSend) {
+    return deliver(request, true);
+  }
+
+  /**
+   * Sends one message. From the Composer it takes the draft the message was
+   * written in; a resend from a message's own record leaves every draft and
+   * the focus as they are.
+   */
+  async function deliver(request: SubmissionSend, fromComposer: boolean) {
     const {
       scope,
       generation,
@@ -739,9 +783,11 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
     }
     // The submission owns this draft now. Responses never clear a later
     // draft. The Host keeps the text until the submission is accepted.
-    if (draftId) newTaskDrafts.holdSubmitted(draftId);
-    else if (taskId) taskDrafts.holdSubmitted(taskId);
-    composerDraftRef.current = emptyComposerDraft();
+    if (fromComposer) {
+      if (draftId) newTaskDrafts.holdSubmitted(draftId);
+      else if (taskId) taskDrafts.holdSubmitted(taskId);
+      composerDraftRef.current = emptyComposerDraft();
+    }
     const anchor = input.readingAnchor(
       snapshotStore.get()?.tasks.find((task) => task.id === taskId) ?? null,
       ++localSubmissionSequence.current,
@@ -798,10 +844,12 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
       },
       request.delivery,
     );
-    if (draftId)
-      newTaskDrafts.releaseSubmitted(draftId, result.kind === "accepted");
-    else if (taskId)
-      taskDrafts.releaseSubmitted(taskId, result.kind === "accepted");
+    if (fromComposer) {
+      if (draftId)
+        newTaskDrafts.releaseSubmitted(draftId, result.kind === "accepted");
+      else if (taskId)
+        taskDrafts.releaseSubmitted(taskId, result.kind === "accepted");
+    }
     if (bridgeGenerationRef.current !== generation) return;
     const reusableDraft =
       result.kind === "create_rejected" || result.kind === "rejected";
@@ -831,11 +879,64 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
               reason: "reason" in result ? result.reason : undefined,
               blockingTaskId:
                 "blockingTaskId" in result ? result.blockingTaskId : undefined,
+              request:
+                reusableDraft || result.kind === "unknown"
+                  ? {
+                      ...request,
+                      // A created Task is where a resend goes.
+                      taskId:
+                        "taskId" in result && result.taskId
+                          ? result.taskId
+                          : request.taskId,
+                    }
+                  : undefined,
             }
           : entry,
       ),
     );
     await refreshSnapshot().catch(() => undefined);
+  }
+
+  /**
+   * Sends a refused message again from its own record (#701): a new
+   * operation with the input and files it holds, to its Task or, after a
+   * definite refusal to create one, a creation of its own. Nothing goes
+   * through the Composer.
+   */
+  async function resendLocalSubmission(entry: LocalTaskSubmission) {
+    const generation = bridgeGenerationRef.current;
+    if (!localResendAvailable(entry, generation)) return;
+    const request = entry.request!;
+    // Its files move to the new send.
+    setLocalSubmissions((items) =>
+      items.filter((item) => item.operationId !== entry.operationId),
+    );
+    await deliver(
+      {
+        ...request,
+        // The Task it reached; a refused creation is made again.
+        taskId: entry.taskId ?? request.taskId,
+        operationId: newComposerOperationId(),
+        delivery: "next_run",
+      },
+      false,
+    );
+  }
+
+  /**
+   * Removes a message the Host never took, and gives back the files a
+   * refused one still holds.
+   */
+  function deleteLocalSubmission(entry: LocalTaskSubmission) {
+    if (entry.state !== "failed" && entry.state !== "cancelled") return;
+    setLocalSubmissions((items) =>
+      items.filter((item) => item.operationId !== entry.operationId),
+    );
+    if (entry.request && entry.reusableDraft)
+      void entry.request.releaseRejectedDraftAttachments(
+        [entry],
+        entry.generation,
+      );
   }
 
   function setCancelPendingForTask(taskId: string, pending: boolean) {
@@ -940,22 +1041,6 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
         : entry.taskId === activeTaskId) &&
       !taskHasSubmission(activeTask ?? undefined, entry.operationId),
   );
-  // The message back in the Composer, if it holds nothing else; a rejected
-  // one's record goes with it.
-  function reuseLocalSubmission(entry: LocalTaskSubmission) {
-    if (!composerDraftHasContent(composerDraftRef.current)) {
-      updateComposerDraft(
-        entry.draft.kind === "multimodal" && !entry.reusableDraft
-          ? draftWithoutAttachments(entry.draft, true)
-          : entry.draft,
-      );
-      if (entry.reusableDraft)
-        setLocalSubmissions((items) =>
-          items.filter((item) => item.operationId !== entry.operationId),
-        );
-    }
-    input.textarea.current?.focus();
-  }
   const currentStopFeedback = stopFeedback.find((entry) =>
     newTaskDraftActive
       ? entry.scope === composerDraftScope
@@ -997,7 +1082,11 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
     queued: visibleSubmissions.filter((entry) =>
       localSubmissionQueued(activeTask, entry),
     ),
-    reuse: reuseLocalSubmission,
+    /** Whether `entry` may be sent again from its own record now. */
+    canResend: (entry: LocalTaskSubmission) =>
+      localResendAvailable(entry, bridgeGenerationRef.current),
+    resend: resendLocalSubmission,
+    remove: deleteLocalSubmission,
     send,
     cancelRun,
     /** The stop's feedback for the shown draft or Task, if any. */

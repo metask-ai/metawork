@@ -30,7 +30,6 @@ import {
 import { useI18n, type MessageId } from "../../../i18n/context.ts";
 import {
   attentionStatus,
-  quietStatus,
   type FeedbackToken,
   type ShellStatus,
   type StatusAudience,
@@ -49,17 +48,9 @@ import {
   workspaceConversationFile,
   type ConversationFile,
 } from "../conversation-files.ts";
-import {
-  newComposerOperationId,
-  prepareRetryDraft,
-  unscopedNewTaskDraftId,
-} from "../drafts.ts";
+import { newComposerOperationId, unscopedNewTaskDraftId } from "../drafts.ts";
 import { createTaskInputHistoryReader } from "../input-history.ts";
-import {
-  queuedMessageEdit,
-  queuedMessageSummary,
-  type QueuedMessage,
-} from "../message-queue.ts";
+import { queuedMessageEdit, type QueuedMessage } from "../message-queue.ts";
 import {
   composerDraftHasContent,
   composerDraftText,
@@ -105,7 +96,12 @@ export type SkillStartResult =
 type ComposerHost = {
   tasks: Pick<
     BridgeClient["tasks"],
-    "selectModel" | "insertInput" | "withdrawInput"
+    | "selectModel"
+    | "insertInput"
+    | "withdrawInput"
+    | "stopInput"
+    | "deleteInput"
+    | "sendInput"
   >;
   workspaces: Pick<BridgeClient["workspaces"], "refreshSkillCatalog">;
   skills: Pick<BridgeClient["skills"], "refreshCatalog">;
@@ -300,7 +296,6 @@ export function useComposer(input: ComposerInput) {
     navigation: input.navigation,
     readingAnchor: input.readingAnchor,
     retainHistory: input.retainHistory,
-    returnQueuedText: (taskId, texts) => restoreQueuedDraftText(taskId, texts),
   });
   const { localSubmissionCount, taskIdentityPending, taskOperationInFlight } =
     submission;
@@ -596,29 +591,6 @@ export function useComposer(input: ComposerInput) {
     });
     window.requestAnimationFrame(() => composer.current?.focus());
   }
-  // The messages an accepted edit dropped from the queue come back to the
-  // Task's draft (the Run reads them before its edit, features/tasks).
-  function restoreQueuedDraftText(taskId: string, queued: readonly string[]) {
-    if (queued.length === 0) return;
-    const draft = taskDrafts.getDraft(taskId);
-    // An attachment or Skill draft is the user's own composition, so recovered
-    // text never replaces it.
-    if (draft.kind !== "text") return;
-    const parts = [...queued, draft.text].filter(
-      (part) => part.trim().length !== 0,
-    );
-    // The composer holds a bounded draft, so the oldest recovered messages
-    // give way to the newest instead of the draft refusing to hold anything.
-    for (let start = 0; start < parts.length; start++) {
-      const candidate: ComposerDraft = {
-        kind: "text",
-        text: parts.slice(start).join("\n\n"),
-      };
-      if (!composerDraftWithinLimits(candidate)) continue;
-      if (candidate.text !== draft.text) taskDrafts.setDraft(taskId, candidate);
-      return;
-    }
-  }
 
   // The queue's own actions (features/composer/message-queue.ts). Each names
   // the message only; the Task decides, and the snapshot shows the result.
@@ -648,51 +620,99 @@ export function useComposer(input: ComposerInput) {
         );
         return;
       }
-      const result = await client.tasks.withdrawInput(taskId, operationId);
-      if (!result.withdrawn) {
+      if (action === "remove") {
+        const result = await client.tasks.withdrawInput(taskId, operationId);
         settleOperationFeedback(
           feedbackToken,
-          attentionStatus(`queue.withdraw.${result.reason}`, audience),
+          result.withdrawn
+            ? null
+            : attentionStatus(`queue.withdraw.${result.reason}`, audience),
         );
         return;
       }
-      settleOperationFeedback(feedbackToken, null);
-      if (action === "edit") editTakenBack(taskId, message);
+      // An edit stops the message on the Host first (#701): it stays in the
+      // record, with its one resend, until the composer has it.
+      let stopped = false;
+      try {
+        const result = await client.tasks.stopInput(taskId, operationId);
+        settleOperationFeedback(
+          feedbackToken,
+          result.stopped
+            ? null
+            : attentionStatus(`queue.withdraw.${result.reason}`, audience),
+        );
+        stopped = result.stopped;
+      } catch {
+        // The answer was lost: the record says, by this message's
+        // operation id, whether it stopped. Its absence proves nothing.
+        await refreshSnapshot().catch(() => undefined);
+        stopped =
+          snapshotStore
+            .get()
+            ?.tasks.find((candidate) => candidate.id === taskId)
+            ?.inputSubmissions.some(
+              (record) =>
+                record.submission.operationId === operationId &&
+                record.state === "cancelled",
+            ) === true;
+        settleOperationFeedback(
+          feedbackToken,
+          stopped ? null : attentionStatus("feedback.unconfirmed", audience),
+        );
+      }
+      if (stopped) await editStopped(taskId, message);
     } catch {
       settleOperationFeedback(
         feedbackToken,
         attentionStatus("feedback.unconfirmed", audience),
       );
-      // The answer was lost: an edit whose message the Task no longer has
-      // took it back all the same, and its text must not be lost with it.
-      if (action === "edit") {
-        await refreshSnapshot().catch(() => undefined);
-        const task = snapshotStore
-          .get()
-          ?.tasks.find((candidate) => candidate.id === taskId);
-        if (task && !taskHasSubmission(task, operationId))
-          editTakenBack(taskId, message);
-      }
     } finally {
       queueActions.current.delete(key);
       await refreshSnapshot().catch(() => undefined);
     }
   }
-  /** A message taken back to edit goes into the draft as the draft now is. */
-  function editTakenBack(taskId: string, message: QueuedMessage) {
+  /**
+   * A message an edit stopped goes into the composer if that is still
+   * empty, and its stopped copy leaves the conversation once the Host has
+   * recorded the draft: until then the copy is the message's only durable
+   * form, so a draft the Host did not record keeps it. A composer that
+   * filled while the Host answered leaves the message in the conversation
+   * as stopped, and says so once: nothing is merged, sent or dropped
+   * (#701). Its files come back to be chosen again, as on every edit.
+   */
+  async function editStopped(taskId: string, message: QueuedMessage) {
+    const operationId = message.submission.operationId;
+    const key = `queue-edit:${taskId}:${operationId}`;
+    const audience: StatusAudience = { scope: "task", taskId };
     const edited = queuedMessageEdit(
       message,
       taskDrafts.getDraft(taskId),
       (queued) => composerDraftFromRunInput(queued.input),
     );
-    if ("draft" in edited) taskDrafts.setDraft(taskId, edited.draft);
-    else {
-      // The draft changed while the message was taken back: its text still
-      // goes above it rather than nowhere.
-      const { text } = queuedMessageSummary(message);
-      restoreQueuedDraftText(taskId, text ? [text] : []);
+    if (!("draft" in edited)) {
+      observeLocalFeedback(
+        key,
+        attentionStatus(
+          edited.blocked === "queue.edit_blocked.draft"
+            ? "queue.edit_kept_stopped"
+            : edited.blocked,
+          audience,
+        ),
+      );
+      return;
     }
+    const recorded = taskDrafts.persistDraft(taskId, edited.draft);
     composer.current?.focus({ preventScroll: true });
+    if (!(await recorded.catch(() => false))) {
+      observeLocalFeedback(
+        key,
+        attentionStatus("queue.edit_copy_kept", audience),
+      );
+      return;
+    }
+    // A copy the Host still keeps after a lost delete stays a stopped
+    // message the user can delete; nothing is lost either way.
+    await client.tasks.deleteInput(taskId, operationId).catch(() => undefined);
   }
 
   function composerDraftFromRunInput(
@@ -897,116 +917,6 @@ export function useComposer(input: ComposerInput) {
   }
   const prepareFileReferenceRef = useRef(prepareFileReference);
   prepareFileReferenceRef.current = prepareFileReference;
-  function prepareRetry(input: RunInputView, taskId: string, runId: string) {
-    const current = taskDraftActionContext.current;
-    const task = current.task;
-    const run = task?.runs.at(-1);
-    if (
-      !current.allowed ||
-      !current.prepareRunInput ||
-      task?.id !== taskId ||
-      composerDraftScopeRef.current !== `task:${taskId}` ||
-      run?.id !== runId ||
-      run.input !== input ||
-      !run.terminal?.feedback.offerInputPreparation ||
-      input.redacted
-    )
-      return;
-    const draft = composerDraftRef.current;
-    const audience = current.audience;
-    const focusPreparedInput = () =>
-      window.requestAnimationFrame(() => {
-        if (attachmentAudience.current === audience) composer.current?.focus();
-      });
-    if (input.kind === "skill") {
-      if (composerDraftHasContent(draft)) {
-        observeLocalFeedback(
-          `prepare-retry:${taskId}`,
-          quietStatus("run.draft_preserved", {
-            scope: "task",
-            taskId,
-          }),
-        );
-      } else {
-        const reusable = composerDraftFromRunInput(input);
-        if (reusable) {
-          updateComposerDraft(reusable);
-          observeLocalFeedback(
-            `prepare-retry:${taskId}`,
-            quietStatus("run.retry_prepared", {
-              scope: "task",
-              taskId,
-            }),
-          );
-        } else {
-          observeLocalFeedback(
-            `prepare-retry:${taskId}`,
-            attentionStatus("mutation.reason.stale_catalog", {
-              scope: "task",
-              taskId,
-            }),
-          );
-        }
-      }
-      focusPreparedInput();
-      return;
-    }
-    if (input.kind === "multimodal") {
-      if (composerDraftHasContent(draft)) {
-        observeLocalFeedback(
-          `prepare-retry:${taskId}`,
-          quietStatus("run.draft_preserved", {
-            scope: "task",
-            taskId,
-          }),
-        );
-      } else {
-        const reusable = composerDraftFromRunInput(input);
-        if (reusable) updateComposerDraft(reusable);
-        observeLocalFeedback(
-          `prepare-retry:${taskId}`,
-          quietStatus("run.retry_prepared", {
-            scope: "task",
-            taskId,
-          }),
-        );
-      }
-      focusPreparedInput();
-      return;
-    }
-    const prepared = prepareRetryDraft(draft, input.text);
-    switch (prepared.kind) {
-      case "prepared":
-        updateComposerDraft(prepared.draft);
-        observeLocalFeedback(
-          `prepare-retry:${taskId}`,
-          quietStatus("run.retry_prepared", {
-            scope: "task",
-            taskId,
-          }),
-        );
-        break;
-      case "preserved":
-        observeLocalFeedback(
-          `prepare-retry:${taskId}`,
-          quietStatus("run.draft_preserved", {
-            scope: "task",
-            taskId,
-          }),
-        );
-        break;
-      case "too_long":
-        observeLocalFeedback(
-          `prepare-retry:${taskId}`,
-          attentionStatus("run.retry_too_long", {
-            scope: "task",
-            taskId,
-          }),
-        );
-        break;
-    }
-    focusPreparedInput();
-  }
   /** Sends the draft; `delivery` is the user's choice while a Run runs. */
   async function submitRun(delivery: InputDelivery = "next_run") {
     if (
@@ -1259,7 +1169,6 @@ export function useComposer(input: ComposerInput) {
     retireUnknownDraftSubmission,
     chooseWorkspaceForDraft,
     setDraftWorkspaceById,
-    restoreQueuedDraftText,
     queueAction,
     /** The draft a queued message would give back to an edit. */
     queuedMessageDraft: (message: QueuedMessage) =>
@@ -1271,7 +1180,6 @@ export function useComposer(input: ComposerInput) {
     fileReferenceAllowed,
     chooseConversationFile,
     prepareFileReferenceRef,
-    prepareRetry,
     slashCommands,
     composerInputHistory,
     composerLocked,

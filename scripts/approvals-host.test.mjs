@@ -639,10 +639,10 @@ async function renderIdleTask(ctx, replies, client) {
       feedback: {
         guidance: "none",
         reason: null,
-        offerInputPreparation: false,
       },
       environmentFault: null,
       modelError: null,
+      executionLoss: null,
     },
   });
   app.source.currentRunId = null;

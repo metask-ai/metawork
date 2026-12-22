@@ -6,7 +6,8 @@
     "modelError": null,
     "environmentFault": { "kind": "connector", "connectorNamespace": "metateam", "tool": "mcp__metateam__ttttttttttttttttttttttttttttttttttttttttttttttttt", "code": "" },
     "recordingIncomplete": false,
-    "feedback": { "guidance": "review_connector", "reason": null, "offerInputPreparation": true }
+    "feedback": { "guidance": "review_connector", "reason": null },
+    "executionLoss": null
   },
   {
     "outcome": "failed",
@@ -15,6 +16,7 @@
     "modelError": null,
     "environmentFault": { "kind": "other", "connectorNamespace": null, "tool": "工工工工工工工工工工工工工工工工工工工工工x", "code": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" },
     "recordingIncomplete": false,
-    "feedback": { "guidance": "prepare_retry", "reason": null, "offerInputPreparation": true }
+    "feedback": { "guidance": "none", "reason": null },
+    "executionLoss": null
   }
 ]

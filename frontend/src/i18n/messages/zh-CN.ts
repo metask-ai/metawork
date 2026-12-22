@@ -123,7 +123,6 @@ export const zhCN: Record<MessageId, string> = {
   "run.guidance.review_context": "缩短下一条消息，或在可用时整理对话。",
   "run.guidance.revise_instruction": "调整指令或缩小请求范围后继续。",
   "run.guidance.wait": "请稍后再试。",
-  "run.guidance.prepare_retry": "再次发送前请检查原指令。",
   "run.guidance.review_changes": "继续前请检查可能产生的更改。",
   "run.guidance.tool_loop": "继续前请检查可能产生的更改，发送消息即可继续。",
   "run.guidance.review_permissions": "继续前请检查权限设置。",
@@ -1555,16 +1554,33 @@ export const zhCN: Record<MessageId, string> = {
   "run.process.tools_failed": "工具调用读取失败。",
   "run.process.tools_retry": "重试",
   "run.process.tools_more": "显示更多调用（剩余 {count} 条）",
-  "run.prepare_retry": "填回输入框",
-  "run.retry_help": "将这条指令复制到输入区供你检查，不会自动发送。",
+  "run.continue": "继续",
+  "run.continue_message": "继续",
+  "run.continue_help": "让模型接着完成这一轮的请求。",
+  "run.restart_execution": "重新启动",
+  "run.restart_execution_help":
+    "允许执行进程再次启动；下一条消息会启动它，不会自动继续任务。",
+  "run.execution_loss.resource_exhaustion": "系统内存不足，执行进程已退出",
+  "run.execution_loss.unexpected": "执行进程意外退出",
+  "run.stopped_tools_may_have_run":
+    "停止时，同一批里还没开始的工具仍可能已经执行。继续前请先看看上面的工具和文件变更。",
+  "run.recovery_blocker.insertion_unknown":
+    "不确定这一轮里补充的消息是否已被模型采纳，无法自动继续。请核对后重新发送你的要求。",
+  "run.recovery_blocker.request_unavailable":
+    "这一轮的要求无法原样转述（有内容被隐藏），无法自动继续。",
+  "run.recovery_blocker.record_unavailable":
+    "这一轮的记录太长或含有无法发送的内容，无法自动继续。",
+  "input.resend": "重新发送",
+  "input.delete": "删除",
+  "queue.edit_kept_stopped":
+    "输入框里已有新内容，这条消息作为已停止的消息留在对话里。",
+  "queue.edit_copy_kept":
+    "这条消息已放进输入框；草稿还没有保存，对话里那条已停止的副本先保留。",
+  "execution.restart_shutting_down": "MetaWork 正在退出，无法重新启动。",
+  "mutation.reason.continue_unavailable": "这一轮现在不能继续。",
   "run.review_draft": "检查当前草稿",
-  "run.review_draft_help": "保留当前草稿不变，并将焦点移到输入区。",
-  "run.retry_prepared": "指令已复制到输入区，请检查后再发送。",
-  "run.draft_preserved": "已保留当前输入区草稿，未作修改。",
   "run.text_input_too_large":
     "文本超过 256 KiB 发送上限。完整草稿已保留，请缩短内容或把日志作为文本文件添加（最大 100 MB）。",
-  "run.retry_too_long":
-    "这条指令超出输入区长度限制，请改写一条更短的后续指令。",
   "run.provider_failure.title": "模型服务请求失败",
   "run.provider_failure.no_response_impact": "未能生成回复，可稍后再试。",
   "run.provider_failure.partial_impact":

@@ -472,6 +472,18 @@ pub const EventProjectionFailure = enum {
 };
 pub const AgentHandoffState = enum(u8) { queued, starting, running, finishing };
 
+/// Whether a Run's input was handed to Core (#701): what a continue of the
+/// turn rests on.
+pub const CoreHandoff = enum(u8) {
+    /// Not known: not yet begun, or history saved before it said.
+    unknown,
+    /// The Agent began the Run, and Core has its input.
+    handed,
+    /// It ended without ever beginning: stopped before it began, a begin
+    /// that failed, or an executor that did not take it.
+    not_handed,
+};
+
 pub const RunTerminationDispatch = enum {
     pending,
     requested,
@@ -763,7 +775,30 @@ pub const InputSubmission = struct {
     /// message waited: the message does not ask for that restore again
     /// (PA §4.6, no implicit retry). Runtime-only.
     restore_failed_revision: ?u64 = null,
+    /// A continuation the user asked for from an ended turn (#701): the Run
+    /// it continues, and whether that turn is still in the Conversation.
+    /// Its Run records the source. Runtime-only.
+    recovery: ?SubmittedRecovery = null,
 };
+
+/// Which continuation a recovery command asked for (#701). `plain` sends an
+/// ordinary message into a Conversation that still holds the ended turn;
+/// `note` starts a Run that also carries Product's account of a turn the
+/// Conversation no longer holds.
+pub const RecoveryKind = enum { plain, note };
+
+pub const SubmittedRecovery = struct {
+    source_run_id: u64,
+    kind: RecoveryKind,
+};
+
+/// Why an execution process that took a Run with it went, as the execution
+/// link judged it when it noticed the loss (#701 P3).
+pub const ExecutionLoss = enum { resource_exhaustion, unexpected };
+
+/// At most this many names of tools that never reported a result are kept
+/// for a restored Run's recovery note.
+pub const max_unfinished_tool_names = 32;
 
 /// Where a waiting message goes: a Run of its own, or the Run in flight the
 /// user explicitly inserted it into.
@@ -933,6 +968,10 @@ pub const SendInputReason = enum {
     /// message did not start on its own; its text is kept for one explicit
     /// resend. Runtime-only.
     previous_run_ended,
+    /// The ended turn a recovery command named may not be continued now:
+    /// a later turn, queued work, or the facts changed since it was offered.
+    /// Runtime-only (#701).
+    continue_unavailable,
 };
 
 pub const SendInputResult = struct {
@@ -1414,6 +1453,24 @@ pub const RunRecord = struct {
     /// `task_policy.runSuperseded`, which also knows when a supersession is
     /// not in force.
     superseded_by_run_id: ?u64 = null,
+    /// The earlier Run whose ended turn this Run continues, when a recovery
+    /// command started it (#701). Durable: a continuation that is lost in
+    /// its own turn leads back through it to what the user asked for.
+    recovery_source_run_id: ?u64 = null,
+    /// Why the execution process that took this Run's turn went, recorded
+    /// when the loss was noticed. Durable; null for every other ending. Main
+    /// thread only: the loss can be noticed before or after the Run's own
+    /// terminal arrives, and only `executionLoss` decides whether it is this
+    /// Run's ending.
+    execution_loss: ?ExecutionLoss = null,
+    /// The route id of the Session this Run was prepared on, which a lost
+    /// execution process names in its range. Runtime-only.
+    route_id: ?u64 = null,
+    /// Restored history only: the names of this Run's tools that never
+    /// reported a result. Restore drops their records, and a recovery note
+    /// still names them as unknown. Projected copies, at most
+    /// `max_unfinished_tool_names`.
+    unfinished_tools: [][]u8 = &.{},
     generation: u64,
     execution_generation: u64,
     execution_protocol: Protocol,
@@ -1520,6 +1577,14 @@ pub const RunRecord = struct {
     credential_views: std.ArrayList([]const u8) = .empty,
     next_activity_order: u64 = 1,
     agent_handoff: std.atomic.Value(AgentHandoffState) = .init(.queued),
+    /// Set by the worker to `handed` once the Agent began the Run, before it
+    /// publishes the Run as running, and to `not_handed` by a terminal that
+    /// proves it never began; read on the main thread, saved with the Run.
+    /// Never inferred from a phase or from Core's status code (#701).
+    core_handoff: std.atomic.Value(CoreHandoff) = .init(.unknown),
+    /// Main thread only: the handoff went out with a required history
+    /// commit, or came from one.
+    core_handoff_saved: bool = false,
     pending_termination: std.atomic.Value(PendingInterruption) = .init(.none),
     checkpoint: CheckpointPostprocess = .{},
 
@@ -2173,6 +2238,22 @@ pub fn terminalPayload(run: *const RunRecord) ?*const TerminalPayload {
 pub fn productTerminalPayload(run: *const RunRecord) ?*const TerminalPayload {
     if (!run.event_stream_finalized) return null;
     return terminalPayload(run);
+}
+
+/// Why the execution process that took this Run's turn went, when that is
+/// how the Run ended: it ended `session_close`, and the loss of its Session's
+/// process was recorded for it. Null for every other Run.
+/// When a Run may carry why its execution process went (#701): it ended
+/// interrupted because its Session closed. History's triggers, restore, the
+/// projection and the Renderer's decoder all hold this one rule.
+pub fn executionLossBelongsTo(outcome: RunOutcome, cause: ?RunCause) bool {
+    return outcome == .interrupted and cause == .session_close;
+}
+
+pub fn executionLoss(run: *const RunRecord) ?ExecutionLoss {
+    const terminal = productTerminalFacts(run) orelse return null;
+    if (!executionLossBelongsTo(terminal.outcome, terminal.cause)) return null;
+    return run.execution_loss;
 }
 
 pub fn productTerminalFacts(run: *const RunRecord) ?ProductTerminalFacts {

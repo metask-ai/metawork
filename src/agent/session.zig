@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const sdk = @import("metask_agentcore");
 const contract = @import("agent_contract");
 const surface = contract.surface;
+const session_surface = surface;
 const session_permission_facts = surface.permission_facts;
 pub const permission_facts = session_permission_facts;
 const wire = sdk.types;
@@ -291,6 +292,13 @@ pub const ImageFormat = multimodal.ImageFormat;
 const OwnedRunInput = union(enum) {
     multimodal: multimodal.OwnedInput,
     text: []u8,
+    /// The visible message and Product's note on the lost turn, sent as the
+    /// Run's one Host context block; `block` points into `storage`.
+    recovery: struct {
+        storage: []u8,
+        text_len: usize,
+        block: sdk.types.ContextBlockV1,
+    },
     skill: struct {
         skill_id: []u8,
         catalog_revision: []u8,
@@ -317,6 +325,20 @@ const OwnedRunInput = union(enum) {
                 if (!std.unicode.utf8ValidateSlice(text))
                     return error.InvalidRunInput;
                 return .{ .text = try allocator.dupe(u8, text) };
+            },
+            .recovery => |recovery| {
+                if (recovery.text.len > max_input_bytes) return error.RunInputTooLarge;
+                if (recovery.text.len == 0 or !std.unicode.utf8ValidateSlice(recovery.text))
+                    return error.InvalidRunInput;
+                surface.validateRecoveryNote(recovery.note) catch return error.InvalidRunInput;
+                const storage = try allocator.alloc(u8, recovery.text.len + recovery.note.len);
+                @memcpy(storage[0..recovery.text.len], recovery.text);
+                @memcpy(storage[recovery.text.len..], recovery.note);
+                var block = std.mem.zeroes(sdk.types.ContextBlockV1);
+                block.struct_size = @sizeOf(sdk.types.ContextBlockV1);
+                block.label = sdk.bytesView(surface.recovery_note_label);
+                block.text = sdk.bytesView(storage[recovery.text.len..]);
+                return .{ .recovery = .{ .storage = storage, .text_len = recovery.text.len, .block = block } };
             },
             .skill => |skill| {
                 if (skill.skill_id.len == 0 or skill.catalog_revision.len == 0 or
@@ -389,6 +411,7 @@ const OwnedRunInput = union(enum) {
         switch (self.*) {
             .multimodal => |*parts| parts.deinit(allocator),
             .text => |text| allocator.free(text),
+            .recovery => |recovery| allocator.free(recovery.storage),
             .skill => |skill| {
                 allocator.free(skill.skill_id);
                 allocator.free(skill.catalog_revision);
@@ -2468,12 +2491,18 @@ pub const Session = struct {
         // Skill Runs carry the date block under the same SYSTEM policy.
         options.time_context_code = wire.TIME_CONTEXT_SYSTEM;
         options.stream_retry_budget = stream_retry_budget;
-        // The one Host context block MetaWork sends (#201): the Skill the user
-        // selected for a multimodal message. Every other Run sends none.
+        // The Host context blocks MetaWork sends: the Skill the user
+        // selected for a multimodal message (#201), and Product's note on a
+        // turn the Conversation lost, for a recovery Run (#701). Each such
+        // Run sends exactly one; every other Run sends none.
         if (input.* == .multimodal) if (input.multimodal.selected_skill_block) |*selected_skill_block| {
             options.context_blocks = @ptrCast(selected_skill_block);
             options.context_block_count = 1;
         };
+        if (input.* == .recovery) {
+            options.context_blocks = @ptrCast(&input.recovery.block);
+            options.context_block_count = 1;
+        }
         self.core_call_in_progress = true;
         self.unlock();
         // A successful Core call must still populate and validate the complete
@@ -2500,6 +2529,17 @@ pub const Session = struct {
                 .struct_size = @sizeOf(wire.RunInputV1),
                 .kind_code = wire.RUN_INPUT_TEXT,
                 .text = sdk.bytesView(text),
+                .skill_id = sdk.bytesView(""),
+                .catalog_revision = sdk.bytesView(""),
+                .arguments_json = sdk.bytesView(""),
+                .parts = null,
+                .part_count = 0,
+                .reserved = [_]u64{0} ** 2,
+            },
+            .recovery => |recovery| .{
+                .struct_size = @sizeOf(wire.RunInputV1),
+                .kind_code = wire.RUN_INPUT_TEXT,
+                .text = sdk.bytesView(recovery.storage[0..recovery.text_len]),
                 .skill_id = sdk.bytesView(""),
                 .catalog_revision = sdk.bytesView(""),
                 .arguments_json = sdk.bytesView(""),
@@ -5558,6 +5598,7 @@ fn releaseOwned(api: sdk.Api, buffer: *wire.OwnedBytesV1) void {
 }
 
 test {
+    _ = session_surface;
     _ = image_generation;
     _ = generate_image;
     _ = multimodal;
