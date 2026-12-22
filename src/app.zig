@@ -2902,7 +2902,7 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
     const summary = reportPreviousExit(io, faults, .{ .marker = marker, .record = null }, &summary_storage, records.sink());
     try std.testing.expectEqual(0, records.count);
     try std.testing.expectEqualStrings("", summary);
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, data_directories.Directory.faults.name() ++ "/" ++ fault.report_file_name, .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, comptime data_directories.Directory.faults.name() ++ "/" ++ fault.report_file_name, .{}));
 }
 
 /// The built-in Skill ships with the application, so a missing or damaged
