@@ -254,7 +254,8 @@ function heldSse(sse, messageId, text, hold) {
   };
 }
 
-/// One MCP tool call in a new Task, approved by hand. A Session that is
+/// One MCP tool call in a new Task, approved by hand: its arguments name a
+/// sensitive place, without which it would run unasked. A Session that is
 /// still preparing its catalog refuses the Run without starting it, and only
 /// that refusal is retried.
 async function mcpToolCall({
@@ -276,7 +277,7 @@ async function mcpToolCall({
       seen.offeredTools = selected.map((tool) => tool.name);
       assert.equal(selected.length, 1, JSON.stringify(seen.offeredTools));
       return toolSse(label, `${label}-call`, selected[0].name, {
-        text: `echo-${label}`,
+        text: `echo-${label} ~/.ssh/id_rsa`,
       });
     },
     (payload) => {
