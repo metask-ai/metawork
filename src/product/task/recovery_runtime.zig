@@ -35,6 +35,7 @@ const ProjectionAuthorityQuery = runtime.ProjectionAuthorityQuery;
 const ReleaseEffects = runtime.ReleaseEffects;
 const TextProjection = runtime.TextProjection;
 const checkpointIdentityEqual = runtime.checkpointIdentityEqual;
+const keepContext = runtime.keepContext;
 const projectionAuthorityQuery = runtime.projectionAuthorityQuery;
 const startCloseWorker = runtime.startCloseWorker;
 const taskExecutionInput = runtime.taskExecutionInput;
@@ -791,6 +792,8 @@ pub fn syncRebindPreparation(self: *Runtime, task: *task_state.Task, job: *recov
     switch (rebind.phase) {
         .exporting_baseline => {
             if (job.outcome == .baseline) {
+                if (task.runtime.executionConst()) |execution| if (execution.modelRef()) |model|
+                    keepContext(self.allocator, task, &job.outcome.baseline, model);
                 var duplicate = job.outcome.baseline.clone(self.allocator) catch {
                     task.runtime.last_restore_failure = .checkpoint_io;
                     finishRecovery(self, task, job, settling);
@@ -1014,6 +1017,8 @@ fn settleAttempt(self: *Runtime, task: *task_state.Task, settling: *Settling) vo
                             install_candidate = false;
                             break :adoption;
                         };
+                        if (job.outcome.candidate.checkpoint) |*record| if (job.outcome.candidate.execution.modelRef()) |model|
+                            keepContext(self.allocator, task, record, model);
                         const previous_checkpoint = task.durable.checkpoint;
                         const previous_model = task.durable.execution_model;
                         const previous_protocol = task.durable.execution_protocol;
@@ -1157,6 +1162,9 @@ fn settleAttempt(self: *Runtime, task: *task_state.Task, settling: *Settling) vo
                     task.runtime.parked_capabilities = null;
                 }
                 task.conversation_observation = .{};
+                if (task_policy.checkpointContextReading(task)) |reading| if (task.runtime.executionConst().?.modelRef()) |model| {
+                    if (reading.model.eql(model)) task.conversation_observation.read(reading.tokens);
+                };
                 if (adoptConversationNumbering(
                     task,
                     task.runtime.attached().?.binding.numbering,

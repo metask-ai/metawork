@@ -9825,6 +9825,46 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   align-items: center;
 }
 
+.context-usage {
+  display: inline-flex;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  margin-right: -8px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  color: var(--ui-content-muted);
+  cursor: default;
+}
+
+/* The ring takes 28px. The model keeps the room it has without it, and in a
+ * narrow composer the actions on the left wrap before the model gives way. */
+.composer-model-actions:has(.context-usage) {
+  max-width: calc(50% + 28px);
+}
+
+.ai-composer-toolbar:has(.context-usage) .composer-context-actions {
+  max-width: calc(100% - 180px);
+}
+
+.context-usage[data-pressure] {
+  color: var(--ui-content-warning);
+}
+
+.context-usage svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 2;
+  transform: rotate(-90deg);
+}
+
+.context-usage circle:first-child {
+  opacity: 0.25;
+}
+
 .composer-model-trigger {
   gap: 8px;
   max-width: min(280px, 100%);
@@ -10694,8 +10734,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .task-panel-header-action:not(:disabled):hover {
   background: var(--ui-action-hover-surface);
 }
-.task-information,
-.conversation-context-detail {
+.task-information {
   width: min(340px, calc(100vw - 32px));
 }
 .task-information {
@@ -10729,14 +10768,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 .task-information > .projection-note {
   margin: 10px 0 0;
-}
-.composer-context {
-  display: flex;
-  justify-content: flex-end;
-  padding: 0 24px 4px;
-}
-.composer-context [data-severity] {
-  color: var(--ui-content-warning);
 }
 .feedback-dialog {
   display: grid;

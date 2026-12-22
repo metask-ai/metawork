@@ -226,6 +226,7 @@ pub const CheckpointSuccess = checkpoint.Success;
 pub const CheckpointFailure = checkpoint.Failure;
 pub const CheckpointFailureReason = checkpoint.FailureReason;
 pub const CheckpointDescription = checkpoint.Description;
+pub const ContextUsage = checkpoint.ContextUsage;
 pub const CheckpointLogicalSessionOrigin = checkpoint.LogicalSessionOrigin;
 pub const CheckpointSessionLifecycle = checkpoint.SessionLifecycle;
 pub const CheckpointDurableBudgetOutcome = checkpoint.DurableBudgetOutcome;

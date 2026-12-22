@@ -16,7 +16,7 @@ import { navigationStore } from "../../stores/navigation.ts";
 import { useNavigationActions } from "../../stores/react/navigation.ts";
 import { useStore } from "../../stores/react/use-store.ts";
 import { ComposerFooter } from "./ComposerFooter.tsx";
-import { ConversationContext } from "./ConversationContext.tsx";
+import { ContextUsage } from "./ContextUsage.tsx";
 import type { ConversationFile } from "./conversation-files.ts";
 import type { ComposerAttachment } from "./slash.ts";
 import type { Composer } from "./hooks/composer.ts";
@@ -285,9 +285,6 @@ export function TaskComposer({
             )}
           </p>
         )}
-      {activeTask && (
-        <ConversationContext key={activeTask.id} context={activeTask.context} />
-      )}
       {handoffStatus && (
         <div className="inbox-handoff-row" role="status">
           {t(handoffStatus)}
@@ -349,6 +346,9 @@ export function TaskComposer({
         textareaRef={composer}
         sendDisabledReason={inputDisabledReason}
         approvalModeControl={approvalModeControl}
+        contextUsage={
+          activeTask && <ContextUsage context={activeTask.context} />
+        }
         archived={Boolean(activeTask?.archived)}
         closing={activeTask?.lifecycle === "closing"}
         unavailable={Boolean(

@@ -702,6 +702,7 @@ fn readWorkspace(row: Record) !wire.WorkspaceWire {
 
 fn writeTask(batch: *Batch, v: wire.TaskWire) !void {
     const checkpoint = v.checkpoint;
+    const context = if (checkpoint) |cp| cp.context else null;
     try batch.add("tasks", .{
         .presentation_format = try oi(if (v.presentation_format) |format| @as(u64, format) else null),
         .next_presentation_order = try batch.ou(v.next_presentation_order),
@@ -745,6 +746,9 @@ fn writeTask(batch: *Batch, v: wire.TaskWire) !void {
         .checkpoint_terminal_kind = ot(if (checkpoint) |cp| cp.anchor.terminal.kind else null),
         .checkpoint_terminal_id = try batch.ou(if (checkpoint) |cp| cp.anchor.terminal.id else null),
         .checkpoint_binding_epoch = try batch.ou(if (checkpoint) |cp| cp.anchor.binding_epoch else null),
+        .checkpoint_context_source_id = ob(if (context) |value| value.source_id else null),
+        .checkpoint_context_used_tokens = try batch.ou(if (context) |value| value.used_tokens else null),
+        .checkpoint_context_window_tokens = try batch.ou(if (context) |value| value.window_tokens else null),
     });
 }
 
@@ -980,8 +984,9 @@ fn readChange(row: Record) !wire.FileChangeWire {
 
 fn readCheckpoint(row: Record) !?wire.CheckpointWire {
     try row.optionalGroup(.{ "checkpoint_generation", "checkpoint_byte_size", "checkpoint_digest", "checkpoint_logical_session_id", "checkpoint_last_run_id", "checkpoint_last_compact_id", "checkpoint_model", "checkpoint_terminal_kind", "checkpoint_terminal_id", "checkpoint_binding_epoch" });
+    try row.optionalGroup(.{ "checkpoint_context_source_id", "checkpoint_context_used_tokens", "checkpoint_context_window_tokens" });
     if (try row.isNull("checkpoint_generation"))
-        return if (try row.isNull("checkpoint_message_count")) null else error.Invalid;
+        return if (try row.isNull("checkpoint_message_count") and try row.isNull("checkpoint_context_source_id")) null else error.Invalid;
     var v: wire.CheckpointWire = undefined;
     v.blob.generation = try row.u("checkpoint_generation");
     v.blob.byte_size = try row.u("checkpoint_byte_size");
@@ -994,6 +999,11 @@ fn readCheckpoint(row: Record) !?wire.CheckpointWire {
     v.anchor.terminal.kind = try row.t("checkpoint_terminal_kind");
     v.anchor.terminal.id = try row.u("checkpoint_terminal_id");
     v.anchor.binding_epoch = try row.u("checkpoint_binding_epoch");
+    v.context = if (try row.isNull("checkpoint_context_source_id")) null else .{
+        .source_id = try row.b("checkpoint_context_source_id"),
+        .used_tokens = try row.u("checkpoint_context_used_tokens"),
+        .window_tokens = try row.u("checkpoint_context_window_tokens"),
+    };
     return v;
 }
 
@@ -1018,9 +1028,10 @@ comptime {
     if (std.meta.fields(wire.UiRecordWire).len != 18) @compileError("Review every history SQL field mapping after UiRecordWire changes");
     // task_permission_grants.payload stores the complete typed grant record.
     if (std.meta.fields(wire.PermissionGrantWire).len != 12) @compileError("Review history grant JSON mapping after PermissionGrantWire changes");
-    if (std.meta.fields(wire.CheckpointWire).len != 3) @compileError("Review every history SQL field mapping after CheckpointWire changes");
+    if (std.meta.fields(wire.CheckpointWire).len != 4) @compileError("Review every history SQL field mapping after CheckpointWire changes");
     if (std.meta.fields(wire.CheckpointBlobWire).len != 3) @compileError("Review history fixture coverage after CheckpointBlobWire changes");
     if (std.meta.fields(wire.CheckpointSessionWire).len != 5) @compileError("Review history fixture coverage after CheckpointSessionWire changes");
+    if (std.meta.fields(wire.CheckpointContextWire).len != 3) @compileError("Review every history SQL field mapping after CheckpointContextWire changes");
     if (std.meta.fields(wire.CheckpointAnchorWire).len != 2) @compileError("Review history fixture coverage after CheckpointAnchorWire changes");
     if (std.meta.fields(wire.CheckpointTerminalWire).len != 2) @compileError("Review history fixture coverage after CheckpointTerminalWire changes");
     if (std.meta.fields(wire.BindingWire).len != 4) @compileError("Review history fixture coverage after BindingWire changes");

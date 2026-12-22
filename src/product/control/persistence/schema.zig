@@ -35,7 +35,8 @@ pub const migrations: []const sql.Migration = &.{
     .{ .version = 30, .name = "output_kinds_and_places", .sql = @embedFile("migrations/0030_output_kinds_and_places.sql") },
     .{ .version = 31, .name = "run_recovery", .sql = @embedFile("migrations/0031_run_recovery.sql") },
     .{ .version = 32, .name = "checkpoint_message_count", .sql = @embedFile("migrations/0032_checkpoint_message_count.sql") },
-    .{ .version = 33, .name = "run_tool_mcp_name", .sql = @embedFile("migrations/0033_run_tool_mcp_name.sql") },
+    .{ .version = 33, .name = "checkpoint_context", .sql = @embedFile("migrations/0033_checkpoint_context.sql") },
+    .{ .version = 34, .name = "run_tool_mcp_name", .sql = @embedFile("migrations/0034_run_tool_mcp_name.sql") },
 };
 
 pub const codec = @import("codec.zig");

@@ -18,6 +18,14 @@ pub const SessionBinding = struct {
     message_count: ?u64,
 };
 
+/// How much of its model's window the Conversation took up, as Core last
+/// measured it. The model is the record's `session.model`, of this source.
+pub const Context = struct {
+    source_id: []u8,
+    used_tokens: u64,
+    window_tokens: u64,
+};
+
 pub const Terminal = union(enum) {
     run: u64,
     compact: u64,
@@ -39,11 +47,23 @@ pub const Record = struct {
     blob: checkpoint_store.Identity,
     session: SessionBinding,
     anchor: CommitAnchor,
+    /// Null when nothing measured this Conversation under this model, and for
+    /// a checkpoint written before this was recorded. An export never fills
+    /// it in: Core measures a Conversation when its model answers, and only
+    /// estimates one it has just restored. The Task does, as it takes the
+    /// record (`keepContext`).
+    context: ?Context = null,
 
     pub fn clone(self: Record, allocator: std.mem.Allocator) !Record {
         const logical_session_id = try allocator.dupe(u8, self.session.logical_session_id);
         errdefer allocator.free(logical_session_id);
         const model = try allocator.dupe(u8, self.session.model);
+        errdefer allocator.free(model);
+        const context: ?Context = if (self.context) |value| .{
+            .source_id = try allocator.dupe(u8, value.source_id),
+            .used_tokens = value.used_tokens,
+            .window_tokens = value.window_tokens,
+        } else null;
         return .{
             .blob = self.blob,
             .session = .{
@@ -54,10 +74,12 @@ pub const Record = struct {
                 .message_count = self.session.message_count,
             },
             .anchor = self.anchor,
+            .context = context,
         };
     }
 
     pub fn deinit(self: *Record, allocator: std.mem.Allocator) void {
+        if (self.context) |context| allocator.free(context.source_id);
         allocator.free(self.session.logical_session_id);
         allocator.free(self.session.model);
         self.* = undefined;
@@ -128,7 +150,7 @@ pub fn installedBindingEpoch(
     return current + 1;
 }
 
-test "record owns exactly blob, session binding, and commit anchor facts" {
+test "record owns exactly blob, session binding, commit anchor, and context facts" {
     const allocator = std.testing.allocator;
     var record = Record{
         .blob = .{
@@ -151,6 +173,17 @@ test "record owns exactly blob, session binding, and commit anchor facts" {
     try record.adoptBindingEpoch(3, 4);
     try record.validateBinding(9, 4);
     try std.testing.expectError(error.InvalidRecord, record.adoptBindingEpoch(3, 4));
+
+    record.context = .{ .source_id = try allocator.dupe(u8, "metask"), .used_tokens = 90, .window_tokens = 200 };
+    const Checks = struct {
+        fn clone(checked: std.mem.Allocator, source: Record) !void {
+            var copy = try source.clone(checked);
+            defer copy.deinit(checked);
+            try std.testing.expectEqualDeep(source, copy);
+            try std.testing.expect(copy.context.?.source_id.ptr != source.context.?.source_id.ptr);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(allocator, Checks.clone, .{record});
 }
 
 test "the epoch a Session is opened under is the one the adoption installs" {

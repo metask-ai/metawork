@@ -4675,14 +4675,14 @@ pub const Runtime = struct {
             for (task.durable.runs) |*run_entry| {
                 const run = &(run_entry.* orelse continue);
                 if (!run.event_stream_finalized or !run.terminal_observed) continue;
-                if (!self.syncCheckpointPostprocess(task, &run.checkpoint, run.id, effects))
+                if (!self.syncCheckpointPostprocess(task, &run.checkpoint, run.id, task_policy.runMeasuredContext(run), effects))
                     continue;
                 changed = true;
             }
             for (task.durable.compacts) |*compact_entry| {
                 const compact = &(compact_entry.* orelse continue);
                 if (!compact.terminal_observed) continue;
-                if (!self.syncCheckpointPostprocess(task, &compact.checkpoint, null, effects))
+                if (!self.syncCheckpointPostprocess(task, &compact.checkpoint, null, task_policy.compactMeasuredContext(compact), effects))
                     continue;
                 changed = true;
             }
@@ -4805,6 +4805,7 @@ pub const Runtime = struct {
         task: *task_state.Task,
         postprocess: *task_state.CheckpointPostprocess,
         run_id: ?u64,
+        measured_context: bool,
         effects: CheckpointEffects,
     ) bool {
         const ready = postprocess.state.load(.acquire);
@@ -4813,6 +4814,9 @@ pub const Runtime = struct {
         {
             if (postprocess.session_disposition) |disposition|
                 task_policy.foldTerminalDisposition(task, disposition);
+            // Every event of the operation is in by now, so this is the last
+            // word on whether the size read before it still holds.
+            if (measured_context) task.conversation_observation.operationEnded();
         }
         switch (ready) {
             .none, .exporting, .settled => return false,
@@ -4830,6 +4834,12 @@ pub const Runtime = struct {
             },
             .candidate_ready => {
                 const candidate = &postprocess.payload.candidate;
+                // A fact about the live Session, whether or not this
+                // checkpoint is committed.
+                if (postprocess.binding_epoch == task.durable.binding_epoch) if (task.runtime.attachedConst()) |attached| {
+                    if (measured_context) if (candidate.context) |context| task.conversation_observation.read(context);
+                    if (attached.execution.modelRef()) |model| keepContext(self.allocator, task, &candidate.record, model);
+                };
                 const overlay = beginCheckpointCoverageOverlay(
                     task,
                     candidate,
@@ -5927,6 +5937,7 @@ pub const Runtime = struct {
                             compact.coverage = .excluded;
                         self.recordCompactFinished(task.durable.id, compact, terminal);
                         compact.terminal_observed = true;
+                        if (task_policy.compactMeasuredContext(compact)) task.conversation_observation.operationEnded();
                     }
                     task.runtime.active_operation = .none;
                     result.changed = true;
@@ -6019,6 +6030,7 @@ pub const Runtime = struct {
                 terminal.session_disposition_at_completion,
             );
             run.terminal_observed = true;
+            if (task_policy.runMeasuredContext(run)) task.conversation_observation.operationEnded();
             const eligible = terminal.outcome == .completed and
                 terminal.session_disposition_at_completion == .reusable and
                 run.completed_input_counts != null and
@@ -6260,6 +6272,10 @@ pub const Runtime = struct {
         self.releaseQuiescentRunEffects(effects.release);
         for (self.tasks) |entry| if (entry) |task| {
             const has_live_workers = task.runtime.worker_leases.hasLive();
+            if (!has_live_workers) if (task.conversation_observation.usage) |usage| if (usage.outdated) {
+                task.conversation_observation.usage = null;
+                result.changed = true;
+            };
             if (has_live_workers != task.observed_live_workers) {
                 task.observed_live_workers = has_live_workers;
                 // The active operation already accounts for both action gates.
@@ -6269,6 +6285,31 @@ pub const Runtime = struct {
         return result;
     }
 };
+
+/// Keeps the size last measured of the Conversation with a checkpoint of it,
+/// as the Task takes the record. An export that follows no answer -- another
+/// approval mode, a Session restored for the next message -- replaces the
+/// checkpoint of a Conversation that has not changed, so what was measured of
+/// it goes on. A checkpoint under another model gets none.
+pub fn keepContext(
+    allocator: std.mem.Allocator,
+    task: *const task_state.Task,
+    record: *checkpoint_record.Record,
+    model: models_contract.ModelRef,
+) void {
+    if (record.context != null or !std.mem.eql(u8, model.model_id, record.session.model)) return;
+    // A turn answered since, and Core gave no size for it.
+    if (task.conversation_observation.usage) |usage| if (usage.outdated) return;
+    const reading = task_policy.contextReading(task) orelse return;
+    if (!reading.model.eql(model)) return;
+    // Without the memory for it the ring is missing until the next answer.
+    const source_id = allocator.dupe(u8, model.source_id) catch return;
+    record.context = .{
+        .source_id = source_id,
+        .used_tokens = reading.tokens.used_tokens,
+        .window_tokens = reading.tokens.window_tokens,
+    };
+}
 
 pub const CheckpointCoverageOverlay = struct {
     prior_run_id: u64,
@@ -11084,6 +11125,39 @@ test "Run execution reclamation waits for every publication and lease then prese
     runtime.releaseQuiescentRunEffects(effects); // Idempotent, including the retained hole.
 }
 
+test "a failed export leaves the size read before it only when the model never answered" {
+    const allocator = std.testing.allocator;
+    const Effects = struct {
+        fn commit(_: *anyopaque, _: ?task_persistence.CheckpointPersistenceOverride) DurableCommit {
+            return .committed;
+        }
+        fn delete(_: *anyopaque, _: checkpoint_store.Identity) void {}
+    };
+    var runtime = try Runtime.init(allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(7, "input")};
+    task.durable.runs = &runs;
+    const run = &runs[0].?;
+    run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .failed, .outcome = .failed, .cause = null, .session_disposition_at_completion = .reusable };
+    run.terminal_publication.store(.published, .release);
+    // The end of the Run was seen before its last events came in, which say
+    // that the model answered part of it.
+    run.terminal_observed = true;
+    run.event_stream_finalized = true;
+    run.checkpoint.binding_epoch = task.durable.binding_epoch;
+    for ([_]u64{ 0, 5 }) |output_tokens| {
+        run.usage = .{ .output_tokens = output_tokens };
+        task.conversation_observation.read(.{ .used_tokens = 40, .window_tokens = 128 });
+        run.checkpoint.payload = .{ .failure = .io_failed };
+        run.checkpoint.state.store(.failure_ready, .release);
+        try std.testing.expect(runtime.syncCheckpointPostprocesses(.{ .context = &runtime, .commit_fn = Effects.commit, .delete_fn = Effects.delete }));
+        try std.testing.expectEqual(output_tokens != 0, task.conversation_observation.usage.?.outdated);
+    }
+}
+
 test "Host search pages bounded matching work without copying history or exposing live output" {
     const allocator = std.testing.allocator;
     var runtime = try Runtime.init(allocator, 1);
@@ -12136,9 +12210,13 @@ test "a read whose arguments name no path is the tool's to refuse, and arguments
 test "Bash PolicyKeys fails closed on unreadable arguments and flags credential-store commands in full_access" {
     const allocator = std.testing.allocator;
     const root = if (@import("builtin").os.tag == .windows) "C:\\workspace" else "/workspace";
-    const Case = struct { arguments: []const u8, reaches: bool, full_access_allows: bool };
+    const Case = struct { arguments: []const u8, reason: ?[]const u8 = null, reaches: bool, full_access_allows: bool };
     for ([_]Case{
         .{ .arguments = "{\"command\":\"ls ~/.ssh\"}", .reaches = false, .full_access_allows = true },
+        // AgentCore may find a stored password written into a file where
+        // MetaWork's own words do not.
+        .{ .arguments = "{\"command\":\"D=~/.ssh; . $D/env > out.txt\"}", .reaches = false, .full_access_allows = true },
+        .{ .arguments = "{\"command\":\"D=~/.ssh; . $D/env > out.txt\"}", .reason = "credential_to_file", .reaches = true, .full_access_allows = false },
         // An unrouted command (no sensitive-word match) reaching decision.zig in
         // full_access could only have come from AgentCore's own safety ceiling.
         .{ .arguments = "{\"command\":\"echo hello\"}", .reaches = false, .full_access_allows = false },
@@ -12159,13 +12237,14 @@ test "Bash PolicyKeys fails closed on unreadable arguments and flags credential-
             .session_id = "s",
             .run_id = 1,
             .tool_call_id = "t",
-            .hard_to_undo = false,
+            .hard_to_undo = case.reason != null,
             .tool = .{ .namespace = .builtin, .name = "Bash", .binding = "" },
             .canonical_arguments_digest = "d",
             .policy_generation = 1,
             .arguments_json = case.arguments,
             .responses = &.{ .deny_once, .allow_once },
             .candidate = null,
+            .reason = case.reason,
         };
         var keys: PolicyKeys = .{};
         const request = try keys.request(allocator, root, permission, facts);

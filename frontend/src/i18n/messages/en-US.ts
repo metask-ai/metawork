@@ -2012,9 +2012,6 @@ export const enUS = {
   "inspector.tool.result": "Result",
   "inspector.tool.truncated": "Some tool details were shortened.",
   "inspector.context_warning": "Context is filling up",
-  "inspector.context_critical": "Context compaction is approaching",
-  "inspector.context_pressure_detail":
-    "{current} tokens now · auto-compact at {compact} · limit {limit}",
   "task.information": "Task information",
   "task.selected_provider": "Selected provider",
   "task.current_run_model": "Current run model",
@@ -2099,8 +2096,8 @@ export const enUS = {
   "task.instructions.unavailable": "No home folder",
   "task.information_scope":
     "Connector information reflects tool selection at task creation, not current connection status. Approval mode shows the current conversation setting.",
-  "conversation.context_observed":
-    "Latest observation for this conversation, not a live usage meter.",
+  "conversation.context_usage": "Context usage",
+  "conversation.context_usage_summary": "{percent} used · {used} / {total}",
   "task_panel.tabs": "Open items",
   "task_panel.resize_file_tree": "Resize file tree",
   "task_panel.show_file_tree": "Show file tree",

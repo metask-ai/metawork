@@ -154,6 +154,9 @@ fn coreEventTextValid(event: sdk.DecodedCoreEvent) bool {
             // leaves off.
             .teamwork_snapshot,
             .teamwork_event,
+            // Names the `request_overrides` a route leaves out, which MetaWork
+            // never sets.
+            .request_overrides_unsent,
             => false,
             // Opened by `callback_flags` and discarded unread.
             .stream_begin,
@@ -265,10 +268,12 @@ fn uiRequestTextValid(request: sdk.UiRequest) bool {
             permission.tool_call_id,
             permission.tool.name,
             permission.tool.binding,
+            permission.tool.server orelse "",
             permission.canonical_arguments_digest,
             permission.arguments_json,
             if (permission.candidate) |candidate| candidate.rule_id else "",
             if (permission.candidate) |candidate| candidate.target orelse "" else "",
+            permission.reason orelse "",
         }),
     };
 }
@@ -364,12 +369,50 @@ test "AgentCore JSON callbacks reject invalid UTF-8 at the ownership boundary" {
     );
 }
 
+test "a permission request carries the MCP server and the reason AgentCore names" {
+    const allocator = std.testing.allocator;
+    const Request = struct {
+        fn alloc(tool: []const u8, tail: []const u8) ![]u8 {
+            return std.fmt.allocPrint(
+                allocator,
+                "{{\"type\":\"permission\",\"request_id\":\"{s}\",\"session_id\":\"{s}\",\"run_id\":9,\"tool_call_id\":\"tool-9\",\"tool\":{{{s}}},\"canonical_arguments_digest\":\"{s}\",\"policy_generation\":1,\"arguments_json\":\"{{}}\",\"hard_to_undo\":true,\"responses\":[\"deny_once\",\"allow_once\"],\"candidate\":null{s}}}",
+                .{ "1" ** 64, "0" ** 23 ++ "1", tool, "2" ** 64, tail },
+            );
+        }
+    };
+    const mcp_tool = "\"namespace\":\"mcp\",\"name\":\"echo\",\"binding\":\"" ++ "3" ** 64 ++ "\",\"server\":";
+    const bash_tool = "\"namespace\":\"builtin\",\"name\":\"Bash\",\"binding\":\"" ++ "0" ** 64 ++ "\"";
+    const mcp_json = try Request.alloc(mcp_tool ++ "\"docs\"", "");
+    defer allocator.free(mcp_json);
+    var mcp = try decodePermissionRequest(allocator, mcp_json);
+    defer mcp.deinit();
+    try std.testing.expectEqualStrings("docs", mcp.value().tool.server.?);
+    try std.testing.expectEqual(@as(?[]const u8, null), mcp.value().reason);
+
+    const bash_json = try Request.alloc(bash_tool, ",\"reason\":\"credential_to_file\"");
+    defer allocator.free(bash_json);
+    var bash = try decodePermissionRequest(allocator, bash_json);
+    defer bash.deinit();
+    try std.testing.expectEqualStrings("credential_to_file", bash.value().reason.?);
+    try std.testing.expectEqual(@as(?[]const u8, null), bash.value().tool.server);
+
+    for ([_][2][]const u8{
+        .{ mcp_tool ++ "[203]", "" },
+        .{ bash_tool, ",\"reason\":[203]" },
+    }) |parts| {
+        const invalid = try Request.alloc(parts[0], parts[1]);
+        defer allocator.free(invalid);
+        try std.testing.expectError(error.InvalidPayload, decodePermissionRequest(allocator, invalid));
+    }
+}
+
 test "AgentCore unopened Goal, teamwork and diagnostic callback events are refused" {
     for ([_][]const u8{
         "{\"goal_updated\":{\"id\":\"0123456789abcdef01234567\",\"objective\":\"ship it\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1,\"updated_at_ms\":1}}",
         "{\"diag_breaker_tripped\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"same_err_count\":3}}",
         "{\"teamwork_snapshot\":{\"run_id\":\"run-7\",\"goal\":\"Add feature.txt\",\"phase\":\"implementing\",\"done\":0,\"total\":0,\"seats\":[],\"budget\":{\"cap_usd\":5,\"spent_usd\":0},\"audit\":{\"used\":0,\"max\":2,\"last\":null},\"candidates\":[]}}",
         "{\"teamwork_event\":{\"change\":{\"kind\":\"phase\",\"from\":\"approved\",\"to\":\"implementing\"},\"snapshot\":{\"run_id\":\"run-7\",\"goal\":\"Add feature.txt\",\"phase\":\"implementing\",\"done\":0,\"total\":0,\"seats\":[],\"budget\":{\"cap_usd\":5,\"spent_usd\":0},\"audit\":{\"used\":0,\"max\":2,\"last\":null},\"candidates\":[]}}}",
+        "{\"request_overrides_unsent\":{\"fields\":[\"temperature\"],\"protocol\":\"anthropic_messages\",\"message\":\"left out\"}}",
     }) |encoded| try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(std.testing.allocator, encoded));
 }
 

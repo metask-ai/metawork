@@ -1796,9 +1796,6 @@ export const zhCN: Record<MessageId, string> = {
   "inspector.tool.result": "结果",
   "inspector.tool.truncated": "部分工具详情已缩短。",
   "inspector.context_warning": "上下文用量正在升高",
-  "inspector.context_critical": "即将自动压缩上下文",
-  "inspector.context_pressure_detail":
-    "当前 {current} tokens · {compact} 时自动压缩 · 上限 {limit}",
   "task.information": "任务信息",
   "task.selected_provider": "所选 Provider",
   "task.current_run_model": "本轮模型",
@@ -1870,7 +1867,8 @@ export const zhCN: Record<MessageId, string> = {
   "task.instructions.unavailable": "没有用户主目录",
   "task.information_scope":
     "连接器信息反映创建任务时的工具选择，不代表当前连接状态；审批模式显示此会话当前设置。",
-  "conversation.context_observed": "当前会话最近一次观测，不是实时用量。",
+  "conversation.context_usage": "上下文用量",
+  "conversation.context_usage_summary": "已用 {percent} · {used} / {total}",
   "task_panel.tabs": "已打开的内容",
   "task_panel.resize_file_tree": "调整文件树宽度",
   "task_panel.show_file_tree": "展开文件树",

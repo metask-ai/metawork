@@ -913,6 +913,7 @@ checkpoint record 只保存：
 - blob 的 Task/generation/size/digest identity；
 - AgentCore description 中恢复消费者需要的无 secret Session facts；
 - 导出时 Conversation 的消息条数，用 MetaWork 的编号（见 §4.6）。迁移 32 之前写下的 checkpoint 没有这个数；
+- 这段 Conversation 的上下文用量读数：模型来源、占用和窗口大小，模型名即 Session facts 中的模型。它是 Task 接受该 checkpoint 时手上仍成立的读数，不是导出时 Core 的描述（见 agentcore-integration 的 checkpoint export 一节），模型不同就不记。迁移 33 之前写下的 checkpoint 没有读数；
 - Product 提交时的最新 terminal 与 binding anchor。
 
 它不保存 credential、catalog handle、permission rule、raw Conversation、临时 export metrics 或 live Session identity。

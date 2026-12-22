@@ -4068,7 +4068,26 @@ function decodeRunActivity(value: unknown, path: string): RunActivity | null {
   return fail(`${path}.kind`, "unexpected Run activity");
 }
 function decodeConversationContext(value: unknown, path: string) {
-  const item = object(value, path, ["pressure", "lastAutoCompact"]);
+  const item = object(value, path, ["usage", "pressure", "lastAutoCompact"]);
+  const usage =
+    item.usage === null
+      ? null
+      : (() => {
+          const usageItem = object(item.usage, `${path}.usage`, [
+            "usedTokens",
+            "windowTokens",
+          ]);
+          return {
+            usedTokens: wireId(
+              usageItem.usedTokens,
+              `${path}.usage.usedTokens`,
+            ),
+            windowTokens: positiveWireId(
+              usageItem.windowTokens,
+              `${path}.usage.windowTokens`,
+            ),
+          };
+        })();
   const pressure =
     item.pressure === null
       ? null
@@ -4165,7 +4184,7 @@ function decodeConversationContext(value: unknown, path: string) {
             );
           return result;
         })();
-  return { pressure, lastAutoCompact };
+  return { usage, pressure, lastAutoCompact };
 }
 function decodeCompact(value: unknown, path: string): CompactView {
   const item = object(value, path, [

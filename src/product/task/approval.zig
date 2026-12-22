@@ -30,6 +30,7 @@ const CheckpointCoverageOverlay = runtime.CheckpointCoverageOverlay;
 const beginCheckpointCoverageOverlay = runtime.beginCheckpointCoverageOverlay;
 const rollbackCheckpointCoverageOverlay = runtime.rollbackCheckpointCoverageOverlay;
 const checkpointIdentityEqual = runtime.checkpointIdentityEqual;
+const keepContext = runtime.keepContext;
 const agentSessionPermission = runtime.agentSessionPermission;
 const runtimeAdmission = runtime.runtimeAdmission;
 const sessionState = runtime.sessionState;
@@ -397,6 +398,8 @@ pub fn recordApprovalCheckpoint(self: *Runtime, task_id: u64, record: checkpoint
     const change = &task.approval_change.?;
     std.debug.assert(change.candidate == null);
     change.candidate = record;
+    if (task.runtime.executionConst()) |execution| if (execution.modelRef()) |model|
+        keepContext(self.allocator, task, &change.candidate.?, model);
     change.phase = switch (change.phase) {
         .baseline_export => .baseline_commit,
         .mutation_export => .mode_commit,
