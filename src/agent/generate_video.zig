@@ -312,8 +312,7 @@ fn submit(allocator: std.mem.Allocator, input: Input, value: []const u8, call: *
         if (retries == max_download_retries) return .{ .failed = .download_failed };
         retries += 1;
         if (!call.pause(interval_ns)) {
-            const expired = std.Io.Timestamp.now(call.io, .awake).nanoseconds >= call.deadline_ns;
-            return .{ .failed = if (expired) .download_failed else .cancelled };
+            return .{ .failed = if (call.deadlinePassed()) .download_failed else .cancelled };
         }
         interval_ns = @min(interval_ns * 2, max_poll_backoff_ns);
     }

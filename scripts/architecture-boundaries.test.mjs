@@ -5110,8 +5110,10 @@ test("execution logging owners only emit classified failures, identifiers and me
       "origin",
       "http_status",
       "transport_error",
+      "answered_with",
       "attempts",
     ],
+    "host_tool.image_saved": ["task_id", "run_id", "answered_with", "attempts"],
   };
   const seen = new Set();
   for (const file of [
