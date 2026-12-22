@@ -151,18 +151,17 @@ pub fn recordPermissionAnswer(self: *Runtime, task_id: u64, record: *const task_
 
 /// Answers the request Product is adopting when MetaWork's own decision
 /// settles it without a person: a routine read, a hard limit, a host the
-/// user wrote, an MCP tool its server declared read-only, or an answer this
-/// Task remembered. Core receives
-/// allow_once or deny_once and the history records every source but a
-/// routine one. Every other outcome, and every failure here, leaves the
+/// user wrote, an installed MCP tool, or an answer this Task remembered.
+/// Core receives allow_once or deny_once; the history leaves out what
+/// `answered` names. Every other outcome, and every failure here, leaves the
 /// request to the reviewer or the card; one MetaWork keeps from the
 /// reviewer is settled to a person at once.
 pub const PolicyAnswer = enum {
     /// A person or the reviewer decides.
     unanswered,
     /// Answered without a history record: a routine read, a fetch in full
-    /// access, which AgentCore alone would have allowed, or an MCP tool its
-    /// server declared read-only.
+    /// access, which AgentCore alone would have allowed, or an installed MCP
+    /// tool.
     answered,
     /// Answered, and the history records why.
     recorded,
@@ -257,7 +256,7 @@ pub fn answerFromPolicy(
 }
 
 /// Why MetaWork answered, as the log names it.
-pub const LogBasis = enum { routine, grant, hard_limit, user_named_host, read_only_tool, routine_host_tool };
+pub const LogBasis = enum { routine, grant, hard_limit, user_named_host, mcp_tool, routine_host_tool };
 
 pub fn logBasis(source: permission_decision.Source) LogBasis {
     return switch (source) {
@@ -265,7 +264,7 @@ pub fn logBasis(source: permission_decision.Source) LogBasis {
         .grant => .grant,
         .hard_limit => .hard_limit,
         .user_named_host => .user_named_host,
-        .read_only_tool => .read_only_tool,
+        .mcp_tool => .mcp_tool,
         .routine_host_tool => .routine_host_tool,
     };
 }
@@ -285,7 +284,7 @@ pub fn recordPolicyAnswer(
     const latency_ms: ?u64 = if (observation.raised_boot_ms == 0) null else if (self.log_clock.now()) |now| now -| observation.raised_boot_ms else null;
     // Answers the history does not record are logged at debug.
     const recorded = switch (basis) {
-        .routine, .read_only_tool, .routine_host_tool => false,
+        .routine, .mcp_tool, .routine_host_tool => false,
         .grant, .hard_limit, .user_named_host => true,
     };
     sink.record(if (recorded) .info else .debug, .@"permission.answered", .{
@@ -1475,13 +1474,12 @@ pub const PolicyInput = struct {
                 std.fmt.bufPrint(&self.exception, "{s}{s}{d}", .{ root, if (std.mem.endsWith(u8, root, "/")) "" else "/", task.durable.id }) catch null
             else
                 null,
+            .home = runtime.user_home_key,
         };
-        // A read-only tool runs unasked only when its arguments name no
-        // sensitive place; when they do, a person decides.
-        if (request.mcp) |*mcp| {
-            if (mcp.observed and mcp.read_only == .yes)
-                mcp.arguments = try permission_decision.argumentsPlace(runtime.allocator, permission.arguments_json, places);
-        }
+        // An MCP tool runs unasked only when no argument is a path to a
+        // sensitive place; when one is, a person decides.
+        if (request.mcp) |*mcp|
+            mcp.arguments = try permission_decision.argumentsPlace(runtime.allocator, permission.arguments_json, places);
         return permission_decision.decide(request, .{
             .mode = switch (task.durable.permission_profile) {
                 .approval_required => .approval_required,
@@ -1601,7 +1599,7 @@ pub fn policyHandoffCause(ask: permission_decision.Ask) ReviewState.Cause {
 
 pub fn sourceGrant(source: permission_decision.Source) ?u64 {
     return switch (source) {
-        .hard_limit, .routine, .user_named_host, .read_only_tool, .routine_host_tool => null,
+        .hard_limit, .routine, .user_named_host, .mcp_tool, .routine_host_tool => null,
         .grant => |id| id,
     };
 }
@@ -1611,7 +1609,7 @@ pub fn policyBasis(source: permission_decision.Source) ?task_state.UiRecord.Poli
         .hard_limit => .hard_limit,
         .grant => .grant,
         .user_named_host => .user_named_host,
-        .routine, .read_only_tool, .routine_host_tool => null,
+        .routine, .mcp_tool, .routine_host_tool => null,
     };
 }
 

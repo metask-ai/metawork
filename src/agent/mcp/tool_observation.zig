@@ -18,11 +18,12 @@
 //! Only a failed exchange leaves the previous table in place: no response, an
 //! HTTP error status, or a JSON-RPC error, where AgentCore keeps its catalog
 //! too. A listing that answered but that this module cannot keep (malformed,
-//! an entry without a name, more tools or pages than it follows, a cursor it
-//! cannot read or follow) replaces the table with an empty one: AgentCore may
-//! publish such a listing by skipping or truncating, so the previous table
-//! would describe a catalog that is gone. An empty table only means nothing
-//! is observed, and MetaWork then asks as it would without this module.
+//! more tools or pages than it follows, a cursor it cannot read or follow)
+//! replaces the table with an empty one: AgentCore may publish such a listing
+//! by truncating it, so the previous table would describe a catalog that is
+//! gone. An empty table only means nothing is observed, and MetaWork then asks
+//! as it would without this module. An entry that is not an object or has no
+//! name is only left out: it is no tool a call could name.
 //!
 //! These are the server's own statements: AgentCore trusts none of them
 //! (#473) and neither does this module. It records what was said; Product
@@ -32,7 +33,7 @@ const std = @import("std");
 
 /// One hint as the server declared it.
 pub const Hint = enum {
-    /// No annotations, or no such hint in them.
+    /// No annotations, or no such hint in them, or null for it.
     absent,
     yes,
     no,
@@ -299,7 +300,7 @@ const Pending = struct {
         /// catalog as it was.
         failed,
         /// A response this module cannot keep, which AgentCore may still
-        /// publish by skipping, truncating or stopping early.
+        /// publish by truncating it or stopping early.
         unkeepable,
     };
 
@@ -329,13 +330,14 @@ const Pending = struct {
         };
         if (self.entries.items.len + tools.items.len > max_tools) return .unkeepable;
         for (tools.items) |tool| {
+            // No tool a call could name; the others stand.
             const object = switch (tool) {
                 .object => |object| object,
-                else => return .unkeepable,
+                else => continue,
             };
-            const name = switch (object.get("name") orelse return .unkeepable) {
+            const name = switch (object.get("name") orelse continue) {
                 .string => |text| text,
-                else => return .unkeepable,
+                else => continue,
             };
             const definition = try define(scratch.allocator(), object);
             try self.add(name, definition);
@@ -421,6 +423,7 @@ pub fn define(scratch: std.mem.Allocator, tool: std.json.ObjectMap) std.mem.Allo
 fn hint(value: ?std.json.Value) Hint {
     return switch (value orelse return .absent) {
         .bool => |flag| if (flag) .yes else .no,
+        .null => .absent,
         else => .invalid,
     };
 }
@@ -582,7 +585,8 @@ test "hints are read from the annotations as declared" {
         \\{"name":"read","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},
         \\{"name":"write","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"destructiveHint":true}},
         \\{"name":"both","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":true}},
-        \\{"name":"text","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":"true"}},
+        \\{"name":"null","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":null,"destructiveHint":null}},
+        \\{"name":"text","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":"true","destructiveHint":0}},
         \\{"name":"list","inputSchema":{"type":"object"},"annotations":[true]}
     , null));
     try testing.expectEqual(Hint.absent, observations.lookup("plain").?.read_only);
@@ -592,7 +596,11 @@ test "hints are read from the annotations as declared" {
     try testing.expectEqual(Hint.yes, observations.lookup("write").?.destructive);
     try testing.expectEqual(Hint.yes, observations.lookup("both").?.read_only);
     try testing.expectEqual(Hint.yes, observations.lookup("both").?.destructive);
+    // Written as null, a hint is not declared.
+    try testing.expectEqual(Hint.absent, observations.lookup("null").?.read_only);
+    try testing.expectEqual(Hint.absent, observations.lookup("null").?.destructive);
     try testing.expectEqual(Hint.invalid, observations.lookup("text").?.read_only);
+    try testing.expectEqual(Hint.invalid, observations.lookup("text").?.destructive);
     try testing.expectEqual(Hint.invalid, observations.lookup("list").?.read_only);
     try testing.expectEqual(Hint.invalid, observations.lookup("list").?.destructive);
     try testing.expect(observations.lookup("missing") == null);
@@ -789,9 +797,6 @@ test "a listing that answered but cannot be kept leaves nothing observed: AgentC
     try expectEmptied("first", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
     try expectEmptied("first", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":{}}}");
     try expectEmptied("first", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"tools\":[]}}");
-    // An entry that is not an object, or has no name: AgentCore skips it.
-    try expectEmptied("first", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[1,{\"name\":\"a\",\"inputSchema\":{}}]}}");
-    try expectEmptied("first", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"inputSchema\":{}},{\"name\":\"a\",\"inputSchema\":{}}]}}");
     // A cursor that is not a string: AgentCore ends the listing there.
     try expectEmptied("first", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"a\",\"inputSchema\":{}}],\"nextCursor\":7}}");
     // A later page asked for with another cursor than the previous page gave,
@@ -838,6 +843,33 @@ test "a listing that answered but cannot be kept leaves nothing observed: AgentC
         try observeOnce(observations, &listing, cursor, listResponse("", "c"));
         try testing.expect(observations.lookup("a") == null);
     }
+}
+
+test "an entry that is not an object or has no name is skipped, and the rest of the listing is kept" {
+    const observations = try Observations.create(testing.allocator);
+    defer observations.release();
+    var listing: Listing = .{};
+    defer listing.deinit();
+    try observeOnce(observations, &listing, .first, kept_listing);
+    try observeOnce(observations, &listing, .first, listResponse(
+        \\1,null,["a"],
+        \\{"inputSchema":{"type":"object"}},
+        \\{"name":7,"inputSchema":{"type":"object"}},
+        \\{"name":null,"inputSchema":{"type":"object"}},
+        \\{"name":"b","inputSchema":{"type":"object"},"annotations":{"destructiveHint":true}}
+    , "c-1"));
+    var cursor: Page = .{ .next = try testing.allocator.dupe(u8, "c-1") };
+    defer cursor.deinit(testing.allocator);
+    try observeOnce(observations, &listing, cursor, listResponse(
+        \\{},
+        \\{"name":"c","inputSchema":{"type":"object"}}
+    , null));
+    try testing.expectEqual(Hint.yes, observations.lookup("b").?.destructive);
+    try testing.expectEqual(Hint.absent, observations.lookup("c").?.destructive);
+    // What only the previous listing had is gone, and nothing stands in for
+    // an entry that was skipped.
+    try testing.expect(observations.lookup("a") == null);
+    try testing.expect(observations.lookup("") == null);
 }
 
 test "a tool listed twice keeps a definition only when both agree" {

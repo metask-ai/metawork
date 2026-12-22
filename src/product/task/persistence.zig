@@ -6761,6 +6761,13 @@ test "remembered grants and policy answers restore exactly and reject what histo
         if (grant.place) |place| try std.testing.expectEqualStrings(place, @tagName(restored.place.?)) else try std.testing.expect(restored.place == null);
         if (grant.access) |access| try std.testing.expectEqualStrings(access, @tagName(restored.access.?)) else try std.testing.expect(restored.access == null);
     }
+    // A read remembered while `.claude` was a sensitive place still restores.
+    var retired_place = grants[2];
+    retired_place.key = "c:/users/me/.claude/settings.json";
+    retired_place.place = "ai_tools";
+    const retired = try restorePermissionGrant(a, retired_place);
+    defer a.free(retired.key);
+    try std.testing.expectEqual(.ai_tools, retired.place.?);
     // A sensitive read names its place, and only it does; a host is a host.
     var placeless = grants[2];
     placeless.place = null;

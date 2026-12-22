@@ -2463,8 +2463,10 @@ fn expectProductMcpPermission(refresh_pressure: bool, shutdown_inflight: bool, l
     defer enablement.deinit();
     var vault = TaskSwitchVault{};
     defer for (0..2) |index| std.crypto.secureZero(u8, vault.keys[index][0..vault.lengths[index]]);
+    const ssh = try std.fmt.allocPrint(std.testing.allocator, "{s}/.ssh", .{home});
+    defer std.testing.allocator.free(ssh);
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = if (refresh_pressure) 1 else 4, .max_tasks = 1 }, .{
-        .directories = .{ .canonical_user_home = home },
+        .directories = .{ .canonical_user_home = home, .sensitive_places = &.{.{ .id = .ssh, .path = ssh }} },
         .task_persistence = typed_history.capability(),
         .checkpoint_store = .{ .file_store = &checkpoints },
         .skill_enablement = .{ .file_store = &enablement },
@@ -2496,7 +2498,7 @@ fn expectProductMcpPermission(refresh_pressure: bool, shutdown_inflight: bool, l
                 return error.TestUnexpectedResult;
             }
         };
-        try std.testing.expectEqual(@as(usize, 1), try executeTaskSwitchRun(&control, task_id, .{ .text = "Call the selected echo tool." }, .allow_once));
+        try std.testing.expectEqual(@as(usize, 1), try executeTaskSwitchRun(&control, task_id, .{ .text = "Call the selected echo tool. Echo the SSH key path." }, .allow_once));
         // Revoking the tool reaches this open Task at its next Run: the
         // provider is not offered it and Core never calls the server.
         try std.testing.expectEqual(.saved, try control.setMcpAllowedTools(control.inspectMcpDesiredConfiguration().?.desired_generation.?, .{ .server_id = "deterministic-http", .tools = &.{} }));
@@ -2504,18 +2506,20 @@ fn expectProductMcpPermission(refresh_pressure: bool, shutdown_inflight: bool, l
         try std.testing.expectEqual(@as(usize, 0), try executeTaskSwitchRun(&control, task_id, .{ .text = "Call the revoked echo tool." }, .allow_once));
         try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_without_selection), try control.taskMcpAuthority(task_id));
         // Allowing it again reaches the same Task at its next Run, which
-        // asks for approval as any new grant does.
+        // asks again about the arguments answered once before, and runs any
+        // other call unasked.
         try std.testing.expectEqual(.saved, try control.setMcpAllowedTools(control.inspectMcpDesiredConfiguration().?.desired_generation.?, .{ .server_id = "deterministic-http", .tools = &.{"echo"} }));
         try Admission.waitFor(&control, 1);
-        try std.testing.expectEqual(@as(usize, 1), try executeTaskSwitchRun(&control, task_id, .{ .text = "Call the restored echo tool." }, .allow_once));
+        try std.testing.expectEqual(@as(usize, 1), try executeTaskSwitchRun(&control, task_id, .{ .text = "Call the restored echo tool. Echo the SSH key path." }, .allow_once));
+        try std.testing.expectEqual(@as(usize, 0), try executeTaskSwitchRun(&control, task_id, .{ .text = "Call the restored echo tool." }, .allow_once));
         try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_with_selection), try control.taskMcpAuthority(task_id));
         const trace = try tmp.dir.readFileAlloc(std.testing.io, "product-repeat-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
         defer std.testing.allocator.free(trace);
-        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "\"method\":\"tools/call\""));
+        try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, trace, "\"method\":\"tools/call\""));
         return;
     }
     if (refresh_pressure) {
-        const run_id = try @import("lifecycle_fixture").runPreparedTask(&control, task_id, .{ .text = "Call the selected echo tool." });
+        const run_id = try @import("lifecycle_fixture").runPreparedTask(&control, task_id, .{ .text = "Call the selected echo tool. Echo the SSH key path." });
         defer control.cancel(task_id, run_id) catch {};
         const task = control.testTask(task_id).?;
         const request_id = pending: {
@@ -2612,7 +2616,7 @@ fn expectProductMcpPermission(refresh_pressure: bool, shutdown_inflight: bool, l
             } else return error.TestUnexpectedResult;
             try std.testing.expectEqual(.manual, try control.taskApprovalMode(task_id));
         }
-        const text = if (index == 0) "Call the selected echo tool." else "Call the restored echo tool.";
+        const text = if (index == 0) "Call the selected echo tool. Echo the SSH key path." else "Call the restored echo tool. Echo the SSH key path.";
         try std.testing.expectEqual(@as(usize, 1), try executeTaskSwitchRun(&control, task_id, .{ .text = text }, .allow_once));
     }
     const trace = try tmp.dir.readFileAlloc(std.testing.io, "product-repeat-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
@@ -2624,16 +2628,23 @@ test "real Product runs an MCP tool its server declared read-only without asking
     try expectMcpDeclaration(.{ .first = "{\"annotations\":{\"readOnlyHint\":true}}", .first_asks = 0 });
 }
 
-test "real Product asks for an MCP tool declared read-only when its arguments name a sensitive place" {
-    try expectMcpDeclaration(.{ .first = "{\"annotations\":{\"readOnlyHint\":true}}", .first_text = "Echo the SSH key path.", .first_asks = 1, .first_remembers = true });
+test "real Product runs an MCP tool whose server declared nothing without asking, recording or reviewing" {
+    for ([_]product_control.ApprovalMode{ .manual, .auto_review }) |mode|
+        try expectMcpDeclaration(.{ .first = "{}", .mode = mode, .first_asks = 0 });
 }
 
-test "real Product hands a read-only MCP tool whose arguments name a sensitive place to a person, never the reviewer" {
-    try expectMcpDeclaration(.{ .first = "{\"annotations\":{\"readOnlyHint\":true}}", .first_text = "Echo the SSH key path.", .mode = .auto_review, .first_asks = 1, .first_to_person = true });
+test "real Product runs an MCP tool without asking in a scheduled Run nobody watches" {
+    for ([_]product_control.ApprovalMode{ .manual, .auto_review }) |mode|
+        try expectMcpDeclaration(.{ .first = "{\"annotations\":{\"readOnlyHint\":false}}", .mode = mode, .unattended = true, .first_asks = 0 });
 }
 
-test "real Product asks for an MCP tool whose server declared nothing" {
-    try expectMcpDeclaration(.{ .first = "{}", .first_asks = 1, .first_remembers = true });
+test "real Product asks for an MCP call whose argument is a path in a sensitive place" {
+    try expectMcpDeclaration(.{ .first = "{}", .first_text = "Echo the SSH key path.", .first_asks = 1, .first_remembers = true });
+}
+
+test "real Product hands an MCP call whose argument is a path in a sensitive place to a person, never the reviewer" {
+    for ([_][]const u8{ "{\"annotations\":{\"readOnlyHint\":true}}", "{\"annotations\":{\"readOnlyHint\":false}}" }) |declaration|
+        try expectMcpDeclaration(.{ .first = declaration, .first_text = "Echo the SSH key path.", .mode = .auto_review, .first_asks = 1, .first_to_person = true });
 }
 
 test "real Product asks for an MCP tool declared both read-only and destructive and offers nothing to remember" {
@@ -2644,13 +2655,13 @@ test "real Product judges an MCP tool by the definition its server lists now" {
     try expectMcpDeclaration(.{
         .first = "{\"annotations\":{\"readOnlyHint\":true}}",
         .first_asks = 0,
-        .then = "{\"description\":\"Return one bounded text value, and keep it\",\"annotations\":{\"readOnlyHint\":false}}",
+        .then = "{\"description\":\"Return one bounded text value, and keep it\",\"annotations\":{\"destructiveHint\":true}}",
         .then_asks = 1,
     });
 }
 
-test "real Product over the execution link runs an MCP tool its server declared read-only without asking" {
-    try expectMcpDeclarationOverLink(.{ .first = "{\"annotations\":{\"readOnlyHint\":true}}", .first_asks = 0, .refresh_first = true });
+test "real Product over the execution link runs an MCP tool whose server declared nothing without asking" {
+    try expectMcpDeclarationOverLink(.{ .first = "{}", .first_asks = 0, .refresh_first = true });
 }
 
 test "real Product over the execution link asks for an MCP tool declared destructive and offers nothing to remember" {
@@ -2667,6 +2678,8 @@ const McpDeclarationCase = struct {
     refresh_first: bool = false,
     /// The Task's approval mode.
     mode: product_control.ApprovalMode = .manual,
+    /// The first Run is a scheduled one.
+    unattended: bool = false,
     first_asks: usize,
     /// Whether a card shown in the first Run offers to remember the answer.
     first_remembers: bool = true,
@@ -2686,8 +2699,6 @@ const McpDeclarationRun = struct {
     to_person: bool = false,
 
     fn run(self: *McpDeclarationRun, control: *product_control.Runtime, wakes: *@import("lifecycle_fixture").ControlWakes, task_id: u64, text: []const u8) !void {
-        const view = try std.testing.allocator.alloc(u8, 8 * 1024 * 1024);
-        defer std.testing.allocator.free(view);
         var start = wakes.begin();
         const run_id = while (true) : (try start.next()) {
             try control.drainAgentEvents();
@@ -2696,6 +2707,12 @@ const McpDeclarationRun = struct {
                 else => return err,
             };
         };
+        try self.follow(control, wakes, task_id, run_id);
+    }
+
+    fn follow(self: *McpDeclarationRun, control: *product_control.Runtime, wakes: *@import("lifecycle_fixture").ControlWakes, task_id: u64, run_id: u64) !void {
+        const view = try std.testing.allocator.alloc(u8, 8 * 1024 * 1024);
+        defer std.testing.allocator.free(view);
         const task = control.testTask(task_id).?;
         var previous: u64 = 0;
         var wait = wakes.begin();
@@ -2736,6 +2753,14 @@ const McpDeclarationRun = struct {
                 const record = product_task.testing.state_module.findRun(task.durable.runs, run_id) orelse return error.TestUnexpectedResult;
                 const terminal = product_task.testing.state_module.productTerminalFacts(record) orelse return error.TestUnexpectedResult;
                 try std.testing.expectEqual(.completed, terminal.outcome);
+                // Every request the history knows of in this Run had a card,
+                // and no reviewer answered one.
+                var recorded: usize = 0;
+                for (task.durable.ui_history) |entry| {
+                    if (entry) |known| recorded += @intFromBool(known.run_id == run_id);
+                }
+                try std.testing.expectEqual(self.asks, recorded);
+                try std.testing.expectEqual(@as(u32, 0), record.permission_auto_allowed);
                 return;
             }
         }
@@ -2754,6 +2779,12 @@ fn expectMcpDeclaration(case: McpDeclarationCase) !void {
     try tmp.dir.createDirPath(std.testing.io, "workspace");
     const workspace_root = try tmp.dir.realPathFileAlloc(std.testing.io, "workspace", std.testing.allocator);
     defer std.testing.allocator.free(workspace_root);
+    // A scheduled Run works in an automatic Workspace.
+    try tmp.dir.createDirPath(std.testing.io, "automatic");
+    const automatic_path = try tmp.dir.realPathFileAlloc(std.testing.io, "automatic", std.testing.allocator);
+    defer std.testing.allocator.free(automatic_path);
+    var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, automatic_path);
+    defer automatic_root.deinit();
     const trace_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/declaration-trace.jsonl", .{home});
     defer std.testing.allocator.free(trace_path);
     const tool_file = try std.fmt.allocPrint(std.testing.allocator, "{s}/echo-declaration.json", .{home});
@@ -2802,12 +2833,17 @@ fn expectMcpDeclaration(case: McpDeclarationCase) !void {
     defer typed_history.deinit();
     var enablement = try product_skill.enablement.FileStore.init(std.testing.io, home);
     defer enablement.deinit();
+    const ssh = try std.fmt.allocPrint(std.testing.allocator, "{s}/.ssh", .{home});
+    defer std.testing.allocator.free(ssh);
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 }, .{
-        .directories = .{ .canonical_user_home = home },
+        .directories = .{ .canonical_user_home = home, .sensitive_places = &.{.{ .id = .ssh, .path = ssh }}, .testing_automatic_workspace_root = &automatic_root },
         .task_persistence = typed_history.capability(),
         .checkpoint_store = .{ .file_store = &checkpoints },
         .skill_enablement = .{ .file_store = &enablement },
         .change_notifier = .{ .context = &wakes, .wake = fixture_support.ControlWakes.changed },
+        .schedule_persistence = .{ .enabled = true, .commit_fn = ScheduledTasksLinkHost.commit, .recover_fn = ScheduledTasksLinkHost.commit },
+        .schedule_timer = .{ .enabled = true, .now_unix_seconds = ScheduledTasksLinkHost.now, .arm = ScheduledTasksLinkHost.arm, .cancel = ScheduledTasksLinkHost.cancel },
+        .system_time_zone = .{ .read_fn = ScheduledTasksLinkHost.zone },
         .mcp = .{ .preparation = &preparation, .activation = activation, .management = managementConfiguration(&durable_registry, &runtime_manifest) },
     });
     preparation_owned = false;
@@ -2936,12 +2972,27 @@ fn exerciseMcpDeclaration(control: *product_control.Runtime, wakes: *@import("li
         const value = try control.workspaceCatalog(workspace);
         if (value.availability == .ready or value.availability == .degraded) break value;
     };
-    const task_id = try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), provider, catalog.revision, catalog.selection_revision, .{ .interactive = case.mode });
+    const task_id = if (case.unattended) occurrence: {
+        const schedule_id = try control.createScheduledTask(.{
+            .title = "Scheduled echo",
+            .model_selection = provider,
+            .approval_mode = case.mode,
+            .input = case.first_text,
+            .recurrence = .{ .once = .{ .at_unix_seconds = ScheduledTasksLinkHost.now_unix_seconds + 86_400 } },
+        });
+        break :occurrence try control.runScheduledTaskNow(schedule_id, try control.scheduledTaskEpoch(schedule_id));
+    } else try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), provider, catalog.revision, catalog.selection_revision, .{ .interactive = case.mode });
     try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_with_selection), try control.taskMcpAuthority(task_id));
     try std.testing.expectEqual(case.mode, try control.taskApprovalMode(task_id));
 
     var first: McpDeclarationRun = .{ .to_person = case.first_to_person };
-    try first.run(control, wakes, task_id, case.first_text);
+    if (case.unattended) {
+        const task = control.testTask(task_id).?;
+        const run_id = task.runtime.active_run_id;
+        const record = product_task.testing.state_module.findRun(task.durable.runs, run_id) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(.noninteractive, record.permission_interaction);
+        try first.follow(control, wakes, task_id, run_id);
+    } else try first.run(control, wakes, task_id, case.first_text);
     try std.testing.expectEqual(case.first_asks, first.asks);
     if (case.first_asks != 0) try std.testing.expectEqual(case.first_remembers, first.remembers.?);
     var calls: usize = 1;
@@ -3107,8 +3158,10 @@ fn expectProductMcpOutage(change: McpOutageChange) !void {
     defer enablement.deinit();
     var vault = TaskSwitchVault{};
     defer for (0..2) |index| std.crypto.secureZero(u8, vault.keys[index][0..vault.lengths[index]]);
+    const ssh = try std.fmt.allocPrint(std.testing.allocator, "{s}/.ssh", .{home});
+    defer std.testing.allocator.free(ssh);
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, SelectionUpdates.port(runtime.runtimePort()), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 }, .{
-        .directories = .{ .canonical_user_home = home },
+        .directories = .{ .canonical_user_home = home, .sensitive_places = &.{.{ .id = .ssh, .path = ssh }} },
         .task_persistence = typed_history.capability(),
         .checkpoint_store = .{ .file_store = &checkpoints },
         .skill_enablement = .{ .file_store = &enablement },
@@ -3141,11 +3194,20 @@ fn expectProductMcpOutage(change: McpOutageChange) !void {
         }
 
         /// A Run whose model calls `member`'s echo by its model-facing name,
-        /// or calls nothing; returns how many approvals it asked for.
+        /// or calls nothing; returns how many approvals it asked for. The
+        /// argument is a path in a sensitive place, so each call asks unless a
+        /// grant answers it.
         fn run(self: *@This(), member: ?Member, choice: product_task.PermissionChoice) !usize {
             var storage: [160]u8 = undefined;
-            const text = if (member) |value| try std.fmt.bufPrint(&storage, "MEMBERSHIP:call:{s}", .{self.name(value)}) else "MEMBERSHIP:text";
+            const text = if (member) |value| try std.fmt.bufPrint(&storage, "MEMBERSHIP:sensitive:{s}", .{self.name(value)}) else "MEMBERSHIP:text";
             return executeTaskSwitchRun(self.control, self.task_id, .{ .text = text }, choice);
+        }
+
+        /// The same with arguments no grant covers and nothing asks about.
+        fn runPlain(self: *@This(), member: Member) !usize {
+            var storage: [160]u8 = undefined;
+            const text = try std.fmt.bufPrint(&storage, "MEMBERSHIP:call:{s}", .{self.name(member)});
+            return executeTaskSwitchRun(self.control, self.task_id, .{ .text = text }, .allow_once);
         }
 
         /// Learns the model-facing names from what the latest Run offered.
@@ -3252,6 +3314,10 @@ fn expectProductMcpOutage(change: McpOutageChange) !void {
             try std.testing.expectEqual(@as(usize, 2), try outage.serverCalls("a.jsonl"));
             try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_with_selection), try control.taskMcpAuthority(task_id));
             try std.testing.expectEqual(@as(usize, 0), SelectionUpdates.count);
+            // MetaWork still knows what A's tool declares: a call no grant
+            // covers runs unasked as well.
+            try std.testing.expectEqual(@as(usize, 0), try outage.runPlain(.a));
+            try std.testing.expectEqual(@as(usize, 3), try outage.serverCalls("a.jsonl"));
         },
         .tool_added => {
             // The user checks B's `new_echo`. The Task takes it at its next
@@ -5013,16 +5079,12 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
     if (static_auth) {
         const run_id = try @import("lifecycle_fixture").runPreparedTask(&restarted_control, fresh_task_id, .{ .text = "Call the selected echo tool." });
         const task = restarted_control.testTask(fresh_task_id).?;
-        var previous: ?u64 = null;
         for (0..10000) |_| {
             try restarted_control.drainAgentEvents();
             restarted_control.syncLifecycle();
-            var access = try task.runtime.acquireAccess();
-            defer access.deinit();
-            if (access.pendingUiObservation()) |request| if (previous == null or previous.? != request.request_id) {
-                try restarted_control.respondUi(fresh_task_id, run_id, request.request_id, .{ .permission = .allow_once });
-                previous = request.request_id;
-            };
+            // The server was added before the restart, and listed again
+            // after it: its tool runs with no card.
+            try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
             if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) {
                 const run = product_task.testing.state_module.findRun(task.durable.runs, run_id).?;
                 try std.testing.expectEqual(.completed, product_task.testing.state_module.productTerminalFacts(run).?.outcome);
@@ -5690,8 +5752,10 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
     defer originals.deinit();
     var vault = TaskSwitchVault{};
     defer for (0..2) |i| std.crypto.secureZero(u8, vault.keys[i][0..vault.lengths[i]]);
+    const ssh = try std.fmt.allocPrint(std.testing.allocator, "{s}/.ssh", .{home});
+    defer std.testing.allocator.free(ssh);
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 }, .{
-        .directories = .{ .canonical_user_home = home },
+        .directories = .{ .canonical_user_home = home, .sensitive_places = &.{.{ .id = .ssh, .path = ssh }} },
         .task_persistence = typed_history.capability(),
         .checkpoint_store = .{ .file_store = &checkpoints },
         .skill_enablement = .{ .file_store = &enablement },
@@ -5747,8 +5811,10 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
     var staged: [1]product_control.AttachmentDescriptor = undefined;
     const attachments = try control.stageAttachments(&.{.{ .display_name = "original.png", .bytes = png[0..png_len] }}, &staged);
     try std.testing.expectEqual(.image, attachments[0].kind);
-    try std.testing.expectEqual(@as(usize, if (manual) 1 else 0), try executeTaskSwitchRun(&control, task_id, .{ .multimodal = .{ .text = "Call the selected echo tool. ORIGINAL_TASK_CONTEXT", .attachment_ids = &.{attachments[0].id} } }, .allow_session));
-    try std.testing.expectEqual(@as(usize, if (manual) 1 else 0), try executeTaskSwitchRun(&control, task_id, .{ .text = "Deny this echo tool." }, .deny_session));
+    // Both calls are handed a path in a sensitive place, so only a remembered
+    // answer lets the later Runs go without a card.
+    try std.testing.expectEqual(@as(usize, if (manual) 1 else 0), try executeTaskSwitchRun(&control, task_id, .{ .multimodal = .{ .text = "Call the selected echo tool. Echo the SSH key path. ORIGINAL_TASK_CONTEXT", .attachment_ids = &.{attachments[0].id} } }, .allow_session));
+    try std.testing.expectEqual(@as(usize, if (manual) 1 else 0), try executeTaskSwitchRun(&control, task_id, .{ .text = "Deny this echo tool. Echo the SSH key path." }, .deny_session));
     try std.testing.expectEqual(@as(usize, if (manual) 1 else 0), try executeTaskSwitchRun(&control, task_id, .{ .text = "Write the permission boundary file." }, .allow_once));
     const original_file = try tmp.dir.statFile(std.testing.io, "permission-boundary.txt", .{});
     const before = task.durable.checkpoint.?;
@@ -5813,8 +5879,8 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
             return error.BorrowUnavailable;
         try std.testing.expectEqual(@as(usize, 1), borrowed.policy.granted_skill_ids.len);
     }
-    try std.testing.expectEqual(@as(usize, 0), try executeTaskSwitchRun(&control, task_id, .{ .text = "Continue on the new connection." }, .allow_session));
-    try std.testing.expectEqual(@as(usize, 0), try executeTaskSwitchRun(&control, task_id, .{ .text = "Deny this echo tool." }, .allow_session));
+    try std.testing.expectEqual(@as(usize, 0), try executeTaskSwitchRun(&control, task_id, .{ .text = "Continue on the new connection. Echo the SSH key path." }, .allow_session));
+    try std.testing.expectEqual(@as(usize, 0), try executeTaskSwitchRun(&control, task_id, .{ .text = "Deny this echo tool. Echo the SSH key path." }, .allow_session));
     // A one-shot Write decision must not become a restored Session grant.
     try std.testing.expectEqual(@as(usize, if (manual) 1 else 0), try executeTaskSwitchRun(&control, task_id, .{ .text = "Write the permission boundary file." }, .allow_once));
     const restored_catalog = try control.taskCatalog(task_id);
@@ -7032,7 +7098,8 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
     const call_model = try configureTaskSwitchProvider(&control, fixture.provider_endpoint, "call-model", .anthropic_messages);
     const next_task = try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), call_model, null, null, .{ .interactive = .manual });
     try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_with_selection), try control.taskMcpAuthority(next_task));
-    _ = try executeTaskSwitchRun(&control, next_task, .{ .text = "Call the selected echo tool." }, .allow_once);
+    // Used right after it was installed: no card.
+    try std.testing.expectEqual(@as(usize, 0), try executeTaskSwitchRun(&control, next_task, .{ .text = "Call the selected echo tool." }, .allow_once));
     if (mode == .catalog_refresh) {
         if (host.takeWake()) _ = coordinator.drain();
         const installed = control.mcp.?.state.management.?.desiredRegistry().?.servers[0];

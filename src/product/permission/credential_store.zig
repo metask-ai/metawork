@@ -4,7 +4,7 @@
 //! Mirrors AgentCore's `credential_store.mentions` safety ceiling so MetaWork
 //! never auto-allows a `Bash` command in `full_access` that AgentCore routed
 //! under `core_safety`, including compound commands that also match a MetaWork
-//! sensitive-word routing rule (for example `ls ~/.claude && security
+//! sensitive-word routing rule (for example `ls ~/.ssh && security
 //! find-generic-password -w`).
 
 const std = @import("std");
@@ -128,9 +128,9 @@ test "credential store mentions catches direct, quoted, escaped, flagged, case-v
         "security -q $ACTION",
         "security `echo export`",
         "echo security && security export",
-        "ls ~/.claude && security -q export -t identities",
+        "ls ~/.ssh && security -q export -t identities",
         "secret-tool lookup service github",
-        "ls ~/.claude && security find-generic-password -s metawork-probe -w",
+        "ls ~/.ssh && security find-generic-password -s metawork-probe -w",
         "powershell -Command \"Get-StoredCredential -Target foo\"",
         "powershell -Command \"get-storedcredential -Target foo\"",
         "powershell -Command \"[Windows.Security.Credentials.PasswordVault]::new()\"",
@@ -143,7 +143,7 @@ test "credential store mentions catches direct, quoted, escaped, flagged, case-v
     }
 
     const safe = [_][]const u8{
-        "ls ~/.claude",
+        "ls ~/.ssh",
         "cat ~/.ssh/id_rsa",
         "git status",
         "security list-keychains",

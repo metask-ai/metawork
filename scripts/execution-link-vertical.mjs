@@ -254,9 +254,10 @@ function heldSse(sse, messageId, text, hold) {
   };
 }
 
-/// One MCP tool call in a new Task, approved by hand. A Session that is
-/// still preparing its catalog refuses the Run without starting it, and only
-/// that refusal is retried.
+/// One MCP tool call in a new Task, approved by hand: its argument is a path
+/// in the user's SSH directory, without which it would run unasked. A Session
+/// that is still preparing its catalog refuses the Run without starting it,
+/// and only that refusal is retried.
 async function mcpToolCall({
   invoke,
   snapshot,
@@ -276,7 +277,7 @@ async function mcpToolCall({
       seen.offeredTools = selected.map((tool) => tool.name);
       assert.equal(selected.length, 1, JSON.stringify(seen.offeredTools));
       return toolSse(label, `${label}-call`, selected[0].name, {
-        text: `echo-${label}`,
+        text: `~/.ssh/echo-${label}`,
       });
     },
     (payload) => {

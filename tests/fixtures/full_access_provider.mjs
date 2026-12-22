@@ -1,17 +1,17 @@
 // Local Anthropic Messages provider for the full_access integration test (#670).
 // Drives deterministic tool sequences based on the user prompt:
-// - "Read and list claude." -> Read(<claudeFile>), then Bash(ls <claudeDir>), then text.
+// - "Read and list ssh." -> Read(<sshFile>), then Bash(ls <sshDir>), then text.
 // - "Protected write." -> Write(<protectedFile>), then text.
 // - "Protected env write." -> Write(<envFile>), then text.
 // - "Core safety bash." -> Bash(security find-generic-password -s metawork-probe -w), then text.
-// - "Compound core safety bash." -> Bash(ls "<claudeDir>" && security find-generic-password -s metawork-probe -w), then text.
-// - "Live switch expand." -> Bash(echo first-step), then Read(<claudeFile>), then Bash(ls "<claudeDir>"), then text.
-// - "Live switch tighten." -> Bash(security find-generic-password -s metawork-probe -w), then Read(<claudeFile>), then WebFetch(https://unapproved.example/), then Bash(ls "<claudeDir>"), then text.
-// - "Bash claude." -> Bash(ls "<claudeDir>"), then text.
+// - "Compound core safety bash." -> Bash(ls "<sshDir>" && security find-generic-password -s metawork-probe -w), then text.
+// - "Live switch expand." -> Bash(echo first-step), then Read(<sshFile>), then Bash(ls "<sshDir>"), then text.
+// - "Live switch tighten." -> Bash(security find-generic-password -s metawork-probe -w), then Read(<sshFile>), then WebFetch(https://unapproved.example/), then Bash(ls "<sshDir>"), then text.
+// - "Bash ssh." -> Bash(ls "<sshDir>"), then text.
 import { createServer } from "node:http";
 import { protocolTextSse, protocolToolSse } from "./provider_protocol.mjs";
 
-const [claudeFile, claudeDir, protectedFile, envFile] = process.argv.slice(2);
+const [sshFile, sshDir, protectedFile, envFile] = process.argv.slice(2);
 
 function text(content) {
   return typeof content === "string"
@@ -42,11 +42,11 @@ const server = createServer((request, response) => {
         .filter((part) => part.type === "tool_use").length;
       response.writeHead(200, { "content-type": "text/event-stream" });
 
-      if (prompt.includes("Read and list claude.")) {
+      if (prompt.includes("Read and list ssh.")) {
         if (done === 0) {
           response.end(
             protocolToolSse("anthropic", messages.length, "Read", {
-              file_path: claudeFile,
+              file_path: sshFile,
             }),
           );
           return;
@@ -54,7 +54,7 @@ const server = createServer((request, response) => {
         if (done === 1) {
           response.end(
             protocolToolSse("anthropic", messages.length, "Bash", {
-              command: `ls "${claudeDir}"`,
+              command: `ls "${sshDir}"`,
             }),
           );
           return;
@@ -108,7 +108,7 @@ const server = createServer((request, response) => {
         if (done === 0) {
           response.end(
             protocolToolSse("anthropic", messages.length, "Bash", {
-              command: `ls "${claudeDir}" && security find-generic-password -s metawork-probe -w`,
+              command: `ls "${sshDir}" && security find-generic-password -s metawork-probe -w`,
             }),
           );
           return;
@@ -131,7 +131,7 @@ const server = createServer((request, response) => {
         if (done === 1) {
           response.end(
             protocolToolSse("anthropic", messages.length, "Read", {
-              file_path: claudeFile,
+              file_path: sshFile,
             }),
           );
           return;
@@ -139,7 +139,7 @@ const server = createServer((request, response) => {
         if (done === 2) {
           response.end(
             protocolToolSse("anthropic", messages.length, "Bash", {
-              command: `ls "${claudeDir}"`,
+              command: `ls "${sshDir}"`,
             }),
           );
           return;
@@ -160,7 +160,7 @@ const server = createServer((request, response) => {
         if (done === 1) {
           response.end(
             protocolToolSse("anthropic", messages.length, "Read", {
-              file_path: claudeFile,
+              file_path: sshFile,
             }),
           );
           return;
@@ -177,7 +177,7 @@ const server = createServer((request, response) => {
         if (done === 3) {
           response.end(
             protocolToolSse("anthropic", messages.length, "Bash", {
-              command: `ls "${claudeDir}"`,
+              command: `ls "${sshDir}"`,
             }),
           );
           return;
@@ -186,16 +186,16 @@ const server = createServer((request, response) => {
         return;
       }
 
-      if (prompt.includes("Bash claude.")) {
+      if (prompt.includes("Bash ssh.")) {
         if (done === 0) {
           response.end(
             protocolToolSse("anthropic", messages.length, "Bash", {
-              command: `ls "${claudeDir}"`,
+              command: `ls "${sshDir}"`,
             }),
           );
           return;
         }
-        response.end(protocolTextSse("anthropic", "Bash claude done."));
+        response.end(protocolTextSse("anthropic", "Bash ssh done."));
         return;
       }
 

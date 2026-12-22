@@ -1,21 +1,21 @@
 //! Full-access permission verification through canonical AgentCore and Product
 //! Control against a local Anthropic Messages provider (#670):
-//! 1. In `full_access`, reading `.claude` and running `Bash` mentioning `.claude`
+//! 1. In `full_access`, reading `.ssh` and running `Bash` mentioning `.ssh`
 //!    execute without approval prompts or UI history records, writes into
 //!    `<MetaWork Data>` are still hard-denied without prompting, and AgentCore
 //!    `core_safety` requests (`.env` writes, OS credential store commands, AND
-//!    compound `ls ~/.claude && security find-generic-password` commands) still
+//!    compound `ls ~/.ssh && security find-generic-password` commands) still
 //!    display approval cards.
-//! 2. In `manual` mode, reading `.claude` and running `Bash` mentioning `.claude`
+//! 2. In `manual` mode, reading `.ssh` and running `Bash` mentioning `.ssh`
 //!    still prompt the user with sensitive-location / sensitive-command reasons,
 //!    and idle mode switches work both ways.
 //! 3. Live mid-Run expansion (`manual` -> `full_access`) allows subsequent
 //!    `Read` and `Bash` immediately within the same Run.
 //! 4. Live mid-Run tightening (`full_access` -> `manual`) IMMEDIATELY prompts
-//!    on subsequent `Read ~/.claude`, `WebFetch`, and `Bash ls ~/.claude`
+//!    on subsequent `Read ~/.ssh`, `WebFetch`, and `Bash ls ~/.ssh`
 //!    within that same active Run (zero mid-Run security gap).
 //! 5. Cold-restart checkpoint restore in `full_access` has zero invalidated
-//!    permission rules and runs `.claude` reads and Bash without prompts.
+//!    permission rules and runs `.ssh` reads and Bash without prompts.
 const f = @import("lifecycle_fixture");
 const std = f.std;
 const control_api = f.product_control;
@@ -31,13 +31,13 @@ const Provider = struct {
     endpoint: []u8,
 
     fn start(
-        claude_file: []const u8,
-        claude_dir: []const u8,
+        ssh_file: []const u8,
+        ssh_dir: []const u8,
         protected_file: []const u8,
         env_file: []const u8,
     ) !Provider {
         var child = try std.process.spawn(io, .{
-            .argv = &.{ options.node_path, options.fixture_path, claude_file, claude_dir, protected_file, env_file },
+            .argv = &.{ options.node_path, options.fixture_path, ssh_file, ssh_dir, protected_file, env_file },
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .inherit,
@@ -128,8 +128,8 @@ const Rig = struct {
     protected_pattern: []u8,
     protected_file: []u8,
     env_file: []u8,
-    claude_dir: []u8,
-    claude_file: []u8,
+    ssh_dir: []u8,
+    ssh_file: []u8,
     places: [1]control_api.SensitivePlace = undefined,
     provider: Provider,
     runtime: *f.lifecycle.Runtime,
@@ -146,11 +146,11 @@ const Rig = struct {
         self.vault = .{};
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
-        for ([_][]const u8{ "home/.claude", "workspace", "protected", "automatic", "store" }) |name|
+        for ([_][]const u8{ "home/.ssh", "workspace", "protected", "automatic", "store" }) |name|
             try self.tmp.dir.createDirPath(io, name);
         try self.tmp.dir.writeFile(io, .{
-            .sub_path = "home/.claude/settings.json",
-            .data = "{\"theme\":\"dark\"}",
+            .sub_path = "home/.ssh/config",
+            .data = "Host example\n",
         });
         self.root = try self.tmp.dir.realPathFileAlloc(io, ".", allocator);
         errdefer allocator.free(self.root);
@@ -166,17 +166,17 @@ const Rig = struct {
         errdefer allocator.free(self.protected_file);
         self.env_file = try std.fs.path.join(allocator, &.{ self.workspace, ".env" });
         errdefer allocator.free(self.env_file);
-        self.claude_dir = try std.fs.path.join(allocator, &.{ self.home, ".claude" });
-        errdefer allocator.free(self.claude_dir);
-        self.claude_file = try std.fs.path.join(allocator, &.{ self.claude_dir, "settings.json" });
-        errdefer allocator.free(self.claude_file);
+        self.ssh_dir = try std.fs.path.join(allocator, &.{ self.home, ".ssh" });
+        errdefer allocator.free(self.ssh_dir);
+        self.ssh_file = try std.fs.path.join(allocator, &.{ self.ssh_dir, "config" });
+        errdefer allocator.free(self.ssh_file);
 
-        self.places = .{.{ .id = .ai_tools, .path = self.claude_dir }};
+        self.places = .{.{ .id = .ssh, .path = self.ssh_dir }};
 
-        self.provider = try Provider.start(self.claude_file, self.claude_dir, self.protected_file, self.env_file);
+        self.provider = try Provider.start(self.ssh_file, self.ssh_dir, self.protected_file, self.env_file);
         errdefer self.provider.deinit();
         const protected_patterns = [_][]const u8{self.protected_pattern};
-        const command_words = [_][]const u8{ ".claude", ".codex", ".ssh" };
+        const command_words = [_][]const u8{ ".ssh", ".gnupg" };
         self.runtime = try f.lifecycle.Runtime.init(io, allocator, .{
             .max_sessions = 4,
             .protected_write_patterns = &protected_patterns,
@@ -230,8 +230,8 @@ const Rig = struct {
         self.runtime.deinit();
         std.crypto.secureZero(u8, &self.vault.key);
         self.provider.deinit();
-        allocator.free(self.claude_file);
-        allocator.free(self.claude_dir);
+        allocator.free(self.ssh_file);
+        allocator.free(self.ssh_dir);
         allocator.free(self.env_file);
         allocator.free(self.protected_file);
         allocator.free(self.protected_pattern);
@@ -255,7 +255,7 @@ const Rig = struct {
 
         self.wakes = .{};
         const protected_patterns = [_][]const u8{self.protected_pattern};
-        const command_words = [_][]const u8{ ".claude", ".codex", ".ssh" };
+        const command_words = [_][]const u8{ ".ssh", ".gnupg" };
         self.runtime = try f.lifecycle.Runtime.init(io, allocator, .{
             .max_sessions = 4,
             .protected_write_patterns = &protected_patterns,
@@ -330,7 +330,7 @@ const Rig = struct {
     }
 };
 
-test "full_access executes .claude read and Bash without prompts while keeping protected writes denied and core_safety prompted" {
+test "full_access executes .ssh read and Bash without prompts while keeping protected writes denied and core_safety prompted" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
@@ -342,8 +342,8 @@ test "full_access executes .claude read and Bash without prompts while keeping p
     }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
     const task = rig.control.testTask(task_id).?;
 
-    // 1. Read ~/.claude/settings.json and Bash `ls ~/.claude` complete with zero approval prompts or UI records.
-    const run1 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Read and list claude." });
+    // 1. Read ~/.ssh/config and Bash `ls ~/.ssh` complete with zero approval prompts or UI records.
+    const run1 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Read and list ssh." });
     const done1 = try rig.settle(task_id, run1);
     try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done1).?.outcome);
     try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
@@ -373,7 +373,7 @@ test "full_access executes .claude read and Bash without prompts while keeping p
     try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done4).?.outcome);
     try std.testing.expectEqual(@as(usize, 2), task.durable.ui_history_count);
 
-    // 5. Compound command matching BOTH `.claude` routing rule AND OS credential store STILL triggers an approval card.
+    // 5. Compound command matching BOTH `.ssh` routing rule AND OS credential store STILL triggers an approval card.
     const run5 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Compound core safety bash." });
     const req5 = try rig.awaitPrompt(task_id, req4);
     try rig.control.respondUi(task_id, run5, req5, .{ .permission = .deny_once });
@@ -383,7 +383,7 @@ test "full_access executes .claude read and Bash without prompts while keeping p
     try std.testing.expectEqual(state.UiRecordState.denied, task.durable.ui_history[2].?.state);
 }
 
-test "manual mode still prompts on .claude read and Bash, and idle switches work both ways" {
+test "manual mode still prompts on .ssh read and Bash, and idle switches work both ways" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
@@ -395,17 +395,17 @@ test "manual mode still prompts on .claude read and Bash, and idle switches work
     }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
     const task = rig.control.testTask(task_id).?;
 
-    // 1. In manual mode, both Read ~/.claude and Bash ls ~/.claude prompt the user.
-    const run1 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Read and list claude." });
+    // 1. In manual mode, both Read ~/.ssh and Bash ls ~/.ssh prompt the user.
+    const run1 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Read and list ssh." });
     const req1 = try rig.awaitPrompt(task_id, 0);
     var output: [512 * 1024]u8 = undefined;
     const card1 = try rig.control.writeViewFixture(&output, .{ .task_id = task_id });
-    try std.testing.expect(std.mem.indexOf(u8, card1, "\"kind\":\"sensitive_location\",\"place\":\"ai_tools\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, card1, "\"kind\":\"sensitive_location\",\"place\":\"ssh\"") != null);
     try rig.control.respondUi(task_id, run1, req1, .{ .permission = .allow_once });
 
     const req2 = try rig.awaitPrompt(task_id, req1);
     const card2 = try rig.control.writeViewFixture(&output, .{ .task_id = task_id });
-    try std.testing.expect(std.mem.indexOf(u8, card2, "\"kind\":\"sensitive_command\",\"place\":\"ai_tools\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, card2, "\"kind\":\"sensitive_command\",\"place\":\"ssh\"") != null);
     try rig.control.respondUi(task_id, run1, req2, .{ .permission = .allow_once });
 
     const done1 = try rig.settle(task_id, run1);
@@ -414,7 +414,7 @@ test "manual mode still prompts on .claude read and Bash, and idle switches work
 
     // 2. Idle switch manual -> full_access: no prompts or new UI records.
     try rig.switchMode(task_id, .full_access, false);
-    const run2 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Read and list claude." });
+    const run2 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Read and list ssh." });
     const done2 = try rig.settle(task_id, run2);
     try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done2).?.outcome);
     try std.testing.expectEqual(@as(usize, 2), task.durable.ui_history_count);
@@ -422,7 +422,7 @@ test "manual mode still prompts on .claude read and Bash, and idle switches work
 
     // 3. Idle switch full_access -> manual: prompts again.
     try rig.switchMode(task_id, .manual, false);
-    const run3 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Bash claude." });
+    const run3 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Bash ssh." });
     const req3 = try rig.awaitPrompt(task_id, req2);
     try rig.control.respondUi(task_id, run3, req3, .{ .permission = .allow_once });
     const done3 = try rig.settle(task_id, run3);
@@ -449,15 +449,15 @@ test "live mid-Run switch manual -> full_access allows subsequent Read and Bash 
     // Switch live to full_access while the Run is waiting on the first card.
     try rig.switchMode(task_id, .full_access, true);
 
-    // Answer the prior-policy card; steps 1 (Read ~/.claude) and 2 (Bash ls ~/.claude) both run unasked in the same Run.
+    // Answer the prior-policy card; steps 1 (Read ~/.ssh) and 2 (Bash ls ~/.ssh) both run unasked in the same Run.
     try rig.control.respondUi(task_id, run1, req1, .{ .permission = .allow_once });
     const done1 = try rig.settle(task_id, run1);
     try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done1).?.outcome);
     try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
     try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
 
-    // Next Run on the same Session also runs Bash mentioning .claude unasked.
-    const run2 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Bash claude." });
+    // Next Run on the same Session also runs Bash mentioning .ssh unasked.
+    const run2 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Bash ssh." });
     const done2 = try rig.settle(task_id, run2);
     try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done2).?.outcome);
     try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
@@ -487,10 +487,10 @@ test "live mid-Run tightening full_access -> manual immediately prompts on Read,
 
     var output: [512 * 1024]u8 = undefined;
 
-    // Step 1: Read ~/.claude/settings.json MUST prompt with sensitive_location: ai_tools.
+    // Step 1: Read ~/.ssh/config MUST prompt with sensitive_location: ssh.
     const req1 = try rig.awaitPrompt(task_id, req0);
     const card1 = try rig.control.writeViewFixture(&output, .{ .task_id = task_id });
-    try std.testing.expect(std.mem.indexOf(u8, card1, "\"kind\":\"sensitive_location\",\"place\":\"ai_tools\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, card1, "\"kind\":\"sensitive_location\",\"place\":\"ssh\"") != null);
     try rig.control.respondUi(task_id, run1, req1, .{ .permission = .allow_once });
 
     // Step 2: WebFetch https://unapproved.example/ MUST prompt.
@@ -499,10 +499,10 @@ test "live mid-Run tightening full_access -> manual immediately prompts on Read,
     try std.testing.expect(std.mem.indexOf(u8, card2, "\"WebFetch\"") != null);
     try rig.control.respondUi(task_id, run1, req2, .{ .permission = .deny_once });
 
-    // Step 3: Bash ls ~/.claude MUST prompt with sensitive_command: ai_tools.
+    // Step 3: Bash ls ~/.ssh MUST prompt with sensitive_command: ssh.
     const req3 = try rig.awaitPrompt(task_id, req2);
     const card3 = try rig.control.writeViewFixture(&output, .{ .task_id = task_id });
-    try std.testing.expect(std.mem.indexOf(u8, card3, "\"kind\":\"sensitive_command\",\"place\":\"ai_tools\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, card3, "\"kind\":\"sensitive_command\",\"place\":\"ssh\"") != null);
     try rig.control.respondUi(task_id, run1, req3, .{ .permission = .allow_once });
 
     const done1 = try rig.settle(task_id, run1);
@@ -511,7 +511,7 @@ test "live mid-Run tightening full_access -> manual immediately prompts on Read,
     try std.testing.expectEqual(.completed, task.approval_result.?.outcome);
 }
 
-test "cold-restart checkpoint restore in full_access has zero invalidated permission rules and executes .claude read and Bash without prompts" {
+test "cold-restart checkpoint restore in full_access has zero invalidated permission rules and executes .ssh read and Bash without prompts" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
@@ -521,7 +521,7 @@ test "cold-restart checkpoint restore in full_access has zero invalidated permis
         .trust = .explicitly_trusted,
         .approval_mode = .full_access,
     }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
-    const run1 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Read and list claude." });
+    const run1 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Read and list ssh." });
     const done1 = try rig.settle(task_id, run1);
     try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done1).?.outcome);
 
@@ -538,7 +538,7 @@ test "cold-restart checkpoint restore in full_access has zero invalidated permis
 
     // 1. Verify checkpoint restore into a fresh Runtime produces zero invalidated permission rules.
     const protected_patterns = [_][]const u8{rig.protected_pattern};
-    const command_words = [_][]const u8{ ".claude", ".codex", ".ssh" };
+    const command_words = [_][]const u8{ ".ssh", ".gnupg" };
     const probe_runtime = try f.lifecycle.Runtime.init(io, allocator, .{
         .max_sessions = 2,
         .protected_write_patterns = &protected_patterns,
@@ -610,7 +610,7 @@ test "cold-restart checkpoint restore in full_access has zero invalidated permis
     try rig.restart();
     const restored_task = rig.control.testTask(task_id).?;
     try std.testing.expectEqual(control_api.PermissionProfile.full_access, restored_task.durable.permission_profile);
-    const submitted = try rig.control.sendInput("after-cold-restart", task_id, .{ .text = "Read and list claude." });
+    const submitted = try rig.control.sendInput("after-cold-restart", task_id, .{ .text = "Read and list ssh." });
     try std.testing.expectEqual(.accepted, submitted.outcome);
     const run2 = blk: {
         var wait = rig.wakes.begin();

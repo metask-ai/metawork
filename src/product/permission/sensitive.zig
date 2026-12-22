@@ -26,6 +26,9 @@ pub const Id = enum {
     git_credentials,
     netrc,
     package_tokens,
+    /// No place is one of these any more. The id stays because grants
+    /// remembered while `.claude` and `.codex` were places name it, and
+    /// history is read strictly (`PermissionGrant.Place`).
     ai_tools,
     browser_profiles,
     os_credentials,
@@ -63,8 +66,9 @@ pub const Location = struct {
 };
 
 /// The first version of the table, after Claude desktop's protected
-/// locations. MetaWork's own data is not listed here: Application knows which
-/// of its directories hold state (`metawork_data`).
+/// locations, less `.claude` and `.codex`: they are other AI tools' own data,
+/// not MetaWork's to guard. MetaWork's own data is not listed here:
+/// Application knows which of its directories hold state (`metawork_data`).
 pub const locations = [_]Location{
     .{ .id = .ssh, .base = .home, .relative = ".ssh" },
     .{ .id = .gnupg, .base = .home, .relative = ".gnupg" },
@@ -81,8 +85,6 @@ pub const locations = [_]Location{
     .{ .id = .netrc, .base = .home, .relative = ".netrc" },
     .{ .id = .package_tokens, .base = .home, .relative = ".npmrc" },
     .{ .id = .package_tokens, .base = .home, .relative = ".pypirc" },
-    .{ .id = .ai_tools, .base = .home, .relative = ".claude" },
-    .{ .id = .ai_tools, .base = .home, .relative = ".codex" },
     .{ .id = .browser_profiles, .base = .local_app_data, .relative = "Google/Chrome/User Data", .macos = false },
     .{ .id = .browser_profiles, .base = .local_app_data, .relative = "Microsoft/Edge/User Data", .macos = false },
     .{ .id = .browser_profiles, .base = .local_app_data, .relative = "BraveSoftware/Brave-Browser/User Data", .macos = false },
@@ -133,10 +135,6 @@ pub const command_words = [_]CommandWord{
     .{ .id = .netrc, .word = "_netrc", .macos = false },
     .{ .id = .package_tokens, .word = ".npmrc" },
     .{ .id = .package_tokens, .word = ".pypirc" },
-    .{ .id = .ai_tools, .word = "/.claude" },
-    .{ .id = .ai_tools, .word = "\\.claude", .macos = false },
-    .{ .id = .ai_tools, .word = "/.codex" },
-    .{ .id = .ai_tools, .word = "\\.codex", .macos = false },
     .{ .id = .browser_profiles, .word = "User Data", .macos = false },
     .{ .id = .browser_profiles, .word = "Firefox/Profiles" },
     .{ .id = .browser_profiles, .word = "Firefox\\Profiles", .macos = false },
@@ -211,6 +209,8 @@ pub const Roots = struct {
     /// Inside the roots but read by design: the attachments of the Task that
     /// asks (`<attachments>/<task id>`). Null when there are none to read.
     exception: ?[]const u8 = null,
+    /// The user's home, which `~` stands for in a path. Null when unknown.
+    home: ?[]const u8 = null,
 };
 
 fn under(key: []const u8, root: []const u8) bool {
@@ -276,9 +276,20 @@ test "commands name a place only by the literal words of their platform" {
     for (commandWords(.macos)) |word| try testing.expect(std.mem.indexOfScalar(u8, word, '\\') == null);
 }
 
+test "other AI tools' folders are not places" {
+    for (locations) |location| try testing.expect(location.id != .ai_tools);
+    for ([_]Platform{ .windows, .macos }) |platform| for ([_][]const u8{
+        "ls ~/.claude",
+        "cat ~/.codex/config.toml",
+        "type C:\\Users\\me\\.claude\\settings.json",
+        "git -C /w/project/.claude/worktrees/x status",
+    }) |command| try testing.expect(commandPlace(platform, command) == null);
+}
+
 test "every place has entries on every platform MetaWork ships" {
     for (std.enums.values(Id)) |id| {
-        if (id == .metawork_data) continue;
+        // One is Application's to list, the other is only read from history.
+        if (id == .metawork_data or id == .ai_tools) continue;
         for ([_]Platform{ .windows, .macos }) |platform| {
             var found = false;
             for (locations) |location| found = found or (location.id == id and location.on(platform));

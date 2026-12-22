@@ -13,6 +13,10 @@ const options = parseOptions(process.argv.slice(2));
 let catalogLists = 0;
 const imageData =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3V8AAAAASUVORK5CYII=";
+// A user message with this sentence has the echo tool handed a path in the
+// user's SSH directory, which it only echoes back: MetaWork asks a person
+// about that call, and can remember the answer.
+const sensitiveEcho = "Echo the SSH key path.";
 // A stdio server that starts slowly: wait before reading the first request,
 // the way a busy machine delays a real server's process start.
 if (options.transport === "stdio" && options.startupDelayMs > 0)
@@ -209,11 +213,14 @@ function startHttp() {
                       content: "permission-boundary",
                     }
                   : {
-                      text: revoked
-                        ? "revoked-from-agentcore"
-                        : denied
-                          ? "deny-from-agentcore"
-                          : "echo-from-agentcore",
+                      text: echoText(
+                        revoked
+                          ? "revoked-from-agentcore"
+                          : denied
+                            ? "deny-from-agentcore"
+                            : "echo-from-agentcore",
+                        text.includes(sensitiveEcho),
+                      ),
                     },
               )
             : protocolTextSse(protocol, "MCP execution complete");
@@ -482,10 +489,9 @@ function startHttp() {
               history,
               continuation,
             });
-            const callName =
-              !continuation && command?.startsWith("call:")
-                ? command.slice("call:".length)
-                : null;
+            const [, verb, callName] =
+              (!continuation && /^(call|sensitive):(.+)$/.exec(command ?? "")) ||
+              [];
             providerCalls += 1;
             response.writeHead(200, {
               "content-type": "text/event-stream",
@@ -498,7 +504,12 @@ function startHttp() {
                     `membership-message-${providerCalls}`,
                     `membership-call-${providerCalls}`,
                     callName,
-                    { text: "membership-from-agentcore" },
+                    {
+                      text: echoText(
+                        "membership-from-agentcore",
+                        verb === "sensitive",
+                      ),
+                    },
                   )
                 : providerTextSse(
                     `membership-message-${providerCalls}`,
@@ -637,14 +648,11 @@ function startHttp() {
                 part.type === "text" &&
                 part.text?.includes("Write the permission boundary file."),
             );
-          // The echo tool is handed a path in a sensitive place as its text;
-          // it only echoes it back.
           const sensitiveCall = payload.messages
             ?.at(-1)
             ?.content?.some(
               (part) =>
-                part.type === "text" &&
-                part.text?.includes("Echo the SSH key path."),
+                part.type === "text" && part.text?.includes(sensitiveEcho),
             );
           const toolCallId = `mcp-call-${providerCalls + 1}`;
           if (withdrawnCall) unavailableCallId = toolCallId;
@@ -673,13 +681,14 @@ function startHttp() {
                         content: "permission-boundary",
                       }
                     : {
-                        text: revokedCall
-                          ? "revoked-from-agentcore"
-                          : deniedCall
-                            ? "deny-from-agentcore"
-                            : sensitiveCall
-                              ? "echo-from-agentcore ~/.ssh/id_rsa"
+                        text: echoText(
+                          revokedCall
+                            ? "revoked-from-agentcore"
+                            : deniedCall
+                              ? "deny-from-agentcore"
                               : "echo-from-agentcore",
+                          sensitiveCall,
+                        ),
                       },
                 )
               : providerTextSse(
@@ -1289,6 +1298,10 @@ function validPostHeaders(headers, message, version) {
       ? "=?base64?" + Buffer.from(value).toString("base64") + "?="
       : value)
   );
+}
+
+function echoText(text, sensitive) {
+  return sensitive ? `~/.ssh/${text}` : text;
 }
 
 function requireModernMetadata(message) {
