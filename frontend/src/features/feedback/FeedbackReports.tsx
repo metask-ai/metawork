@@ -14,6 +14,10 @@ import {
   type FeedbackReport,
   type FeedbackResult,
 } from "../../contracts/feedback.ts";
+import {
+  toolDisplayName,
+  type ConnectorNames,
+} from "../../components/connector-tool-name.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { Checkbox } from "../../components/ui/checkbox.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
@@ -99,6 +103,7 @@ export function useFeedbackReports(
   connected: boolean,
   tasks: TaskSummary[],
   automaticErrorReports: AutomaticErrorReportsSetting,
+  connectorNames: ConnectorNames,
 ) {
   const { t } = useI18n();
   const [request, setRequest] = useState<FeedbackRequest | null>(null);
@@ -187,6 +192,7 @@ export function useFeedbackReports(
       key={`${request.kind}-${request.sessions?.join(",") ?? ""}`}
       client={client}
       request={request}
+      connectorNames={connectorNames}
       taskTitle={(taskId) =>
         tasks.find((task) => task.id === taskId)?.title ||
         t("report.session_task", { id: taskId })
@@ -233,11 +239,13 @@ const utf8 = new TextEncoder();
 function FeedbackDialog({
   client,
   request,
+  connectorNames,
   taskTitle,
   onClose,
 }: {
   client: BridgeClient;
   request: FeedbackRequest;
+  connectorNames: ConnectorNames;
   taskTitle: (taskId: string) => string;
   onClose: () => void;
 }) {
@@ -477,7 +485,10 @@ function FeedbackDialog({
                 ))}
               </ul>
               {preview.excerpt && (
-                <TranscriptPreview excerpt={preview.excerpt} />
+                <TranscriptPreview
+                  excerpt={preview.excerpt}
+                  connectorNames={connectorNames}
+                />
               )}
               <div className="flex justify-end gap-2">
                 <Button
@@ -562,7 +573,13 @@ function transcriptPages(turns: TranscriptRow[][]) {
   return pages;
 }
 
-export function TranscriptPreview({ excerpt }: { excerpt: TranscriptExcerpt }) {
+export function TranscriptPreview({
+  excerpt,
+  connectorNames,
+}: {
+  excerpt: TranscriptExcerpt;
+  connectorNames: ConnectorNames;
+}) {
   const { locale, t } = useI18n();
   const [full, setFull] = useState<{
     pages: TranscriptRow[][];
@@ -631,9 +648,13 @@ export function TranscriptPreview({ excerpt }: { excerpt: TranscriptExcerpt }) {
         <summary>{t("report.preview_transcript")}</summary>
         <div key={full?.index ?? "initial"} className="feedback-transcript">
           {visible.map((row, index) =>
-            "name" in row ? (
+            "tool" in row ? (
               <details key={index} className="feedback-tool">
-                <summary>{t(`report.${row.role}`, { name: row.name })}</summary>
+                <summary>
+                  {t(`report.${row.role}`, {
+                    name: toolDisplayName(row.tool, connectorNames, t),
+                  })}
+                </summary>
                 <pre>{row.text}</pre>
               </details>
             ) : (

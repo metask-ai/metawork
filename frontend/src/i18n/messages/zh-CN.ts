@@ -1542,6 +1542,7 @@ export const zhCN: Record<MessageId, string> = {
   "process.mcp.failed": "调用失败",
   "process.mcp.count": "已调用 {n} 次",
   "process.mcp.one": "已调用 {n} 次",
+  "process.connector_tool": "连接器工具",
   "process.other.running": "正在调用",
   "process.other.completed": "已调用",
   "process.other.failed": "调用失败",

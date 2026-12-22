@@ -1,4 +1,5 @@
 import type { ComponentProps, RefObject } from "react";
+import type { ConnectorNames } from "../../components/connector-tool-name.ts";
 import type { AppSnapshot, TaskView } from "../../contracts/contracts.ts";
 import { useHostSession } from "../../services/react/host.tsx";
 import { useNavigationActions } from "../../stores/react/navigation.ts";
@@ -24,6 +25,7 @@ export function TaskConversation({
   task,
   snapshot,
   activeTaskId,
+  connectorNames,
   covered,
   composer,
   ...given
@@ -33,6 +35,7 @@ export function TaskConversation({
   /** The snapshot the App renders. */
   snapshot: AppSnapshot;
   activeTaskId: string | null;
+  connectorNames: ConnectorNames;
   /** Whether the App holds something over the conversation. */
   covered: boolean;
   /** The Composer: focus returns there when the balance prompt closes. */
@@ -60,9 +63,6 @@ export function TaskConversation({
 >) {
   const { generation, unavailable } = useHostSession();
   const navigation = useNavigationActions();
-  const connectorName = (namespace: string) =>
-    snapshot.mcp?.servers.find((server) => server.namespace === namespace)
-      ?.displayName ?? null;
   const recharge = given.recharge;
   return (
     <>
@@ -101,7 +101,7 @@ export function TaskConversation({
         onEditInput={run.editInput}
         onOpenSettings={navigation.openSettings}
         onOpenConnectors={() => navigation.openAppPage("mcp")}
-        connectorName={connectorName}
+        connectorNames={connectorNames}
         recharge={given.recharge}
         onPreviewFile={given.onPreviewFile}
         loadRunTools={run.loadRunTools}

@@ -283,7 +283,16 @@ function GenericToolDetails({ tool }: { tool: ToolView }) {
   return <RawToolFields tool={tool} names={["input", "content"]} />;
 }
 
-export function ToolDetailView({ tool, id }: { tool: ToolView; id?: string }) {
+export function ToolDetailView({
+  tool,
+  name,
+  id,
+}: {
+  tool: ToolView;
+  /** The name the call is shown under. */
+  name: string;
+  id?: string;
+}) {
   const { t } = useI18n();
   const isBash = tool.name === "Bash";
 
@@ -292,7 +301,7 @@ export function ToolDetailView({ tool, id }: { tool: ToolView; id?: string }) {
       className="run-process-tool-detail"
       id={id}
       role="region"
-      aria-label={t("run.process.tool_detail", { name: tool.name })}
+      aria-label={t("run.process.tool_detail", { name })}
     >
       {tool.errorDetail ? (
         <ToolField

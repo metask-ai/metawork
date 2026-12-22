@@ -62,6 +62,7 @@ import {
   useConnectionNotice,
   type ConnectionOutage,
 } from "./ConnectionNotice.tsx";
+import { useConnectorNames } from "../components/connector-tool-name.ts";
 import { Icon } from "../components/ui/Icon.tsx";
 import { DiagnosticDisclosure } from "../components/ui/DiagnosticDisclosure.tsx";
 import { Button } from "../components/ui/button.tsx";
@@ -281,6 +282,7 @@ function AppContent() {
       updateHostSettings({ automaticErrorReports: enabled }),
     [updateHostSettings],
   );
+  const connectorNames = useConnectorNames(snapshot.mcpConnectors);
   const { controls: feedback, dialog: feedbackDialog } = useFeedbackReports(
     client,
     bridgeReady,
@@ -289,6 +291,7 @@ function AppContent() {
       enabled: hostSettings.settings?.automaticErrorReports ?? null,
       record: recordAutomaticErrorReports,
     },
+    connectorNames,
   );
   const installation = snapshot.mcpInstallation;
   const secretMaxBytes = snapshot.capabilities.mcpSecretMaxBytes;
@@ -894,9 +897,6 @@ function AppContent() {
         onRetry={() => void retryViewSynchronization()}
       />
     );
-  const connectorName = (namespace: string) =>
-    snapshot.mcp?.servers.find((server) => server.namespace === namespace)
-      ?.displayName ?? null;
   const activeTaskTitle = activeTask
     ? activeTask.title || t("task.item", { id: activeTask.id })
     : selectedTaskSummary?.title ||
@@ -1093,7 +1093,7 @@ function AppContent() {
                 disabled={bridgeUnavailable}
                 onClick={() =>
                   feedback.open(
-                    taskProblemRequest(activeTask, t, connectorName),
+                    taskProblemRequest(activeTask, t, connectorNames),
                   )
                 }
               >
@@ -1554,6 +1554,7 @@ function AppContent() {
                 onReport={feedback.open}
                 onRunError={feedback.reportRunError}
                 renderRunSupplement={renderRunSupplement}
+                connectorNames={connectorNames}
                 localSubmissions={localReadingInputs}
                 webLink={markdownWebLink}
                 snapshotReceivedAt={appState.snapshotReceivedAt}

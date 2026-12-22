@@ -6,6 +6,12 @@ import type {
   ProcessToolKind,
   ToolView,
 } from "../../contracts/contracts.ts";
+import {
+  connectorToolName,
+  isConnectorTool,
+  toolDisplayName,
+  type ConnectorNames,
+} from "../../components/connector-tool-name.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { useI18n, type I18nValue, type MessageId } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
@@ -199,11 +205,17 @@ function fileMutationAuditPath(
   return matchingPaths.size === 1 ? [...matchingPaths][0]! : null;
 }
 
-function toolSummary(tool: ToolView, t: I18nValue["t"]): string | null {
+function toolSummary(
+  tool: ToolView,
+  name: string,
+  t: I18nValue["t"],
+): string | null {
   const fileNames = tool.fileRefs
     .map((reference) => reference.displayPath)
     .join(", ");
   const summary =
+    (isConnectorTool(tool) &&
+      [name, tool.progress].filter(Boolean).join(" · ")) ||
     (tool.presentation?.kind === "scheduled_tasks" &&
       scheduledTasksToolSummary(tool.presentation, t)) ||
     (tool.presentation?.kind === "memory" &&
@@ -303,8 +315,22 @@ export function formatElapsedDuration(
   return `${formatInteger(locale, seconds / 60n)}:${String(seconds % 60n).padStart(2, "0")}`;
 }
 
+/** A failed call of a connector's tool, with its own alias in the reason
+ * replaced by the name it is shown under. Text it sent or got back may hold
+ * other aliases, which are the user's data. */
+function namedFailure(tool: ToolView, name: string): ToolView {
+  if (tool.state !== "failed" || !isConnectorTool(tool)) return tool;
+  const named = (text: string) => text.replaceAll(tool.name, () => name);
+  return {
+    ...tool,
+    errorDetail: tool.errorDetail && named(tool.errorDetail),
+    content: named(tool.content),
+  };
+}
+
 function ProcessTool({
-  tool,
+  tool: recorded,
+  connectorNames,
   terminal,
   auditPath,
   expanded,
@@ -312,6 +338,7 @@ function ProcessTool({
   onReviewFileChanges,
 }: {
   tool: ToolView;
+  connectorNames: ConnectorNames;
   terminal: boolean;
   auditPath: string | null;
   expanded: boolean;
@@ -323,10 +350,12 @@ function ProcessTool({
 }) {
   const { t } = useI18n();
   const detailId = useId();
+  const name = toolDisplayName(recorded, connectorNames, t);
+  const tool = namedFailure(recorded, name);
   const elapsed = BigInt(tool.elapsedMs);
   const hasDetails = toolDetailAvailable(tool);
-  const summary = toolSummary(tool, t);
-  const kind = tool.presentation?.kind ?? kindForName(tool.name);
+  const summary = toolSummary(tool, name, t);
+  const kind = tool.presentation?.kind ?? kindOf(tool);
   const incomplete = terminal && tool.state === "running";
   const verb = incomplete
     ? t("process.incomplete")
@@ -389,7 +418,7 @@ function ProcessTool({
         <button
           type="button"
           className="run-process-tool focus-ring"
-          aria-label={t("run.process.toggle_tool", { name: tool.name })}
+          aria-label={t("run.process.toggle_tool", { name })}
           aria-expanded={expanded}
           aria-controls={expanded ? detailId : undefined}
           onClick={() => onExpandedChange(!expanded)}
@@ -399,14 +428,18 @@ function ProcessTool({
       ) : (
         <div className="run-process-tool">{content}</div>
       )}
-      {hasDetails && expanded && <ToolDetailView id={detailId} tool={tool} />}
+      {hasDetails && expanded && (
+        <ToolDetailView id={detailId} tool={tool} name={name} />
+      )}
     </li>
   );
 }
 
-function kindForName(name: string): ProcessToolKind {
-  if (name.startsWith("mcp__")) return "mcp";
-  const normalized = name.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
+function kindOf(tool: ToolView): ProcessToolKind {
+  if (isConnectorTool(tool)) return "mcp";
+  const normalized = tool.name
+    .replace(/([a-z])([A-Z])/g, "$1_$2")
+    .toLowerCase();
   return processToolKinds.find((kind) => kind === normalized) ?? "other";
 }
 function keyFor(
@@ -415,7 +448,18 @@ function keyFor(
 ): MessageId {
   return `process.${kind}.${state}`;
 }
-function targetLabel(kind: ProcessToolKind, target: string | null) {
+/** What a process line says after its verb. */
+function targetLabel(
+  {
+    kind,
+    target,
+    connectorNamespace,
+  }: NonNullable<ProcessSegment["firstTool"]>,
+  names: ConnectorNames,
+  t: I18nValue["t"],
+) {
+  if (kind === "mcp")
+    return connectorToolName(target, connectorNamespace, names, t);
   if (kind === "web_fetch" && target) {
     try {
       return new URL(target).hostname || target;
@@ -423,8 +467,6 @@ function targetLabel(kind: ProcessToolKind, target: string | null) {
       return target;
     }
   }
-  if (kind === "mcp")
-    return target?.replace(/^mcp__/, "").replaceAll("__", " · ");
   return target;
 }
 function durationLabel(ms: bigint, t: I18nValue["t"]) {
@@ -433,7 +475,11 @@ function durationLabel(ms: bigint, t: I18nValue["t"]) {
   if (n === 1n) return t("process.one_second");
   return t("process.seconds", { n: String(n) });
 }
-function groupTitle(s: ProcessSegment, t: I18nValue["t"]) {
+function groupTitle(
+  s: ProcessSegment,
+  names: ConnectorNames,
+  t: I18nValue["t"],
+) {
   const kinds = Object.keys(s.tools) as ProcessToolKind[];
   const count = Object.values(s.tools).reduce((a, b) => a + b, 0);
   if (s.failed || s.unfinished || s.runningCount)
@@ -448,7 +494,7 @@ function groupTitle(s: ProcessSegment, t: I18nValue["t"]) {
   if (count === 1 && s.firstTool)
     return [
       t(keyFor(s.firstTool.kind, "completed")),
-      targetLabel(s.firstTool.kind, s.firstTool.target),
+      targetLabel(s.firstTool, names, t),
     ]
       .filter(Boolean)
       .join(" ");
@@ -468,12 +514,14 @@ export function RunStage({
   requestingStop,
   reviewingPermission,
   runningTool,
+  connectorNames,
 }: {
   presentation: RunPresentation;
   synchronized: boolean;
   requestingStop: boolean;
   reviewingPermission: boolean;
   runningTool?: ProcessSegment["running"];
+  connectorNames: ConnectorNames;
 }) {
   const { t, locale } = useI18n();
   const activity = presentation.activity;
@@ -493,7 +541,7 @@ export function RunStage({
       : activity.kind === "executing_tools" && runningTool
         ? [
             t(keyFor(runningTool.kind, "running")),
-            targetLabel(runningTool.kind, runningTool.target),
+            targetLabel(runningTool, connectorNames, t),
           ]
             .filter(Boolean)
             .join(" ")
@@ -518,6 +566,7 @@ export function RunStage({
 
 export function RunProcess({
   segment,
+  connectorNames,
   toolSource,
   terminal = false,
   expanded = false,
@@ -528,6 +577,7 @@ export function RunProcess({
   onReviewFileChanges,
 }: {
   segment: ProcessSegment;
+  connectorNames: ConnectorNames;
   toolSource: RunToolSource;
   terminal?: boolean;
   /**
@@ -574,7 +624,7 @@ export function RunProcess({
       data-first-order={segment.firstOrder}
     >
       <ProcessHeader
-        title={groupTitle(segment, t)}
+        title={groupTitle(segment, connectorNames, t)}
         active={false}
         expanded={open}
         controls={bodyId}
@@ -602,6 +652,7 @@ export function RunProcess({
               <ProcessTool
                 key={tool.order}
                 tool={tool}
+                connectorNames={connectorNames}
                 terminal={terminal}
                 auditPath={auditPath}
                 expanded={expandedToolIds.has(tool.id)}

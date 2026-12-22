@@ -1734,6 +1734,7 @@ export const enUS = {
   "process.mcp.failed": "Call failed",
   "process.mcp.count": "{n} MCP calls",
   "process.mcp.one": "{n} MCP call",
+  "process.connector_tool": "Connector tool",
   "process.other.running": "Calling",
   "process.other.completed": "Called",
   "process.other.failed": "Call failed",

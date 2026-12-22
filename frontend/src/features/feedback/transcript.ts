@@ -1,3 +1,4 @@
+import type { ToolIdentity } from "../../components/connector-tool-name.ts";
 import type {
   RunProcessPage,
   RunView,
@@ -122,7 +123,8 @@ export type TranscriptRow =
   | { role: Message["role"]; text: string }
   | {
       role: "tool_input" | "tool_output" | "tool_error";
-      name: string;
+      /** Titles the row; the sent transcript has the tool's `name`. */
+      tool: ToolIdentity;
       text: string;
     };
 
@@ -185,7 +187,7 @@ export async function buildTranscript(
     const response = text(run.output.response || run.output.provisional);
     if (response.length) messages.push({ role: "assistant", blocks: response });
     const rows: TranscriptRow[] = [];
-    const toolNames = new Map(tools.map((tool) => [tool.id, tool.name]));
+    const toolsById = new Map(tools.map((tool) => [tool.id, tool]));
     for (const message of messages) {
       if (!message.blocks.length) continue;
       lines.push(JSON.stringify(message) + "\n");
@@ -195,13 +197,13 @@ export async function buildTranscript(
         } else if (block.type === "tool_use") {
           rows.push({
             role: "tool_input",
-            name: block.name,
+            tool: toolsById.get(block.id)!,
             text: block.input,
           });
         } else {
           rows.push({
             role: block.is_error ? "tool_error" : "tool_output",
-            name: toolNames.get(block.tool_use_id)!,
+            tool: toolsById.get(block.tool_use_id)!,
             text: block.content,
           });
         }
