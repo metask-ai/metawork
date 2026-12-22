@@ -11994,6 +11994,9 @@ button.reply-image-open {
   justify-content: center;
   overflow: auto;
 }
+.task-panel-preview-image[hidden] {
+  display: none;
+}
 .task-panel-preview-image img {
   display: block;
   max-width: 100%;
@@ -12027,6 +12030,9 @@ button.reply-image-open {
 .file-preview-decoded {
   display: grid;
   width: 100%;
+}
+.file-preview-decoded[hidden] {
+  display: none;
 }
 .file-preview-decoded > img {
   grid-area: 1 / 1;

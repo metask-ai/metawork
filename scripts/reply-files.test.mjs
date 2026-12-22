@@ -130,6 +130,7 @@ const output = (id, displayPath, values = {}) => ({
   kind: "file",
   anchor: null,
   sizeBytes: "1",
+  contentVersion: "0000000000000001",
   redacted: false,
   ...values,
 });
@@ -1363,22 +1364,31 @@ test("a reply keeps its files while they cannot be read and asks again when one 
     assert.ok(mounted.container.querySelector(".reply-video")),
   );
   await waitFor(() => assert.equal(asked.length, 4));
-  // The same files again are the same question; another delivery is not.
+  // The same content again is the same question, wherever it is shown now.
   mounted.rerender(
     filesView(handler, {
-      outputs: outputs.map((item) => ({ ...item })),
+      outputs: outputs.map((item) => ({
+        ...item,
+        anchor: { afterOutputCount: 1, presentationOrder: "9" },
+      })),
       describe,
     }),
   );
   await act(async () => {});
   assert.equal(asked.length, 4);
-  mounted.rerender(
-    filesView(handler, {
-      outputs: [outputs[0], { ...outputs[1], sizeBytes: "2" }],
-      describe,
-    }),
-  );
-  await waitFor(() => assert.equal(asked.length, 6));
+  // Other content is another one, though it is as long, and only for its file.
+  for (const id of ["text", "video"]) {
+    outputs.find((item) => item.id === id).contentVersion = "0000000000000002";
+    mounted.rerender(
+      filesView(handler, {
+        outputs: outputs.map((item) => ({ ...item })),
+        describe,
+      }),
+    );
+    await act(async () => {});
+    assert.equal(asked.at(-1), id);
+  }
+  assert.equal(asked.length, 6);
 });
 
 test("each available reply file opens its panel directly even when its contents cannot be previewed", async () => {

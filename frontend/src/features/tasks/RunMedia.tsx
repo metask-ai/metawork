@@ -94,6 +94,7 @@ export function RunMedia({
       target: { kind: "output", taskId, runId, outputId: tile.output.id },
       displayPath: tile.output.displayPath,
       openable: tile.output.open !== undefined,
+      contentVersion: tile.output.contentVersion,
     });
     return { key: tile.key, item: items.length - 1 };
   });

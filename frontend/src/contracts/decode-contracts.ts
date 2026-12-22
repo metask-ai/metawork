@@ -3877,6 +3877,7 @@ const outputFields = [
   "kind",
   "anchor",
   "sizeBytes",
+  "contentVersion",
   "redacted",
 ] as const;
 function presentOutputFields(raw: unknown, itemPath: string) {
@@ -3885,7 +3886,8 @@ function presentOutputFields(raw: unknown, itemPath: string) {
     : outputFields;
 }
 /// One output, whatever made it. A kind is missing only beside a size, and a
-/// size only for an image or a video, as the Host records them.
+/// size only for an image or a video, as the Host records them. Every size
+/// comes with the version of the content it is of, unless the path is hidden.
 function decodeOutputFields(item: Record<string, unknown>, itemPath: string) {
   const id = stringValue(item.id, `${itemPath}.id`);
   if (!/^[0-9a-f]{32}$/.test(id) || /^0+$/.test(id))
@@ -3904,6 +3906,16 @@ function decodeOutputFields(item: Record<string, unknown>, itemPath: string) {
     (sizeBytes === null && kind === "file")
   )
     fail(itemPath, "an output names its kind or its bytes");
+  const contentVersion =
+    item.contentVersion === null
+      ? null
+      : stringValue(item.contentVersion, `${itemPath}.contentVersion`);
+  if (
+    contentVersion === null
+      ? sizeBytes !== null && !redacted
+      : sizeBytes === null || redacted || !/^[0-9a-f]{16}$/.test(contentVersion)
+  )
+    fail(itemPath, "invalid output content version");
   return {
     id,
     displayPath,
@@ -3913,6 +3925,7 @@ function decodeOutputFields(item: Record<string, unknown>, itemPath: string) {
         ? null
         : decodePresentationAnchor(item.anchor, `${itemPath}.anchor`),
     sizeBytes,
+    contentVersion,
     redacted,
     ...open,
   };

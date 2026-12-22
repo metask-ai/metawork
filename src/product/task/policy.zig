@@ -1306,17 +1306,23 @@ pub fn outputByIdentity(task: *const task_state.Task, id: [16]u8) ?*const task_s
 
 /// The latest showing of an output's path among the visible Runs: what the
 /// user was last given, and so what "check file" compares the file against.
-/// An output with no path left is its own latest showing.
+/// An output with no path left is its own latest showing. The outputs list
+/// asks for every path, so the search starts from the last Run.
 pub fn latestOutput(task: *const task_state.Task, output: *const task_state.OutputRecord) *const task_state.OutputRecord {
     if (output.redacted or output.locator.len == 0) return output;
-    var latest = output;
-    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+    var run_index = task.durable.runs.len;
+    while (run_index > 0) {
+        run_index -= 1;
+        const run = &(task.durable.runs[run_index] orelse continue);
         if (!runProjected(task, run)) continue;
-        for (run.outputs.items) |*candidate| {
-            if (!candidate.redacted and std.mem.eql(u8, candidate.locator, output.locator)) latest = candidate;
+        var index = run.outputs.items.len;
+        while (index > 0) {
+            index -= 1;
+            const candidate = &run.outputs.items[index];
+            if (!candidate.redacted and std.mem.eql(u8, candidate.locator, output.locator)) return candidate;
         }
-    };
-    return latest;
+    }
+    return output;
 }
 
 pub fn outputRegistrationCandidate(task: *const task_state.Task, run: *const task_state.RunRecord, change: *const task_state.FileChangeView) bool {

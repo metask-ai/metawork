@@ -54,6 +54,7 @@ const output = {
   kind: "file",
   anchor: null,
   sizeBytes: "42",
+  contentVersion: "0000000000000001",
   redacted: false,
 };
 const target = { kind: "output", taskId: "3", runId: "7", outputId: output.id };
@@ -666,6 +667,61 @@ test("search and category filters combine without repeating Host descriptions or
   assert.equal(search.value, "");
   assert.deepEqual(outputNames(), ["Report.csv", "Notes.md", "Report.pdf"]);
   assert.deepEqual(described.asked, targets);
+});
+
+test("the output list asks again about the files whose content changed, and about no other", async () => {
+  // A file, and one from older history whose kind only the Host knows.
+  const outputs = ["report.docx", "notes.md", "old.csv"].map(
+    (displayPath, index) => ({
+      ...output,
+      id: String(11 * (index + 1)).repeat(16),
+      displayPath,
+      kind: index === 2 ? null : "file",
+    }),
+  );
+  const asked = [];
+  const props = {
+    onPreview() {},
+    describe: async ({ outputId }) => {
+      asked.push(outputs.find((item) => item.id === outputId).displayPath);
+      return {
+        state: "ready",
+        file: { kind: "file", sizeBytes: "42", previewable: true },
+      };
+    },
+  };
+  const names = () =>
+    Array.from(document.querySelectorAll("button.run-output-file"), (button) =>
+      button.getAttribute("aria-label"),
+    );
+  const all = outputs.map(({ displayPath }) => displayPath);
+  const mounted = render(view({ ...props, outputs }));
+  await waitFor(() => assert.deepEqual(names(), all));
+  assert.deepEqual(asked.splice(0), all);
+
+  // Shown again as they were.
+  mounted.rerender(
+    view({ ...props, outputs: outputs.map((item) => ({ ...item })) }),
+  );
+  await act(async () => {});
+  assert.deepEqual(asked, []);
+
+  // Other bytes, as many as before. The other rows stay as they are.
+  for (const index of [1, 2]) {
+    outputs[index] = { ...outputs[index], contentVersion: "0000000000000002" };
+    mounted.rerender(view({ ...props, outputs }));
+    assert.deepEqual(
+      names(),
+      all.filter((name) => name !== all[index]),
+    );
+    await waitFor(() => assert.deepEqual(names(), all));
+    assert.deepEqual(asked.splice(0), [all[index]]);
+  }
+
+  // After a disconnect every file may have changed.
+  mounted.rerender(view({ ...props, outputs, disabled: true }));
+  mounted.rerender(view({ ...props, outputs }));
+  await waitFor(() => assert.deepEqual(asked, all));
 });
 
 test("the output list keeps documents, images and videos in delivery order and releases media on disconnect", async (ctx) => {

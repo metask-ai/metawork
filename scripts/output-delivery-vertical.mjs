@@ -324,6 +324,7 @@ export async function runOutputDeliveryVertical({
     assert.match(output.id, /^[a-f0-9]{32}$/u);
     assert.equal(output.kind, "file");
     assert.equal(output.sizeBytes, String(bytes.length));
+    assert.equal(output.contentVersion, digest.slice(0, 16));
     assert.equal(output.redacted, false);
     assert.ok(output.displayPath.endsWith(relative));
     evidence.deliveredRunId = delivered.id;
@@ -1103,6 +1104,7 @@ export async function runOfficeDeliveryHostProbe({
   const output = run.outputs[0];
   assert.equal(output.kind, "file");
   assert.equal(output.sizeBytes, String(bytes.length));
+  assert.equal(output.contentVersion, digest.slice(0, 16));
   assert.deepEqual(await readFile(path.join(workspaceRoot, relative)), bytes);
   return { taskId: created.taskId, runId: run.id, output, digest };
 }

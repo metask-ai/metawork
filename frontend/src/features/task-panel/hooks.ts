@@ -192,11 +192,11 @@ export function useTaskPanel({
   function refreshPreview() {
     const active = target.activeTab;
     if (active?.kind === "workspace" || active?.kind === "output") {
-      previews.refreshFile(active);
+      previews.openFile(active);
       return;
     }
     if (!active || active.kind !== "preview") return;
-    previews.refresh(active.taskId, active.runId, {
+    previews.open(active.taskId, active.runId, {
       id: active.referenceId,
       title: active.title,
       displayPath: active.displayPath,

@@ -74,12 +74,14 @@ test("generated MP4 shares file preview admission and revokes its source on secu
   const media = await fetch(src);
   assert.equal(media.headers.get("content-type"), "video/mp4");
   assert.deepEqual(Buffer.from(await media.arrayBuffer()), bytes);
+  assert.deepEqual(Buffer.from(await result.video.bytes.arrayBuffer()), bytes);
   const second = await loader.load(referenceTarget("8", "file-3-2-1-1"));
   assert.equal(second.state, "ready");
   assert.equal(result.video.valid(), true);
   const secondSrc = second.video.src;
   loader.observeSecurityEpoch("2");
   assert.equal(result.video.valid(), false);
+  assert.equal(result.video.bytes, null);
   assert.equal(second.video.valid(), false);
   await assert.rejects(fetch(src));
   await assert.rejects(fetch(secondSrc));

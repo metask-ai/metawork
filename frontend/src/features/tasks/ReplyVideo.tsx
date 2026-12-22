@@ -36,6 +36,8 @@ export type ReplyVideoItem = {
   target: FileTarget;
   displayPath: string;
   openable?: boolean;
+  /** A new one is other content: the video is read again. */
+  contentVersion?: string | null;
 };
 type Options = {
   load: FilePreviewLoader;
@@ -50,6 +52,11 @@ type GroupProps = Options & {
 };
 type Still = HTMLCanvasElement;
 type MediaSize = { width: number; height: number };
+
+/** One read of a video: its file, and the content it is read for. */
+function sourceId(item: ReplyVideoItem): string {
+  return JSON.stringify([item.target, item.contentVersion ?? null]);
+}
 
 /** The grid of a reply's media: each slot a square tile, in order. */
 function MediaGrid({
@@ -135,7 +142,8 @@ function useVideoSource(
       dispose();
       if (!signal.aborted) setAnswer({ id: identity });
     };
-    void load(JSON.parse(identity) as FileTarget, {
+    const [target] = JSON.parse(identity) as [FileTarget];
+    void load(target, {
       signal,
       priority: interactive ? "interactive" : "prefetch",
     }).then((value) => {
@@ -215,24 +223,31 @@ function VideoStill({
   id,
   load,
   frame,
+  stale = false,
   publish,
   index,
 }: {
   id: string;
   load?: FilePreviewLoader;
   frame?: Still;
+  /** The frame is of earlier content, and stays until this one's is read. */
+  stale?: boolean;
   publish?: (frame: Still) => void;
   index?: number;
 }) {
   const root = useRef<HTMLSpanElement>(null);
   const visible = useVisible(root, "0px");
-  const source = useVideoSource(id, visible && !frame ? load : undefined);
+  const source = useVideoSource(
+    id,
+    visible && (!frame || stale) ? load : undefined,
+  );
+  const shown = stale && source.failed ? undefined : frame;
   return (
     <span className="reply-video-still" ref={root} aria-hidden="true">
-      {frame ? (
-        <CoverFrame frame={frame} />
-      ) : source.video ? (
+      {shown && <CoverFrame frame={shown} />}
+      {source.video ? (
         <video
+          hidden={!!shown}
           muted
           playsInline
           preload="auto"
@@ -246,7 +261,7 @@ function VideoStill({
           onError={source.fail}
         />
       ) : (
-        index
+        !shown && index
       )}
       <span className="reply-video-play-mark">
         <Icon name="play" />
@@ -267,9 +282,10 @@ function VideoRow({
   const { t } = useI18n();
   const root = useRef<HTMLDivElement>(null);
   const near = useVisible(root, "240px");
-  const [frame, setFrame] = useState<Still>();
+  const id = sourceId(item);
+  const [still, setStill] = useState<{ id: string; frame: Still }>();
   useEffect(() => {
-    if (!near) setFrame(undefined);
+    if (!near) setStill(undefined);
   }, [near]);
   const trigger = useFileMenuTrigger(
     menuFile(item.target, item.displayPath, { openable: item.openable }),
@@ -291,10 +307,11 @@ function VideoRow({
       >
         {near && (
           <VideoStill
-            id={JSON.stringify(item.target)}
+            id={id}
             load={load}
-            frame={frame}
-            publish={setFrame}
+            frame={still?.frame}
+            stale={still?.id !== id}
+            publish={(frame) => setStill({ id, frame })}
           />
         )}
       </button>
@@ -355,7 +372,7 @@ function VideoGroup({ items, slots: givenSlots, load, describe }: GroupProps) {
           <VideoGallery
             items={items}
             slots={slots}
-            ids={ids}
+            ids={items.map(sourceId)}
             selected={index}
             load={load}
             describe={describe}
@@ -384,7 +401,10 @@ function videoSize(video: HTMLVideoElement): MediaSize {
 
 // Watch actual tiles, including those scrolled into the viewer's navigation.
 // Decode one cover at a time so an entire row never pins four video blobs.
+// A video has one cover, with the read (`ids`) it came from: that of earlier
+// content stays until the new one is read.
 function useVideoCovers(
+  keys: string[],
   ids: string[],
   row: RefObject<HTMLDivElement | null>,
   rail: HTMLDivElement | null,
@@ -392,7 +412,9 @@ function useVideoCovers(
   layout: string,
   playingId?: string,
 ) {
-  const [covers, setCovers] = useState<Map<string, Cover>>(() => new Map());
+  const [covers, setCovers] = useState<
+    ReadonlyMap<string, { id: string; cover: Cover }>
+  >(() => new Map());
   const [visible, setVisible] = useState<Set<number>>(() => new Set());
   const count = ids.length;
   useEffect(() => {
@@ -429,19 +451,24 @@ function useVideoCovers(
   const pending =
     count > 1
       ? ids.find(
-          (key, index) =>
-            key !== playingId &&
-            !covers.has(key) &&
+          (id, index) =>
+            id !== playingId &&
+            covers.get(keys[index])?.id !== id &&
             (typeof IntersectionObserver === "undefined" || visible.has(index)),
         )
       : undefined;
   const source = useVideoSource(pending ?? "", pending ? load : undefined);
-  const remember = useCallback((key: string, cover: Cover) => {
-    setCovers((previous) => new Map(previous).set(key, cover));
+  const remember = useCallback((id: string, cover: Cover) => {
+    const [target] = JSON.parse(id) as [FileTarget];
+    setCovers((previous) =>
+      new Map(previous).set(JSON.stringify(target), { id, cover }),
+    );
   }, []);
-  const snapshot = (key: string, el: HTMLVideoElement) => {
+  const snapshot = (id: string, el: HTMLVideoElement) => {
     const frame = capture(el, true);
-    remember(key, frame ? { frame, size: videoSize(el) } : "error");
+    if (frame) remember(id, { frame, size: videoSize(el) });
+    // One that plays itself has no need of a still.
+    else if (count > 1) remember(id, "error");
   };
   useEffect(() => {
     if (!pending) return;
@@ -524,23 +551,20 @@ function VideoCover({
         style={{ "--video-ratio": ratio } as CSSProperties}
         onClick={onOpen}
       >
-        {frame ? (
-          <CoverFrame frame={frame} />
-        ) : (
-          source?.video && (
-            <video
-              ref={pauseOnUnmount}
-              muted
-              playsInline
-              preload="auto"
-              aria-hidden="true"
-              disablePictureInPicture
-              src={source.video.src}
-              hidden={!size}
-              onLoadedData={(event) => onReady(event.currentTarget)}
-              onError={source.fail}
-            />
-          )
+        {frame && <CoverFrame frame={frame} />}
+        {source?.video && (
+          <video
+            ref={pauseOnUnmount}
+            muted
+            playsInline
+            preload="auto"
+            aria-hidden="true"
+            disablePictureInPicture
+            src={source.video.src}
+            hidden={!size || !!frame}
+            onLoadedData={(event) => onReady(event.currentTarget)}
+            onError={source.fail}
+          />
         )}
         {canOpen && (
           <span className="reply-video-play-mark">
@@ -571,6 +595,7 @@ function VideoGallery({
   const item = items[selected];
   // Several videos keep stills only; one keeps its source to play.
   const strip = items.length > 1;
+  const keys = items.map((item) => JSON.stringify(item.target));
   const id = ids[selected];
   const layout = slots.map((slot) => slot.key).join("\n");
   const row = useRef<HTMLDivElement>(null);
@@ -597,16 +622,35 @@ function VideoGallery({
     pending,
     snapshot,
     source: coverSource,
-  } = useVideoCovers(ids, row, rail, load, layout, viewer ? id : undefined);
-  const selectedCover = covers.get(id);
+  } = useVideoCovers(
+    keys,
+    ids,
+    row,
+    rail,
+    load,
+    layout,
+    viewer ? id : undefined,
+  );
+  function coverOf(index: number): Cover | undefined {
+    const known = covers.get(keys[index]);
+    // Of earlier content only a still is worth showing.
+    return known?.id === ids[index] || typeof known?.cover === "object"
+      ? known?.cover
+      : undefined;
+  }
+  const selectedCover = coverOf(selected);
   const size = video && ready?.video === video ? ready.size : undefined;
   const playerSize =
     size ??
     (typeof selectedCover === "object" ? selectedCover.size : defaultSize);
   function coverFor(index: number) {
     const key = ids[index];
-    const cover = covers.get(key);
-    const still = typeof cover === "object" ? cover : undefined;
+    const cover = coverOf(index);
+    // A video alone shows itself, once it can.
+    const still =
+      typeof cover === "object" && (strip || !(size || source.failed))
+        ? cover
+        : undefined;
     if (strip ? cover === "file" : source.asCard && !viewer)
       return <DescribedFileCard {...items[index]} describe={describe} />;
     return (
@@ -614,13 +658,13 @@ function VideoGallery({
         item={items[index]}
         strip={strip}
         opener={index === selected ? opener : undefined}
-        size={strip ? still?.size : size}
+        size={still ? still.size : size}
         frame={still?.frame}
         source={strip ? (pending === key ? coverSource : undefined) : source}
         failed={strip ? cover === "error" : source.failed}
         onReady={(el) => {
-          if (strip) snapshot(key, el);
-          else if (video) setReady({ video, size: videoSize(el) });
+          snapshot(key, el);
+          if (!strip && video) setReady({ video, size: videoSize(el) });
         }}
         onOpen={() => {
           select(index);
@@ -659,11 +703,11 @@ function VideoGallery({
                   select={select}
                   onRailChange={setRail}
                   disabled={viewer === "close"}
-                  render={(key, index) => {
-                    const cover = covers.get(key);
+                  render={(_, index) => {
+                    const cover = coverOf(index);
                     return (
                       <VideoStill
-                        id={key}
+                        id={ids[index]}
                         index={index + 1}
                         frame={
                           typeof cover === "object" ? cover.frame : undefined
@@ -695,7 +739,7 @@ function VideoGallery({
                           })
                         }
                         onLoadedData={(event) => {
-                          if (strip && !covers.has(id))
+                          if (strip && covers.get(keys[selected])?.id !== id)
                             snapshot(id, event.currentTarget);
                         }}
                         onError={source.fail}

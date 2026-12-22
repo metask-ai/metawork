@@ -20054,6 +20054,31 @@ test "Runtime snapshot budget includes JSON escaping and structural overhead" {
     try std.testing.expect(snapshot.len > controls.len * 5);
 }
 
+test "the longest entry of a Run's output fits its snapshot allowance beside its path" {
+    var control = try testRuntime();
+    defer control.deinit();
+    var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
+    harness.bind(&control);
+    const path = "report.docx";
+    try recordTestOutput(&control, @splat(0xff), path);
+    const run = findRun(control.testTaskSlots()[0].?.durable.runs, 7).?;
+    const output = &run.outputs.items[0];
+    output.kind = .image;
+    output.anchor = .{ .after_output_count = std.math.maxInt(u32), .presentation_order = std.math.maxInt(u64) };
+    output.digest = .{ .size_bytes = std.math.maxInt(u64), .sha256 = @splat(0xff) };
+    run.updated_output_ids = try control.allocator.dupe([32]u8, &.{std.fmt.bytesToHex(output.id, .lower)});
+
+    const storage = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(storage);
+    const snapshot = try control.writeAggregateFixture(storage);
+    const start = std.mem.indexOf(u8, snapshot, "\"outputs\":[").? + "\"outputs\":[".len;
+    const entry = snapshot[start..][0..std.mem.indexOfScalar(u8, snapshot[start..], ']').?];
+    for ([_][]const u8{ "\"updated\":true", "\"open\":\"default_app\"", "\"contentVersion\":\"ffffffffffffffff\"" }) |field|
+        try std.testing.expect(std.mem.indexOf(u8, entry, field) != null);
+    // One more byte separates it from the next entry.
+    try std.testing.expect(entry.len - path.len + 1 <= control_limits.output_snapshot_overhead);
+}
+
 test "production pending UI concurrency fits the snapshot store with file changes" {
     var limits = Limits{};
     limits.max_pending_ui_requests = 16;
@@ -23840,13 +23865,14 @@ test "every output of a Run is one conversation output per path, whatever made i
         defer parsed.deinit();
         const outputs = testConversationOutputs(&parsed);
         try std.testing.expectEqual(@as(usize, 3), outputs.len);
-        for (outputs, [_][]const u8{ "generated-images/one.jpg", "generated-images/two.png", "generated-videos/clip.mp4" }, [_][]const u8{ "image", "image", "video" }) |output, path, kind| {
+        for (outputs, [_][]const u8{ "generated-images/one.jpg", "generated-images/two.png", "generated-videos/clip.mp4" }, [_][]const u8{ "image", "image", "video" }, [_][]const u8{ "0101010101010101", "0202020202020202", "0303030303030303" }) |output, path, kind, version| {
             const fields = output.object;
-            try std.testing.expectEqual(@as(usize, if (fields.get("open") != null) 8 else 7), fields.count());
+            try std.testing.expectEqual(@as(usize, if (fields.get("open") != null) 9 else 8), fields.count());
             try std.testing.expectEqualStrings(kind, fields.get("kind").?.string);
             try std.testing.expectEqualStrings("7", fields.get("runId").?.string);
             try std.testing.expectEqualStrings(path, fields.get("displayPath").?.string);
             try std.testing.expectEqualStrings("3", fields.get("sizeBytes").?.string);
+            try std.testing.expectEqualStrings(version, fields.get("contentVersion").?.string);
             try std.testing.expect(fields.get("anchor").? == .object);
             try std.testing.expect(!fields.get("redacted").?.bool);
             // Nothing says how it became an output.
@@ -23887,6 +23913,7 @@ test "every output of a Run is one conversation output per path, whatever made i
         try std.testing.expect(hidden.get("redacted").?.bool);
         try std.testing.expectEqualStrings("", hidden.get("displayPath").?.string);
         try std.testing.expect(hidden.get("open") == null);
+        try std.testing.expect(hidden.get("contentVersion").? == .null);
     }
 }
 
@@ -27146,7 +27173,7 @@ test "Output projection matches the strict Renderer fixture without exposing fil
     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, output, .{});
     defer std.testing.allocator.free(encoded);
     try std.testing.expectEqualStrings(std.mem.trim(u8, contract_fixture.run_output, " \r\n\t"), encoded);
-    try std.testing.expectEqual(@as(usize, 7), output.object.count());
+    try std.testing.expectEqual(@as(usize, 8), output.object.count());
     try std.testing.expect(output.object.get("locator") == null);
     try std.testing.expect(output.object.get("sha256") == null);
     // Even an inconsistent stale flag must not expose a newly known credential.
@@ -27159,6 +27186,7 @@ test "Output projection matches the strict Renderer fixture without exposing fil
     const hidden = redacted.value.object.get("tasks").?.array.items[0].object.get("runs").?.array.items[0].object.get("outputs").?.array.items[0];
     try std.testing.expect(hidden.object.get("redacted").?.bool);
     try std.testing.expect(hidden.object.get("open") == null);
+    try std.testing.expect(hidden.object.get("contentVersion").? == .null);
     try std.testing.expectEqualStrings("", hidden.object.get("displayPath").?.string);
 }
 

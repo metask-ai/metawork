@@ -4412,8 +4412,8 @@ fn expectProductVideoDelivery(over_link: bool) !void {
         std.fmt.bytesToHex(output.id, .lower), video_path,
     });
     try std.testing.expect(std.mem.indexOf(u8, snapshot, expected) != null);
-    const size = try std.fmt.bufPrint(&expected_storage, "\"sizeBytes\":\"{d}\",\"redacted\":false}}]", .{bytes.len});
-    try std.testing.expect(std.mem.indexOf(u8, snapshot, size) != null);
+    const content = try std.fmt.bufPrint(&expected_storage, "\"sizeBytes\":\"{d}\",\"contentVersion\":\"{s}\",\"redacted\":false}}]", .{ bytes.len, std.fmt.bytesToHex(digest[0..8], .lower) });
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, content) != null);
     const saved = (try history.loadAlloc(std.testing.allocator)).?;
     defer std.testing.allocator.free(saved);
     try std.testing.expect(std.mem.indexOf(u8, saved, video_path) != null);

@@ -40,9 +40,13 @@ export function TaskSidePanel({
     ? null
     : {
         selected: activePreview.reference,
-        phase: activePreview.kind === "loading" ? "loading" : "settled",
-        preview:
-          activePreview.kind === "loading" ? null : activePreview.preview,
+        ...(activePreview.kind === "loading"
+          ? { phase: "loading", preview: null }
+          : {
+              phase: activePreview.rereading ? "rereading" : "settled",
+              preview: activePreview.preview,
+              next: activePreview.next,
+            }),
       };
   const activePanelView = target.activeTab
     ? views.stateFor(target.activeTab.tabId)
@@ -126,10 +130,7 @@ export function TaskSidePanel({
         <p className="task-panel-empty">{t("task_panel.empty")}</p>
       ) : previewMatchesTarget && filePreviewViewState ? (
         <FilePreviewView
-          key={JSON.stringify([
-            activePreview?.tabId,
-            activePreview?.requestGeneration,
-          ])}
+          key={activePreview?.tabId}
           state={filePreviewViewState}
           file={target.activeTab ? taskPanelFile(target.activeTab) : null}
           webLink={webLink}
@@ -144,6 +145,9 @@ export function TaskSidePanel({
               views.setScrollTop(target.activeTab.tabId, scrollTop);
           }}
           onRetry={panel.refreshPreview}
+          onNextSettled={(next) => {
+            if (activePreview) previews.showNext(activePreview.tabId, next);
+          }}
         />
       ) : panelTarget.kind === "review" && reviewMatchesTarget ? (
         <FileChangesView

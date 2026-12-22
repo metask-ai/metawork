@@ -596,6 +596,7 @@ export class FilePreviewLoader {
     this.videoBytes += sizeBytes;
     let valid = true;
     let source = "";
+    let bytes: Blob | null = null;
     const listeners = new Set<() => void>();
     const release = () => {
       if (!valid) return;
@@ -604,6 +605,7 @@ export class FilePreviewLoader {
       this.videoBytes -= sizeBytes;
       if (source) URL.revokeObjectURL(source);
       source = "";
+      bytes = null;
       for (const notify of listeners) notify();
       listeners.clear();
     };
@@ -611,6 +613,9 @@ export class FilePreviewLoader {
     const video: FilePreviewVideo = {
       get src() {
         return source;
+      },
+      get bytes() {
+        return bytes;
       },
       valid: () => valid,
       subscribe: (listener) => {
@@ -624,7 +629,9 @@ export class FilePreviewLoader {
       video,
       release,
       setSource: (blob: Blob) => {
-        if (valid) source = URL.createObjectURL(blob);
+        if (!valid) return;
+        source = URL.createObjectURL(blob);
+        bytes = blob;
       },
     };
   }

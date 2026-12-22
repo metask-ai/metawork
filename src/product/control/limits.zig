@@ -104,7 +104,7 @@ pub const Limits = struct {
     max_terminal_diagnostic_bytes: usize = 512,
     // Full internal projection includes catalogs for all registered directories.
     // Scoped Bridge views retain their independently enforced transport bounds.
-    max_snapshot_bytes: usize = 72 * 1024 * 1024,
+    max_snapshot_bytes: usize = 74 * 1024 * 1024,
 };
 
 // Single Runtime-owned production source. Agent validates these product
@@ -171,10 +171,10 @@ pub const custom_provider_snapshot_overhead: usize = 1024 +
 pub const task_snapshot_overhead: usize = 1024;
 pub const scheduled_task_snapshot_overhead: usize = 1024;
 pub const skill_snapshot_structure = skill_runtime.Runtime.snapshotStructureBounds();
-// One output's entry in its Run: identity, flags, kind, place and decimal
-// size, at most 244 bytes of JSON beside its path. The path is projected text
-// and belongs to the globally bounded projection.
-pub const output_snapshot_overhead: usize = 256;
+// One output's entry in its Run: identity, flags, kind, place, decimal size
+// and content version, at most 280 bytes of JSON beside its path. The path is
+// projected text and belongs to the globally bounded projection.
+pub const output_snapshot_overhead: usize = 288;
 pub const run_snapshot_overhead: usize = 1024 + output_snapshot_overhead * lifecycle.max_outputs_per_run;
 pub const commentary_segment_snapshot_overhead: usize = 3;
 pub const compact_snapshot_overhead: usize = 512;
