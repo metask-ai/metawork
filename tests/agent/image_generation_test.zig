@@ -3103,6 +3103,171 @@ test "media create failures carry send evidence through the execution process to
     }
 }
 
+/// The gateway and the server its pictures are on, both HTTPS as the Agent
+/// requires, brought to the fixture's loopback listener in this process.
+const PictureGateway = struct {
+    harness: *Harness,
+
+    const endpoint = "https://gateway.fixture.invalid/v1/images/generations";
+    const pictures = "https://pictures.fixture.invalid";
+
+    fn transport(self: *PictureGateway) agent.CompletionTransport {
+        return .{ .context = self, .perform_fn = send, .signal_cancellation_fn = signal };
+    }
+
+    fn send(context: ?*anyopaque, request: agent.CompletionHttpRequest, cancellation: *const agent.CompletionCancellation, output: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
+        const self: *PictureGateway = @ptrCast(@alignCast(context.?));
+        const fixture = self.harness.fixture.endpoint;
+        var url: [1024]u8 = undefined;
+        var local = request;
+        local.url = if (std.mem.eql(u8, request.url, endpoint))
+            fixture
+        else if (std.mem.startsWith(u8, request.url, pictures ++ "/"))
+            std.fmt.bufPrint(&url, "{s}{s}", .{ fixture[0 .. fixture.len - "/v1/images/generations".len], request.url[pictures.len..] }) catch return error.InvalidHttp
+        else
+            return error.InvalidHttp;
+        return self.harness.network.transport().perform(local, cancellation, output);
+    }
+
+    fn signal(context: ?*anyopaque, cancellation: *agent.CompletionCancellation) void {
+        const self: *PictureGateway = @ptrCast(@alignCast(context.?));
+        const network = self.harness.network.transport();
+        if (network.signal_cancellation_fn) |notify| notify(network.context, cancellation);
+    }
+};
+
+test "GenerateImage downloads the picture an answer names through the execution process, and its log says how" {
+    const io = std.testing.io;
+    const Case = struct {
+        mode: []const u8,
+        status: []const u8,
+        saved: usize = 0,
+        downloads: usize = 0,
+        answered_with: []const u8,
+        origin: []const u8 = "",
+        http_status: ?i64 = null,
+    };
+    for ([_]Case{
+        .{ .mode = "success", .status = "saved", .saved = 1, .answered_with = "b64_json" },
+        .{ .mode = "picture-data", .status = "saved", .saved = 1, .answered_with = "data_url" },
+        // The first transfer breaks off half way; only it is repeated.
+        .{ .mode = "picture-broken", .status = "saved", .saved = 1, .downloads = 2, .answered_with = "https_url" },
+        .{ .mode = "picture-missing", .status = "download_failed", .downloads = 1, .answered_with = "https_url", .origin = "external_service", .http_status = 404 },
+        .{ .mode = "picture-redirect", .status = "download_failed", .downloads = 1, .answered_with = "https_url", .origin = "external_service", .http_status = 302 },
+        .{ .mode = "picture-http", .status = "unsupported_output", .answered_with = "http_url", .origin = "external_service", .http_status = 200 },
+        .{ .mode = "picture-hold", .status = "outcome_unknown", .downloads = 1, .answered_with = "https_url", .origin = "unknown" },
+    }) |case| {
+        errdefer std.debug.print("picture case {s}\n", .{case.mode});
+        const stopped = std.mem.eql(u8, case.mode, "picture-hold");
+        var h: Harness = undefined;
+        try h.init(case.mode, .{});
+        defer h.deinit();
+        var wake: std.Io.Event = .unset;
+        var execution: @import("app_execution_client").Owner = undefined;
+        try execution.init(io, std.testing.allocator, .{
+            .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
+            .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
+            .queue_limits = .{},
+            .spawn = .{ .explicit = &.{ options.execution_fixture, "--with-runtime", "--canonical-core" } },
+            .wake = .{ .context = &wake, .notify_fn = notifyVideoTest },
+            .logging = .{ .directory = h.root, .session = @splat(1) },
+        });
+        defer execution.deinit();
+        const port = execution.runtimePort();
+        const route = try port.createSessionRoute(openOptions(h.root, &h.fixture, .full_access));
+        const pid = execution.current.?.host.pid;
+        var gateway: PictureGateway = .{ .harness = &h };
+        const id = try route.session.prepareRunWithTools(.{ .text = "Generate the fixture image." }, .{
+            .binding = .{ .endpoint = PictureGateway.endpoint, .source = "fixture", .model = "fixture-image", .credential = "synthetic-image-key", .output = h.sink.output() },
+            .transport = gateway.transport(),
+        }, null, null, null);
+        {
+            var run = switch (route.session.beginRunOutcome(id)) {
+                .run => |run| run,
+                .failure => return error.BeginRunFailed,
+            };
+            defer run.deinit();
+            const Stopper = struct {
+                fn stop(harness: *Harness, session: @TypeOf(route.session), run_id: u64, at: *i96) void {
+                    for (0..5000) |_| {
+                        if (harness.trace()) |trace| {
+                            defer std.testing.allocator.free(trace);
+                            if (count(trace, "\"kind\":\"picture_download\"") != 0) break;
+                        } else |_| {}
+                        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+                    }
+                    at.* = std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds;
+                    session.requestTermination(run_id, .{ .interrupted = .user_cancel }) catch {};
+                }
+            };
+            var stop_ns: i96 = 0;
+            const stopping = if (stopped) try std.Thread.spawn(.{}, Stopper.stop, .{ &h, route.session, id, &stop_ns }) else null;
+            var terminal = run.execute();
+            defer terminal.deinit();
+            const ended_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+            if (stopping) |thread| {
+                thread.join();
+                // Well before the 15 s a silent transfer is given.
+                try std.testing.expect(ended_ns - stop_ns < 3 * std.time.ns_per_s);
+            }
+            try std.testing.expectEqual(@as(?agent.TerminalFailure, null), terminal.failure);
+            try std.testing.expectEqual(stopped, terminal.termination_signal != null);
+        }
+        try std.testing.expect(route.session.closeOutcome(.session_close) == .closed);
+        try port.releaseClosedSession(route.session);
+        execution.shutdown();
+
+        const trace = try h.trace();
+        defer std.testing.allocator.free(trace);
+        try std.testing.expectEqual(@as(usize, 0), count(trace, "fixture_error"));
+        try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"image\""));
+        try std.testing.expectEqual(case.downloads, count(trace, "{\"kind\":\"picture_download\",\"method\":\"GET\",\"credentials\":false,\"acceptEncoding\":[\"identity\"]}"));
+        try std.testing.expectEqual(case.downloads, count(trace, "picture_download"));
+        try std.testing.expectEqual(case.saved, h.sink.saved);
+        if (case.saved == 1) {
+            const png = try std.Io.Dir.cwd().readFileAlloc(io, options.png_path, std.testing.allocator, .limited(1024));
+            defer std.testing.allocator.free(png);
+            const saved = try h.tmp.dir.readFileAlloc(io, "image-1.png", std.testing.allocator, .limited(1024));
+            defer std.testing.allocator.free(saved);
+            try std.testing.expectEqualSlices(u8, png, saved);
+        }
+        // What the model was told; a stopped Run asks it nothing more.
+        try std.testing.expectEqual(!stopped, std.mem.indexOf(u8, trace, case.status) != null);
+
+        var filename: [32]u8 = undefined;
+        const contents = try h.tmp.dir.readFileAlloc(io, try std.fmt.bufPrint(&filename, "execution.{d}.log", .{pid}), std.testing.allocator, .limited(64 * 1024));
+        defer std.testing.allocator.free(contents);
+        for ([_][]const u8{ "synthetic-signature", "pictures.fixture.invalid", "synthetic-image-key" }) |private|
+            try std.testing.expect(std.mem.indexOf(u8, contents, private) == null);
+        var records: usize = 0;
+        var lines = std.mem.tokenizeScalar(u8, contents, '\n');
+        while (lines.next()) |line| {
+            const row = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line, .{});
+            defer row.deinit();
+            const event = row.value.object.get("event").?.string;
+            if (!std.mem.startsWith(u8, event, "host_tool.")) continue;
+            records += 1;
+            const fields = row.value.object.get("fields").?.object;
+            try std.testing.expectEqualStrings(case.answered_with, fields.get("answered_with").?.string);
+            try std.testing.expectEqual(@as(i64, @intCast(case.downloads)), fields.get("attempts").?.integer);
+            if (case.saved == 1) {
+                try std.testing.expectEqualStrings("host_tool.image_saved", event);
+                try std.testing.expectEqualStrings("info", row.value.object.get("level").?.string);
+                continue;
+            }
+            try std.testing.expectEqualStrings("host_tool.failed", event);
+            try std.testing.expectEqualStrings(case.status, fields.get("reason").?.string);
+            try std.testing.expectEqualStrings(case.origin, fields.get("origin").?.string);
+            const answered: ?i64 = if (fields.get("http_status")) |value| switch (value) {
+                .integer => |number| number,
+                else => null,
+            } else null;
+            try std.testing.expectEqual(case.http_status, answered);
+        }
+        try std.testing.expectEqual(@as(usize, 1), records);
+    }
+}
+
 test "GenerateVideo reports a filesystem output failure when its destination directory is a file" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

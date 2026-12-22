@@ -692,10 +692,21 @@ pub const FakeCore = struct {
     persist_synthetic_session_rule: bool = false,
     reject_restore_rule_refresh: bool = false,
     checkpoint_payload: []const u8 = "fixture-checkpoint",
+    /// How many messages one compaction summarizes.
+    compacted_messages: usize = 2,
+    /// Every export writes bytes of its own, as the real Core's do. A
+    /// checkpoint with the generation and bytes of one before it is refused.
+    distinct_checkpoints: bool = false,
     malformed_checkpoint_result: bool = false,
     malformed_checkpoint_description: bool = false,
     checkpoint_description_session_id_mismatch: bool = false,
     checkpoint_exports: usize = 0,
+    /// The Conversation the last export carried, which every restore opens
+    /// with. As measured against the real Core: the compacted prefix is left
+    /// out and its summary leads as one assistant message, so a restored
+    /// Session counts afresh and reports nothing compacted.
+    checkpoint_conversation: [max_conversation_messages]ConversationRole = @splat(.user),
+    checkpoint_message_count: usize = 0,
     checkpoint_descriptions: usize = 0,
     checkpoint_restores: usize = 0,
     restore_last_run_id: u64 = 0,
@@ -2139,6 +2150,8 @@ pub fn sessionRestore(
             .session_id_len = id.len,
             .run_id = last_run_id,
             .compact_id = last_compact_id,
+            .conversation = fake_core.checkpoint_conversation,
+            .message_count = fake_core.checkpoint_message_count,
         };
         @memcpy(session.model[0..fake_core.restore_model_len], fake_core.restore_model[0..fake_core.restore_model_len]);
         session.model_len = fake_core.restore_model_len;
@@ -2383,7 +2396,13 @@ pub fn sessionExportCheckpoint(
     const malformed = fake_core.malformed_checkpoint_result;
     fake_core.malformed_checkpoint_result = false;
     const generation = fake_core.checkpoint_generation;
-    const payload = if (fake_core.persist_synthetic_session_rule and has_grant) checkpoint_with_session_rule else fake_core.checkpoint_payload;
+    var distinct: [64]u8 = undefined;
+    const payload = if (fake_core.persist_synthetic_session_rule and has_grant)
+        checkpoint_with_session_rule
+    else if (fake_core.distinct_checkpoints)
+        std.fmt.bufPrint(&distinct, "{s}-{d}", .{ fake_core.checkpoint_payload, fake_core.checkpoint_exports }) catch unreachable
+    else
+        fake_core.checkpoint_payload;
     fake_core.checkpoint_exports += 1;
     if (fake_core.checkpoint_export_controlled) {
         fake_core.checkpoint_export_controlled = false;
@@ -2421,6 +2440,18 @@ pub fn sessionExportCheckpoint(
     out_result.?.checkpoint_generation = generation;
     out_result.?.total_bytes = if (malformed) payload.len + 1 else payload.len;
     out_result.?.chunk_count = chunk_count;
+    session.lock();
+    const compacted = session.compact_boundary;
+    const kept = session.conversation[compacted..session.message_count];
+    var projected: [max_conversation_messages]ConversationRole = @splat(.user);
+    const lead = @intFromBool(compacted != 0);
+    projected[0] = if (compacted != 0) .assistant else projected[0];
+    @memcpy(projected[lead..][0..kept.len], kept);
+    session.unlock();
+    fake_core.lock();
+    fake_core.checkpoint_conversation = projected;
+    fake_core.checkpoint_message_count = lead + kept.len;
+    fake_core.unlock();
     // The ABI does not define the digest algorithm. Keep this deliberately
     // different from the payload SHA-256 so MetaWork tests prove that product
     // integrity is derived from the streamed bytes instead of this field.
@@ -2508,11 +2539,14 @@ pub fn sessionCompact(
         result.output_tokens = 0;
     }
     if (result.outcome_code == wire.COMPACT_COMPACTED) {
-        // The real policy summarizes the oldest turn and leaves the rest
+        // The real policy summarizes the oldest messages and leaves the rest
         // where they were: the boundary rises, the count does not move.
+        fake_core.lock();
+        const summarized = fake_core.compacted_messages;
+        fake_core.unlock();
         session.lock();
         defer session.unlock();
-        session.compact_boundary = @min(session.message_count, session.compact_boundary + 2);
+        session.compact_boundary = @min(session.message_count, session.compact_boundary + summarized);
     }
     return wire.STATUS_OK;
 }

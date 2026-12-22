@@ -489,6 +489,9 @@ const ReviewScenario = struct {
         /// The generation of the first checkpoint the fixture Core exports;
         /// one that is restored needs a real one.
         checkpoint_generation: u64 = 0,
+        /// Where the user's own model sources are kept, for a Task that
+        /// switches to one. The caller stops them before `deinit`.
+        custom_providers: ?struct { home: []const u8, vault: *TaskModelsVault } = null,
     };
 
     /// `ready` overrides the snapshot the fixture waits for before returning.
@@ -538,6 +541,8 @@ const ReviewScenario = struct {
             .task_id = 0,
         };
         errdefer self.control.deinit();
+        if (permission.custom_providers) |providers| try self.control.startCustomProviders(providers.home, providers.vault.port());
+        errdefer if (permission.custom_providers != null) self.control.stopCustomProviders();
         try installControlExecution(&self.control);
         var input = productControlTaskInput();
         input.approval_mode = approval_mode;
@@ -11658,6 +11663,307 @@ test "the reviewer of a retry's request reads what the user asked, not an empty 
     try std.testing.expectEqualStrings("Install the released package", prepared.input.user_intent);
     try std.testing.expectEqual(@as(usize, 0), prepared.input.omitted_user_messages);
     try scenario.control.respondUi(scenario.task_id, task.runtime.active_run_id, task.runtime.pending_ui_request_id, .{ .permission = .deny_once });
+}
+
+/// Sends one turn, which the Task starts at once because it is idle, and
+/// answers the Run it became once its checkpoint settled.
+fn completeTurn(scenario: *ReviewScenario, text: []const u8) !u64 {
+    const sent = try scenario.control.sendInput(text, scenario.task_id, .{ .text = text });
+    try std.testing.expectEqual(.accepted, sent.outcome);
+    try settleInputScenario(scenario);
+    return (try settleRecoverySource(scenario, try startedTurn(scenario, text))).id;
+}
+
+fn startedTurn(scenario: *ReviewScenario, text: []const u8) !u64 {
+    return turnOf(scenario, text) orelse {
+        for (scenario.control.testTask(scenario.task_id).?.input_submissions.items) |waiting|
+            std.debug.print("{s} ended {t}: {?t}\n", .{ waiting.submission.operationId(), waiting.state, waiting.reason });
+        return error.TestExpectedTurn;
+    };
+}
+
+fn turnOf(scenario: *ReviewScenario, text: []const u8) ?u64 {
+    const task = scenario.control.testTask(scenario.task_id).?;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        if (run.input == .text and std.mem.eql(u8, run.input.text.value, text)) return run.id;
+    };
+    return null;
+}
+
+/// The Task's Session goes with its process, and the next operation restores
+/// what the last committed checkpoint holds.
+fn loseSession(scenario: *ReviewScenario) !void {
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const route = task.runtime.routeId();
+    try std.testing.expect(scenario.control.task_runtime.abandonSessionsInRouteRange(route, route + 1, .unexpected));
+    var detached = beginControlWait(&scenario.control);
+    while (true) : (try detached.next()) {
+        try scenario.control.drainAgentEvents();
+        if (task.runtime.attachment == .detached and task.runtime.close_thread == null) break;
+    }
+    if (task.durable.checkpoint != null) restoreAsCovered(task);
+}
+
+fn conversationPosition(scenario: *ReviewScenario, run_id: u64) ?u64 {
+    return task_state.findRun(scenario.control.testTask(scenario.task_id).?.durable.runs, run_id).?.conversation_position;
+}
+
+fn editableTurn(scenario: *ReviewScenario, run_id: u64) bool {
+    const task = scenario.control.testTask(scenario.task_id).?;
+    return task_policy.editablePosition(task, task_state.findRun(task.durable.runs, run_id).?) == .position;
+}
+
+/// The turns the user still sees, oldest first, by what each one says.
+fn expectShownTurns(scenario: *ReviewScenario, expected: []const []const u8) !void {
+    const task = scenario.control.testTask(scenario.task_id).?;
+    var shown: usize = 0;
+    for (task.durable.runs) |*entry| {
+        const run = &(entry.* orelse continue);
+        if (!task_policy.runProjected(task, run)) continue;
+        try std.testing.expect(shown < expected.len);
+        try std.testing.expectEqualStrings(expected[shown], switch (run.input) {
+            .text => |text| text.value,
+            .retry => "(retry)",
+            else => return error.TestUnexpectedInput,
+        });
+        shown += 1;
+    }
+    try std.testing.expectEqual(expected.len, shown);
+}
+
+fn editTurn(scenario: *ReviewScenario, run_id: u64, text: []const u8) !u64 {
+    var operation_id: [32]u8 = undefined;
+    const edited = try scenario.control.editTaskInput(
+        try std.fmt.bufPrint(&operation_id, "edit-{d}", .{run_id}),
+        scenario.task_id,
+        run_id,
+        .{ .text = text },
+    );
+    if (edited.outcome != .accepted) std.debug.print("\"{s}\" refused: {?t}\n", .{ text, edited.reason });
+    try std.testing.expectEqual(.accepted, edited.outcome);
+    try settleInputScenario(scenario);
+    return (try settleRecoverySource(scenario, try startedTurn(scenario, text))).id;
+}
+
+/// A Task whose turns are each in a checkpoint a restore can give back.
+fn conversationScenario(configuration: product_control.Configuration, turns: []const []const u8, options: ReviewScenario.Permission) !*ReviewScenario {
+    var permission = options;
+    permission.input = turns[0];
+    permission.checkpoint_generation = 1;
+    const scenario = try ReviewScenario.initPermission(configuration, 16, .immediate, true, .manual, "\"activeOperation\":null", permission);
+    errdefer scenario.deinit();
+    try settleInputScenario(scenario);
+    fake_core.distinct_checkpoints = true;
+    fake_core.setSessionPlan(.immediate);
+    for (turns[1..]) |text| _ = try completeTurn(scenario, text);
+    return scenario;
+}
+
+fn compactConversation(scenario: *ReviewScenario) !void {
+    const task = scenario.control.testTask(scenario.task_id).?;
+    _ = try scenario.control.compactTaskAtBinding(scenario.task_id, task.durable.binding_epoch);
+    try settleInputScenario(scenario);
+}
+
+test "a turn no checkpoint ever held is edited where the restored Conversation ends" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    // The edit is asked for once the Conversation went on without the lost
+    // turns, or is itself what restores it.
+    for ([_]bool{ true, false }) |went_on| {
+        const scenario = try conversationScenario(checkpoints.configuration(), &.{"first"}, .{});
+        defer scenario.deinit();
+        for ([_][]const u8{ "second", "third" }) |text| {
+            fake_core.forceNextCheckpointExportStatus(wire.STATUS_RESOURCE_LIMIT);
+            try std.testing.expectEqual(.accepted, (try scenario.control.sendInput(text, scenario.task_id, .{ .text = text })).outcome);
+            try settleInputScenario(scenario);
+        }
+        const third = try startedTurn(scenario, "third");
+        try std.testing.expectEqual(@as(?u64, 5), conversationPosition(scenario, third));
+        try loseSession(scenario);
+        if (went_on) {
+            // Two turns now have the positions the lost ones had.
+            _ = try completeTurn(scenario, "fourth");
+            try std.testing.expectEqual(@as(?u64, 5), conversationPosition(scenario, try completeTurn(scenario, "fifth")));
+            try expectFakeConversation(1, 6);
+        }
+        const edited = try editTurn(scenario, third, "edited third");
+        // What is left is the first turn and the edited one. The second is
+        // still shown: it was lost before the third, not with it.
+        try std.testing.expectEqual(@as(?u64, 3), conversationPosition(scenario, edited));
+        try expectFakeConversation(1, 4);
+        try expectShownTurns(scenario, &.{ "first", "second", "edited third" });
+    }
+}
+
+test "an edit after a compacted Conversation is restored drops that turn and the ones after it" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second", "third", "fourth" }, .{});
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    try compactConversation(scenario);
+    try expectFakeConversation(0, 8);
+    try std.testing.expectEqual(@as(?u64, 8), task.durable.checkpoint.?.session.message_count);
+    try loseSession(scenario);
+    // The restored Session holds a summary and six messages.
+    const fifth = try completeTurn(scenario, "fifth");
+    try std.testing.expectEqual(@as(?u64, 9), conversationPosition(scenario, fifth));
+    try expectFakeConversation(1, 9);
+    try std.testing.expect(!editableTurn(scenario, turnOf(scenario, "first").?));
+    for ([_][]const u8{ "second", "third", "fourth", "fifth" }) |text| try std.testing.expect(editableTurn(scenario, turnOf(scenario, text).?));
+
+    const edited = try editTurn(scenario, turnOf(scenario, "third").?, "edited third");
+    try std.testing.expectEqual(@as(?u64, 5), conversationPosition(scenario, edited));
+    try expectFakeConversation(1, 5);
+    try expectShownTurns(scenario, &.{ "first", "second", "edited third" });
+    try std.testing.expectEqual(@as(?u64, 6), task.durable.checkpoint.?.session.message_count);
+
+    // Compacted and restored once more, the edit itself is what restores it.
+    _ = try completeTurn(scenario, "sixth");
+    try compactConversation(scenario);
+    try loseSession(scenario);
+    const again = try editTurn(scenario, edited, "third again");
+    try std.testing.expectEqual(@as(?u64, 5), conversationPosition(scenario, again));
+    try expectShownTurns(scenario, &.{ "first", "second", "third again" });
+    try expectFakeConversation(2, 4);
+}
+
+test "a compaction that summarizes one message closes its turn in the restored Conversation, which counts the same" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second", "third" }, .{});
+    defer scenario.deinit();
+    fake_core.compacted_messages = 1;
+    try compactConversation(scenario);
+    try loseSession(scenario);
+    _ = try completeTurn(scenario, "fourth");
+    try expectFakeConversation(1, 8);
+    try std.testing.expect(!editableTurn(scenario, turnOf(scenario, "first").?));
+    _ = try editTurn(scenario, turnOf(scenario, "second").?, "edited second");
+    try expectFakeConversation(1, 4);
+    try expectShownTurns(scenario, &.{ "first", "edited second" });
+}
+
+test "editing the turn that failed takes its retry with it after a compacted Conversation is restored" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second" }, .{});
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    fake_core.setSessionPlan(.model_error);
+    const failed = task_state.findRun(task.durable.runs, try completeTurn(scenario, "third")).?;
+    try std.testing.expectEqual(task_state.ConversationCoverage.covered, failed.coverage);
+    overloaded(failed);
+    fake_core.setSessionPlan(.immediate);
+    const source = failed.id;
+    try std.testing.expectEqual(.accepted, (try scenario.control.recoverTaskRun(scenario.task_id, source, "retry-1", .retry)).outcome);
+    try settleInputScenario(scenario);
+    try std.testing.expectEqual(task_state.ConversationCoverage.covered, (try settleRecoverySource(scenario, recoveryRun(task, source).?.id)).coverage);
+    try std.testing.expect(!editableTurn(scenario, recoveryRun(task, source).?.id));
+    try compactConversation(scenario);
+    try loseSession(scenario);
+    fake_core.setNextPlan(.immediate);
+    _ = try editTurn(scenario, source, "edited third");
+    try expectShownTurns(scenario, &.{ "first", "second", "edited third" });
+    try std.testing.expect(task_policy.runSuperseded(task, recoveryRun(task, source).?));
+}
+
+test "an approval mode change and a model switch that falls back keep the numbers of a restored Conversation" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    var vault: TaskModelsVault = .{};
+    defer TaskModelsVault.delete(&vault, TaskModelsVault.slot) catch unreachable;
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second", "third" }, .{
+        .custom_providers = .{ .home = checkpoints.root[0..checkpoints.root_len], .vault = &vault },
+    });
+    defer scenario.deinit();
+    const control = &scenario.control;
+    defer control.stopCustomProviders();
+    const task = control.testTask(scenario.task_id).?;
+    try compactConversation(scenario);
+    try loseSession(scenario);
+    _ = try completeTurn(scenario, "fourth");
+    // The mode change exports the restored Conversation again.
+    _ = try control.setApprovalMode(scenario.task_id, .full_access, task.durable.binding_epoch, task.durable.approval_revision);
+    var changed = beginControlWait(control);
+    while (true) : (try changed.next()) {
+        control.syncLifecycle();
+        if (task.approval_change == null) break;
+    }
+    try std.testing.expect(task.durable.checkpoint.?.anchor.terminal == .approval);
+    try std.testing.expectEqual(@as(?u64, 8), task.durable.checkpoint.?.session.message_count);
+    try loseSession(scenario);
+    const fifth = try completeTurn(scenario, "fifth");
+    try std.testing.expectEqual(@as(?u64, 9), conversationPosition(scenario, fifth));
+    try expectFakeConversation(2, 9);
+
+    const other = try configureTaskRebindTarget(control);
+    restoreAsCovered(task);
+    fake_core.lock();
+    fake_core.forced_set_model_status = wire.STATUS_CORE_ERROR;
+    fake_core.unlock();
+    const ready = control.modelsView().custom_providers[0];
+    _ = try control.selectTaskModel(scenario.task_id, .{
+        .expected_selection_revision = task.durable.model_intent.?.revision,
+        .target = other.model,
+        .expected_source_generation = ready.source_generation,
+        .expected_catalog_generation = ready.catalog_generation,
+    });
+    // The switch restores the Conversation for the other model, which
+    // refuses it, and then once more for the one the Task had.
+    _ = try control.restoreTaskConversation(scenario.task_id, task.durable.binding_epoch);
+    try settleInputScenario(scenario);
+    try std.testing.expectEqual(@as(usize, 5), fake_core.session_created);
+    try std.testing.expectEqualStrings("fixture-model", task.durable.execution_model);
+    try std.testing.expectEqual(@as(?u64, 9), conversationPosition(scenario, fifth));
+    try std.testing.expect(editableTurn(scenario, turnOf(scenario, "third").?));
+
+    // The edit asks for the switch again, and waits while it takes place.
+    const edited = try editTurn(scenario, turnOf(scenario, "third").?, "edited third");
+    try std.testing.expectEqual(@as(usize, 6), fake_core.session_created);
+    try std.testing.expectEqualStrings("other-model", task_state.findRun(task.durable.runs, edited).?.execution_model);
+    try std.testing.expectEqual(@as(?u64, 5), conversationPosition(scenario, edited));
+    try expectShownTurns(scenario, &.{ "first", "second", "edited third" });
+}
+
+test "a restored Conversation that cannot be placed closes its turns to editing and none sent after it" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    // Never recorded, and fewer messages than there are.
+    for ([_]?u64{ null, 1 }) |recorded| {
+        const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second", "third" }, .{});
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        try compactConversation(scenario);
+        try loseSession(scenario);
+        task.durable.checkpoint.?.session.message_count = recorded;
+        // An edit accepted before the restore is given back unsent.
+        const rewinds = fake_core.rewind_calls;
+        try std.testing.expectEqual(.accepted, (try scenario.control.editTaskInput("too-late", scenario.task_id, turnOf(scenario, "third").?, .{ .text = "edited third" })).outcome);
+        try settleInputScenario(scenario);
+        const waiting = findSubmission(task, "too-late").?;
+        try std.testing.expectEqual(.failed, waiting.state);
+        try std.testing.expectEqual(task_state.SendInputReason.rewind_compacted, waiting.reason.?);
+        try std.testing.expect(waiting.retry_payload != null);
+        try std.testing.expectEqual(rewinds, fake_core.rewind_calls);
+        try expectFakeConversation(1, 5);
+        for ([_][]const u8{ "first", "second", "third" }) |text| try std.testing.expect(!editableTurn(scenario, turnOf(scenario, text).?));
+
+        _ = try completeTurn(scenario, "fourth");
+        const fifth = try completeTurn(scenario, "fifth");
+        try expectFakeConversation(1, 9);
+        try std.testing.expect(editableTurn(scenario, fifth));
+        _ = try editTurn(scenario, turnOf(scenario, "fourth").?, "edited fourth");
+        try expectFakeConversation(1, 7);
+        try expectShownTurns(scenario, &.{ "first", "second", "third", "edited fourth" });
+    }
 }
 
 test "Task deletion releases an idle Session without blocking the caller" {

@@ -798,11 +798,12 @@ pub const InputSubmission = struct {
     /// Why the insert this message last asked for could not take place in
     /// that Run, for the queue. Runtime-only.
     insert_notice: ?InsertNotice = null,
-    /// An edited earlier message: the Conversation rewinds to this position
-    /// before this submission starts its Run, so the rerun takes the place of
-    /// the turn being replaced. Set only by edit-and-rerun, which is why such
-    /// a submission never joins a Run already in flight.
-    rewind_to_position: ?u64 = null,
+    /// An edited earlier message: the Conversation rewinds to before this
+    /// Run's turn, and this submission's Run takes its place. The Run is
+    /// named rather than its position, which a restore while this waits may
+    /// correct. Set only by edit-and-rerun, which is why such a submission
+    /// never joins a Run already in flight. Runtime-only.
+    edited_run_id: ?u64 = null,
     state: enum { waiting, failed, cancelled, interrupted } = .waiting,
     /// Only the stable reason of a failed submission is written to history.
     reason: ?SendInputReason = null,
@@ -1200,6 +1201,9 @@ pub const CheckpointCandidate = struct {
     record: checkpoint_record.Record,
     /// The context at the export, for the Task to observe.
     context: ?agent.ContextUsage = null,
+    /// The compact boundary at the export, for the Task to observe: a Run may
+    /// have compacted by itself, which nothing else reports in time.
+    compact_boundary: u64 = 0,
     metrics: struct {
         chunk_count: u64,
         export_duration_ns: i128,
@@ -1491,13 +1495,14 @@ pub const RunRecord = struct {
     memory_project: ?MemoryProject = null,
     id: u64,
     coverage: ConversationCoverage = .pending,
-    /// The 1-based position Core's Conversation gave this Run's input, read
-    /// from `describe` at the moment the input was submitted and never
-    /// recomputed. It is the only way back to this turn: ABI numbering counts
-    /// replies, tool results and runtime text, which Product history has no
-    /// records for, so no arithmetic over `runs` can reproduce it. Null for
-    /// history written before #114 and for a Run whose submission could not
-    /// read it.
+    /// The 1-based position of this Run's input in the Conversation, read
+    /// from `describe` at the moment the input was submitted, in the numbering
+    /// that only ever grows (`ConversationNumbering`). It is the only way back
+    /// to this turn: the numbers count replies, tool results and runtime text,
+    /// which Product history has no records for, so no arithmetic over `runs`
+    /// can reproduce it. Changed only by a restore whose checkpoint does not
+    /// hold this turn. Null for history written before migration 32 and for a
+    /// Run whose submission could not read it.
     conversation_position: ?u64 = null,
     /// The Run whose rewind dropped this Run's turn from the Conversation.
     /// The turn stays in Product history, and the files and other effects it
@@ -2030,12 +2035,14 @@ pub const DurableTaskRecord = struct {
     pinned: bool = false,
     runs: []?RunRecord,
     compacts: []?CompactRecord,
-    /// The highest `compact_boundary` this Task has observed, read with the
-    /// message count whenever an input is submitted. Positions at or below it
-    /// were summarized away and can no longer be named, so it is what hides
-    /// the edit entry. It only ever rises, and because it is observed at
-    /// submission it lags a compaction until the next input: the check the
-    /// rewind itself makes is the authoritative one.
+    /// The highest compact boundary this Task has observed, in the numbering
+    /// of `RunRecord.conversation_position`: read with the message count
+    /// whenever an input is submitted, and from every checkpoint. Positions at
+    /// or below it were summarized away and can no longer be named, so it is
+    /// what hides the edit entry. It rises until a restore sets it to where
+    /// the restored Conversation begins, and because it lags a compaction
+    /// until the next observation, the check the rewind itself makes is the
+    /// authoritative one.
     compact_boundary: u64 = 0,
     next_run_generation: u64 = 0,
     ui_history: []?UiRecord,

@@ -1150,7 +1150,7 @@ pub fn hasActiveOperation(task: *const task_state.Task) bool {
 pub fn insertBlocker(task: *const task_state.Task, record: *const task_state.InputSubmission) ?task_state.InsertBlocker {
     if (record.state != .waiting) return .not_waiting;
     const payload = record.payload orelse return .not_waiting;
-    if (record.rewind_to_position != null) return .rewind;
+    if (record.edited_run_id != null) return .rewind;
     if (payload.input != .text) return .unsupported_input;
     const run_id = switch (task.runtime.active_operation) {
         .run => |id| id,
@@ -1167,7 +1167,7 @@ pub fn insertBlocker(task: *const task_state.Task, record: *const task_state.Inp
 /// A message in the queue: one the user may still insert, edit or
 /// withdraw. An edited message waiting for its rewind is not one.
 pub fn inQueue(record: *const task_state.InputSubmission) bool {
-    return record.state == .waiting and record.payload != null and record.rewind_to_position == null;
+    return record.state == .waiting and record.payload != null and record.edited_run_id == null;
 }
 
 /// Whether this queued message is starting its Run: the Session restore it
@@ -1185,6 +1185,17 @@ pub fn runHistoryHighWater(task: *const task_state.Task) u64 {
         latest = @max(latest, run.id);
     }
     return latest;
+}
+
+/// The highest Conversation position recorded by a Run up to `last_run_id`.
+pub fn highestConversationPosition(task: *const task_state.Task, last_run_id: u64) u64 {
+    var highest: u64 = 0;
+    for (task.durable.runs) |*entry| {
+        const run = &(entry.* orelse continue);
+        if (run.id > last_run_id) continue;
+        highest = @max(highest, run.conversation_position orelse 0);
+    }
+    return highest;
 }
 
 pub fn compactHistoryHighWater(task: *const task_state.Task) u64 {
@@ -1310,9 +1321,9 @@ pub fn outputRegistrationCandidate(task: *const task_state.Task, run: *const tas
 }
 
 pub const EditUnavailable = enum {
-    /// No position was ever recorded for this Run: history written before
-    /// #114, or a submission that could not read the Conversation. Product
-    /// will not derive one from its own records.
+    /// No position is recorded for this Run: history written before migration
+    /// 32, or a submission that could not read the Conversation. Product will
+    /// not derive one from its own records.
     no_position,
     /// The position was summarized away. Nothing can name that turn again.
     compacted,
@@ -2755,6 +2766,7 @@ test "checkpoint matches covered frontier and permits only excluded Product tail
             .last_run_id = 1,
             .last_compact_id = 0,
             .model = @constCast("model"),
+            .message_count = null,
         },
         .anchor = .{ .terminal = .{ .run = 1 }, .binding_epoch = 1 },
     };
@@ -2928,6 +2940,7 @@ test "approval checkpoint survives a later Task model change but keeps revision 
             .last_run_id = 1,
             .last_compact_id = 0,
             .model = @constCast("model"),
+            .message_count = null,
         },
         .anchor = .{ .terminal = .{ .approval = 2 }, .binding_epoch = 1 },
     };

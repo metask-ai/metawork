@@ -825,6 +825,7 @@ fn postprocessCheckpoint(
             postprocess.session_disposition = .reusable;
             const chunk_count = success.checkpoint.chunk_count;
             const context_usage = success.description.context;
+            const compact_boundary = success.description.compact_boundary;
             var candidate = state.CheckpointCandidate{
                 .context = context_usage,
                 .record = takeCheckpointRecord(
@@ -834,6 +835,7 @@ fn postprocessCheckpoint(
                     context.terminal_id,
                     context.binding_epoch,
                 ),
+                .compact_boundary = compact_boundary,
                 .metrics = .{ .chunk_count = chunk_count, .export_duration_ns = duration_ns },
             };
             outcome = undefined;
@@ -892,6 +894,7 @@ fn takeCheckpointRecord(
             .last_run_id = description.last_run_id,
             .last_compact_id = description.last_compact_id,
             .model = description.model,
+            .message_count = description.message_count,
         },
         .anchor = .{ .terminal = terminal, .binding_epoch = binding_epoch },
     };

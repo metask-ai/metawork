@@ -241,6 +241,7 @@ pub fn exportCheckpoint(allocator: std.mem.Allocator, cancelled: *const std.atom
             .last_run_id = success.description.last_run_id,
             .last_compact_id = success.description.last_compact_id,
             .model = model,
+            .message_count = success.description.message_count,
         },
         .anchor = .{ .terminal = .{ .approval = work.approval_revision }, .binding_epoch = work.binding_epoch },
     };

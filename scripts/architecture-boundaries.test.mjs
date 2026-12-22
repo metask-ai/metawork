@@ -3886,7 +3886,11 @@ test("Product history schema consumes only the Foundation SQL contract", () => {
         /\b([A-Za-z_]\w*)\.addImport\("product_control_history_schema",/g,
       ),
     ].map((match) => match[1]),
-    ["history_schema_tests_module", "product_control"],
+    [
+      "history_schema_fixture_module",
+      "history_schema_tests_module",
+      "product_control",
+    ],
   );
   assert.match(build, /"test-product-history-schema"/);
   assert.match(
@@ -5110,8 +5114,10 @@ test("execution logging owners only emit classified failures, identifiers and me
       "origin",
       "http_status",
       "transport_error",
+      "answered_with",
       "attempts",
     ],
+    "host_tool.image_saved": ["task_id", "run_id", "answered_with", "attempts"],
   };
   const seen = new Set();
   for (const file of [

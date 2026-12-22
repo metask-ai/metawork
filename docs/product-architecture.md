@@ -912,6 +912,7 @@ checkpoint record 只保存：
 
 - blob 的 Task/generation/size/digest identity；
 - AgentCore description 中恢复消费者需要的无 secret Session facts；
+- 导出时 Conversation 的消息条数，用 MetaWork 的编号（见 §4.6）。迁移 32 之前写下的 checkpoint 没有这个数；
 - Product 提交时的最新 terminal 与 binding anchor。
 
 它不保存 credential、catalog handle、permission rule、raw Conversation、临时 export metrics 或 live Session identity。
@@ -932,6 +933,15 @@ Conversation recovery 是 detached Task 的 attachment 重建事务，不是 tra
 checkpoint 必须与 covered 前沿精确相等，并且不能存在 pending operation；`checkpoint <= Product history` 不是合法替代。checkpoint 之后允许存在且仅允许存在连续的 excluded 尾部。若历史中出现晚于 checkpoint 的 covered operation、checkpoint 前沿不是最大 covered id、anchor 未 covered/terminal 或存在 pending，恢复必须拒绝。所有新 Session 的 Run/compact allocator 都以各自 Product operation history 高水位为 floor，UI request allocator 则以 durable UI history 高水位为独立 floor；restore expectation 仍只使用 checkpoint 自己的精确 Run/compact ids，任何 allocation floor 都不得替代 expectation。
 
 唯一无 checkpoint 恢复例外是：Task 没有 checkpoint record、covered 前沿均为零且没有 pending operation。此时 Product 可以在原 Task 上 fresh attach 空 Conversation，以完整 Product operation history 和 durable UI history 高水位初始化各自 allocator；全部 excluded 历史继续可见，不进入新上下文，也不自动重放。只要存在 covered 历史，checkpoint 缺失、损坏或 store 不可用都必须 fail closed。
+
+编辑旧消息要靠每个 Run 提交时记录的 Conversation 位置回退到那一轮之前。位置使用 MetaWork 自己只增不减的编号；checkpoint 只带最后一次压缩留下的部分，恢复出的 Session 从 1 重新编号，所以每次恢复都重新换算：
+
+- 偏移等于 checkpoint record 记录的消息条数减去恢复后 AgentCore 报告的条数，只随 Session Binding 留在内存，不写历史。所有经 Task 的 Session Access 读到的条数、压缩边界和导出描述都加上它，回退时减去它，其他代码只见到 MetaWork 的编号。
+- 恢复后的压缩边界也由偏移得出，安装时写回 Task。摘要占用它所覆盖的最后一条消息的编号；没有摘要时那条消息直接消失。已观察到的边界能说明是哪一种，说明不了就按摘要处理，那条消息不可编辑。
+- 条数没有记录，或少于实际条数时，checkpoint 覆盖的消息一律不可编辑，之后的新消息从这些位置之后继续编号，照常可编辑。
+- 没进入该 checkpoint 的 excluded 尾部，原来的编号会分给之后的新消息。安装时把它们的位置改到恢复内容的末尾；前面没有其他丢失轮次的，原位置仍然准确，保持不变。用同一 checkpoint 再次恢复得到相同结果，写入前后崩溃都不会重复换算。
+
+等待回退的编辑只记被编辑的 Run，执行回退时再读该 Run 的位置，等待期间发生的恢复因此同样生效。迁移 32 清空了此前记录的全部位置和压缩边界：更早的历史没有记录 Run 内的自动压缩，分不清哪些位置仍然准确，所以升级前发出的消息不可编辑。
 
 历史 execution generation 只证明历史 Run 使用过哪个 execution，不是恢复当前 credential 的句柄，也不要求等于 target generation。Skill、MCP、Permission 和 projection continuity 是恢复后的可选能力状态，不是 Conversation 恢复资格；AgentCore 合法返回 degraded Session 时，Product 接受已恢复 Conversation，并让不可重建 authority 保持安全失效。
 

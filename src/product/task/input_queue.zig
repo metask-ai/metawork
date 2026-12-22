@@ -172,7 +172,7 @@ pub fn receiveEditedInput(
     input: RunInput,
     effects: OperationEffects,
 ) RunError!Submission {
-    const position = self.editablePosition(task_id, run_id) catch |err| return switch (err) {
+    _ = self.editablePosition(task_id, run_id) catch |err| return switch (err) {
         error.RewindCompacted => error.RewindCompacted,
         error.RewindUnavailable => error.RewindPositionRejected,
         else => |other| other,
@@ -185,7 +185,7 @@ pub fn receiveEditedInput(
     // Never joins a Run already in flight (`insertBlocker` says `rewind`):
     // adoption would put the edited text into the very turn the rewind is
     // about to drop.
-    record.rewind_to_position = position;
+    record.edited_run_id = run_id;
     // The declared impact of this mutation, applied to the half of the
     // queue Core already adopted: those messages went into the turn this
     // rewind removes, and their text comes back for an explicit resend
@@ -284,7 +284,7 @@ pub fn inputAction(self: *Runtime, task_id: u64) InputAction {
             // `core_quiescence = .required`, and an unfinalized terminal
             // event means Core has not quiesced yet, so wait exactly as a
             // manual compaction waits.
-            if (task.input_submissions.items[index].rewind_to_position != null and
+            if (task.input_submissions.items[index].edited_run_id != null and
                 task_state.hasUnfinalizedTerminalEvents(task)) return wait(index, .run_finishing);
             return .{ .start = index };
         },
@@ -772,7 +772,7 @@ pub fn cancelWaitingInputs(self: *Runtime, task_id: u64, reason: SendInputReason
     for (task.input_submissions.items) |*record| {
         switch (scope) {
             .all => {},
-            .except_rewinds => if (record.rewind_to_position != null) continue,
+            .except_rewinds => if (record.edited_run_id != null) continue,
         }
         if (record.state != .waiting) continue;
         record.state = if (reason == .continuation_cancelled) .cancelled else .failed;
@@ -1102,7 +1102,7 @@ pub fn finishWaitingInput(self: *Runtime, task_id: u64, index: usize, run_id: u6
         invalidateSubmissionBoundary(task, record.submission);
         // A queued message opens its own Run and is shown at its start.
         // An edited message keeps the place of the turn it replaces.
-        if (record.rewind_to_position == null) {
+        if (record.edited_run_id == null) {
             if (takeTailPresentationOrder(task)) |order| {
                 record.submission.anchor_run_id = null;
                 record.submission.after_output_count = 0;
