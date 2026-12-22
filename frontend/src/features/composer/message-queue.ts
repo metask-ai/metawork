@@ -5,7 +5,7 @@ import type {
 } from "../../contracts/contracts.ts";
 import type { MessageId } from "../../i18n/context.ts";
 import { pendingInputContinuation } from "../../stores/selectors.ts";
-import { composerDraftHasContent, type ComposerDraft } from "./slash.ts";
+import { composerDraftUnsent, type ComposerDraft } from "./slash.ts";
 
 /**
  * One message in a Task's queue, as the Host published it. The queue is the
@@ -122,7 +122,7 @@ export function queuedMessageEdit(
     return { blocked: "queue.edit_blocked.starting" };
   const restored = draftOf(message);
   if (!restored) return { blocked: "queue.edit_blocked.redacted" };
-  if (composerDraftHasContent(draft))
+  if (composerDraftUnsent(draft))
     return { blocked: "queue.edit_blocked.draft" };
   return { draft: restored };
 }

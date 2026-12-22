@@ -61,6 +61,7 @@ function run(overrides = {}) {
     conversationCoverage: "included",
     editAdmitted: false,
     recovery: null,
+    forgotten: false,
     phase: "running",
     permissionProfile: "approval_required",
     permissionInteraction: "interactive",

@@ -5,7 +5,7 @@ import type {
   WireOriginalMessage,
 } from "../../contracts/drafts.ts";
 import {
-  composerDraftHasContent,
+  composerDraftUnsent,
   draftWithoutAttachments,
   emptyComposerDraft,
   parseSlashInput,
@@ -50,9 +50,9 @@ export function newTaskDraftMoveDecision(
   sourceHasDirectory = false,
   targetHasDirectory = false,
 ) {
-  if (!composerDraftHasContent(source) && !sourceHasDirectory)
+  if (!composerDraftUnsent(source) && !sourceHasDirectory)
     return "preserve_target" as const;
-  if (composerDraftHasContent(target) || targetHasDirectory)
+  if (composerDraftUnsent(target) || targetHasDirectory)
     return "preserve_both" as const;
   return "move" as const;
 }
@@ -213,12 +213,12 @@ export function newTaskDraftSlot(id: string): DraftSlot {
 export function persistedNewTaskDraft(
   record: NewTaskDraftRecord,
 ): WireNewDraft | null | undefined {
-  const draft = composerDraftHasContent(record.content)
+  const draft = composerDraftUnsent(record.content)
     ? persistedDraft(record.content)
     : ({ kind: "text", text: "", attachmentsReloadRequired: false } as const);
   if (!draft) return undefined;
   if (
-    !composerDraftHasContent(record.content) &&
+    !composerDraftUnsent(record.content) &&
     record.directory.kind === "project_default" &&
     !record.originalMessage
   )

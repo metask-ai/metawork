@@ -28,6 +28,7 @@ function run(id, text, assistant, outcome, toolContent = "", cause = null) {
     conversationCoverage: "included",
     editAdmitted: false,
     recovery: null,
+    forgotten: false,
     phase:
       outcome === null
         ? "running"
@@ -483,6 +484,15 @@ test("New task draft migration never overwrites an existing Workspace draft", ()
     ),
     "preserve_both",
   );
+  // The note that files are to be chosen again is a draft of its own (#696).
+  const note = { kind: "text", text: "", attachmentsReloadRequired: true };
+  const empty = { kind: "text", text: "" };
+  assert.equal(newTaskDraftMoveDecision(note, empty), "move");
+  assert.equal(newTaskDraftMoveDecision(empty, note), "preserve_target");
+  assert.equal(
+    newTaskDraftMoveDecision({ kind: "text", text: "Current draft" }, note),
+    "preserve_both",
+  );
 });
 
 test("search query byte bound preserves Unicode codepoints", () => {
@@ -523,6 +533,16 @@ test("project draft records retain an explicit directory with empty content", ()
     newTaskDraftMoveDecision(empty, empty, true, true),
     "preserve_both",
   );
+  // Files to be chosen again are something to keep, in either directory.
+  const note = { ...empty, attachmentsReloadRequired: true };
+  for (const directory of [
+    { kind: "project_default" },
+    { kind: "explicit", workspaceId: "9" },
+  ]) {
+    const kept = persistedNewTaskDraft({ directory, content: note });
+    assert.deepEqual(kept, { directory, draft: note, originalMessage: null });
+    assert.deepEqual(restoredNewTaskDraft(kept), { directory, content: note });
+  }
   // A handoff's slot keeps the quoted message with its text.
   const quoted = persistedNewTaskDraft({
     directory: { kind: "project_default" },

@@ -65,6 +65,19 @@ export function composerDraftHasContent(draft: ComposerDraft) {
   );
 }
 
+/**
+ * Whether the draft holds anything the user has not sent yet, so that it is
+ * kept and nothing is put in its place: its content, or only the note that
+ * its files are to be chosen again (#696). The note alone cannot be sent,
+ * which `composerDraftHasContent` answers.
+ */
+export function composerDraftUnsent(draft: ComposerDraft) {
+  return (
+    composerDraftHasContent(draft) ||
+    (draft.kind === "text" && draft.attachmentsReloadRequired === true)
+  );
+}
+
 function utf8ByteLength(value: string) {
   return new TextEncoder().encode(value).byteLength;
 }

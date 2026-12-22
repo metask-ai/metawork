@@ -2495,6 +2495,40 @@ test("a Run's recovery is the Host's offer to retry or continue, or why a lost t
   }
 });
 
+test("a Run says whether the model has lost it for good, and only one the Conversation left out with no recovery can be", () => {
+  const value = endedFixture("interrupted", {
+    ...terminal("interrupted", "session_close"),
+    executionLoss: "unexpected",
+  });
+  const run = value.tasks[0].runs[0];
+  for (const conversationCoverage of ["included", "excluded"]) {
+    run.conversationCoverage = conversationCoverage;
+    run.forgotten = false;
+    assert.equal(decodeAppSnapshot(value).tasks[0].runs[0].forgotten, false);
+  }
+  run.forgotten = true;
+  assert.equal(decodeAppSnapshot(value).tasks[0].runs[0].forgotten, true);
+  const refused =
+    /forgotten: only an excluded turn with no recovery is forgotten/;
+  for (const recovery of [
+    { action: "continue", blocker: null },
+    { action: null, blocker: "record_unavailable" },
+  ]) {
+    run.recovery = recovery;
+    assert.throws(() => decodeAppSnapshot(value), refused);
+  }
+  run.recovery = null;
+  run.conversationCoverage = "included";
+  assert.throws(() => decodeAppSnapshot(value), refused);
+  run.forgotten = "true";
+  assert.throws(() => decodeAppSnapshot(value), /forgotten: expected boolean/);
+  delete run.forgotten;
+  assert.throws(
+    () => decodeAppSnapshot(value),
+    /expected keys mismatch; missing \(1\): forgotten/,
+  );
+});
+
 test("the snapshot context says what starting the execution process meets now", () => {
   for (const availability of ["available", "held", "deferred", "paused"])
     for (const restartAvailable of availability === "available"

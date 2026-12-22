@@ -1489,6 +1489,9 @@ pub const RunRecord = struct {
     execution: ?*RunExecution = null,
     /// Projection invalidation only; never persisted or supplied to AgentCore.
     projection_content_version: u64 = 1,
+    /// What the last projection said of `task_policy.turnForgotten`; null
+    /// before the first one. Never persisted.
+    projected_forgotten: ?bool = null,
     /// Advances whenever a Tool record of this Run is created or changes, so a
     /// paged read of the records can tell it is stale. Runtime-only.
     tool_revision: u64 = 0,

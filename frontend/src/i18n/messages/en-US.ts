@@ -1312,8 +1312,6 @@ export const enUS = {
     "Review the latest changes in this workspace, flag potential risks, and suggest a minimal set of improvements.",
   "task.created_empty_body":
     "This task is ready. Enter its first instruction to begin.",
-  "task.conversation_history_excluded":
-    "Some history is not included in the restored conversation context. You can still continue with a new message.",
   "task.no_tasks":
     "Start a new task; choose a folder before sending when one is needed.",
   "task.archived_hidden": "Archived tasks are hidden.",
@@ -1599,7 +1597,7 @@ export const enUS = {
   "run.recording_incomplete":
     "Some process details or response content were not fully retained.",
   "run.terminal.with_reason": "{outcome}. {reason}",
-  "run.terminal.partial_reason": "{reason} Response incomplete.",
+  "run.terminal.partial_reason": "{reason}. Response incomplete.",
   "account.diagnostics": "Account diagnostics",
   "feedback.pending": "Working…",
   "feedback.unconfirmed": "{operation}: result not yet confirmed",
@@ -1616,8 +1614,6 @@ export const enUS = {
   "run.terminal.partial_interrupted":
     "Work was interrupted before the response was complete",
   "run.terminal.partial_failed": "Work failed before the response was complete",
-  "run.conversation_history_excluded":
-    "This message remains in the task history, but is not included in the restored model context. You can still continue with a new message.",
   "process.kinds": "{n} kinds of actions",
   "process.failed": "{n} failed",
   "process.unfinished": "{n} unfinished",
@@ -1765,11 +1761,15 @@ export const enUS = {
   "run.stopped_tools_may_have_run":
     "Stopping does not hold back tools of the same batch that had not started yet, so they may still have run. Check the tools and file changes above before continuing.",
   "run.recovery_blocker.insertion_unknown":
-    "It is not known whether a message you added during this turn reached the model, so it cannot be continued automatically. Check, then send your request again.",
+    "It's not clear whether the model got the message you added partway, so this turn can't be continued automatically. Send your request again.",
   "run.recovery_blocker.request_unavailable":
-    "This turn's request cannot be passed on as written (part of it is hidden), so it cannot be continued automatically.",
+    "Part of this turn is hidden, so it can't be continued automatically. Send your request again.",
   "run.recovery_blocker.record_unavailable":
-    "The record of this turn is too long or holds content that cannot be sent, so it cannot be continued automatically.",
+    "This turn is too long or can't be sent, so it can't be continued automatically. Send your request again.",
+  "run.lost_turn.continue":
+    "Choose Continue to pick this up with your request and the progress so far.",
+  "run.lost_turn.forgotten":
+    "The model does not remember this turn. If it still matters, describe it again.",
   "input.resend": "Resend",
   "input.delete": "Delete",
   "queue.edit_kept_stopped":

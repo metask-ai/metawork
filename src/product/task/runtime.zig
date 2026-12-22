@@ -5611,6 +5611,18 @@ pub const Runtime = struct {
         writer.writeAll("]}") catch return error.SnapshotTooLarge;
     }
 
+    /// Whether a lost turn is forgotten follows from later Runs and the queue,
+    /// not from its own content. Its content version moves when the answer
+    /// does, so a page the Renderer already holds is read again.
+    fn noteForgottenTurns(task: *task_state.Task) void {
+        for (task.durable.runs) |*entry| if (entry.*) |*run| {
+            if (run.coverage != .excluded) continue;
+            const forgotten = task_policy.turnForgotten(task, run);
+            if (run.projected_forgotten) |last| if (last != forgotten) run.noteProjectionChange();
+            run.projected_forgotten = forgotten;
+        };
+    }
+
     pub fn writeProjectionPage(
         self: *Runtime,
         writer: *std.Io.Writer,
@@ -5620,10 +5632,11 @@ pub const Runtime = struct {
         limit: u8,
     ) (task_view.Error || error{InvalidViewRequest})!void {
         if (limit == 0 or limit > 4) return error.InvalidViewRequest;
-        const task = self.findConst(task_id) orelse {
+        const task = self.find(task_id) orelse {
             writer.writeAll("null") catch return error.SnapshotTooLarge;
             return;
         };
+        noteForgottenTurns(task);
         const bounds = try runBounds(task, before_run_id, limit);
         const start = bounds.start;
         const end = bounds.end;
@@ -12760,6 +12773,39 @@ test "whether Core had a turn's input is read back after each restart, and decid
     old[0].cause = null;
     var legacy_running = try task_persistence.restoreTask(restore.projection(), wire);
     try std.testing.expectEqual(task_policy.RecoveryDecision.none, task_policy.recoveryDecision(&legacy_running, &legacy_running.durable.runs[0].?, open_recovery));
+}
+
+test "which lost turns are forgotten is the same after a restart" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var restore: ArenaRestore = .{ .arena = arena.allocator() };
+    // The source, its continuation, and what came after it.
+    const Case = struct { source: ?u64, handoff: task_state.CoreHandoff, later: bool, expected: [2]bool };
+    for ([_]Case{
+        // Continued, and the continuation lost in turn: it is the one to
+        // continue, until another message leaves it behind.
+        .{ .source = 1, .handoff = .handed, .later = false, .expected = .{ false, false } },
+        .{ .source = 1, .handoff = .handed, .later = true, .expected = .{ false, true } },
+        // The continuation never reached Core: the source is still the one
+        // to continue, until another message leaves both behind.
+        .{ .source = 1, .handoff = .not_handed, .later = false, .expected = .{ false, false } },
+        .{ .source = 1, .handoff = .not_handed, .later = true, .expected = .{ true, true } },
+        // Another message instead, lost as well.
+        .{ .source = null, .handoff = .handed, .later = false, .expected = .{ true, false } },
+    }) |case| {
+        var task = testModelIntentTask();
+        var second = endedHistoryRun(2, "Continue", .interrupted, .session_close, case.handoff);
+        second.recovery_source_run_id = case.source;
+        var runs = [_]?task_state.RunRecord{
+            endedHistoryRun(1, "deploy it", .interrupted, .session_close, .handed),
+            second,
+            if (case.later) endedHistoryRun(3, "something else", .interrupted, .session_close, .handed) else null,
+        };
+        task.durable.runs = &runs;
+        var restored = try restore.restart(&task);
+        for ([_]*const task_state.Task{ &task, &restored }) |read| for (case.expected, 0..) |expected, index|
+            try std.testing.expectEqual(expected, task_policy.turnForgotten(read, &read.durable.runs[index].?));
+    }
 }
 
 test "the first pass that sees the Agent begin a Run saves that Core has its input" {

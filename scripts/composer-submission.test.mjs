@@ -857,6 +857,211 @@ test("a queued message taken back to edit keeps its stopped copy until the Host 
   assert.equal(fixture.inputs.length, 0);
 });
 
+const reloadNote =
+  "Unsent attachments are not kept after reload. Add them again before sending.";
+const noteDraft = { kind: "text", text: "", attachmentsReloadRequired: true };
+/** How many times the Composer asks for its files again. */
+const reloadNotes = () => screen.queryAllByText(reloadNote).length;
+
+/** The queue's message that is only `attachment`, then one of plain text. */
+function queuedFileThenText(fixture, attachment) {
+  const queued = (operationId, input) => ({
+    submission: {
+      operationId,
+      receivedAtUnixMs: "1792390000000",
+      presentationOrder: null,
+      anchorRunId: fixture.task.runs[0].id,
+      afterOutputCount: 0,
+    },
+    input,
+    state: "waiting",
+    reason: null,
+    queue: { phase: "queued", insertBlocker: null, insertNotice: null },
+  });
+  return [
+    queued("queued-file", {
+      kind: "multimodal",
+      text: null,
+      attachments: [{ sizeBytes: "12", redacted: false, ...attachment }],
+      skill: null,
+      redacted: false,
+    }),
+    queued("queued-text", { kind: "text", text: "second", redacted: false }),
+  ];
+}
+const queueEditButtons = () =>
+  within(screen.getByRole("list", { name: "Queued messages" })).getAllByRole(
+    "button",
+    { name: "Edit" },
+  );
+
+for (const { name, attachment, ending } of [
+  {
+    name: "TXT",
+    attachment: { kind: "file", displayName: "notes.txt" },
+    ending: "removed",
+  },
+  {
+    name: "PNG",
+    attachment: {
+      kind: "image",
+      format: "png",
+      displayName: "chart.png",
+      media: true,
+    },
+    ending: "sent",
+  },
+])
+  test(`a queued message that is only a ${name} leaves its note with the Host before its copy goes, over a reload and until files are chosen`, async (ctx) => {
+    const fixture = await renderSubmissionApp(ctx, { active: true });
+    const slot = `task:${fixture.task.id}`;
+    const [file, text] = queuedFileThenText(fixture, attachment);
+    fixture.task.inputSubmissions = [file, text];
+    await fixture.publish();
+    await screen.findByText("second");
+    ctx.mock.method(
+      TaskRequests.prototype,
+      "stopInput",
+      async (taskId, operationId) => {
+        fixture.task.inputSubmissions = [
+          { ...file, state: "cancelled", queue: null, retryAvailable: true },
+          text,
+        ];
+        return { taskId, operationId, stopped: true, reason: null };
+      },
+    );
+    // What the Host had of the Task's draft when the stopped copy went.
+    const deletions = [];
+    ctx.mock.method(
+      TaskRequests.prototype,
+      "deleteInput",
+      async (taskId, operationId) => {
+        deletions.push([
+          operationId,
+          structuredClone(fixture.drafts.get(`task:${taskId}`)?.draft ?? null),
+        ]);
+        fixture.task.inputSubmissions = [text];
+        return { taskId, operationId, deleted: true, reason: null };
+      },
+    );
+    fireEvent.click(queueEditButtons()[0]);
+    await waitFor(() =>
+      assert.deepEqual(deletions, [["queued-file", noteDraft]]),
+    );
+    assert.equal(reloadNotes(), 1);
+    await waitFor(() => assert.equal(queueEditButtons().length, 1));
+    assert.equal(queueEditButtons()[0].disabled, true);
+    // Text typed and taken out again is saved like any other, note and all.
+    fireEvent.change(fixture.textarea, { target: { value: "later" } });
+    await waitFor(() =>
+      assert.equal(fixture.drafts.get(slot)?.draft.text, "later"),
+    );
+    fireEvent.change(fixture.textarea, { target: { value: "" } });
+    await waitFor(() =>
+      assert.notEqual(fixture.drafts.get(slot)?.draft.text, "later"),
+    );
+    assert.deepEqual(fixture.drafts.get(slot)?.draft, noteDraft);
+
+    // The page is loaded again: only what the Host kept is left.
+    cleanup();
+    const again = await renderPendingPasteApp(ctx, {
+      active: true,
+      drafts: fixture.drafts,
+    });
+    again.task.inputSubmissions = [text];
+    await again.publish();
+    await screen.findByText("second");
+    assert.equal(reloadNotes(), 1);
+    assert.equal(queueEditButtons()[0].disabled, true);
+    assert.deepEqual(again.drafts.get(slot)?.draft, noteDraft);
+
+    // Files chosen again take the note's place; without them nothing is left.
+    await again.begin();
+    await again.finish();
+    await screen.findByText(again.attachment.displayName);
+    assert.equal(reloadNotes(), 0);
+    if (ending === "removed") {
+      ctx.mock.method(AttachmentRequests.prototype, "release", async () => ({
+        released: true,
+      }));
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: `Remove ${again.attachment.displayName}`,
+        }),
+      );
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      await waitFor(() => assert.equal(again.inputs.length, 1));
+      assert.deepEqual(again.inputs[0][2].attachmentTokens, [
+        again.attachment.token,
+      ]);
+      await again.settle({ accepted: true });
+    }
+    await waitFor(() => assert.equal(again.drafts.has(slot), false));
+    assert.equal(reloadNotes(), 0);
+    await waitFor(() => assert.equal(queueEditButtons()[0].disabled, false));
+  });
+
+test("a queued message that is only a file keeps its stopped copy when the Host does not record its note", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { active: true });
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+  for (const attachment of [
+    { kind: "file", displayName: "notes.txt" },
+    {
+      kind: "image",
+      format: "png",
+      displayName: "chart.png",
+      media: true,
+    },
+  ]) {
+    const [file] = queuedFileThenText(fixture, attachment);
+    fixture.task.inputSubmissions = [file];
+    await fixture.publish();
+    await waitFor(() => assert.equal(queueEditButtons()[0].disabled, false));
+    ctx.mock.method(
+      TaskRequests.prototype,
+      "stopInput",
+      async (taskId, operationId) => {
+        fixture.task.inputSubmissions = [
+          { ...file, state: "cancelled", queue: null, retryAvailable: true },
+        ];
+        return { taskId, operationId, stopped: true, reason: null };
+      },
+    );
+    const deletions = [];
+    ctx.mock.method(TaskRequests.prototype, "deleteInput", async (...args) => {
+      deletions.push(args);
+    });
+    // Full: the Host answers, and keeps what it had.
+    const written = [];
+    const refused = ctx.mock.method(
+      BridgeClient.prototype,
+      "writeDraft",
+      async (_slot, value) => {
+        written.push(structuredClone(value));
+        return "quota_exceeded";
+      },
+    );
+    fireEvent.click(queueEditButtons()[0]);
+    await waitFor(() =>
+      assert.ok(
+        screen.queryAllByText(
+          "The message is in the composer. Its draft is not saved yet, so its stopped copy stays in the conversation.",
+        ).length > 0,
+      ),
+    );
+    assert.deepEqual(written, [{ draft: noteDraft }]);
+    assert.equal(deletions.length, 0);
+    assert.equal(reloadNotes(), 1);
+    refused.mock.restore();
+    // Sending text is one way the note goes; here the next case starts over.
+    fireEvent.change(fixture.textarea, { target: { value: "sent" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await fixture.settle({ accepted: true });
+    await waitFor(() => assert.equal(reloadNotes(), 0));
+  }
+});
+
 test("a sent draft stays on the Host until its input is accepted", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx);
   const slot = `task:${fixture.task.id}`;
@@ -4334,6 +4539,43 @@ test("opening a project preserves the unscoped draft when the project draft alre
   assert.equal(fixture.textarea.value, "Keep the unscoped draft");
 });
 
+test("opening a project takes along a draft that only asks for its files again", async (ctx) => {
+  const project = { kind: "project_default" };
+  const drafts = new Map([
+    [
+      "new:unscoped",
+      { directory: project, draft: noteDraft, originalMessage: null },
+    ],
+  ]);
+  const fixture = await renderSubmissionApp(ctx, { newTask: true, drafts });
+  const user = userEvent.setup({ document });
+  fixture.snapshot.workspaces.push({
+    ...structuredClone(fixture.snapshot.workspaces[0]),
+    id: "2",
+    displayName: "Project Q",
+    canonicalRoot: "/project-q",
+  });
+  await fixture.publish();
+  await waitFor(() => assert.equal(reloadNotes(), 1));
+  await user.click(
+    await screen.findByRole("button", {
+      name: "New conversation in “Project Q”",
+    }),
+  );
+  assert.equal(reloadNotes(), 1);
+  await waitFor(() =>
+    assert.deepEqual(
+      [...drafts],
+      [
+        [
+          "new:2",
+          { directory: project, draft: noteDraft, originalMessage: null },
+        ],
+      ],
+    ),
+  );
+});
+
 for (const path of ["fresh", "lost", "not-created"]) {
   test(
     "Inbox handoff takes the verified task into the workbench: " + path,
@@ -4930,6 +5172,37 @@ test("a lost handoff creation the Host made moves its draft to the Task, even wh
   await until(
     () => document.querySelector(".composer-bar textarea")?.value === prompt,
     "the Task's Composer holds the handoff's message",
+  );
+  assert.equal(fixture.inputs.length, 0);
+});
+
+test("a lost handoff creation leaves a Task's draft that asks for its files again, and says both are kept", async (ctx) => {
+  const drafts = new Map([["task:3", { draft: noteDraft }]]);
+  const fixture = await renderSubmissionApp(ctx, { newTask: true, drafts });
+  assert.equal(fixture.task.id, "3");
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "reconcileHandoff",
+    async () => fixture.task.id,
+  );
+  const user = await openInboxHandoff(ctx, fixture);
+  const area = document.querySelector(".composer-bar textarea");
+  await selectManualSubmissionWorkspace(user);
+  fireEvent.keyDown(area, { key: "Enter", code: "Enter" });
+  await until(() => fixture.creations() === 1, "the Task is created");
+  await fixture.loseCreationReply();
+  fixture.snapshot.tasks = [fixture.task];
+  await user.click(
+    await screen.findByRole("button", { name: "Check creation result" }),
+  );
+  await fixture.publish();
+  await screen.findByRole("button", { name: "Task information", exact: true });
+  await until(() => reloadNotes() === 1, "the Task's own draft shows");
+  assert.equal(document.querySelector(".composer-bar textarea").value, "");
+  assert.deepEqual(drafts.get("task:3"), { draft: noteDraft });
+  assert.equal(
+    [...drafts.keys()].filter((key) => key.startsWith("new_handoff:")).length,
+    1,
   );
   assert.equal(fixture.inputs.length, 0);
 });

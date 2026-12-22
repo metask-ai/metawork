@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   composerDraftHasContent,
+  composerDraftUnsent,
   composerDraftToRunInput,
   composerDraftWithinLimits,
   draftSkillProblem,
@@ -209,6 +210,11 @@ test("a file counts as draft content and preserves the supplied message text", (
     });
   }
   assert.equal(composerDraftHasContent({ kind: "text", text: " " }), false);
+  assert.equal(composerDraftUnsent({ kind: "text", text: " " }), false);
+  // The note that files are to be chosen again cannot be sent, but is kept.
+  const note = { kind: "text", text: "", attachmentsReloadRequired: true };
+  assert.equal(composerDraftHasContent(note), false);
+  assert.equal(composerDraftUnsent(note), true);
 });
 
 test("desktop Command registry is explicit and excludes CLI session controls", () => {
