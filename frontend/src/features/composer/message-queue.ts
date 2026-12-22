@@ -73,6 +73,9 @@ export function queuedMessageSummary(message: QueuedMessage) {
         attachments: input.attachments.length,
         skill: input.skill?.displayName ?? null,
       };
+    // Named by the row itself: there is no message in it.
+    case "retry":
+      return { text: "", attachments: 0, skill: null };
   }
 }
 

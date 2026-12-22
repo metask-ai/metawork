@@ -1746,6 +1746,9 @@ export const enUS = {
   "run.process.tools_failed": "Tool calls could not be loaded.",
   "run.process.tools_retry": "Retry",
   "run.process.tools_more": "Show more calls ({count} remaining)",
+  "run.retry": "Retry",
+  "run.retry_help":
+    "Sends the request to the model again. Tools that finished are not run again.",
   "run.continue": "Continue",
   "run.continue_message": "Continue",
   "run.continue_help": "Asks the model to carry on with this turn's request.",

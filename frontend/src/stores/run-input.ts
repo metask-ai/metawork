@@ -29,6 +29,7 @@ export function transferredRunIds(
 }
 
 export function runInputDisplay(input: RunInputView) {
+  if (input.kind === "retry") return "";
   if (input.kind === "text") return input.text;
   if (input.kind === "multimodal")
     return [

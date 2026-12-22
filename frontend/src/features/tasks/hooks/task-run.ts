@@ -319,39 +319,49 @@ export function useTaskRun(input: TaskRunInput) {
       await refreshSnapshot().catch(() => undefined);
     }
   }
-  // A continue keeps its operation id from the moment it is sent until the
+  // A recovery keeps its operation id from the moment it is sent until the
   // Host answers for it -- a reply, or a receipt read after a lost one --
   // so asking again after a lost answer or a reconnection names the same
   // operation (#701).
-  const unconfirmedContinues = useRef(new Map<string, string>());
+  const unconfirmedRecoveries = useRef(new Map<string, string>());
   /**
-   * Continues an ended turn (#701). `text` is the message the user sees, in
-   * the interface language. The Host decides again whether the turn may be
-   * continued and how, and answers a repeated command with the one
-   * continuation it already took. An answer that is lost is reconciled by
+   * Retries an ended turn's request, or continues the turn with a message
+   * (#701): `text` is the message the user sees, in the interface language,
+   * and null for a retry, which has none. The Host decides again whether the
+   * turn may be recovered this way, and answers a repeated command with the
+   * one recovery it already took. An answer that is lost is reconciled by
    * this operation's receipt, as a lost resend is; nothing is sent again by
    * itself.
    */
-  async function continueRun(taskId: string, runId: string, text: string) {
+  async function recoverRun(
+    taskId: string,
+    runId: string,
+    text: string | null,
+  ) {
     const key = `recover:${taskId}:${runId}`;
     if (bridgeUnavailable || inputRetryActions.has(key)) return;
     inputRetryActions.add(key);
     const audience = { scope: "task" as const, taskId };
     const token = feedback.begin(key, audience);
+    const recovery =
+      text === null
+        ? { action: "retry" as const, text }
+        : { action: "continue" as const, text };
+    const unconfirmed = `${key}:${recovery.action}`;
     const operationId =
-      unconfirmedContinues.current.get(key) ?? newOperationId();
-    unconfirmedContinues.current.set(key, operationId);
+      unconfirmedRecoveries.current.get(unconfirmed) ?? newOperationId();
+    unconfirmedRecoveries.current.set(unconfirmed, operationId);
     let current = true;
     try {
       const outcome = await request.run(() =>
-        client.tasks.recover(operationId, taskId, runId, text),
+        client.tasks.recover(operationId, taskId, runId, recovery),
       );
       if (outcome.kind === "stale") {
         current = false;
         return;
       }
       if (outcome.kind === "settled") {
-        unconfirmedContinues.current.delete(key);
+        unconfirmedRecoveries.current.delete(unconfirmed);
         feedback.settle(
           token,
           outcome.value.outcome === "accepted"
@@ -388,7 +398,7 @@ export function useTaskRun(input: TaskRunInput) {
             ),
           () => false,
         );
-      if (observed) unconfirmedContinues.current.delete(key);
+      if (observed) unconfirmedRecoveries.current.delete(unconfirmed);
       feedback.settle(
         token,
         observed ? null : attentionStatus("feedback.unconfirmed", audience),
@@ -659,8 +669,10 @@ export function useTaskRun(input: TaskRunInput) {
     discardInputRetry: (taskId: string, operationId: string) =>
       void actOnFailedInput(taskId, operationId, true),
     editInput: editRunInput,
+    retryRun: (taskId: string, runId: string) =>
+      void recoverRun(taskId, runId, null),
     continueRun: (taskId: string, runId: string, text: string) =>
-      void continueRun(taskId, runId, text),
+      void recoverRun(taskId, runId, text),
     deleteInput: (taskId: string, operationId: string) =>
       void deleteStoppedInput(taskId, operationId),
     restartExecution: (taskId: string) => void restartExecution(taskId),

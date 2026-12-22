@@ -18,6 +18,9 @@ const vite = await createServer({
 const { ComposerFooter } = await vite.ssrLoadModule(
   "/src/features/composer/ComposerFooter.tsx",
 );
+const { MessageQueue } = await vite.ssrLoadModule(
+  "/src/features/composer/MessageQueue.tsx",
+);
 const { AppShell, resolveAppColumns } = await vite.ssrLoadModule(
   "/src/app/AppShell.tsx",
 );
@@ -1873,6 +1876,55 @@ test("Task shows only explicit delivered Output records and hides redacted paths
   });
   assert.match(hidden, /File path hidden/);
   assert.doesNotMatch(hidden, /年度报告|results\//);
+});
+
+test("a waiting retry reads as Retry in the queue and can only be removed", () => {
+  const row = (input) =>
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        {
+          value: {
+            locale: "en-US",
+            setLocale() {},
+            t: (id, values) => translate("en-US", id, values),
+          },
+        },
+        createElement(MessageQueue, {
+          messages: [
+            {
+              submission: {
+                operationId: "waiting",
+                receivedAtUnixMs: null,
+                presentationOrder: null,
+                anchorRunId: "1",
+                afterOutputCount: 0,
+              },
+              input,
+              state: "waiting",
+              reason: null,
+              queue: {
+                phase: "queued",
+                insertBlocker: null,
+                insertNotice: null,
+              },
+            },
+          ],
+          draft: { kind: "text", text: "" },
+          draftOf: () => null,
+          onAction() {},
+        }),
+      ),
+    );
+  const labels = (html) =>
+    [...html.matchAll(/aria-label="([^"]+)"/g)].map((match) => match[1]);
+  const retry = row({ kind: "retry" });
+  assert.match(retry, /<p class="composer-queue-text">Retry<\/p>/);
+  assert.deepEqual(labels(retry), ["Queued messages", "Delete"]);
+  assert.deepEqual(
+    labels(row({ kind: "text", text: "hello", redacted: false })).length,
+    4,
+  );
 });
 
 test("A failed queued resume names the Task blocking its Session", () => {

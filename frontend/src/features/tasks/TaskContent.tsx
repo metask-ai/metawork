@@ -46,6 +46,7 @@ import {
   pendingRailJumpValid,
   railCurrentRun,
   railEntries,
+  railLoadedFrom,
   railScrollBehavior,
   railVisible,
   runMessageReadingId,
@@ -516,7 +517,7 @@ function TaskInput({
   loadThumbnail,
   onOpenAttachment,
 }: {
-  input: RunInputView;
+  input: Exclude<RunInputView, { kind: "retry" }>;
   /// Absent for a message Product cannot address media for, which keeps every
   /// chip in it at the metadata form it has always had.
   media?: SentInputMedia;
@@ -655,6 +656,8 @@ type TaskContentProps = {
   webLink: MarkdownWebLink;
   onCompact?: () => void;
   onInspectDraft?: () => void;
+  /** Sends the failed request of an ended turn again, with no message. */
+  onRetryRun?: (taskId: string, runId: string) => void;
   /**
    * Continues an ended turn the Host offers to continue (#701); `text` is
    * the message the user sees.
@@ -758,6 +761,7 @@ export function TaskContent({
   webLink,
   onCompact,
   onInspectDraft,
+  onRetryRun: onRetryRunProp,
   onContinueRun: onContinueRunProp,
   onRestartExecution: onRestartExecutionProp,
   onRetryInput: onRetryInputProp,
@@ -789,6 +793,7 @@ export function TaskContent({
   memory,
 }: TaskContentProps) {
   const { locale, t } = useI18n();
+  const onRetryRun = useEventCallback(onRetryRunProp);
   const onContinueRun = useEventCallback(onContinueRunProp);
   const onRestartExecution = useEventCallback(onRestartExecutionProp);
   const onRetryInput = useEventCallback(onRetryInputProp);
@@ -929,12 +934,14 @@ export function TaskContent({
     task?.runs
       .filter(
         (run) =>
-          run.additionalInputs.length > 0 || !plan?.transferred.has(run.id),
+          run.additionalInputs.length > 0 ||
+          (run.input.kind !== "retry" && !plan?.transferred.has(run.id)),
       )
       .at(-1)?.id ?? null;
   const renderRunInput = useCallback(
     (run: ReturnType<typeof readingInputRun>, anchoredOperationId?: string) => {
-      if (!taskId) return null;
+      // A retry has no message: its reply follows the turn it retried.
+      if (!taskId || run.input.kind === "retry") return null;
       const readingId = runMessageReadingId(run);
       const editText =
         onEditInput && run.editAdmitted && canEdit
@@ -1035,11 +1042,13 @@ export function TaskContent({
           key={record.submission.operationId}
           operationId={record.submission.operationId}
           footer={
-            <MessageInfoBar
-              role="user"
-              time={time}
-              onCopy={runInputCopyAction(record.input)}
-            />
+            record.input.kind !== "retry" && (
+              <MessageInfoBar
+                role="user"
+                time={time}
+                onCopy={runInputCopyAction(record.input)}
+              />
+            )
           }
           notice={
             <>
@@ -1159,22 +1168,24 @@ export function TaskContent({
             </>
           }
         >
-          <TaskInput
-            input={record.input}
-            media={
-              taskId
-                ? {
-                    taskId,
-                    message: {
-                      kind: "submission",
-                      operationId: record.submission.operationId,
-                    },
-                  }
-                : undefined
-            }
-            loadThumbnail={loadAttachmentThumbnail}
-            onOpenAttachment={onOpenSentAttachment}
-          />
+          {record.input.kind !== "retry" && (
+            <TaskInput
+              input={record.input}
+              media={
+                taskId
+                  ? {
+                      taskId,
+                      message: {
+                        kind: "submission",
+                        operationId: record.submission.operationId,
+                      },
+                    }
+                  : undefined
+              }
+              loadThumbnail={loadAttachmentThumbnail}
+              onOpenAttachment={onOpenSentAttachment}
+            />
+          )}
         </UserInputMessage>
       );
     },
@@ -1735,10 +1746,7 @@ export function TaskContent({
           <ConversationRail
             entries={rail}
             position={railPosition}
-            loadedFrom={Math.max(
-              0,
-              rail.findIndex((entry) => entry.runId === task.runs[0]?.id),
-            )}
+            loadedFrom={railLoadedFrom(rail, task.runs[0]?.id)}
             canLoad={synchronized && Boolean(history?.onRequest)}
             pendingRunId={
               pendingJump?.taskId === task.id ? pendingJump.runId : null
@@ -1819,6 +1827,7 @@ export function TaskContent({
               workspaceRoot={workspaceRoot}
               onPreviewWorkspaceFile={onPreviewWorkspaceFile}
               onCompact={task.compactBlocker === null ? onCompact : undefined}
+              onRetryRun={onRetryRunProp ? onRetryRun : undefined}
               onContinueRun={onContinueRunProp ? onContinueRun : undefined}
               onRestartExecution={
                 onRestartExecutionProp ? onRestartExecution : undefined
@@ -1889,6 +1898,7 @@ type RunExchangeProps = Pick<
   | "workspaceRoot"
   | "onPreviewWorkspaceFile"
   | "onCompact"
+  | "onRetryRun"
   | "onContinueRun"
   | "onRestartExecution"
   | "onRetryInput"
@@ -1950,6 +1960,7 @@ const RunExchange = memo(function RunExchange({
   workspaceRoot,
   onPreviewWorkspaceFile,
   onCompact,
+  onRetryRun,
   onContinueRun,
   onRestartExecution,
   onRetryInput,
@@ -2016,16 +2027,25 @@ const RunExchange = memo(function RunExchange({
     (settingsTarget !== null && onOpenSettings !== undefined) ||
     connectorAction;
   // The Host decided, on the whole Task, whether this ended turn may be
-  // continued (#701); the Task is idle when the card offers it.
-  const canContinue =
-    isCurrent &&
-    synchronized &&
-    taskIdle &&
-    run.recovery?.action === "continue" &&
-    onContinueRun !== undefined;
-  const continueRun = () =>
-    onContinueRun?.(taskId, run.id, t("run.continue_message"));
-  const continueInMenu = primarySettingsAction && canContinue;
+  // retried or continued (#701); the Task is idle when the card offers it.
+  const offered =
+    isCurrent && synchronized && taskIdle ? run.recovery?.action : null;
+  const recovery =
+    offered === "retry" && onRetryRun
+      ? {
+          label: t("run.retry"),
+          help: t("run.retry_help"),
+          start: () => onRetryRun(taskId, run.id),
+        }
+      : offered === "continue" && onContinueRun
+        ? {
+            label: t("run.continue"),
+            help: t("run.continue_help"),
+            start: () =>
+              onContinueRun(taskId, run.id, t("run.continue_message")),
+          }
+        : null;
+  const recoveryInMenu = primarySettingsAction ? recovery : null;
   const recoveryBlocker = isCurrent ? (run.recovery?.blocker ?? null) : null;
   // The turn's own record of why its process went; a paused start policy
   // is lifted from here, which starts nothing by itself.
@@ -2224,7 +2244,7 @@ const RunExchange = memo(function RunExchange({
     disabled: !synchronized || requestingStop,
   });
   const terminalNotice = presentation.showTerminalNotice && terminal !== null;
-  const runOptions = Boolean(continueInMenu || reportError);
+  const runOptions = Boolean(recoveryInMenu || reportError);
   const coverageExcluded = run.conversationCoverage === "excluded";
   // The status bar is the reply's last line: when the supplement shows
   // something, the bar leaves the reply's last message to read below it.
@@ -2286,7 +2306,7 @@ const RunExchange = memo(function RunExchange({
             announce={announceTerminal}
             action={
               primarySettingsAction ||
-              canContinue ||
+              recovery ||
               restartExecution ||
               compact ||
               unsent ? (
@@ -2355,15 +2375,15 @@ const RunExchange = memo(function RunExchange({
                           : "run.model_error.open_models",
                       )}
                     </button>
-                  ) : canContinue ? (
+                  ) : recovery ? (
                     <button
                       className="ai-activity-retry focus-ring"
                       data-primary="true"
-                      title={t("run.continue_help")}
+                      title={recovery.help}
                       disabled={responseDisabled}
-                      onClick={continueRun}
+                      onClick={recovery.start}
                     >
-                      {t("run.continue")}
+                      {recovery.label}
                     </button>
                   ) : null}
                   {restartExecution && (
@@ -2386,7 +2406,7 @@ const RunExchange = memo(function RunExchange({
             }
           />
         )}
-        {(continueInMenu || reportError) && (
+        {runOptions && (
           <Menu.Root>
             <Menu.Trigger
               className="icon-button run-options"
@@ -2398,9 +2418,9 @@ const RunExchange = memo(function RunExchange({
             <Menu.Portal>
               <Menu.Positioner>
                 <Menu.Popup>
-                  {continueInMenu && (
-                    <Menu.Item onClick={continueRun}>
-                      {t("run.continue")}
+                  {recoveryInMenu && (
+                    <Menu.Item onClick={recoveryInMenu.start}>
+                      {recoveryInMenu.label}
                     </Menu.Item>
                   )}
                   {reportError && (

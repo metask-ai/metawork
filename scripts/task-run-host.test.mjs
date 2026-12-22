@@ -868,6 +868,45 @@ test("a continue cut off by a new generation keeps its operation id for the next
   await app.answer(command.recover, accepted("3", first));
 });
 
+test("Retry sends no message, goes once at a time, and keeps its operation until the Host answers", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup: (task) => {
+      continuableTask(task);
+      task.runs[0].recovery = { action: "retry", blocker: null };
+    },
+  });
+  const retry = await screen.findByRole("button", { name: t("run.retry") });
+  assert.ok(screen.queryByRole("button", { name: t("run.continue") }) === null);
+  fireEvent.click(retry);
+  fireEvent.click(retry);
+  await waitFor(() => assert.equal(app.named(command.recover).length, 1));
+  const [, payload] = app.named(command.recover)[0];
+  assert.deepEqual(
+    {
+      taskId: payload.taskId,
+      sourceRunId: payload.sourceRunId,
+      action: payload.action,
+      text: payload.text,
+    },
+    {
+      taskId: "3",
+      sourceRunId: app.task.runs[0].id,
+      action: "retry",
+      text: null,
+    },
+  );
+  await app.fail(command.recover, new Error("lost"));
+  await waitFor(() => assert.equal(app.receiptReads.length, 1));
+  await app.viewsRead();
+  fireEvent.click(retry);
+  await waitFor(() => assert.equal(app.named(command.recover).length, 2));
+  assert.equal(
+    app.named(command.recover)[1][1].operationId,
+    payload.operationId,
+  );
+  await app.answer(command.recover, accepted("3", payload.operationId));
+});
+
 test("a discard answered in a newer generation reads no view", async (ctx) => {
   const app = await renderApp(ctx, {
     setup: (task) => (task.inputSubmissions = [failedInput()]),

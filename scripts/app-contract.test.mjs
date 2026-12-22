@@ -2296,7 +2296,23 @@ test("the Renderer allows an execution loss exactly where the Host's history and
   }
 });
 
-test("a Run's recovery is the Host's offer to continue or why a lost turn cannot be, and only for an ended turn", () => {
+test("a retry's Run says only that it is one, and its manifest excerpt is empty", () => {
+  const value = endedFixture("failed", terminal("failed", "agent_failure"));
+  const run = value.tasks[0].runs[0];
+  run.input = { kind: "retry" };
+  assert.deepEqual(decodeAppSnapshot(value).tasks[0].runs[0].input, {
+    kind: "retry",
+  });
+  for (const extra of [{ text: "" }, { redacted: false }]) {
+    run.input = { kind: "retry", ...extra };
+    assert.throws(() => decodeAppSnapshot(value), /input: expected keys/);
+  }
+  const view = productViewFixture(fixture);
+  view.taskPage.runManifest[0].excerpt = "";
+  assert.equal(decodeAppSnapshot(view).taskPage.runManifest[0].excerpt, "");
+});
+
+test("a Run's recovery is the Host's offer to retry or continue, or why a lost turn cannot be, and only for an ended turn", () => {
   const value = endedFixture("interrupted", {
     ...terminal("interrupted", "session_close"),
     executionLoss: "unexpected",
@@ -2304,6 +2320,7 @@ test("a Run's recovery is the Host's offer to continue or why a lost turn cannot
   const run = value.tasks[0].runs[0];
   for (const recovery of [
     null,
+    { action: "retry", blocker: null },
     { action: "continue", blocker: null },
     { action: null, blocker: "insertion_unknown" },
     { action: null, blocker: "request_unavailable" },
@@ -2323,14 +2340,18 @@ test("a Run's recovery is the Host's offer to continue or why a lost turn cannot
     blocker: null,
   });
   for (const [recovery, pattern] of [
-    // An offered continuation has nothing blocking it.
+    // An offered recovery has nothing blocking it.
     [
       { action: "continue", blocker: "insertion_unknown" },
-      /recovery\.blocker: an offered continuation has no blocker/,
+      /recovery\.blocker: an offered recovery has no blocker/,
+    ],
+    [
+      { action: "retry", blocker: "insertion_unknown" },
+      /recovery\.blocker: an offered recovery has no blocker/,
     ],
     [{ action: null, blocker: null }, /recovery\.blocker/],
     [{ action: null, blocker: "future" }, /recovery\.blocker/],
-    [{ action: "retry", blocker: null }, /recovery\.action/],
+    [{ action: "resume", blocker: null }, /recovery\.action/],
     [{ action: "continue" }, /recovery: expected keys/],
     [
       { action: "continue", blocker: null, text: "go on" },

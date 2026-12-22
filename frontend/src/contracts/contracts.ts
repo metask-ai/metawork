@@ -1002,6 +1002,10 @@ export type RunInputView =
       /** The Skill selected for this message, as it executed. */
       skill: RunInputSkillView | null;
       redacted: boolean;
+    }
+  | {
+      /** The Run sent a failed turn's request again: it holds no message. */
+      kind: "retry";
     };
 export type RunInputSkillView = {
   skillId: string;
@@ -1100,10 +1104,11 @@ export const recoveryBlockers = [
 export type RecoveryBlocker = (typeof recoveryBlockers)[number];
 /**
  * What may be done about a Run's ended turn now, decided by the Host on the
- * whole Task: continue it, or the reason a lost turn cannot be continued.
+ * whole Task: send its failed request again, continue it with a message, or
+ * the reason a lost turn cannot be continued.
  */
 export type RunRecovery =
-  | { action: "continue"; blocker: null }
+  | { action: "retry" | "continue"; blocker: null }
   | { action: null; blocker: RecoveryBlocker };
 /** What starting the execution process meets now (#701). */
 export const executionAvailabilities = [
@@ -1954,7 +1959,8 @@ export type RunManifest = Pick<
   /**
    * Start of the Run's own input in its readable form (text, `/skill args`,
    * or text then attachment names), whitespace folded. Null when Product
-   * withholds it: a redacted input or one holding a known credential.
+   * withholds it: a redacted input or one holding a known credential. Empty
+   * for a retry, which has no message.
    */
   excerpt: string | null;
 };

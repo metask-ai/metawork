@@ -365,15 +365,15 @@ export class TaskRequests {
     operationId: string,
     taskId: string,
     sourceRunId: string,
-    text: string,
+    request:
+      { action: "retry"; text: null } | { action: "continue"; text: string },
   ) {
     return decodeSendInputResult(
       await this.#invoke(commands.recoverRun, {
         operationId,
         taskId,
         sourceRunId,
-        action: "continue",
-        text,
+        ...request,
       }),
       taskId,
     );
