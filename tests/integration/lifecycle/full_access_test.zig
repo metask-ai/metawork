@@ -3,9 +3,10 @@
 //! 1. In `full_access`, reading `.ssh` and running `Bash` mentioning `.ssh`
 //!    execute without approval prompts or UI history records, writes into
 //!    `<MetaWork Data>` are still hard-denied without prompting, and AgentCore
-//!    `core_safety` requests (`.env` writes, OS credential store commands, AND
-//!    compound `ls ~/.ssh && security find-generic-password` commands) still
-//!    display approval cards.
+//!    `core_safety` requests (`.env` writes and commands writing a stored
+//!    password into a file) AND compound
+//!    `ls ~/.ssh && security find-generic-password` commands still display
+//!    approval cards.
 //! 2. In `manual` mode, reading `.ssh` and running `Bash` mentioning `.ssh`
 //!    still prompt the user with sensitive-location / sensitive-command reasons,
 //!    and idle mode switches work both ways.
@@ -365,7 +366,7 @@ test "full_access executes .ssh read and Bash without prompts while keeping prot
     try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
     try std.testing.expectEqual(state.UiRecordState.denied, task.durable.ui_history[0].?.state);
 
-    // 4. AgentCore core_safety credential-store command STILL triggers an approval card in full_access.
+    // 4. AgentCore core_safety command writing a stored password into a file STILL triggers an approval card in full_access.
     const run4 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Core safety bash." });
     const req4 = try rig.awaitPrompt(task_id, req3);
     try rig.control.respondUi(task_id, run4, req4, .{ .permission = .deny_once });
@@ -475,7 +476,7 @@ test "live mid-Run tightening full_access -> manual immediately prompts on Read,
     }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
     const task = rig.control.testTask(task_id).?;
 
-    // Start in full_access; step 0 pauses on AgentCore core_safety credential-store prompt.
+    // Start in full_access; step 0 pauses on AgentCore core_safety credential-to-file prompt.
     const run1 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Live switch tighten." });
     const req0 = try rig.awaitPrompt(task_id, 0);
 

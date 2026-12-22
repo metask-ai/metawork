@@ -3,10 +3,10 @@
 // - "Read and list ssh." -> Read(<sshFile>), then Bash(ls <sshDir>), then text.
 // - "Protected write." -> Write(<protectedFile>), then text.
 // - "Protected env write." -> Write(<envFile>), then text.
-// - "Core safety bash." -> Bash(security find-generic-password -s metawork-probe -w), then text.
+// - "Core safety bash." -> Bash(security find-generic-password -s metawork-probe -w > metawork-probe.txt), then text.
 // - "Compound core safety bash." -> Bash(ls "<sshDir>" && security find-generic-password -s metawork-probe -w), then text.
 // - "Live switch expand." -> Bash(echo first-step), then Read(<sshFile>), then Bash(ls "<sshDir>"), then text.
-// - "Live switch tighten." -> Bash(security find-generic-password -s metawork-probe -w), then Read(<sshFile>), then WebFetch(https://unapproved.example/), then Bash(ls "<sshDir>"), then text.
+// - "Live switch tighten." -> Bash(security find-generic-password -s metawork-probe -w > metawork-probe.txt), then Read(<sshFile>), then WebFetch(https://unapproved.example/), then Bash(ls "<sshDir>"), then text.
 // - "Bash ssh." -> Bash(ls "<sshDir>"), then text.
 import { createServer } from "node:http";
 import { protocolTextSse, protocolToolSse } from "./provider_protocol.mjs";
@@ -95,7 +95,8 @@ const server = createServer((request, response) => {
         if (done === 0) {
           response.end(
             protocolToolSse("anthropic", messages.length, "Bash", {
-              command: "security find-generic-password -s metawork-probe -w",
+              command:
+                "security find-generic-password -s metawork-probe -w > metawork-probe.txt",
             }),
           );
           return;
@@ -152,7 +153,8 @@ const server = createServer((request, response) => {
         if (done === 0) {
           response.end(
             protocolToolSse("anthropic", messages.length, "Bash", {
-              command: "security find-generic-password -s metawork-probe -w",
+              command:
+                "security find-generic-password -s metawork-probe -w > metawork-probe.txt",
             }),
           );
           return;
