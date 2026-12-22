@@ -10563,7 +10563,7 @@ test "approval checkpoint restores before the first Run independently of the Tas
     first.checkpoint_anchor = "available";
     first.checkpoint = .{
         .blob = .{ .generation = 0, .byte_size = 123, .digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
-        .session = .{ .logical_session_id = "session-before-first-run", .last_run_id = 0, .last_compact_id = 0, .model = first.binding.model },
+        .session = .{ .logical_session_id = "session-before-first-run", .last_run_id = 0, .last_compact_id = 0, .message_count = null, .model = first.binding.model },
         .anchor = .{ .terminal = .{ .kind = "approval", .id = 2 }, .binding_epoch = first.binding.epoch },
     };
     var tasks = [_]task_persistence.TaskWire{first};

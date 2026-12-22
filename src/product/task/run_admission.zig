@@ -171,10 +171,20 @@ pub fn prepareRun(
     if (bounds) |observed| if (observed.compact_boundary > task.durable.compact_boundary) {
         task.durable.compact_boundary = observed.compact_boundary;
     };
-    const rewind = if (origin == .queued)
-        task.input_submissions.items[origin.queued].rewind_to_position
-    else
-        null;
+    // Asked again here rather than kept from when the edit was accepted: a
+    // restore in between may have corrected where that turn is, or found that
+    // it can no longer be placed.
+    const edited_run_id = if (origin == .queued) task.input_submissions.items[origin.queued].edited_run_id else null;
+    const rewind: ?u64 = if (edited_run_id) |id| switch (task_policy.editablePosition(
+        task,
+        task_state.findRun(task.durable.runs, id) orelse return error.RewindPositionRejected,
+    )) {
+        .position => |position| position,
+        .unavailable => |reason| return switch (reason) {
+            .compacted => error.RewindCompacted,
+            .no_position, .superseded, .no_message => error.RewindPositionRejected,
+        },
+    } else null;
     var rewound = false;
     if (rewind) |position| {
         const outcome = access.rewindToUserMessage(position) catch |err| switch (err) {
@@ -253,7 +263,7 @@ pub fn prepareRun(
         observed.message_count + 1
     else
         null;
-    if (rewound) supersedeFrom(self, task, rewind.?, run_id);
+    if (rewound) supersedeFrom(self, task, rewind.?, edited_run_id.?, run_id);
     if (origin == .queued) run_record.submission = task.input_submissions.items[origin.queued].submission;
     if (effects.image_execution) |owned| {
         run_record.image_execution = owned.*;
@@ -834,13 +844,16 @@ pub fn discardSelectedSkill(effects: OperationEffects, record: task_state.Select
 /// each to the Run that rewound it. The turns stay in Product history, and so
 /// do the files and other effects they produced: only the Conversation lost
 /// them. A Run with no recorded position cannot be placed against the
-/// position, so it is left alone rather than guessed at.
-pub fn supersedeFrom(self: *Runtime, task: *task_state.Task, position: u64, by_run_id: u64) void {
+/// position, so it is left alone rather than guessed at. Turns the
+/// Conversation lost share the position of whatever came after them; one
+/// before the edited turn is not part of what the edit replaces.
+pub fn supersedeFrom(self: *Runtime, task: *task_state.Task, position: u64, edited_run_id: u64, by_run_id: u64) void {
     for (task.durable.runs) |*entry| {
         const run = &(entry.* orelse continue);
         if (run.id == by_run_id or run.superseded_by_run_id != null) continue;
         const recorded = run.conversation_position orelse continue;
         if (recorded < position) continue;
+        if (recorded == position and run.id < edited_run_id and run.coverage == .excluded) continue;
         run.superseded_by_run_id = by_run_id;
         run.noteProjectionChange();
         // The one explicit resend a retired message gets is offered in its own

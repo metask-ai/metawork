@@ -84,6 +84,10 @@ pub const PreparedAttempt = struct {
     protocol: models_contract.Protocol,
     permission_mode: agent.PermissionMode,
     shell_policy: agent.ShellPolicy,
+    /// The compact boundary the Task observed and the highest position of a
+    /// Run `checkpoint` holds, for numbering the Session this attempt restores.
+    compact_boundary: u64 = 0,
+    highest_position: u64 = 0,
 };
 
 /// Callback-time facts supplied by composition when a completed restore
@@ -632,7 +636,18 @@ pub const Job = struct {
             access.deinit();
             return self.rejectCandidate(&binding, report, .restore_rejected);
         };
+        const restored_bounds = access.conversationBounds() catch {
+            access.deinit();
+            return self.rejectCandidate(&binding, report, .restore_rejected);
+        };
         access.deinit();
+        // Before anything exports this Conversation again, so the target's own
+        // checkpoint below already counts in MetaWork's numbers.
+        binding.numbering = .afterRestore(.{
+            .message_count = if (self.attempt.checkpoint) |checkpoint| checkpoint.session.message_count else 0,
+            .compact_boundary = self.attempt.compact_boundary,
+            .highest_position = self.attempt.highest_position,
+        }, restored_bounds.message_count);
 
         var target_checkpoint: ?checkpoint_record.Record = null;
         const export_target = if (self.rebind) |rebind| rebind.capabilities != null or

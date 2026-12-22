@@ -3,7 +3,8 @@ const schema = @import("product_control_history_schema");
 const sql = @import("metawork_storage_sql");
 const sqlite = @import("metawork_storage_sqlite");
 const fixture_support = @import("history_schema_fixture");
-const digest_key: schema.codec.DigestKey = "history-test-key".*;
+const digest_key = fixture_support.digest_key;
+const insertAtVersion = fixture_support.insertAtVersion;
 const history = struct {
     pub const wire = fixture_support.wire;
     pub const limits = fixture_support.limits;
@@ -52,69 +53,6 @@ fn temporaryPath(allocator: std.mem.Allocator, dir: std.Io.Dir) ![]const u8 {
     var bytes: [std.fs.max_path_bytes]u8 = undefined;
     const len = try dir.realPath(std.testing.io, &bytes);
     return std.fs.path.join(allocator, &.{ bytes[0..len], "history.db" });
-}
-
-/// Columns a migration added, by the version that added them. Writing
-/// today's rows into a store stopped at an earlier version has to leave them
-/// out, exactly as the build that wrote that store would have. A migration
-/// that only changes a constraint adds nothing here.
-const added_columns = [_]struct { column: []const u8, version: usize }{
-    .{ .column = "recovery_source_run_id", .version = 31 },
-    .{ .column = "execution_loss", .version = 31 },
-    .{ .column = "core_received_input", .version = 31 },
-    .{ .column = "unfinished_tool_names_json", .version = 31 },
-    .{ .column = "owned_task_floor", .version = 23 },
-    .{ .column = "environment_fault_json", .version = 22 },
-    .{ .column = "pinned", .version = 21 },
-    .{ .column = "project_pinned", .version = 21 },
-    .{ .column = "last_live_profile_run_id", .version = 19 },
-    .{ .column = "after_output_count", .version = 18 },
-    .{ .column = "model_error_json", .version = 2 },
-    .{ .column = "conversation_position", .version = 10 },
-    .{ .column = "superseded_by_run_id", .version = 10 },
-    .{ .column = "compact_boundary", .version = 10 },
-    .{ .column = "updated_output_ids_json", .version = 11 },
-    .{ .column = "project_id", .version = 12 },
-    .{ .column = "handoff_json", .version = 15 },
-    .{ .column = "creation_receipt", .version = 15 },
-};
-
-/// Writes today's rows into a store migrated only through `version`, which is
-/// what a store written by an older build looks like.
-fn insertAtVersion(
-    a: std.mem.Allocator,
-    database: sql.Database,
-    state: history.wire.StateWire,
-    version: usize,
-) !void {
-    const rows = try schema.codec.rowsFor(a, state, .{}, history.limits, &digest_key);
-    var mutations: std.ArrayList(sql.Mutation) = .empty;
-    for (rows) |row| {
-        var columns: std.ArrayList(u8) = .empty;
-        var markers: std.ArrayList(u8) = .empty;
-        var params: std.ArrayList(sql.Value) = .empty;
-        for (row.columns, row.values) |column, value| {
-            const legacy_project_entry = version < 12 and std.mem.eql(u8, column, "project_entry");
-            if (legacy_project_entry and version < 3) continue;
-            var later = false;
-            for (added_columns) |added| {
-                if (std.mem.eql(u8, column, added.column) and added.version > version) later = true;
-            }
-            if (later) continue;
-            if (params.items.len != 0) {
-                try columns.append(a, ',');
-                try markers.append(a, ',');
-            }
-            try columns.appendSlice(a, if (legacy_project_entry) "project_removed" else column);
-            try params.append(a, if (legacy_project_entry) .{ .integer = 1 - value.integer } else value);
-            try markers.appendSlice(a, try std.fmt.allocPrint(a, "?{d}", .{params.items.len}));
-        }
-        try mutations.append(a, .{ .statement = .{
-            .sql = try std.fmt.allocPrint(a, "INSERT INTO {s}({s}) VALUES({s})", .{ row.table, columns.items, markers.items }),
-            .params = params.items,
-        } });
-    }
-    try std.testing.expectEqual(sql.MutationOutcome.committed, database.mutate(mutations.items));
 }
 
 test "v17 tool anchors stay unknown and new process rows round trip" {
@@ -2702,6 +2640,90 @@ test "a Run keeps the turn it continues, why its process went, whether Core had 
 
     // An older build cannot open the store once 0031 is part of it.
     try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..30]));
+}
+
+test "every position recorded before checkpoints counted their messages is dropped once, and the count round trips with its checkpoint" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    var state = try history.fixture(a);
+    try std.testing.expectEqualStrings("checkpoint_message_count", schema.migrations[31].name);
+    // A turn that failed, its retry, and the edit that replaced both.
+    const runs = try a.alloc(history.wire.RunWire, 3);
+    for (runs, 0..) |*run, index| {
+        run.* = state.tasks[0].runs[0];
+        run.id += index;
+        run.generation += index;
+        run.conversation_position = 13;
+        run.superseded_by_run_id = if (index == 2) null else state.tasks[0].runs[0].id + 2;
+        if (index == 0) continue;
+        run.submission = null;
+        run.tools = &.{};
+        run.file_changes = &.{};
+        run.additional_inputs = &.{};
+    }
+    state.tasks[0].next_run_generation += 2;
+    runs[1].conversation_position = 15;
+    runs[1].recovery_source_run_id = runs[0].id;
+    runs[1].input = .{ .kind = "retry", .text = null, .skill_id = null, .catalog_revision = null, .invocation_name = null, .display_name = null, .argument_values = null, .redacted = false };
+    state.tasks[0].runs = runs;
+    state.tasks[0].checkpoint.?.session.last_run_id = runs[2].id;
+    state.tasks[0].compact_boundary = 8;
+    // An edited message was still waiting when the old build closed.
+    try std.testing.expectEqualStrings("waiting", state.tasks[0].input_submissions[0].state);
+    state.tasks[0].input_submissions[0].rewind_to_position = 13;
+    {
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..31]);
+        defer old.destroy() catch unreachable;
+        try insertAtVersion(a, old.capability(), state, 31);
+    }
+    const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer db.destroy() catch unreachable;
+    // Nothing else of the history changed: which turns were replaced and
+    // retried, and the message itself, are as they were.
+    for (runs) |*run| run.conversation_position = null;
+    state.tasks[0].compact_boundary = 0;
+    try expectSame(a, db.capability(), state);
+    {
+        const upgraded = (try history.load(a, db.capability())).tasks[0];
+        try std.testing.expect(upgraded.checkpoint != null);
+        try std.testing.expect(upgraded.checkpoint.?.session.message_count == null);
+        for (upgraded.runs) |run| try std.testing.expect(run.conversation_position == null);
+    }
+
+    var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+    defer repo.deinit();
+    try repo.seed(state, .{});
+    // What is recorded from here on stays, through every later open.
+    state.tasks[0].runs[0].conversation_position = 15;
+    state.tasks[0].compact_boundary = 9;
+    state.tasks[0].checkpoint.?.session.message_count = std.math.maxInt(u64);
+    {
+        var tx = try repo.prepare(state, .{}, @splat(1));
+        defer tx.deinit();
+        try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+    }
+    try expectSame(a, db.capability(), state);
+    const again = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    try expectSame(a, again.capability(), state);
+    try again.destroy();
+
+    // The count belongs to a checkpoint and is a whole number of messages.
+    for ([_][]const u8{
+        "UPDATE tasks SET checkpoint_message_count=14",
+        "UPDATE tasks SET checkpoint_message_count=X'0E'",
+        "UPDATE tasks SET checkpoint_generation=NULL,checkpoint_byte_size=NULL,checkpoint_digest=NULL,checkpoint_logical_session_id=NULL,checkpoint_last_run_id=NULL,checkpoint_last_compact_id=NULL,checkpoint_model=NULL,checkpoint_terminal_kind=NULL,checkpoint_terminal_id=NULL,checkpoint_binding_epoch=NULL,checkpoint_anchor='none'",
+    }) |text| {
+        const mutation: sql.Mutation = .{ .statement = .{ .sql = text } };
+        try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{mutation}));
+    }
+    const gone: sql.Mutation = .{ .statement = .{ .sql = "UPDATE tasks SET checkpoint_message_count=NULL,checkpoint_generation=NULL,checkpoint_byte_size=NULL,checkpoint_digest=NULL,checkpoint_logical_session_id=NULL,checkpoint_last_run_id=NULL,checkpoint_last_compact_id=NULL,checkpoint_model=NULL,checkpoint_terminal_kind=NULL,checkpoint_terminal_id=NULL,checkpoint_binding_epoch=NULL,checkpoint_anchor='none'" } };
+    try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{gone}));
+    const alone: sql.Mutation = .{ .statement = .{ .sql = "UPDATE tasks SET checkpoint_message_count=X'000000000000000E'" } };
+    try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{alone}));
 }
 
 test "environment faults migrate from 0021 unset, round trip with their Run, and read null without one" {

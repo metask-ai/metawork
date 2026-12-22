@@ -74,7 +74,10 @@ pub const PermissionModeUpdate = struct {
 ///
 /// Measured against the real Core: a compaction leaves `message_count`
 /// unchanged and only raises `compact_boundary`, so a position recorded once
-/// stays valid for as long as its message is above the boundary.
+/// stays valid in this Session for as long as its message is above the
+/// boundary. It does not outlive the Session: one restored from a checkpoint
+/// holds what the last compaction kept, behind at most one summary message,
+/// and counts from 1 again with nothing compacted.
 pub const ConversationBounds = struct {
     message_count: u64,
     /// Positions at or below this have been summarized away. The invariant

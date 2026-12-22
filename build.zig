@@ -381,6 +381,20 @@ pub fn build(b: *std.Build) void {
     const model_retry_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-model-retry", .root_module = model_retry_cases }));
     b.step("test-model-retry", "Run canonical Core and Product retry of a failed model request against a local provider").dependOn(&model_retry_tests.step);
     artifacts.tests.step.dependOn(&model_retry_tests.step);
+    const edit_after_restore_options = b.addOptions();
+    edit_after_restore_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the edit after restore provider fixture"));
+    edit_after_restore_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/edit_after_restore_provider.mjs"));
+    const edit_after_restore_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/edit_after_restore_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    edit_after_restore_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    edit_after_restore_cases.addOptions("edit_after_restore_options", edit_after_restore_options);
+    const edit_after_restore_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-edit-after-restore", .root_module = edit_after_restore_cases }));
+    b.step("test-edit-after-restore", "Run canonical Core and Product edit of an earlier message after a compaction and a restore against a local provider").dependOn(&edit_after_restore_tests.step);
+    artifacts.tests.step.dependOn(&edit_after_restore_tests.step);
 
     // The default Agent contract root already runs the media, MCP and ReadOffice cases.
     const image_unit = b.createModule(.{
@@ -689,6 +703,8 @@ pub fn build(b: *std.Build) void {
             b.step("test-product-task-persistence", "Run Product Task history codec and restore tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_runtime)
             b.step("test-product-task-runtime", "Run Product Task runtime kernel tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == test_modules.product_task_agent_session)
+            b.step("test-product-task-agent-session", "Run Product Task Session binding and Conversation numbering tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_policy)
             b.step("test-product-task-policy", "Run Product Task outcome and feedback policy tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_terminal)
@@ -1337,6 +1353,10 @@ pub fn build(b: *std.Build) void {
     });
     history_schema_fixture_module.addImport("metawork_storage_sql", test_modules.metawork_storage_sql);
     history_schema_fixture_module.addImport("product_task_persistence", test_modules.product_task_persistence);
+    history_schema_fixture_module.addImport("product_control_history_schema", test_modules.product_control_history_schema);
+    // An edit after an upgrade starts from a store an older build wrote.
+    edit_after_restore_cases.addImport("history_schema_fixture", history_schema_fixture_module);
+    edit_after_restore_cases.addImport("metawork_storage_sqlite", test_modules.metawork_storage_sqlite);
     const history_schema_tests_module = b.createModule(.{
         .root_source_file = b.path("tests/product/history_schema_test.zig"),
         .target = test_modules.metawork_storage_sqlite.resolved_target,
