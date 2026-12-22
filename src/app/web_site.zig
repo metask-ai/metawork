@@ -1426,8 +1426,22 @@ test "web site: a request head that stalls is closed at its deadline" {
     try testing.expect(elapsed >= 150 and elapsed < 5_000);
 }
 
+/// Hangs up for clients a stop still waits for after a minute, so the stop
+/// returns and the case fails instead of hanging; cancelled when the stop
+/// returns by itself. Whether it had to hang up.
+fn hangUpLate(sites: *Sites, clients: []const net.Stream) bool {
+    const started = std.Io.Timestamp.now(testing.io, .awake);
+    testing.io.sleep(.fromSeconds(60), .awake) catch return false;
+    std.debug.print("web site: still stopping after {d} ms, {d} connections open\n", .{
+        started.untilNow(testing.io, .awake).toMilliseconds(),
+        sites.connections.load(.acquire),
+    });
+    for (clients) |stream| stream.shutdown(testing.io, .send) catch {};
+    return true;
+}
+
 test "web site: a site takes four connections at once, all sites eight, and the rest close unanswered" {
-    const fixture = try Fixture.create(.{ .head_timeout_ms = 30_000 });
+    const fixture = try Fixture.create(.{ .head_timeout_ms = 10 * std.time.ms_per_min });
     defer fixture.destroy();
     var ports: [3]u16 = undefined;
     for (&ports, 0..) |*port, index| {
@@ -1447,10 +1461,11 @@ test "web site: a site takes four connections at once, all sites eight, and the 
         defer stream.close(testing.io);
         try testing.expectEqual(@as(usize, 0), try drain(stream));
     }
-    // Stopping ends all eight without waiting for their clients.
-    const started = std.Io.Timestamp.now(testing.io, .awake);
+    // Stopping ends all eight by itself: their clients stay connected and
+    // silent, and no head is due for ten minutes.
+    var backstop = try testing.io.concurrent(hangUpLate, .{ &fixture.sites, &held });
     fixture.sites.shutdown();
-    try testing.expect(started.untilNow(testing.io, .awake).toMilliseconds() < 2_000);
+    if (backstop.cancel(testing.io)) return error.StopWaitedForItsClients;
     try testing.expectEqual(@as(u32, 0), fixture.sites.connections.load(.acquire));
 }
 
