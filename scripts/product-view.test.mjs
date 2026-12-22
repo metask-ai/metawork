@@ -10,6 +10,7 @@ import {
 import {
   decodeViewScope,
   decodeAppSnapshot,
+  decodeRunProcessPage,
 } from "../frontend/src/contracts/decode-contracts.ts";
 
 const fixture = JSON.parse(
@@ -55,6 +56,82 @@ test("process groups accept every Host tool kind, including ManageMcp in flight"
   }
   process.segments = [{ ...segment, tools: { future_tool: 2 } }];
   assert.throws(() => decodeAppSnapshot(view), /unexpected value for enum/);
+});
+
+test("a connector's calls decode with the names the Host kept for them", () => {
+  const { segment, connectorSegment, connectorTool } = processToolsFixture;
+  const view = structuredClone(fixture);
+  const { process } = view.taskPage.task.runs[0];
+  const decode = (value) => {
+    process.segments = [value];
+    return decodeAppSnapshot(view).taskPage.task.runs[0].process.segments[0];
+  };
+  assert.deepEqual(decode(connectorSegment), connectorSegment);
+  for (const entry of ["firstTool", "running"]) {
+    const { connectorNamespace: ignored, ...without } = connectorSegment[entry];
+    assert.throws(() => decode({ ...connectorSegment, [entry]: without }));
+    assert.throws(() =>
+      decode({
+        ...connectorSegment,
+        [entry]: { ...connectorSegment[entry], connectorNamespace: "" },
+      }),
+    );
+    // Only a connector's tool has one.
+    assert.throws(() =>
+      decode({
+        ...segment,
+        [entry]: { ...segment[entry], connectorNamespace: "demo" },
+      }),
+    );
+  }
+  process.segments = [];
+
+  const page = (entry) =>
+    decodeRunProcessPage(
+      {
+        generation: "1",
+        requestId: "1",
+        state: "ready",
+        securityEpoch: "1",
+        revision: "1",
+        total: "1",
+        entries: [entry],
+        nextAfterOrder: null,
+      },
+      "0",
+    ).entries[0];
+  assert.deepEqual(page(connectorTool), connectorTool);
+  const unnamed = { ...connectorTool, mcpToolName: null };
+  assert.deepEqual(page(unnamed), unnamed);
+  for (const field of ["mcpToolName", "connectorNamespace"]) {
+    const { [field]: ignored, ...without } = connectorTool;
+    assert.throws(() => page(without));
+    assert.throws(() => page({ ...connectorTool, [field]: "" }));
+    assert.throws(() => page({ ...connectorTool, [field]: 1 }));
+  }
+
+  // The names the calls are shown under come with every page.
+  const connectors = [
+    { namespace: "demo", displayName: "MW310QA" },
+    { namespace: "files", displayName: "MW310QA" },
+  ];
+  view.context.mcpConnectors = connectors;
+  const decoded = decodeAppSnapshot(view);
+  assert.equal(decoded.mcp, null);
+  assert.deepEqual(decoded.mcpConnectors, connectors);
+  for (const invalid of [
+    undefined,
+    null,
+    {},
+    [{ namespace: "demo" }],
+    [{ namespace: "demo", displayName: "" }],
+    [{ namespace: "", displayName: "Demo" }],
+    [{ namespace: "demo", displayName: "Demo", id: "server-1" }],
+    [connectors[0], connectors[0]],
+  ]) {
+    view.context.mcpConnectors = invalid;
+    assert.throws(() => decodeAppSnapshot(view), JSON.stringify(invalid));
+  }
 });
 
 test("archived reply time decodes from the Host summary and requires an archived task", () => {

@@ -2660,6 +2660,29 @@ test "real Product judges an MCP tool by the definition its server lists now" {
     });
 }
 
+const batch_tools = "{\"also\":[\"qa__stamp\"],\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true}}";
+
+test "real Product records the server's own name of each MCP call a person allows" {
+    try expectMcpDeclaration(.{ .first = batch_tools, .first_asks = 0, .batch = .{ .asks = 4 } });
+}
+
+test "real Product records the server's own name of each MCP call a person refuses" {
+    try expectMcpDeclaration(.{ .first = batch_tools, .first_asks = 0, .batch = .{ .asks = 4, .answer = .deny_once } });
+}
+
+test "real Product records the server's own name of each MCP call the reviewer allows" {
+    try expectMcpDeclaration(.{ .first = batch_tools, .mode = .auto_review, .first_asks = 0, .batch = .{ .asks = 0, .reviews = 4 } });
+}
+
+test "real Product records the server's own name of each MCP call in full access" {
+    try expectMcpDeclaration(.{ .first = batch_tools, .mode = .full_access, .first_asks = 0, .batch = .{ .asks = 0 } });
+}
+
+test "real Product records the server's own name of each MCP call nobody is asked about" {
+    for ([_]product_control.ApprovalMode{ .manual, .auto_review }) |mode|
+        try expectMcpDeclaration(.{ .first = "{\"also\":[\"qa__stamp\"]}", .mode = mode, .first_asks = 0, .batch = .{ .asks = 0 } });
+}
+
 test "real Product over the execution link runs an MCP tool whose server declared nothing without asking" {
     try expectMcpDeclarationOverLink(.{ .first = "{}", .first_asks = 0, .refresh_first = true });
 }
@@ -2689,6 +2712,49 @@ const McpDeclarationCase = struct {
     /// What it declares after a catalog refresh, when a second Run follows.
     then: ?[]const u8 = null,
     then_asks: usize = 0,
+    /// A Run that makes calls side by side instead, and what its records say.
+    batch: ?McpBatch = null,
+};
+
+/// Calls one Run makes in a single message, and how they are answered.
+const McpBatch = struct {
+    const Call = struct {
+        /// The server's own name of the tool.
+        tool: []const u8,
+        /// Named to the model's CallTool instead of called directly.
+        via_call_tool: bool = false,
+    };
+    calls: []const Call = &.{ .{ .tool = "echo" }, .{ .tool = "qa__stamp" }, .{ .tool = "qa__stamp", .via_call_tool = true }, .{ .tool = "echo", .via_call_tool = true } },
+    /// What a person answers every card with.
+    answer: product_task.PermissionChoice = .allow_once,
+    /// Cards a person is expected to answer.
+    asks: usize,
+    /// Calls the automatic reviewer is expected to allow.
+    reviews: usize = 0,
+};
+
+/// The reviewer's model: it allows every call it is asked about. Anything
+/// else Product asks the model (a title) gets a short text.
+const AllowingReviewer = struct {
+    reviews: std.atomic.Value(usize) = .init(0),
+
+    fn create(context: ?*anyopaque, allocator: std.mem.Allocator, binding: agent.ModelBinding) anyerror!*agent.Completion {
+        return agent.Completion.init(allocator, .{ .context = context, .perform_fn = perform }, binding);
+    }
+
+    fn perform(context: ?*anyopaque, request: agent.CompletionHttpRequest, _: *const agent.CompletionCancellation, output: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
+        const self: *AllowingReviewer = @ptrCast(@alignCast(context.?));
+        const is_review = std.mem.indexOf(u8, request.body, "allow_once") != null;
+        if (is_review) _ = self.reviews.fetchAdd(1, .acq_rel);
+        var writer = std.Io.Writer.fixed(output);
+        std.json.Stringify.value(.{
+            .type = "message",
+            .content = .{.{ .type = "text", .text = if (is_review) "{\"decision\":\"allow_once\",\"reason\":\"Only echoes text.\"}" else "Batch fixture" }},
+            .stop_reason = "end_turn",
+            .usage = .{ .input_tokens = 1, .output_tokens = 1 },
+        }, .{}, &writer) catch return error.ResponseTooLarge;
+        return .{ .status = 200, .body = writer.buffered() };
+    }
 };
 
 /// One Run calls the echo tool and answers every card with allow once;
@@ -2798,6 +2864,7 @@ fn expectMcpDeclaration(case: McpDeclarationCase) !void {
     const approved = &preparation.registry.?.value.servers[0];
     const fingerprint = mcp_configuration.connectionFingerprint(approved.*);
     approved.connection_approval = .{ .fingerprint = try preparation.registry.?.arena.allocator().dupe(u8, &fingerprint) };
+    if (case.batch != null) approved.tools = &.{ "echo", "qa__stamp" };
     var runtime_manifest = (try mcp_configuration.RuntimeManifest.candidate(std.testing.allocator, &preparation)).?;
     var manifest_owned = true;
     defer if (manifest_owned) runtime_manifest.deinit();
@@ -2835,6 +2902,7 @@ fn expectMcpDeclaration(case: McpDeclarationCase) !void {
     defer enablement.deinit();
     const ssh = try std.fmt.allocPrint(std.testing.allocator, "{s}/.ssh", .{home});
     defer std.testing.allocator.free(ssh);
+    var reviewer: AllowingReviewer = .{};
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 }, .{
         .directories = .{ .canonical_user_home = home, .sensitive_places = &.{.{ .id = .ssh, .path = ssh }}, .testing_automatic_workspace_root = &automatic_root },
         .task_persistence = typed_history.capability(),
@@ -2844,6 +2912,7 @@ fn expectMcpDeclaration(case: McpDeclarationCase) !void {
         .schedule_persistence = .{ .enabled = true, .commit_fn = ScheduledTasksLinkHost.commit, .recover_fn = ScheduledTasksLinkHost.commit },
         .schedule_timer = .{ .enabled = true, .now_unix_seconds = ScheduledTasksLinkHost.now, .arm = ScheduledTasksLinkHost.arm, .cancel = ScheduledTasksLinkHost.cancel },
         .system_time_zone = .{ .read_fn = ScheduledTasksLinkHost.zone },
+        .completion_factory = if (case.batch != null) .{ .context = &reviewer, .create_fn = AllowingReviewer.create } else .{},
         .mcp = .{ .preparation = &preparation, .activation = activation, .management = managementConfiguration(&durable_registry, &runtime_manifest) },
     });
     preparation_owned = false;
@@ -2852,6 +2921,7 @@ fn expectMcpDeclaration(case: McpDeclarationCase) !void {
     runtime_owned = false;
     defer shutdownProduct(&control, runtime);
     try exerciseMcpDeclaration(&control, &wakes, case, fixture.provider_endpoint, home, workspace_root, tmp.dir);
+    if (case.batch) |batch| try std.testing.expectEqual(batch.reviews, reviewer.reviews.load(.acquire));
 }
 
 /// Refreshes the catalog and waits for the activation it publishes. The
@@ -2962,7 +3032,7 @@ fn exerciseMcpDeclaration(control: *product_control.Runtime, wakes: *@import("li
     defer for (0..2) |index| std.crypto.secureZero(u8, vault.keys[index][0..vault.lengths[index]]);
     try control.startCustomProviders(home, vault.port());
     defer control.stopCustomProviders();
-    const provider = try configureTaskSwitchProvider(control, provider_endpoint, "source-model", .anthropic_messages);
+    const provider = try configureTaskSwitchProvider(control, provider_endpoint, if (case.batch != null) "batch-model" else "source-model", .anthropic_messages);
     if (case.refresh_first) try refreshMcpCatalogAndWait(control, wakes);
     const workspace = try control.openWorkspace(.{ .workspace_root = workspace_root, .trust = .explicitly_trusted });
     _ = (try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace, .workspace_epoch = try control.workspaceEpoch(workspace) } })).?.available;
@@ -2984,6 +3054,7 @@ fn exerciseMcpDeclaration(control: *product_control.Runtime, wakes: *@import("li
     } else try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), provider, catalog.revision, catalog.selection_revision, .{ .interactive = case.mode });
     try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_with_selection), try control.taskMcpAuthority(task_id));
     try std.testing.expectEqual(case.mode, try control.taskApprovalMode(task_id));
+    if (case.batch) |batch| return exerciseMcpBatch(control, wakes, task_id, batch, dir);
 
     var first: McpDeclarationRun = .{ .to_person = case.first_to_person };
     if (case.unattended) {
@@ -3011,6 +3082,57 @@ fn exerciseMcpDeclaration(control: *product_control.Runtime, wakes: *@import("li
     try std.testing.expectEqual(calls, std.mem.count(u8, trace, "\"method\":\"tools/call\""));
     // The provider saw the Runs only: no review request reached it.
     try std.testing.expect(std.mem.indexOf(u8, trace, "earlier_user_instructions") == null);
+}
+
+/// One Run makes the batch's calls; every record holds the name its own
+/// call's tool has on the server, beside the alias the model called it by.
+fn exerciseMcpBatch(control: *product_control.Runtime, wakes: *@import("lifecycle_fixture").ControlWakes, task_id: u64, batch: McpBatch, dir: std.Io.Dir) !void {
+    var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer text.deinit();
+    try text.writer.writeAll("BATCH:");
+    for (batch.calls, 0..) |call, index|
+        try text.writer.print("{s}{s}{s}", .{ if (index == 0) "" else ",", if (call.via_call_tool) "via=" else "", call.tool });
+    var start = wakes.begin();
+    const run_id = while (true) : (try start.next()) {
+        try control.drainAgentEvents();
+        break control.runTask(task_id, .{ .text = text.written() }) catch |err| switch (err) {
+            error.CatalogLoading => continue,
+            else => return err,
+        };
+    };
+    const task = control.testTask(task_id).?;
+    var asks: usize = 0;
+    var previous: u64 = 0;
+    var wait = wakes.begin();
+    while (true) : (try wait.next()) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        const request_id = task.runtime.pending_ui_request_id;
+        // The reviewer answers a card it holds; a person answers the others.
+        if (batch.reviews == 0 and request_id != 0 and request_id != previous) {
+            try control.respondUi(task_id, run_id, request_id, .{ .permission = batch.answer });
+            previous = request_id;
+            asks += 1;
+        }
+        if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
+    }
+    try std.testing.expectEqual(batch.asks, asks);
+    const record = product_task.testing.state_module.findRun(task.durable.runs, run_id) orelse return error.TestUnexpectedResult;
+    const terminal = product_task.testing.state_module.productTerminalFacts(record) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(.completed, terminal.outcome);
+    const refused = batch.answer == .deny_once;
+    var seen: usize = 0;
+    for (record.tools) |entry| {
+        const tool = entry orelse continue;
+        try std.testing.expect(std.mem.startsWith(u8, tool.name, "mcp__fixture__"));
+        try std.testing.expectEqualStrings(batch.calls[seen].tool, tool.mcp_tool_name orelse return error.TestUnexpectedResult);
+        try std.testing.expectEqual(refused, tool.is_error);
+        seen += 1;
+    }
+    try std.testing.expectEqual(batch.calls.len, seen);
+    const trace = try dir.readFileAlloc(std.testing.io, "declaration-trace.jsonl", std.testing.allocator, .limited(1024 * 1024));
+    defer std.testing.allocator.free(trace);
+    try std.testing.expectEqual(if (refused) 0 else batch.calls.len, std.mem.count(u8, trace, "\"method\":\"tools/call\""));
 }
 
 /// Counts the MCP selection replacements Product asks of every Session it
@@ -5577,7 +5699,7 @@ const TaskSwitchVault = struct {
 };
 
 fn configureTaskSwitchProvider(control: *product_control.Runtime, endpoint: []const u8, name: []const u8, protocol: models_contract.Protocol) !product_control.NewTaskModelSelectionInput {
-    const model = if (std.mem.eql(u8, name, "install-model") or std.mem.eql(u8, name, "membership-model") or std.mem.eql(u8, name, "memory-model")) name else if (std.mem.eql(u8, name, "source-model")) "gpt-4o" else "gpt-4o-mini";
+    const model = if (std.mem.eql(u8, name, "install-model") or std.mem.eql(u8, name, "membership-model") or std.mem.eql(u8, name, "memory-model") or std.mem.eql(u8, name, "batch-model")) name else if (std.mem.eql(u8, name, "source-model")) "gpt-4o" else "gpt-4o-mini";
     const root = endpoint[0 .. endpoint.len - "/v1/messages".len];
     const address = try std.fmt.allocPrint(std.testing.allocator, "{s}{s}", .{ root, switch (protocol) {
         .anthropic_messages => "/v1/messages",

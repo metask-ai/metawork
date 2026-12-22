@@ -180,10 +180,10 @@ Run 的 `toolLog = { count, revision }` 保留工具数与工具版本，二者�
 | `afterOutputCount` | 此前的输出段数。旧工具缺失锚点时归入最后一段说明之后。 |
 | `firstOrder`、`lastOrder` | 组内首尾条目的 Run 活动序号，均为十进制 u64 字符串。 |
 | `tools` | 按首次出现顺序列出各类别的正整数计数。 |
-| `firstTool` | 组内首个工具的 `{ kind, target }`。纯思考组为 null。与 running 共用目标提取、脱敏和 1 KiB 上限。无法提取对象时 target 为 null。 |
+| `firstTool` | 组内首个工具的 `{ kind, target, connectorNamespace }`。纯思考组为 null。与 running 共用目标提取、脱敏和 1 KiB 上限。无法提取对象时 target 为 null。`kind = mcp` 时 target 是连接器给工具起的原名（同 Tool 的 `mcpToolName`），没有记录时为 null，不退回模型使用的别名；`connectorNamespace` 同 Tool 的同名字段，其他类别恒为 null。 |
 | `failed`、`unfinished`、`thinking` | 失败工具数、Run 终态时尚未完成的工具数和思考块数。运行中 unfinished 为 0。 |
 | `thinkingElapsedMs` | 组内思考块时长之和，使用十进制毫秒字符串。无思考时为 `"0"`，任一块缺少时钟数据时为 null。 |
-| `runningCount`、`running` | 与最新 Core 在途列表匹配的活动工具数，以及该列表中属于本组的首个工具 `{ order, kind, target, startedAtMs }`。组内没有活动工具时分别为 0 和 null。并行调用跨组时，最后一个有活动工具的组是当前组。 |
+| `runningCount`、`running` | 与最新 Core 在途列表匹配的活动工具数，以及该列表中属于本组的首个工具 `{ order, kind, target, connectorNamespace, startedAtMs }`。组内没有活动工具时分别为 0 和 null。并行调用跨组时，最后一个有活动工具的组是当前组。 |
 
 工具明细的 edit presentation 可以携带 `lineChanges = { added, removed }`，计数来自完整、可读的工具结果 diff。缺少该证据时省略计数。
 
@@ -196,6 +196,8 @@ taskPage 与 historyPage 中的 Run 另精确发布 `fileReferences = { links, l
 Tool 的 `bash` 必填且 nullable，只由 Host 为精确 `Bash` identifier 投影：`{ command: string | null, description: string | null, result: null | { exitCode: i32, stdout: string, stderr: string, stdoutIncomplete: boolean, stderrIncomplete: boolean } }`。description 依附已解析的 command；运行中的 Tool 或截断的原始 content 不得提供 result，截断的 input 不得提供 command。未知、超出解析预算或不完整的 envelope 保留原始安全证据而不猜测可读字段；解码后的文本仍受 credential 清洗。DTO 不改变 Tool state、Run activity、terminal、fileRefs 或持久化格式。
 
 Tool 另必填 `presentation` 与 `errorDetail`。`presentation` 为 null，或仅由 Host 按精确 built-in identifier 投影的 discriminated union：`read { target, offset, limit }`、`write|edit { target }`、`glob { pattern, scope }`、`grep { pattern, scope, include }`、`bash_output { jobId, result }`、`kill_shell { jobId }`、`web_search { query }`、`web_fetch { url, prompt, result }`、`scheduled_tasks { action, paused, result }`（仅 `ManageScheduledTasks`；`result` 为 Host 的结果原文字符串，Renderer 按工具合同的结果形状解码，失败调用取 AgentCore 错误 envelope 里的原文）、`memory { action, result }`（仅 `ManageMemory`；`action = list | view | save | update | delete`，`result` 同上，是 Host 的结果原文；写入的结果带存储写下的内容，`update` 另带 `previous`，卡片只读结果，不读调用参数）；nullable 数字以 canonical decimal `u64` string 发布。`bash_output.result` 精确包含闭合 status `running | exited | killed`、stdout/stderr 与各自 incomplete 标志；`web_fetch.result` 精确包含 url、nullable bytes 与正文。截断 input 不得携带 presentation，运行中或截断 content 不得携带 result。解析失败保持 presentation null，由安全原始字段兜底，不在 Renderer 猜测。`errorDetail` 为 nullable string，只允许 failed Tool，由 Host 从已知错误 envelope 提取并再次 credential 清洗；无法解释时保持 null。上述字段不进入持久化格式，也不建立第二套 Tool identity 或 executor。
+
+Tool 的 `name` 是模型调用时用的名称；调用连接器的工具时它是 AgentCore 生成的别名，不供显示。Tool 另必填 nullable `mcpToolName` 与 `connectorNamespace`：`mcpToolName` 是连接器给这个工具起的原名，由 Product 按 `tool_call_id` 从该次调用的 `permission_provenance` 取得，随 Run 历史持久化，UTF-8 至多 256 字节，并经 credential 清洗；以前的记录和没有该事件的调用为 null，不从别名猜测。`connectorNamespace` 是别名里的连接器命名空间，由 Host 从 `name` 得出，不持久化；内置与 Host 工具的两项均为 null。显示名由 Renderer 用这两项和 `context.mcpConnectors` 组成，见 [UI 设计规范](ui-design.md#72-agent-对话渲染机制)。
 
 `output`、`activity`、`toolLog`、`process`、`fileReferences`、过程明细页与 `context` 只定义 Renderer 可消费的产品事实和 fail-closed 边界，不规定最终组件、布局、展开策略或更新节奏。当前 Agent 对话的 owner 链、Run exchange 槽位与 active→terminal 呈现收口由 [UI 设计规范](ui-design.md#72-agent-对话渲染机制)定义；wire 字段存在、scripted Provider vertical 或静态 DOM 通过都不能替代真实 Provider cadence 与长任务阅读体验的独立验收。后续纯呈现调整仍可在不改变 revision 1 wire 语义的前提下进行。
 
@@ -675,6 +677,8 @@ MCP 管理使用同一 revision 1 snapshot 与 command 数据面，原地 hard c
 create 的结果为严格 `{ outcome, desiredGeneration, serverId }`；其他 mutation 不增加 serverId。`saved` 必须返回确认创建的稳定 identity 与 generation，`saved_recovery_required` 仅在 canonical target 已知时携带 id；其他结果的 id 为 null。Product 在 preparation 释放前取得 owned identity 回执，Renderer 不比较 snapshot 集合或按名称寻找目标。
 
 公共 `context.execution` 精确为 `{ availability, restartAvailable }`，所有 scope 均交付（#701）：availability 取 `available | held | deferred | paused`，是向执行进程发起请求此刻会遇到的启动策略（多次丢失后的保持、内存不足后的推迟、连续丢失后的暂停），restartAvailable 表示 `metawork.execution.restart` 能让此刻不会启动的请求重新启动，availability 为 `available` 时必为 false。它只描述当前状态；某一轮为什么丢失看该轮 terminal 的 `executionLoss`。Renderer 只在执行进程丢失的当前轮卡片上、availability 为 `paused` 时提供「重新启动」。
+
+公共 `context.mcpConnectors` 精确为 `[{ namespace, displayName }]`，必填，所有 scope 均交付，供任何页面把工具调用的 `connectorNamespace` 换成连接器的显示名。它与 `mcp.servers` 来自同一份 Desired Registry：没有启用 MCP、没有连接器或保存结果未知时为空数组；`namespace` 不重复。显示名不能发布的连接器不进入名单，不退回内部 identity；`namespace` 含已知凭据的也不进入。连接器增加、改名或删除后 `context` block 的版本随之增加，停留在会话页的 Renderer 因此能更新已经显示的历史。名单计入 Snapshot 大小上界。
 
 公共 `context.mcpInstallation` 精确为 `{ operations, notice }`，所有 scope 均交付。operations 的严格 shape 由 typed Bridge schema 拥有：绑定 server/Task/Run、revision 与 desired generation，包含安全显示名、阶段、分类失败、目标（HTTP 的 `targetOrigin` 或 STDIO 的可执行文件 `command`，另一项为 null）、可取消性和缺失凭据槽名称（该服务静态槽里尚无值的请求头或环境变量名），以及仅在失败分类为 `authorization_failed` 时非 null 的 `authorizationFailure`（与 server 同名字段同形）；不投影原始请求、完整敏感 URL、参数、凭据值或 locator。notice 为 null 或 `{ taskId, runId, action: add | remove }`，只绑定来源 Run，表示该 Run 的一次 `ManageMcp` 添加或删除没有被执行。Task 与 MCP 页消费同一操作事实，不解析工具文本。`metawork.mcp.cancelInstallation` 仅允许 `zero://app`，精确 payload `{ serverId, installationRevision }`，使用标准 MCP mutation result；旧 revision 不能取消后来操作。`captureSecret.slot` 可使用 `{ kind: installation_credential, name }`，继续要求 expectedDesiredGeneration、精确 server 和专用 password 输入，Host 验证安装处于等待凭据阶段且该服务的静态槽 `name` 尚无值，写入该槽（请求头去掉首尾空白后接在安装给的前缀后）；输入提交前、revision/generation/目标变化及离页均清除，不重放。旧 proposal、proposalId 与 dismissInstallProposal 不再是活跃 wire；手动 create 不附加提议身份。安装 ready 是完成历史，服务后续停用或目录失效由正常 MCP 管理状态显示，不把历史改写成连接中。
 

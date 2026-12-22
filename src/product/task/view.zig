@@ -1635,18 +1635,28 @@ fn runningTarget(tool: *const ToolProjection, allocator: std.mem.Allocator) ?[]c
         .scheduled_tasks => parse(struct { title: ?[]const u8 = null }, "title", allocator, tool),
         // The note a call names; a list names none.
         .memory => parse(struct { id: ?[]const u8 = null }, "id", allocator, tool),
-        .other, .mcp => tool.name,
-        .generate_image, .generate_video => null,
+        .other => tool.name,
+        // `writeProcessTarget` names a connector's tool.
+        .mcp, .generate_image, .generate_video => null,
     };
 }
 
 fn writeProcessTarget(w: *std.Io.Writer, text: TextProjection, tool: *const ToolProjection, scratch: *JsonScratch) Error!void {
+    // A connector's tool is named by its record, however long its arguments.
+    if (toolKind(tool.name) == .mcp) return writeOptionalProjectedValue(w, text, tool.mcp_tool_name);
     defer scratch.clear();
     const target = runningTarget(tool, scratch.allocator()) orelse return w.writeAll("null") catch error.SnapshotTooLarge;
     if (target.len == 0) return w.writeAll("null") catch error.SnapshotTooLarge;
     var end = @min(target.len, 1024);
     while (end < target.len and target[end] & 0xc0 == 0x80) end -= 1;
     try text.writeJson(w, if (text.containsSensitive(target)) "***" else target[0..end]);
+}
+
+/// The connector a call went to, for the Renderer to name; null for a tool
+/// that is not a connector's.
+fn writeConnectorNamespace(w: *std.Io.Writer, text: TextProjection, tool: *const ToolProjection) Error!void {
+    w.writeAll(",\"connectorNamespace\":") catch return error.SnapshotTooLarge;
+    try writeOptionalProjectedValue(w, text, task_policy.mcpConnectorNamespace(tool.name));
 }
 
 const ProcessSegment = struct {
@@ -1675,6 +1685,7 @@ const ProcessSegment = struct {
         if (self.first_tool) |tool| {
             w.print("{{\"kind\":\"{s}\",\"target\":", .{@tagName(toolKind(tool.name))}) catch return error.SnapshotTooLarge;
             try writeProcessTarget(w, text, tool, scratch);
+            try writeConnectorNamespace(w, text, tool);
             w.writeByte('}') catch return error.SnapshotTooLarge;
         } else w.writeAll("null") catch return error.SnapshotTooLarge;
         w.writeAll(",\"thinkingElapsedMs\":") catch return error.SnapshotTooLarge;
@@ -1683,6 +1694,7 @@ const ProcessSegment = struct {
         if (self.running) |tool| {
             w.print("{{\"order\":\"{d}\",\"kind\":\"{s}\",\"target\":", .{ tool.order, @tagName(toolKind(tool.name)) }) catch return error.SnapshotTooLarge;
             try writeProcessTarget(w, text, tool, scratch);
+            try writeConnectorNamespace(w, text, tool);
             w.writeAll(",\"startedAtMs\":") catch return error.SnapshotTooLarge;
             try writeInputId(w, tool.started_at_ms);
             w.writeByte('}') catch return error.SnapshotTooLarge;
@@ -1850,6 +1862,9 @@ fn writeToolStage(writer: *std.Io.Writer, text_projection: TextProjection, tool:
             if (tool.after_output_count) |n| writer.print("{d}", .{n}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
             writer.writeAll(",\"name\":") catch return error.SnapshotTooLarge;
             try text_projection.writeJson(writer, tool.name);
+            writer.writeAll(",\"mcpToolName\":") catch return error.SnapshotTooLarge;
+            try writeOptionalProjectedValue(writer, text_projection, if (toolKind(tool.name) == .mcp) tool.mcp_tool_name else null);
+            try writeConnectorNamespace(writer, text_projection, tool);
         },
         .bash_input => state.redacted = (try writeBashInput(writer, text_projection, tool)) or state.redacted,
         .bash_result => state.redacted = (try writeBashResult(writer, text_projection, tool)) or state.redacted,
@@ -3003,9 +3018,9 @@ const ExcerptTestText = struct {
     }
 };
 
-test "Product view process tool kinds and an in-flight ManageMcp group match the Renderer fixture" {
+test "Product view process tool kinds and in-flight groups match the Renderer fixture" {
     const allocator = std.testing.allocator;
-    const fixture = try std.json.parseFromSlice(struct { kinds: std.json.Value, segment: std.json.Value }, allocator, @import("task_view_fixture").process_tools, .{});
+    const fixture = try std.json.parseFromSlice(struct { kinds: std.json.Value, segment: std.json.Value, connectorSegment: std.json.Value, connectorTool: std.json.Value }, allocator, @import("task_view_fixture").process_tools, .{});
     defer fixture.deinit();
     var covered = std.EnumSet(ToolKind).initEmpty();
     var cases = fixture.value.kinds.object.iterator();
@@ -3057,6 +3072,27 @@ test "Product view process tool kinds and an in-flight ManageMcp group match the
     const expected = try std.json.Stringify.valueAlloc(allocator, fixture.value.segment, .{});
     defer allocator.free(expected);
     try std.testing.expectEqualStrings(expected, writer.buffered());
+
+    // Two calls of a connector: one recorded before names were kept, and one
+    // whose name comes from its record, not from arguments that were cut.
+    var older = list;
+    older.name = @constCast("mcp__demo__17111551e07e8814cc0ad6e34dcd3b03");
+    var named = add;
+    named.name = @constCast("mcp__demo__a3a93d9e801b144047ef6e3d9778488c");
+    named.mcp_tool_name = @constCast("qa__stamp");
+    named.input = @constCast("{}");
+    named.input_truncated = true;
+    writer = std.Io.Writer.fixed(&storage);
+    _ = try writeProcessSegments(&writer, text.projection(), &run, true, &.{ .{ .tool = &older }, .{ .tool = &named } });
+    const connector_segment = try std.json.Stringify.valueAlloc(allocator, fixture.value.connectorSegment, .{});
+    defer allocator.free(connector_segment);
+    try std.testing.expectEqualStrings(connector_segment, writer.buffered());
+    named.input_truncated = false;
+    writer = std.Io.Writer.fixed(&storage);
+    try writeToolPageEntry(&writer, text.projection(), &named, false);
+    const connector_tool = try std.json.Stringify.valueAlloc(allocator, fixture.value.connectorTool, .{});
+    defer allocator.free(connector_tool);
+    try std.testing.expectEqualStrings(connector_tool, writer.buffered());
 }
 
 test "file links leave out paths holding a known credential, so no two read the same" {

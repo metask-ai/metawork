@@ -7,12 +7,13 @@ import {
   runToolsKey,
 } from "../../frontend/src/features/tasks/run-tools.ts";
 
-/** Changes whenever the listed records change, like the Host's revision. */
+const revisions = new Map();
+/** Grows with each new state of the listed records, like the Host's revision:
+ * the Renderer reads again only for a newer one. */
 function recordsRevision(tools) {
-  let hash = 5381;
-  for (const character of JSON.stringify(tools))
-    hash = (hash * 33 + character.charCodeAt(0)) % 4294967291;
-  return String(hash + 1);
+  const records = JSON.stringify(tools);
+  if (!revisions.has(records)) revisions.set(records, revisions.size + 1);
+  return String(revisions.get(records));
 }
 
 function byOrder(left, right) {
@@ -56,7 +57,9 @@ export function withToolSummary(run) {
     const running = run.terminal ? [] : open;
     const describe = (tool) => ({
       kind: fixtureKind(tool.name),
+      connectorNamespace: tool.connectorNamespace ?? null,
       target:
+        tool.mcpToolName ??
         tool.presentation?.target ??
         tool.presentation?.query ??
         tool.bash?.description ??

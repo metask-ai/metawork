@@ -72,6 +72,8 @@ function generation(order, state, values = {}) {
     bash: null,
     presentation: null,
     errorDetail: null,
+    mcpToolName: null,
+    connectorNamespace: null,
     id: `call-${order}`,
     order: String(order),
     name: "GenerateImage",

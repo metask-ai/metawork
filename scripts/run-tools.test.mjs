@@ -34,6 +34,8 @@ function tool(order, state = "completed", overrides = {}) {
     bash: null,
     presentation: null,
     errorDetail: null,
+    mcpToolName: null,
+    connectorNamespace: null,
     id: `tool-${order}`,
     order: String(order),
     name: "Read",

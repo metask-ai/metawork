@@ -1612,6 +1612,11 @@ pub const Runtime = struct {
         return directory;
     }
 
+    /// The connectors' names every page has (view.zig).
+    pub fn writeConnectors(self: *const Runtime, writer: *std.Io.Writer, text: TextProjection) ViewError!void {
+        return view.writeConnectors(writer, &self.state, text);
+    }
+
     pub fn writeInstallation(self: *const Runtime, writer: *std.Io.Writer, text: TextProjection) ViewError!void {
         writer.writeAll("{\"operations\":[") catch return error.SnapshotTooLarge;
         var count: usize = 0;

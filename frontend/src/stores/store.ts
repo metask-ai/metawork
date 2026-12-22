@@ -43,6 +43,7 @@ export const initialAppState: AppState = {
   snapshot: {
     revision: "0",
     execution: { availability: "available", restartAvailable: false },
+    mcpConnectors: [],
     mcpInstallation: { operations: [], notice: null },
     officeComponent: {
       phase: "verifying",
@@ -289,8 +290,13 @@ export function appReducer(state: AppState, action: AppAction): AppState {
     while (first > 0 && runs.has(page.runManifest[first - 1]!.id)) first--;
     snapshot = {
       ...snapshot,
-      // The context block is decoded again even when its installation cards
-      // haven't changed. Keep their render callback stable on Run-only updates.
+      // The context block is decoded again even when its connector names and
+      // installation cards haven't changed. Keep what history renders from
+      // them stable on Run-only updates.
+      mcpConnectors: reuseSnapshotValue(
+        previous && state.snapshot.mcpConnectors,
+        snapshot.mcpConnectors,
+      ),
       mcpInstallation: reuseSnapshotValue(
         previous && state.snapshot.mcpInstallation,
         snapshot.mcpInstallation,

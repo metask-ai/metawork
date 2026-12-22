@@ -163,6 +163,9 @@ const {
   RunStage,
   RunElapsed,
 } = await vite.ssrLoadModule("/src/features/tasks/RunProcess.tsx");
+const { useConnectorNames } = await vite.ssrLoadModule(
+  "/src/components/connector-tool-name.ts",
+);
 const { deriveRunPresentation } = await vite.ssrLoadModule(
   "/src/features/tasks/run-presentation.ts",
 );
@@ -256,6 +259,7 @@ function runProcessProps(value) {
   return {
     segment: shaped.process.segments[0],
     presentation: deriveRunPresentation(shaped),
+    connectorNames: new Map(),
     toolSource: {
       taskId: "1",
       runId: value.id,
@@ -311,6 +315,8 @@ function technicalTool(overrides = {}) {
     bash: null,
     presentation: null,
     errorDetail: null,
+    mcpToolName: null,
+    connectorNamespace: null,
     input: "",
     progress: "",
     content: "",
@@ -343,7 +349,9 @@ test("Bash detail shows semantic evidence without duplicate protocol data or cop
       },
     },
   });
-  const view = render(localizedView(createElement(ToolDetailView, { tool })));
+  const view = render(
+    localizedView(createElement(ToolDetailView, { tool, name: tool.name })),
+  );
   assert.ok(screen.getByText("pwd"));
   assert.ok(screen.getByText("Command completed · exit code 0"));
   assert.ok(screen.getByText("partial warning"));
@@ -368,7 +376,9 @@ test("partially parsed Bash detail discloses only unparsed evidence", () => {
       result: null,
     },
   });
-  const view = render(localizedView(createElement(ToolDetailView, { tool })));
+  const view = render(
+    localizedView(createElement(ToolDetailView, { tool, name: tool.name })),
+  );
   assert.ok(screen.getByText("pwd"));
   assert.ok(screen.getByText("Some Bash data could not be interpreted."));
   assert.equal(view.container.querySelector("details").open, false);
@@ -390,7 +400,9 @@ test("unparsed Bash detail presents safe original evidence directly", () => {
     content: "raw envelope",
     bash: { command: null, description: null, result: null },
   });
-  const view = render(localizedView(createElement(ToolDetailView, { tool })));
+  const view = render(
+    localizedView(createElement(ToolDetailView, { tool, name: tool.name })),
+  );
   assert.ok(screen.getByText(/^This Bash call could not be interpreted\./));
   assert.ok(screen.getByText('{"command":"pwd"}'));
   assert.ok(screen.getByText("raw envelope"));
@@ -403,7 +415,9 @@ test("generic Tool detail uses selectable evidence without copy actions", () => 
     input: '{"file_path":"README.md"}',
     content: "raw result",
   });
-  const view = render(localizedView(createElement(ToolDetailView, { tool })));
+  const view = render(
+    localizedView(createElement(ToolDetailView, { tool, name: tool.name })),
+  );
   assert.equal(view.container.querySelectorAll("button").length, 0);
   assert.equal(
     view.container.querySelectorAll(".tool-evidence-surface").length,
@@ -424,7 +438,9 @@ test("terminal Bash detail reports an unparsed empty result", () => {
       result: null,
     },
   });
-  const view = render(localizedView(createElement(ToolDetailView, { tool })));
+  const view = render(
+    localizedView(createElement(ToolDetailView, { tool, name: tool.name })),
+  );
   assert.ok(screen.getByText("Some Bash data could not be interpreted."));
   assert.equal(view.container.querySelector("details"), null);
 });
@@ -446,10 +462,15 @@ test("Bash detail updates when readable projection becomes unavailable", () => {
       },
     },
   });
-  const view = render(localizedView(createElement(ToolDetailView, { tool })));
+  const view = render(
+    localizedView(createElement(ToolDetailView, { tool, name: tool.name })),
+  );
   view.rerender(
     localizedView(
-      createElement(ToolDetailView, { tool: { ...tool, bash: null } }),
+      createElement(ToolDetailView, {
+        tool: { ...tool, bash: null },
+        name: tool.name,
+      }),
     ),
   );
   assert.equal(view.container.querySelector("details"), null);
@@ -753,7 +774,9 @@ test("built-in Tool details present semantic evidence instead of input envelopes
   ];
 
   for (const { tool, visible, hidden } of cases) {
-    const view = render(localizedView(createElement(ToolDetailView, { tool })));
+    const view = render(
+      localizedView(createElement(ToolDetailView, { tool, name: tool.name })),
+    );
     for (const text of visible)
       assert.equal(view.container.textContent.includes(text), true);
     for (const text of hidden)
@@ -6063,8 +6086,7 @@ test("an environment-breaker Run names the connector or folder and opens Connect
         {
           synchronized: true,
           onOpenConnectors: () => opened.push(true),
-          connectorName: (namespace) =>
-            known && namespace === "metateam" ? "MetaTeam" : null,
+          connectorNames: new Map(known ? [["metateam", "MetaTeam"]] : []),
         },
       ),
     );
@@ -7000,7 +7022,13 @@ test("tool activity describes open calls without inferring execution from Tool r
       "Managing scheduled tasks",
       "正在管理定时任务",
     ],
-    ["1", ["mcp__demo__fetch_web"], "Calling", "正在调用"],
+    // No record of its connector or tool: nothing to name but what it is.
+    [
+      "1",
+      ["mcp__demo__fetch_web"],
+      "Calling Connector tool",
+      "正在调用 连接器工具",
+    ],
     ["1", [], "Processing 1 tool call", "正在处理 1 项工具调用"],
     ["1", ["Read", "Bash"], "Reading", "正在读取"],
     ["2", ["Read", "Bash"], "Reading", "正在读取"],
@@ -7096,6 +7124,316 @@ test("an expanded group distinguishes MCP management from calling a server tool"
     ),
     ["已管理 MCP 服务", "已调用"],
   );
+});
+
+/** A call of a connector's tool, as its record is kept. */
+const connectorAlias = "mcp__mw310qa__a3a93d9e801b144047ef6e3d9778488c";
+function connectorCall(overrides = {}) {
+  return technicalTool({
+    name: connectorAlias,
+    mcpToolName: "qa_stamp",
+    connectorNamespace: "mw310qa",
+    ...overrides,
+  });
+}
+const mw310qa = new Map([["mw310qa", "MW310QA"]]);
+
+test("a connector's call is shown under the names known of it, never under its alias", () => {
+  // The four cases of what is still known when the row is drawn.
+  const cases = [
+    [mw310qa, "qa_stamp", ["MW310QA · qa_stamp", "MW310QA · qa_stamp"]],
+    [new Map(), "qa_stamp", ["qa_stamp", "qa_stamp"]],
+    [mw310qa, null, ["MW310QA", "MW310QA"]],
+    [new Map(), null, ["连接器工具", "Connector tool"]],
+    // The server's own name is shown as it is written.
+    [mw310qa, "qa__stamp", ["MW310QA · qa__stamp", "MW310QA · qa__stamp"]],
+  ];
+  for (const [connectorNames, mcpToolName, names] of cases)
+    for (const [index, locale] of ["zh-CN", "en-US"].entries())
+      for (const state of ["running", "completed", "failed"]) {
+        const live = state === "running";
+        const value = run({
+          phase: "running",
+          activity: live
+            ? { kind: "executing_tools", inFlight: "1" }
+            : { kind: "waiting_model" },
+          terminal: null,
+          tools: [
+            connectorCall({
+              mcpToolName,
+              state,
+              isError: state === "failed",
+              input: '{"a":1}',
+              content: live ? "" : "done",
+            }),
+          ],
+        });
+        const view = render(
+          localizedView(
+            createElement(RunProcess, {
+              ...runProcessProps(value),
+              connectorNames,
+              expanded: true,
+              expandedToolIds: new Set(["tool-1"]),
+              onExpandedChange() {},
+            }),
+            locale,
+          ),
+        );
+        const name = names[index];
+        const text = (selector) =>
+          view.container.querySelector(selector)?.textContent;
+        const html = view.container.innerHTML;
+        assert.equal(html.includes("mcp__"), false, html);
+        assert.equal(html.includes("a3a93d9e"), false, html);
+        assert.ok(text(".run-process-tool").includes(name), html);
+        // A single call's group is titled by it, open or not.
+        if (state === "completed")
+          assert.equal(
+            text(".run-process-group strong"),
+            translate(locale, "process.mcp.completed") + " " + name,
+          );
+        if (live)
+          assert.equal(
+            text(".run-stage .run-process-heading strong"),
+            translate(locale, "process.mcp.running") + " " + name,
+          );
+        // The row's button and its details are named alike.
+        assert.equal(
+          view.container
+            .querySelector("button.run-process-tool")
+            .getAttribute("aria-label"),
+          translate(locale, "run.process.toggle_tool", { name }),
+        );
+        assert.ok(
+          [...view.container.querySelectorAll("[aria-label]")].some(
+            (element) =>
+              !element.matches("button") &&
+              element.getAttribute("aria-label").includes(name),
+          ),
+          html,
+        );
+        view.unmount();
+      }
+});
+
+test("a refused connector call names itself in its reason and leaves other text alone", () => {
+  const other = "mcp__files__0123456789abcdef0123456789abcdef";
+  // A replacement pattern in a name is only text.
+  for (const displayName of ["MW310QA", "$&$1"])
+    for (const [errorDetail, content] of [
+      [`User denied the call to ${connectorAlias} after ${other}`, ""],
+      // The result itself is the reason, for a server's own failure.
+      [null, `[ERROR] ${connectorAlias} refused, ${connectorAlias}: ${other}`],
+    ])
+      for (const expanded of [false, true]) {
+        const value = run({
+          tools: [
+            connectorCall({
+              state: "failed",
+              isError: true,
+              input: `{"note":"${other}"}`,
+              errorDetail,
+              content,
+            }),
+          ],
+        });
+        const view = render(
+          localizedView(
+            createElement(RunProcess, {
+              ...runProcessProps(value),
+              connectorNames: new Map([["mw310qa", displayName]]),
+              expanded: true,
+              expandedToolIds: new Set(expanded ? ["tool-1"] : []),
+              onExpandedChange() {},
+            }),
+          ),
+        );
+        const name = `${displayName} · qa_stamp`;
+        const reason = (errorDetail ?? content).replaceAll(
+          connectorAlias,
+          () => name,
+        );
+        const row = view.container.querySelector("button.run-process-tool");
+        assert.ok(row.textContent.includes(name));
+        if (expanded)
+          assert.ok(
+            view.container
+              .querySelector(".run-process-tool-detail")
+              .textContent.includes(reason),
+          );
+        else
+          assert.equal(
+            row.querySelector(".run-process-tool-failure").title,
+            reason,
+          );
+        // Not in a title or any other attribute either.
+        assert.equal(view.container.innerHTML.includes(connectorAlias), false);
+        // What the call sent and what other tools it names are data.
+        assert.ok(view.container.innerHTML.includes(other));
+        view.unmount();
+      }
+});
+
+test("a connector added, renamed or removed renames the calls already on screen, and nothing else rerenders them", async () => {
+  const counts = new Map();
+  const renderRunSupplement = ({ runId }) => {
+    counts.set(runId, (counts.get(runId) ?? 0) + 1);
+    return null;
+  };
+  const refused = (id) =>
+    connectorCall({
+      id,
+      state: "failed",
+      isError: true,
+      input: '{"stamp":1}',
+      errorDetail: `User denied ${connectorAlias}`,
+    });
+  // The first two Runs come from an earlier page, the others from the
+  // Task's. An ended Run keeps the rows of what failed, a working one opens
+  // any.
+  const history = [
+    run({ id: "1", tools: [refused("earlier")] }),
+    run({ id: "2", tools: [connectorCall({ content: "done" })] }),
+  ];
+  const page = task({
+    currentRunId: "5",
+    currentRunPhase: "running",
+    runs: [
+      run({ id: "3", tools: [refused("latest")] }),
+      environmentBreakerRun(
+        "4",
+        {
+          kind: "connector",
+          connectorNamespace: "mw310qa",
+          tool: connectorAlias,
+          code: "instance_unavailable",
+        },
+        "review_connector",
+      ),
+      run({
+        id: "5",
+        phase: "running",
+        activity: { kind: "executing_tools", inFlight: "1" },
+        terminal: null,
+        tools: [
+          connectorCall({ id: "live", state: "running", input: '{"stamp":2}' }),
+        ],
+      }),
+    ],
+  });
+  const loadRunTools = runToolsLoaderFor([...history, ...page.runs]);
+  let state = initialAppState;
+  const accept = (version, mcpConnectors) => {
+    const fresh = structuredClone(page);
+    state = appReducer(state, {
+      type: "snapshot.accepted",
+      receivedAt: version,
+      snapshot: {
+        ...initialAppState.snapshot,
+        revision: String(version),
+        // Decoded anew from every snapshot, as the client does.
+        mcpConnectors: structuredClone(mcpConnectors),
+        taskPage: {
+          task: withToolSummaries(fresh),
+          runManifest: [...history, ...fresh.runs].map(({ id }) => ({
+            id,
+            contentVersion: "1",
+          })),
+        },
+        historyPage:
+          version === 1 ? { runs: history.map(withToolSummary) } : null,
+      },
+    });
+    return state.snapshot;
+  };
+  function Conversation({ snapshot }) {
+    return createElement(TaskContent, {
+      revision: snapshot.revision,
+      task: snapshot.tasks[0],
+      snapshotReceivedAt: 1,
+      synchronized: true,
+      connectorNames: useConnectorNames(snapshot.mcpConnectors),
+      loadRunTools,
+      renderRunSupplement,
+      onOpenConnectors() {},
+      onContinueRun() {},
+      onReviewFileChanges() {},
+      onPreviewFile() {},
+      onRespond() {},
+      renderPendingUi() {},
+    });
+  }
+  const locale = {
+    locale: "en-US",
+    setLocale() {},
+    t: (id, values) => translate("en-US", id, values),
+  };
+  const element = (version, mcpConnectors) =>
+    createElement(
+      I18nContext.Provider,
+      { value: locale },
+      createElement(Conversation, { snapshot: accept(version, mcpConnectors) }),
+    );
+  const named = (displayName) => [{ namespace: "mw310qa", displayName }];
+  const view = render(element(1, named("MW310QA")));
+  const exchange = (id) =>
+    view.container.querySelector(`[data-run-id="${id}"]`);
+  // Open every fold down to the details of a call.
+  for (const id of ["1", "2", "3", "5"]) {
+    fireEvent.click(
+      exchange(id).querySelector('.run-process-header[aria-expanded="false"]'),
+    );
+    if (id === "2") continue;
+    await waitFor(() =>
+      assert.equal(
+        exchange(id).querySelector("button.run-process-tool") !== null,
+        true,
+        id,
+      ),
+    );
+    fireEvent.click(exchange(id).querySelector("button.run-process-tool"));
+  }
+  const expectNames = (name, fault) => {
+    assert.ok(
+      exchange("2").textContent.includes(`Called ${name}`),
+      exchange("2").textContent,
+    );
+    for (const id of ["1", "3", "5"]) {
+      const row = exchange(id).querySelector("button.run-process-tool");
+      assert.ok(row.textContent.includes(name), row.textContent);
+      const label = translate("en-US", "run.process.toggle_tool", { name });
+      assert.equal(row.getAttribute("aria-label"), label);
+      const detail = document.getElementById(row.getAttribute("aria-controls"));
+      assert.ok(detail.getAttribute("aria-label").includes(name));
+    }
+    for (const id of ["1", "3"])
+      assert.ok(exchange(id).textContent.includes(`User denied ${name}`));
+    assert.ok(exchange("5").textContent.includes(`Calling ${name}`));
+    assert.ok(
+      exchange("4").textContent.includes(
+        translate("en-US", "run.environment_fault.connector", { name: fault }),
+      ),
+    );
+    assert.equal(view.container.innerHTML.includes(connectorAlias), false);
+  };
+  expectNames("MW310QA · qa_stamp", "MW310QA");
+
+  // A snapshot that changes no name reaches no row.
+  counts.clear();
+  view.rerender(element(2, named("MW310QA")));
+  assert.deepEqual(Object.fromEntries(counts), {});
+
+  view.rerender(element(3, named("Stamps")));
+  expectNames("Stamps · qa_stamp", "Stamps");
+  assert.equal(view.container.textContent.includes("MW310QA"), false);
+
+  view.rerender(element(4, []));
+  expectNames("qa_stamp", "mw310qa");
+  assert.equal(view.container.textContent.includes("Stamps"), false);
+
+  view.rerender(element(5, named("Back")));
+  expectNames("Back · qa_stamp", "Back");
 });
 
 test("Work process does not duplicate Tool file references", () => {
@@ -9566,7 +9904,9 @@ test("inline Tool detail follows live props without unsafe markup", () => {
     contentTruncated: true,
   });
   const view = render(
-    localizedView(createElement(ToolDetailView, { tool: value })),
+    localizedView(
+      createElement(ToolDetailView, { tool: value, name: value.name }),
+    ),
   );
   assert.equal(document.querySelector("script"), null);
   assert.ok(screen.getByText("<script>input</script>"));
@@ -9580,6 +9920,7 @@ test("inline Tool detail follows live props without unsafe markup", () => {
           content: "result two",
           state: "running",
         },
+        name: value.name,
       }),
     ),
   );
@@ -16147,7 +16488,11 @@ for (const afterOutputCount of [undefined, 1]) {
           afterOutputCount: 1,
           thinking: 0,
           tools: { bash: 1 },
-          firstTool: { kind: "bash", target: "Run the approval order fixture" },
+          firstTool: {
+            kind: "bash",
+            target: "Run the approval order fixture",
+            connectorNamespace: null,
+          },
         },
       ],
       { output: { ...run().output, commentary: [commentary], response } },
@@ -16232,7 +16577,11 @@ test("a completed image turn shows elapsed time and keeps both tool groups in on
         afterOutputCount: 1,
         thinking: 0,
         tools: { generate_image: 3 },
-        firstTool: { kind: "generate_image", target: null },
+        firstTool: {
+          kind: "generate_image",
+          target: null,
+          connectorNamespace: null,
+        },
       },
       {
         ...thoughtGroup,
@@ -16241,7 +16590,11 @@ test("a completed image turn shows elapsed time and keeps both tool groups in on
         afterOutputCount: 2,
         thinking: 0,
         tools: { read: 2 },
-        firstTool: { kind: "read", target: "west-lake.png" },
+        firstTool: {
+          kind: "read",
+          target: "west-lake.png",
+          connectorNamespace: null,
+        },
       },
     ],
     {
@@ -16331,7 +16684,11 @@ test("tool failure details omit thinking text and duration from the process page
       lastOrder: "2",
       tools: { read: 1 },
       failed: 1,
-      firstTool: { kind: "read", target: "release.md" },
+      firstTool: {
+        kind: "read",
+        target: "release.md",
+        connectorNamespace: null,
+      },
       thinkingElapsedMs: "5000",
     },
   ]);
@@ -16382,7 +16739,7 @@ test("a tool started after final remains visible after the answer without an ear
     lastOrder: "2",
     thinking: 0,
     tools: { read: 1 },
-    firstTool: { kind: "read", target: "late.md" },
+    firstTool: { kind: "read", target: "late.md", connectorNamespace: null },
   };
   const r = runWithProcess([thoughtGroup, late]);
   const view = render(taskContentElement(task({ runs: [r] })));
@@ -16399,13 +16756,14 @@ test("running groups keep their summaries while the last active tool is the curr
     firstOrder: String(n),
     lastOrder: String(n + 19),
     tools: { read: 20 },
-    firstTool: { kind: "read", target: "first" },
+    firstTool: { kind: "read", target: "first", connectorNamespace: null },
     thinking: 0,
     runningCount: 1,
     running: {
       order: String(n),
       kind: "read",
       target: "active-" + n,
+      connectorNamespace: null,
       startedAtMs: null,
     },
   }));
@@ -16475,12 +16833,17 @@ test("a long tool run after commentary keeps its group and action line, then fol
     lastOrder: "2",
     thinking: 0,
     tools: { read: 1, bash: 1 },
-    firstTool: { kind: "read", target: "package.json" },
+    firstTool: {
+      kind: "read",
+      target: "package.json",
+      connectorNamespace: null,
+    },
     runningCount: 1,
     running: {
       order: "2",
       kind: "bash",
       target: "npm test",
+      connectorNamespace: null,
       startedAtMs: null,
     },
   };
@@ -16586,7 +16949,7 @@ test("stopped, interrupted and failed runs summarize unfinished tool groups", ()
       firstOrder: "2",
       lastOrder: "2",
       tools: { edit: 1 },
-      firstTool: { kind: "edit", target: "file" },
+      firstTool: { kind: "edit", target: "file", connectorNamespace: null },
       thinking: 0,
       unfinished: 1,
     };

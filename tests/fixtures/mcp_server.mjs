@@ -453,6 +453,55 @@ function startHttp() {
             );
             return;
           }
+          // Batches: the latest user text says BATCH:<call>,<call>…, and the
+          // Run makes those calls side by side in one message, then answers
+          // with text. A call is the server's tool name, `via=<name>` for the
+          // same call through CallTool; the model names both by alias.
+          if (payload.model === "batch-model") {
+            const messages = payload.messages ?? [];
+            const parts = Array.isArray(messages.at(-1)?.content)
+              ? messages.at(-1).content
+              : [];
+            const batch = parts.some((part) => part.type === "tool_result")
+              ? null
+              : /BATCH:(\S+)/.exec(
+                  parts
+                    .filter((part) => part.type === "text")
+                    .map((part) => part.text ?? "")
+                    .join("\n"),
+                )?.[1];
+            const alias = (name) => {
+              const offered = payload.tools?.find(
+                (tool) =>
+                  tool.name.startsWith("mcp__") &&
+                  tool.description?.includes(toolDescription(name)),
+              );
+              if (!offered)
+                throw new Error(`the provider was not offered ${name}`);
+              return offered.name;
+            };
+            providerCalls += 1;
+            const call = providerCalls;
+            response.writeHead(200, { "content-type": "text/event-stream" });
+            response.end(
+              batch
+                ? providerToolsSse(
+                    `batch-message-${call}`,
+                    batch.split(",").map((entry, index) => {
+                      const via = entry.startsWith("via=");
+                      const name = alias(via ? entry.slice(4) : entry);
+                      const input = { text: `batch-${index}` };
+                      return {
+                        id: `batch-call-${call}-${index}`,
+                        name: via ? "CallTool" : name,
+                        input: via ? { name, arguments: input } : input,
+                      };
+                    }),
+                  )
+                : providerTextSse(`batch-message-${call}`, "batch-done"),
+            );
+            return;
+          }
           // Selection replacement cases name the exact model-facing tool to
           // call, which may no longer be offered, and record what was.
           if (payload.model === "membership-model") {
@@ -962,6 +1011,10 @@ function respondAfterLostToolResponse(payload, response, call) {
 }
 
 function providerToolSse(messageId, toolId, name, input) {
+  return providerToolsSse(messageId, [{ id: toolId, name, input }]);
+}
+
+function providerToolsSse(messageId, calls) {
   return providerSse([
     {
       type: "message_start",
@@ -972,17 +1025,22 @@ function providerToolSse(messageId, toolId, name, input) {
         usage: { input_tokens: 1, output_tokens: 1 },
       },
     },
-    {
-      type: "content_block_start",
-      index: 0,
-      content_block: { type: "tool_use", id: toolId, name, input: {} },
-    },
-    {
-      type: "content_block_delta",
-      index: 0,
-      delta: { type: "input_json_delta", partial_json: JSON.stringify(input) },
-    },
-    { type: "content_block_stop", index: 0 },
+    ...calls.flatMap(({ id, name, input }, index) => [
+      {
+        type: "content_block_start",
+        index,
+        content_block: { type: "tool_use", id, name, input: {} },
+      },
+      {
+        type: "content_block_delta",
+        index,
+        delta: {
+          type: "input_json_delta",
+          partial_json: JSON.stringify(input),
+        },
+      },
+      { type: "content_block_stop", index },
+    ]),
     {
       type: "message_delta",
       delta: { stop_reason: "tool_use" },
@@ -1137,8 +1195,7 @@ async function handle(message, send) {
           tools: [
             {
               name: "echo",
-              description:
-                declared.description ?? "Return one bounded text value",
+              description: declared.description ?? toolDescription("echo"),
               ...(declared.annotations === undefined
                 ? {}
                 : { annotations: declared.annotations }),
@@ -1159,6 +1216,20 @@ async function handle(message, send) {
                 additionalProperties: false,
               },
             },
+            // The tool file's `also` names more tools that echo.
+            ...(declared.also ?? []).map((name) => ({
+              name,
+              description: toolDescription(name),
+              ...(declared.annotations === undefined
+                ? {}
+                : { annotations: declared.annotations }),
+              inputSchema: {
+                type: "object",
+                properties: { text: { type: "string", maxLength: 256 } },
+                required: ["text"],
+                additionalProperties: false,
+              },
+            })),
             ...(options.refreshGate &&
             existsSync(`${options.refreshGate}.extra`)
               ? [
@@ -1204,8 +1275,11 @@ async function handle(message, send) {
         );
         return;
       }
+      const also = options.toolFile
+        ? JSON.parse(readFileSync(options.toolFile, "utf8")).also
+        : undefined;
       if (
-        message.params?.name !== "echo" ||
+        !["echo", ...(also ?? [])].includes(message.params?.name) ||
         typeof message.params?.arguments?.text !== "string" ||
         Buffer.byteLength(message.params.arguments.text, "utf8") > 256
       ) {
@@ -1230,6 +1304,10 @@ async function handle(message, send) {
     default:
       respondError(send, message.id, -32601, "method not found");
   }
+}
+
+function toolDescription(name) {
+  return name === "echo" ? "Return one bounded text value" : `Echo as ${name}`;
 }
 
 function result(value) {
