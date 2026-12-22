@@ -64,6 +64,8 @@
 //!     identity, as a process stuck in its startup does.
 //!   * `--stop-reading` -- agree on identity, then never read the link
 //!     again and never leave: a wedged child whose pipe fills up.
+//!   * `--report-hang` -- if the process still runs after the times
+//!     `HangReport` names, say where its threads are, on stderr.
 //!   * `--exercise-mcp` -- before applying an MCP configuration, drive each
 //!     member's transport the way AgentCore drives a connector: open, an
 //!     exchange whose answer is echoed back, one carrying a secret, one its
@@ -82,6 +84,7 @@ const fault = @import("app_fault");
 const agent_link = @import("metawork_agent_link");
 const lifecycle_fixture = @import("lifecycle_fixture");
 const starvation = @import("starvation");
+const HangReport = @import("hang_report").HangReport;
 
 const agent = lifecycle_fixture.lifecycle;
 
@@ -107,6 +110,7 @@ pub const spawn_grandchild_flag = "--spawn-grandchild=";
 pub const linger_flag = "--linger";
 pub const hang_before_hello_flag = "--hang-before-hello=";
 pub const stop_reading_flag = "--stop-reading";
+pub const report_hang_flag = "--report-hang";
 /// Once a Session has opened, every allocation the execution half's server
 /// makes fails, as on a machine that has run out of commit: the next one,
 /// registering that Session, ends the process for want of memory.
@@ -147,6 +151,7 @@ const Flags = struct {
     linger: bool = false,
     hang_before_hello_ms: u64 = 0,
     stop_reading: bool = false,
+    report_hang: bool = false,
     refuse_memory_after_open: bool = false,
     session_id_floor: u64 = 0,
 };
@@ -189,6 +194,7 @@ fn readFlags(init: std.process.Init) Flags {
         if (std.mem.eql(u8, argument, crash_in_run_flag)) flags.crash_in_run = true;
         if (std.mem.eql(u8, argument, linger_flag)) flags.linger = true;
         if (std.mem.eql(u8, argument, stop_reading_flag)) flags.stop_reading = true;
+        if (std.mem.eql(u8, argument, report_hang_flag)) flags.report_hang = true;
         if (std.mem.eql(u8, argument, refuse_memory_after_open_flag)) flags.refuse_memory_after_open = true;
         if (std.mem.startsWith(u8, argument, spawn_grandchild_flag))
             flags.grandchild_pid_path = init.gpa.dupe(u8, argument[spawn_grandchild_flag.len..]) catch null;
@@ -677,6 +683,9 @@ pub fn main(init: std.process.Init) !void {
         std.Io.sleep(init.io, .fromSeconds(60), .awake) catch {};
         std.process.exit(0);
     }
+    // Never stopped: whatever main does from here on ends the process.
+    var hang_report: HangReport = .{ .io = init.io, .name = "the execution process" };
+    if (flags.report_hang) try hang_report.start();
     if (flags.hang_before_hello_ms != 0)
         std.Io.sleep(init.io, .fromMilliseconds(@intCast(flags.hang_before_hello_ms)), .awake) catch {};
     const version = init.environ_map.get("METAWORK_EXEC_LINK_VERSION") orelse "fixture-0";

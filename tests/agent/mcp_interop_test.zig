@@ -12,6 +12,7 @@ const product_skill = @import("metawork_product_skill");
 const models_ports = @import("product_models_ports");
 const mcp_configuration = @import("metawork_product_mcp").contract;
 const mcp_types = @import("metawork_product_mcp");
+const HangReport = @import("hang_report").HangReport;
 
 /// A Session belongs to a Task, and these tests do not model one. The values
 /// are therefore fixed and nonzero: zero is invalid by construction on the
@@ -7034,12 +7035,17 @@ const plain_http_path_key = "page-issued-path-key";
 /// A non-local plain HTTP installation page. Host never fetches the source URL.
 const plain_http_source_url = "http://192.0.2.10:10210/mcp";
 fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
+    var report: HangReport = .{ .io = std.testing.io, .name = @tagName(mode) };
+    try report.start();
+    defer report.stop();
     var http_engine: @import("metawork_http_transport").Engine = undefined;
     http_engine.init(std.testing.allocator, std.testing.io);
     defer http_engine.deinit();
+    defer report.step("close the HTTP engine");
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    defer report.step("remove the temporary directory");
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
     defer a.free(root);
     const trace = try std.fmt.allocPrint(a, "{s}/installation.jsonl", .{root});
@@ -7052,8 +7058,10 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
     const refresh_gate = try std.fmt.allocPrint(a, "{s}/refresh", .{root});
     defer a.free(refresh_gate);
     const plain_http_page = mode == .plain_http_key_path or mode == .plain_http_page_request;
+    report.step("start the MCP and model server");
     var fixture = try HttpFixture.startForInstallation("2026-07-28", "json", trace, 60_000, "text", if (mode == .catalog_refresh) refresh_gate else "", 0, if (mode == .manual_header or mode == .pasted_header) "mcp-static-fixture-secret" else "", "", if (plain_http_page) plain_http_path_key else "", request_file, empty_catalog_file);
     defer fixture.deinit();
+    defer report.step("stop the MCP and model server");
     // The installation is authorized by the tool call's permission decision,
     // so any wording of the user's request installs without a Host prompt.
     const request_text = if (mode == .plain_http_page_request) try std.fmt.allocPrint(a, "按这个页面把 MetaTeam 装上：{s}", .{plain_http_source_url}) else try a.dupe(u8, "Add the fixture MCP server.");
@@ -7094,6 +7102,7 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
     const bytes = try a.alloc(u8, mcp_configuration.max_store_bytes);
     defer a.free(bytes);
     var durable: DurableRegistry = .{ .storage = bytes };
+    report.step("start the Runtime and Product Control");
     const runtime = try agent.Runtime.init(std.testing.io, a, .{ .max_sessions = 4 });
     var runtime_owned = true;
     defer if (runtime_owned) {
@@ -7118,6 +7127,7 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
     preparation_owned = false;
     manifest_owned = false;
     defer shutdownProduct(&control, runtime);
+    defer report.step("shut Product Control and the Runtime down");
     var model_vault: TaskSwitchVault = .{};
     defer for (&model_vault.keys) |*key| std.crypto.secureZero(u8, key);
     try control.startCustomProviders(root, model_vault.port());
@@ -7135,13 +7145,16 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
     };
     const source_task = try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), install_model, initial_catalog.revision, initial_catalog.selection_revision, .{ .interactive = .full_access });
     try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_without_selection), try control.taskMcpAuthority(source_task));
+    report.step("run the installing Task");
     _ = try executeTaskSwitchRun(&control, source_task, .{ .text = request_text }, .allow_once);
     var authorizations: mcp_platform.HttpAuthorizations = .{ .allocator = a };
     defer authorizations.deinit();
     var host: InstallationTestHost = .{ .refuse = mode == .oauth_cancel };
     var coordinator = management_coordinator.Coordinator.init(a, std.testing.io, control.mcpManagementPort(), runtime.runtimePort(), &credentials, &authorizations, .{ .context = &host, .confirmation_available = true, .capture_available = true, .oauth_available = true, .request_dialog_fn = InstallationTestHost.request, .open_url_fn = InstallationTestHost.open, .now_unix_ms_fn = InstallationTestHost.now, .notify_fn = InstallationTestHost.notify }, .{ .http_engine = &http_engine, .catalog_budget = budget, .executable_search_path = std.fs.path.dirname(options.node_path), .windows_system_root = options.windows_system_root });
     defer coordinator.deinit();
+    defer report.step("close the installation coordinator");
     coordinator.transport_override = .{ .context = &host, .fetch_fn = InstallationTestHost.fetch };
+    report.step("wait for the installation");
     var retried = false;
     var manual_submitted = false;
     var retry_id: ?[mcp_configuration.created_identity_bytes]u8 = null;
@@ -7180,7 +7193,9 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
                     const corrected = try std.json.Stringify.valueAlloc(a, .{ .action = "add", .name = "Automatic HTTP", .url = fixture.endpoint }, .{});
                     defer a.free(corrected);
                     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install-request.json", .data = corrected });
+                    report.step("run the installing Task again");
                     _ = try executeTaskSwitchRun(&control, source_task, .{ .text = "Add it again." }, .allow_once);
+                    report.step("wait for the installation again");
                     InstallationTestHost.notify(&host); // A new user Run is an external main-loop event.
                     retried = true;
                     continue;
@@ -7220,9 +7235,11 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
     const call_model = try configureTaskSwitchProvider(&control, fixture.provider_endpoint, "call-model", .anthropic_messages);
     const next_task = try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), call_model, null, null, .{ .interactive = .manual });
     try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_with_selection), try control.taskMcpAuthority(next_task));
+    report.step("run a Task that calls the tool");
     // Used right after it was installed: no card.
     try std.testing.expectEqual(@as(usize, 0), try executeTaskSwitchRun(&control, next_task, .{ .text = "Call the selected echo tool." }, .allow_once));
     if (mode == .catalog_refresh) {
+        report.step("add a server during a refresh");
         if (host.takeWake()) _ = coordinator.drain();
         const installed = control.mcp.?.state.management.?.desiredRegistry().?.servers[0];
         const installed_id = installed.id[0..mcp_configuration.created_identity_bytes].*;
@@ -7263,6 +7280,7 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
             try std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake);
         } else return error.PendingInstallationDidNotResume;
     }
+    report.step("disable the server");
     const calls = try tmp.dir.readFileAlloc(std.testing.io, "installation.jsonl", a, .limited(4 * 1024 * 1024));
     defer a.free(calls);
     try std.testing.expect(std.mem.indexOf(u8, calls, "tools/call") != null);
@@ -7660,11 +7678,16 @@ test "ManageScheduledTasks across the execution link: cards, the page's entries,
 fn expectManageMcpOverLink(until: ManageMcpLinkStep) !void {
     const fixture_support = @import("lifecycle_fixture");
     const a = std.testing.allocator;
+    var report: HangReport = .{ .io = std.testing.io, .name = @tagName(until) };
+    try report.start();
+    defer report.stop();
     var http_engine: @import("metawork_http_transport").Engine = undefined;
     http_engine.init(a, std.testing.io);
     defer http_engine.deinit();
+    defer report.step("close the HTTP engine");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    defer report.step("remove the temporary directory");
     const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
     defer a.free(home);
     try tmp.dir.createDirPath(std.testing.io, "workspace");
@@ -7676,8 +7699,10 @@ fn expectManageMcpOverLink(until: ManageMcpLinkStep) !void {
     defer a.free(request_file);
     const empty_catalog_file = try std.fmt.allocPrint(a, "{s}/catalog.empty", .{home});
     defer a.free(empty_catalog_file);
+    report.step("start the MCP and model server");
     var fixture = try HttpFixture.startForInstallation("2026-07-28", "json", trace, 60_000, "text", "", 0, "", "", plain_http_path_key, request_file, empty_catalog_file);
     defer fixture.deinit();
+    defer report.step("stop the MCP and model server");
     const key_path_endpoint = try std.fmt.allocPrint(a, "{s}/k/{s}", .{ fixture.endpoint, plain_http_path_key });
     defer a.free(key_path_endpoint);
     const name = "Linked HTTP";
@@ -7704,7 +7729,8 @@ fn expectManageMcpOverLink(until: ManageMcpLinkStep) !void {
 
     var wakes: fixture_support.ControlWakes = .{};
     var execution: @import("app_execution_client").Owner = undefined;
-    const child = [_][]const u8{ options.execution_fixture, "--with-runtime", "--canonical-core" };
+    const child = [_][]const u8{ options.execution_fixture, "--with-runtime", "--canonical-core", "--report-hang" };
+    report.step("start the execution process");
     try execution.init(std.testing.io, a, .{
         .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
         .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
@@ -7713,6 +7739,7 @@ fn expectManageMcpOverLink(until: ManageMcpLinkStep) !void {
         .wake = .{ .context = &wakes, .notify_fn = fixture_support.ControlWakes.eventReady },
     });
     defer execution.deinit();
+    defer report.step("stop the execution process");
     const port = execution.runtimePort();
     const budget = try mcp_platform.CatalogBudget.init(a, std.testing.io, port);
     defer budget.release();
@@ -7727,6 +7754,7 @@ fn expectManageMcpOverLink(until: ManageMcpLinkStep) !void {
     defer typed_history.deinit();
     var enablement = try product_skill.enablement.FileStore.init(std.testing.io, home);
     defer enablement.deinit();
+    report.step("start Product Control");
     var control = try product_control.Runtime.init(a, std.testing.io, port, .{ .worker_count = 1, .queue_capacity = 4 }, .{
         .directories = .{ .canonical_user_home = home },
         .task_persistence = typed_history.capability(),
@@ -7742,6 +7770,7 @@ fn expectManageMcpOverLink(until: ManageMcpLinkStep) !void {
         control.syncLifecycle();
         control.deinit();
     }
+    defer report.step("shut Product Control down");
     var model_vault: TaskSwitchVault = .{};
     defer for (&model_vault.keys) |*key| std.crypto.secureZero(u8, key);
     try control.startCustomProviders(home, model_vault.port());
@@ -7761,14 +7790,17 @@ fn expectManageMcpOverLink(until: ManageMcpLinkStep) !void {
     var host: ManageMcpLinkHost = .{ .wakes = &wakes };
     var coordinator = management_coordinator.Coordinator.init(a, std.testing.io, control.mcpManagementPort(), port, &credentials, &authorizations, .{ .context = &host, .confirmation_available = true, .capture_available = true, .oauth_available = true, .request_dialog_fn = ManageMcpLinkHost.request, .open_url_fn = ManageMcpLinkHost.open, .now_unix_ms_fn = ManageMcpLinkHost.now, .notify_fn = ManageMcpLinkHost.notify }, .{ .http_engine = &http_engine, .catalog_budget = budget, .executable_search_path = std.fs.path.dirname(options.node_path), .windows_system_root = options.windows_system_root });
     defer coordinator.deinit();
+    defer report.step("close the installation coordinator");
     const snapshot_memory = try a.alloc(u8, 512 * 1024);
     defer a.free(snapshot_memory);
 
     // add: the Host tool's card is answered once; the window installs the
     // server over the link.
+    report.step("run the adding Task");
     var added: McpDeclarationRun = .{};
     try added.run(&control, &wakes, task_id, "Add the linked server.");
     try std.testing.expectEqual(@as(usize, 1), added.asks);
+    report.step("wait for the installation");
     var ready_wait = wakes.begin();
     const server_id = while (true) : (try ready_wait.next()) {
         try control.drainAgentEvents();
@@ -7798,6 +7830,7 @@ fn expectManageMcpOverLink(until: ManageMcpLinkStep) !void {
         try expectProjectedWithout(a, projected.value, &.{ "mcpInstallation", "mcp" }, plain_http_path_key);
     }
     // A new Task, over the link too, calls the added server's tool.
+    report.step("run a Task that calls the tool");
     const call_model = try configureTaskSwitchProvider(&control, fixture.provider_endpoint, "call-model", .anthropic_messages);
     const caller = try control.createTaskInWorkspace(workspace, try control.workspaceEpoch(workspace), call_model, null, null, .{ .interactive = .full_access });
     try std.testing.expectEqual(@as(?product_control.TaskMcpAuthority, .ready_with_selection), try control.taskMcpAuthority(caller));
@@ -7813,6 +7846,7 @@ fn expectManageMcpOverLink(until: ManageMcpLinkStep) !void {
     const list = try std.json.Stringify.valueAlloc(a, .{ .action = "list" }, .{});
     defer a.free(list);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install-request.json", .data = list });
+    report.step("run the listing Task");
     var listed: McpDeclarationRun = .{};
     try listed.run(&control, &wakes, task_id, "List the servers.");
     try std.testing.expectEqual(@as(usize, 0), listed.asks);
@@ -7845,10 +7879,12 @@ fn expectManageMcpOverLink(until: ManageMcpLinkStep) !void {
     defer a.free(remove);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "install-request.json", .data = remove });
     try std.testing.expect(credential_vault.values.count() != 0);
+    report.step("run the removing Task");
     var removed: McpDeclarationRun = .{};
     try removed.run(&control, &wakes, task_id, "Remove the linked server.");
     try std.testing.expectEqual(@as(usize, 1), removed.asks);
     try std.testing.expectEqual(false, removed.remembers.?);
+    report.step("wait for the removal");
     var removed_wait = wakes.begin();
     while (true) : (try removed_wait.next()) {
         try control.drainAgentEvents();
