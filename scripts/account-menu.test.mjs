@@ -967,6 +967,62 @@ test("a protected macOS install asks before downloading and says what a restart 
   );
 });
 
+test("a release the last restart could not install says so where the ready text was", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  for (const [locale, marker, title, body, buttons] of [
+    [
+      "en-US",
+      "Restart to update to v9.0.0",
+      "v9.0.0 wasn't installed",
+      "Another program may be using MetaWork's files. Close it, then restart to update.",
+      ["Later", "Restart to update"],
+    ],
+    [
+      "zh-CN",
+      "重启以更新到 v9.0.0",
+      "v9.0.0 没有装上",
+      "可能有别的程序正在使用 MetaWork 的文件。请关闭它们，再重启更新。",
+      ["稍后", "重启以更新"],
+    ],
+  ]) {
+    const updates = updatesWith(
+      release("ready", `install failed ${productVersion} 9.0.0\n`),
+    );
+    const rendered = renderIdentity({ updates }, account, locale);
+    // About, from the marker the ready release already had.
+    await user.click(screen.getByRole("button", { name: marker }));
+    const about = await screen.findByRole("dialog", { name: "MetaWork" });
+    assert.ok(about.textContent.includes(title), locale);
+    assert.ok(about.textContent.includes(body), locale);
+    await user.click(within(about).getByRole("button", { name: buttons[1] }));
+    assert.deepEqual(updates.acted, ["restart"]);
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      assert.equal(screen.queryAllByRole("dialog").length, 0),
+    );
+    // The check dialog.
+    await user.click(
+      screen.getByRole("button", {
+        name: translate(locale, "app.account_and_application_menu"),
+      }),
+    );
+    await user.click(
+      await screen.findByRole("menuitem", {
+        name: new RegExp(translate(locale, "updates.check"), "u"),
+      }),
+    );
+    const check = await screen.findByRole("dialog", { name: title });
+    assert.ok(check.textContent.includes(body), locale);
+    assert.deepEqual(
+      within(check)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+      buttons,
+    );
+    rendered.unmount();
+  }
+});
+
 test("a restart while tasks are running asks first", async () => {
   const user = userEvent.setup({ document: dom.window.document });
   act(() =>

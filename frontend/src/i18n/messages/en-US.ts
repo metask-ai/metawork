@@ -537,6 +537,9 @@ export const enUS = {
     "To install it, restart and enter this Mac's administrator password.",
   "updates.ready_protected_detail":
     "If you don't install it now, it has to be downloaded again the next time you open MetaWork.",
+  "updates.install_failed": "v{version} wasn't installed",
+  "updates.install_failed_detail":
+    "Another program may be using MetaWork's files. Close it, then restart to update.",
   "updates.restart_to_install": "Restart to update",
   "updates.restart_and_install": "Restart and install",
   "updates.authorizing": "Waiting for administrator approval…",

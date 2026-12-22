@@ -131,8 +131,15 @@ test("a status record decodes into what the page shows, and nothing the SDK does
       error: null,
       authorization: "pending",
       lastUpdated: { from: "0.3.9", to: "0.4.0" },
+      installFailed: null,
     },
   );
+  const blocked = decodeUpdateStatus(
+    release("ready", "install failed 0.4.0 0.4.1\n"),
+  );
+  assert.deepEqual(blocked.installFailed, { from: "0.4.0", to: "0.4.1" });
+  assert.equal(blocked.state, "ready");
+  assert.equal(blocked.lastUpdated, null);
   assert.equal(
     decodeUpdateStatus("state unsupported\ninstalled 0.4.0\nreason read_only\n")
       .reason,
@@ -153,6 +160,13 @@ test("a status record decodes into what the page shows, and nothing the SDK does
     "state downloading\ninstalled 0.4.0\nversion 0.4.1\npercent 101\n",
     "state idle\ninstalled 0.4.0\nauthorization granted\n",
     "state idle\ninstalled 0.4.0\nlast updated 0.3.9\n",
+    release("ready", "install failed 0.4.1\n"),
+    release("ready", "install failed 0.4.0 v0.4.1\n"),
+    release("ready", "install failed 0.4.0 0.4.1 0.4.2\n"),
+    release("ready", "install blocked 0.4.0 0.4.1\n"),
+    release("ready", "install failed 0.4.0 0.4.1\n".repeat(2)),
+    // The SDK reports one result of the switch, never both.
+    release("ready", "last updated 0.3.9 0.4.0\ninstall failed 0.4.0 0.4.1\n"),
     "state idle\ninstalled v0.4.0\n",
     `state idle\ninstalled 0.4.0\n${"x".repeat(1024)}\n`,
   ])
@@ -237,6 +251,43 @@ test("each state has its own title, text and buttons, and only some states show 
     buttons: ["updates.later", "updates.restart_to_install"],
   });
   assert.equal(view(release("ready"), "macos").body.id, "updates.ready_macos");
+  // A restart the launcher could not switch in: the same release and buttons,
+  // with what went wrong in place of the ready text.
+  const blocked = "install failed 0.4.0 0.4.1\n";
+  assert.deepEqual(shows(release("ready", blocked)), {
+    title: "updates.install_failed",
+    body: "updates.install_failed_detail",
+    installed: null,
+    detail: null,
+    buttons: ["updates.later", "updates.restart_to_install"],
+  });
+  assert.deepEqual(view(release("ready", blocked)).title.values, {
+    version: "0.4.1",
+  });
+  assert.equal(
+    view(release("ready", blocked)).action.action,
+    view(release("ready")).action.action,
+  );
+  // Another release is ready now: the failure was not its own.
+  assert.deepEqual(
+    shows(record("ready", `version 0.4.2\nsize 9\n${blocked}`)),
+    shows(release("ready")),
+  );
+  // Only a ready release says so; the marker stays the ready one.
+  for (const [state, extra] of [
+    ["available", ""],
+    ["downloading", "percent 37\n"],
+    ["error", "error disk\n"],
+  ])
+    assert.deepEqual(
+      view(release(state, extra + blocked)),
+      view(release(state, extra)),
+      state,
+    );
+  assert.equal(
+    updateMarker(decodeUpdateStatus(release("ready", blocked))),
+    "ready",
+  );
   assert.deepEqual(shows(release("ready", "authorization required\n")), {
     title: "updates.ready",
     body: "updates.ready_protected",
