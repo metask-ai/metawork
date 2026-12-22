@@ -11343,6 +11343,55 @@ test "a stopped turn is continued once, with an ordinary message, whatever repea
     try std.testing.expectEqual(task_state.SendInputReason.continue_unavailable, refused.reason.?);
 }
 
+const ProjectedRun = struct {
+    forgotten: bool,
+    offered: bool,
+    /// What the Renderer keeps a page it already holds by.
+    version: u64,
+
+    fn read(scenario: *ReviewScenario, run_id: u64) !ProjectedRun {
+        const storage = try std.testing.allocator.alloc(u8, 512 * 1024);
+        defer std.testing.allocator.free(storage);
+        const json = try scenario.control.writeViewFixture(storage, .{ .task_id = scenario.task_id });
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+        defer parsed.deinit();
+        const page = parsed.value.object.get("taskPage").?.object;
+        const manifest = page.get("runManifest").?.array.items;
+        for (page.get("task").?.object.get("runs").?.array.items, manifest) |run, entry| {
+            const id = run.object.get("id").?.string;
+            try std.testing.expectEqualStrings(id, entry.object.get("id").?.string);
+            if (try std.fmt.parseInt(u64, id, 10) != run_id) continue;
+            return .{
+                .forgotten = run.object.get("forgotten").?.bool,
+                .offered = run.object.get("recovery").? != .null,
+                .version = try std.fmt.parseInt(u64, entry.object.get("contentVersion").?.string, 10),
+            };
+        }
+        return error.TestExpectedRun;
+    }
+};
+
+test "a lost turn left behind by another message is said to be forgotten, and its page is read again" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try ReviewScenario.initPermission(checkpoints.configuration(), 2, .terminal_poisoned, true, .manual, "\"activeOperation\":null", .{ .input = "Summarize the release notes" });
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const lost = task.durable.runs[0].?.id;
+    _ = try settleRecoverySource(scenario, lost);
+    const before = try ProjectedRun.read(scenario, lost);
+    try std.testing.expect(!before.forgotten and before.offered);
+    try std.testing.expectEqual(before, try ProjectedRun.read(scenario, lost));
+    try std.testing.expectEqual(.accepted, (try scenario.control.sendInput("another", scenario.task_id, .{ .text = "Something else" })).outcome);
+    try settleInputScenario(scenario);
+    try std.testing.expectEqualStrings("Something else", task.durable.runs[1].?.input.text.value);
+    const after = try ProjectedRun.read(scenario, lost);
+    try std.testing.expect(after.forgotten and !after.offered);
+    try std.testing.expect(after.version > before.version);
+    try std.testing.expectEqual(after, try ProjectedRun.read(scenario, lost));
+}
+
 test "a turn the Conversation lost is continued with MetaWork's account of it" {
     var checkpoints: RecoveryStore = undefined;
     try checkpoints.init();
@@ -11367,6 +11416,9 @@ test "a turn the Conversation lost is continued with MetaWork's account of it" {
         return error.TestExpectedRecoveryRun;
     };
     try std.testing.expectEqualStrings("Continue", continued.input.text.value);
+    // Taken up: neither turn is one the model has lost.
+    for ([_]u64{ lost, continued.id }) |id|
+        try std.testing.expect(!(try ProjectedRun.read(scenario, id)).forgotten);
     fake_core.lock();
     defer fake_core.unlock();
     const block = fake_core.recovery_block orelse return error.TestExpectedRecoveryBlock;

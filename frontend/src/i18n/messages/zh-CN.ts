@@ -1165,8 +1165,6 @@ export const zhCN: Record<MessageId, string> = {
   "task.starter.workspace.prompt":
     "帮我检查当前工作区最近的变更内容，定位潜在风险并给出精简的修改建议。",
   "task.created_empty_body": "这个任务已经准备好，输入第一条指令即可开始。",
-  "task.conversation_history_excluded":
-    "部分历史记录未包含在恢复后的对话上下文中。后续消息仍可继续。",
   "task.no_tasks": "从新建任务开始；需要目录时，发送前再选择。",
   "task.archived_hidden": "已归档任务当前隐藏。",
   "task.history_retained": "{count} 个任务无法在当前版本打开，已原样保留。",
@@ -1425,8 +1423,6 @@ export const zhCN: Record<MessageId, string> = {
   "run.terminal.partial_stopped": "工作已停止，回复未完整生成",
   "run.terminal.partial_interrupted": "工作意外中断，回复未完整生成",
   "run.terminal.partial_failed": "工作失败，回复未完整生成",
-  "run.conversation_history_excluded":
-    "本轮消息仍保留在任务记录中，但未包含在恢复后的模型上下文中。后续消息仍可继续。",
   "process.kinds": "{n} 类操作",
   "process.failed": "{n} 项失败",
   "process.unfinished": "{n} 项未完成",
@@ -1567,11 +1563,13 @@ export const zhCN: Record<MessageId, string> = {
   "run.stopped_tools_may_have_run":
     "停止时，同一批里还没开始的工具仍可能已经执行。继续前请先看看上面的工具和文件变更。",
   "run.recovery_blocker.insertion_unknown":
-    "不确定这一轮里补充的消息是否已被模型采纳，无法自动继续。请核对后重新发送你的要求。",
+    "不确定模型有没有收到你中途补充的消息，无法自动继续。请重新发送你的要求。",
   "run.recovery_blocker.request_unavailable":
-    "这一轮的要求无法原样转述（有内容被隐藏），无法自动继续。",
+    "这一轮有隐藏的内容，无法自动继续。请重新发送你的要求。",
   "run.recovery_blocker.record_unavailable":
-    "这一轮的记录太长或含有无法发送的内容，无法自动继续。",
+    "这一轮的内容太长或无法发送，无法自动继续。请重新发送你的要求。",
+  "run.lost_turn.continue": "点「继续」接着做，会带上你的要求和已有进度。",
+  "run.lost_turn.forgotten": "模型不记得这一轮的内容，需要时请重新说明。",
   "input.resend": "重新发送",
   "input.delete": "删除",
   "queue.edit_kept_stopped":

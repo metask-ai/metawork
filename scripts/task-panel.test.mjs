@@ -215,6 +215,7 @@ function run(overrides = {}) {
     conversationCoverage: "included",
     editAdmitted: false,
     recovery: null,
+    forgotten: false,
     phase: "completed",
     execution: {
       generation: "7",
@@ -3600,13 +3601,14 @@ test("a failed reply reads its partial answer, then the failure, then its status
   assert.ok(answer.querySelector(".message-info-bar") === null);
 });
 
-test("a reply left out of the restored context reads that note above its status bar", () => {
+test("a reply the model no longer remembers reads that note above its status bar", () => {
   const value = task({
     runs: [
       run({
         phase: "failed",
         terminal: terminal("failed", "provider_failure"),
         conversationCoverage: "excluded",
+        forgotten: true,
         output: { ...run().output, response: "", responseKind: null },
       }),
     ],
@@ -6389,20 +6391,204 @@ test("a lost turn names why its execution process went, and offers Restart only 
       assert.equal(restarted.length, 1);
       view.unmount();
     }
-  // A Session released without a lost process keeps its plain cause.
+  // A Session that closed without a lost process says only that the turn did
+  // not finish.
   const released = render(
     taskContentElement(task({ runs: [lostRun(null)] }), "1", {
       execution: { availability: "paused", restartAvailable: true },
       onRestartExecution() {},
     }),
   );
-  assert.ok(
-    released.container
-      .querySelector(".run-terminal-feedback")
-      .textContent.includes(translate("en-US", "cause.session_close")),
+  assert.equal(
+    released.container.querySelector(".run-terminal-feedback .ai-activity")
+      .textContent,
+    translate("en-US", "run.terminal.interrupted"),
   );
   assert.ok(screen.queryByRole("button", { name: "Restart" }) === null);
   released.unmount();
+});
+
+test("an interrupted turn gives one reason line, and never adds that its record is incomplete", () => {
+  const reasonLine = (locale, ended) => {
+    const view = render(
+      taskContentElement(task({ runs: [ended] }), "1", {}, locale),
+    );
+    const line = view.container.querySelector(
+      ".run-terminal-feedback .ai-activity",
+    ).textContent;
+    view.unmount();
+    return line;
+  };
+  const partial = {
+    ...run().output,
+    response: "The partial answer",
+    responseKind: "partial",
+  };
+  for (const [locale, plain, unfinished] of [
+    ["zh-CN", "工作意外中断", "工作意外中断，回复未完整生成"],
+    [
+      "en-US",
+      translate("en-US", "run.terminal.interrupted"),
+      translate("en-US", "run.terminal.partial_interrupted"),
+    ],
+  ])
+    for (const recordingIncomplete of [false, true]) {
+      const interrupted = {
+        ...terminal("interrupted", "session_close"),
+        recordingIncomplete,
+      };
+      assert.equal(
+        reasonLine(locale, lostRun(null, { terminal: interrupted })),
+        plain,
+      );
+      assert.equal(
+        reasonLine(
+          locale,
+          lostRun(null, { terminal: interrupted, output: partial }),
+        ),
+        unfinished,
+      );
+      assert.equal(
+        reasonLine(
+          locale,
+          lostRun(null, {
+            terminal: { ...interrupted, cause: "app_shutdown" },
+          }),
+        ),
+        translate(locale, "cause.app_shutdown"),
+      );
+      for (const loss of ["resource_exhaustion", "unexpected"])
+        assert.equal(
+          reasonLine(
+            locale,
+            lostRun(loss, {
+              terminal: { ...interrupted, executionLoss: loss },
+            }),
+          ),
+          translate(locale, `run.execution_loss.${loss}`),
+        );
+      // Any other outcome still says so.
+      assert.equal(
+        reasonLine(
+          locale,
+          run({
+            phase: "failed",
+            output: partial,
+            terminal: {
+              ...terminal("failed", "agent_failure"),
+              recordingIncomplete,
+            },
+          }),
+        ).includes(translate(locale, "run.recording_incomplete")),
+        recordingIncomplete,
+      );
+    }
+});
+
+const continueNote = {
+  "zh-CN": "点「继续」接着做，会带上你的要求和已有进度。",
+  "en-US":
+    "Choose Continue to pick this up with your request and the progress so far.",
+};
+const forgottenNote = {
+  "zh-CN": "模型不记得这一轮的内容，需要时请重新说明。",
+  "en-US":
+    "The model does not remember this turn. If it still matters, describe it again.",
+};
+
+/** The text of every note under the Runs, in reading order. */
+function runNotes(view) {
+  return [...view.container.querySelectorAll(".projection-notice")].map(
+    (note) => note.textContent,
+  );
+}
+
+test("a lost turn says at most one thing: how to continue it, or that the model has lost it", () => {
+  const lost = (overrides) =>
+    lostRun("unexpected", { conversationCoverage: "excluded", ...overrides });
+  const offered = lost({ recovery: { action: "continue", blocker: null } });
+  const continued = { onContinueRun() {} };
+  for (const locale of ["en-US", "zh-CN"]) {
+    const view = render(
+      taskContentElement(task({ runs: [offered] }), "1", continued, locale),
+    );
+    const shows = (value, notes, props = continued) => {
+      view.rerender(taskContentElement(value, "1", props, locale));
+      assert.deepEqual(runNotes(view), notes);
+    };
+    shows(task({ runs: [offered] }), [continueNote[locale]]);
+    // Pressed: the button goes while the click is on its way, and nothing
+    // else is said in its place, nor once the continuation runs or ends.
+    shows(task({ runs: [offered] }), [], {
+      ...continued,
+      synchronized: false,
+    });
+    shows(task({ runs: [lost()] }), []);
+    shows(task({ runs: [lost(), run({ id: "10" })] }), []);
+    // The continuation was interrupted in turn: only it says how to go on.
+    const again = { ...offered, id: "10" };
+    shows(task({ runs: [lost(), again] }), [continueNote[locale]]);
+    // Another message instead: the Host says which turn the model has lost.
+    shows(
+      task({
+        runs: [
+          lost(),
+          { ...lost({ forgotten: true }), id: "10" },
+          run({ id: "11" }),
+        ],
+      }),
+      [forgottenNote[locale]],
+    );
+    // Completed without being saved, or a turn no Continue is given for.
+    shows(
+      task({
+        runs: [
+          run({
+            phase: "completed",
+            terminal: terminal("completed"),
+            conversationCoverage: "excluded",
+            forgotten: true,
+          }),
+        ],
+      }),
+      [forgottenNote[locale]],
+    );
+    // A turn the Conversation holds explains nothing beside its Continue.
+    shows(
+      task({
+        runs: [
+          lostRun(null, { recovery: { action: "continue", blocker: null } }),
+        ],
+      }),
+      [],
+    );
+    view.unmount();
+  }
+});
+
+test("a compaction that did not take effect puts no notice over the conversation", () => {
+  const value = task({
+    compacts: [
+      {
+        operationId: "11",
+        afterRunId: "9",
+        conversationCoverage: "excluded",
+        phase: "completed",
+        cause: null,
+        beforeContextTokens: "900",
+        afterContextTokens: "300",
+        usage: {
+          input: "0",
+          output: "0",
+          cacheRead: "0",
+          cacheCreation: "0",
+        },
+      },
+    ],
+  });
+  const view = render(taskContentElement(value));
+  assert.deepEqual(runNotes(view), []);
+  view.unmount();
 });
 
 test("Continue on a lost turn sends the message the user sees, in the interface language", () => {
@@ -6430,7 +6616,15 @@ test("Continue on a lost turn sends the message the user sees, in the interface 
   }
 });
 
-test("a lost turn that cannot be continued says why, on the current turn only", () => {
+const blockerNotes = {
+  insertion_unknown:
+    "不确定模型有没有收到你中途补充的消息，无法自动继续。请重新发送你的要求。",
+  request_unavailable: "这一轮有隐藏的内容，无法自动继续。请重新发送你的要求。",
+  record_unavailable:
+    "这一轮的内容太长或无法发送，无法自动继续。请重新发送你的要求。",
+};
+
+test("a lost turn that cannot be continued says only why, on the current turn only", () => {
   for (const locale of ["en-US", "zh-CN"])
     for (const blocker of [
       "insertion_unknown",
@@ -6438,9 +6632,11 @@ test("a lost turn that cannot be continued says why, on the current turn only", 
       "record_unavailable",
     ]) {
       const lost = lostRun("unexpected", {
+        conversationCoverage: "excluded",
         recovery: { action: null, blocker },
       });
       const note = translate(locale, `run.recovery_blocker.${blocker}`);
+      if (locale === "zh-CN") assert.equal(note, blockerNotes[blocker]);
       const view = render(
         taskContentElement(
           task({ runs: [lost] }),
@@ -6449,7 +6645,7 @@ test("a lost turn that cannot be continued says why, on the current turn only", 
           locale,
         ),
       );
-      assert.ok(screen.getByText(note));
+      assert.deepEqual(runNotes(view), [note]);
       assert.ok(
         screen.queryByRole("button", {
           name: translate(locale, "run.continue"),

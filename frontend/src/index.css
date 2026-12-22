@@ -7397,10 +7397,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   font-size: var(--text-micro);
 }
 
-.conversation-coverage-notice {
-  margin: 0 0 20px;
-}
-
 /* A step that did not run reads its review below its headline. */
 .projection-notice.permission-step {
   flex-direction: column;

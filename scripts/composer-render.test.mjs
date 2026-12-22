@@ -249,6 +249,7 @@ function renderCompletedSurface(
     inputSubmissions = [],
     uiHistory = [],
     conversationCoverage = "included",
+    forgotten = false,
     outputs = [],
     outputsEnabled = false,
     loadAttachmentThumbnail,
@@ -264,6 +265,7 @@ function renderCompletedSurface(
         conversationCoverage,
         editAdmitted: false,
         recovery: null,
+        forgotten,
         phase: pendingUi ? "waiting_ui" : "completed",
         execution: {
           generation: "1",
@@ -759,17 +761,17 @@ test("Task content keeps Tool and Run metadata out of the reading flow", () => {
   assert.doesNotMatch(markup, /Read|fixture\.txt|tokens|runId/);
 });
 
-test("excluded conversation history is explained beside its owning Run", () => {
+test("a turn the model no longer remembers says so beside its owning Run", () => {
   const markup = renderCompletedSurface(
     "The interrupted response remains visible",
     undefined,
     [],
-    { conversationCoverage: "excluded" },
+    { conversationCoverage: "excluded", forgotten: true },
   );
   const exchange = markup.search(/class="ai-exchange(?: |")/);
   const input = markup.indexOf("Inspect the release", exchange);
   const notice = markup.indexOf(
-    "This message remains in the task history, but is not included in the restored model context",
+    "The model does not remember this turn. If it still matters, describe it again.",
     exchange,
   );
   assert.ok(exchange >= 0 && input > exchange && notice > input);
@@ -777,7 +779,7 @@ test("excluded conversation history is explained beside its owning Run", () => {
     (markup.match(/run-conversation-coverage-notice/g) ?? []).length,
     1,
   );
-  assert.doesNotMatch(markup.slice(0, exchange), /restored model context/);
+  assert.doesNotMatch(markup.slice(0, exchange), /projection-notice/);
 });
 
 test("Task content displays the selected Skill and message body", () => {

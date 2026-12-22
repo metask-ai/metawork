@@ -1309,6 +1309,11 @@ export type RunView = {
   editAdmitted: boolean;
   /** What may be done about this Run's ended turn now; null for nothing. */
   recovery: RunRecovery | null;
+  /**
+   * The model has lost this turn for good: the Conversation left it out, no
+   * later turn took it up, and none can from the latest one.
+   */
+  forgotten: boolean;
   phase: RunPhase;
   permissionProfile: PermissionProfile;
   permissionInteraction: PermissionInteraction;

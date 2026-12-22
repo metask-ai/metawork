@@ -28,6 +28,7 @@ function run(id, text, assistant, outcome, toolContent = "", cause = null) {
     conversationCoverage: "included",
     editAdmitted: false,
     recovery: null,
+    forgotten: false,
     phase:
       outcome === null
         ? "running"

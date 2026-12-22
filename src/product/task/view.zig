@@ -1322,6 +1322,7 @@ pub fn writeRun(
     try text_projection.writeJson(writer, run.execution_model);
     writer.writeByte('}') catch return error.SnapshotTooLarge;
     try writeRecovery(writer, task, run, recovery_facts);
+    writer.print(",\"forgotten\":{}", .{task_policy.turnForgotten(task, run)}) catch return error.SnapshotTooLarge;
     writer.writeAll(",\"elapsedMs\":") catch return error.SnapshotTooLarge;
     if (task_state.runElapsedMs(run, now_ms)) |elapsed|
         writer.print("\"{d}\"", .{elapsed}) catch return error.SnapshotTooLarge

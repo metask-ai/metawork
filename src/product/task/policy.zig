@@ -1440,6 +1440,26 @@ pub fn recoveryTarget(task: *const task_state.Task, run: *const task_state.RunRe
     return turn;
 }
 
+/// Whether the model has lost this turn for good (#694): the Conversation left
+/// it out, no later turn took it up, and the latest card no longer stands for
+/// it. A turn that is only waiting for its recovery to start, or whose Task is
+/// busy right now, is not forgotten: it may still be taken up. A continuation
+/// an edit replaced took the turn out of the Conversation with it.
+pub fn turnForgotten(task: *const task_state.Task, run: *const task_state.RunRecord) bool {
+    if (run.coverage != .excluded) return false;
+    const turn = recoveryTarget(task, run) orelse return true;
+    for (task.input_submissions.items) |record| if (record.recovery) |recovery| {
+        if (record.state == .waiting and recovery.source_run_id == turn.id) return false;
+    };
+    var latest = run;
+    for (task.durable.runs) |*entry| if (entry.*) |*other| {
+        if (other.id > latest.id) latest = other;
+        if (other.recovery_source_run_id != turn.id or runSuperseded(task, other)) continue;
+        if (task_state.terminalPayload(other) == null or turnTakenIn(other)) return false;
+    };
+    return recoveryTarget(task, latest) != turn or turnRecovery(task, turn) == .none;
+}
+
 /// Whether Core took this ended turn's input in: it was handed the input
 /// and did not refuse it at admission. A turn it never took in (stopped
 /// before the Run began, a begin that failed, an executor that could not
@@ -2611,6 +2631,105 @@ test "a continuation Core never took in stands for the turn it was continuing" {
     runs[1].?.core_handoff = .init(.not_handed);
     try std.testing.expect(recoveryTarget(&task, latest) == null);
     try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, latest, open_facts));
+}
+
+test "a lost turn is forgotten only once nothing took it up and the latest turn no longer can" {
+    var runs = [_]?task_state.RunRecord{
+        endedRun(4, .excluded, .interrupted, .session_close, "release version 2"),
+        null,
+        null,
+    };
+    var task = recoveryTask(&runs);
+    const lost = &task.durable.runs[0].?;
+    const second = &task.durable.runs[1];
+    const third = &task.durable.runs[2];
+    // The latest turn, which may be continued: not even while the Task is
+    // busy with something else, or a Run is still winding down.
+    try std.testing.expect(!turnForgotten(&task, lost));
+    task.runtime.active_operation = .{ .restore = undefined };
+    try std.testing.expectEqual(RecoveryDecision.none, recoveryDecision(&task, lost, open_facts));
+    try std.testing.expect(!turnForgotten(&task, lost));
+    task.runtime.active_operation = .none;
+    // Blocked from being continued: the blocker says so instead.
+    var additional = [_]?task_state.AdditionalInput{adoptedInput(1, 1, 5, "use the staging branch", .unknown)};
+    lost.additional_inputs = &additional;
+    try std.testing.expectEqual(RecoveryDecision{ .blocked = .insertion_unknown }, recoveryDecision(&task, lost, open_facts));
+    try std.testing.expect(!turnForgotten(&task, lost));
+    lost.additional_inputs = &.{};
+
+    // Continue pressed: its message waits, then its Run is on its way.
+    try task.input_submissions.append(std.testing.allocator, .{ .submission = .{ .operation_id_len = 1 }, .input = .{ .text = .{ .value = @constCast("Continue") } }, .payload = null, .recovery = .{ .source_run_id = 4, .with_note = true } });
+    defer task.input_submissions.deinit(std.testing.allocator);
+    try std.testing.expect(!turnForgotten(&task, lost));
+    task.input_submissions.items[0].state = .cancelled;
+    try std.testing.expect(!turnForgotten(&task, lost));
+    second.* = endedRun(7, .pending, .interrupted, .session_close, "Continue");
+    second.*.?.recovery_source_run_id = 4;
+    second.*.?.terminal_publication = .init(.open);
+    second.*.?.event_stream_finalized = false;
+    try std.testing.expect(!turnForgotten(&task, lost));
+    // It ended, with or without the Conversation: the turn was taken up. One
+    // lost in its own turn is the one to continue now.
+    second.* = endedRun(7, .covered, .completed, null, "Continue");
+    second.*.?.recovery_source_run_id = 4;
+    try std.testing.expect(!turnForgotten(&task, lost));
+    try std.testing.expect(!turnForgotten(&task, &second.*.?));
+    second.* = endedRun(7, .excluded, .interrupted, .session_close, "Continue");
+    second.*.?.recovery_source_run_id = 4;
+    try std.testing.expect(!turnForgotten(&task, lost));
+    try std.testing.expect(!turnForgotten(&task, &second.*.?));
+    // Another message instead leaves the lost continuation behind, not the
+    // turn it did take up.
+    third.* = endedRun(9, .covered, .completed, null, "something else");
+    try std.testing.expect(!turnForgotten(&task, lost));
+    try std.testing.expect(turnForgotten(&task, &second.*.?));
+
+    // A continuation Core never took in stands for the turn: both may still
+    // be taken up from it, or are by the next one.
+    second.*.?.core_handoff = .init(.not_handed);
+    third.* = null;
+    try std.testing.expect(!turnForgotten(&task, lost));
+    try std.testing.expect(!turnForgotten(&task, &second.*.?));
+    third.* = endedRun(9, .covered, .completed, null, "Continue");
+    third.*.?.recovery_source_run_id = 4;
+    try std.testing.expect(!turnForgotten(&task, lost));
+    try std.testing.expect(!turnForgotten(&task, &second.*.?));
+    // An edit of that message takes the account it carried with it.
+    third.*.?.superseded_by_run_id = 10;
+    var edited = [_]?task_state.RunRecord{ runs[0], runs[1], runs[2], endedRun(10, .covered, .completed, null, "something else") };
+    task.durable.runs = &edited;
+    try std.testing.expect(turnForgotten(&task, &edited[0].?));
+    try std.testing.expect(turnForgotten(&task, &edited[1].?));
+    // The edit was lost itself, so that message is back.
+    edited[3].?.coverage = .excluded;
+    try std.testing.expect(!turnForgotten(&task, &edited[0].?));
+    task.durable.runs = &runs;
+    // Another message after a continuation that never ran leaves both behind.
+    third.* = endedRun(9, .covered, .completed, null, "something else");
+    try std.testing.expect(turnForgotten(&task, lost));
+    try std.testing.expect(turnForgotten(&task, &second.*.?));
+    second.* = null;
+    try std.testing.expect(turnForgotten(&task, lost));
+}
+
+test "a lost turn that no continue is ever offered for is forgotten at once" {
+    var runs = [_]?task_state.RunRecord{endedRun(4, .excluded, .interrupted, .session_close, "release version 2")};
+    var task = recoveryTask(&runs);
+    const run = &task.durable.runs[0].?;
+    // Completed but not saved, stopped before Core had it, or a Skill.
+    runs[0] = endedRun(4, .excluded, .completed, null, "release version 2");
+    try std.testing.expect(turnForgotten(&task, run));
+    runs[0] = endedRun(4, .excluded, .cancelled, .user_cancel, "release version 2");
+    runs[0].?.core_handoff = .init(.not_handed);
+    try std.testing.expect(turnForgotten(&task, run));
+    runs[0] = endedRun(4, .excluded, .interrupted, .session_close, "x");
+    runs[0].?.input = .{ .skill = .{ .skill_id = @constCast("id"), .catalog_revision = @constCast("1"), .invocation_name = @constCast("pdf"), .display_name = @constCast("PDF"), .argument_values = @constCast(&[_][]u8{}) } };
+    try std.testing.expect(turnForgotten(&task, run));
+    // One the Conversation holds, or may still hold, never is.
+    for ([_]task_state.ConversationCoverage{ .covered, .pending }) |coverage| {
+        runs[0] = endedRun(4, coverage, .interrupted, .session_close, "release version 2");
+        try std.testing.expect(!turnForgotten(&task, run));
+    }
 }
 
 fn modelFailure(source: ?task_state.RunModelError.Source, category: agent.ModelError.Category, retry: agent.ModelError.Retry, code: ?[]const u8) !task_state.RunModelError {

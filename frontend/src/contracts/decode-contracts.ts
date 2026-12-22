@@ -3623,6 +3623,7 @@ function decodeRun(value: unknown, path: string): RunView {
     "conversationCoverage",
     "editAdmitted",
     "recovery",
+    "forgotten",
     "phase",
     "permissionProfile",
     "permissionInteraction",
@@ -3670,6 +3671,15 @@ function decodeRun(value: unknown, path: string): RunView {
   const recovery = decodeRunRecovery(item.recovery, `${path}.recovery`);
   if (recovery !== null && terminal === null)
     fail(`${path}.recovery`, "only an ended turn offers a recovery");
+  const forgotten = booleanValue(item.forgotten, `${path}.forgotten`);
+  if (
+    forgotten &&
+    (recovery !== null || item.conversationCoverage !== "excluded")
+  )
+    fail(
+      `${path}.forgotten`,
+      "only an excluded turn with no recovery is forgotten",
+    );
   if (terminal?.cause === "provider_failure" && terminal.outcome !== "failed")
     fail(`${path}.terminal`, "provider failure must describe a failed Run");
   const output = decodeRunOutput(item.output, `${path}.output`);
@@ -3733,6 +3743,7 @@ function decodeRun(value: unknown, path: string): RunView {
     ),
     editAdmitted: booleanValue(item.editAdmitted, `${path}.editAdmitted`),
     recovery,
+    forgotten,
     phase,
     permissionProfile: enumValue(
       item.permissionProfile,

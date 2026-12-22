@@ -89,6 +89,7 @@ const base = {
   conversationCoverage: "included",
   editAdmitted: false,
   recovery: null,
+  forgotten: false,
   phase: "running",
   execution: {
     generation: "7",

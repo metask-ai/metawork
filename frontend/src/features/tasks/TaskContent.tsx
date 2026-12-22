@@ -335,10 +335,14 @@ function terminalNoticeLabel(
         ? environmentFaultLabel(environmentFault, t, connectorName)
         : terminal.outcome === "stopped" && terminal.cause === "tool_failure"
           ? t("run.stopped.tool_loop")
-          : terminal.cause === "session_close" && terminal.executionLoss
+          : terminal.cause === "session_close"
             ? // Why its process went, as recorded for this turn when the
-              // loss was noticed, never the process's state now.
-              t(`run.execution_loss.${terminal.executionLoss}`)
+              // loss was noticed, never the process's state now. A Session
+              // that closed otherwise is no reason the user can use: the
+              // outcome says it (#694).
+              terminal.executionLoss
+              ? t(`run.execution_loss.${terminal.executionLoss}`)
+              : null
             : terminal.cause
               ? t(`cause.${terminal.cause}`)
               : null;
@@ -349,11 +353,13 @@ function terminalNoticeLabel(
     : terminal.outcome === "completed" && run.output.responseKind !== "partial"
       ? t("run.no_final_response")
       : t(terminalMessage(run.output.responseKind, terminal.outcome));
-  const terminalLabel = terminal.recordingIncomplete
-    ? terminal.outcome === "completed"
-      ? t("run.recording_incomplete")
-      : `${outcomeLabel} ${t("run.recording_incomplete")}`
-    : outcomeLabel;
+  // An interrupted turn already says it did not finish.
+  const terminalLabel =
+    terminal.recordingIncomplete && terminal.outcome !== "interrupted"
+      ? terminal.outcome === "completed"
+        ? t("run.recording_incomplete")
+        : `${outcomeLabel} ${t("run.recording_incomplete")}`
+      : outcomeLabel;
   return terminal.outcome === "stopped" && reason
     ? t("run.terminal.with_reason", {
         outcome: t("run.terminal.stopped"),
@@ -1210,10 +1216,6 @@ export function TaskContent({
     ],
   );
 
-  const hasExcludedCompactHistory =
-    task?.compacts.some(
-      (compact) => compact.conversationCoverage === "excluded",
-    ) || false;
   useEffect(() => {
     if (!hasRunTimes) return;
     setNowUnixMs(Date.now());
@@ -1769,14 +1771,6 @@ export function TaskContent({
           <span className="sr-only">{t("common.loading")}</span>
         </p>
       )}
-      {hasExcludedCompactHistory && (
-        <p
-          className="projection-notice conversation-coverage-notice"
-          role="note"
-        >
-          {t("task.conversation_history_excluded")}
-        </p>
-      )}
       {plan?.before.map(renderOutside)}
       {task &&
         plan?.runs.map((runPlan) => {
@@ -2047,6 +2041,17 @@ const RunExchange = memo(function RunExchange({
         : null;
   const recoveryInMenu = primarySettingsAction ? recovery : null;
   const recoveryBlocker = isCurrent ? (run.recovery?.blocker ?? null) : null;
+  // At most one sentence about a turn the Conversation left out (#694): why it
+  // cannot go on, how it can, or that the model has lost it.
+  const lostTurnNote: MessageId | null = recoveryBlocker
+    ? `run.recovery_blocker.${recoveryBlocker}`
+    : run.conversationCoverage === "excluded" &&
+        recovery &&
+        offered === "continue"
+      ? "run.lost_turn.continue"
+      : run.forgotten
+        ? "run.lost_turn.forgotten"
+        : null;
   // The turn's own record of why its process went; a paused start policy
   // is lifted from here, which starts nothing by itself.
   const restartExecution =
@@ -2245,14 +2250,13 @@ const RunExchange = memo(function RunExchange({
   });
   const terminalNotice = presentation.showTerminalNotice && terminal !== null;
   const runOptions = Boolean(recoveryInMenu || reportError);
-  const coverageExcluded = run.conversationCoverage === "excluded";
   // The status bar is the reply's last line: when the supplement shows
   // something, the bar leaves the reply's last message to read below it.
   const footerAt =
     (supplementSlot != null && supplementSlot !== false) ||
     terminalNotice ||
     runOptions ||
-    coverageExcluded
+    lostTurnNote
       ? undefined
       : responseInfoAt;
   // Hovering the message it left still shows the bar, as it did inside it.
@@ -2434,22 +2438,17 @@ const RunExchange = memo(function RunExchange({
           </Menu.Root>
         )}
       </div>
-      {coverageExcluded && (
+      {lostTurnNote && (
         <p
           className="projection-notice run-conversation-coverage-notice"
           role="note"
         >
-          {t("run.conversation_history_excluded")}
+          {t(lostTurnNote)}
         </p>
       )}
       {isCurrent && stoppedWithTools && (
         <p className="projection-notice" role="note">
           {t("run.stopped_tools_may_have_run")}
-        </p>
-      )}
-      {recoveryBlocker && (
-        <p className="projection-notice" role="note">
-          {t(`run.recovery_blocker.${recoveryBlocker}`)}
         </p>
       )}
       {!footerAt && responseFooter}
