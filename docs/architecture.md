@@ -289,13 +289,13 @@ Product 主线程作答的 Host tool 调用（`ManageScheduledTasks`）同样在
   - **主机**：严格按 curl 的读法解析。带用户信息、反斜杠、百分号转义、空白的 URL，以及十进制整数、十六进制、八进制、缩写这类非标准写法的数字 IP，都没有主机；主机名转小写，去掉结尾的点。非 ASCII 主机在 Windows 上用 `IdnToAscii` 转换，与 curl 的 WinIDN 一致；其他平台上没有主机。超出转换缓冲区的主机也没有主机，不截断。
   - **重定向**：AgentCore 的 WebFetch 自行跟随重定向，不再询问，结果里也只有请求时的地址。所以允许一个主机，也就允许了它跳转去的地方。
 - 敏感位置表由 Product 拥有（`src/product/permission/sensitive.zig`）。
-  - Application 在启动时按当前用户的目录解析一次：HOME；Windows 上的 `%APPDATA%` 和 `%LOCALAPPDATA%`，环境变量给出的位置和 HOME 下的默认位置都算；macOS 上的 `~/Library`；以及 MetaWork 数据目录里的状态目录。存在的位置同时记它的最终路径；启动时还不存在的位置，另记它所在基准目录（HOME、`%APPDATA%` 等）的最终路径接上其余部分，这样之后才建出来的位置经 junction 或 8.3 短名访问时也认得出。
+  - Application 在启动时按当前用户的目录解析一次：HOME；Windows 上的 `%APPDATA%` 和 `%LOCALAPPDATA%`，环境变量给出的位置和 HOME 下的默认位置都算；macOS 上的 `~/Library`；以及 MetaWork 数据目录里除自动 Workspace 根目录外的每个登记目录。存在的位置同时记它的最终路径；启动时还不存在的位置，另记它所在基准目录（HOME、`%APPDATA%` 等）的最终路径接上其余部分，这样之后才建出来的位置经 junction 或 8.3 短名访问时也认得出。
   - 本 Task 自己的附件目录 `<attachments>/<task id>` 按设计可读；内置 Office Skill 随应用安装，不在数据目录里。
   - 同一张表生成 Bash 字面词。字面规则只拦得住命令里直接写出的位置，换一种写法（通配符、拆开引号、先 `cd`）就认不出来，**不是保护边界**；Windows 上没有沙箱。
 - MetaWork 数据目录对 built-in Write/Edit 关闭，由两层负责：
-  - **Agent Runtime**：给每个 Session 下发固定的 deny 规则，覆盖数据目录根下的文件，以及各个状态目录（`src/app/paths.zig` 的 `protected_data_directories`）；
+  - **Agent Runtime**：给每个 Session 下发固定的 deny 规则，覆盖数据目录根下的文件，以及目录登记表（`src/app/data_directories.zig`）里除自动 Workspace 根目录外的每个目录。数据目录在网络路径上，或路径里有 `*` 时，AgentCore 的规则表达不了：Agent 照常启动，日志记一条 `agent.write_rules_not_carried`；
   - **Product**：在回调里复核整个数据目录，去掉自动 Workspace 根目录，字面路径和最终路径都查。
-  AgentCore 的规则只按字面比对路径，Windows 上不解析 8.3 短名、junction 和符号链接，这些写法可以绕过规则。非完全访问模式下，回调里的最终路径复核能补上；完全访问模式下 Write/Edit 不会回调，这一类写法没有第二道复核。Bash 和其他工具也不在这条限制之内；
+  AgentCore 的规则只按字面比对路径，Windows 上不解析 8.3 短名、junction 和符号链接，这些写法可以绕过规则。非完全访问模式下，回调里的最终路径复核能补上；完全访问模式下 Write/Edit 不会回调，这一类写法和表达不了规则的数据目录都没有第二道复核。Bash 和其他工具也不在这条限制之内；
 - 外部依赖只从 canonical、已验证输入消费；source copy、可变版本、静默 fallback 和绕过 verifier 的替代路径均不构成有效能力；
 - Workspace、process tree、network、environment、审计、撤销或其他危险能力在各自安全 Gate 完成前，Product 与 UI 都不得声称它们可用或开放扩大 authority 的持久选择。
 

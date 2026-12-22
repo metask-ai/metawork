@@ -5106,6 +5106,7 @@ test("execution logging owners only emit classified failures, identifiers and me
       "diagnostic_bytes",
     ],
     "agent.runtime_shutdown_failed": ["origin", "reason"],
+    "agent.write_rules_not_carried": ["origin", "patterns", "not_carried"],
     "app.timer_gap": ["observer", "gap_ms"],
     "host_tool.failed": [
       "task_id",

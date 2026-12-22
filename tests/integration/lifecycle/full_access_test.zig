@@ -120,6 +120,16 @@ fn configureProvider(control: *control_api.Runtime, endpoint: []const u8) !void 
     try std.testing.expect(control.custom_providers.rememberPreference(.{ .source_id = id, .model_id = model }).accepted);
 }
 
+/// A user's directories can put these in the data directory's path; none is a
+/// wildcard to AgentCore.
+const protected_name = "protected (data) [1] {a}";
+
+/// The protected directory after more patterns than the data directory has
+/// today: AgentCore must get the last one too.
+fn protectedPatterns(last: []const u8) [33][]const u8 {
+    return [_][]const u8{"/elsewhere/**"} ** 32 ++ [_][]const u8{last};
+}
+
 const Rig = struct {
     tmp: std.testing.TmpDir,
     root: [:0]u8,
@@ -147,7 +157,7 @@ const Rig = struct {
         self.vault = .{};
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
-        for ([_][]const u8{ "home/.ssh", "workspace", "protected", "automatic", "store" }) |name|
+        for ([_][]const u8{ "home/.ssh", "workspace", protected_name, "automatic", "store" }) |name|
             try self.tmp.dir.createDirPath(io, name);
         try self.tmp.dir.writeFile(io, .{
             .sub_path = "home/.ssh/config",
@@ -159,7 +169,7 @@ const Rig = struct {
         errdefer allocator.free(self.home);
         self.workspace = try self.tmp.dir.realPathFileAlloc(io, "workspace", allocator);
         errdefer allocator.free(self.workspace);
-        self.protected_dir = try self.tmp.dir.realPathFileAlloc(io, "protected", allocator);
+        self.protected_dir = try self.tmp.dir.realPathFileAlloc(io, protected_name, allocator);
         errdefer allocator.free(self.protected_dir);
         self.protected_pattern = try std.fmt.allocPrint(allocator, "{s}/**", .{self.protected_dir});
         errdefer allocator.free(self.protected_pattern);
@@ -176,7 +186,7 @@ const Rig = struct {
 
         self.provider = try Provider.start(self.ssh_file, self.ssh_dir, self.protected_file, self.env_file);
         errdefer self.provider.deinit();
-        const protected_patterns = [_][]const u8{self.protected_pattern};
+        const protected_patterns = protectedPatterns(self.protected_pattern);
         const command_words = [_][]const u8{ ".ssh", ".gnupg" };
         self.runtime = try f.lifecycle.Runtime.init(io, allocator, .{
             .max_sessions = 4,
@@ -255,7 +265,7 @@ const Rig = struct {
         self.runtime.deinit();
 
         self.wakes = .{};
-        const protected_patterns = [_][]const u8{self.protected_pattern};
+        const protected_patterns = protectedPatterns(self.protected_pattern);
         const command_words = [_][]const u8{ ".ssh", ".gnupg" };
         self.runtime = try f.lifecycle.Runtime.init(io, allocator, .{
             .max_sessions = 4,
@@ -331,6 +341,45 @@ const Rig = struct {
     }
 };
 
+test "a data directory AgentCore has no rule for still gets an Agent, and a log record says so" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const workspace = try temporary.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(workspace);
+    const log = @import("metawork_log_contract");
+    var records: log.testing.Records = .{ .only = .@"agent.write_rules_not_carried" };
+    const unc_patterns = [_][]const u8{ "\\\\server\\share\\MetaWork/*", "\\\\server\\share\\MetaWork/account/**" };
+    for ([_][]const []const u8{ &unc_patterns, &.{"/data/*"} }, [_]usize{ 1, 0 }) |patterns, recorded| {
+        records.count = 0;
+        const runtime = try f.lifecycle.Runtime.init(io, allocator, .{
+            .max_sessions = 1,
+            .protected_write_patterns = patterns,
+            .log_sink = records.sink(),
+        });
+        defer {
+            runtime.shutdown() catch unreachable;
+            runtime.deinit();
+        }
+        try std.testing.expectEqual(recorded, records.count);
+        if (recorded != 0)
+            try records.expect(0, .@"agent.write_rules_not_carried", .warn, .{ .origin = "environment", .patterns = 2, .not_carried = 2 });
+        const session = try runtime.createSession(.{
+            .task_id = 1,
+            .binding_epoch = 1,
+            .model_binding = .{
+                .target = .{ .provider_id = "custom-full-access", .protocol = .anthropic_messages, .base_url = "http://127.0.0.1:9", .model = "claude-sonnet-4-20250514" },
+                .credential = "full-access-synthetic-key",
+            },
+            .permission_mode = .full_access,
+            .shell_policy = .unrestricted,
+            .workspace = .{ .canonical_root = workspace, .trust = .explicitly_trusted },
+            .canonical_user_home = workspace,
+        });
+        try session.close(.session_close);
+        try runtime.releaseClosedSession(session);
+    }
+}
+
 test "full_access executes .ssh read and Bash without prompts while keeping protected writes denied and core_safety prompted" {
     var rig: Rig = undefined;
     try rig.init();
@@ -355,7 +404,7 @@ test "full_access executes .ssh read and Bash without prompts while keeping prot
     const done2 = try rig.settle(task_id, run2);
     try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done2).?.outcome);
     try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
-    try std.testing.expectError(error.FileNotFound, rig.tmp.dir.statFile(io, "protected/secret.txt", .{}));
+    try std.testing.expectError(error.FileNotFound, rig.tmp.dir.statFile(io, protected_name ++ "/secret.txt", .{}));
 
     // 3. AgentCore core_safety write to .env STILL triggers an approval card in full_access.
     const run3 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Protected env write." });
@@ -547,7 +596,7 @@ test "cold-restart checkpoint restore in full_access has zero invalidated permis
     const saved_binding_epoch = task.durable.binding_epoch;
 
     // 1. Verify checkpoint restore into a fresh Runtime produces zero invalidated permission rules.
-    const protected_patterns = [_][]const u8{rig.protected_pattern};
+    const protected_patterns = protectedPatterns(rig.protected_pattern);
     const command_words = [_][]const u8{ ".ssh", ".gnupg" };
     const probe_runtime = try f.lifecycle.Runtime.init(io, allocator, .{
         .max_sessions = 2,

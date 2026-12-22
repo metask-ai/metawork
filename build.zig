@@ -524,6 +524,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = bundle.link_libc,
     });
     full_access_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    full_access_cases.addImport("metawork_log_contract", existingImport(test_modules.agent_contract, "metawork_log_contract"));
     full_access_cases.addOptions("full_access_options", full_access_options);
     const full_access_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-full-access", .root_module = full_access_cases }));
     b.step("test-full-access", "Run canonical Core and Product full_access permission policy against a local provider").dependOn(&full_access_tests.step);
@@ -914,8 +915,8 @@ pub fn build(b: *std.Build) void {
     identity_migration_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-history-relocation", .root_module = test_modules.product_task_persistence, .filters = &.{"history relocation"} })).step);
     identity_migration_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-models-credential-accounts", .root_module = test_modules.models_providers, .filters = &.{"credential accounts"} })).step);
     identity_migration_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-credential-locators", .root_module = test_modules.product_mcp_configuration, .filters = &.{"credential locators are read"} })).step);
-    b.step("test-app-paths", "Verify Application canonical path allocation and artifact isolation")
-        .dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.app, .filters = &.{ "Application canonical paths test roots", "canonical user home", "product and automation data roots" } })).step);
+    b.step("test-app-paths", "Verify Application canonical path allocation, artifact isolation and the data directory registry")
+        .dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.app, .filters = &.{ "Application canonical paths test roots", "canonical user home", "product and automation data roots", "registered directory", "protected data directory" } })).step);
     b.step("test-permission-review", "Run the independent permission reviewer tests")
         .dependOn(&b.addRunArtifact(permission_review_tests).step);
     // The evaluation entries build into the executable, so its modules carry

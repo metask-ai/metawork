@@ -93,123 +93,139 @@ const McpRefreshLease = struct {
 /// Every Session carries the same set, a scheduled Task's too: every Session
 /// waits for an answer, and Product decides how long an unattended Run's
 /// request waits (`releaseUiUnanswered`).
+///
+/// How many patterns and words there are is the program's own choice, so more
+/// than AgentCore takes is a program error (`checkPermissionRules` finds it at
+/// compile time). What a pattern spells is the user's directory: one the rule
+/// syntax cannot carry is counted in `uncarried` and the rest still apply.
 const PermissionRules = struct {
-    text: []u8 = &.{},
-    deny: []wire.BytesViewV1 = &.{},
-    ask: []wire.BytesViewV1 = &.{},
-    rules: wire.PermissionRuleSetV1 = routed_rules,
+    /// Owns the rule texts and the lists.
+    arena: std.heap.ArenaAllocator.State = .{},
+    rules: wire.PermissionRuleSetV1 = std.mem.zeroes(wire.PermissionRuleSetV1),
+    /// Protected patterns that made no rule.
+    uncarried: usize = 0,
+
+    const Failure = error{ InvalidCommandWord, TooManyPermissionRules };
 
     /// Host tools no mode asks for.
     const allowed = [_]wire.BytesViewV1{sdk.bytesView(contract.load_python_runtime.name)};
-
+    /// Closed on the protected paths in every mode.
     const write_tools = [_][]const u8{ "Write", "Edit" };
     /// Every tool whose target MetaWork establishes and decides.
     const routed_tools = [_][]const u8{ "Read", "Grep", "Glob", "WebFetch", vision_tool.name, contract.read_office.name };
-    const routed_rules = blk: {
-        var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
-        rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
-        break :blk rules;
-    };
 
     fn init(
         allocator: std.mem.Allocator,
         patterns: []const []const u8,
         command_words: []const []const u8,
-    ) std.mem.Allocator.Error!PermissionRules {
-        var anchored: [patterns_capacity][]const u8 = undefined;
-        var buffers: [patterns_capacity][max_pattern_bytes]u8 = undefined;
-        var count: usize = 0;
-        var text_bytes: usize = 0;
-        for (patterns) |pattern| {
-            if (count == patterns_capacity) break;
-            const value = anchoredPattern(&buffers[count], pattern) orelse continue;
-            anchored[count] = value;
-            count += 1;
-            for (write_tools) |tool| text_bytes += tool.len + "()".len + value.len;
-        }
-        var words: [command_words_capacity][]const u8 = undefined;
-        var word_count: usize = 0;
+    ) (Failure || std.mem.Allocator.Error)!PermissionRules {
+        if (count(patterns.len, command_words.len) > wire.MAX_PERMISSION_RULES_V1) return error.TooManyPermissionRules;
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        errdefer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var bytes: u64 = 0;
+        for (allowed) |rule| bytes += rule.len;
+        var ask: std.ArrayList(wire.BytesViewV1) = .empty;
+        for (routed_tools) |tool| try ask.append(arena, sdk.bytesView(tool));
         for (command_words) |word| {
-            if (word_count == command_words_capacity) break;
-            if (!commandWordFits(word)) continue;
-            words[word_count] = word;
-            word_count += 1;
-            text_bytes += "Bash(**)".len + word.len;
+            if (!commandWordFits(word)) return error.InvalidCommandWord;
+            try ask.append(arena, sdk.bytesView(try std.fmt.allocPrint(arena, "Bash(*{s}*)", .{word})));
         }
-        for (routed_tools) |tool| text_bytes += tool.len;
-        const text = try allocator.alloc(u8, text_bytes);
-        errdefer allocator.free(text);
-        const deny = try allocator.alloc(wire.BytesViewV1, count * write_tools.len);
-        errdefer allocator.free(deny);
-        const ask = try allocator.alloc(wire.BytesViewV1, routed_tools.len + word_count);
-        var used: usize = 0;
-        for (anchored[0..count], 0..) |value, index| {
-            for (write_tools, 0..) |tool, tool_index| {
-                const rule = std.fmt.bufPrint(text[used..], "{s}({s})", .{ tool, value }) catch unreachable;
-                deny[index * write_tools.len + tool_index] = sdk.bytesView(rule);
-                used += rule.len;
+        for (ask.items) |rule| bytes += rule.len;
+        var deny: std.ArrayList(wire.BytesViewV1) = .empty;
+        var uncarried: usize = 0;
+        for (patterns) |pattern| {
+            const anchored = try anchoredPattern(arena, pattern) orelse {
+                uncarried += 1;
+                continue;
+            };
+            var rules: [write_tools.len]wire.BytesViewV1 = undefined;
+            var fits = true;
+            var rule_bytes: u64 = 0;
+            for (write_tools, &rules) |tool, *rule| {
+                rule.* = sdk.bytesView(try std.fmt.allocPrint(arena, "{s}({s})", .{ tool, anchored }));
+                fits = fits and rule.len <= wire.MAX_PERMISSION_RULE_BYTES_V1;
+                rule_bytes += rule.len;
             }
+            // AgentCore refuses the whole set for one rule too long.
+            if (!fits or bytes + rule_bytes > wire.MAX_PERMISSION_RULE_TOTAL_BYTES_V1) {
+                uncarried += 1;
+                continue;
+            }
+            bytes += rule_bytes;
+            try deny.appendSlice(arena, &rules);
         }
-        for (routed_tools, 0..) |tool, index| {
-            @memcpy(text[used..][0..tool.len], tool);
-            ask[index] = sdk.bytesView(text[used..][0..tool.len]);
-            used += tool.len;
-        }
-        for (words[0..word_count], routed_tools.len..) |word, index| {
-            const rule = std.fmt.bufPrint(text[used..], "Bash(*{s}*)", .{word}) catch unreachable;
-            ask[index] = sdk.bytesView(rule);
-            used += rule.len;
-        }
-        std.debug.assert(used == text.len);
-        var rules = routed_rules;
-        rules.deny = if (deny.len == 0) null else deny.ptr;
-        rules.deny_count = deny.len;
-        rules.ask = ask.ptr;
-        rules.ask_count = ask.len;
+        var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
+        rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
+        rules.deny = if (deny.items.len == 0) null else deny.items.ptr;
+        rules.deny_count = deny.items.len;
+        rules.ask = ask.items.ptr;
+        rules.ask_count = ask.items.len;
         rules.allow = &allowed;
         rules.allow_count = allowed.len;
-        return .{ .text = text, .deny = deny, .ask = ask, .rules = rules };
+        return .{ .arena = arena_state.state, .rules = rules, .uncarried = uncarried };
     }
 
     fn deinit(self: *PermissionRules, allocator: std.mem.Allocator) void {
-        allocator.free(self.ask);
-        allocator.free(self.deny);
-        allocator.free(self.text);
+        self.arena.promote(allocator).deinit();
         self.* = .{};
     }
 
-    /// A word the command rule syntax carries as written: a parenthesis
-    /// would end the specifier, and a `*` would widen it.
-    fn commandWordFits(word: []const u8) bool {
-        if (word.len == 0 or word.len > max_pattern_bytes) return false;
-        for (word) |byte| if (byte == '(' or byte == ')' or byte == '*' or byte < 0x20) return false;
-        return true;
+    fn count(patterns: usize, command_words: usize) usize {
+        return patterns * write_tools.len + routed_tools.len + command_words + allowed.len;
     }
 
-    const command_words_capacity = 128;
-    const patterns_capacity = 16;
-    const max_pattern_bytes = 4096;
+    /// A word the command rule syntax carries as written: a `*` would match
+    /// more than the word, and an empty one every command.
+    fn commandWordFits(word: []const u8) bool {
+        if (word.len == 0) return false;
+        for (word) |byte| if (byte == '*' or byte < 0x20) return false;
+        return true;
+    }
 
     /// `//` and the pattern from its root, with `/` separators. On Windows
     /// AgentCore's `//` is the root of the target's own drive, written
     /// without the drive letter, so the letter is dropped (the rule then holds
-    /// for that path on every drive). Null for a pattern that has no root to
-    /// anchor at (relative, UNC) or that the rule syntax cannot carry (a
-    /// parenthesis would end the specifier).
-    fn anchoredPattern(buffer: *[max_pattern_bytes]u8, pattern: []const u8) ?[]const u8 {
+    /// for that path on every drive). `*` is the syntax's only wildcard; every
+    /// other character is carried as written. Null for a path the syntax
+    /// cannot name: one with a `*` of its own (it would close other
+    /// directories too), a UNC path (AgentCore does not support rules on
+    /// one), and one without a root.
+    fn anchoredPattern(arena: std.mem.Allocator, pattern: []const u8) std.mem.Allocator.Error!?[]const u8 {
+        const path = std.mem.trimEnd(u8, pattern, "*");
+        if (std.mem.indexOfScalar(u8, path, '*') != null) return null;
         var rest = pattern;
         if (std.mem.startsWith(u8, rest, "\\\\?\\")) rest = rest[4..];
-        if (rest.len >= 3 and std.ascii.isAlphabetic(rest[0]) and rest[1] == ':' and (rest[2] == '\\' or rest[2] == '/'))
-            rest = rest[2..]
-        else if (rest.len == 0 or rest[0] != '/' or (rest.len > 1 and (rest[1] == '/' or rest[1] == '\\')))
+        if (rest.len >= 3 and std.ascii.isAlphabetic(rest[0]) and rest[1] == ':' and isSeparator(rest[2]))
+            rest = rest[3..]
+        else if (rest.len >= 1 and rest[0] == '/' and (rest.len == 1 or !isSeparator(rest[1])))
+            rest = rest[1..]
+        else
             return null;
-        if (std.mem.indexOfAny(u8, rest, "()") != null) return null;
-        if (rest.len + 1 > buffer.len) return null;
-        buffer[0] = '/';
-        for (rest, buffer[1 .. rest.len + 1]) |byte, *target| target.* = if (byte == '\\') '/' else byte;
-        return buffer[0 .. rest.len + 1];
+        const anchored = try std.mem.concat(arena, u8, &.{ "//", rest });
+        std.mem.replaceScalar(u8, anchored, '\\', '/');
+        return anchored;
+    }
+
+    fn isSeparator(byte: u8) bool {
+        return byte == '/' or byte == '\\';
     }
 };
+
+/// Fails the build when `patterns` protected patterns and `command_words` are
+/// not a rule set AgentCore takes for one Session.
+pub fn checkPermissionRules(comptime patterns: usize, comptime command_words: []const []const u8) void {
+    comptime {
+        @setEvalBranchQuota(20_000);
+        if (PermissionRules.count(patterns, command_words.len) > wire.MAX_PERMISSION_RULES_V1)
+            @compileError("more permission rules than AgentCore takes for one Session");
+        for (command_words) |word| if (!PermissionRules.commandWordFits(word))
+            @compileError("a command word the rule syntax cannot carry: " ++ word);
+    }
+}
+
+/// Why a Runtime could not be created.
+pub const CreateError = Error || std.mem.Allocator.Error || PermissionRules.Failure || error{UnsupportedAbi};
 
 const max_mcp_configuration_applies: usize = 128;
 const stall_gate_run_policy_json = "{\"stall_gate\":{\"mode\":\"enforce\"}}";
@@ -270,7 +286,7 @@ pub const Runtime = struct {
         io: std.Io,
         allocator: std.mem.Allocator,
         limits: Limits,
-    ) (Error || std.mem.Allocator.Error || error{UnsupportedAbi})!*Runtime {
+    ) CreateError!*Runtime {
         return initWithApiResult(io, allocator, sdk.Api.discover(), limits, null);
     }
 
@@ -281,7 +297,7 @@ pub const Runtime = struct {
         allocator: std.mem.Allocator,
         raw_api: *const wire.ApiV1,
         limits: Limits,
-    ) (Error || std.mem.Allocator.Error || error{UnsupportedAbi})!*Runtime {
+    ) CreateError!*Runtime {
         return initWithApiResult(io, allocator, sdk.Api.validate(raw_api), limits, null);
     }
 
@@ -300,7 +316,7 @@ pub const Runtime = struct {
         api_result: error{UnsupportedAbi}!sdk.Api,
         limits: Limits,
         image_test: ?root.ImageGenerationTestOptions,
-    ) (Error || std.mem.Allocator.Error || error{UnsupportedAbi})!*Runtime {
+    ) CreateError!*Runtime {
         var create_status: ?u32 = null;
         var diagnostic_bytes: usize = 0;
         errdefer |err| if (limits.log_sink) |sink| sink.record(.@"error", .@"agent.runtime_create_failed", .{
@@ -325,6 +341,13 @@ pub const Runtime = struct {
         errdefer allocator.destroy(self);
         var permission_rules = try PermissionRules.init(allocator, limits.protected_write_patterns, limits.sensitive_command_words);
         errdefer permission_rules.deinit(allocator);
+        // The Agent still starts. Product then decides a write there, except in
+        // full access, where no write asks.
+        if (permission_rules.uncarried != 0) if (limits.log_sink) |sink| sink.record(.warn, .@"agent.write_rules_not_carried", .{
+            .origin = .environment,
+            .patterns = limits.protected_write_patterns.len,
+            .not_carried = permission_rules.uncarried,
+        });
         const sessions = try allocator.alloc(?*Session, limits.max_sessions);
         errdefer allocator.free(sessions);
         @memset(sessions, null);
@@ -886,6 +909,8 @@ pub const Runtime = struct {
             .mcp_input = input,
         }, null) catch |err| switch (err) {
             error.UnsupportedAbi => unreachable, // self.api is already validated.
+            // The probe names no protected pattern and no command word.
+            error.InvalidCommandWord, error.TooManyPermissionRules => unreachable,
             else => |failure| return failure,
         };
         defer probe.deinit();
@@ -2102,29 +2127,101 @@ test "model declarations fill the canonical capability table in AgentCore's toke
 }
 
 test "protected write patterns anchor at the filesystem root, drive letter dropped" {
-    var buffer: [PermissionRules.max_pattern_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings("//Users/me/Data/*", PermissionRules.anchoredPattern(&buffer, "C:\\Users\\me\\Data/*").?);
-    try std.testing.expectEqualStrings("//Users/me/Data/mcp/**", PermissionRules.anchoredPattern(&buffer, "\\\\?\\C:\\Users\\me\\Data/mcp/**").?);
-    try std.testing.expectEqualStrings("//Users/me/Library/Application Support/MetaWork/*", PermissionRules.anchoredPattern(&buffer, "/Users/me/Library/Application Support/MetaWork/*").?);
-    // No root to anchor at, or a parenthesis that would end the specifier.
-    try std.testing.expect(PermissionRules.anchoredPattern(&buffer, "relative/*") == null);
-    try std.testing.expect(PermissionRules.anchoredPattern(&buffer, "\\\\server\\share\\*") == null);
-    try std.testing.expect(PermissionRules.anchoredPattern(&buffer, "//double/*") == null);
-    try std.testing.expect(PermissionRules.anchoredPattern(&buffer, "C:\\Users\\Me (Work)\\*") == null);
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][2][]const u8{
+        .{ "C:\\Users\\me\\Data/*", "//Users/me/Data/*" },
+        .{ "\\\\?\\C:\\Users\\me\\Data/mcp/**", "//Users/me/Data/mcp/**" },
+        .{ "/Users/me/Library/Application Support/MetaWork/*", "//Users/me/Library/Application Support/MetaWork/*" },
+        .{ "C:\\Users\\Me (Work) [1] {a}\\Data/*", "//Users/Me (Work) [1] {a}/Data/*" },
+        .{ "/home/what?/Data/**", "//home/what?/Data/**" },
+    }) |case| try std.testing.expectEqualStrings(case[1], (try PermissionRules.anchoredPattern(arena, case[0])).?);
+    for ([_][]const u8{
+        "",
+        "relative/*",
+        "C:relative/*",
+        "\\rooted\\*",
+        "//double/*",
+        "\\\\server\\share\\Data/*",
+        "\\\\?\\UNC\\server\\share\\Data/*",
+        "/home/a*b/Data/**",
+    }) |pattern| try std.testing.expect(try PermissionRules.anchoredPattern(arena, pattern) == null);
 
-    var rules = try PermissionRules.init(std.testing.allocator, &.{ "C:\\D/*", "relative", "/e/**" }, &.{});
+    // One path that cannot be named leaves the others closed.
+    var rules = try PermissionRules.init(std.testing.allocator, &.{ "C:\\D/*", "\\\\server\\share/**", "/e/**" }, &.{});
     defer rules.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(u64, 4), rules.rules.deny_count);
     const expected = [_][]const u8{ "Write(//D/*)", "Edit(//D/*)", "Write(//e/**)", "Edit(//e/**)" };
-    for (expected, rules.deny) |text, view| try std.testing.expectEqualStrings(text, try sdk.borrowedBytes(view));
+    try std.testing.expectEqual(@as(u64, expected.len), rules.rules.deny_count);
+    for (expected, rules.rules.deny.?[0..expected.len]) |text, view| try std.testing.expectEqualStrings(text, try sdk.borrowedBytes(view));
+    try std.testing.expectEqual(@as(usize, 1), rules.uncarried);
 
     var none = try PermissionRules.init(std.testing.allocator, &.{}, &.{});
     defer none.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u64, 0), none.rules.deny_count);
+    try std.testing.expectEqual(@as(usize, 0), none.uncarried);
+}
+
+test "every protected pattern and command word becomes a rule, however many" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const patterns = try arena.alloc([]const u8, 40);
+    for (patterns, 0..) |*pattern, index| pattern.* = try std.fmt.allocPrint(arena, "/data/directory-{d}/**", .{index});
+    const words = try arena.alloc([]const u8, 200);
+    for (words, 0..) |*word, index| word.* = try std.fmt.allocPrint(arena, "word-{d}", .{index});
+    var rules = try PermissionRules.init(std.testing.allocator, patterns, words);
+    defer rules.deinit(std.testing.allocator);
+    const deny = rules.rules.deny.?[0..@intCast(rules.rules.deny_count)];
+    try std.testing.expectEqual(patterns.len * 2, deny.len);
+    for (patterns, 0..) |pattern, index| {
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "Write(/{s})", .{pattern}), try sdk.borrowedBytes(deny[index * 2]));
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "Edit(/{s})", .{pattern}), try sdk.borrowedBytes(deny[index * 2 + 1]));
+    }
+    const ask = rules.rules.ask.?[0..@intCast(rules.rules.ask_count)];
+    try std.testing.expectEqual(PermissionRules.routed_tools.len + words.len, ask.len);
+    for (words, ask[PermissionRules.routed_tools.len..]) |word, view|
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "Bash(*{s}*)", .{word}), try sdk.borrowedBytes(view));
+
+    // The program's own mistakes are refused.
+    for ([_][]const u8{ "", "wide*", "line\nbreak" }) |word|
+        try std.testing.expectError(error.InvalidCommandWord, PermissionRules.init(std.testing.allocator, &.{}, &.{ ".ssh", word }));
+    const too_many = try arena.alloc([]const u8, @intCast(wire.MAX_PERMISSION_RULES_V1 / 2));
+    @memset(too_many, "/data/*");
+    try std.testing.expectError(error.TooManyPermissionRules, PermissionRules.init(std.testing.allocator, too_many, &.{}));
+}
+
+test "a protected path too long for AgentCore's limits leaves a rule set it still takes" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const longest: usize = @intCast(wire.MAX_PERMISSION_RULE_BYTES_V1);
+    // The first length no rule can have, and one that fits a rule but not
+    // twenty patterns' worth in one set.
+    for ([_]struct { bytes: usize, carried: ?usize }{ .{ .bytes = longest, .carried = 0 }, .{ .bytes = longest / 2, .carried = null } }) |case| {
+        const long = try arena.alloc(u8, case.bytes);
+        @memset(long, 'a');
+        long[0] = '/';
+        const patterns: [20][]const u8 = @splat(long);
+        var rules = try PermissionRules.init(std.testing.allocator, &patterns, &.{".ssh"});
+        defer rules.deinit(std.testing.allocator);
+        const carried: usize = @intCast(rules.rules.deny_count / 2);
+        if (case.carried) |expected| try std.testing.expectEqual(expected, carried) else try std.testing.expect(carried > 0);
+        try std.testing.expect(rules.uncarried > 0);
+        try std.testing.expectEqual(patterns.len, carried + rules.uncarried);
+        var bytes: u64 = 0;
+        for (PermissionRules.allowed) |rule| bytes += rule.len;
+        for (rules.rules.ask.?[0..@intCast(rules.rules.ask_count)]) |rule| bytes += rule.len;
+        if (rules.rules.deny) |deny| for (deny[0..@intCast(rules.rules.deny_count)]) |rule| {
+            try std.testing.expect(rule.len <= wire.MAX_PERMISSION_RULE_BYTES_V1);
+            bytes += rule.len;
+        };
+        try std.testing.expect(bytes <= wire.MAX_PERMISSION_RULE_TOTAL_BYTES_V1);
+    }
 }
 
 test "every Session routes reads, fetches and named locations, a scheduled Task's too" {
-    var rules = try PermissionRules.init(std.testing.allocator, &.{"C:\\D/*"}, &.{ ".ssh", "User Data", "bad(word", "", "wide*" });
+    var rules = try PermissionRules.init(std.testing.allocator, &.{"C:\\D/*"}, &.{ ".ssh", "User Data" });
     defer rules.deinit(std.testing.allocator);
     const routed = &rules.rules;
     try std.testing.expectEqual(@as(u64, 1), routed.allow_count);

@@ -32,6 +32,7 @@ const mcp_bridge_adapter = @import("app/mcp_bridge_adapter.zig");
 const mcp_oauth_coordinator = @import("app/mcp_oauth_coordinator.zig");
 const mcp_management_coordinator = @import("app/mcp_management_coordinator.zig");
 const app_paths = @import("app/paths.zig");
+const data_directories = @import("app/data_directories.zig");
 const sensitive_places = @import("app/sensitive_places.zig");
 const office_skill_root = @import("app/office_skill_root.zig");
 const app_platform = @import("app/platform.zig");
@@ -1460,6 +1461,7 @@ fn createAgentRuntime(
     protected_write_patterns: []const []const u8,
     session_id_floor: u64,
 ) !*agent.Runtime {
+    comptime agent.checkPermissionRules(data_directories.deny_pattern_count, sensitiveCommandWords());
     return agent.Runtime.init(io, std.heap.c_allocator, .{
         .log_sink = logging.sink(),
         .max_sessions = 50,
@@ -1546,7 +1548,7 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
     const state_dir = state.directory(init.gpa) catch
         execution_server.hardExit(@intFromEnum(execution_mode.Exit.resource_unavailable));
     // MetaWork's own data, closed to built-in Write and Edit in every mode.
-    const protected_write_patterns = app_paths.protectedWritePatterns(init.gpa, data_root) catch
+    const protected_write_patterns = data_directories.agentDenyPatterns(init.gpa, data_root) catch
         execution_server.hardExit(@intFromEnum(execution_mode.Exit.resource_unavailable));
     const capturing = installed: {
         fault.install(init.io, .{
@@ -2483,9 +2485,8 @@ test "every Host store kept in the data directory is closed to built-in Write an
     // folder of the root (macOS and Linux).
     const sdk_instance_lock = native_sdk.app_dirs.app_data.layout.data;
     for ([_][]const u8{ app_settings.directory_name, fault.directory_name, product_drafts.store.directory_name, product_memory.store.directory_name, office_component.directory_name, sdk_instance_lock }) |name| {
-        var found = false;
-        for (app_paths.protected_data_directories) |directory| found = found or std.mem.eql(u8, directory, name);
-        try std.testing.expect(found);
+        const directory = std.meta.stringToEnum(data_directories.Directory, name) orelse return error.UnregisteredDirectory;
+        try std.testing.expect(std.mem.indexOfScalar(data_directories.Directory, data_directories.protected, directory) != null);
     }
 }
 

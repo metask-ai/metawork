@@ -153,6 +153,7 @@ pub const Event = enum {
     @"execution.fault_capture_unavailable",
     @"agent.runtime_create_failed",
     @"agent.runtime_shutdown_failed",
+    @"agent.write_rules_not_carried",
     @"app.timer_gap",
     @"host_tool.failed",
     @"host_tool.image_saved",
