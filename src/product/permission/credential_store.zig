@@ -1,11 +1,12 @@
 //! Detects shell commands that reach OS credential stores (macOS Keychain,
 //! Linux Secret Service, Windows Credential Manager).
 //!
-//! Mirrors AgentCore's `credential_store.mentions` safety ceiling so MetaWork
-//! never auto-allows a `Bash` command in `full_access` that AgentCore routed
-//! under `core_safety`, including compound commands that also match a MetaWork
-//! sensitive-word routing rule (for example `ls ~/.ssh && security
-//! find-generic-password -w`).
+//! A `Bash` command matching a MetaWork sensitive-word routing rule runs
+//! unasked in `full_access` unless it also reaches one of these stores (for
+//! example `ls ~/.ssh && security find-generic-password -w`). AgentCore itself
+//! asks in `full_access` only about a command that would write a stored
+//! password into a file or export a keychain; it names that in the request's
+//! `reason`, which Product honours next to this check.
 
 const std = @import("std");
 

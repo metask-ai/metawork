@@ -1269,7 +1269,9 @@ pub const PolicyKeys = struct {
         if (permission.tool.namespace == .builtin and std.mem.eql(u8, permission.tool.name, "Bash")) {
             const bash = try bashCommandFacts(allocator, permission.arguments_json);
             result.command_place = bash.place;
-            result.reaches_credential_store = bash.reaches_credential_store;
+            // AgentCore names a command that would write a stored password
+            // into a file, which it may find where `mentions` does not.
+            result.reaches_credential_store = bash.reaches_credential_store or permission.reason != null;
         }
         if (permission.tool.namespace == .host and std.mem.eql(u8, permission.tool.name, agent.mcp_manage.name)) {
             var problem: agent.mcp_manage.Problem = .malformed;

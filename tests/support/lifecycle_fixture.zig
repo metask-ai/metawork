@@ -2955,7 +2955,7 @@ pub fn sessionRunInput(
                     .session = handle,
                     .run_id = run_id,
                     .session_id = sdk.bytesView(session.session_id[0..session.session_id_len]),
-                    .reserved = [_]u64{0} ** 2,
+                    .job_id = sdk.bytesView(""),
                 },
                 sdk.bytesView(request_json),
                 &response,
@@ -3494,7 +3494,7 @@ pub fn emitInputEvent(session: *FakeSession, handle: ?*wire.SessionHandle, run_i
         .session = handle,
         .run_id = run_id,
         .session_id = sdk.bytesView(session.session_id[0..session.session_id_len]),
-        .reserved = @splat(0),
+        .job_id = sdk.bytesView(""),
     };
     return callback(session.callbacks.ctx, &context, sdk.bytesView(json)) == wire.EVENT_CONTINUE;
 }

@@ -27,9 +27,9 @@
 //!   6. Built-in Bash in full access: allowed when routed by MetaWork's own
 //!      sensitive-word rule (`command_place != null`) and it does not reach an
 //!      OS credential store; commands without a sensitive-word match (raised by
-//!      AgentCore's own safety ceiling) or reaching a credential store (or whose
-//!      arguments cannot be inspected) fall through so AgentCore's safety
-//!      ceiling still asks a person.
+//!      AgentCore's own safety ceiling), reaching a credential store, writing a
+//!      stored password into a file as AgentCore reads them, or whose arguments
+//!      cannot be inspected fall through and still ask a person.
 //!   7. MCP tools: installing the server and ticking the tool authorized it,
 //!      so outside full access a call AgentCore asked about by its own mode is
 //!      allowed. Not allowed here: a tool the server's last complete listing
@@ -42,9 +42,9 @@
 //!   9. Remembered allows of this Task, in every mode.
 //!  10. Otherwise a person (or the reviewer) decides; in full access, what
 //!      still reaches here is AgentCore's own safety ceiling (protected file
-//!      writes or credential-store commands) or costlier host tools, which stay
-//!      a person's call; outside full access, a command or MCP arguments naming
-//!      a sensitive place always goes to a person.
+//!      writes, or stored passwords written into files) or costlier host
+//!      tools, which stay a person's call; outside full access, a command or
+//!      MCP arguments naming a sensitive place always goes to a person.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -52,7 +52,7 @@ const agent = @import("metawork_agent_contract");
 pub const sensitive = @import("sensitive.zig");
 /// Commands whose remembered allow the card cannot state in full.
 pub const command_programs = @import("command_programs.zig");
-/// Shell commands reaching OS credential stores (mirroring AgentCore's safety ceiling).
+/// Shell commands reaching OS credential stores.
 pub const credential_store = @import("credential_store.zig");
 
 pub const Mode = enum { approval_required, full_access };
@@ -238,8 +238,9 @@ pub const Request = struct {
     fetch: ?Fetch = null,
     /// The sensitive place a Bash command names in its text.
     command_place: ?sensitive.Id = null,
-    /// True when a built-in Bash command reaches an OS credential store or
-    /// its arguments could not be inspected (fail closed).
+    /// True when a built-in Bash command reaches an OS credential store,
+    /// AgentCore says it would write a stored password into a file, or its
+    /// arguments could not be inspected (fail closed).
     reaches_credential_store: bool = false,
     /// An MCP tool.
     mcp: ?Mcp = null,
@@ -371,10 +372,10 @@ pub fn decide(request: Request, facts: Facts) Outcome {
     // In full access, AgentCore still routes Bash commands matching MetaWork's
     // fixed sensitive-word rules so a live mid-Run switch back to manual takes
     // effect on the very next call. Auto-allow only those routed commands
-    // (`command_place != null`) unless they also reach an OS credential store
-    // (AgentCore's safety ceiling) or could not be inspected; an unrouted Bash
-    // request (`command_place == null`) in full access could only have come
-    // from AgentCore's own safety ceiling and stays a person's call.
+    // (`command_place != null`) unless they also reach an OS credential store,
+    // as MetaWork or AgentCore reads them, or could not be inspected; an
+    // unrouted Bash request (`command_place == null`) in full access could only
+    // have come from AgentCore's own safety ceiling and stays a person's call.
     if (facts.mode == .full_access and
         request.tool_namespace == .builtin and
         std.mem.eql(u8, request.tool_name, "Bash") and
