@@ -39,7 +39,7 @@ import type { DraftAudience } from "./attachments.ts";
 import type { ComposerDrafts } from "./drafts.ts";
 import type { ComposerNavigation, ComposerSubmission } from "./submission.ts";
 
-/** The Host requests the handoff sends itself (D13). */
+/** The Host requests the handoff sends itself. */
 type HandoffHost = {
   tasks: Pick<BridgeClient["tasks"], "create" | "reconcileHandoff">;
 } & Pick<BridgeClient, "readInboxTask">;
@@ -68,7 +68,7 @@ export type HandoffDraftInput = {
 
 /**
  * Which inbox handoff the new task's draft shows, if any, and what is in
- * flight for it (plan §10.19). The handoff's draft has its own slot, so
+ * flight for it. The handoff's draft has its own slot, so
  * `useComposerDrafts` holds this to know which draft shows.
  */
 export function useHandoffDraft(input: HandoffDraftInput) {
@@ -142,7 +142,7 @@ export type HandoffCreation = {
 };
 
 /**
- * The inbox handoff in the new task's draft (plan §10.19.2): a new task's
+ * The inbox handoff in the new task's draft: a new task's
  * draft with a source. The inbox's controls start and resume it; this
  * writes its record, creates its Task with the source, checks a creation
  * whose outcome was lost, and moves its draft to the Task it made.

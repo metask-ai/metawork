@@ -1,7 +1,7 @@
 // The Settings page for view tests, driven by one set of props.
 //
 // The page is the app layer's shell, and each section is its feature's
-// view (plan D8): app/settings/Settings.tsx composes them from the App's
+// view: app/settings/Settings.tsx composes them from the App's
 // hooks. The tests drive the views through props instead, so this returns a
 // component that takes the props the page took before it was split, and
 // gives each to the shell or to the view that now owns it. It composes the

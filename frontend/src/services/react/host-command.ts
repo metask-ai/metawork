@@ -8,7 +8,7 @@ import {
 } from "./runtime.ts";
 
 /**
- * The commands other features must see in flight (plan §6, D4): a closed
+ * The commands other features must see in flight: a closed
  * list, so what blocks another feature is named here, where review sees it.
  * Everything else a feature keeps to itself, in `pending`.
  */
@@ -93,7 +93,7 @@ export type HostCommandOutcome<T> =
   | { kind: "unavailable" };
 
 export type HostCommandCall<T> = {
-  /** Enters the shared registry while in flight (plan §6). */
+  /** Enters the shared registry while in flight. */
   key?: HostCommandKey;
   /**
    * Its feedback: shown pending from the start, and settled with
@@ -187,8 +187,8 @@ async function outcomeOf<T>(
 }
 
 /**
- * Runs Host commands for a UI, owning what every one of them needs
- * (plan §5.3): the continuation after an await belongs to the generation it
+ * Runs Host commands for a UI, owning what every one of them needs: the
+ * continuation after an await belongs to the generation it
  * began in (and, `fence: "securityEpoch"`, its security epoch), and an
  * older one's result never reaches the caller (`stale`); in-flight state is
  * counted by that fence, so a new generation starts with none; the

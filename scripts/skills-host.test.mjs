@@ -447,7 +447,7 @@ test("the catalog refresh outlives the page: back on it, it still runs, one at a
   assert.equal(shown(refreshFailed), true);
 });
 
-// Plan §5.2, D9: these results reached the page before the migration.
+// A result of an older generation never reaches the page.
 
 test("a result that arrives in a newer generation is dropped: no refresh, nothing in flight", async (ctx) => {
   const reply = deferred();
@@ -570,7 +570,7 @@ test("an import the Host prepared for an older generation is released, not shown
 
 // Without the generation key: the page that sent a command stays mounted
 // in the new generation, and its own cleanup must end what it holds in
-// flight once the old result arrives (plan §10.10, the stale rejection).
+// flight once the old result arrives (the stale rejection).
 
 /**
  * The page with the feature's commands, as one generation's page. Its

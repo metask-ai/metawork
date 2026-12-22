@@ -43,7 +43,7 @@ import type { DraftAudience } from "./attachments.ts";
 import type { ComposerDrafts } from "./drafts.ts";
 import { newComposerOperationId } from "../drafts.ts";
 
-/** The Host requests the submission sends itself (D13). */
+/** The Host requests the submission sends itself. */
 type SubmissionHost = {
   tasks: Pick<BridgeClient["tasks"], "create" | "sendInput" | "stop">;
 } & Pick<BridgeClient, "fetchSnapshot">;
@@ -226,7 +226,7 @@ export type SubmissionSend = {
 };
 
 /**
- * The Composer's submission engine (plan §10.19): the sessions that send a
+ * The Composer's submission engine: the sessions that send a
  * draft, creating its Task first if it is a new task's; the local record of
  * each message until the Host projects it, and its reconciliation; the stop
  * and its feedback; the draft kept for a Task being created. The App's
@@ -595,7 +595,7 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
     }
   }, [activeTaskId, newTaskDraftActive]);
 
-  /** The acceptance hub's step on a new connection (plan §10.19.1). */
+  /** The acceptance hub's step on a new connection. */
   function startGeneration() {
     stopFeedbackController.current.reset();
     submissionSessions.current.clear();

@@ -8,7 +8,7 @@ import { useGlobalInstructions } from "./hooks.ts";
  * editor of the global instructions file, through the Host, offered while
  * the session is available. Each generation and security epoch gets an
  * editor of its own, so nothing the person saw or typed against the old
- * file stays (plan D9). `headingRef` is the page's, which focuses the
+ * file stays. `headingRef` is the page's, which focuses the
  * section's heading when it opens.
  */
 export function GlobalInstructions({

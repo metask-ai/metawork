@@ -14,7 +14,7 @@ import {
 type HostInvoke = (command: string, payload: NativeSdkJson) => Promise<unknown>;
 
 /**
- * The requests of the Host's `metawork.scheduledTasks` namespace (D13): what
+ * The requests of the Host's `metawork.scheduledTasks` namespace: what
  * each one sends and how its reply is decoded, named after its command. The
  * client exposes them as `client.scheduledTasks`; a feature takes them as
  * `Pick<BridgeClient, "scheduledTasks">`.

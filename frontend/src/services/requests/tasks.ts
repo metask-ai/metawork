@@ -49,7 +49,7 @@ type HostInvoke = (command: string, payload: NativeSdkJson) => Promise<unknown>;
 type ProcessRequestIdentity = () => { generation: string; requestId: string };
 
 /**
- * The requests of the Host's `metawork.tasks` namespace (D13): what each one
+ * The requests of the Host's `metawork.tasks` namespace: what each one
  * sends and how its reply is decoded, named after its command. The client
  * exposes them as `client.tasks`; a feature takes the ones it sends as
  * `{ tasks: Pick<TaskRequests, …> }`.
@@ -58,7 +58,7 @@ type ProcessRequestIdentity = () => { generation: string; requestId: string };
  * commands: the approvals' two first, then the completion receipt's, then
  * the Task list's six, then the Run's six, then the Composer's model choice,
  * then the submission's: the creation, the input, the stop and the inbox
- * handoff's three (plan §10.19). The Task panel sends none of them: its
+ * handoff's three. The Task panel sends none of them: its
  * requests are `metawork.files` and `metawork.outputs` (files.ts,
  * outputs.ts).
  */

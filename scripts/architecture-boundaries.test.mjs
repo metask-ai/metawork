@@ -1180,7 +1180,7 @@ test("Product Models owns custom providers independently of Account", () => {
   const control = read("src/product/control/runtime.zig");
   const app = read("src/app.zig");
   const bridgeDispatcher = read("src/bridge/dispatcher.zig");
-  // The Renderer's custom provider requests (D13: out of client.ts).
+  // The Renderer's custom provider requests, out of client.ts.
   const modelRequests = read("frontend/src/services/requests/models.ts");
   const modelSettings = read(
     "frontend/src/features/models/CustomModelsSettings.tsx",

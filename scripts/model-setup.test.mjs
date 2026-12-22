@@ -392,7 +392,7 @@ test("schedule timeout refreshes canonical state once without replaying the muta
   assert.ok(screen.getByRole("dialog", { name: "New schedule" }));
 });
 
-// Run now opens the Task it started (plan §10.8, after migration 1).
+// Run now opens the Task it started.
 
 /** A schedule state with the fixture's project and Task, and one schedule. */
 function runNowState() {

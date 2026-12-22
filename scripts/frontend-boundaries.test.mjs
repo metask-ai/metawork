@@ -975,7 +975,7 @@ test("central conversation paths use only the shared AI UI vocabulary", async ()
 
 test("Account states never replace or reinterpret the App", async () => {
   const app = await readFile(resolve(sourceRoot, "app", "App.tsx"), "utf8");
-  // The Composer's admission moved to features/composer (migration 14).
+  // The Composer's admission is in features/composer.
   const composer = await readFile(
     resolve(sourceRoot, "features", "composer", "hooks", "composer.ts"),
     "utf8",

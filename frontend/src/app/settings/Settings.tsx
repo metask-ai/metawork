@@ -23,7 +23,7 @@ import { SettingsPage } from "./SettingsPage.tsx";
 
 /**
  * The Settings page as the App opens it: each feature's section in its
- * place on the page (plan D8). What comes in is what only the App holds:
+ * place on the page. What comes in is what only the App holds:
  * the snapshot it renders, the one instance of the account's and the
  * models' commands, the updater, the T4 import row, the automatic
  * error reports setting, and where the page was opened for and how it

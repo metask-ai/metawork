@@ -37,7 +37,7 @@ type HostInvoke = (
 const untimed = 0;
 
 /**
- * The requests of the Host's `metawork.mcp` namespace (D13): what each one
+ * The requests of the Host's `metawork.mcp` namespace: what each one
  * sends and how its reply is decoded, named after its command. The client
  * exposes them as `client.mcp`; a feature takes them as
  * `Pick<BridgeClient, "mcp">`.

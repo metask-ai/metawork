@@ -14,7 +14,7 @@ type ContentProps = ComponentProps<typeof TaskContent>;
  * commands (`useTaskRun`), and what other features give it through the App
  * — the Composer's local messages and retry, the Task panel's entries, the
  * approvals' answer, the feedback reports, the recharge and the cards under
- * a Run (plan §10.19).
+ * a Run.
  *
  * It also asks once to top up when the current Run fails in view for the
  * Metask balance (BalanceRechargePrompt), with the recharge the Run's card

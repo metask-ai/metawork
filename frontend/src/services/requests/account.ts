@@ -7,7 +7,7 @@ import { decodeAccountCommandResult } from "../../contracts/decode-contracts.ts"
 type HostInvoke = (command: string, payload: NativeSdkJson) => Promise<unknown>;
 
 /**
- * The requests of the Host's `metawork.account` namespace (D13): what each
+ * The requests of the Host's `metawork.account` namespace: what each
  * one sends and how its reply is decoded, named after its command. The
  * client exposes them as `client.account`; a feature takes them as
  * `Pick<BridgeClient, "account">`.

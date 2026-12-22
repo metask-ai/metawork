@@ -38,7 +38,7 @@ type FilePreviews = Pick<
 >;
 
 /**
- * The requests of the Host's `metawork.files` namespace (D13): what each one
+ * The requests of the Host's `metawork.files` namespace: what each one
  * sends and how its reply is decoded, named after its command. The client
  * exposes them as `client.files`; a feature takes the ones it sends as
  * `{ files: Pick<FileRequests, …> }`. A preview, a description and a

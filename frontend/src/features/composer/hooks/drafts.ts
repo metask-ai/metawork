@@ -28,7 +28,7 @@ export type ComposerDraftsInput = {
 
 /**
  * Which Composer draft shows, the scope its actions belong to, and the
- * directory it is in (plan §10.19). An inbox handoff shown in the new task's
+ * directory it is in. An inbox handoff shown in the new task's
  * draft has its own slot and directory, and a new task's submission scope
  * starts over when its creation is let go, so the handoff's selection and
  * the submission sessions are held here. The Composer's Skill catalog is

@@ -3,7 +3,7 @@ import type { FileActionState } from "../../contracts/contracts.ts";
 import type { FileOperation } from "./files.ts";
 
 /**
- * The requests of the Host's `metawork.outputs` namespace (D13). The client
+ * The requests of the Host's `metawork.outputs` namespace. The client
  * exposes them as `client.outputs`. Registering an output is a file
  * operation: it runs through the same runner as `metawork.files.action`, so
  * it takes its identity from the same sequence and is cancelled through

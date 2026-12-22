@@ -385,7 +385,7 @@ test("Add to outputs is unavailable while the session is, and available again as
   );
 });
 
-// Generation semantics (plan D9): registering an output runs through
+// Generation semantics: registering an output runs through
 // useHostCommand.
 
 // The review, without the App: in it, a new generation closes the review,

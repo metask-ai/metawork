@@ -19,7 +19,7 @@ export type SettingsSection =
   | "about";
 
 /**
- * The Settings page of the app layer (plan D8): its layout, its navigation,
+ * The Settings page of the app layer: its layout, its navigation,
  * and where each section goes. The sections are their features': the page
  * holds no rule or state of theirs, only which section shows and the focus
  * and scroll that follow it.

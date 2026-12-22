@@ -17042,8 +17042,7 @@ test("an empty, completely observed change set leaves the reply footer with the 
   );
 });
 
-// Task panel rules the whole App keeps that no test above reached (feature
-// migration 11's mutation check).
+// Task panel rules the whole App keeps that no test above reaches.
 
 function panelTabs() {
   return document.querySelectorAll('#task-panel [role="tab"]');

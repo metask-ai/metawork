@@ -33,7 +33,7 @@ import { draftWithAttachments, type ComposerDraft } from "../slash.ts";
 import type { ComposerDrafts } from "./drafts.ts";
 
 /**
- * The Host requests the Composer's attachments send (D13): adds and
+ * The Host requests the Composer's attachments send: adds and
  * releases in `metawork.attachments`, thumbnails and the viewer tier in
  * `metawork.media`, and the files dropped on the window.
  */
@@ -86,7 +86,7 @@ export type ComposerAttachmentsInput = {
 };
 
 /**
- * The files a Composer draft holds (plan §10.19): adding them from the
+ * The files a Composer draft holds: adding them from the
  * picker, a paste, a drop or a conversation file; removing one; what is in
  * flight and what went wrong; the thumbnails and the viewer tier.
  */

@@ -796,7 +796,7 @@ test("an edit accepted after a new generation began leaves the draft as it is", 
   assert.equal(composerInput().value, "Written meanwhile");
 });
 
-// D9: an answer of an older generation ends in it. It shows nothing and
+// An answer of an older generation ends in it. It shows nothing and
 // reads no view in the new one (the new generation reset the feedback it
 // began), and a lost resend asks no receipt there.
 
