@@ -146,6 +146,28 @@ test("editing takes a message back only into an empty composer, never merged wit
     queuedMessageEdit(attached, { kind: "text", text: "" }, draftOf),
     { draft: { kind: "text", text: "", attachmentsReloadRequired: true } },
   );
+  // The empty text that message leaves still says its files are to be chosen
+  // again: taking back another one would drop that (#696).
+  const fileOnly = record("f", {
+    kind: "multimodal",
+    text: null,
+    attachments: [{}],
+    redacted: false,
+  });
+  const taken = queuedMessageEdit(
+    fileOnly,
+    { kind: "text", text: "" },
+    draftOf,
+  );
+  assert.deepEqual(taken.draft, {
+    kind: "text",
+    text: "",
+    attachmentsReloadRequired: true,
+  });
+  for (const next of [message, fileOnly])
+    assert.deepEqual(queuedMessageEdit(next, taken.draft, draftOf), {
+      blocked: "queue.edit_blocked.draft",
+    });
   // Anything the user is writing stays as it is: text is not merged either.
   for (const draft of [
     { kind: "text", text: "typing" },

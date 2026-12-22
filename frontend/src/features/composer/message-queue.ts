@@ -122,7 +122,12 @@ export function queuedMessageEdit(
     return { blocked: "queue.edit_blocked.starting" };
   const restored = draftOf(message);
   if (!restored) return { blocked: "queue.edit_blocked.redacted" };
-  if (composerDraftHasContent(draft))
+  // A taken-back message that was only files leaves no text, but the draft
+  // still says they are to be chosen again (#696).
+  if (
+    composerDraftHasContent(draft) ||
+    (draft.kind === "text" && draft.attachmentsReloadRequired)
+  )
     return { blocked: "queue.edit_blocked.draft" };
   return { draft: restored };
 }
