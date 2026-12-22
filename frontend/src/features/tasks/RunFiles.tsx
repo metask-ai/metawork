@@ -14,13 +14,16 @@ import { ReplyVideoGroup, type ReplyVideoItem } from "./ReplyVideo.tsx";
 import {
   descriptionFailure,
   menuFile,
-  outputShowing,
   type FileDescriber,
   type FilePreviewLoader,
   type FileThumbnailLoader,
 } from "./reply-files.ts";
 
-type Descriptions = ReadonlyMap<string, FileDescriptionResult>;
+/** Each output's answer, and what it was asked for: its path and content. */
+type Descriptions = ReadonlyMap<
+  string,
+  { asked: string; result: FileDescriptionResult }
+>;
 
 /** Whether a reply asks the Host about an output before showing it in full. */
 function described(output: OutputView): boolean {
@@ -59,17 +62,16 @@ export function RunFiles({
   const { t } = useI18n();
   const root = useRef<HTMLDivElement>(null);
   const [descriptions, setDescriptions] = useState<Descriptions | null>(null);
+  // The answers that still hold: only a file with other content is asked about
+  // again, and every one once they were out of view or could not be asked for.
+  const held = useRef<Descriptions | null>(null);
   const focused = useRef<string | null>(null);
   const identity = JSON.stringify([
     taskId,
     runId,
-    outputs.filter(described).map((output) => [
-      output.id,
-      output.displayPath,
-      // It was shown again, or changed during the turn.
-      output.sizeBytes,
-      output.updated,
-    ]),
+    outputs
+      .filter(described)
+      .map((output) => [output.id, output.displayPath, output.contentVersion]),
   ]);
   const targetOf = (output: OutputView): FileTarget => ({
     kind: "output",
@@ -80,7 +82,10 @@ export function RunFiles({
 
   useEffect(() => {
     const element = root.current;
-    if (!enabled || !describe || !element) return;
+    if (!enabled || !describe || !element) {
+      held.current = null;
+      return;
+    }
     const ask = describe;
     let controller: AbortController | null = null;
     const [task, run, rows] = JSON.parse(identity) as [
@@ -91,14 +96,24 @@ export function RunFiles({
     if (rows.length === 0) return;
     async function describeAll() {
       const current = (controller = new AbortController());
-      const next = new Map<string, FileDescriptionResult>();
-      for (const [outputId] of rows) {
+      const next = new Map<
+        string,
+        { asked: string; result: FileDescriptionResult }
+      >();
+      for (const row of rows) {
+        const [outputId] = row;
+        const asked = JSON.stringify([task, run, ...row]);
+        const earlier = held.current?.get(outputId);
+        if (earlier?.asked === asked && earlier.result.state === "ready") {
+          next.set(outputId, earlier);
+          continue;
+        }
         const result = await ask(
           { kind: "output", taskId: task, runId: run, outputId },
           { signal: current.signal, priority: "prefetch" },
         ).catch((): FileDescriptionResult => ({ state: "error", file: null }));
         if (current.signal.aborted) return;
-        next.set(outputId, result);
+        next.set(outputId, { asked, result });
       }
       // A card and a button are different elements: what held the focus in
       // the old arrangement holds it in the new one.
@@ -108,6 +123,7 @@ export function RunFiles({
             ?.closest("[data-output-id]")
             ?.getAttribute("data-output-id")) ||
         null;
+      held.current = next;
       setDescriptions(next);
     }
     if (typeof IntersectionObserver === "undefined") {
@@ -121,6 +137,7 @@ export function RunFiles({
         } else {
           controller?.abort();
           controller = null;
+          held.current = null;
         }
       },
       { rootMargin: "240px" },
@@ -159,7 +176,7 @@ export function RunFiles({
       );
       continue;
     }
-    const result = descriptions?.get(output.id);
+    const result = descriptions?.get(output.id)?.result;
     const target = targetOf(output);
     const openable = output.open !== undefined;
     const description = result?.state === "ready" ? result.file : null;
@@ -171,7 +188,7 @@ export function RunFiles({
         // Only a description of older history knows its size in advance.
         size: description?.kind === "image" ? description : undefined,
         openable,
-        showing: outputShowing(output),
+        contentVersion: output.contentVersion,
       });
       continue;
     }
@@ -180,7 +197,7 @@ export function RunFiles({
         target,
         displayPath: output.displayPath,
         openable,
-        showing: outputShowing(output),
+        contentVersion: output.contentVersion,
       });
       continue;
     }

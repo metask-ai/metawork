@@ -11,11 +11,10 @@ import {
 } from "./media-calls.ts";
 import { ReplyImageGroup, type ReplyImageItem } from "./ReplyImage.tsx";
 import { ReplyVideoGroup, type ReplyVideoItem } from "./ReplyVideo.tsx";
-import {
-  outputShowing,
-  type FileDescriber,
-  type FilePreviewLoader,
-  type FileThumbnailLoader,
+import type {
+  FileDescriber,
+  FilePreviewLoader,
+  FileThumbnailLoader,
 } from "./reply-files.ts";
 import { useProcessRecords, type RunToolSource } from "./run-tools.ts";
 
@@ -95,7 +94,7 @@ export function RunMedia({
       target: { kind: "output", taskId, runId, outputId: tile.output.id },
       displayPath: tile.output.displayPath,
       openable: tile.output.open !== undefined,
-      showing: outputShowing(tile.output),
+      contentVersion: tile.output.contentVersion,
     });
     return { key: tile.key, item: items.length - 1 };
   });

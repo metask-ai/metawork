@@ -79,37 +79,44 @@ function useOutputDescriptions(
   outputs: readonly Output[],
   describe: FileDescriber | undefined,
 ): ReadonlyMap<string, FileDescription> {
-  const [answered, setAnswered] = useState<{
-    identity: string;
-    files: ReadonlyMap<string, FileDescription>;
-  } | null>(null);
+  // What the Host said of each row, by the row and the content it had then.
+  const [answered, setAnswered] = useState(none);
+  // The answers that still hold: only a row with other content is asked about
+  // again, and every row once the Host could not be asked for a while.
+  const held = useRef(none);
   const focused = useRef<string | null>(null);
-  const identity = JSON.stringify([
-    taskId,
-    outputs
-      .filter(describedRow)
-      .map((output) => [
-        output.runId,
-        output.id,
-        output.displayPath,
-        output.sizeBytes,
-        output.updated ?? false,
-      ]),
-  ]);
+  const rowOf = (output: Output) =>
+    JSON.stringify([
+      taskId,
+      output.runId,
+      output.id,
+      output.displayPath,
+      output.contentVersion,
+    ]);
+  const identity = JSON.stringify(outputs.filter(describedRow).map(rowOf));
   useEffect(() => {
-    if (!describe) return;
+    if (!describe) {
+      held.current = none;
+      return;
+    }
     const ask = describe;
     const controller = new AbortController();
-    const [task, rows] = JSON.parse(identity) as [string, [string, string][]];
+    const rows = JSON.parse(identity) as string[];
     void (async () => {
       const files = new Map<string, FileDescription>();
-      for (const [runId, outputId] of rows) {
+      for (const row of rows) {
+        const file = held.current.get(row);
+        if (file) {
+          files.set(row, file);
+          continue;
+        }
+        const [task, runId, outputId] = JSON.parse(row) as string[];
         const result = await ask(
           { kind: "output", taskId: task, runId, outputId },
           { signal: controller.signal, priority: "prefetch" },
         ).catch(() => null);
         if (controller.signal.aborted) return;
-        if (result?.state === "ready") files.set(outputId, result.file);
+        if (result?.state === "ready") files.set(row, result.file);
       }
       // A row that becomes a button is a new element: keep the focus it held.
       focused.current =
@@ -118,7 +125,8 @@ function useOutputDescriptions(
             ?.closest("[data-output-id]")
             ?.getAttribute("data-output-id")) ||
         null;
-      setAnswered({ identity, files });
+      held.current = files;
+      setAnswered(files);
     })();
     return () => controller.abort();
   }, [root, identity, describe]);
@@ -134,7 +142,13 @@ function useOutputDescriptions(
     if (row && !row.contains(document.activeElement))
       row.focus({ preventScroll: true });
   }, [root, answered]);
-  return describe && answered?.identity === identity ? answered.files : none;
+  if (!describe) return none;
+  return new Map(
+    outputs.flatMap((output): [string, FileDescription][] => {
+      const file = answered.get(rowOf(output));
+      return file ? [[output.id, file]] : [];
+    }),
+  );
 }
 
 export function RunOutputs({
@@ -283,16 +297,13 @@ export function RunOutputs({
                     output.displayPath,
                     output.redacted,
                     output.open,
-                    output.sizeBytes,
+                    output.contentVersion,
                     disabled,
                     !!onPreview,
                   ])}
                 >
                   {media && visible[index] && (
-                    <div
-                      className="run-output-media"
-                      key={JSON.stringify(output)}
-                    >
+                    <div className="run-output-media">
                       {kind === "image" ? (
                         <ReplyImage
                           target={target}
@@ -305,6 +316,7 @@ export function RunOutputs({
                               : undefined
                           }
                           openable={!!output.open}
+                          contentVersion={output.contentVersion}
                           enabled
                           load={loadPreview}
                           loadThumbnail={loadThumbnail}
@@ -317,6 +329,7 @@ export function RunOutputs({
                           target={target}
                           displayPath={output.displayPath}
                           openable={!!output.open}
+                          contentVersion={output.contentVersion}
                           load={loadPreview}
                           describe={describe}
                           thumbnail

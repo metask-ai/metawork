@@ -17,6 +17,8 @@ export interface PreviewImageResource {
 export function PreviewImageView(props: {
   image: PreviewImageResource;
   alt: string;
+  /** Decodes it out of sight, for one still shown in its place. */
+  hidden?: boolean;
   /** The size it is shown at, once its orientation is known. */
   onReady?: (width: number, height: number) => void;
   onFailure?: () => void;
@@ -27,11 +29,13 @@ export function PreviewImageView(props: {
 function DecodedPreviewImage({
   image,
   alt,
+  hidden,
   onReady,
   onFailure,
 }: {
   image: PreviewImageResource;
   alt: string;
+  hidden?: boolean;
   onReady?: (width: number, height: number) => void;
   onFailure?: () => void;
 }) {
@@ -103,6 +107,7 @@ function DecodedPreviewImage({
   return (
     <span
       className="file-preview-decoded"
+      hidden={hidden}
       data-ready={ready}
       style={{ aspectRatio: ratio }}
       aria-busy={!ready}

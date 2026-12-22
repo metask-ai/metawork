@@ -1262,7 +1262,10 @@ export type OutputKind = (typeof outputKinds)[number];
 /// One output of a Run, whatever made it: what it is and where it shows in
 /// the reply decide how it is shown. `kind`, `anchor` and `sizeBytes` are null
 /// only for records from older history: a delivery with no kind or place, or
-/// generated media with no bytes to check against.
+/// generated media with no bytes to check against. `contentVersion` is opaque:
+/// a new one means the output holds other content than before, so what was
+/// read of it is read again. It is null when there is no size, or the path is
+/// hidden.
 export type OutputView = {
   updated?: true;
   // Where the Host opens this file; absent when it does not.
@@ -1272,6 +1275,7 @@ export type OutputView = {
   kind: OutputKind | null;
   anchor: PresentationAnchor | null;
   sizeBytes: string | null;
+  contentVersion: string | null;
   redacted: boolean;
 };
 export type ConversationOutputView = OutputView & { runId: string };

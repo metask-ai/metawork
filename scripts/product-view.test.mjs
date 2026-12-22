@@ -467,6 +467,15 @@ test("Output wire consumes only bounded trusted metadata and rejects path author
       row.locator = "secret.docx";
     },
     (row) => {
+      delete row.contentVersion;
+    },
+    (row) => {
+      row.contentVersion = null;
+    },
+    (row) => {
+      row.contentVersion = "02".repeat(32);
+    },
+    (row) => {
       row.sha256 = "fake";
     },
   ]) {
@@ -498,6 +507,7 @@ test("Output wire consumes only bounded trusted metadata and rejects path author
     displayPath: "",
     redacted: true,
     sizeBytes: "18446744073709551615",
+    contentVersion: null,
   });
   assert.equal(
     decodeAppSnapshot(hidden).taskPage.task.runs[0].outputs[0].sizeBytes,
@@ -570,7 +580,12 @@ test("the conversation lists each output once per path, whatever made it", () =>
   assert.deepEqual(decoded.conversationOutputs[0], generated);
   assert.deepEqual(decoded.conversationOutputs[1], delivered);
   // Media generated before every output was read: no bytes to check.
-  const video = { ...generated, kind: "video", sizeBytes: null };
+  const video = {
+    ...generated,
+    kind: "video",
+    sizeBytes: null,
+    contentVersion: null,
+  };
   delete video.open;
   assert.deepEqual(
     decodeAppSnapshot(list(video)).taskPage.task.conversationOutputs,
@@ -587,7 +602,9 @@ test("the conversation lists each output once per path, whatever made it", () =>
     [{ ...generated, kind: "audio" }],
     [{ ...generated, generated: "image" }],
     [{ ...generated, fileReferenceId: "file-3-1-4-1" }],
-    [{ ...generated, kind: "file", sizeBytes: null }],
+    [{ ...generated, kind: "file", sizeBytes: null, contentVersion: null }],
+    [{ ...generated, contentVersion: null }],
+    [{ ...hidden, contentVersion: generated.contentVersion }],
     [{ ...generated, runId: "999" }],
     [{ ...generated, displayPath: "../sky.png" }],
     [{ ...hidden, open: "default_app" }],

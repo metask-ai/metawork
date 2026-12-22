@@ -5829,6 +5829,7 @@ test("presentation anchors are strict and lossless for both messages and outputs
         presentationOrder: "18446744073709551613",
       },
       sizeBytes: "3",
+      contentVersion: "0a0a0a0a0a0a0a0a",
       redacted: false,
     },
   ];
@@ -5856,6 +5857,7 @@ test("an output is read by its kind and place, never by how it was made", () => 
     kind: "video",
     anchor: null,
     sizeBytes: "3",
+    contentVersion: "0a0a0a0a0a0a0a0a",
     redacted: false,
     ...values,
   });
@@ -5864,7 +5866,9 @@ test("an output is read by its kind and place, never by how it was made", () => 
     // From older history: a delivery with no kind or place, and media
     // generated before outputs were read, with no bytes.
     row({ kind: null }),
-    row({ sizeBytes: null }),
+    row({ sizeBytes: null, contentVersion: null }),
+    // A hidden path keeps its size alone.
+    row({ displayPath: "", redacted: true, contentVersion: null }),
   ]) {
     run.outputs = [output];
     assert.deepEqual(decodeAppSnapshot(value).tasks[0].runs[0].outputs, [
@@ -5872,8 +5876,17 @@ test("an output is read by its kind and place, never by how it was made", () => 
     ]);
   }
   for (const output of [
-    row({ kind: null, sizeBytes: null }),
-    row({ kind: "file", sizeBytes: null }),
+    row({ kind: null, sizeBytes: null, contentVersion: null }),
+    row({ kind: "file", sizeBytes: null, contentVersion: null }),
+    // A version is of the bytes the size is of, and of no hidden file.
+    row({ sizeBytes: null }),
+    row({ contentVersion: null }),
+    row({ displayPath: "", redacted: true }),
+    row({ contentVersion: "0A0a0a0a0a0a0a0a" }),
+    row({ contentVersion: "0a0a0a0a0a0a0a" }),
+    row({ contentVersion: "0a".repeat(32) }),
+    row({ contentVersion: 7 }),
+    row({ contentVersion: undefined }),
     row({ kind: "document" }),
     row({ generated: "video" }),
     row({ fileReferenceId: "file-3-5-2-1" }),

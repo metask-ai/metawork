@@ -5293,6 +5293,7 @@ async function renderReferenceApp(ctx) {
     kind: "file",
     anchor: null,
     sizeBytes: "12",
+    contentVersion: "0a0a0a0a0a0a0a0a",
     redacted: false,
   };
   run.outputs = [output];

@@ -136,6 +136,9 @@ const { ReplyImage } = await vite.ssrLoadModule(
 const { ReplyVideo, ReplyVideoGroup } = await vite.ssrLoadModule(
   "/src/features/tasks/ReplyVideo.tsx",
 );
+const { RunOutputs } = await vite.ssrLoadModule(
+  "/src/features/tasks/RunOutputs.tsx",
+);
 const { RunFiles } = await vite.ssrLoadModule(
   "/src/features/tasks/RunFiles.tsx",
 );
@@ -16143,87 +16146,277 @@ test("reply image releases late previews after reference replacement and unmount
   assert.equal(late.release.mock.callCount(), 1);
 });
 
-test("a picture delivered again in its turn is read again; one that was not keeps its read", async (ctx) => {
+// The Host's reduced images: every read of one file has the same id, and a
+// released one is no longer valid.
+function reducedReads(ctx) {
   const reads = [];
-  const output = {
-    id: imageOutputId("chart"),
-    displayPath: "results/chart.png",
-    kind: "image",
-    anchor: { afterOutputCount: 0, presentationOrder: "1" },
-    sizeBytes: "10",
-    redacted: false,
-  };
-  const loadThumbnail = thumbnailFrom(async (target) => {
-    const result = imagePreviewResult(ctx);
-    reads.push({ target, result });
-    return result;
-  });
-  const files = (outputs) =>
-    localizedView(
-      createElement(RunFiles, {
-        taskId: "3",
+  const loadThumbnail = (target, options) =>
+    new Promise((resolve) => {
+      const image = Object.assign(
+        previewImageFixture(
+          Buffer.from(`read-${reads.length}`).toString("base64"),
+        ),
+        { id: `thumb:1:${JSON.stringify(target)}` },
+      );
+      const release = ctx.mock.fn(() => image.dispose());
+      reads.push({
+        target,
+        options,
+        src: image.src,
+        release,
+        answer: (result) =>
+          act(async () =>
+            resolve(result ?? { state: "ready", image, source: null, release }),
+          ),
+      });
+    });
+  return { reads, loadThumbnail };
+}
+// The pictures of a tile or a row, and which of them are out of sight.
+const shownPictures = (container) =>
+  Array.from(container.querySelectorAll(".file-preview-decoded"), (box) => [
+    box.querySelector("img").getAttribute("src"),
+    box.hidden ? "hidden" : box.dataset.ready === "true" ? "shown" : "decoding",
+  ]);
+async function decodePicture(img) {
+  img.decode = async () => {};
+  await act(async () => fireEvent.load(img));
+}
+
+const chartOutput = {
+  id: imageOutputId("chart"),
+  displayPath: "results/chart.png",
+  kind: "image",
+  anchor: { afterOutputCount: 0, presentationOrder: "1" },
+  sizeBytes: "10",
+  contentVersion: "0000000000000001",
+  redacted: false,
+};
+const outputSurfaces = {
+  // The conversation's list keeps the place and the Run of the first showing.
+  "the open outputs list": (outputs, props) =>
+    createElement(RunOutputs, {
+      taskId: "3",
+      outputs: outputs.map((output) => ({
+        ...output,
+        anchor: { afterOutputCount: 0, presentationOrder: "1" },
         runId: "7",
-        outputs,
+      })),
+      onPreview() {},
+      ...props,
+    }),
+  "a reply": (outputs, props) =>
+    createElement(RunFiles, {
+      taskId: "3",
+      runId: "7",
+      outputs,
+      enabled: true,
+      ...props,
+    }),
+};
+for (const [name, surface] of Object.entries(outputSurfaces)) {
+  test(`${name} shows a picture's new content in place of the old, as long as it is, with nothing blank between`, async (ctx) => {
+    const { reads, loadThumbnail } = reducedReads(ctx);
+    const props = {
+      loadThumbnail,
+      load: async () => assert.fail("no viewer was opened"),
+      loadPreview: async () => assert.fail("no viewer was opened"),
+      describe: async () => assert.fail("its record says it is an image"),
+    };
+    const page = (output) => localizedView(surface([output], props));
+    const view = render(page(chartOutput));
+    assert.equal(reads.length, 1);
+    await reads[0].answer();
+    await decodePicture(view.container.querySelector("img"));
+    assert.deepEqual(shownPictures(view.container), [[reads[0].src, "shown"]]);
+
+    // Shown again as it was, later in the turn: nothing to read.
+    const again = {
+      ...chartOutput,
+      anchor: { afterOutputCount: 1, presentationOrder: "4" },
+    };
+    view.rerender(page(again));
+    await act(async () => {});
+    assert.equal(reads.length, 1);
+
+    // The turn ended and its record is of other bytes, as many as before.
+    const changed = { ...again, contentVersion: "0000000000000002" };
+    view.rerender(page(changed));
+    assert.equal(reads.length, 2);
+    assert.deepEqual(reads[1].target, imageOutputTarget("chart"));
+    assert.deepEqual(shownPictures(view.container), [[reads[0].src, "shown"]]);
+    await reads[1].answer();
+    assert.deepEqual(shownPictures(view.container), [
+      [reads[0].src, "shown"],
+      [reads[1].src, "hidden"],
+    ]);
+    assert.equal(reads[0].release.mock.callCount(), 0);
+    const next = view.container.querySelectorAll("img")[1];
+    await decodePicture(next);
+    assert.deepEqual(shownPictures(view.container), [[reads[1].src, "shown"]]);
+    assert.ok(
+      view.container.querySelector("img") === next,
+      "the picture was decoded again as it took its place",
+    );
+    assert.equal(reads[0].release.mock.callCount(), 1);
+
+    // Two changes in a row: the read of the first is given up.
+    view.rerender(page({ ...changed, contentVersion: "0000000000000003" }));
+    view.rerender(page({ ...changed, contentVersion: "0000000000000004" }));
+    assert.equal(reads.length, 4);
+    assert.equal(reads[2].options.signal.aborted, true);
+    await reads[2].answer();
+    assert.equal(reads[2].release.mock.callCount(), 1);
+    assert.deepEqual(shownPictures(view.container), [[reads[1].src, "shown"]]);
+
+    // The new content cannot be read: the old one does not stand for it.
+    await reads[3].answer({ state: "missing" });
+    assert.deepEqual(shownPictures(view.container), []);
+    assert.ok(view.container.querySelector(".reply-image-placeholder"));
+    assert.equal(reads[1].release.mock.callCount(), 1);
+    view.unmount();
+    assert.deepEqual(
+      reads.map(({ release }) => release.mock.callCount()),
+      [1, 1, 1, 0],
+    );
+  });
+}
+
+test("a picture that waits for its new content gives up its room when there is none for it", async (ctx) => {
+  const { reads, loadThumbnail } = reducedReads(ctx);
+  const page = (contentVersion) =>
+    localizedView(
+      createElement(ReplyImage, {
+        target: imageOutputTarget("chart"),
+        displayPath: "results/chart.png",
+        contentVersion,
         enabled: true,
-        load: async () => imagePreviewResult(ctx),
         loadThumbnail,
-        describe: async () => new Promise(() => {}),
-        onOpen() {},
       }),
     );
-  const view = render(files([output]));
-  await waitFor(() => assert.equal(reads.length, 1));
-  await waitFor(() => assert.ok(view.container.querySelector("img")));
-  view.rerender(files([{ ...output }]));
-  assert.equal(reads.length, 1);
+  const view = render(page("1"));
+  await reads[0].answer();
+  await decodePicture(view.container.querySelector("img"));
+  view.rerender(page("2"));
+  await reads[1].answer({ state: "capacity" });
+  assert.equal(reads[0].release.mock.callCount(), 1);
+  assert.equal(reads.length, 3);
+  assert.deepEqual(shownPictures(view.container), []);
+  assert.ok(view.container.querySelector('[aria-busy="true"]'));
+  await reads[2].answer();
+  await decodePicture(view.container.querySelector("img"));
+  assert.deepEqual(shownPictures(view.container), [[reads[2].src, "shown"]]);
+  // With nothing left to give up, it says that there is no room.
+  view.rerender(page("3"));
+  await reads[3].answer({ state: "capacity" });
+  await reads[4].answer({ state: "capacity" });
+  assert.equal(reads.length, 5);
+  assert.ok(view.container.querySelector(".reply-image-retry"));
+});
 
-  // Presented again: the same record, with a later place and a new size.
-  for (const again of [
-    { ...output, sizeBytes: "20" },
-    {
-      ...output,
-      sizeBytes: "20",
-      anchor: { afterOutputCount: 1, presentationOrder: "4" },
-    },
-  ]) {
-    const before = reads.at(-1);
-    const count = reads.length;
-    view.rerender(files([again]));
-    await waitFor(() => assert.equal(reads.length, count + 1));
-    assert.deepEqual(reads.at(-1).target, imageOutputTarget("chart"));
-    await waitFor(() =>
-      assert.equal(before.result.release.mock.callCount(), 1),
+const videoOutput = (name, contentVersion) => ({
+  id: videoOutputId(name),
+  displayPath: `results/${name}.mp4`,
+  kind: "video",
+  anchor: { afterOutputCount: 0, presentationOrder: "1" },
+  sizeBytes: "10",
+  contentVersion,
+  redacted: false,
+});
+for (const [name, surface, others] of [
+  ["the open outputs list", outputSurfaces["the open outputs list"], []],
+  ["a reply with one video", outputSurfaces["a reply"], []],
+  ["a reply with several", outputSurfaces["a reply"], ["lake"]],
+]) {
+  test(`${name} shows a video's new cover in place of the old, with nothing blank between`, async (ctx) => {
+    ctx.mock.method(window.HTMLMediaElement.prototype, "pause", () => {});
+    // A canvas knows the video whose frame it holds.
+    ctx.mock.method(
+      window.HTMLCanvasElement.prototype,
+      "getContext",
+      function () {
+        return {
+          drawImage: (source) => {
+            this.of = source.tagName === "VIDEO" ? source.src : source.of;
+          },
+        };
+      },
     );
-    await waitFor(() => assert.ok(view.container.querySelector("img")));
-    assert.equal(reads.at(-1).result.release.mock.callCount(), 0);
-  }
-});
+    const reads = [];
+    const load = async (target) => {
+      const id = videoOutputId("wave") === target.outputId ? "wave" : "other";
+      const count = reads.filter((read) => read.id === id).length;
+      const result = videoPreviewResult(ctx, `${id}-${count + 1}`);
+      reads.push({ id, result });
+      return result;
+    };
+    const waves = () => reads.filter((read) => read.id === "wave");
+    const page = (contentVersion, order = "1") =>
+      localizedView(
+        surface(
+          [
+            {
+              ...videoOutput("wave", contentVersion),
+              anchor: { afterOutputCount: 0, presentationOrder: order },
+            },
+            ...others.map((other) => videoOutput(other, "9")),
+          ],
+          { load, loadPreview: load },
+        ),
+      );
+    const view = render(page("1"));
+    // What the first tile shows: a still, or the video itself.
+    const cover = () => {
+      const tile = view.container.querySelector(".reply-video");
+      return [
+        ...Array.from(tile.querySelectorAll("canvas"), (canvas) => canvas.of),
+        ...Array.from(tile.querySelectorAll("video"), (video) =>
+          video.hidden ? null : video.src,
+        ).filter(Boolean),
+      ];
+    };
+    const ready = async () => {
+      for (;;) {
+        await act(async () => {});
+        const video = Array.from(view.container.querySelectorAll("video")).find(
+          (item) => !item.videoWidth,
+        );
+        if (!video) return;
+        await act(async () => loadVideoFrame(video));
+      }
+    };
+    await ready();
+    assert.deepEqual(cover(), ["blob:wave-1"]);
 
-test("a video delivered again in its turn is read again for its cover and its player", async (ctx) => {
-  mockVideoPlayback(ctx);
-  const reads = [];
-  const item = (name, showing) => ({
-    target: videoTarget(name),
-    displayPath: `results/${name}.mp4`,
-    showing,
+    // Shown again as it was: nothing to read.
+    view.rerender(page("1", "5"));
+    await ready();
+    assert.equal(waves().length, 1);
+
+    view.rerender(page("2", "5"));
+    await act(async () => {});
+    assert.equal(waves().length, 2);
+    assert.deepEqual(cover(), ["blob:wave-1"]);
+    await ready();
+    assert.deepEqual(cover(), ["blob:wave-2"]);
+    assert.equal(waves()[0].result.release.mock.callCount(), 1);
+    // The others were not read for it.
+    assert.equal(reads.length, 2 + others.length);
+
+    // The new content cannot be shown: the old one does not stand for it.
+    view.rerender(page("3", "5"));
+    await act(async () => {});
+    assert.deepEqual(cover(), ["blob:wave-2"]);
+    const failing = Array.from(view.container.querySelectorAll("video")).find(
+      (video) => video.src === "blob:wave-3",
+    );
+    await act(async () => fireEvent.error(failing));
+    assert.deepEqual(cover(), []);
+    view.unmount();
+    for (const { result } of reads)
+      assert.equal(result.release.mock.callCount(), 1);
   });
-  const load = async (target) => {
-    const result = videoPreviewResult(ctx, `read-${reads.length}`);
-    reads.push({ target, result });
-    return result;
-  };
-  const group = (items) =>
-    localizedView(createElement(ReplyVideoGroup, { items, load }));
-  const view = render(group([item("wave", "1")]));
-  const source = () => view.container.querySelector("video")?.src;
-  await waitFor(() => assert.equal(source(), "blob:read-0"));
-  view.rerender(group([item("wave", "1")]));
-  assert.equal(reads.length, 1);
-  view.rerender(group([item("wave", "2")]));
-  await waitFor(() => assert.equal(source(), "blob:read-1"));
-  assert.equal(reads[0].result.release.mock.callCount(), 1);
-  assert.deepEqual(reads[1].target, videoTarget("wave"));
-});
+}
 
 test("a picture that takes over in the file panel was decoded out of sight, with nothing blank between", async () => {
   const settled = [];

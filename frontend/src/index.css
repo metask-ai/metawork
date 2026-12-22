@@ -12031,6 +12031,9 @@ button.reply-image-open {
   display: grid;
   width: 100%;
 }
+.file-preview-decoded[hidden] {
+  display: none;
+}
 .file-preview-decoded > img {
   grid-area: 1 / 1;
 }
