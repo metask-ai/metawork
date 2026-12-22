@@ -30,7 +30,7 @@ import { snapshotStore } from "../../../stores/snapshot.ts";
 import { appendHandoffQuote, newComposerOperationId } from "../drafts.ts";
 import type { HostDraftStore } from "../host-drafts.ts";
 import {
-  composerDraftHasContent,
+  composerDraftUnsent,
   composerDraftWithinLimits,
   runInputSkill,
   type ComposerDraft,
@@ -287,7 +287,7 @@ export function useComposerHandoff(input: ComposerHandoffInput) {
     // If both drafts have edits, leave the source available for explicit use.
     const keepSource =
       recovered &&
-      (!recoveredInput || composerDraftHasContent(taskDrafts.getDraft(id)));
+      (!recoveredInput || composerDraftUnsent(taskDrafts.getDraft(id)));
     if (!keepSource) {
       // The Task's draft first, then the handoff's slot and its record.
       if (recoveredInput) taskDrafts.setDraft(id, recoveredInput);

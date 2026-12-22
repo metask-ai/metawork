@@ -24,7 +24,7 @@ import {
 } from "./drafts.ts";
 import type { HostDraftStore } from "./host-drafts.ts";
 import {
-  composerDraftHasContent,
+  composerDraftUnsent,
   draftWithoutAttachments,
   emptyComposerDraft,
   type ComposerAttachment,
@@ -234,7 +234,7 @@ export function useTaskDrafts(
   const writeDraft = useCallback(
     (taskId: string, value: ComposerDraft) => {
       const slot = { kind: "task" as const, taskId };
-      if (!composerDraftHasContent(value)) {
+      if (!composerDraftUnsent(value)) {
         store.set(slot, null);
         return;
       }
@@ -268,7 +268,7 @@ export function useTaskDrafts(
     async (taskId: string, value: ComposerDraft) => {
       drafts.setDraft(taskId, value);
       const slot = { kind: "task" as const, taskId };
-      if (!composerDraftHasContent(value)) return store.persist(slot, null);
+      if (!composerDraftUnsent(value)) return store.persist(slot, null);
       const draft = persistedDraft(value);
       return draft ? store.persist(slot, { draft }) : false;
     },
