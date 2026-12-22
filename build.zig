@@ -689,6 +689,8 @@ pub fn build(b: *std.Build) void {
             b.step("test-product-task-persistence", "Run Product Task history codec and restore tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_runtime)
             b.step("test-product-task-runtime", "Run Product Task runtime kernel tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == test_modules.product_task_agent_session)
+            b.step("test-product-task-agent-session", "Run Product Task Session binding and Conversation numbering tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_policy)
             b.step("test-product-task-policy", "Run Product Task outcome and feedback policy tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_terminal)

@@ -4843,6 +4843,9 @@ pub const Runtime = struct {
                     effects.delete(rejected_identity);
                     return true;
                 };
+                // A fact about the live Session, so it stands whether or not
+                // this checkpoint is committed; the commit writes both.
+                task.durable.compact_boundary = @max(task.durable.compact_boundary, candidate.compact_boundary);
                 switch (effects.commit(.{
                     .task_id = task.durable.id,
                     .record = &candidate.record,
@@ -10212,7 +10215,7 @@ test "Whether a queued message can be inserted has one answer for the command, t
     // What the message is decides too: an edited message, input Core
     // cannot insert, and one no longer in the queue.
     var copy = task.input_submissions.items[0];
-    copy.rewind_to_position = 3;
+    copy.edited_run_id = 3;
     try std.testing.expectEqual(@as(?task_state.InsertBlocker, .rewind), task_policy.insertBlocker(task, &copy));
     copy = task.input_submissions.items[0];
     copy.payload.?.input = .{ .skill = .{ .skill_id = "s", .catalog_revision = "r", .selection_revision = 1, .argument_values = &.{} } };
@@ -10297,7 +10300,7 @@ test "Stop keeps every queued message in the record as stopped, each with one re
     _ = try runtime.receiveInput(1, "A", .{ .text = "first" }, effects);
     _ = try runtime.receiveInput(1, "B", .{ .text = "second" }, effects);
     _ = try runtime.receiveInput(1, "edit", .{ .text = "edited" }, effects);
-    task.input_submissions.items[2].rewind_to_position = 4;
+    task.input_submissions.items[2].edited_run_id = 4;
     // One that asked for a Session restore still stops in the record.
     task.input_submissions.items[1].preparation_attempted = true;
     task.runtime.active_operation = .{ .restore = .{ .id = 8 } };
@@ -10346,7 +10349,7 @@ test "A Run that ended badly keeps one resend for each message queued behind it"
     defer task.durable.runs = &.{};
     _ = try runtime.receiveInput(1, "A", .{ .text = "queued" }, effects);
     _ = try runtime.receiveInput(1, "edit", .{ .text = "edited" }, effects);
-    task.input_submissions.items[1].rewind_to_position = 2;
+    task.input_submissions.items[1].edited_run_id = 2;
     const later = task.input_submissions.items[1].submission.presentation_order.?;
     _ = runtime.cancelWaitingInputs(1, .previous_run_ended, .{ .except_rewinds = &runs[0].? });
     const record = task.input_submissions.items[0];
@@ -10594,6 +10597,73 @@ test "image Run incremental projection keeps a credential prefix private across 
     try std.testing.expect(redactTrackedTextSecrets(&text, &.{ "dialogue-secret", "image-token" }));
     try std.testing.expectEqualStrings("prefix *** suffix", text.list.items);
     try std.testing.expectEqual(text.list.items.len, text.committed_len);
+}
+
+test "a restore puts the turns its checkpoint lost behind the ones it gave back, once" {
+    const Turn = struct { id: u64, position: ?u64, coverage: task_state.ConversationCoverage = .excluded, expected: ?u64 };
+    const Case = struct { last_run_id: u64, message_count: u64, boundary: u64 = 0, turns: []const Turn };
+    for ([_]Case{
+        // Two turns lost in a row share the place after what is left.
+        .{ .last_run_id = 1, .message_count = 2, .turns = &.{
+            .{ .id = 1, .position = 1, .coverage = .covered, .expected = 1 },
+            .{ .id = 2, .position = 3, .expected = 3 },
+            .{ .id = 3, .position = 5, .expected = 3 },
+        } },
+        // The records are in no order of their own.
+        .{ .last_run_id = 1, .message_count = 2, .turns = &.{
+            .{ .id = 4, .position = 7, .expected = 3 },
+            .{ .id = 3, .position = 5, .expected = 3 },
+            .{ .id = 1, .position = 1, .coverage = .covered, .expected = 1 },
+            .{ .id = 2, .position = 3, .expected = 3 },
+        } },
+        // An edit that was lost gives the turns it replaced back. It still
+        // goes in their place; the turn sent after it does not.
+        .{ .last_run_id = 3, .message_count = 6, .turns = &.{
+            .{ .id = 1, .position = 1, .coverage = .covered, .expected = 1 },
+            .{ .id = 2, .position = 3, .coverage = .covered, .expected = 3 },
+            .{ .id = 3, .position = 5, .coverage = .covered, .expected = 5 },
+            .{ .id = 4, .position = 3, .expected = 3 },
+            .{ .id = 5, .position = 5, .expected = 7 },
+            .{ .id = 6, .position = 3, .expected = 3 },
+        } },
+        // A turn left out of an earlier checkpoint is in this one, and one
+        // that recorded no position still has none.
+        .{ .last_run_id = 3, .message_count = 6, .turns = &.{
+            .{ .id = 2, .position = 3, .expected = 3 },
+            .{ .id = 3, .position = 5, .coverage = .covered, .expected = 5 },
+            .{ .id = 4, .position = null, .expected = null },
+            .{ .id = 5, .position = 9, .expected = 7 },
+        } },
+        // Behind a compaction, in MetaWork's numbers.
+        .{ .last_run_id = 7, .message_count = 14, .boundary = 8, .turns = &.{
+            .{ .id = 1, .position = 1, .coverage = .covered, .expected = 1 },
+            .{ .id = 8, .position = 15, .expected = 15 },
+            .{ .id = 9, .position = 17, .expected = 15 },
+        } },
+        // Nothing to restore.
+        .{ .last_run_id = 0, .message_count = 0, .turns = &.{
+            .{ .id = 1, .position = 1, .expected = 1 },
+            .{ .id = 2, .position = 3, .expected = 1 },
+        } },
+    }) |case| {
+        var runs: [6]?task_state.RunRecord = @splat(null);
+        for (case.turns, 0..) |turn, index| {
+            runs[index] = reviewHistoryTestRun(turn.id, "turn");
+            runs[index].?.coverage = turn.coverage;
+            runs[index].?.conversation_position = turn.position;
+        }
+        var task = testModelIntentTask();
+        task.durable.runs = &runs;
+        task.durable.compact_boundary = 99;
+        const numbering: task_agent_session.ConversationNumbering = .{ .offset = case.boundary, .boundary = case.boundary, .message_count = case.message_count };
+        // The history write may not have landed when the process ends, or may
+        // have: the same checkpoint restored again says the same.
+        for ([_]bool{ true, false }) |changes| {
+            try std.testing.expectEqual(changes, recovery_runtime.adoptConversationNumbering(&task, numbering, case.last_run_id));
+            try std.testing.expectEqual(case.boundary, task.durable.compact_boundary);
+            for (case.turns, 0..) |turn, index| try std.testing.expectEqual(turn.expected, runs[index].?.conversation_position);
+        }
+    }
 }
 
 test "checking an output compares the file with what its path last showed" {
