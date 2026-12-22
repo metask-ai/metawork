@@ -157,6 +157,24 @@ function sentInputShown(
     local?.some((input) => input.operationId === operationId)
   );
 }
+/** What opens, closes or reloads content in place; a menu opens elsewhere. */
+const disclosureSelector =
+  "summary, [aria-expanded]:not([aria-haspopup]), [aria-controls]:not([aria-haspopup])";
+function disclosureOpen(control: Element) {
+  return control.matches("summary")
+    ? control.parentElement?.hasAttribute("open") === true
+    : control.getAttribute("aria-expanded") === "true";
+}
+/** Whether records shown in `root` are still being read: it will grow. */
+function recordsLoading(root: Element) {
+  const loading = "[data-records-loading]";
+  return root.matches(loading) || root.querySelector(loading) !== null;
+}
+function viewportOffset(viewport: Element, element: Element) {
+  return (
+    element.getBoundingClientRect().top - viewport.getBoundingClientRect().top
+  );
+}
 function readingAnchor(viewport: HTMLDivElement): ReadingState["anchor"] {
   const bounds = viewport.getBoundingClientRect();
   const entries = [
@@ -901,6 +919,20 @@ export function TaskContent({
   const readerAt = useRef<{ top: number; distance: number } | null>(null);
   /** Destination of a smooth scroll this view started, until it ends. */
   const smoothTarget = useRef<number | null>(null);
+  /**
+   * What the user is opening or closing, and where it was, until the
+   * conversation shows it so. `part` is the content the control belongs to.
+   */
+  const toggled = useRef<{
+    control: Element;
+    controlTop: number;
+    part: Element;
+    partTop: number;
+    wasOpen: boolean;
+  } | null>(null);
+  /** Parts the user opened whose records are still being read. */
+  const opening = useRef(new Set<Element>());
+  const [, setToggles] = useState(0);
   /** Records a position this view set; it replaces any smooth scroll. */
   function placed(node: HTMLDivElement) {
     placedTop.current = node.scrollTop;
@@ -1282,8 +1314,12 @@ export function TaskContent({
       before?.taskId === taskId &&
       before.activeRunId !== null &&
       before.activeRunId !== activeRunId;
-    // Scrolling in the Task shown before does not carry over to this one.
-    if (previousTaskId.current !== taskId) cancelReaderScroll();
+    // Scrolling and opening in the Task shown before do not carry over to
+    // this one.
+    if (previousTaskId.current !== taskId) {
+      cancelReaderScroll();
+      opening.current.clear();
+    }
     if (!task || !taskId) {
       node.scrollTop = 0;
       placed(node);
@@ -1380,11 +1416,16 @@ export function TaskContent({
     sent.delete(task.id);
     cancelPendingJump();
     cancelReaderScroll();
+    opening.current.clear();
     restoringTask.current = null;
     previousTaskId.current = task.id;
     node.scrollTop = node.scrollHeight;
     placed(node);
     follow(node, task.id);
+  });
+  // What the user opened or closed shows in the commit its click made.
+  useLayoutEffect(() => {
+    settleToggle();
   });
   // The rail follows the reading position without re-rendering the
   // conversation; only a change of overflow re-renders this component.
@@ -1419,13 +1460,24 @@ export function TaskContent({
     railPosition.set(railCurrentRun(rail, null, true));
     setShowJumpLatest(false);
   }
+  /** The reader stays where they are; the latest output is not followed. */
+  function keepPlace(node: HTMLDivElement, taskId: string) {
+    const anchor = readingAnchor(node);
+    reading.set(taskId, {
+      scrollTop: node.scrollTop,
+      followingLatest: false,
+      anchor,
+    });
+    railPosition.set(railCurrentRun(rail, anchor?.runId ?? null, false));
+  }
   /**
    * What the position means once this view or the layout, not the reader,
    * has moved it. Between turns, and as one ends, the very bottom is the
    * latest, so following goes on from there. During a turn it is not: a step
    * folding away brings the bottom up to someone reading above it, and the
-   * next output would take them along. The jump shows only while something
-   * lies below.
+   * next output would take them along. Nor is it while records are still
+   * being read, which move the bottom away again. The jump shows only while
+   * something lies below.
    */
   function settlePosition(
     node: HTMLDivElement,
@@ -1435,9 +1487,81 @@ export function TaskContent({
     const following = reading.get(shown.id)?.followingLatest ?? true;
     const below =
       scrollFloor(node) - (smoothTarget.current ?? node.scrollTop) >= 1;
-    if (!following && !below && (turnEnded || !isRunInFlight(shown)))
+    if (
+      !following &&
+      !below &&
+      (turnEnded || !isRunInFlight(shown)) &&
+      !recordsLoading(node)
+    )
       follow(node, shown.id);
     else setShowJumpLatest(!following && below);
+  }
+  /**
+   * The user opens or closes content in the conversation. Every such control
+   * says so to assistive technology, and the keyboard clicks it too, so no
+   * part of the conversation has to deal with scrolling.
+   */
+  function onDisclosureClick(target: EventTarget) {
+    const node = viewport.current;
+    const control =
+      target instanceof Element ? target.closest(disclosureSelector) : null;
+    if (!node || !control) return;
+    stopSmoothScroll();
+    const part = control.closest("section, li, details") ?? control;
+    toggled.current = {
+      control,
+      controlTop: viewportOffset(node, control),
+      part,
+      partTop: viewportOffset(node, part),
+      wasOpen: disclosureOpen(control),
+    };
+    // Renders with the control's own update.
+    setToggles((value) => value + 1);
+  }
+  /**
+   * Once what the user opened or closed shows so, its control is put back
+   * where they clicked it. Returns whether that was now.
+   */
+  function settleToggle() {
+    const node = viewport.current;
+    const toggle = toggled.current;
+    if (!node || !toggle) return false;
+    const { control, part } = toggle;
+    // The control may be gone with what it did, such as reading again.
+    const stays = control.isConnected;
+    if (!task || !part.isConnected || restoringTask.current !== null) {
+      toggled.current = null;
+      return false;
+    }
+    if (stays && disclosureOpen(control) === toggle.wasOpen) {
+      // The browser opens a details element only after its click.
+      if (!control.matches("summary")) toggled.current = null;
+      return false;
+    }
+    toggled.current = null;
+    cancelReaderScroll();
+    node.scrollTop += stays
+      ? viewportOffset(node, control) - toggle.controlTop
+      : viewportOffset(node, part) - toggle.partTop;
+    placed(node);
+    settleOpened(node, task, stays && toggle.wasOpen);
+    if (recordsLoading(part)) opening.current.add(part);
+    return true;
+  }
+  /**
+   * What the user opened leaves the reader where they are: following goes on
+   * only while the latest still shows. Closing content down to the very
+   * bottom follows, also during a turn, since the user did it themselves.
+   */
+  function settleOpened(node: HTMLDivElement, shown: TaskView, closed = false) {
+    const following = reading.get(shown.id)?.followingLatest ?? true;
+    const below = scrollFloor(node) - node.scrollTop >= 1;
+    if (!below && (following || (closed && !recordsLoading(node)))) {
+      follow(node, shown.id);
+      return;
+    }
+    keepPlace(node, shown.id);
+    settlePosition(node, shown);
   }
   /**
    * Whether the reader is scrolling is read from the position alone: a
@@ -1478,6 +1602,7 @@ export function TaskContent({
         return;
       }
       cancelReaderScroll();
+      opening.current.clear();
       placedTop.current = node.scrollTop;
       follow(node, task.id);
       return;
@@ -1494,13 +1619,7 @@ export function TaskContent({
     if (!saved || saved.followingLatest) return;
     // The reading position moves with the reader, so history added above
     // keeps their place.
-    const anchor = readingAnchor(node);
-    reading.set(task.id, {
-      scrollTop: node.scrollTop,
-      followingLatest: false,
-      anchor,
-    });
-    railPosition.set(railCurrentRun(rail, anchor?.runId ?? null, false));
+    keepPlace(node, task.id);
     settlePosition(node, task);
     if (node.scrollTop < saved.scrollTop) loadEarlierHistory();
   }
@@ -1530,13 +1649,7 @@ export function TaskContent({
     }
     const scrolledUp = node.scrollTop < (placedTop.current ?? node.scrollTop);
     placedTop.current = node.scrollTop;
-    const anchor = readingAnchor(node);
-    reading.set(shown.id, {
-      scrollTop: node.scrollTop,
-      followingLatest: false,
-      anchor,
-    });
-    railPosition.set(railCurrentRun(rail, anchor?.runId ?? null, false));
+    keepPlace(node, shown.id);
     settlePosition(node, shown);
     if (scrolledUp) loadEarlierHistory();
   }
@@ -1604,6 +1717,7 @@ export function TaskContent({
     if (!node || !task) return;
     cancelPendingJump();
     cancelReaderScroll();
+    opening.current.clear();
     const floor = scrollFloor(node);
     if (floor - node.scrollTop < 1) placed(node);
     else {
@@ -1648,6 +1762,7 @@ export function TaskContent({
     const followingLatest =
       node.scrollHeight - top - node.clientHeight <= followDistance;
     cancelReaderScroll();
+    opening.current.clear();
     reading.set(task.id, {
       scrollTop: top,
       followingLatest,
@@ -1725,6 +1840,7 @@ export function TaskContent({
     setShowJumpLatest(false);
   }, [task?.id]);
   const onLayoutResize = useEventCallback(() => {
+    if (settleToggle()) return;
     const node = viewport.current;
     // While the reader's scrolling settles, the position stays theirs.
     if (
@@ -1743,6 +1859,27 @@ export function TaskContent({
     if (restoreReadingAnchor(node, saved)) placed(node);
     reading.set(task.id, { ...saved, scrollTop: node.scrollTop });
     settlePosition(node, task);
+  });
+  /**
+   * Records that were being read show now. In content the user opened they
+   * belong to that same action; anywhere else they are a change of layout.
+   */
+  const onRecordsShown = useEventCallback((group: Element) => {
+    const node = viewport.current;
+    const part = [...opening.current].find((item) => item.contains(group));
+    if (!part) {
+      onLayoutResize();
+      return;
+    }
+    if (!recordsLoading(part)) opening.current.delete(part);
+    // While the reader's scrolling settles, the position stays theirs.
+    if (
+      node &&
+      task &&
+      restoringTask.current === null &&
+      readerScroll.current === null
+    )
+      settleOpened(node, task);
   });
   useEffect(() => {
     const node = viewport.current;
@@ -1779,6 +1916,7 @@ export function TaskContent({
         if (event.target === event.currentTarget) cancelPendingJump();
       }}
       onViewportTouchStart={stopSmoothScroll}
+      onViewportClickCapture={(event) => onDisclosureClick(event.target)}
       onViewportKeyDown={(event) => {
         const visiblePendingApproval =
           task?.pendingUi &&
@@ -1953,6 +2091,7 @@ export function TaskContent({
               toolDisclosure={toolDisclosure}
               nowUnixMs={nowUnixMs}
               followDeferredOutput={followDeferredOutput}
+              onRecordsShown={onRecordsShown}
             />
           );
         })}
@@ -2040,6 +2179,7 @@ type RunExchangeProps = Pick<
   toolDisclosure: TaskReadingMemory["toolDisclosure"];
   nowUnixMs: number;
   followDeferredOutput: () => void;
+  onRecordsShown: (group: Element) => void;
 };
 
 type DisplayEntry = RunReadingEntry | ProcessFold;
@@ -2097,6 +2237,7 @@ const RunExchange = memo(function RunExchange({
   toolDisclosure,
   nowUnixMs,
   followDeferredOutput,
+  onRecordsShown,
 }: RunExchangeProps) {
   const { run, presentation, flow: readingFlow, showRoot } = plan;
   const { locale, t } = useI18n();
@@ -2623,6 +2764,7 @@ const RunExchange = memo(function RunExchange({
             fileChanges={fileChangesEnabled ? run.fileChanges : null}
             expandedToolIds={expandedToolIds}
             onToolExpandedChange={setToolExpanded}
+            onRecordsShown={onRecordsShown}
             onReviewFileChanges={(path, opener) =>
               onReviewFileChanges(taskId, run.id, opener, path)
             }
