@@ -12,14 +12,14 @@
 - **平台或卷不支持时明确失败。** 不退回普通改名、硬链接、复制或普通 `fsync`。
 - **防范对象。** 防崩溃，防目录里的外来条目：链接、同名的目录或文件、别的程序留下的文件。不防同一用户的恶意竞争。
 - **不保证的范围。** 网络文件系统，以及 FAT、exFAT 等非日志文件系统。
-- **政策归调用方。** 文件格式、解码、何时隔离、隔离文件名和界面提示归各存储 owner；本族不生成隔离名，也不认识任何存储的格式。
+- **政策归调用方。** 文件格式、解码、隔离文件名和界面提示归各存储 owner，何时隔离以[数据存储规范](data-storage.md)为准；本族不生成隔离名，也不认识任何存储的格式。
 
 ## 2. Owner 与模块边界
 
 - **合同成员 `metawork_fs_contract`**（`src/foundation/fs/contract.zig`）定义名字与前缀规则、临时文件名、`Error` 与它的数据投影 `Cause`、全为枚举的失败事实 `Diagnostic`，以及 `Files` 端口。它是纯合同，任何 owner 都可消费。`Staged` 等类型带有句柄字段，句柄始终归调用方；合同模块本身不持有任何状态或句柄。
 - **引擎成员 `metawork_fs_engine`**（`src/foundation/fs/engine.zig`）实现 `Files` 端口。平台代码只在同目录的 `windows.zig`、`macos.zig` 中，其他目标在编译期拒绝。只有 Application 组合它。
 - **Application** 创建唯一的引擎实例，为每个使用方分配客户端编号，并把 `files(client)` 返回的端口注入使用方。引擎在 `src/app.zig` 的启动路径上、各存储打开之前建立，退出时先 `close` 再 `deinit`；它由构建单独组合，没有步骤边界的故障点（`build.zig` 的 `app_fs_engine`）。客户端编号表是 `src/app/fs_clients.zig`，编号不复用；使用方依次是用户设置（`settings`）、Composer 草稿（`drafts`）、正式版身份迁移（`identity_migration`，只在正式版构建里使用，见[过渡兼容](transition-compatibility.md#正式版身份迁移)）、MCP 配置隔离（`mcp_quarantine`）和记忆存储（`memory`）；编号 3 原属已退役的内置 Office 资源发布（`office_resources`），不复用。MCP 配置隔离用一次 `move(.exclusive)`：目标已被占用时两边都不动，不退回普通 rename、硬链接或复制。
-- **业务 owner** 只经注入的端口调用，自己决定格式、恢复与隔离政策。
+- **业务 owner** 只经注入的端口调用，按[数据存储规范](data-storage.md)处理自己的格式、恢复与隔离。
 
 ## 3. 名字
 

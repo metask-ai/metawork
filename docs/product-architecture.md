@@ -716,7 +716,7 @@ Product aggregate 独占产品事实、局部事务和执行资格。Product Con
 
 增量提交是契约、按条件实现：改变 durable 事实的 aggregate 在返回值里报出改了哪些记录（`DurableChanges`，今天只报「有没有变化」）；任何报不出精确集合的变化都让本次提交按全量处理，测试构建中每次提交另做一次全量比较，实际变了却未报出即失败。启用条件是 #530 给出的重新评估条件之一成立：真实用户的提交中位数到约 25 ms、Windows 上历史到约 10 MiB，或审批闭环的等待在 Run 时长里可见；条件不成立就不做。增量之后仍是 O(全部历史) 的（历史投影、整份校验、凭据集合变化时的整库扫描）要一并改成按集合处理或如实写明，一次改多个 Task 的路径（顺序重排、全部投影清洗）必须报全或按全量。
 
-具体格式演进、迁移、恢复单位和 replace transaction 只由各 aggregate 的既有章节与实现拥有；本节不建立跨 owner 的通用恢复算法。尚未形成一致合同或真实能力的机制登记在[验证规范](validation.md)中，不得从本节推导新的 wire、磁盘布局或用户操作。
+格式演进、迁移、恢复和清理以[数据存储规范](data-storage.md)为准；恢复单位和 replace transaction 由各 aggregate 的章节定义。不得从本节推导新的 wire、磁盘布局或用户操作。
 
 ### 4.2 Durable history 与 runtime attachment
 
