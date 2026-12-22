@@ -483,7 +483,7 @@ export const zhCN: Record<MessageId, string> = {
     "现在不安装的话，下次打开 MetaWork 时需要重新下载。",
   "updates.install_failed": "v{version} 没有装上",
   "updates.install_failed_detail":
-    "可能有别的程序正在使用 MetaWork 的文件。请关闭它们，再重启更新。",
+    "可能有其他程序占用了 MetaWork 的文件。请再试一次；如果还是不行，请重启电脑，再打开 MetaWork，它会自动重新安装。",
   "updates.restart_to_install": "重启以更新",
   "updates.restart_and_install": "重启并安装",
   "updates.authorizing": "正在等待管理员授权…",

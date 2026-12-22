@@ -974,14 +974,14 @@ test("a release the last restart could not install says so where the ready text 
       "en-US",
       "Restart to update to v9.0.0",
       "v9.0.0 wasn't installed",
-      "Another program may be using MetaWork's files. Close it, then restart to update.",
+      "Another program may be using MetaWork's files. Try again. If it still doesn't work, restart your computer and open MetaWork; it will install the update again on its own.",
       ["Later", "Restart to update"],
     ],
     [
       "zh-CN",
       "重启以更新到 v9.0.0",
       "v9.0.0 没有装上",
-      "可能有别的程序正在使用 MetaWork 的文件。请关闭它们，再重启更新。",
+      "可能有其他程序占用了 MetaWork 的文件。请再试一次；如果还是不行，请重启电脑，再打开 MetaWork，它会自动重新安装。",
       ["稍后", "重启以更新"],
     ],
   ]) {
