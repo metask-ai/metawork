@@ -808,7 +808,7 @@ Task 授权保存的是用户在审批卡片上选择「记住」的结果（判
   - 种类，以及各自的键和适用范围：
     - `exact_call`：键是 AgentCore 的 canonical arguments digest；
     - `file_target`：键是 AgentCore 候选目标的规范化路径；
-    - `sensitive_read`：键是敏感位置里那个路径的最终路径规范化后的结果，另记它所在的位置 `place` 和访问方式 `access`：`read`（读这个文件：Read、ViewImage、ReadOffice）、`list`（列出文件名的搜索：Glob）、`search`（读内容的搜索：Grep）。三种访问方式精确匹配、互不覆盖；只管这一个路径，不含其下的其他路径；
+    - `sensitive_read`：键是敏感位置里那个路径的最终路径规范化后的结果，另记它所在的位置 `place` 和访问方式 `access`：`read`（读这个文件：Read、ViewImage、ReadOffice）、`list`（列出文件名的搜索：Glob）、`search`（读内容的搜索：Grep）。三种访问方式精确匹配、互不覆盖；只管这一个路径，不含其下的其他路径。`place` 里的 `ai_tools` 已经没有位置使用，只为读出旧记录保留；
     - `domain`：键是 WebFetch 的规范化主机；只管 WebFetch，精确匹配，不支持通配；
   - 工具身份：namespace、name、binding。`sensitive_read` 和 `domain` 匹配时不看工具身份；
   - 产生它的 Run 和请求。

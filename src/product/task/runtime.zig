@@ -12010,12 +12010,12 @@ test "Bash PolicyKeys fails closed on unreadable arguments and flags credential-
     const root = if (@import("builtin").os.tag == .windows) "C:\\workspace" else "/workspace";
     const Case = struct { arguments: []const u8, reaches: bool, full_access_allows: bool };
     for ([_]Case{
-        .{ .arguments = "{\"command\":\"ls ~/.claude\"}", .reaches = false, .full_access_allows = true },
+        .{ .arguments = "{\"command\":\"ls ~/.ssh\"}", .reaches = false, .full_access_allows = true },
         // An unrouted command (no sensitive-word match) reaching decision.zig in
         // full_access could only have come from AgentCore's own safety ceiling.
         .{ .arguments = "{\"command\":\"echo hello\"}", .reaches = false, .full_access_allows = false },
-        .{ .arguments = "{\"command\":\"ls ~/.claude && security find-generic-password -s probe -w\"}", .reaches = true, .full_access_allows = false },
-        .{ .arguments = "{\"command\":\"ls ~/.claude && security -q export -t certs\"}", .reaches = true, .full_access_allows = false },
+        .{ .arguments = "{\"command\":\"ls ~/.ssh && security find-generic-password -s probe -w\"}", .reaches = true, .full_access_allows = false },
+        .{ .arguments = "{\"command\":\"ls ~/.ssh && security -q export -t certs\"}", .reaches = true, .full_access_allows = false },
         .{ .arguments = "{\"command\":\"security export -t certs\"}", .reaches = true, .full_access_allows = false },
         // Missing, non-string, duplicate-key or malformed JSON fails closed.
         .{ .arguments = "{}", .reaches = true, .full_access_allows = false },

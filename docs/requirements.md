@@ -265,13 +265,12 @@ Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两
     - 参数解码不了或嵌套太深的调用：交给人决定；
     - 不知道工具是否声明了破坏性的（没收到能留下的列表，或 `destructiveHint` 写成了布尔值和 `null` 以外的东西），以及 AgentCore 安全上限或显式规则发起的询问：照旧交给审核或卡片；
   - `ManageScheduledTasks`：列出直接放行，不写记录；创建、修改、删除交给审核或卡片，每次都问，不提供「记住」；定时任务自己触发的 Run 里的任何调用按硬限制直接拒绝。送审核时，Product 在审核输入里附上这次调用涉及的计划和改动，取自 Product 自己的记录；
-  - 完全访问模式下，AgentCore 原生直接放行未设询问规则的常规操作（包括普通写入、编辑、普通命令与常规 MCP 调用）；被固定路由规则送入 Product 的读取、WebFetch 和不涉及系统凭据库的敏感词 Bash 命令（含读取 `~/.claude`、`~/.codex` 或命令行提及它们）由 Product 以 routine 直接放行、不出卡片、不写记录（所有 Session 仍保留同一套 Host 固定路由规则，以保证运行中从完全访问收紧回人工或自动审批时从下一次工具调用起立即生效，且不导致历史 checkpoint 规则失效）；仍交给人决定的只有 AgentCore 自身的安全上限（如写入 `.env`、`.git/config`，以及触及系统凭据库、参数无法解析或未命中敏感词路由的 Bash 安全上限请求）与高成本/配置类 Host 工具；Task 记住的拒绝在完全访问下仍优先生效，写入 MetaWork 数据目录仍按固定拒绝规则拦截（自动 Workspace 根目录除外）；
+  - 完全访问模式下，AgentCore 原生直接放行未设询问规则的常规操作（包括普通写入、编辑、普通命令与常规 MCP 调用）；被固定路由规则送入 Product 的读取、WebFetch 和不涉及系统凭据库的敏感词 Bash 命令（含读取 `~/.ssh` 等敏感位置或命令行提及它们）由 Product 以 routine 直接放行、不出卡片、不写记录（所有 Session 仍保留同一套 Host 固定路由规则，以保证运行中从完全访问收紧回人工或自动审批时从下一次工具调用起立即生效，且不导致历史 checkpoint 规则失效）；仍交给人决定的只有 AgentCore 自身的安全上限（如写入 `.env`、`.git/config`，以及触及系统凭据库、参数无法解析或未命中敏感词路由的 Bash 安全上限请求）与高成本/配置类 Host 工具；Task 记住的拒绝在完全访问下仍优先生效，写入 MetaWork 数据目录仍按固定拒绝规则拦截（自动 Workspace 根目录除外）；
   - 敏感位置、无法核对的目标、写到敏感位置的命令、参数是敏感位置路径或解不出来的 MCP 调用，在自动审批模式下也不送审核，直接显示卡片，并说明转交原因；请求出现后才切到自动审批的，送审核前会重新判断，同样不送审核；
   - 自动回答不显示卡片，也不发通知；
 - 敏感位置是 MetaWork 维护的一张表，在人工审批与自动审批模式下读取它们要由人决定；完全访问模式下读取敏感位置与命令行提及它们均直接放行，仅保留 AgentCore 自身安全上限与 MetaWork 数据目录写入拒绝。初版包括：
   - SSH、GPG 密钥（`~/.ssh`、`~/.gnupg`）；
   - 云服务和开发工具的凭据（`~/.aws`、`~/.azure`、Google Cloud、`~/.kube`、`~/.docker`、GitHub CLI、`~/.git-credentials`、`.netrc`、HOME 下的 `.npmrc`、`.pypirc`）；
-  - 其他 AI 工具的凭据和对话（`~/.claude`、`~/.codex`）；
   - 浏览器资料（Chrome、Edge、Brave、Firefox，macOS 上还有 Safari 和 Cookies）；
   - 系统凭据库（Windows 的 Credentials、Vault、Protect，macOS 的 Keychains）；
   - MetaWork 自己的数据（其他 Task 的记录、设置和日志）。本 Task 自己的附件除外；内置 Office Skill 随应用安装，不在数据目录里。

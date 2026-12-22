@@ -1064,7 +1064,6 @@ const mcp_places: sensitive.Roots = .{
     .roots = &.{
         .{ .id = .ssh, .key = mcp_home_key ++ "/.ssh" },
         .{ .id = .package_tokens, .key = mcp_home_key ++ "/.npmrc" },
-        .{ .id = .ai_tools, .key = mcp_home_key ++ "/.claude" },
         .{ .id = .metawork_data, .key = mcp_home_key ++ "/data/workbench" },
     },
     .exception = mcp_home_key ++ "/data/workbench/attachments/7",
@@ -1107,8 +1106,13 @@ test "text that mentions a sensitive place, and a directory above one, name noth
         "Install the GitHub CLI, then clear the User Data column",
         "~/.ssh/config\nis where the jump host is set",
         "cat ~/.ssh/id_rsa",
-        // A project's own `.claude`, and a name that only starts alike.
+        // Another AI tool's folder is no place, however it is written.
+        "~/.claude/CLAUDE.md",
+        "~/.claude/CLAUDE.md 要更新",
+        "~\\.codex\\config.toml",
+        mcp_home ++ "/.claude",
         mcp_home ++ "/project/.claude/worktrees/x",
+        // A name that only starts alike.
         "~/.sshd/config",
         // Directories tools work in, and paths of an interface.
         mcp_home,
