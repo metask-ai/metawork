@@ -16573,6 +16573,61 @@ fn settleApprovalScenario(scenario: *ReviewScenario) !void {
     }
 }
 
+/// Says which step dropped the message queued behind the first Run when the
+/// second Run did not start as expected, then keeps going
+/// for a moment to tell a late second Run from one that never comes. The
+/// caller still fails on the count it took once the scenario settled.
+fn reportQueuedContinuation(scenario: *ReviewScenario, from: product_control.ApprovalMode, to: product_control.ApprovalMode, settled_calls: usize, writer_active_at_release: bool) void {
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const tasks = &scenario.control.task_runtime;
+    const writer = &scenario.control.history_writer;
+    const source = &task.durable.runs[0].?;
+    std.debug.print("queued message after {t} -> {t}: run_calls={d}\n", .{ from, to, settled_calls });
+    std.debug.print("  Task: operation={t} live_workers={} approval_result={any} verifying_run={any} admission_in_flight={} title=\"{s}\"\n", .{
+        std.meta.activeTag(task.runtime.active_operation), task.runtime.worker_leases.hasLive(),      if (task.approval_result) |result| result.outcome else null,
+        task.verifying_run_id,                             tasks.admissionInFlight(scenario.task_id), task.durable.title,
+    });
+    std.debug.print("  continuation: pending={} attempted={} cancelled={} failure={any} binding_epoch={d} task_binding_epoch={d}\n", .{
+        source.input_continuation_pending, source.input_continuation_attempted,     source.input_continuation_cancelled,
+        source.input_continuation_failure, source.input_continuation_binding_epoch, task.durable.binding_epoch,
+    });
+    // A checkpoint refused because the writer was busy leaves coverage
+    // pending with the writer healthy and no failed attempt.
+    std.debug.print("  Run 1 checkpoint: state={t} coverage={t} attempt={t} saved_through_run={any}\n", .{
+        source.checkpoint.state.load(.acquire), source.coverage, task.durable.checkpoint_attempt, if (task.durable.checkpoint) |saved| @as(?u64, saved.session.last_run_id) else null,
+    });
+    std.debug.print("  history writer: health={t} dirty={} active={} active_when_run_1_was_released={}\n", .{
+        writer.health, writer.dirty, tasks.approvalHistoryWorkerActive(), writer_active_at_release,
+    });
+    if (source.additional_inputs[0]) |input| std.debug.print("  message: state={t} sequence={any} cancel_reason={any} text_kept={} transferred_to_run={any}\n", .{
+        input.state, input.sequence, input.continuation_cancel_reason, input.raw_text != null, input.transferred_to_run_id,
+    });
+    reportContinuationRuns(task, "settled");
+    var wait = beginControlWait(&scenario.control);
+    wait.deadline = .fromNow(std.testing.io, .{ .raw = .fromSeconds(2), .clock = .awake });
+    while (true) {
+        scenario.control.drainAgentEvents() catch {};
+        scenario.control.syncLifecycle();
+        if (fake_core.run_calls > settled_calls) break;
+        wait.next() catch break;
+    }
+    std.debug.print("  a moment later: run_calls={d}\n", .{fake_core.run_calls});
+    reportContinuationRuns(task, "a moment later");
+}
+
+fn reportContinuationRuns(task: *const task_state.Task, when: []const u8) void {
+    for (task.durable.runs, 1..) |*entry, number| {
+        const run = if (entry.*) |*value| value else {
+            std.debug.print("  Run {d} {s}: none\n", .{ number, when });
+            continue;
+        };
+        const terminal = task_state.terminalPayload(run);
+        std.debug.print("  Run {d} {s}: phase={t} outcome={any} cause={any}\n", .{
+            number, when, task_state.runPhase(run), if (terminal) |value| value.outcome else null, if (terminal) |value| value.cause else null,
+        });
+    }
+}
+
 test "an approval mode change acts on its declared impact in every Run state" {
     const Transition = struct { from: product_control.ApprovalMode, to: product_control.ApprovalMode };
     const transitions = [_]Transition{
@@ -16663,9 +16718,12 @@ test "an approval mode change acts on its declared impact in every Run state" {
                 try std.testing.expect(answered);
             }
             if (state == .queued_input) fake_core.expected_run_text = "queued follow-up";
+            const writer_active_at_release = scenario.control.task_runtime.approvalHistoryWorkerActive();
             fake_core.releaseControlled();
             try settleApprovalScenario(scenario);
-            try std.testing.expectEqual(@as(usize, if (state == .queued_input) 2 else 1), fake_core.run_calls);
+            const settled_calls = fake_core.run_calls;
+            if (state == .queued_input and settled_calls != 2) reportQueuedContinuation(scenario, transition.from, transition.to, settled_calls, writer_active_at_release);
+            try std.testing.expectEqual(@as(usize, if (state == .queued_input) 2 else 1), settled_calls);
             if (state == .queued_input) {
                 try std.testing.expect(fake_core.run_text_matches);
                 try std.testing.expectEqual(.transferred, source.additional_inputs[0].?.state);
