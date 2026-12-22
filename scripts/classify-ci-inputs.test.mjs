@@ -23,7 +23,7 @@ test("documentation alone selects no heavy job", () => {
   assert.deepEqual(
     classifyChangedPaths([
       "docs/validation.md",
-      "docs/plans/office-authoring-recut.md",
+      "docs/guides/office.md",
       "README.md",
       "CONTRIBUTING.md",
     ]),
@@ -80,7 +80,7 @@ test("every path except unread documentation selects the Native tests", () => {
     assert.ok(selectsNativeTests(input), input);
   for (const input of [
     "docs/release.md",
-    "docs/plans/memory-v1.md",
+    "docs/guides/memory.md",
     "README.md",
     "CONTRIBUTING.md",
   ])

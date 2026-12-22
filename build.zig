@@ -984,9 +984,9 @@ pub fn build(b: *std.Build) void {
         b.step("title-account-eval", "Install only the title evaluation executable")
             .dependOn(&b.addInstallArtifact(artifacts.exe, .{}).step);
     }
-    // Opt-in memory evaluation (docs/plans/memory-v1.md §10.2) on the
-    // existing development login: real Tasks on catalog models, with memory
-    // and work folders made for each run, and a hidden window.
+    // Opt-in memory evaluation on the existing development login: real Tasks
+    // on catalog models, with memory and work folders made for each run, and
+    // a hidden window.
     const memory_eval_module = b.createModule(.{
         .root_source_file = b.path("tests/memory_eval.zig"),
         .target = modules.agent.resolved_target,

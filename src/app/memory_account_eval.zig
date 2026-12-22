@@ -1,8 +1,8 @@
-//! Opt-in memory evaluation (docs/plans/memory-v1.md §10.2) on the existing
-//! development login. Composed like the title evaluation: the data root's
-//! single-instance lease first, then the production Account coordinator
-//! restores the session; no token is exported, nobody is signed in, and the
-//! window is created hidden (see build.zig) and stays hidden.
+//! Opt-in memory evaluation on the existing development login. Composed like
+//! the title evaluation: the data root's single-instance lease first, then
+//! the production Account coordinator restores the session; no token is
+//! exported, nobody is signed in, and the window is created hidden (see
+//! build.zig) and stays hidden.
 //!
 //! Unlike the title evaluation this one runs real Tasks: the production
 //! Product Control, Models following Account for the Metask catalog, and the
