@@ -1516,8 +1516,8 @@ test "an answer carries its picture inline or names an address, and only a safe 
 }
 
 /// Time as a test moves it: waits end at once and move it on by what they
-/// asked for. One test uses it at a time.
-const ManualClock = struct {
+/// asked for. One test uses it at a time, GenerateVideo's included.
+pub const ManualClock = struct {
     var now_ns: std.atomic.Value(i64) = .init(0);
     /// Waits begun, for a test that needs the watchdog to have looked again.
     var waits: std.atomic.Value(usize) = .init(0);
@@ -1525,7 +1525,7 @@ const ManualClock = struct {
     var advances: std.atomic.Value(bool) = .init(true);
     var table: std.Io.VTable = undefined;
 
-    fn start(moves_on: bool) std.Io {
+    pub fn start(moves_on: bool) std.Io {
         now_ns.store(std.time.ns_per_s, .release);
         waits.store(0, .release);
         advances.store(moves_on, .release);
