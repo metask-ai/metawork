@@ -314,6 +314,11 @@ function environmentFaultLabel(
       });
   }
 }
+/** A text another sentence follows: what joins them closes it, so one that
+ * brings its own full stop does not end twice. */
+function openSentence(text: string): string {
+  return text.replace(/[.。]$/u, "");
+}
 function terminalNoticeLabel(
   run: RunView,
   t: I18nValue["t"],
@@ -348,7 +353,7 @@ function terminalNoticeLabel(
               : null;
   const outcomeLabel = reason
     ? run.output.responseKind === "partial"
-      ? t("run.terminal.partial_reason", { reason })
+      ? t("run.terminal.partial_reason", { reason: openSentence(reason) })
       : reason
     : terminal.outcome === "completed" && run.output.responseKind !== "partial"
       ? t("run.no_final_response")
@@ -358,7 +363,10 @@ function terminalNoticeLabel(
     terminal.recordingIncomplete && terminal.outcome !== "interrupted"
       ? terminal.outcome === "completed"
         ? t("run.recording_incomplete")
-        : `${outcomeLabel} ${t("run.recording_incomplete")}`
+        : t("run.terminal.with_reason", {
+            outcome: openSentence(outcomeLabel),
+            reason: t("run.recording_incomplete"),
+          })
       : outcomeLabel;
   return terminal.outcome === "stopped" && reason
     ? t("run.terminal.with_reason", {

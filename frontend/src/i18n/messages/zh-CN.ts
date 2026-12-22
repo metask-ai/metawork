@@ -1408,7 +1408,7 @@ export const zhCN: Record<MessageId, string> = {
   "run.actions": "本轮操作",
   "run.recording_incomplete": "部分过程或回复未完整保留。",
   "run.terminal.with_reason": "{outcome}。{reason}",
-  "run.terminal.partial_reason": "{reason}回复未完成。",
+  "run.terminal.partial_reason": "{reason}。回复未完整生成。",
   "account.diagnostics": "账号诊断",
   "feedback.pending": "正在处理…",
   "feedback.unconfirmed": "{operation}：结果尚未确认",

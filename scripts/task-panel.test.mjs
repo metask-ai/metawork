@@ -5678,12 +5678,9 @@ test("payment guidance offers settings only for a Metask account without claimin
           locale,
           "run.model_error.category.payment_required",
         );
-        assert.ok(
-          notice.textContent.includes(
-            partial
-              ? translate(locale, "run.terminal.partial_reason", { reason })
-              : reason,
-          ),
+        assert.equal(
+          notice.querySelector(".ai-activity-copy > p").textContent,
+          partial ? reason + unfinishedReply[locale] : reason,
         );
         assert.equal(
           notice.querySelectorAll(".ai-activity-copy > p").length,
@@ -5809,6 +5806,12 @@ async function metaskBalanceSample() {
     ),
   );
 }
+
+/** What follows a reason that is a sentence when the reply was cut short. */
+const unfinishedReply = {
+  "zh-CN": "回复未完整生成。",
+  "en-US": " Response incomplete.",
+};
 
 function failedRunWithError(id, modelError, feedback, partial = false) {
   return run({
@@ -5976,12 +5979,9 @@ test("Metask balance failures name the first-party reason and recharge only with
             locale,
             "run.model_error.reason.metask_insufficient_balance",
           );
-          assert.ok(
-            notice.textContent.includes(
-              partial
-                ? translate(locale, "run.terminal.partial_reason", { reason })
-                : reason,
-            ),
+          assert.equal(
+            notice.querySelector(".ai-activity-copy > p").textContent,
+            partial ? reason + unfinishedReply[locale] : reason,
           );
           assert.ok(
             !notice.textContent.includes(
@@ -6240,10 +6240,11 @@ test("partial replies omit empty or fully masked messages and preserve recovery 
       true,
     );
     const view = render(taskContentElement(task({ runs: [failed] })));
-    const reason = translate("en-US", "run.terminal.partial_reason", {
-      reason: translate("en-US", "run.model_error.category.rate_limited"),
-    });
-    assert.ok(screen.getByText(reason));
+    assert.ok(
+      screen.getByText(
+        "The model service is limiting request frequency. Response incomplete.",
+      ),
+    );
     assert.ok(screen.getByText(translate("en-US", "run.guidance.wait")));
     const service = view.container.querySelector(".run-service-message");
     assert.equal(
@@ -6408,17 +6409,91 @@ test("a lost turn names why its execution process went, and offers Restart only 
   released.unmount();
 });
 
-test("an interrupted turn gives one reason line, and never adds that its record is incomplete", () => {
-  const reasonLine = (locale, ended) => {
-    const view = render(
-      taskContentElement(task({ runs: [ended] }), "1", {}, locale),
-    );
-    const line = view.container.querySelector(
-      ".run-terminal-feedback .ai-activity",
-    ).textContent;
-    view.unmount();
-    return line;
+/** The reason line of a turn's ending, as the user reads it. */
+function reasonLine(locale, ended) {
+  const view = render(
+    taskContentElement(task({ runs: [ended] }), "1", {}, locale),
+  );
+  const line = view.container.querySelector(
+    ".run-terminal-feedback .ai-activity-copy > p",
+  ).textContent;
+  view.unmount();
+  return line;
+}
+
+test("a reason, the cut reply and the incomplete record read as whole sentences, each closed once", async () => {
+  const { modelError } = await metaskBalanceSample();
+  const busy = { ...modelError, category: "overloaded" };
+  const partial = {
+    ...run().output,
+    response: "The partial answer",
+    responseKind: "partial",
   };
+  const ended = (outcome, cause, { output, ...facts } = {}) =>
+    run({
+      phase: outcome,
+      ...(output && { output }),
+      terminal: { ...terminal(outcome, cause), ...facts },
+    });
+  const incomplete = { recordingIncomplete: true };
+  for (const [value, chinese, english] of [
+    // A reason without a full stop of its own.
+    [
+      ended("interrupted", "session_close", {
+        output: partial,
+        executionLoss: "unexpected",
+      }),
+      "执行进程意外退出。回复未完整生成。",
+      "The execution process exited unexpectedly. Response incomplete.",
+    ],
+    // One with it, in both languages and in English only.
+    [
+      ended("failed", "provider_failure", {
+        output: partial,
+        modelError: busy,
+      }),
+      "模型服务当前繁忙。回复未完整生成。",
+      "The model service is busy. Response incomplete.",
+    ],
+    [
+      ended("failed", "event_pipeline_failure", { output: partial }),
+      "本轮未能正常完成。回复未完整生成。",
+      "The run did not complete normally. Response incomplete.",
+    ],
+    // The record's own sentence, after either kind.
+    [
+      ended("failed", "agent_failure", incomplete),
+      "Agent 执行失败。部分过程或回复未完整保留。",
+      "Agent execution failed. Some process details or response content were not fully retained.",
+    ],
+    [
+      ended("failed", "provider_failure", { ...incomplete, modelError: busy }),
+      "模型服务当前繁忙。部分过程或回复未完整保留。",
+      "The model service is busy. Some process details or response content were not fully retained.",
+    ],
+    [
+      ended("failed", "agent_failure", { ...incomplete, output: partial }),
+      "Agent 执行失败。回复未完整生成。部分过程或回复未完整保留。",
+      "Agent execution failed. Response incomplete. Some process details or response content were not fully retained.",
+    ],
+    // A turn that was stopped says so first.
+    [
+      ended("stopped", "max_turns"),
+      "工作已停止。达到本轮轮数上限",
+      "Work stopped. Maximum turns reached for this run",
+    ],
+    [
+      ended("stopped", "max_turns", { ...incomplete, output: partial }),
+      "工作已停止。达到本轮轮数上限。回复未完整生成。部分过程或回复未完整保留。",
+      "Work stopped. Maximum turns reached for this run. Response incomplete. Some process details or response content were not fully retained.",
+    ],
+  ]) {
+    assert.equal(reasonLine("zh-CN", value), chinese);
+    assert.equal(reasonLine("en-US", value), english);
+  }
+});
+
+test("an interrupted turn gives one reason line, and never adds that its record is incomplete", () => {
   const partial = {
     ...run().output,
     response: "The partial answer",

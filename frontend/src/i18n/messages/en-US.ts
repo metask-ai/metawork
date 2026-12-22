@@ -1594,7 +1594,7 @@ export const enUS = {
   "run.recording_incomplete":
     "Some process details or response content were not fully retained.",
   "run.terminal.with_reason": "{outcome}. {reason}",
-  "run.terminal.partial_reason": "{reason} Response incomplete.",
+  "run.terminal.partial_reason": "{reason}. Response incomplete.",
   "account.diagnostics": "Account diagnostics",
   "feedback.pending": "Working…",
   "feedback.unconfirmed": "{operation}: result not yet confirmed",
