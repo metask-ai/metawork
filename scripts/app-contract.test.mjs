@@ -569,12 +569,24 @@ test("External uninstall requires a current personal .agents Skill", () => {
   assert.deepEqual(decodePersonal(candidate), candidate);
   for (const overrides of [
     { origin: null },
-    { origin: { ecosystem: "claude", scope: "personal" } },
+    { origin: { ecosystem: "agents", scope: "project" } },
     { skillId: null },
   ]) {
     const invalid = clone(candidate);
     Object.assign(invalid.management.assets[0], overrides);
     assert.throws(() => decodePersonal(invalid), /external uninstall requires/);
+  }
+  // Any other ecosystem is not part of the contract, whatever the asset allows.
+  for (const canUninstall of [true, false]) {
+    const invalid = clone(candidate);
+    Object.assign(invalid.management.assets[0], {
+      origin: { ecosystem: "claude", scope: "personal" },
+      canUninstall,
+    });
+    assert.throws(
+      () => decodePersonal(invalid),
+      /origin\.ecosystem.*unexpected value for enum/,
+    );
   }
 });
 

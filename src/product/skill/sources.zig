@@ -5,7 +5,7 @@ const agent = @import("metawork_agent_contract");
 
 pub const builtin_source_instance_id = "metawork.builtin";
 pub const default_source_priority: i32 = 999;
-pub const Ecosystem = enum { agents, claude, codex };
+pub const Ecosystem = enum { agents };
 
 pub const RootFailure = enum { unreadable, unsupported_entry, changed };
 pub const RootCheck = union(enum) { disabled, missing, checked, blocked: RootFailure };
