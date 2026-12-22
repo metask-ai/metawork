@@ -226,6 +226,7 @@ pub const task_port = [_]PortMethod{
     .{ .name = "appendTaskIds", .category = .query },
     .{ .name = "approvalChangePending", .category = .query },
     .{ .name = "approvalHistoryBlocked", .category = .query },
+    .{ .name = "approvalHistoryUnknown", .category = .query },
     .{ .name = "approvalHistoryWorkerActive", .category = .query },
     .{ .name = "approvalJobCapacityAvailable", .category = .query },
     .{ .name = "awaitingUnattendedApproval", .category = .query },

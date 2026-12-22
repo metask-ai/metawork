@@ -94,6 +94,7 @@ pub const RecoveryWorkspaceTrust = runtime.RecoveryWorkspaceTrust;
 pub const ProjectedText = runtime.ProjectedText;
 pub const TextProjection = runtime.TextProjection;
 pub const DurableCommit = runtime.DurableCommit;
+pub const CheckpointCommit = runtime.CheckpointCommit;
 pub const CheckpointEffects = runtime.CheckpointEffects;
 pub const OperationEffects = runtime.OperationEffects;
 pub const OfficeAnswer = runtime.OfficeAnswer;

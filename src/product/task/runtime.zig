@@ -1021,18 +1021,28 @@ pub const RedactionEffects = struct {
     }
 };
 
+/// What the history writer did with a checkpoint's commit.
+pub const CheckpointCommit = enum {
+    committed,
+    /// Nothing was tried: another write is under way. Its end is a lifecycle
+    /// wake, and the commit is asked for again then.
+    busy,
+    failed,
+    outcome_unknown,
+};
+
 pub const CheckpointEffects = struct {
     context: *anyopaque,
     commit_fn: *const fn (
         *anyopaque,
         ?task_persistence.CheckpointPersistenceOverride,
-    ) DurableCommit,
+    ) CheckpointCommit,
     delete_fn: *const fn (*anyopaque, checkpoint_store.Identity) void,
 
     fn commit(
         self: CheckpointEffects,
         value: ?task_persistence.CheckpointPersistenceOverride,
-    ) DurableCommit {
+    ) CheckpointCommit {
         return self.commit_fn(self.context, value);
     }
 
@@ -1387,6 +1397,10 @@ pub const Runtime = struct {
 
     pub fn approvalHistoryBlocked(self: *const Runtime) @typeInfo(@TypeOf(approval.approvalHistoryBlocked)).@"fn".return_type.? {
         return approval.approvalHistoryBlocked(self);
+    }
+
+    pub fn approvalHistoryUnknown(self: *const Runtime) @typeInfo(@TypeOf(approval.approvalHistoryUnknown)).@"fn".return_type.? {
+        return approval.approvalHistoryUnknown(self);
     }
 
     pub fn approvalChangePending(self: *const Runtime) @typeInfo(@TypeOf(approval.approvalChangePending)).@"fn".return_type.? {
@@ -4665,6 +4679,7 @@ pub const Runtime = struct {
     /// Settles checkpoint export results after the event-drain barrier. Blob
     /// I/O and the shared Workspace+Task history transaction are callback
     /// effects; ownership of the Task checkpoint state machine stays here.
+    /// A candidate the writer is too busy for is kept for a later call.
     pub fn syncCheckpointPostprocesses(
         self: *Runtime,
         effects: CheckpointEffects,
@@ -4809,9 +4824,12 @@ pub const Runtime = struct {
         effects: CheckpointEffects,
     ) bool {
         const ready = postprocess.state.load(.acquire);
-        if ((ready == .failure_ready or ready == .candidate_ready) and
-            postprocess.binding_epoch == task.durable.binding_epoch)
-        {
+        // Facts about the live Session, whether or not this checkpoint is
+        // committed. They hold for the moment the export was observed, so a
+        // candidate that waited for the writer does not tell them again.
+        const first_observed = !postprocess.awaiting_writer;
+        const observes_session = first_observed and postprocess.binding_epoch == task.durable.binding_epoch;
+        if ((ready == .failure_ready or ready == .candidate_ready) and observes_session) {
             if (postprocess.session_disposition) |disposition|
                 task_policy.foldTerminalDisposition(task, disposition);
             // Every event of the operation is in by now, so this is the last
@@ -4825,8 +4843,12 @@ pub const Runtime = struct {
                 if (attempt == .export_size_limit) if (self.log_sink) |logger| logger.record(.warn, .@"task.checkpoint_limit", .{ .stage = .checkpoint_export, .task_id = task.durable.id, .run_id = run_id, .status = .resource_limit, .last_saved_run = if (task.durable.checkpoint) |point| @as(?u64, point.session.last_run_id) else null });
                 const previous = task.durable.checkpoint_attempt;
                 task.durable.checkpoint_attempt = attempt;
-                if (effects.commit(null) != .committed)
-                    task.durable.checkpoint_attempt = previous;
+                switch (effects.commit(null)) {
+                    // There is nothing to save but the attempt: a busy
+                    // writer takes it with its next write.
+                    .committed, .busy => {},
+                    .failed, .outcome_unknown => task.durable.checkpoint_attempt = previous,
+                }
                 postprocess.payload = .none;
                 postprocess.state.store(.settled, .release);
                 releaseCheckpointLease(postprocess);
@@ -4834,9 +4856,7 @@ pub const Runtime = struct {
             },
             .candidate_ready => {
                 const candidate = &postprocess.payload.candidate;
-                // A fact about the live Session, whether or not this
-                // checkpoint is committed.
-                if (postprocess.binding_epoch == task.durable.binding_epoch) if (task.runtime.attachedConst()) |attached| {
+                if (observes_session) if (task.runtime.attachedConst()) |attached| {
                     if (measured_context) if (candidate.context) |context| task.conversation_observation.read(context);
                     if (attached.execution.modelRef()) |model| keepContext(self.allocator, task, &candidate.record, model);
                 };
@@ -4863,6 +4883,14 @@ pub const Runtime = struct {
                     .anchor = .available,
                 })) {
                     .committed => {},
+                    // The candidate, its blob and its lease stay: the Task
+                    // is not settled, and whatever waits on its checkpoint
+                    // goes on waiting.
+                    .busy => {
+                        rollbackCheckpointCoverageOverlay(task, overlay);
+                        postprocess.awaiting_writer = true;
+                        return first_observed;
+                    },
                     .failed => {
                         rollbackCheckpointCoverageOverlay(task, overlay);
                         candidate.record.deinit(self.allocator);
@@ -11141,7 +11169,7 @@ test "Run execution reclamation waits for every publication and lease then prese
 test "a failed export leaves the size read before it only when the model never answered" {
     const allocator = std.testing.allocator;
     const Effects = struct {
-        fn commit(_: *anyopaque, _: ?task_persistence.CheckpointPersistenceOverride) DurableCommit {
+        fn commit(_: *anyopaque, _: ?task_persistence.CheckpointPersistenceOverride) CheckpointCommit {
             return .committed;
         }
         fn delete(_: *anyopaque, _: checkpoint_store.Identity) void {}
@@ -11168,6 +11196,50 @@ test "a failed export leaves the size read before it only when the model never a
         run.checkpoint.state.store(.failure_ready, .release);
         try std.testing.expect(runtime.syncCheckpointPostprocesses(.{ .context = &runtime, .commit_fn = Effects.commit, .delete_fn = Effects.delete }));
         try std.testing.expectEqual(output_tokens != 0, task.conversation_observation.usage.?.outdated);
+    }
+}
+
+test "the record of a failed export stays for a busy writer's next write and goes with a write that failed" {
+    const Effects = struct {
+        result: CheckpointCommit,
+        commits: usize = 0,
+        fn commit(context: *anyopaque, value: ?task_persistence.CheckpointPersistenceOverride) CheckpointCommit {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            std.debug.assert(value == null);
+            self.commits += 1;
+            return self.result;
+        }
+        fn delete(_: *anyopaque, _: checkpoint_store.Identity) void {}
+    };
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(7, "input")};
+    task.durable.runs = &runs;
+    const run = &runs[0].?;
+    run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+    run.terminal_publication.store(.published, .release);
+    run.terminal_observed = true;
+    run.event_stream_finalized = true;
+    run.checkpoint.binding_epoch = task.durable.binding_epoch;
+    for (std.enums.values(CheckpointCommit)) |result| {
+        errdefer std.debug.print("commit {t}\n", .{result});
+        var effects: Effects = .{ .result = result };
+        const callbacks: CheckpointEffects = .{ .context = &effects, .commit_fn = Effects.commit, .delete_fn = Effects.delete };
+        task.durable.checkpoint_attempt = .none;
+        run.checkpoint.payload = .{ .failure = .io_failed };
+        run.checkpoint.state.store(.failure_ready, .release);
+        try std.testing.expect(runtime.syncCheckpointPostprocesses(callbacks));
+        // There is no candidate to keep, so nothing waits on this record.
+        try std.testing.expectEqual(.settled, run.checkpoint.state.load(.acquire));
+        try std.testing.expectEqual(switch (result) {
+            .committed, .busy => task_state.CheckpointAttempt.io_failed,
+            .failed, .outcome_unknown => .none,
+        }, task.durable.checkpoint_attempt);
+        _ = runtime.syncCheckpointPostprocesses(callbacks);
+        try std.testing.expectEqual(@as(usize, 1), effects.commits);
     }
 }
 

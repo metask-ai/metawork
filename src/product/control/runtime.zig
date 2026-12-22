@@ -8068,13 +8068,9 @@ pub const Runtime = struct {
     fn commitTaskRuntimeCheckpoint(
         context: *anyopaque,
         checkpoint_override: ?task_persistence.CheckpointPersistenceOverride,
-    ) task_runtime.DurableCommit {
+    ) task_runtime.CheckpointCommit {
         const self: *Runtime = @ptrCast(@alignCast(context));
-        self.history_writer.commitWith(checkpoint_override, .projection) catch |err| return switch (err) {
-            error.TaskPersistenceOutcomeUnknown => .outcome_unknown,
-            else => .failed,
-        };
-        return .committed;
+        return self.history_writer.commitCheckpoint(checkpoint_override);
     }
 
     fn deleteTaskRuntimeCheckpoint(
@@ -14081,6 +14077,58 @@ test "Product ownership: with a run clock, each unknown write is read back again
         try std.testing.expect(control.history_writer.blocked());
         try std.testing.expectEqual(commits, history.commits.load(.acquire));
     }
+}
+
+test "a checkpoint finds the writer busy behind a write under way, not behind an unknown outcome or a pending approval change" {
+    // An unknown outcome ends with no write, so a checkpoint does not wait
+    // for it, and writes nothing over it.
+    for (history_unknown_dispositions.rows) |row| {
+        errdefer std.debug.print("history unknown row {s}\n", .{@tagName(row.write)});
+        var history: TestUnknownHistory = .{ .main_thread = std.Thread.getCurrentId() };
+        var control = try testRuntime();
+        defer control.deinit();
+        control.task_persistence = history.capability();
+        control.history_writer.health = .ready;
+        try history_unknown_dispositions.leaveUnknown(&control, row.write);
+        const commits = history.commits.load(.acquire);
+        const ordinary = control.history_writer.ordinary_unknown != null;
+        try std.testing.expectEqual(if (ordinary) task_runtime.CheckpointCommit.outcome_unknown else .failed, control.history_writer.commitCheckpoint(null));
+        try std.testing.expectEqual(commits, history.commits.load(.acquire));
+    }
+    const Store = struct {
+        commits: std.atomic.Value(usize) = .init(0),
+        released: std.Io.Event = .unset,
+        fn commit(context: ?*anyopaque, _: *task_persistence.Candidate) TaskPersistenceCommit {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            _ = self.commits.fetchAdd(1, .acq_rel);
+            return .committed;
+        }
+        fn confirm(context: ?*anyopaque, candidate: *task_persistence.Candidate) TaskPersistenceCommit {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.released.waitUncancelable(std.testing.io);
+            return commit(context, candidate);
+        }
+    };
+    var store: Store = .{};
+    var control = try testRuntime();
+    defer control.deinit();
+    defer store.released.set(std.testing.io);
+    control.task_persistence = .{ .context = &store, .enabled = true, .commit_fn = Store.commit, .confirmed_commit_fn = Store.confirm };
+    control.history_writer.health = .ready;
+    // The lane writes, and nothing of the checkpoint is tried.
+    control.history_writer.noteDurableChange();
+    control.syncLifecycle();
+    try std.testing.expect(control.task_runtime.approvalHistoryWorkerActive());
+    try std.testing.expectEqual(.busy, control.history_writer.commitCheckpoint(null));
+    try std.testing.expectEqual(@as(usize, 0), store.commits.load(.acquire));
+    store.released.set(std.testing.io);
+    try settleTestHistoryWriter(&control);
+    // A mode change that waits for its Task keeps a projection waiting, and
+    // no checkpoint: the change may wait for that checkpoint's lease.
+    control.testTask(3).?.approval_change = .{ .revision = 2, .target = .full_access, .phase = .waiting };
+    defer control.testTask(3).?.approval_change = null;
+    try std.testing.expectEqual(.busy, control.history_writer.gate(.projection));
+    try std.testing.expectEqual(.committed, control.history_writer.commitCheckpoint(null));
 }
 
 test "a readback that finds an unknown write did not land stops the writer writing on its own" {

@@ -184,6 +184,17 @@ pub fn approvalHistoryBlocked(self: *const Runtime) bool {
     return false;
 }
 
+/// Whether an adoption's outcome is unknown: its write is over, and only a
+/// readback or a recovery ends what `approvalHistoryBlocked` reports for it.
+pub fn approvalHistoryUnknown(self: *const Runtime) bool {
+    if (model_binding.modelIntentUnknown(self) != null) return true;
+    for (self.tasks) |entry| if (entry) |task| {
+        if (task.approval_change) |change| if (change.phase == .outcome_unknown) return true;
+        if (task.runtime.restore_job) |job| if (job.binding_commit == .outcome_unknown) return true;
+    };
+    return false;
+}
+
 pub fn approvalChangePending(self: *const Runtime) bool {
     for (self.tasks) |entry| if (entry) |task| {
         if (task.approval_change != null) return true;

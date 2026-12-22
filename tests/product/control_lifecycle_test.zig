@@ -19677,6 +19677,8 @@ const HeldConfirmation = struct {
     /// adoption, whose candidate carries the Task's next epoch. Zero holds
     /// none.
     hold_epoch: u64 = 0,
+    /// Holds the lane's next write, whatever it carries.
+    hold_next: std.atomic.Value(bool) = .init(false),
     result: product_task.history.Commit = .committed,
     readbacks: [2]product_task.history.Commit = .{ .committed, .committed },
     readback_count: std.atomic.Value(usize) = .init(0),
@@ -19696,13 +19698,15 @@ const HeldConfirmation = struct {
         const self: *@This() = @ptrCast(@alignCast(context.?));
         if (std.Thread.getCurrentId() == self.main_thread) return TaskPersistenceProbe.commit(self.probe, input);
         _ = self.worker_confirmations.fetchAdd(1, .acq_rel);
-        const task = for (input.value.tasks) |*task| {
-            if (task.id == self.task_id) break task;
-        } else return TaskPersistenceProbe.commit(self.probe, input);
-        if (self.hold_epoch == 0 or task.binding.epoch != self.hold_epoch)
-            return TaskPersistenceProbe.commit(self.probe, input);
-        self.held_generation = task.binding.execution_generation;
-        self.held_anchor_epoch = if (task.checkpoint) |checkpoint| checkpoint.anchor.binding_epoch else null;
+        if (!self.hold_next.swap(false, .acq_rel)) {
+            const task = for (input.value.tasks) |*task| {
+                if (task.id == self.task_id) break task;
+            } else return TaskPersistenceProbe.commit(self.probe, input);
+            if (self.hold_epoch == 0 or task.binding.epoch != self.hold_epoch)
+                return TaskPersistenceProbe.commit(self.probe, input);
+            self.held_generation = task.binding.execution_generation;
+            self.held_anchor_epoch = if (task.checkpoint) |checkpoint| checkpoint.anchor.binding_epoch else null;
+        }
         self.entered.store(true, .release);
         _ = fixture.LifecycleWakeLoop.wake(self.wake_loop);
         while (!self.released.load(.acquire)) std.Thread.yield() catch {};
@@ -20450,6 +20454,444 @@ test "recovery contract: a failure before the target is confirmed keeps the inte
     try std.testing.expectEqual(epoch + 1, task.durable.binding_epoch);
     try std.testing.expectEqualStrings("other-model", task.durable.runs[1].?.execution_model);
     try std.testing.expect(task.durable.runs[2] == null);
+}
+
+// ---------------------------------------------------------------- PA §4.5
+// A checkpoint that is ready while the approval lane writes history waits
+// for that write and is saved after it. Every write below is held and
+// released by the test; nothing here depends on how long anything takes.
+
+/// The history write on the approval lane a checkpoint meets.
+const LaneWrite = enum {
+    /// The writer's own projection.
+    projection,
+    /// This Task's approval mode change.
+    approval_change,
+    /// Another Task's approval mode change.
+    other_approval_change,
+    /// Another Task's restore, confirming its binding.
+    other_restore,
+    /// Another Task's move to another connection, confirming its binding.
+    other_rebind,
+
+    /// A restore needs the one executor worker, which a Run holds: it gets
+    /// to its write before the Run starts.
+    fn beforeRun(self: LaneWrite) bool {
+        return self == .other_restore or self == .other_rebind;
+    }
+};
+
+/// A Task whose first Run saved its progress and whose second Run or
+/// compaction ends while the approval lane still writes history.
+const WaitingSave = struct {
+    c: RecoveryContract,
+    task: *task_state.Task,
+    other: ?*task_state.Task,
+    run_calls: usize,
+
+    const inserted_text = "inserted while working";
+    const sent_text = "sent while the save waits";
+
+    /// `write` is on the lane, held, and the Task's second Run is working.
+    fn init(self: *WaitingSave, write: LaneWrite, inserted: bool) !void {
+        try self.start(write);
+        errdefer self.c.deinit();
+        _ = try runPreparedTask(&self.c.control, self.task.durable.id, .{ .text = "still working" });
+        try waitControlSnapshot(&self.c.control, "\"inputReady\":true");
+        self.run_calls = RecoveryContract.counter("run_calls");
+        if (inserted) {
+            const accepted = try self.c.control.testSendInput("inserted", self.task.durable.id, self.task.durable.binding_epoch, .{ .run = self.source().id }, .{ .text = inserted_text });
+            try std.testing.expectEqual(.submitted, accepted.outcome);
+        }
+        if (!write.beforeRun()) try self.hold(write);
+    }
+
+    /// The Tasks, with the next Run or compaction held in Core.
+    fn start(self: *WaitingSave, write: LaneWrite) !void {
+        const others = write == .other_approval_change or write.beforeRun();
+        try self.c.init(.{ .max_sessions = 2, .max_tasks = 2 });
+        errdefer self.c.deinit();
+        fake_core.input_enabled = true;
+        fake_core.distinct_checkpoints = true;
+        self.other = if (others) try self.c.historyTask() else null;
+        if (write == .other_restore) {
+            try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&self.c.control, self.other.?.durable.id));
+            try self.c.waitUntil(self.other.?, struct {
+                fn done(t: *task_state.Task) bool {
+                    return t.runtime.attachment == .detached and t.runtime.close_thread == null;
+                }
+            }.done);
+        }
+        self.task = try self.c.historyTask();
+        if (write.beforeRun()) {
+            fake_core.setRestoredLogicalId(self.other.?.durable.checkpoint.?.session.logical_session_id);
+            try self.hold(write);
+        }
+        fake_core.setCheckpointGeneration(2);
+        fake_core.setSessionPlan(.controlled);
+        fake_core.rearmControlled();
+        self.run_calls = RecoveryContract.counter("run_calls");
+    }
+
+    fn deinit(self: *WaitingSave) void {
+        self.c.deinit();
+    }
+
+    /// Puts `write` on the approval lane, where the store holds it.
+    fn hold(self: *WaitingSave, write: LaneWrite) !void {
+        const control = &self.c.control;
+        if (write == .other_rebind) {
+            // It writes the original's checkpoint first; this is the write
+            // that moves the binding.
+            _ = try self.c.selectTarget(self.other.?);
+            self.c.held.task_id = self.other.?.durable.id;
+            self.c.held.hold_epoch = self.other.?.durable.binding_epoch + 1;
+        } else self.c.held.hold_next.store(true, .release);
+        switch (write) {
+            .projection => {
+                control.history_writer.noteDurableChange();
+                control.syncLifecycle();
+            },
+            .approval_change => _ = try control.setApprovalMode(self.task.durable.id, .full_access, self.task.durable.binding_epoch, self.task.durable.approval_revision),
+            .other_approval_change => _ = try control.setApprovalMode(self.other.?.durable.id, .full_access, self.other.?.durable.binding_epoch, self.other.?.durable.approval_revision),
+            .other_restore, .other_rebind => _ = try control.restoreTaskConversation(self.other.?.durable.id, self.other.?.durable.binding_epoch),
+        }
+        try self.c.waitUntil(&self.c, RecoveryContract.confirmationHeld);
+    }
+
+    fn source(self: *WaitingSave) *task_state.RunRecord {
+        return &self.task.durable.runs[1].?;
+    }
+
+    fn compaction(self: *WaitingSave) *task_state.CompactRecord {
+        return &self.task.durable.compacts[0].?;
+    }
+
+    /// Core ends the Run, and a pass has met its checkpoint.
+    fn endRun(self: *WaitingSave) !void {
+        fake_core.releaseControlled();
+        try self.c.waitUntil(self, struct {
+            fn done(w: *WaitingSave) bool {
+                const run = w.source();
+                return run.terminal_observed and run.event_stream_finalized and exported(&run.checkpoint);
+            }
+        }.done);
+        self.c.control.syncLifecycle();
+    }
+
+    fn exported(checkpoint: *const task_state.CheckpointPostprocess) bool {
+        return switch (checkpoint.state.load(.acquire)) {
+            .none, .exporting => false,
+            .failure_ready, .candidate_ready, .settled => true,
+        };
+    }
+
+    /// The checkpoint is kept, with its one lease, and no pass writes
+    /// anything, publishes anything or starts a Run while it waits.
+    fn expectWaiting(self: *WaitingSave, checkpoint: *const task_state.CheckpointPostprocess) !void {
+        try std.testing.expect(self.c.control.task_runtime.approvalHistoryWorkerActive());
+        try std.testing.expectEqual(.candidate_ready, checkpoint.state.load(.acquire));
+        try std.testing.expect(checkpoint.lease != null);
+        try std.testing.expectEqual(.none, std.meta.activeTag(self.task.runtime.active_operation));
+        const revision = self.c.control.currentRevision();
+        const commits = self.c.persistence.commits;
+        for (0..4) |_| self.c.control.syncLifecycle();
+        try std.testing.expectEqual(revision, self.c.control.currentRevision());
+        try std.testing.expectEqual(commits, self.c.persistence.commits);
+        try std.testing.expectEqual(.candidate_ready, checkpoint.state.load(.acquire));
+        try std.testing.expectEqual(self.run_calls, RecoveryContract.counter("run_calls"));
+    }
+
+    /// The held write ends, and everything that waited behind it does too.
+    fn release(self: *WaitingSave) !void {
+        self.c.held.released.store(true, .release);
+        try self.c.waitUntil(self, struct {
+            fn done(w: *WaitingSave) bool {
+                const control = &w.c.control;
+                if (control.task_runtime.approvalHistoryWorkerActive() or control.history_writer.dirty) return false;
+                if (w.other) |other| if (!quiet(control, other)) return false;
+                return quiet(control, w.task);
+            }
+        }.done);
+    }
+
+    fn quiet(control: *product_control.Runtime, task: *task_state.Task) bool {
+        return task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive() and
+            task.approval_change == null and task.runtime.restore_job == null and
+            !control.task_runtime.hasInputContinuation(task.durable.id) and
+            control.task_runtime.inputAction(task.durable.id) == .none;
+    }
+
+    /// Every operation of the Task is in its saved Conversation, in memory
+    /// and in the history the next start reads, and its blob is there.
+    fn expectSaved(self: *WaitingSave, last_run_id: u64) !void {
+        const checkpoint = self.task.durable.checkpoint.?;
+        try std.testing.expectEqual(last_run_id, checkpoint.session.last_run_id);
+        try std.testing.expectEqual(.available, self.task.durable.checkpoint_anchor);
+        try std.testing.expectEqual(.none, self.task.durable.checkpoint_attempt);
+        for (self.task.durable.runs) |entry| if (entry) |run|
+            try std.testing.expectEqual(.covered, run.coverage);
+        for (self.task.durable.compacts) |entry| if (entry) |compact|
+            try std.testing.expectEqual(.covered, compact.coverage);
+        try self.c.checkpoints.verify(checkpoint.blob);
+        const saved = self.c.storage[0..self.c.persistence.len];
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, saved, "\"coverage\":\"pending\""));
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, saved, "\"coverage\":\"excluded\""));
+    }
+
+    /// The inserted message ended with `reason` and started nothing.
+    fn expectInsertEnded(self: *WaitingSave, reason: task_state.SendInputReason) !void {
+        try std.testing.expectEqual(reason, self.source().input_continuation_failure.?);
+        try std.testing.expectEqual(reason, self.source().additional_inputs[0].?.continuation_cancel_reason.?);
+        try std.testing.expectEqual(self.run_calls, RecoveryContract.counter("run_calls"));
+        try std.testing.expect(!self.c.control.task_runtime.hasInputContinuation(self.task.durable.id));
+    }
+};
+
+test "a Run's checkpoint waits for a history write on the approval lane, is saved after it, and the message behind it starts" {
+    for (std.enums.values(LaneWrite)) |write| {
+        for ([_]enum { none, inserted, sent }{ .none, .inserted, .sent }) |message| {
+            errdefer std.debug.print("lane write {t}, message {t}\n", .{ write, message });
+            var w: WaitingSave = undefined;
+            try w.init(write, message == .inserted);
+            defer w.deinit();
+            const task = w.task;
+            const run = w.source();
+            try w.endRun();
+            try w.expectWaiting(&run.checkpoint);
+            // The Run itself is over; only its save waits.
+            try std.testing.expectEqual(.completed, task_state.productTerminalFacts(run).?.outcome);
+            try std.testing.expectEqual(.pending, run.coverage);
+            if (message == .inserted) {
+                fake_core.expected_run_text = WaitingSave.inserted_text;
+                try std.testing.expect(w.c.control.task_runtime.hasInputContinuation(task.durable.id));
+                try std.testing.expectEqualStrings(WaitingSave.inserted_text, run.additional_inputs[0].?.raw_text.?);
+            }
+            if (message == .sent) {
+                fake_core.expected_run_text = WaitingSave.sent_text;
+                const sent = try w.c.control.sendInput("sent", task.durable.id, .{ .text = WaitingSave.sent_text });
+                try std.testing.expectEqual(.accepted, sent.outcome);
+                try std.testing.expectEqual(.waiting, task.input_submissions.items[0].state);
+                try w.expectWaiting(&run.checkpoint);
+            }
+            try w.release();
+            const started: usize = @intFromBool(message != .none);
+            try std.testing.expectEqual(w.run_calls + started, RecoveryContract.counter("run_calls"));
+            if (message != .none) try std.testing.expect(fake_core.run_text_matches);
+            if (message == .inserted) {
+                try std.testing.expectEqual(.transferred, run.additional_inputs[0].?.state);
+                try std.testing.expectEqual(@as(?u64, task.durable.runs[2].?.id), run.additional_inputs[0].?.transferred_to_run_id);
+            }
+            try w.expectSaved(run.id + started);
+            // Saved once: later passes have nothing of it left to write.
+            const commits = w.c.persistence.commits;
+            for (0..4) |_| w.c.control.syncLifecycle();
+            try std.testing.expectEqual(commits, w.c.persistence.commits);
+        }
+    }
+}
+
+test "an approval mode change asked for while a checkpoint waits for the writer does not hold either back" {
+    for ([_]product_control.ApprovalMode{ .full_access, .auto_review }) |mode| {
+        errdefer std.debug.print("to {t}\n", .{mode});
+        var w: WaitingSave = undefined;
+        try w.init(.projection, true);
+        defer w.deinit();
+        const run = w.source();
+        try w.endRun();
+        try w.expectWaiting(&run.checkpoint);
+        // Changing Core's mode needs the lease the checkpoint holds, and the
+        // checkpoint needs the writer: the change waits, the checkpoint not
+        // for the change.
+        _ = try w.c.control.setApprovalMode(w.task.durable.id, mode, w.task.durable.binding_epoch, w.task.durable.approval_revision);
+        try std.testing.expect(w.task.approval_change != null);
+        try w.expectWaiting(&run.checkpoint);
+        fake_core.expected_run_text = WaitingSave.inserted_text;
+        try w.release();
+        try std.testing.expectEqual(mode, try w.c.control.taskApprovalMode(w.task.durable.id));
+        try std.testing.expectEqual(w.run_calls + 1, RecoveryContract.counter("run_calls"));
+        try std.testing.expect(fake_core.run_text_matches);
+        try w.expectSaved(run.id + 1);
+    }
+}
+
+test "a compaction's checkpoint waits for a history write on the approval lane and is saved after it" {
+    for (std.enums.values(LaneWrite)) |write| {
+        // A compacting Task refuses a mode change of its own.
+        if (write == .approval_change) continue;
+        errdefer std.debug.print("lane write {t}\n", .{write});
+        var w: WaitingSave = undefined;
+        try w.start(write);
+        defer w.deinit();
+        _ = try w.c.control.compactTaskAtBinding(w.task.durable.id, w.task.durable.binding_epoch);
+        try waitControlSnapshot(&w.c.control, "\"phase\":\"compacting\"");
+        if (!write.beforeRun()) try w.hold(write);
+        fake_core.releaseControlled();
+        try w.c.waitUntil(&w, struct {
+            fn done(waiting: *WaitingSave) bool {
+                const compact = waiting.compaction();
+                return compact.terminal_observed and WaitingSave.exported(&compact.checkpoint);
+            }
+        }.done);
+        w.c.control.syncLifecycle();
+        try w.expectWaiting(&w.compaction().checkpoint);
+        try std.testing.expectEqual(.pending, w.compaction().coverage);
+        try w.release();
+        try w.expectSaved(1);
+        try std.testing.expectEqual(w.compaction().id, w.task.durable.checkpoint.?.session.last_compact_id);
+    }
+}
+
+test "a Session that fails while its checkpoint waits for the writer does not become usable again" {
+    var w: WaitingSave = undefined;
+    try w.init(.projection, false);
+    defer w.deinit();
+    const run = w.source();
+    try w.endRun();
+    try w.expectWaiting(&run.checkpoint);
+    // The export found the Session reusable; that was before this.
+    w.task.runtime.attached().?.health = .session_poisoned;
+    w.c.control.syncLifecycle();
+    if (w.task.runtime.attached()) |attached| try std.testing.expectEqual(.session_poisoned, attached.health);
+    try std.testing.expectEqual(.candidate_ready, run.checkpoint.state.load(.acquire));
+    try w.release();
+    if (w.task.runtime.attached()) |attached| try std.testing.expectEqual(.session_poisoned, attached.health);
+    try w.expectSaved(run.id);
+}
+
+test "a Task is stopped, archived or deleted while its checkpoint waits for the writer" {
+    for ([_]enum { stop, archive, delete }{ .stop, .archive, .delete }) |command| {
+        errdefer std.debug.print("{t}\n", .{command});
+        var w: WaitingSave = undefined;
+        try w.init(.projection, true);
+        defer w.deinit();
+        const id = w.task.durable.id;
+        const run = w.source();
+        try w.endRun();
+        try w.expectWaiting(&run.checkpoint);
+        switch (command) {
+            .stop => try w.c.control.stopTask(id),
+            .archive => try w.c.control.setTaskArchived(id, true),
+            .delete => try w.c.control.deleteTask(id),
+        }
+        // The message is given up at once; the save still waits.
+        try w.expectInsertEnded(.continuation_cancelled);
+        try std.testing.expectEqual(.candidate_ready, run.checkpoint.state.load(.acquire));
+        if (command == .delete) {
+            const blobs = [_]product_task.checkpoint_store.Identity{ w.task.durable.checkpoint.?.blob, run.checkpoint.payload.candidate.record.blob };
+            for (blobs) |blob| try w.c.checkpoints.verify(blob);
+            try std.testing.expectEqual(id, w.c.held.task_id);
+            w.c.held.released.store(true, .release);
+            try w.c.waitUntil(&w, struct {
+                fn done(waiting: *WaitingSave) bool {
+                    return waiting.c.control.testTask(waiting.c.held.task_id) == null;
+                }
+            }.done);
+            for (blobs) |blob| try std.testing.expectError(error.BlobMissing, w.c.checkpoints.verify(blob));
+            try std.testing.expectEqual(w.run_calls, RecoveryContract.counter("run_calls"));
+            continue;
+        }
+        try w.release();
+        try w.expectInsertEnded(.continuation_cancelled);
+        try std.testing.expectEqual(command == .archive, w.task.durable.archived);
+        try w.expectSaved(run.id);
+    }
+}
+
+/// Sets `released` once the quit is joining the approval lane.
+fn releaseWhenQuitting(lane: @FieldType(product_control.Runtime, "approval_executor"), released: *std.atomic.Value(bool)) void {
+    lane.mutex.lockUncancelable(std.testing.io);
+    while (!lane.stopping) lane.condition.waitUncancelable(std.testing.io, &lane.mutex);
+    lane.mutex.unlock(std.testing.io);
+    released.store(true, .release);
+}
+
+test "quitting while a checkpoint waits for the writer saves it once the write ends" {
+    for (std.enums.values(LaneWrite)) |write| {
+        errdefer std.debug.print("lane write {t}\n", .{write});
+        var w: WaitingSave = undefined;
+        try w.init(write, true);
+        defer w.deinit();
+        const run = w.source();
+        try w.endRun();
+        try w.expectWaiting(&run.checkpoint);
+        const writer = try std.Thread.spawn(.{}, releaseWhenQuitting, .{ w.c.control.approval_executor, &w.c.held.released });
+        w.c.control.shutdownExecutor();
+        writer.join();
+        // The turn is in what the next start restores; its message is not
+        // started by an application that quits.
+        try w.expectInsertEnded(.continuation_cancelled);
+        try std.testing.expect(!w.task.runtime.worker_leases.hasLive());
+        try std.testing.expect(run.checkpoint.lease == null);
+        try w.expectSaved(run.id);
+    }
+}
+
+test "a checkpoint that waited saves itself after a write that failed, and gives up on one whose outcome is unknown" {
+    for ([_]product_task.history.Commit{ .failed, .outcome_unknown }) |result| {
+        errdefer std.debug.print("held write {t}\n", .{result});
+        var w: WaitingSave = undefined;
+        try w.init(.projection, true);
+        defer w.deinit();
+        w.c.held.result = result;
+        w.c.held.readbacks = .{ .outcome_unknown, .outcome_unknown };
+        const run = w.source();
+        try w.endRun();
+        try w.expectWaiting(&run.checkpoint);
+        fake_core.expected_run_text = WaitingSave.inserted_text;
+        w.c.held.released.store(true, .release);
+        try w.c.waitUntil(&w, struct {
+            fn done(waiting: *WaitingSave) bool {
+                return !waiting.c.control.task_runtime.approvalHistoryWorkerActive() and
+                    WaitingSave.quiet(&waiting.c.control, waiting.task);
+            }
+        }.done);
+        if (result == .failed) {
+            // That write was not this one: the store takes this one.
+            try std.testing.expectEqual(w.run_calls + 1, RecoveryContract.counter("run_calls"));
+            try std.testing.expect(fake_core.run_text_matches);
+            try std.testing.expectEqual(.covered, run.coverage);
+        } else {
+            // History stays frozen until a readback, as for every write.
+            try w.expectInsertEnded(.checkpoint_failed);
+            try std.testing.expectEqual(.settled, run.checkpoint.state.load(.acquire));
+            try std.testing.expectEqual(.pending, run.coverage);
+            try std.testing.expectEqual(.outcome_unknown, w.c.control.history_writer.health);
+        }
+    }
+}
+
+test "a checkpoint whose own write fails or stays unknown is given up at once" {
+    for ([_]product_task.history.Commit{ .failed, .outcome_unknown }) |result| {
+        errdefer std.debug.print("own write {t}\n", .{result});
+        var w: WaitingSave = undefined;
+        try w.init(.projection, true);
+        defer w.deinit();
+        w.c.held.released.store(true, .release);
+        try w.c.waitUntil(&w.c.control, struct {
+            fn done(control: *product_control.Runtime) bool {
+                return !control.task_runtime.approvalHistoryWorkerActive() and !control.history_writer.dirty;
+            }
+        }.done);
+        w.c.held.readbacks = .{ .outcome_unknown, .outcome_unknown };
+        w.c.persistence.result = result;
+        const run = w.source();
+        const previous = w.task.durable.checkpoint.?.blob;
+        try w.endRun();
+        try std.testing.expectEqual(.settled, run.checkpoint.state.load(.acquire));
+        try std.testing.expect(run.checkpoint.lease == null);
+        try w.c.waitUntil(&w, struct {
+            fn done(waiting: *WaitingSave) bool {
+                return !waiting.c.control.task_runtime.approvalHistoryWorkerActive() and
+                    WaitingSave.quiet(&waiting.c.control, waiting.task);
+            }
+        }.done);
+        try w.expectInsertEnded(.checkpoint_failed);
+        try std.testing.expectEqual(.pending, run.coverage);
+        try std.testing.expectEqual(previous, w.task.durable.checkpoint.?.blob);
+        try std.testing.expectEqual(if (result == .failed) task_state.CheckpointAttempt.none else .outcome_unknown, w.task.durable.checkpoint_attempt);
+        w.c.persistence.result = .committed;
+    }
 }
 
 /// S7 of the Product owner refactor (PR 4): what a
