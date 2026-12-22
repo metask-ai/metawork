@@ -4674,14 +4674,14 @@ pub const Runtime = struct {
             for (task.durable.runs) |*run_entry| {
                 const run = &(run_entry.* orelse continue);
                 if (!run.event_stream_finalized or !run.terminal_observed) continue;
-                if (!self.syncCheckpointPostprocess(task, &run.checkpoint, run.id, effects))
+                if (!self.syncCheckpointPostprocess(task, &run.checkpoint, run.id, task_policy.runMeasuredContext(run), effects))
                     continue;
                 changed = true;
             }
             for (task.durable.compacts) |*compact_entry| {
                 const compact = &(compact_entry.* orelse continue);
                 if (!compact.terminal_observed) continue;
-                if (!self.syncCheckpointPostprocess(task, &compact.checkpoint, null, effects))
+                if (!self.syncCheckpointPostprocess(task, &compact.checkpoint, null, task_policy.compactMeasuredContext(compact), effects))
                     continue;
                 changed = true;
             }
@@ -4804,6 +4804,7 @@ pub const Runtime = struct {
         task: *task_state.Task,
         postprocess: *task_state.CheckpointPostprocess,
         run_id: ?u64,
+        measured_context: bool,
         effects: CheckpointEffects,
     ) bool {
         const ready = postprocess.state.load(.acquire);
@@ -4812,6 +4813,9 @@ pub const Runtime = struct {
         {
             if (postprocess.session_disposition) |disposition|
                 task_policy.foldTerminalDisposition(task, disposition);
+            // Every event of the operation is in by now, so this is the last
+            // word on whether the size read before it still holds.
+            if (measured_context) task.conversation_observation.operationEnded();
         }
         switch (ready) {
             .none, .exporting, .settled => return false,
@@ -4831,8 +4835,10 @@ pub const Runtime = struct {
                 const candidate = &postprocess.payload.candidate;
                 // A fact about the live Session, whether or not this
                 // checkpoint is committed.
-                if (candidate.context) |context| if (postprocess.binding_epoch == task.durable.binding_epoch and task.runtime.attached() != null)
-                    task.conversation_observation.read(context);
+                if (postprocess.binding_epoch == task.durable.binding_epoch) if (task.runtime.attachedConst()) |attached| {
+                    if (measured_context) if (candidate.context) |context| task.conversation_observation.read(context);
+                    if (attached.execution.modelRef()) |model| keepContext(self.allocator, task, &candidate.record, model);
+                };
                 const overlay = beginCheckpointCoverageOverlay(
                     task,
                     candidate,
@@ -5930,7 +5936,7 @@ pub const Runtime = struct {
                             compact.coverage = .excluded;
                         self.recordCompactFinished(task.durable.id, compact, terminal);
                         compact.terminal_observed = true;
-                        if (!terminal.exclude_on_product_terminal) task.conversation_observation.operationEnded();
+                        if (task_policy.compactMeasuredContext(compact)) task.conversation_observation.operationEnded();
                     }
                     task.runtime.active_operation = .none;
                     result.changed = true;
@@ -6023,7 +6029,7 @@ pub const Runtime = struct {
                 terminal.session_disposition_at_completion,
             );
             run.terminal_observed = true;
-            if (run.core_handoff.load(.acquire) == .handed) task.conversation_observation.operationEnded();
+            if (task_policy.runMeasuredContext(run)) task.conversation_observation.operationEnded();
             const eligible = terminal.outcome == .completed and
                 terminal.session_disposition_at_completion == .reusable and
                 run.completed_input_counts != null and
@@ -6278,6 +6284,31 @@ pub const Runtime = struct {
         return result;
     }
 };
+
+/// Keeps the size last measured of the Conversation with a checkpoint of it,
+/// as the Task takes the record. An export that follows no answer -- another
+/// approval mode, a Session restored for the next message -- replaces the
+/// checkpoint of a Conversation that has not changed, so what was measured of
+/// it goes on. A checkpoint under another model gets none.
+pub fn keepContext(
+    allocator: std.mem.Allocator,
+    task: *const task_state.Task,
+    record: *checkpoint_record.Record,
+    model: models_contract.ModelRef,
+) void {
+    if (record.context != null or !std.mem.eql(u8, model.model_id, record.session.model)) return;
+    // A turn answered since, and Core gave no size for it.
+    if (task.conversation_observation.usage) |usage| if (usage.outdated) return;
+    const reading = task_policy.contextReading(task) orelse return;
+    if (!reading.model.eql(model)) return;
+    // Without the memory for it the ring is missing until the next answer.
+    const source_id = allocator.dupe(u8, model.source_id) catch return;
+    record.context = .{
+        .source_id = source_id,
+        .used_tokens = reading.tokens.used_tokens,
+        .window_tokens = reading.tokens.window_tokens,
+    };
+}
 
 pub const CheckpointCoverageOverlay = struct {
     prior_run_id: u64,
@@ -11085,6 +11116,39 @@ test "Run execution reclamation waits for every publication and lease then prese
     try std.testing.expectEqualStrings("retained input", run.input.text.value);
     try std.testing.expectEqual(task_state.RunOutcome.completed, task_state.productTerminalFacts(run).?.outcome);
     runtime.releaseQuiescentRunEffects(effects); // Idempotent, including the retained hole.
+}
+
+test "a failed export leaves the size read before it only when the model never answered" {
+    const allocator = std.testing.allocator;
+    const Effects = struct {
+        fn commit(_: *anyopaque, _: ?task_persistence.CheckpointPersistenceOverride) DurableCommit {
+            return .committed;
+        }
+        fn delete(_: *anyopaque, _: checkpoint_store.Identity) void {}
+    };
+    var runtime = try Runtime.init(allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(7, "input")};
+    task.durable.runs = &runs;
+    const run = &runs[0].?;
+    run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .failed, .outcome = .failed, .cause = null, .session_disposition_at_completion = .reusable };
+    run.terminal_publication.store(.published, .release);
+    // The end of the Run was seen before its last events came in, which say
+    // that the model answered part of it.
+    run.terminal_observed = true;
+    run.event_stream_finalized = true;
+    run.checkpoint.binding_epoch = task.durable.binding_epoch;
+    for ([_]u64{ 0, 5 }) |output_tokens| {
+        run.usage = .{ .output_tokens = output_tokens };
+        task.conversation_observation.read(.{ .used_tokens = 40, .window_tokens = 128 });
+        run.checkpoint.payload = .{ .failure = .io_failed };
+        run.checkpoint.state.store(.failure_ready, .release);
+        try std.testing.expect(runtime.syncCheckpointPostprocesses(.{ .context = &runtime, .commit_fn = Effects.commit, .delete_fn = Effects.delete }));
+        try std.testing.expectEqual(output_tokens != 0, task.conversation_observation.usage.?.outdated);
+    }
 }
 
 test "Host search pages bounded matching work without copying history or exposing live output" {

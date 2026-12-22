@@ -3,12 +3,14 @@
 //! through canonical Core and Product Control against a local Anthropic
 //! Messages provider. A restored Session numbers its messages afresh, so the
 //! only evidence that counts is the request the model gets after the edit:
-//! which turns it still carries.
+//! which turns it still carries. The size shown for the Conversation is held
+//! here for the same reason: only canonical Core estimates one it restored.
 const f = @import("lifecycle_fixture");
 const std = f.std;
 const control_api = f.product_control;
 const task_api = f.product_task;
 const state = task_api.testing.state_module;
+const policy = task_api.testing.policy_module;
 const options = @import("edit_after_restore_options");
 const history_fixture = @import("history_schema_fixture");
 const history_schema = history_fixture.schema;
@@ -335,10 +337,14 @@ const Rig = struct {
     fn compact(self: *Rig) !void {
         const live = self.task();
         _ = try self.host.control.compactTaskAtBinding(self.task_id, live.durable.binding_epoch);
-        var compacted = self.host.wakes.begin();
-        while (true) : (try compacted.next()) {
+        try self.untilIdle();
+    }
+
+    fn untilIdle(self: *Rig) !void {
+        var settled = self.host.wakes.begin();
+        while (true) : (try settled.next()) {
             try self.step();
-            if (self.idle()) return;
+            if (self.idle() and self.task().approval_change == null) return;
         }
     }
 
@@ -582,4 +588,42 @@ test "an edit after a restart removes that turn from a Conversation that was nev
     _ = try rig.edit(runs[1], "Edited 02");
     try rig.provider.expect("Turn 01,Edited 02", 0);
     try std.testing.expect(rig.editable(runs[0]));
+}
+
+test "the size shown for a Conversation is the one its model reported, however often it is restored" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.provider.reportUsage(50_000);
+    _ = try rig.say("Turn 01");
+    const measured = policy.contextUsage(rig.task()).?;
+    try std.testing.expect(measured.used_tokens >= 50_000);
+    try std.testing.expectEqual(200_000, measured.window_tokens);
+
+    for ([_]*const fn (*Rig) anyerror!void{ Rig.release, Rig.restart }) |lose| {
+        try lose(&rig);
+        try std.testing.expectEqual(measured, policy.contextUsage(rig.task()).?);
+        // Restored, and saved again before the model answers: Core puts it at
+        // a few hundred tokens until then.
+        const control = &rig.host.control;
+        _ = try control.restoreTaskConversation(rig.task_id, rig.task().durable.binding_epoch);
+        try rig.untilIdle();
+        try std.testing.expect(rig.task().runtime.attachment == .attached);
+        const mode: control_api.ApprovalMode = if (rig.task().durable.permission_profile == .full_access) .manual else .full_access;
+        _ = try control.setApprovalMode(rig.task_id, mode, rig.task().durable.binding_epoch, rig.task().durable.approval_revision);
+        try rig.untilIdle();
+        try std.testing.expect(rig.task().durable.checkpoint.?.anchor.terminal == .approval);
+        try std.testing.expectEqual(measured, policy.contextUsage(rig.task()).?);
+        try lose(&rig);
+        try std.testing.expectEqual(measured, policy.contextUsage(rig.task()).?);
+        _ = try rig.say("Turn 02");
+        try std.testing.expectEqual(measured, policy.contextUsage(rig.task()).?);
+    }
+
+    // The history an older build left says nothing of the size.
+    try rig.upgrade(null);
+    try std.testing.expect(rig.task().durable.checkpoint != null);
+    try std.testing.expect(policy.contextUsage(rig.task()) == null);
+    _ = try rig.say("Turn 04");
+    try std.testing.expectEqual(measured, policy.contextUsage(rig.task()).?);
 }

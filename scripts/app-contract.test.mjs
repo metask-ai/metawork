@@ -3753,6 +3753,27 @@ test("Conversation recovery projection is one coherent continuation state", () =
   task.continuationRecoveryAvailable = true;
   assert.deepEqual(decodeAppSnapshot(recoverable), recoverable);
 
+  // The size kept with its checkpoint is known before a Session is restored;
+  // what Core warned of ended with the Session it warned in.
+  const measured = clone(recoverable);
+  measured.tasks[0].context.usage = {
+    usedTokens: "90000",
+    windowTokens: "200000",
+  };
+  assert.deepEqual(decodeAppSnapshot(measured), measured);
+  measured.tasks[0].context.pressure = {
+    sourceRunId: "7",
+    currentTokens: "90000",
+    warningThreshold: "80000",
+    autoCompactThreshold: "95000",
+    blockingLimit: "99000",
+    severity: "warning",
+  };
+  assert.throws(
+    () => decodeAppSnapshot(measured),
+    /detached Task cannot expose Conversation context observations/,
+  );
+
   const restoring = clone(recoverable);
   restoring.tasks[0].activeOperation = { kind: "restore", id: "12" };
   restoring.tasks[0].continuationUnavailableReason =

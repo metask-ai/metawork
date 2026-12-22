@@ -213,9 +213,18 @@ pub const ContextUsageObservation = struct {
     outdated: bool = false,
 };
 
+/// A size Core measured the Conversation at, and the model whose window it is
+/// a part of.
+pub const ContextReading = struct {
+    model: models_contract.ModelRef,
+    tokens: agent.ContextUsage,
+};
+
 /// Runtime-only facts for the currently attached Conversation. They survive
 /// across Runs that reuse the same Session, but never cross attachment or
-/// process boundaries and are not part of Task history persistence.
+/// process boundaries and are not part of Task history persistence: the size
+/// alone is also kept with each checkpoint, which a restored Session starts
+/// from.
 pub const ConversationObservation = struct {
     usage: ?ContextUsageObservation = null,
     pressure: ?ContextPressureObservation = null,

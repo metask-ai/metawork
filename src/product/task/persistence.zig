@@ -859,6 +859,9 @@ pub const CheckpointWire = struct {
     blob: CheckpointBlobWire,
     session: CheckpointSessionWire,
     anchor: CheckpointAnchorWire,
+    /// Null when nothing measured the Conversation under this model, and for
+    /// a checkpoint written before this was recorded.
+    context: ?CheckpointContextWire = null,
 };
 
 pub const CheckpointBlobWire = struct {
@@ -876,6 +879,12 @@ pub const CheckpointSessionWire = struct {
     message_count: ?u64 = null,
 };
 
+pub const CheckpointContextWire = struct {
+    source_id: []const u8,
+    used_tokens: u64,
+    window_tokens: u64,
+};
+
 pub const CheckpointAnchorWire = struct {
     terminal: CheckpointTerminalWire,
     binding_epoch: u64,
@@ -886,12 +895,13 @@ pub const CheckpointTerminalWire = struct {
     id: u64,
 };
 
-test "checkpoint wire contains only blob, session binding, and commit anchor" {
+test "checkpoint wire contains only blob, session binding, commit anchor, and context" {
     const record_fields = std.meta.fields(CheckpointWire);
-    try std.testing.expectEqual(@as(usize, 3), record_fields.len);
+    try std.testing.expectEqual(@as(usize, 4), record_fields.len);
     try std.testing.expectEqualStrings("blob", record_fields[0].name);
     try std.testing.expectEqualStrings("session", record_fields[1].name);
     try std.testing.expectEqualStrings("anchor", record_fields[2].name);
+    try std.testing.expectEqualStrings("context", record_fields[3].name);
 
     const session_fields = std.meta.fields(CheckpointSessionWire);
     try std.testing.expectEqual(@as(usize, 5), session_fields.len);
@@ -1789,6 +1799,11 @@ pub fn projectTask(
                 },
                 .binding_epoch = value.anchor.binding_epoch,
             },
+            .context = if (value.context) |context| .{
+                .source_id = context.source_id,
+                .used_tokens = context.used_tokens,
+                .window_tokens = context.window_tokens,
+            } else null,
         } else null,
         .checkpoint_anchor = @tagName(checkpoint_anchor),
         .checkpoint_attempt = @tagName(checkpoint_attempt),
@@ -2510,10 +2525,18 @@ fn restoreCheckpointRecord(
         wire.anchor.binding_epoch == 0 or
         wire.anchor.terminal.id == 0)
         return error.TaskStoreCorrupt;
+    if (wire.context) |context| if (context.source_id.len == 0 or context.window_tokens == 0)
+        return error.TaskStoreCorrupt;
     const logical_session_id = try allocator.dupe(u8, wire.session.logical_session_id);
     errdefer allocator.free(logical_session_id);
     const model = try allocator.dupe(u8, wire.session.model);
     errdefer allocator.free(model);
+    const context: ?checkpoint_record.Context = if (wire.context) |value| .{
+        .source_id = try allocator.dupe(u8, value.source_id),
+        .used_tokens = value.used_tokens,
+        .window_tokens = value.window_tokens,
+    } else null;
+    errdefer if (context) |value| allocator.free(value.source_id);
     const terminal: checkpoint_record.Terminal = if (std.mem.eql(
         u8,
         wire.anchor.terminal.kind,
@@ -2544,6 +2567,7 @@ fn restoreCheckpointRecord(
             .terminal = terminal,
             .binding_epoch = wire.anchor.binding_epoch,
         },
+        .context = context,
     };
 }
 

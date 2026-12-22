@@ -2726,6 +2726,118 @@ test "every position recorded before checkpoints counted their messages is dropp
     try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{alone}));
 }
 
+test "a checkpoint written before its Conversation was measured has no size, and one written since keeps it whole" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    var state = try history.fixture(a);
+    try std.testing.expectEqualStrings("checkpoint_context", schema.migrations[32].name);
+    {
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..32]);
+        defer old.destroy() catch unreachable;
+        try insertAtVersion(a, old.capability(), state, 32);
+    }
+    const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer db.destroy() catch unreachable;
+    try expectSame(a, db.capability(), state);
+    try std.testing.expect((try history.load(a, db.capability())).tasks[0].checkpoint.?.context == null);
+
+    var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+    defer repo.deinit();
+    try repo.seed(state, .{});
+    // A Conversation can be larger than the window, or empty.
+    for ([_]u64{ std.math.maxInt(u64), 0 }) |used| {
+        state.tasks[0].checkpoint.?.context = .{ .source_id = "metask", .used_tokens = used, .window_tokens = 200_000 };
+        var tx = try repo.prepare(state, .{}, @splat(1));
+        defer tx.deinit();
+        try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+        try expectSame(a, db.capability(), state);
+    }
+    const again = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    try expectSame(a, again.capability(), state);
+    try again.destroy();
+
+    // The three are one reading, and belong to a checkpoint.
+    const cleared = "checkpoint_generation=NULL,checkpoint_byte_size=NULL,checkpoint_digest=NULL,checkpoint_logical_session_id=NULL,checkpoint_last_run_id=NULL,checkpoint_last_compact_id=NULL,checkpoint_model=NULL,checkpoint_terminal_kind=NULL,checkpoint_terminal_id=NULL,checkpoint_binding_epoch=NULL,checkpoint_anchor='none'";
+    for ([_][]const u8{
+        "UPDATE tasks SET checkpoint_context_source_id=NULL",
+        "UPDATE tasks SET checkpoint_context_used_tokens=NULL",
+        "UPDATE tasks SET checkpoint_context_window_tokens=NULL",
+        "UPDATE tasks SET checkpoint_context_source_id=X''",
+        "UPDATE tasks SET checkpoint_context_source_id='metask'",
+        "UPDATE tasks SET checkpoint_context_used_tokens=40",
+        "UPDATE tasks SET checkpoint_context_used_tokens=X'28'",
+        "UPDATE tasks SET checkpoint_context_window_tokens=128",
+        "UPDATE tasks SET checkpoint_context_window_tokens=X'80'",
+        "UPDATE tasks SET checkpoint_context_window_tokens=X'0000000000000000'",
+        "UPDATE tasks SET " ++ cleared,
+    }) |text| {
+        const mutation: sql.Mutation = .{ .statement = .{ .sql = text } };
+        try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{mutation}));
+    }
+    // The checkpoint takes its size with it, and none comes without one.
+    const gone: sql.Mutation = .{ .statement = .{ .sql = "UPDATE tasks SET checkpoint_context_source_id=NULL,checkpoint_context_used_tokens=NULL,checkpoint_context_window_tokens=NULL," ++ cleared } };
+    try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{gone}));
+    const alone: sql.Mutation = .{ .statement = .{ .sql = "UPDATE tasks SET checkpoint_context_source_id=X'6D',checkpoint_context_used_tokens=X'0000000000000028',checkpoint_context_window_tokens=X'0000000000000080'" } };
+    try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{alone}));
+}
+
+test "a new store takes a whole checkpoint size and refuses any other" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var state = try history.fixture(a);
+    const context = &state.tasks[0].checkpoint.?.context;
+    // No save takes one that is not.
+    for ([_]history.wire.CheckpointContextWire{
+        .{ .source_id = "", .used_tokens = 40, .window_tokens = 128 },
+        .{ .source_id = "metask", .used_tokens = 40, .window_tokens = 0 },
+    }) |invalid| {
+        context.* = invalid;
+        try std.testing.expectError(error.TaskStoreCorrupt, history.batchFor(a, state));
+    }
+
+    context.* = .{ .source_id = "a source", .used_tokens = 0x1122334455667788, .window_tokens = 0x2233445566778899 };
+    const batch = try history.batchFor(a, state);
+    const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .memory, schema.migrations);
+    defer db.destroy() catch unreachable;
+    // Nor does the store, whoever writes the row.
+    const source = "a source";
+    const used = "\x11\x22\x33\x44\x55\x66\x77\x88";
+    const window = "\x22\x33\x44\x55\x66\x77\x88\x99";
+    for ([_]struct { []const u8, sql.Value }{
+        .{ source, .null_value },
+        .{ source, .{ .blob = "" } },
+        .{ source, .{ .text = source } },
+        .{ used, .null_value },
+        .{ used, .{ .integer = 40 } },
+        .{ used, .{ .blob = "\x28" } },
+        .{ window, .null_value },
+        .{ window, .{ .integer = 128 } },
+        .{ window, .{ .blob = "\x80" } },
+        .{ window, .{ .blob = "\x00" ** 8 } },
+    }) |case| {
+        const stored, const invalid = case;
+        const mutations = try a.dupe(sql.Mutation, batch.mutations.items);
+        var replaced: usize = 0;
+        for (mutations) |*mutation| {
+            const params = try a.dupe(sql.Value, mutation.statement.params);
+            for (params) |*param| if (param.* == .blob and std.mem.eql(u8, param.blob, stored)) {
+                param.* = invalid;
+                replaced += 1;
+            };
+            mutation.statement.params = params;
+        }
+        try std.testing.expectEqual(@as(usize, 1), replaced);
+        try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(mutations));
+    }
+    try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(batch.mutations.items));
+    try expectSame(a, db.capability(), state);
+}
+
 test "environment faults migrate from 0021 unset, round trip with their Run, and read null without one" {
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();

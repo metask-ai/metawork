@@ -12468,6 +12468,193 @@ test "the context shown never outlives the model or the messages it was read wit
     try expectShownContext(scenario, .{ .used = "50", .window = "1000" });
 }
 
+test "the context last measured is shown with no Session, and goes on with every checkpoint until an answer replaces it" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second" }, .{});
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    fake_core.setDescribedContext(90_000, 200_000);
+    _ = try completeTurn(scenario, "third");
+    try loseSession(scenario);
+    try expectShownContext(scenario, .{ .used = "90000", .window = "200000" });
+
+    // Core has only an estimate of a Conversation it has just restored, and
+    // a turn that fails before the model answers leaves it at that.
+    fake_core.setDescribedContext(300, 200_000);
+    _ = try scenario.control.restoreTaskConversation(scenario.task_id, task.durable.binding_epoch);
+    try settleInputScenario(scenario);
+    try std.testing.expect(task.runtime.attachment == .attached);
+    try expectShownContext(scenario, .{ .used = "90000", .window = "200000" });
+    fake_core.setSessionPlan(.model_error);
+    const failed = task_state.findRun(task.durable.runs, try completeTurn(scenario, "fourth")).?;
+    try std.testing.expectEqual(task_state.RunOutcome.failed, task_state.productTerminalFacts(failed).?.outcome);
+    try std.testing.expectEqual(task_state.ConversationCoverage.covered, failed.coverage);
+    try expectShownContext(scenario, .{ .used = "90000", .window = "200000" });
+    // So does saving the Conversation again for another approval mode.
+    _ = try scenario.control.setApprovalMode(scenario.task_id, .full_access, task.durable.binding_epoch, task.durable.approval_revision);
+    var changed = beginControlWait(&scenario.control);
+    while (true) : (try changed.next()) {
+        scenario.control.syncLifecycle();
+        if (task.approval_change == null) break;
+    }
+    try std.testing.expect(task.durable.checkpoint.?.anchor.terminal == .approval);
+    try expectShownContext(scenario, .{ .used = "90000", .window = "200000" });
+    try loseSession(scenario);
+    try expectShownContext(scenario, .{ .used = "90000", .window = "200000" });
+
+    fake_core.setDescribedContext(91_000, 200_000);
+    _ = try completeTurn(scenario, "fifth");
+    try expectShownContext(scenario, .{ .used = "91000", .window = "200000" });
+    // A compaction that changes nothing measures nothing.
+    fake_core.setDescribedContext(300, 200_000);
+    fake_core.lock();
+    fake_core.forced_compact_outcome = wire.COMPACT_NO_CHANGE;
+    fake_core.unlock();
+    try compactConversation(scenario);
+    try expectShownContext(scenario, .{ .used = "91000", .window = "200000" });
+    fake_core.setDescribedContext(20_000, 200_000);
+    try compactConversation(scenario);
+    try loseSession(scenario);
+    try expectShownContext(scenario, .{ .used = "20000", .window = "200000" });
+
+    // An archived Task has no next message.
+    _ = try scenario.control.setTaskArchived(scenario.task_id, true);
+    try expectShownContext(scenario, null);
+}
+
+test "a turn that was answered but not measured leaves no size behind for the Task to open with" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{"first"}, .{});
+    defer scenario.deinit();
+    try expectShownContext(scenario, .{ .used = "40", .window = "128" });
+    fake_core.setDescribedContext(0, 0);
+    _ = try completeTurn(scenario, "second");
+    try expectShownContext(scenario, null);
+    try loseSession(scenario);
+    try expectShownContext(scenario, null);
+
+    // As one saved before checkpoints kept it does.
+    fake_core.setDescribedContext(50, 128);
+    _ = try completeTurn(scenario, "third");
+    try loseSession(scenario);
+    try expectShownContext(scenario, .{ .used = "50", .window = "128" });
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const checkpoint = &task.durable.checkpoint.?;
+    std.testing.allocator.free(checkpoint.context.?.source_id);
+    checkpoint.context = null;
+    try std.testing.expect(task_policy.contextUsage(task) == null);
+}
+
+test "the context kept with a checkpoint is shown only for its model and the messages it was read with" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second" }, .{});
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    installTwoModelCatalog(&scenario.control);
+    _ = try scenario.control.selectTaskModel(scenario.task_id, taskModelSelectionInput(&scenario.control, task.durable.model_intent.?.revision, "fixture-model-2"));
+    try loseSession(scenario);
+    try expectShownContext(scenario, null);
+    _ = try scenario.control.selectTaskModel(scenario.task_id, taskModelSelectionInput(&scenario.control, task.durable.model_intent.?.revision, "fixture-model"));
+    try expectShownContext(scenario, .{ .used = "40", .window = "128" });
+
+    // The Session goes before the edited message is saved with its
+    // Conversation: the size kept is that of the turn it replaced.
+    _ = try completeTurn(scenario, "third");
+    fake_core.forceNextCheckpointExportStatus(wire.STATUS_RESOURCE_LIMIT);
+    var operation_id: [32]u8 = undefined;
+    const second = turnOf(scenario, "second").?;
+    try std.testing.expectEqual(.accepted, (try scenario.control.editTaskInput(try std.fmt.bufPrint(&operation_id, "edit-{d}", .{second}), scenario.task_id, second, .{ .text = "edited second" })).outcome);
+    try settleInputScenario(scenario);
+    try std.testing.expect(task.durable.checkpoint.?.context != null);
+    try std.testing.expect(task.durable.checkpoint.?.session.last_run_id < try startedTurn(scenario, "edited second"));
+    try loseSession(scenario);
+    try expectShownContext(scenario, null);
+
+    // The next answer is of a Conversation the ring can speak of again.
+    fake_core.setDescribedContext(60, 128);
+    _ = try completeTurn(scenario, "fourth");
+    try loseSession(scenario);
+    try expectShownContext(scenario, .{ .used = "60", .window = "128" });
+}
+
+test "a model switch leaves the context with the model it was read for" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    var vault: TaskModelsVault = .{};
+    defer TaskModelsVault.delete(&vault, TaskModelsVault.slot) catch unreachable;
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second" }, .{
+        .custom_providers = .{ .home = checkpoints.root[0..checkpoints.root_len], .vault = &vault },
+    });
+    defer scenario.deinit();
+    const control = &scenario.control;
+    defer control.stopCustomProviders();
+    const task = control.testTask(scenario.task_id).?;
+    const Switch = struct {
+        fn to(owner: *ReviewScenario, target: models_contract.ModelRef) !void {
+            const ready = owner.control.modelsView().custom_providers[0];
+            const live = owner.control.testTask(owner.task_id).?;
+            _ = try owner.control.selectTaskModel(owner.task_id, .{
+                .expected_selection_revision = live.durable.model_intent.?.revision,
+                .target = target,
+                .expected_source_generation = ready.source_generation,
+                .expected_catalog_generation = ready.catalog_generation,
+            });
+            _ = try owner.control.restoreTaskConversation(owner.task_id, live.durable.binding_epoch);
+            try settleInputScenario(owner);
+        }
+    };
+    // What a Session restored on the way to another model estimates.
+    fake_core.setDescribedContext(3, 128);
+    // The other model refuses the Conversation, so it is restored for the
+    // one it had, from a checkpoint saved for the switch.
+    const other = try configureTaskRebindTarget(control);
+    restoreAsCovered(task);
+    fake_core.lock();
+    fake_core.forced_set_model_status = wire.STATUS_CORE_ERROR;
+    fake_core.unlock();
+    try Switch.to(scenario, other.model);
+    try std.testing.expectEqualStrings("fixture-model", task.durable.execution_model);
+    try std.testing.expect(task.runtime.attachment == .attached);
+    try expectShownContext(scenario, null);
+    _ = try control.selectTaskModel(scenario.task_id, taskModelSelectionInput(control, task.durable.model_intent.?.revision, "fixture-model"));
+    try expectShownContext(scenario, .{ .used = "40", .window = "128" });
+    try loseSession(scenario);
+    try expectShownContext(scenario, .{ .used = "40", .window = "128" });
+
+    // The same name on another connection is another model.
+    _ = try control.restoreTaskConversation(scenario.task_id, task.durable.binding_epoch);
+    try settleInputScenario(scenario);
+    const twin = try configureTaskRebindModel(control, "fixture-model");
+    restoreAsCovered(task);
+    try Switch.to(scenario, twin.model);
+    try std.testing.expect(task.runtime.executionConst().?.modelRef().?.eql(twin.model));
+    try expectShownContext(scenario, null);
+    try loseSession(scenario);
+    try expectShownContext(scenario, null);
+    // Nor does going back bring the size: that checkpoint is gone.
+    try std.testing.expect(task.durable.checkpoint.?.context == null);
+
+    // A size about to be dropped is not saved for a switch under way.
+    _ = try completeTurn(scenario, "third");
+    try expectShownContext(scenario, .{ .used = "3", .window = "128" });
+    fake_core.forceNextCheckpointRestoreStatus(wire.STATUS_CORE_ERROR);
+    restoreAsCovered(task);
+    try std.testing.expect(task.durable.checkpoint.?.context != null);
+    _ = try control.selectTaskModel(scenario.task_id, taskModelSelectionInput(control, task.durable.model_intent.?.revision, "fixture-model"));
+    _ = try control.restoreTaskConversation(scenario.task_id, task.durable.binding_epoch);
+    task.conversation_observation.operationEnded();
+    try settleInputScenario(scenario);
+    try std.testing.expect(task.runtime.executionConst().?.modelRef().?.eql(twin.model));
+    try std.testing.expect(task.durable.checkpoint.?.context == null);
+}
+
 /// Records whether a worker woke Control once a Task's leases, taken after
 /// arming, were all released. Wakes from the thread driving Control are not
 /// a worker's and do not count.
