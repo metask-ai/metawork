@@ -1,6 +1,7 @@
 //! Test-only history bindings and observation. Never imported by Product code.
 const std = @import("std");
 const sql = @import("metawork_storage_sql");
+pub const schema = @import("product_control_history_schema");
 pub const wire = @import("product_task_persistence");
 
 pub const limits: wire.Limits = .{
@@ -22,6 +23,8 @@ pub const limits: wire.Limits = .{
     .max_terminal_diagnostic_bytes = 512,
 };
 
+pub const digest_key: schema.codec.DigestKey = "history-test-key".*;
+
 pub fn fixture(allocator: std.mem.Allocator) !wire.StateWire {
     const state = try std.json.parseFromSliceLeaky(wire.StateWire, allocator, @embedFile("history_schema_full.json"), .{ .allocate = .alloc_always });
     if (wire.validateCandidate(&state, limits) != null) return error.InvalidFixture;
@@ -37,4 +40,68 @@ pub fn parameterBytes(items: []const sql.Mutation) usize {
         };
     };
     return bytes;
+}
+
+/// Columns a migration added, by the version that added them. Writing
+/// today's rows into a store stopped at an earlier version has to leave them
+/// out, exactly as the build that wrote that store would have. A migration
+/// that only changes a constraint adds nothing here.
+const added_columns = [_]struct { column: []const u8, version: usize }{
+    .{ .column = "checkpoint_message_count", .version = 32 },
+    .{ .column = "recovery_source_run_id", .version = 31 },
+    .{ .column = "execution_loss", .version = 31 },
+    .{ .column = "core_received_input", .version = 31 },
+    .{ .column = "unfinished_tool_names_json", .version = 31 },
+    .{ .column = "owned_task_floor", .version = 23 },
+    .{ .column = "environment_fault_json", .version = 22 },
+    .{ .column = "pinned", .version = 21 },
+    .{ .column = "project_pinned", .version = 21 },
+    .{ .column = "last_live_profile_run_id", .version = 19 },
+    .{ .column = "after_output_count", .version = 18 },
+    .{ .column = "model_error_json", .version = 2 },
+    .{ .column = "conversation_position", .version = 10 },
+    .{ .column = "superseded_by_run_id", .version = 10 },
+    .{ .column = "compact_boundary", .version = 10 },
+    .{ .column = "updated_output_ids_json", .version = 11 },
+    .{ .column = "project_id", .version = 12 },
+    .{ .column = "handoff_json", .version = 15 },
+    .{ .column = "creation_receipt", .version = 15 },
+};
+
+/// Writes today's rows into a store migrated only through `version`, which is
+/// what a store written by an older build looks like.
+pub fn insertAtVersion(
+    a: std.mem.Allocator,
+    database: sql.Database,
+    state: wire.StateWire,
+    version: usize,
+) !void {
+    const rows = try schema.codec.rowsFor(a, state, .{}, limits, &digest_key);
+    var mutations: std.ArrayList(sql.Mutation) = .empty;
+    for (rows) |row| {
+        var columns: std.ArrayList(u8) = .empty;
+        var markers: std.ArrayList(u8) = .empty;
+        var params: std.ArrayList(sql.Value) = .empty;
+        for (row.columns, row.values) |column, value| {
+            const legacy_project_entry = version < 12 and std.mem.eql(u8, column, "project_entry");
+            if (legacy_project_entry and version < 3) continue;
+            var later = false;
+            for (added_columns) |added| {
+                if (std.mem.eql(u8, column, added.column) and added.version > version) later = true;
+            }
+            if (later) continue;
+            if (params.items.len != 0) {
+                try columns.append(a, ',');
+                try markers.append(a, ',');
+            }
+            try columns.appendSlice(a, if (legacy_project_entry) "project_removed" else column);
+            try params.append(a, if (legacy_project_entry) .{ .integer = 1 - value.integer } else value);
+            try markers.appendSlice(a, try std.fmt.allocPrint(a, "?{d}", .{params.items.len}));
+        }
+        try mutations.append(a, .{ .statement = .{
+            .sql = try std.fmt.allocPrint(a, "INSERT INTO {s}({s}) VALUES({s})", .{ row.table, columns.items, markers.items }),
+            .params = params.items,
+        } });
+    }
+    try std.testing.expectEqual(sql.MutationOutcome.committed, database.mutate(mutations.items));
 }

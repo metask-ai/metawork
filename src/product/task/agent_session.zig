@@ -18,6 +18,68 @@ pub const BindingState = enum {
     abandoned,
 };
 
+/// Where an attached Session's message numbers sit in MetaWork's own.
+///
+/// Core numbers a Conversation from 1 and a compaction leaves that alone, but
+/// a checkpoint carries only what a compaction kept: the Session restored from
+/// it counts afresh, behind one message that holds the summary if there is
+/// one. The positions MetaWork records only ever grow, so each restore works
+/// out what the Session's numbers are short of. Kept with the binding and
+/// never written to history, where a crash could apply it twice.
+pub const ConversationNumbering = struct {
+    /// What a MetaWork position is above the Session's own.
+    offset: u64 = 0,
+    /// The last position the restored checkpoint no longer holds as a message
+    /// of its own. The Session cannot say: it reports none compacted.
+    boundary: u64 = 0,
+    /// The Conversation the restore gave back, counted in MetaWork's
+    /// numbers. Zero for a Session that began empty.
+    message_count: u64 = 0,
+
+    pub const Recorded = struct {
+        /// MetaWork's count when the checkpoint was exported: null for a
+        /// checkpoint that never said, zero where there was none to restore.
+        message_count: ?u64,
+        /// The highest compact boundary the Task has observed.
+        compact_boundary: u64,
+        /// The highest position recorded by a Run the checkpoint holds.
+        highest_position: u64,
+    };
+
+    /// The numbering of a Session just restored, which counts `restored`.
+    pub fn afterRestore(recorded: Recorded, restored: u64) ConversationNumbering {
+        if (recorded.message_count) |count| if (count >= restored) {
+            const offset = count - restored;
+            // A summary stands in for the last message it covers; without
+            // one that message is simply gone. The boundary observed says
+            // which it was. One that is neither belongs to another
+            // compaction than the checkpoint's, so the message in question
+            // is taken for a summary, which nothing can rewind to.
+            return .{
+                .offset = offset,
+                .boundary = if (recorded.compact_boundary == offset) offset else @min(offset +| 1, count),
+                .message_count = count,
+            };
+        };
+        // The count is unknown, or lower than what is there, which no
+        // compaction explains. Nothing the checkpoint holds can be placed,
+        // and what comes next is numbered above all of it.
+        const count = @max(restored, recorded.highest_position, recorded.message_count orelse 0);
+        return .{
+            .offset = count - restored,
+            .boundary = count,
+            .message_count = count,
+        };
+    }
+
+    fn bounds(self: ConversationNumbering, session: agent.ConversationBounds) agent.ConversationBounds {
+        return .{
+            .message_count = self.offset +| session.message_count,
+            .compact_boundary = if (session.compact_boundary == 0) self.boundary else self.offset +| session.compact_boundary,
+        };
+    }
+};
+
 const Owned = struct {
     runtime: agent.RuntimePort,
     session: agent.SessionPort,
@@ -27,6 +89,7 @@ pub const Binding = struct {
     owner: ?Owned,
     route_id: u64,
     binding_state: BindingState,
+    numbering: ConversationNumbering = .{},
 
     pub fn open(
         runtime: agent.RuntimePort,
@@ -106,7 +169,7 @@ pub const Binding = struct {
             return error.SessionClosing;
         const session = self.owner.?.session;
         if (!session.retainReference()) return error.SessionClosing;
-        return .{ .session = session };
+        return .{ .session = session, .numbering = self.numbering };
     }
 
     /// Starts Agent close. Existing Access leases remain valid references and
@@ -187,13 +250,17 @@ pub fn restore(
 /// Linear retained Session capability. Copying an Access value is forbidden;
 /// ownership is transferred only with `take`, and every live value must call
 /// `deinit` exactly once.
+///
+/// Every Conversation position and count that crosses it is in MetaWork's
+/// numbering, whichever Session is behind it.
 pub const Access = struct {
     session: ?agent.SessionPort,
+    numbering: ConversationNumbering,
 
     pub fn take(self: *Access) Access {
         const session = self.session orelse unreachable;
         self.session = null;
-        return .{ .session = session };
+        return .{ .session = session, .numbering = self.numbering };
     }
 
     pub fn deinit(self: *Access) void {
@@ -247,11 +314,13 @@ pub const Access = struct {
     }
 
     pub fn conversationBounds(self: *Access) !agent.ConversationBounds {
-        return self.get().conversationBounds();
+        return self.numbering.bounds(try self.get().conversationBounds());
     }
 
     pub fn rewindToUserMessage(self: *Access, position: u64) !agent.RewindOutcome {
-        return self.get().rewindToUserMessage(position);
+        if (position != 0 and position <= self.numbering.boundary)
+            return .{ .refused = .{ .refusal = .compacted, .source = .host } };
+        return self.get().rewindToUserMessage(position -| self.numbering.offset);
     }
 
     pub fn setInstructions(self: *Access, instructions: agent.Instructions) !agent.InstructionsApplied {
@@ -375,13 +444,23 @@ pub const Access = struct {
         expected_last_compact_id: u64,
         expected_model: []const u8,
     ) !agent.CheckpointOutcome {
-        return self.get().exportCheckpoint(
+        var outcome = try self.get().exportCheckpoint(
             limits,
             sink,
             expected_last_run_id,
             expected_last_compact_id,
             expected_model,
         );
+        if (outcome == .success) {
+            const description = &outcome.success.description;
+            const exported = self.numbering.bounds(.{
+                .message_count = description.message_count,
+                .compact_boundary = description.compact_boundary,
+            });
+            description.message_count = exported.message_count;
+            description.compact_boundary = exported.compact_boundary;
+        }
+        return outcome;
     }
 };
 
@@ -403,4 +482,54 @@ test "moved and relinquished bindings are terminal" {
         error.RuntimeShuttingDown,
         relinquished.acquireAccess(),
     );
+}
+
+test "a restored Session is numbered from what its checkpoint counted" {
+    const Case = struct {
+        recorded: ConversationNumbering.Recorded,
+        restored: u64,
+        expected: ConversationNumbering,
+    };
+    for ([_]Case{
+        // Never compacted: Core counts what it counted.
+        .{ .recorded = .{ .message_count = 6, .compact_boundary = 0, .highest_position = 5 }, .restored = 6, .expected = .{ .message_count = 6 } },
+        // Fourteen messages, eight behind a summary, which is one message.
+        .{ .recorded = .{ .message_count = 14, .compact_boundary = 8, .highest_position = 13 }, .restored = 7, .expected = .{ .offset = 7, .boundary = 8, .message_count = 14 } },
+        // The same eight dropped with no summary in their place.
+        .{ .recorded = .{ .message_count = 14, .compact_boundary = 8, .highest_position = 13 }, .restored = 6, .expected = .{ .offset = 8, .boundary = 8, .message_count = 14 } },
+        // One message summarized leaves the count as it was, and only the
+        // boundary says the first position is gone.
+        .{ .recorded = .{ .message_count = 11, .compact_boundary = 1, .highest_position = 11 }, .restored = 11, .expected = .{ .boundary = 1, .message_count = 11 } },
+        // The boundary observed belongs to another compaction, older or
+        // newer: the message in question counts as the summary.
+        .{ .recorded = .{ .message_count = 14, .compact_boundary = 2, .highest_position = 13 }, .restored = 7, .expected = .{ .offset = 7, .boundary = 8, .message_count = 14 } },
+        .{ .recorded = .{ .message_count = 14, .compact_boundary = 12, .highest_position = 13 }, .restored = 7, .expected = .{ .offset = 7, .boundary = 8, .message_count = 14 } },
+        // Nothing kept but the summary, and nothing kept at all.
+        .{ .recorded = .{ .message_count = 4, .compact_boundary = 4, .highest_position = 3 }, .restored = 1, .expected = .{ .offset = 3, .boundary = 4, .message_count = 4 } },
+        .{ .recorded = .{ .message_count = 4, .compact_boundary = 4, .highest_position = 3 }, .restored = 0, .expected = .{ .offset = 4, .boundary = 4, .message_count = 4 } },
+        // No checkpoint to restore.
+        .{ .recorded = .{ .message_count = 0, .compact_boundary = 8, .highest_position = 0 }, .restored = 0, .expected = .{} },
+        // The count was never recorded, or is lower than what is there:
+        // everything the checkpoint holds is below the boundary, and what
+        // comes next is numbered above every position recorded.
+        .{ .recorded = .{ .message_count = null, .compact_boundary = 0, .highest_position = 0 }, .restored = 7, .expected = .{ .boundary = 7, .message_count = 7 } },
+        .{ .recorded = .{ .message_count = null, .compact_boundary = 0, .highest_position = 13 }, .restored = 7, .expected = .{ .offset = 6, .boundary = 13, .message_count = 13 } },
+        .{ .recorded = .{ .message_count = 4, .compact_boundary = 0, .highest_position = 3 }, .restored = 7, .expected = .{ .boundary = 7, .message_count = 7 } },
+        .{ .recorded = .{ .message_count = 4, .compact_boundary = 0, .highest_position = 13 }, .restored = 7, .expected = .{ .offset = 6, .boundary = 13, .message_count = 13 } },
+        // The ends of the range, which no history should reach.
+        .{ .recorded = .{ .message_count = std.math.maxInt(u64), .compact_boundary = 0, .highest_position = 0 }, .restored = 0, .expected = .{ .offset = std.math.maxInt(u64), .boundary = std.math.maxInt(u64), .message_count = std.math.maxInt(u64) } },
+        .{ .recorded = .{ .message_count = 0, .compact_boundary = 0, .highest_position = std.math.maxInt(u64) }, .restored = 1, .expected = .{ .offset = std.math.maxInt(u64) - 1, .boundary = std.math.maxInt(u64), .message_count = std.math.maxInt(u64) } },
+    }) |case| {
+        const numbering = ConversationNumbering.afterRestore(case.recorded, case.restored);
+        try std.testing.expectEqualDeep(case.expected, numbering);
+        // What the Session reports next is the count it was restored with.
+        const bounds = numbering.bounds(.{ .message_count = case.restored, .compact_boundary = 0 });
+        try std.testing.expectEqual(numbering.message_count, bounds.message_count);
+        try std.testing.expectEqual(numbering.boundary, bounds.compact_boundary);
+    }
+    // A compaction in the restored Session raises its own boundary.
+    const numbering: ConversationNumbering = .{ .offset = 7, .boundary = 8, .message_count = 14 };
+    const bounds = numbering.bounds(.{ .message_count = 9, .compact_boundary = 4 });
+    try std.testing.expectEqual(@as(u64, 16), bounds.message_count);
+    try std.testing.expectEqual(@as(u64, 11), bounds.compact_boundary);
 }

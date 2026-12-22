@@ -741,6 +741,7 @@ fn writeTask(batch: *Batch, v: wire.TaskWire) !void {
         .checkpoint_last_run_id = try batch.ou(if (checkpoint) |cp| cp.session.last_run_id else null),
         .checkpoint_last_compact_id = try batch.ou(if (checkpoint) |cp| cp.session.last_compact_id else null),
         .checkpoint_model = ob(if (checkpoint) |cp| cp.session.model else null),
+        .checkpoint_message_count = try batch.ou(if (checkpoint) |cp| cp.session.message_count else null),
         .checkpoint_terminal_kind = ot(if (checkpoint) |cp| cp.anchor.terminal.kind else null),
         .checkpoint_terminal_id = try batch.ou(if (checkpoint) |cp| cp.anchor.terminal.id else null),
         .checkpoint_binding_epoch = try batch.ou(if (checkpoint) |cp| cp.anchor.binding_epoch else null),
@@ -977,7 +978,8 @@ fn readChange(row: Record) !wire.FileChangeWire {
 
 fn readCheckpoint(row: Record) !?wire.CheckpointWire {
     try row.optionalGroup(.{ "checkpoint_generation", "checkpoint_byte_size", "checkpoint_digest", "checkpoint_logical_session_id", "checkpoint_last_run_id", "checkpoint_last_compact_id", "checkpoint_model", "checkpoint_terminal_kind", "checkpoint_terminal_id", "checkpoint_binding_epoch" });
-    if (try row.isNull("checkpoint_generation")) return null;
+    if (try row.isNull("checkpoint_generation"))
+        return if (try row.isNull("checkpoint_message_count")) null else error.Invalid;
     var v: wire.CheckpointWire = undefined;
     v.blob.generation = try row.u("checkpoint_generation");
     v.blob.byte_size = try row.u("checkpoint_byte_size");
@@ -986,6 +988,7 @@ fn readCheckpoint(row: Record) !?wire.CheckpointWire {
     v.session.last_run_id = try row.u("checkpoint_last_run_id");
     v.session.last_compact_id = try row.u("checkpoint_last_compact_id");
     v.session.model = try row.b("checkpoint_model");
+    v.session.message_count = try row.ou("checkpoint_message_count");
     v.anchor.terminal.kind = try row.t("checkpoint_terminal_kind");
     v.anchor.terminal.id = try row.u("checkpoint_terminal_id");
     v.anchor.binding_epoch = try row.u("checkpoint_binding_epoch");
@@ -1015,7 +1018,7 @@ comptime {
     if (std.meta.fields(wire.PermissionGrantWire).len != 12) @compileError("Review history grant JSON mapping after PermissionGrantWire changes");
     if (std.meta.fields(wire.CheckpointWire).len != 3) @compileError("Review every history SQL field mapping after CheckpointWire changes");
     if (std.meta.fields(wire.CheckpointBlobWire).len != 3) @compileError("Review history fixture coverage after CheckpointBlobWire changes");
-    if (std.meta.fields(wire.CheckpointSessionWire).len != 4) @compileError("Review history fixture coverage after CheckpointSessionWire changes");
+    if (std.meta.fields(wire.CheckpointSessionWire).len != 5) @compileError("Review history fixture coverage after CheckpointSessionWire changes");
     if (std.meta.fields(wire.CheckpointAnchorWire).len != 2) @compileError("Review history fixture coverage after CheckpointAnchorWire changes");
     if (std.meta.fields(wire.CheckpointTerminalWire).len != 2) @compileError("Review history fixture coverage after CheckpointTerminalWire changes");
     if (std.meta.fields(wire.BindingWire).len != 4) @compileError("Review history fixture coverage after BindingWire changes");

@@ -447,6 +447,8 @@ fn startRecovery(
             .protocol = restored_execution.target.protocol,
             .permission_mode = permission.mode,
             .shell_policy = permission.shell,
+            .compact_boundary = task.durable.compact_boundary,
+            .highest_position = task_policy.highestConversationPosition(task, if (checkpoint_copy) |record| record.session.last_run_id else 0),
         },
     };
     job.continuation_source_id = input.continuation_source_id;
@@ -746,6 +748,40 @@ pub fn startRebindCloseWorker(self: *Runtime, task: *task_state.Task, notifier: 
         }
     }
     return startCloseWorker(self.close_threads, task, notifier, retrying);
+}
+
+/// Brings what the Task recorded in line with the Conversation a Session was
+/// restored with, whose last turn is `last_run_id`. Restoring the
+/// same checkpoint again changes nothing further, so a crash on either side
+/// of the write does no harm.
+pub fn adoptConversationNumbering(task: *task_state.Task, numbering: task_agent_session.ConversationNumbering, last_run_id: u64) bool {
+    var changed = task.durable.compact_boundary != numbering.boundary;
+    task.durable.compact_boundary = numbering.boundary;
+    // The turns this checkpoint does not hold are gone from the Conversation,
+    // and the numbers they had go to whatever is sent next. A lost turn now
+    // comes after everything restored, unless what preceded it is all still
+    // there: then its own position is still the place before it.
+    const end = numbering.message_count +| 1;
+    for (task.durable.runs) |*entry| {
+        const run = &(entry.* orelse continue);
+        if (!lostByRestore(run, last_run_id)) continue;
+        const position = run.conversation_position orelse continue;
+        if (position == end) continue;
+        const kept = position < end and for (task.durable.runs) |*other| {
+            const earlier = &(other.* orelse continue);
+            if (earlier.id < run.id and lostByRestore(earlier, last_run_id) and
+                (earlier.conversation_position orelse continue) < position) break false;
+        } else true;
+        if (kept) continue;
+        run.conversation_position = end;
+        run.noteProjectionChange();
+        changed = true;
+    }
+    return changed;
+}
+
+fn lostByRestore(run: *const task_state.RunRecord, last_run_id: u64) bool {
+    return run.coverage == .excluded and run.id > last_run_id;
 }
 
 /// Advances preparation on the composition thread. Core export/restore,
@@ -1121,6 +1157,11 @@ fn settleAttempt(self: *Runtime, task: *task_state.Task, settling: *Settling) vo
                     task.runtime.parked_capabilities = null;
                 }
                 task.conversation_observation = .{};
+                if (adoptConversationNumbering(
+                    task,
+                    task.runtime.attached().?.binding.numbering,
+                    if (job.attempt.checkpoint) |record| record.session.last_run_id else 0,
+                )) settling.sync.durable_changed = true;
                 task.runtime.last_restore_failure = if (job.rebind) |rebind| if (rebind.phase == .restoring_original) rebind.failure else null else null;
             } else {
                 // Capture the worker result before cancellation, shutdown
