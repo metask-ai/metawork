@@ -2740,6 +2740,7 @@ test "checkpoint matches covered frontier and permits only excluded Product tail
             .last_run_id = 1,
             .last_compact_id = 0,
             .model = @constCast("model"),
+            .message_count = null,
         },
         .anchor = .{ .terminal = .{ .run = 1 }, .binding_epoch = 1 },
     };
@@ -2913,6 +2914,7 @@ test "approval checkpoint survives a later Task model change but keeps revision 
             .last_run_id = 1,
             .last_compact_id = 0,
             .model = @constCast("model"),
+            .message_count = null,
         },
         .anchor = .{ .terminal = .{ .approval = 2 }, .binding_epoch = 1 },
     };

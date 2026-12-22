@@ -59,6 +59,7 @@ fn temporaryPath(allocator: std.mem.Allocator, dir: std.Io.Dir) ![]const u8 {
 /// out, exactly as the build that wrote that store would have. A migration
 /// that only changes a constraint adds nothing here.
 const added_columns = [_]struct { column: []const u8, version: usize }{
+    .{ .column = "checkpoint_message_count", .version = 32 },
     .{ .column = "recovery_source_run_id", .version = 31 },
     .{ .column = "execution_loss", .version = 31 },
     .{ .column = "core_received_input", .version = 31 },
@@ -2702,6 +2703,69 @@ test "a Run keeps the turn it continues, why its process went, whether Core had 
 
     // An older build cannot open the store once 0031 is part of it.
     try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..30]));
+}
+
+test "every position recorded before checkpoints counted their messages is dropped once, and the count round trips with its checkpoint" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    var state = try history.fixture(a);
+    try std.testing.expectEqualStrings("checkpoint_message_count", schema.migrations[31].name);
+    // An edited message was still waiting when the old build closed.
+    state.tasks[0].runs[0].conversation_position = 13;
+    state.tasks[0].compact_boundary = 8;
+    try std.testing.expectEqualStrings("waiting", state.tasks[0].input_submissions[0].state);
+    state.tasks[0].input_submissions[0].rewind_to_position = 13;
+    {
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..31]);
+        defer old.destroy() catch unreachable;
+        try insertAtVersion(a, old.capability(), state, 31);
+    }
+    const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer db.destroy() catch unreachable;
+    // Nothing else of the history changed, the message itself included.
+    state.tasks[0].runs[0].conversation_position = null;
+    state.tasks[0].compact_boundary = 0;
+    try expectSame(a, db.capability(), state);
+    {
+        const upgraded = (try history.load(a, db.capability())).tasks[0];
+        try std.testing.expect(upgraded.checkpoint != null);
+        try std.testing.expect(upgraded.checkpoint.?.session.message_count == null);
+    }
+
+    var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+    defer repo.deinit();
+    try repo.seed(state, .{});
+    // What is recorded from here on stays, through every later open.
+    state.tasks[0].runs[0].conversation_position = 15;
+    state.tasks[0].compact_boundary = 9;
+    state.tasks[0].checkpoint.?.session.message_count = std.math.maxInt(u64);
+    {
+        var tx = try repo.prepare(state, .{}, @splat(1));
+        defer tx.deinit();
+        try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+    }
+    try expectSame(a, db.capability(), state);
+    const again = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    try expectSame(a, again.capability(), state);
+    try again.destroy();
+
+    // The count belongs to a checkpoint and is a whole number of messages.
+    for ([_][]const u8{
+        "UPDATE tasks SET checkpoint_message_count=14",
+        "UPDATE tasks SET checkpoint_message_count=X'0E'",
+        "UPDATE tasks SET checkpoint_generation=NULL,checkpoint_byte_size=NULL,checkpoint_digest=NULL,checkpoint_logical_session_id=NULL,checkpoint_last_run_id=NULL,checkpoint_last_compact_id=NULL,checkpoint_model=NULL,checkpoint_terminal_kind=NULL,checkpoint_terminal_id=NULL,checkpoint_binding_epoch=NULL,checkpoint_anchor='none'",
+    }) |text| {
+        const mutation: sql.Mutation = .{ .statement = .{ .sql = text } };
+        try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{mutation}));
+    }
+    const gone: sql.Mutation = .{ .statement = .{ .sql = "UPDATE tasks SET checkpoint_message_count=NULL,checkpoint_generation=NULL,checkpoint_byte_size=NULL,checkpoint_digest=NULL,checkpoint_logical_session_id=NULL,checkpoint_last_run_id=NULL,checkpoint_last_compact_id=NULL,checkpoint_model=NULL,checkpoint_terminal_kind=NULL,checkpoint_terminal_id=NULL,checkpoint_binding_epoch=NULL,checkpoint_anchor='none'" } };
+    try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{gone}));
+    const alone: sql.Mutation = .{ .statement = .{ .sql = "UPDATE tasks SET checkpoint_message_count=X'000000000000000E'" } };
+    try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{alone}));
 }
 
 test "environment faults migrate from 0021 unset, round trip with their Run, and read null without one" {

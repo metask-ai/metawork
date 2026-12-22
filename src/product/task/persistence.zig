@@ -872,6 +872,8 @@ pub const CheckpointSessionWire = struct {
     last_run_id: u64,
     last_compact_id: u64,
     model: []const u8,
+    /// Null for a checkpoint written before the count was recorded.
+    message_count: ?u64 = null,
 };
 
 pub const CheckpointAnchorWire = struct {
@@ -892,10 +894,10 @@ test "checkpoint wire contains only blob, session binding, and commit anchor" {
     try std.testing.expectEqualStrings("anchor", record_fields[2].name);
 
     const session_fields = std.meta.fields(CheckpointSessionWire);
-    try std.testing.expectEqual(@as(usize, 4), session_fields.len);
+    try std.testing.expectEqual(@as(usize, 5), session_fields.len);
     inline for (
         session_fields,
-        .{ "logical_session_id", "last_run_id", "last_compact_id", "model" },
+        .{ "logical_session_id", "last_run_id", "last_compact_id", "model", "message_count" },
     ) |field, expected| try std.testing.expectEqualStrings(expected, field.name);
 }
 
@@ -1778,6 +1780,7 @@ pub fn projectTask(
                 .last_run_id = value.session.last_run_id,
                 .last_compact_id = value.session.last_compact_id,
                 .model = value.session.model,
+                .message_count = value.session.message_count,
             },
             .anchor = .{
                 .terminal = .{
@@ -2535,6 +2538,7 @@ fn restoreCheckpointRecord(
             .last_run_id = wire.session.last_run_id,
             .last_compact_id = wire.session.last_compact_id,
             .model = model,
+            .message_count = wire.session.message_count,
         },
         .anchor = .{
             .terminal = terminal,

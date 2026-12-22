@@ -10,6 +10,12 @@ pub const SessionBinding = struct {
     last_run_id: u64,
     last_compact_id: u64,
     model: []u8,
+    /// How many messages the Conversation had at the export, in the numbering
+    /// Run positions are recorded in. The restored Session counts fewer when
+    /// a compaction preceded the export, and the difference is what its own
+    /// numbers are short of. Null for a checkpoint written before this was
+    /// recorded.
+    message_count: ?u64,
 };
 
 pub const Terminal = union(enum) {
@@ -45,6 +51,7 @@ pub const Record = struct {
                 .last_run_id = self.session.last_run_id,
                 .last_compact_id = self.session.last_compact_id,
                 .model = model,
+                .message_count = self.session.message_count,
             },
             .anchor = self.anchor,
         };
@@ -135,6 +142,7 @@ test "record owns exactly blob, session binding, and commit anchor facts" {
             .last_run_id = 7,
             .last_compact_id = 2,
             .model = try allocator.dupe(u8, "model-id"),
+            .message_count = 14,
         },
         .anchor = .{ .terminal = .{ .run = 7 }, .binding_epoch = 3 },
     };
@@ -171,6 +179,7 @@ test "the epoch a Session is opened under is the one the adoption installs" {
             .last_run_id = 7,
             .last_compact_id = 2,
             .model = try allocator.dupe(u8, "model-id"),
+            .message_count = 14,
         },
         .anchor = .{ .terminal = .{ .run = 7 }, .binding_epoch = 3 },
     };

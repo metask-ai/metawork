@@ -890,6 +890,7 @@ fn takeCheckpointRecord(
             .last_run_id = description.last_run_id,
             .last_compact_id = description.last_compact_id,
             .model = description.model,
+            .message_count = description.message_count,
         },
         .anchor = .{ .terminal = terminal, .binding_epoch = binding_epoch },
     };
