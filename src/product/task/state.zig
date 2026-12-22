@@ -20,6 +20,11 @@ pub const ui_record_detail_capacity: usize = 512;
 pub const permission_summary_field_capacity: usize = 128;
 pub const tool_route_digest_bytes = agent.tool_route_digest_bytes;
 pub const tool_product_id_capacity = "tool-".len + 20;
+/// The longest name of its own an MCP server's tool keeps in a Tool record.
+/// A longer one is left out whole.
+pub const max_mcp_tool_name_bytes = 256;
+/// At most this many calls of a Run wait for their Tool record with a name.
+pub const max_pending_mcp_tool_names = 128;
 pub const file_change_route_digest_bytes = std.crypto.hash.sha2.Sha256.digest_length;
 pub const file_change_product_id_capacity = "change-".len + (20 * 3) + 2;
 pub const max_displayable_unix_ms: u64 = 8_640_000_000_000_000;
@@ -437,7 +442,13 @@ pub const ToolView = struct {
     route_digest: [tool_route_digest_bytes]u8,
     id: []u8,
     order: u64,
+    /// The name the model calls the tool by, as AgentCore reports it. For a
+    /// connector's tool it is an alias, which only the model reads.
     name: []u8,
+    /// The name the tool has at its MCP server. Null for any other tool, in
+    /// history written before it was kept, and when the server's name could
+    /// not be kept.
+    mcp_tool_name: ?[]u8 = null,
     input: []u8,
     progress: []u8,
     content: []u8,
@@ -449,6 +460,27 @@ pub const ToolView = struct {
     content_truncated: bool = false,
     redacted: bool = false,
     file_refs: ?[]?FileReferenceView = null,
+};
+
+/// Whether an MCP server's own name for a tool can be kept and shown: text of
+/// at most `max_mcp_tool_name_bytes`, not blank and without control bytes.
+pub fn validMcpToolName(value: []const u8) bool {
+    if (value.len == 0 or value.len > max_mcp_tool_name_bytes or !std.unicode.utf8ValidateSlice(value)) return false;
+    for (value) |byte| if (byte < 0x20 or byte == 0x7f) return false;
+    return std.mem.indexOfNone(u8, value, " ") != null;
+}
+
+/// The name an MCP server gives the tool of one call, held from the call's
+/// permission facts until its Tool record exists.
+pub const PendingMcpToolName = struct {
+    route_digest: [tool_route_digest_bytes]u8,
+    bytes: [max_mcp_tool_name_bytes]u8 = undefined,
+    len: u16,
+    redacted: bool = false,
+
+    pub fn value(self: *PendingMcpToolName) []u8 {
+        return self.bytes[0..self.len];
+    }
 };
 
 pub const UsageView = struct {
@@ -1547,6 +1579,8 @@ pub const RunRecord = struct {
     assistant_output_start: ?usize = null,
     active_phase: ActiveRunPhase = .queued,
     tools: []?ToolView,
+    /// Runtime-only, and released with the Run's other execution effects.
+    pending_mcp_tool_names: std.ArrayList(PendingMcpToolName) = .empty,
     usage: UsageView = .{},
     /// Details enrich the Core retry phase; notices never establish a phase.
     retry_observation: RetryObservation = .{},
@@ -3191,6 +3225,7 @@ pub fn applyEvent(
             run.core_activity_degraded = false;
         },
         .permission_provenance => |provenance| {
+            keepMcpToolName(run, projection.allocator, provenance);
             const summary = try permissionSummary(provenance);
             run.permission_provenance = summary;
             if (provenance.request_id) |request_id|
@@ -3378,6 +3413,24 @@ fn appendThinking(projection: EventProjection, run: *RunRecord, text: []const u8
     if (fresh) run.next_activity_order += 1;
     run.thinking_open = true;
     run.process_state_revision +%= 1;
+}
+
+/// Only the permission facts of a call name an MCP tool as its server does;
+/// the call's own events carry the model's alias. A batch reports the facts of
+/// all its calls before the first one starts, so a name is held by its call. A
+/// name that cannot be held is left out: a call never fails over its name.
+fn keepMcpToolName(run: *RunRecord, allocator: std.mem.Allocator, provenance: agent.PermissionProvenance) void {
+    const name = provenance.tool.name;
+    if (provenance.tool.namespace != .mcp or !validMcpToolName(name)) return;
+    const digest = toolRouteDigest(provenance.tool_call_id);
+    const pending = for (run.pending_mcp_tool_names.items) |*entry| {
+        if (std.mem.eql(u8, &entry.route_digest, &digest)) break entry;
+    } else added: {
+        if (run.pending_mcp_tool_names.items.len >= max_pending_mcp_tool_names) return;
+        break :added run.pending_mcp_tool_names.addOne(allocator) catch return;
+    };
+    pending.* = .{ .route_digest = digest, .len = @intCast(name.len) };
+    @memcpy(pending.value(), name);
 }
 
 // Trusted receipts are accepted by applyEvent before these optional details.

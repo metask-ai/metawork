@@ -1337,6 +1337,7 @@ pub const ToolWire = struct {
     id: []const u8,
     order: u64,
     name: []const u8,
+    mcp_tool_name: ?[]const u8 = null,
     input: []const u8,
     progress: []const u8,
     content: []const u8,
@@ -1981,6 +1982,7 @@ fn projectRun(
             .order = tool.order,
             .after_output_count = tool.after_output_count,
             .name = tool.name,
+            .mcp_tool_name = tool.mcp_tool_name,
             .input = tool.input,
             .progress = tool.progress,
             .content = tool.content,
@@ -3015,6 +3017,8 @@ fn restoreTool(projection: RestoreProjection, wire: ToolWire) RestoreError!task_
     errdefer projection.free(id);
     const name = try projection.copy(wire.name, projection.limits.max_tool_field_bytes);
     errdefer projection.free(name);
+    const mcp_tool_name = if (wire.mcp_tool_name) |value| try projection.copy(value, task_state.max_mcp_tool_name_bytes) else null;
+    errdefer if (mcp_tool_name) |value| projection.free(value);
     const input = try projection.copy(wire.input, projection.limits.max_tool_field_bytes);
     errdefer projection.free(input);
     const progress = try projection.copy(wire.progress, projection.limits.max_tool_field_bytes);
@@ -3040,6 +3044,7 @@ fn restoreTool(projection: RestoreProjection, wire: ToolWire) RestoreError!task_
             file_refs[index] = try restoreFileReference(projection, reference);
     }
     var redacted = wire.redacted or !std.mem.eql(u8, id, wire.id) or !std.mem.eql(u8, name, wire.name);
+    if (mcp_tool_name) |value| redacted = redacted or !std.mem.eql(u8, value, wire.mcp_tool_name.?);
     if (wire.file_refs) |refs| for (refs, 0..) |reference, index| {
         inline for (.{ "id", "title", "display_path", "kind", "locator" }) |field|
             redacted = redacted or !std.mem.eql(u8, @field(file_refs[index].?, field), @field(reference, field));
@@ -3050,6 +3055,7 @@ fn restoreTool(projection: RestoreProjection, wire: ToolWire) RestoreError!task_
         .order = wire.order,
         .after_output_count = wire.after_output_count,
         .name = name,
+        .mcp_tool_name = mcp_tool_name,
         .input = input,
         .progress = progress,
         .content = content,
@@ -3370,6 +3376,7 @@ fn deinitRestoredFileChange(
 fn deinitRestoredTool(projection: RestoreProjection, tool: *task_state.ToolView) void {
     projection.free(tool.id);
     projection.free(tool.name);
+    if (tool.mcp_tool_name) |name| projection.free(name);
     projection.free(tool.input);
     projection.free(tool.progress);
     projection.free(tool.content);
@@ -4630,6 +4637,7 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
             if (!validText(tool.id, limits.max_tool_field_bytes, false) or
                 tool.order == 0 or (tool.after_output_count orelse 0) > limits.max_commentary_segments_per_run + 1 or
                 !validText(tool.name, limits.max_tool_field_bytes, false) or
+                (tool.mcp_tool_name != null and !task_state.validMcpToolName(tool.mcp_tool_name.?)) or
                 !validText(tool.input, limits.max_tool_field_bytes, true) or
                 !validText(tool.progress, limits.max_tool_field_bytes, true) or
                 !validText(tool.content, limits.max_tool_field_bytes, true) or
@@ -6291,6 +6299,15 @@ test "task store rejects states that would violate the product contract" {
     compacts[0].cause = "user_cancel";
     try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
     compacts[0].cause = null;
+
+    // A connector's tool keeps a name of 1 to 256 bytes that can be shown.
+    tools[0].mcp_tool_name = "x" ** task_state.max_mcp_tool_name_bytes;
+    try validate(&state, testLimits());
+    for ([_][]const u8{ "", " ", "a\nb", "\xff", "x" ** (task_state.max_mcp_tool_name_bytes + 1) }) |name| {
+        tools[0].mcp_tool_name = name;
+        try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    }
+    tools[0].mcp_tool_name = null;
 
     // An approval reusing a Tool order is an activity identity collision.
     ui_history[0].order = 1;

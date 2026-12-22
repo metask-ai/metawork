@@ -160,6 +160,7 @@ export function productViewFixture(
     officeRequest = null,
     ...context
   } = structuredClone(state);
+  context.mcpConnectors ??= [];
   context.mcpInstallation ??= { proposal: null, notice: null };
   context.officeComponent ??= {
     phase: "not_installed",

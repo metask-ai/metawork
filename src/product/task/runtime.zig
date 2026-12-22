@@ -1129,6 +1129,7 @@ pub const ProcessPage = struct {
 
 fn toolSourceBytes(tool: *const task_state.ToolView) usize {
     var bytes = tool.id.len + tool.name.len + tool.input.len + tool.progress.len + tool.content.len;
+    if (tool.mcp_tool_name) |name| bytes += name.len;
     if (tool.file_refs) |refs| for (refs) |entry| if (entry) |reference| {
         bytes += reference.id.len + reference.title.len + reference.display_path.len;
     };
@@ -6524,6 +6525,7 @@ fn redactTaskProjection(
             const tool = &(tool_entry.* orelse continue);
             var redacted = effects.redact(tool.id, credential);
             redacted = effects.redact(tool.name, credential) or redacted;
+            if (tool.mcp_tool_name) |name| redacted = effects.redact(name, credential) or redacted;
             redacted = effects.redact(tool.input, credential) or redacted;
             redacted = effects.redact(tool.progress, credential) or redacted;
             redacted = effects.redact(tool.content, credential) or redacted;
@@ -6537,6 +6539,8 @@ fn redactTaskProjection(
             };
             tool.redacted = redacted or tool.redacted;
         }
+        for (run.pending_mcp_tool_names.items) |*pending|
+            pending.redacted = effects.redact(pending.value(), credential) or pending.redacted;
         if (run.permission_provenance) |*permission|
             _ = redactPermissionSummary(permission, credential, effects);
         for (run.file_changes) |*change_entry| {
@@ -6990,6 +6994,8 @@ fn releaseRunEffects(self: *Runtime, run: *task_state.RunRecord, effects: Releas
         delivery.deinit();
         run.file_delivery = null;
     }
+    run.pending_mcp_tool_names.deinit(self.allocator);
+    run.pending_mcp_tool_names = .empty;
     run.credential_views.deinit(self.allocator);
     run.credential_views = .empty;
     run.initial_credentials = @splat(&.{});
@@ -7047,6 +7053,7 @@ fn deinitTool(
 ) void {
     releaseProjectedSlice(self, effects, tool.id);
     releaseProjectedSlice(self, effects, tool.name);
+    if (tool.mcp_tool_name) |name| releaseProjectedSlice(self, effects, name);
     releaseProjectedSlice(self, effects, tool.input);
     releaseProjectedSlice(self, effects, tool.progress);
     releaseProjectedSlice(self, effects, tool.content);

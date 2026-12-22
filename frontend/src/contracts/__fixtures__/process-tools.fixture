@@ -26,12 +26,59 @@
     "firstOrder": "5",
     "lastOrder": "6",
     "tools": { "manage_mcp": 2 },
-    "firstTool": { "kind": "manage_mcp", "target": null },
+    "firstTool": { "kind": "manage_mcp", "target": null, "connectorNamespace": null },
     "thinkingElapsedMs": "0",
     "failed": 0,
     "unfinished": 0,
     "thinking": 0,
     "runningCount": 1,
-    "running": { "order": "6", "kind": "manage_mcp", "target": "demo", "startedAtMs": null }
+    "running": {
+      "order": "6",
+      "kind": "manage_mcp",
+      "target": "demo",
+      "connectorNamespace": null,
+      "startedAtMs": null
+    }
+  },
+  "connectorSegment": {
+    "afterOutputCount": 2,
+    "firstOrder": "5",
+    "lastOrder": "6",
+    "tools": { "mcp": 2 },
+    "firstTool": { "kind": "mcp", "target": null, "connectorNamespace": "demo" },
+    "thinkingElapsedMs": "0",
+    "failed": 0,
+    "unfinished": 0,
+    "thinking": 0,
+    "runningCount": 1,
+    "running": {
+      "order": "6",
+      "kind": "mcp",
+      "target": "qa__stamp",
+      "connectorNamespace": "demo",
+      "startedAtMs": null
+    }
+  },
+  "connectorTool": {
+    "id": "add",
+    "order": "6",
+    "afterOutputCount": 2,
+    "name": "mcp__demo__a3a93d9e801b144047ef6e3d9778488c",
+    "mcpToolName": "qa__stamp",
+    "connectorNamespace": "demo",
+    "bash": null,
+    "presentation": null,
+    "errorDetail": null,
+    "input": "{}",
+    "progress": "",
+    "content": "",
+    "state": "running",
+    "isError": false,
+    "elapsedMs": "0",
+    "inputTruncated": false,
+    "progressTruncated": false,
+    "contentTruncated": false,
+    "redacted": false,
+    "fileRefs": []
   }
 }

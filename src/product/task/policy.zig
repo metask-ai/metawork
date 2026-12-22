@@ -413,15 +413,20 @@ pub const EnvironmentFaultSubject = struct {
     connector_namespace: ?[]const u8 = null,
 };
 
-/// What a breaker fault is about, read only from the tool and code AgentCore
-/// reported. A model-facing MCP Tool alias is `mcp__<namespace>__` plus a
-/// digest (AGENTCORE_BINARY_ABI.md, MCP Permission rules), so the namespace is
-/// what precedes the alias's last `__`.
-pub fn environmentFaultSubject(fault: *const agent.EnvironmentFault) EnvironmentFaultSubject {
-    const tool = fault.toolName();
+/// The connector whose tool a model-facing name calls. An MCP Tool alias is
+/// `mcp__<namespace>__` plus a digest (AGENTCORE_BINARY_ABI.md, MCP Permission
+/// rules), so the namespace is what precedes the alias's last `__`.
+pub fn mcpConnectorNamespace(tool_name: []const u8) ?[]const u8 {
     const prefix = "mcp__";
-    if (std.mem.startsWith(u8, tool, prefix)) if (std.mem.lastIndexOf(u8, tool, "__")) |separator|
-        if (separator > prefix.len) return .{ .kind = .connector, .connector_namespace = tool[prefix.len..separator] };
+    if (!std.mem.startsWith(u8, tool_name, prefix)) return null;
+    const separator = std.mem.lastIndexOf(u8, tool_name, "__") orelse return null;
+    return if (separator > prefix.len) tool_name[prefix.len..separator] else null;
+}
+
+/// What a breaker fault is about, read only from the tool and code AgentCore
+/// reported.
+pub fn environmentFaultSubject(fault: *const agent.EnvironmentFault) EnvironmentFaultSubject {
+    if (mcpConnectorNamespace(fault.toolName())) |namespace| return .{ .kind = .connector, .connector_namespace = namespace };
     const code = fault.codeName();
     if (std.mem.eql(u8, code, "working_dir_unavailable")) return .{ .kind = .working_directory };
     if (std.mem.eql(u8, code, "spawn_failed")) return .{ .kind = .command_start };
@@ -2386,7 +2391,10 @@ test "a lost turn is continued with MetaWork's account of it, in the approved wo
         recoveryTool("Read", .completed, false),
         recoveryTool("Bash", .failed, true),
         recoveryTool("Write", .running, false),
+        recoveryTool("mcp__demo__a3a93d9e801b144047ef6e3d9778488c", .completed, false),
     };
+    // The model knows a connector's tool only by its alias.
+    tools[3].?.mcp_tool_name = @constCast("qa_stamp");
     var changes = [_]?task_state.FileChangeView{ recoveryChange("src/a.zig"), recoveryChange("src/a.zig"), recoveryChange("README.md") };
     var additional = [_]?task_state.AdditionalInput{
         adoptedInput(2, 2, 20, "and then stop", .adopted),
@@ -2407,7 +2415,7 @@ test "a lost turn is continued with MetaWork's account of it, in the approved wo
         "The previous turn ended before it finished, and the conversation history does not contain that turn. What MetaWork recorded about it:\n" ++
             "- The user's request: commit the change\n" ++
             "- Messages the user added during that turn, which it had taken in: do not commit, only check; and then stop\n" ++
-            "- Tools that ran: Read \u{2014} completed; Bash \u{2014} failed; Write \u{2014} result unknown\n" ++
+            "- Tools that ran: Read \u{2014} completed; Bash \u{2014} failed; Write \u{2014} result unknown; mcp__demo__a3a93d9e801b144047ef6e3d9778488c \u{2014} completed\n" ++
             "- Files changed in the workspace: src/a.zig, README.md\n" ++
             "\nBefore continuing, check the current state of anything those tools may have changed. Do not repeat an action whose result is unknown until you have checked it. Then continue the user's request.",
         try noteFor(&task, run, &storage),

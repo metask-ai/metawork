@@ -640,7 +640,12 @@ export type ToolView = {
   errorDetail: string | null;
   id: string;
   order: string;
+  /** The name the model calls the tool by; an alias for a connector's. */
   name: string;
+  /** A connector's own name for its tool; null when it was not recorded. */
+  mcpToolName: string | null;
+  /** The MCP namespace of the connector the call went to. */
+  connectorNamespace: string | null;
   input: string;
   progress: string;
   content: string;
@@ -693,13 +698,19 @@ export type RunProcess = {
     failed: number;
     unfinished: number;
     thinking: number;
-    firstTool: { kind: ProcessToolKind; target: string | null } | null;
+    /** For `mcp` the target is the connector's own name for the tool. */
+    firstTool: {
+      kind: ProcessToolKind;
+      target: string | null;
+      connectorNamespace: string | null;
+    } | null;
     thinkingElapsedMs: string | null;
     runningCount: number;
     running: {
       order: string;
       kind: ProcessToolKind;
       target: string | null;
+      connectorNamespace: string | null;
       startedAtMs: string | null;
     } | null;
   }[];
@@ -2127,6 +2138,7 @@ export type AppSnapshot = {
   metaskStopTargets: number;
   skillManagement: SkillManagementSummary | null;
   mcp: McpManagementView | null;
+  mcpConnectors: McpConnector[];
   mcpInstallation: McpInstallation;
   officeComponent: OfficeComponentView;
   workspaces: WorkspaceView[];
@@ -2675,6 +2687,11 @@ export type McpInstallationOperation = {
   canCancel: boolean;
   missingCredentials: string[];
 };
+/**
+ * A connector by the MCP namespace its tool calls carry, on every page. One
+ * whose name cannot be shown is left out.
+ */
+export type McpConnector = { namespace: string; displayName: string };
 export type McpInstallation = {
   operations: McpInstallationOperation[];
   /** A ManageMcp request of that Run that MetaWork did not carry out. */

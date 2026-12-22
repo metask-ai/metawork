@@ -7151,6 +7151,8 @@ pub const Runtime = struct {
         writer.writeAll(",\"automaticWorkspaceRoot\":") catch
             return error.SnapshotTooLarge;
         try self.writeAutomaticWorkspaceRootConfiguration(writer, text);
+        writer.writeAll(",\"mcpConnectors\":") catch return error.SnapshotTooLarge;
+        if (self.mcp) |*runtime| try runtime.writeConnectors(writer, .{ .context = text, .contains_sensitive_fn = view_read.Text.containsCallback, .write_json_fn = view_read.Text.writeCallback }) else writer.writeAll("[]") catch return error.SnapshotTooLarge;
         writer.writeAll(",\"mcpInstallation\":") catch return error.SnapshotTooLarge;
         if (self.mcp) |*runtime| try runtime.writeInstallation(writer, .{ .context = text, .contains_sensitive_fn = view_read.Text.containsCallback, .write_json_fn = view_read.Text.writeCallback }) else writer.writeAll("{\"operations\":[],\"notice\":null}") catch return error.SnapshotTooLarge;
         writer.writeAll(",\"officeComponent\":") catch return error.SnapshotTooLarge;
@@ -13113,6 +13115,7 @@ test "Task state round trip restores product history without fabricating a Sessi
             "{\"tool_result\":{\"id\":\"tool-1\",\"name\":\"Read\",\"input\":\"{}\",\"content\":\"persisted before terminal\",\"is_error\":false,\"elapsed_ms\":1}}",
         );
         defer tool_result.deinit();
+        try applyMcpPermission(source, "tool-1", .mcp, "qa__stamp");
         try source.applyEvent(&tool_result);
         try std.testing.expectEqual(@as(usize, 2), persistence.commits);
         var file_changes = try testEnvelope(
@@ -13404,6 +13407,7 @@ test "Task state round trip restores product history without fabricating a Sessi
             break candidate;
     } else return error.TestUnexpectedResult;
     try std.testing.expectEqual(ToolState.completed, tool.state);
+    try std.testing.expectEqualStrings("qa__stamp", tool.mcp_tool_name orelse "");
     for (run.tools) |*entry| {
         const restored_tool = &(entry.* orelse continue);
         try std.testing.expect(restored_tool.state != .running);
@@ -17309,6 +17313,7 @@ test "released Task credential is permanently scrubbed from every product projec
         .id = try control.copyBounded("id SECRET-KEY", control.limits.max_tool_field_bytes),
         .order = 1,
         .name = try control.copyBounded("name SECRET-KEY", control.limits.max_tool_field_bytes),
+        .mcp_tool_name = try control.copyBounded("mcp SECRET-KEY", control.limits.max_tool_field_bytes),
         .input = try control.copyBounded("input SECRET-KEY", control.limits.max_tool_field_bytes),
         .progress = try control.copyBounded("progress SECRET-KEY", control.limits.max_tool_field_bytes),
         .content = try control.copyBounded("content SECRET-KEY", control.limits.max_tool_field_bytes),
@@ -17415,6 +17420,7 @@ test "released Task credential is permanently scrubbed from every product projec
     try std.testing.expect(std.mem.indexOf(u8, task.durable.execution_model, "SECRET-KEY") == null);
     try std.testing.expect(std.mem.indexOf(u8, run.output_segment.list.items, "SECRET-KEY") == null);
     try std.testing.expect(std.mem.indexOf(u8, run.output_continued.list.items, "SECRET-KEY") == null);
+    try std.testing.expect(std.mem.indexOf(u8, run.tools[0].?.mcp_tool_name.?, "SECRET-KEY") == null);
     const scrubbed_ref = run.tools[0].?.file_refs.?[0].?;
     try std.testing.expect(std.mem.indexOf(u8, scrubbed_ref.locator, "SECRET-KEY") == null);
     try std.testing.expect(run.tools[0].?.redacted);
@@ -17700,6 +17706,182 @@ test "process segments anchor tools after commentary and match parallel Core ids
     try std.testing.expectEqual(2, entries[1].object.get("afterOutputCount").?.integer);
 }
 
+/// The permission facts of one call, as AgentCore reports them before it runs.
+/// The name goes in after decoding: the SDK's decoder takes no name past 128
+/// bytes, and Product's own bound does not lean on that.
+fn applyMcpPermission(control: *Runtime, call: []const u8, namespace: @FieldType(@FieldType(lifecycle.PermissionProvenance, "tool"), "namespace"), name: []const u8) !void {
+    const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .permission_provenance = lifecycle.PermissionProvenance{
+        .decision = .allow,
+        .source = .mode_fallback,
+        .matched_rule_id = null,
+        .session_id = "000000000000000000000001",
+        .run_id = 7,
+        .tool_call_id = call,
+        .request_id = null,
+        .tool = .{ .namespace = namespace, .name = "name", .binding = if (namespace == .builtin) "0" ** 64 else "1" ** 64 },
+        .canonical_arguments_digest = "3333333333333333333333333333333333333333333333333333333333333333",
+        .policy_generation = 1,
+        .used_session_rule = false,
+        .callback_outcome = null,
+        .response = null,
+    } }, .{});
+    defer std.testing.allocator.free(encoded);
+    var event = try testEnvelope(3, 7, encoded);
+    defer event.deinit();
+    event.event.value.known.permission_provenance.tool.name = name;
+    control.applyEvent(&event) catch |err| switch (err) {
+        // The permission summary holds shorter names; that gap is its own.
+        error.ProjectionCapacity => try std.testing.expect(name.len > task_test_state.permission_summary_field_capacity),
+        else => return err,
+    };
+}
+
+fn applyMcpCall(control: *Runtime, comptime event: enum { start, result }, call: []const u8, alias: []const u8, input: []const u8) !void {
+    const encoded = try switch (event) {
+        .start => std.json.Stringify.valueAlloc(std.testing.allocator, .{ .tool_start = .{ .id = call, .name = alias, .input = input } }, .{}),
+        .result => std.json.Stringify.valueAlloc(std.testing.allocator, .{ .tool_result = .{ .id = call, .name = alias, .input = input, .content = "ok", .is_error = false, .elapsed_ms = 1 } }, .{}),
+    };
+    defer std.testing.allocator.free(encoded);
+    try applyProcessFixture(control, encoded);
+}
+
+const test_mcp_alias = "mcp__demo__a3a93d9e801b144047ef6e3d9778488c";
+const test_other_mcp_alias = "mcp__demo__17111551e07e8814cc0ad6e34dcd3b03";
+
+test "a connector's tool carries the name its server gives it, matched by its call" {
+    var limits = testLimits();
+    limits.max_tool_field_bytes = 256 * 1024;
+    limits.max_projection_bytes = 512 * 1024;
+    limits.max_snapshot_bytes = (Limits{}).max_snapshot_bytes;
+    var control = try testRuntimeWithLimits(limits, .{});
+    defer control.deinit();
+    const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
+    const longest = "界" ** 85 ++ "x";
+    comptime std.debug.assert(longest.len == task_test_state.max_mcp_tool_name_bytes);
+    // A batch reports the permission facts of every call before the first
+    // one starts, here in another order than the calls start in.
+    try applyMcpPermission(&control, "second", .mcp, longest);
+    try applyMcpPermission(&control, "first", .mcp, "qa__stamp");
+    try applyMcpPermission(&control, "builtin", .builtin, "Read");
+    // The summaries of these facts keep only the latest one.
+    try std.testing.expectEqualStrings("Read", run.permission_provenance.?.toolName());
+    try std.testing.expectEqual(2, run.pending_mcp_tool_names.items.len);
+    try applyProcessFixture(&control, "{\"run_state\":{\"run_id\":7,\"transition_seq\":1,\"phase\":\"executing_tools\",\"turn\":1,\"tool_calls\":3,\"in_flight_tools\":[{\"tool_call_id\":\"second\",\"name\":\"" ++ test_other_mcp_alias ++ "\"}]}}");
+    try applyMcpCall(&control, .start, "first", test_mcp_alias, "{}");
+    // Arguments the process line reads no target from still have a name.
+    const input = try std.testing.allocator.alloc(u8, 129 * 1024);
+    defer std.testing.allocator.free(input);
+    @memset(input, 'a');
+    try applyMcpCall(&control, .start, "second", test_other_mcp_alias, input);
+    try applyMcpCall(&control, .result, "builtin", "Read", "{}");
+    // Only the result of this call arrived.
+    try applyMcpPermission(&control, "late", .mcp, "late");
+    try applyMcpCall(&control, .result, "late", test_mcp_alias, "{}");
+    try applyMcpCall(&control, .result, "first", test_mcp_alias, "{}");
+    // Nothing named this one, and the Run goes on.
+    try applyMcpCall(&control, .result, "unnamed", test_mcp_alias, "{}");
+    try std.testing.expectEqual(0, run.pending_mcp_tool_names.items.len);
+    try std.testing.expectEqualStrings(test_mcp_alias, run.tools[0].?.name);
+    // Its facts came after its record: the name fills the gap, and no later
+    // fact replaces a name.
+    try applyMcpPermission(&control, "unnamed", .mcp, "found");
+    try applyMcpCall(&control, .result, "unnamed", test_mcp_alias, "{}");
+    try applyMcpPermission(&control, "first", .mcp, "renamed");
+    try applyMcpCall(&control, .result, "first", test_mcp_alias, "{}");
+    // An id a second call reuses for another tool names neither.
+    try applyMcpCall(&control, .result, "reused", test_mcp_alias, "{}");
+    try applyMcpPermission(&control, "reused", .mcp, "other");
+    try applyMcpCall(&control, .result, "reused", test_other_mcp_alias, "{}");
+    for ([_]?[]const u8{ "qa__stamp", longest, null, "late", "found", null }, run.tools[0..6]) |expected, entry| {
+        if (expected) |name| try std.testing.expectEqualStrings(name, entry.?.mcp_tool_name.?) else try std.testing.expect(entry.?.mcp_tool_name == null);
+        try std.testing.expect(!entry.?.redacted);
+    }
+
+    const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(storage);
+    const page = try control.writeProcessPage(storage, 3, 7, 0, null);
+    const details = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, page.json, .{});
+    defer details.deinit();
+    const entries = details.value.array.items;
+    try std.testing.expectEqualStrings("qa__stamp", entries[0].object.get("mcpToolName").?.string);
+    try std.testing.expectEqualStrings("demo", entries[0].object.get("connectorNamespace").?.string);
+    try std.testing.expectEqualStrings(test_mcp_alias, entries[0].object.get("name").?.string);
+    try std.testing.expect(entries[2].object.get("mcpToolName").? == .null);
+    try std.testing.expect(entries[2].object.get("connectorNamespace").? == .null);
+    try std.testing.expect(entries[5].object.get("mcpToolName").? == .null);
+    try std.testing.expectEqualStrings("demo", entries[5].object.get("connectorNamespace").?.string);
+    const view = try control.writeViewFixture(storage, .{ .task_id = 3 });
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
+    defer parsed.deinit();
+    const segment = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object.get("process").?.object.get("segments").?.array.items[0].object;
+    inline for (.{ .{ "firstTool", "qa__stamp" }, .{ "running", longest } }) |expected| {
+        const tool = segment.get(expected[0]).?.object;
+        try std.testing.expectEqualStrings("mcp", tool.get("kind").?.string);
+        try std.testing.expectEqualStrings(expected[1], tool.get("target").?.string);
+        try std.testing.expectEqualStrings("demo", tool.get("connectorNamespace").?.string);
+    }
+}
+
+test "a name its connector's tool cannot keep leaves the record and its Run whole" {
+    var control = try testRuntime();
+    defer control.deinit();
+    const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
+    const limit = task_test_state.max_mcp_tool_name_bytes;
+    for ([_][]const u8{ "", "  ", "a\nb", "a\x7f", "x" ** (limit + 1), "界" ** 86 }) |name| {
+        try applyMcpPermission(&control, "call", .mcp, name);
+        try std.testing.expectEqual(0, run.pending_mcp_tool_names.items.len);
+    }
+    try applyMcpCall(&control, .start, "call", test_mcp_alias, "{}");
+    try std.testing.expect(run.tools[0].?.mcp_tool_name == null);
+    // More calls than are held: the ones past the bound go without a name.
+    var id: [16]u8 = undefined;
+    for (0..task_test_state.max_pending_mcp_tool_names + 1) |index|
+        try applyMcpPermission(&control, try std.fmt.bufPrint(&id, "held-{d}", .{index}), .mcp, "held");
+    try std.testing.expectEqual(task_test_state.max_pending_mcp_tool_names, run.pending_mcp_tool_names.items.len);
+    // No room in the history: the call is recorded without its name.
+    const held = control.limits.max_projection_bytes;
+    try applyMcpCall(&control, .start, "held-0", test_mcp_alias, "{}");
+    try std.testing.expectEqualStrings("held", run.tools[1].?.mcp_tool_name.?);
+    control.limits.max_projection_bytes = control.projection_bytes + "tool-4".len + test_mcp_alias.len + "{}".len;
+    try applyMcpCall(&control, .start, "held-1", test_mcp_alias, "{}");
+    control.limits.max_projection_bytes = held;
+    try std.testing.expect(run.tools[2].?.mcp_tool_name == null);
+    try std.testing.expectEqual(null, run.event_projection_failure);
+}
+
+test "a connector tool's name hides a credential, also one learned while it waits for its record" {
+    var control = try testRuntime();
+    defer control.deinit();
+    const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
+    try applyMcpPermission(&control, "known", .mcp, "a SECRET-KEY");
+    try applyMcpPermission(&control, "learned", .mcp, "b LATER-SECRET");
+    try applyMcpPermission(&control, "kept", .mcp, "c LAST-SECRET");
+    try applyMcpCall(&control, .start, "known", test_mcp_alias, "{}");
+    try applyMcpCall(&control, .start, "kept", test_mcp_alias, "{}");
+    control.learnProjectionCredential("LATER-SECRET");
+    control.learnProjectionCredential("LAST-SECRET");
+    try applyMcpCall(&control, .start, "learned", test_mcp_alias, "{}");
+    var storage: [96 * 1024]u8 = undefined;
+    for ([_][]const u8{ "a ", "c ", "b " }, run.tools[0..3]) |start, entry| {
+        const tool = entry.?;
+        try std.testing.expect(std.mem.startsWith(u8, tool.mcp_tool_name.?, start));
+        try std.testing.expect(std.mem.indexOf(u8, tool.mcp_tool_name.?, "SECRET") == null);
+        try std.testing.expect(tool.redacted);
+    }
+    const page = (try control.writeProcessPage(&storage, 3, 7, 0, null)).json;
+    try std.testing.expect(std.mem.indexOf(u8, page, "SECRET") == null);
+    // The names still waiting go with the ended Run's execution.
+    try applyMcpPermission(&control, "stopped", .mcp, "d");
+    try std.testing.expectEqual(1, run.pending_mcp_tool_names.items.len);
+    try std.testing.expect(commitTerminal(run, .completed, .completed, null, .reusable, "", false));
+    control.markTerminalRunsBeforeEventDrain();
+    finalizeTestTerminalDrain(&control);
+    detachTaskForTest(&control, control.testTaskSlots()[0].?);
+    control.task_runtime.releaseQuiescentRunEffects(control.taskRuntimeReleaseEffects());
+    try std.testing.expect(run.execution == null);
+    try std.testing.expectEqual(0, run.pending_mcp_tool_names.capacity);
+}
+
 test "45 continuous tools expose the running call in the third compact group" {
     var limits = testLimits();
     limits.max_history_bytes = 1024 * 1024;
@@ -17877,7 +18059,7 @@ test "tool started after a classified final stays after the answer" {
     var storage: [96 * 1024]u8 = undefined;
     const snapshot = try control.writeViewFixture(&storage, .{ .task_id = 3 });
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"segments\":[{\"afterOutputCount\":1,") != null);
-    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"firstTool\":{\"kind\":\"read\",\"target\":null}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"firstTool\":{\"kind\":\"read\",\"target\":null,\"connectorNamespace\":null}") != null);
 }
 
 test "tools reserve the continued output slot before a withheld suffix becomes visible" {
@@ -20630,6 +20812,19 @@ test "Bash presentation interprets only bounded known evidence and sanitizes dec
         defer std.testing.allocator.free(tool_json);
         try std.testing.expect(tool_json.len <= tool_snapshot_overhead +
             json_string_expansion * (tool.id.len + tool.name.len + tool.input.len + tool.progress.len + tool.content.len));
+        // A connector's call adds its server's name and its connector's.
+        if (std.mem.eql(u8, case.name, "Read") and !case.input_truncated) {
+            var named = tool.*;
+            named.name = @constCast(test_mcp_alias);
+            named.mcp_tool_name = @constCast("\x01" ** task_test_state.max_mcp_tool_name_bytes);
+            named.elapsed_ms = std.math.maxInt(u64);
+            named.order = std.math.maxInt(u64);
+            named.after_output_count = std.math.maxInt(u32);
+            var writer = std.Io.Writer.fixed(&storage);
+            try task_test_view.writeToolPageEntry(&writer, control.liveViewText().task(), &named, true);
+            try std.testing.expect(writer.end <= tool_snapshot_overhead + json_string_expansion * (named.id.len + named.name.len +
+                named.mcp_tool_name.?.len + named.input.len + named.progress.len + named.content.len));
+        }
         if (!std.mem.eql(u8, case.name, "Bash")) {
             try std.testing.expect(bash == .null);
             continue;
@@ -24760,10 +24955,8 @@ test "MCP pending installation rejects newly known credentials and stale sources
     try std.testing.expect(control.pendingMcpInstallation() != null);
 }
 
-// A rename's display name against the credentials Product knows (S11 table):
-// like every other write path, a rename refuses a public text holding one
-// (PR 5); before, it did not look and saved it.
-test "Product ownership: a rename's display name and the known credentials (S11 table)" {
+/// A Runtime whose connectors can be managed, with none yet.
+fn initManageableMcpRuntime(control: *Runtime) !void {
     const ManagementEffects = struct {
         fn journal(_: ?*anyopaque, _: []const u8) mcp_configuration.PersistenceEffect {
             return .committed;
@@ -24783,8 +24976,10 @@ test "Product ownership: a rename's display name and the known credentials (S11 
         fn delete(_: ?*anyopaque, _: []const u8) bool {
             return true;
         }
+        var identities: u8 = 0;
         fn fill(_: ?*anyopaque, output: *[16]u8) bool {
-            @memset(output, 0xcd);
+            identities +%= 1;
+            @memset(output, identities);
             return true;
         }
     };
@@ -24811,9 +25006,8 @@ test "Product ownership: a rename's display name and the known credentials (S11 
     )).?;
     var runtime_manifest_owned = true;
     defer if (runtime_manifest_owned) runtime_manifest.deinit();
-    var control: Runtime = undefined;
     try initTestRuntimeWithLimits(
-        &control,
+        control,
         testLimits(),
         .{ .mcp = .{
             .preparation = &preparation,
@@ -24848,6 +25042,14 @@ test "Product ownership: a rename's display name and the known credentials (S11 
     );
     preparation_owned = false;
     runtime_manifest_owned = false;
+}
+
+// A rename's display name against the credentials Product knows (S11 table):
+// like every other write path, a rename refuses a public text holding one
+// (PR 5); before, it did not look and saved it.
+test "Product ownership: a rename's display name and the known credentials (S11 table)" {
+    var control: Runtime = undefined;
+    try initManageableMcpRuntime(&control);
     defer control.deinit();
     const created = try control.createMcpHttpServer(0, .{ .display_name = "Remote", .url = "https://mcp.example.test/rpc" });
     try std.testing.expectEqual(.saved, created.outcome);
@@ -24863,6 +25065,118 @@ test "Product ownership: a rename's display name and the known credentials (S11 
     try std.testing.expectEqualStrings("Remote", mcp_testing.state(&control.mcp.?).management.?.desiredRegistry().?.servers[0].display_name);
     // A name holding none is saved as before.
     try std.testing.expectEqual(.saved, try control.renameMcpServer(1, .{ .server_id = &created_id, .display_name = "Renamed" }));
+}
+
+/// The connectors' names as a Task's page is given them, not the MCP page,
+/// and the version its block of the snapshot has then.
+fn expectTaskPageConnectors(control: *Runtime, expected: []const u8) !u64 {
+    const storage = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(storage);
+    const view = try control.writeViewFixture(storage, .{ .task_id = 3 });
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("none", root.get("scope").?.object.get("management").?.string);
+    const names = try std.json.Stringify.valueAlloc(std.testing.allocator, root.get("context").?.object.get("mcpConnectors").?, .{});
+    defer std.testing.allocator.free(names);
+    try std.testing.expectEqualStrings(expected, names);
+    return std.fmt.parseInt(u64, root.get("blockVersions").?.object.get("context").?.string, 10);
+}
+
+test "a Task's page follows the connectors' names as they are added, renamed and removed" {
+    var plain = try testRuntime();
+    defer plain.deinit();
+    _ = try expectTaskPageConnectors(&plain, "[]");
+
+    var control: Runtime = undefined;
+    try initManageableMcpRuntime(&control);
+    defer control.deinit();
+    const none = try expectTaskPageConnectors(&control, "[]");
+    const first = (try control.createMcpHttpServer(0, .{ .display_name = "MW310QA", .url = "https://mcp.example.test/rpc" })).server_id.?;
+    const second = (try control.createMcpStdioServer(1, .{ .display_name = "Files", .command = "node", .arguments = &.{} })).server_id.?;
+    const registry = mcp_testing.state(&control.mcp.?).management.?.desiredRegistry().?;
+    const allocator = std.testing.allocator;
+    const namespaces = [2][]u8{ try allocator.dupe(u8, registry.servers[0].namespace), try allocator.dupe(u8, registry.servers[1].namespace) };
+    defer for (namespaces) |namespace| allocator.free(namespace);
+    var expected: [512]u8 = undefined;
+    const added = try expectTaskPageConnectors(&control, try std.fmt.bufPrint(&expected, "[{{\"namespace\":\"{s}\",\"displayName\":\"MW310QA\"}},{{\"namespace\":\"{s}\",\"displayName\":\"Files\"}}]", .{ namespaces[0], namespaces[1] }));
+    try std.testing.expect(added > none);
+    try std.testing.expectEqual(.saved, try control.renameMcpServer(2, .{ .server_id = &first, .display_name = "Stamp \"QA\"" }));
+    const renamed = try expectTaskPageConnectors(&control, try std.fmt.bufPrint(&expected, "[{{\"namespace\":\"{s}\",\"displayName\":\"Stamp \\\"QA\\\"\"}},{{\"namespace\":\"{s}\",\"displayName\":\"Files\"}}]", .{ namespaces[0], namespaces[1] }));
+    try std.testing.expect(renamed > added);
+    // A name that holds a credential hides it; a namespace that does names no
+    // record any more.
+    const Credential = struct {
+        fn visit(context: *anyopaque, visitor: *anyopaque, callback: *const fn (*anyopaque, []const u8) std.mem.Allocator.Error!void) std.mem.Allocator.Error!void {
+            const secret: *const []const u8 = @ptrCast(@alignCast(context));
+            try callback(visitor, secret.*);
+        }
+    };
+    var secret: []const u8 = "QA";
+    control.account_credentials = .{ .context = @ptrCast(&secret), .visit_fn = Credential.visit };
+    defer control.account_credentials = null;
+    control.bumpRevision();
+    _ = try expectTaskPageConnectors(&control, try std.fmt.bufPrint(&expected, "[{{\"namespace\":\"{s}\",\"displayName\":\"Stamp \\\"**\\\"\"}},{{\"namespace\":\"{s}\",\"displayName\":\"Files\"}}]", .{ namespaces[0], namespaces[1] }));
+    secret = namespaces[0];
+    control.bumpRevision();
+    const only_second = try std.fmt.bufPrint(&expected, "[{{\"namespace\":\"{s}\",\"displayName\":\"Files\"}}]", .{namespaces[1]});
+    _ = try expectTaskPageConnectors(&control, only_second);
+    try std.testing.expectEqual(.saved, try control.removeMcpServer(3, &first));
+    const removed = try expectTaskPageConnectors(&control, only_second);
+    try std.testing.expect(removed > renamed);
+    // A name that cannot be shown leaves its connector out, not under its id.
+    const kept = @constCast(mcp_testing.state(&control.mcp.?).management.?.desiredRegistry().?.servers);
+    const name = kept[0].display_name;
+    kept[0].display_name = "Fi\nles";
+    control.bumpRevision();
+    _ = try expectTaskPageConnectors(&control, "[]");
+    kept[0].display_name = name;
+    try std.testing.expectEqual(.saved, try control.removeMcpServer(4, &second));
+    _ = try expectTaskPageConnectors(&control, "[]");
+}
+
+test "the snapshot budget counts the connectors' names beside the registry they come from" {
+    // Every byte of a name grows as far as JSON can make it.
+    const Widest = struct {
+        fn contains(_: *const anyopaque, _: []const u8) bool {
+            return false;
+        }
+        fn write(_: *const anyopaque, writer: *std.Io.Writer, value: []const u8) error{SnapshotTooLarge}!void {
+            writer.writeByte('"') catch return error.SnapshotTooLarge;
+            for (value) |_| writer.writeAll("\\u0001") catch return error.SnapshotTooLarge;
+            writer.writeByte('"') catch return error.SnapshotTooLarge;
+        }
+    };
+    var control: Runtime = undefined;
+    try initManageableMcpRuntime(&control);
+    defer control.deinit();
+    for (0..8) |generation| {
+        const name: [256]u8 = @splat('a' + @as(u8, @intCast(generation)));
+        try std.testing.expectEqual(.saved, (try control.createMcpStdioServer(generation, .{ .display_name = &name, .command = "n", .arguments = &.{} })).outcome);
+    }
+    const mcp = &control.mcp.?;
+    const management = &mcp_testing.state(mcp).management.?;
+    const allocator = std.testing.allocator;
+    const storage = try allocator.alloc(u8, 2 * mcp_configuration.max_store_bytes);
+    defer allocator.free(storage);
+    const stored = (try mcp_configuration.encode(storage, management.desiredRegistry().?, management.limits)).len;
+    var writer = std.Io.Writer.fixed(storage);
+    try mcp.writeConnectors(&writer, .{ .context = mcp, .contains_sensitive_fn = Widest.contains, .write_json_fn = Widest.write });
+    try std.testing.expect(writer.buffered().len > 8 * 256 * json_string_expansion);
+    try std.testing.expect(writer.buffered().len <= stored * json_string_expansion);
+    // The connectors page has the registry too. With nothing else admitted,
+    // both fit beside the parts of a fixed size.
+    const fixed = control_limits.root_snapshot_overhead +
+        control_limits.account_snapshot_text_bytes * json_string_expansion + control_limits.account_snapshot_overhead +
+        control_limits.custom_provider_snapshot_text_bytes * json_string_expansion + control_limits.custom_provider_snapshot_overhead;
+    try std.testing.expect(admittedSnapshotBudgetBytes(.{
+        .max_projection_bytes = 0,
+        .max_scheduled_task_projection_bytes = 0,
+        .max_workspace_list_bytes = 0,
+        .max_scheduled_tasks = 0,
+        .max_tasks = 0,
+        .max_pending_ui_requests = 0,
+    }).? >= fixed + 2 * mcp_configuration.max_store_bytes * json_string_expansion);
 }
 
 test "empty MCP startup commits a proven manageable runtime" {
