@@ -353,6 +353,8 @@ fn writeModelError(writer: *std.Io.Writer, text: TextProjection, observation: ?*
 /// Whether a Run's own input may be shown outside its full projection.
 fn safeReadableInput(text: TextProjection, input: task_state.RunInputRecord) bool {
     return switch (input) {
+        // Nothing was written, so nothing is withheld.
+        .retry => true,
         .text => |value| !value.redacted and !text.containsSensitive(value.value),
         .multimodal => |value| blk: {
             if (value.redacted) break :blk false;
@@ -411,12 +413,13 @@ fn writeTerminal(writer: *std.Io.Writer, text: TextProjection, run: *const task_
 
 /// What may be done about this Run's ended turn now (#701), beside the Run
 /// because the answer needs the whole Task: null when nothing is offered and
-/// nothing needs saying; otherwise `action` is `continue`, or null with the
-/// `blocker` that keeps a lost turn from being continued.
+/// nothing needs saying; otherwise `action` is `retry` or `continue`, or
+/// null with the `blocker` that keeps a lost turn from being continued.
 fn writeRecovery(writer: *std.Io.Writer, task: *const task_state.Task, run: *const task_state.RunRecord, facts: task_policy.RecoveryFacts) Error!void {
     writer.writeAll(",\"recovery\":") catch return error.SnapshotTooLarge;
     switch (task_policy.recoveryDecision(task, run, facts)) {
         .none => writer.writeAll("null") catch return error.SnapshotTooLarge,
+        .retry => writer.writeAll("{\"action\":\"retry\",\"blocker\":null}") catch return error.SnapshotTooLarge,
         .@"continue" => writer.writeAll("{\"action\":\"continue\",\"blocker\":null}") catch return error.SnapshotTooLarge,
         .blocked => |blocker| writer.print("{{\"action\":null,\"blocker\":\"{s}\"}}", .{@tagName(blocker)}) catch return error.SnapshotTooLarge,
     }
@@ -451,6 +454,7 @@ fn writeEnvironmentFault(writer: *std.Io.Writer, fault: ?*const agent.Environmen
 /// start, so both read this one definition. `sink` takes `append([]const u8)`.
 pub fn appendReadableInput(input: *const task_state.RunInputRecord, sink: anytype) void {
     switch (input.*) {
+        .retry => {},
         .text => |value| sink.append(value.value),
         .skill => |value| {
             sink.append("/");
@@ -540,7 +544,8 @@ const ExcerptSink = struct {
 };
 
 /// Writes the manifest excerpt of a Run's own input, or null when the input
-/// may not be shown outside its full projection. The whole input is checked
+/// may not be shown outside its full projection; empty for a retry, which
+/// has none. The whole input is checked
 /// before anything is cut: a known credential straddling the cut would no
 /// longer match afterwards, so a cut must never precede the check.
 fn writeInputExcerpt(writer: *std.Io.Writer, text: TextProjection, input: *const task_state.RunInputRecord) Error!void {
@@ -1072,6 +1077,7 @@ pub fn writePendingUi(
 
 pub fn writeInput(writer: *std.Io.Writer, text_projection: TextProjection, input: task_state.RunInputRecord, selection_revision: ?u64) Error!void {
     switch (input) {
+        .retry => writer.writeAll("{\"kind\":\"retry\"}") catch return error.SnapshotTooLarge,
         .text => |text| {
             writer.writeAll("{\"kind\":\"text\",\"text\":") catch
                 return error.SnapshotTooLarge;

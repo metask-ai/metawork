@@ -5093,8 +5093,10 @@ pub const Dispatcher = struct {
         const task_id = try handlers.parseWireId(request.taskId.value);
         const source_run_id = try handlers.parseWireId(request.sourceRunId.value);
         if (task_id == 0 or source_run_id == 0) return error.InvalidBridgePayload;
+        // The parser takes a message with a continue and none with a retry.
+        const pressed: product_control.RecoveryRequest = if (request.text) |text| .{ .@"continue" = text.value } else .retry;
         const control = try self.requireProductControl();
-        const result = control.recoverTaskRun(task_id, source_run_id, request.operationId.value, request.text.value) catch |err| switch (err) {
+        const result = control.recoverTaskRun(task_id, source_run_id, request.operationId.value, pressed) catch |err| switch (err) {
             error.InvalidInput => return error.InvalidBridgePayload,
             else => return err,
         };

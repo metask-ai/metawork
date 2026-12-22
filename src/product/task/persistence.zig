@@ -1684,14 +1684,14 @@ pub fn projectTask(
 
     var submission_count: usize = 0;
     for (task.input_submissions.items) |record| {
-        if (!task_state.submissionHasExecution(task, record.submission.operationId())) submission_count += 1;
+        if (submissionKept(task, &record)) submission_count += 1;
     }
     const submissions = try allocator.alloc(InputSubmissionWire, submission_count);
     errdefer allocator.free(submissions);
     var submission_index: usize = 0;
     errdefer for (submissions[0..submission_index]) |record| freeInputWire(allocator, record.input);
     for (task.input_submissions.items) |*record| {
-        if (task_state.submissionHasExecution(task, record.submission.operationId())) continue;
+        if (!submissionKept(task, record)) continue;
         submissions[submission_index] = .{
             .submission = submissionWire(&record.submission),
             .input = try projectInput(allocator, record.input),
@@ -1792,12 +1792,30 @@ pub fn projectTask(
     };
 }
 
+/// Whether history keeps this submission: not once a Run took it, and never
+/// a retry, which holds nothing the user wrote and would come back as an
+/// empty message. The turn it was for offers the retry again.
+fn submissionKept(task: *const task_state.Task, record: *const task_state.InputSubmission) bool {
+    return record.input != .retry and !task_state.submissionHasExecution(task, record.submission.operationId());
+}
+
 fn projectInput(allocator: std.mem.Allocator, record: task_state.RunInputRecord) std.mem.Allocator.Error!RunInputWire {
     var argument_values: ?[][]const u8 = null;
     errdefer if (argument_values) |values| allocator.free(values);
     var attachments: ?[]AttachmentWire = null;
     errdefer if (attachments) |items| allocator.free(items);
     return switch (record) {
+        .retry => .{
+            .kind = "retry",
+            .text = null,
+            .skill_id = null,
+            .catalog_revision = null,
+            .invocation_name = null,
+            .display_name = null,
+            .argument_values = null,
+            .attachments = null,
+            .redacted = false,
+        },
         .text => |text| .{
             .kind = "text",
             .text = text.value,
@@ -2856,6 +2874,7 @@ fn restoreRunInput(
     projection: RestoreProjection,
     wire: RunInputWire,
 ) RestoreError!task_state.RunInputRecord {
+    if (std.mem.eql(u8, wire.kind, "retry")) return .retry;
     if (std.mem.eql(u8, wire.kind, "text")) return .{ .text = .{
         .value = try projection.copy(
             wire.text orelse return error.TaskStoreCorrupt,
@@ -3398,6 +3417,7 @@ fn deinitRestoredRunInput(
     input: *task_state.RunInputRecord,
 ) void {
     switch (input.*) {
+        .retry => {},
         .text => |text| projection.free(text.value),
         .multimodal => |multimodal| {
             if (multimodal.text) |text| projection.free(text);
@@ -4461,6 +4481,8 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
         if ((record.failure_reason == .session_close_failed) != (record.blocking_task_id != null) or
             record.blocking_task_id == 0) return error.Invalid;
         try validateRunInput(record.input, limits);
+        // Never kept: the turn it was for offers it again (`submissionKept`).
+        if (std.mem.eql(u8, record.input.kind, "retry")) return error.Invalid;
         for (task.input_submissions[0..index]) |previous| if (std.mem.eql(u8, previous.submission.operation_id, record.submission.operation_id)) return error.Invalid;
     }
     if (task.approval_revision == 0) return error.Invalid;
@@ -4491,7 +4513,7 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
                 found = true;
             };
             if (!found) return error.Invalid;
-        }
+        } else if (std.mem.eql(u8, run.input.kind, "retry")) return error.Invalid;
         if (run.execution_loss) |value| {
             const outcome = if (run.outcome) |name| parseEnum(task_state.RunOutcome, name) else null;
             const cause = if (run.cause) |name| parseEnum(task_state.RunCause, name) else null;
@@ -4913,6 +4935,13 @@ fn validRunTerminalState(phase: []const u8, outcome: ?[]const u8) bool {
 }
 
 fn validateRunInput(input: RunInputWire, limits: Limits) !void {
+    if (std.mem.eql(u8, input.kind, "retry")) {
+        if (input.text != null or input.skill_id != null or input.catalog_revision != null or
+            input.invocation_name != null or input.display_name != null or
+            input.argument_values != null or input.attachments != null or input.redacted)
+            return error.Invalid;
+        return;
+    }
     if (std.mem.eql(u8, input.kind, "text")) {
         if (input.skill_id != null or input.catalog_revision != null or
             input.invocation_name != null or input.display_name != null or
@@ -7757,6 +7786,42 @@ test "a continuation names an earlier Run of its own Task" {
     const written = try std.json.Stringify.valueAlloc(std.testing.allocator, names.value, .{});
     defer std.testing.allocator.free(written);
     try std.testing.expectEqualStrings("[\"Bash\",\"Write\"]", written);
+}
+
+test "a retry is kept as a Run with a source and nothing written, and never as a waiting message" {
+    const retry: RunInputWire = .{ .kind = "retry", .text = null, .skill_id = null, .catalog_revision = null, .invocation_name = null, .display_name = null, .argument_values = null, .redacted = false };
+    var runs = [_]RunWire{ reviewTestRun(), reviewTestRun() };
+    runs[1].id = 2;
+    runs[1].generation = 2;
+    runs[1].recovery_source_run_id = 1;
+    runs[1].input = retry;
+    var task = reviewTestTask();
+    task.next_run_generation = 2;
+    task.runs = &runs;
+    try validateTask(task, testLimits());
+    // Restored and saved again as it was.
+    var memory: RestoreTestMemory = .{ .allocator = std.testing.allocator };
+    const projection = memory.projection();
+    var restored = try restoreRun(projection, 1, runs[1]);
+    defer deinitRestoredRun(projection, &restored);
+    try std.testing.expect(restored.input == .retry);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualDeep(retry, (try projectRun(arena.allocator(), &restored)).input);
+    // Without a source nothing says what it retried; with any content it is
+    // not a retry.
+    runs[1].recovery_source_run_id = null;
+    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    runs[1].recovery_source_run_id = 1;
+    runs[1].input.text = "";
+    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    runs[1].input = retry;
+    runs[1].input.redacted = true;
+    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    runs[1].input = retry;
+    var submissions = [_]InputSubmissionWire{.{ .submission = .{ .operation_id = "retry-1", .received_at_unix_ms = null, .anchor_run_id = null, .after_output_count = 0 }, .input = retry, .state = "waiting" }};
+    task.input_submissions = &submissions;
+    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
 }
 
 test "a Run ended by the environment-fault breaker keeps the fault AgentCore named" {

@@ -2178,9 +2178,10 @@ pub const Runtime = struct {
     }
 
     pub const RecoveryReceipt = input_queue.RecoveryReceipt;
+    pub const RecoveryRequest = task_state.RecoveryRequest;
 
-    pub fn receiveRecovery(self: *Runtime, task_id: u64, operation_id: []const u8, source_run_id: u64, text: []const u8, facts: task_policy.RecoveryFacts, effects: OperationEffects) RunError!RecoveryReceipt {
-        return input_queue.receiveRecovery(self, task_id, operation_id, source_run_id, text, facts, effects);
+    pub fn receiveRecovery(self: *Runtime, task_id: u64, operation_id: []const u8, source_run_id: u64, request: RecoveryRequest, facts: task_policy.RecoveryFacts, effects: OperationEffects) RunError!RecoveryReceipt {
+        return input_queue.receiveRecovery(self, task_id, operation_id, source_run_id, request, facts, effects);
     }
 
     /// What a continue of `task_id` is decided on, read from the same
@@ -6396,6 +6397,7 @@ pub fn projectionAuthorityQuery(
 
 fn redactInputProjection(input: *task_state.RunInputRecord, credential: []const u8, effects: RedactionEffects) void {
     switch (input.*) {
+        .retry => {},
         .text => |*text| text.redacted = effects.redact(text.value, credential) or
             text.redacted,
         .multimodal => |*multimodal| {
@@ -7049,6 +7051,7 @@ pub fn deinitRunInput(
     input: *task_state.RunInputRecord,
 ) void {
     switch (input.*) {
+        .retry => {},
         .text => |text| releaseProjectedSlice(self, effects, text.value),
         .multimodal => |multimodal| {
             if (multimodal.text) |text| releaseProjectedSlice(self, effects, text);
@@ -7432,10 +7435,15 @@ const SearchSource = struct {
 fn searchSource(task: *const task_state.Task, run_slot: usize, part: usize) ?SearchSource {
     if (run_slot == 0) return if (part == 0) .{ .content = .{ .plain = task.durable.title }, .kind = .task } else null;
     const run = if (task.durable.runs[run_slot - 1]) |*value| value else return null;
-    if (part == 0) return .{ .content = switch (run.input) {
-        .text => |value| .{ .plain = value.value },
-        else => .{ .input = &run.input },
-    }, .kind = .instruction };
+    if (part == 0) return .{
+        .content = switch (run.input) {
+            // Nothing to match; the messages added to the Run still are.
+            .retry => .{ .plain = "" },
+            .text => |value| .{ .plain = value.value },
+            else => .{ .input = &run.input },
+        },
+        .kind = .instruction,
+    };
     var index: usize = 1;
     for (run.additional_inputs) |entry| if (entry) |input| {
         if (part == index) return .{ .content = .{ .plain = input.text }, .kind = .instruction };
@@ -8894,6 +8902,49 @@ fn reviewHistoryTestRun(id: u64, message: []const u8) task_state.RunRecord {
     return .{ .id = id, .generation = 1, .execution_generation = 1, .execution_protocol = .anthropic_messages, .execution_model = "m", .permission_profile = .approval_required, .permission_interaction = .interactive, .input = .{ .text = .{ .value = @constCast(message) } }, .commentary_ends = &.{}, .tools = &.{}, .terminal_diagnostic = &.{} };
 }
 
+test "permission review of a retry reads the request it retries, and never counts the retry as a message" {
+    var runs = [_]?task_state.RunRecord{ reviewHistoryTestRun(1, "Install package A"), reviewHistoryTestRun(2, ""), reviewHistoryTestRun(3, "") };
+    var additional = [_]?task_state.AdditionalInput{
+        .{ .id = 2, .after_output_count = 0, .operation_id_len = 0, .text = @constCast("only from the mirror"), .redacted = false, .state = .adopted, .sequence = 2 },
+        .{ .id = 1, .after_output_count = 0, .operation_id_len = 0, .text = @constCast("version 2"), .redacted = false, .state = .adopted, .sequence = 1 },
+    };
+    var current = [_]?task_state.AdditionalInput{.{ .id = 3, .after_output_count = 0, .operation_id_len = 0, .text = @constCast("and nothing else"), .redacted = false, .state = .adopted, .sequence = 1 }};
+    runs[0].?.additional_inputs = &additional;
+    for (runs[1..], 1..) |*run, source| {
+        run.*.?.input = .retry;
+        run.*.?.recovery_source_run_id = source;
+    }
+    runs[2].?.additional_inputs = &current;
+    var intent: [8 * 1024]u8 = undefined;
+    try std.testing.expectEqualStrings("Install package A" ++
+        "\n\n[Additional user instruction]\nversion 2" ++
+        "\n\n[Additional user instruction]\nonly from the mirror" ++
+        "\n\n[Additional user instruction]\nand nothing else", try currentReviewIntent(&runs, &runs[2].?, 1, &intent));
+    // One the earlier turn may or may not have taken in, and a turn that is
+    // gone, leave the request unknown: the reviewer is not asked.
+    additional[0].?.state = .unknown;
+    try std.testing.expectError(error.ReviewIntentUnavailable, currentReviewIntent(&runs, &runs[2].?, 0, &intent));
+    additional[0].?.state = .adopted;
+    runs[1].?.recovery_source_run_id = 9;
+    try std.testing.expectError(error.ReviewIntentUnavailable, currentReviewIntent(&runs, &runs[2].?, 0, &intent));
+    runs[1].?.recovery_source_run_id = 1;
+
+    var projection = InputTestProjection{ .allocator = std.testing.allocator };
+    var buffer: [permission_review.max_input_bytes]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var input: permission_review.Input = .{ .host = .{ .delegated = true, .constraints = "", .authorization = "" }, .user_intent = "", .request = .{ .tool_name = "Bash", .arguments_json = "{}", .working_directory = "" } };
+    try appendReviewHistory(&runs, 3, projection.effects().text, &.{}, &writer, &input);
+    try std.testing.expectEqualStrings("[{\"run_id\":\"1\",\"messages\":[\"Install package A\",\"version 2\",\"only from the mirror\"]}]", input.user_history_json);
+    try std.testing.expectEqual(@as(usize, 0), input.omitted_user_messages);
+    // As history of a later Run it has only what the user added to it.
+    var later = [_]?task_state.RunRecord{ runs[2], reviewHistoryTestRun(4, "Start installing") };
+    writer = std.Io.Writer.fixed(&buffer);
+    input.user_history_json = "";
+    try appendReviewHistory(&later, 4, projection.effects().text, &.{}, &writer, &input);
+    try std.testing.expectEqualStrings("[{\"run_id\":\"3\",\"messages\":[\"and nothing else\"]}]", input.user_history_json);
+    try std.testing.expectEqual(@as(usize, 0), input.omitted_user_messages);
+}
+
 test "permission review historical groups include only adopted inputs in adoption order" {
     var runs = [_]?task_state.RunRecord{ reviewHistoryTestRun(1, "Install package A"), reviewHistoryTestRun(2, "Use its selected source"), reviewHistoryTestRun(3, "Start installing") };
     const states = [_]task_state.AdditionalInputState{ .adopted, .pending, .unadopted, .unknown, .transferred, .adopted };
@@ -8931,7 +8982,7 @@ test "permission review historical groups include only adopted inputs in adoptio
     try std.testing.expectEqualStrings("", input.user_history_json);
     try std.testing.expectEqual(@as(usize, 4), input.omitted_user_messages);
     var mandatory: [4]u8 = undefined;
-    try std.testing.expectError(error.WriteFailed, currentReviewIntent(&runs[2].?, 0, &mandatory));
+    try std.testing.expectError(error.WriteFailed, currentReviewIntent(&runs, &runs[2].?, 0, &mandatory));
 }
 
 test "permission review intent includes only bounded explicit Skill and multimodal metadata" {
@@ -12619,6 +12670,41 @@ test "the names of tools that never reported last through every later save, acro
     try task_policy.writeRecoveryNote(&fifth, latest, &note);
     try std.testing.expect(std.mem.indexOf(u8, note.written(), "- The user's request: deploy it\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, note.written(), "- Tools that ran: Read \u{2014} completed; Bash \u{2014} result unknown; Write \u{2014} result unknown\n") != null);
+}
+
+test "what a retry may do next is the same after a restart" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var restore: ArenaRestore = .{ .arena = arena.allocator() };
+    var failure: task_state.RunModelError = .{ .source = .metask, .detail = try agent.ModelError.init(.{ .run_id = 1, .category = .stream_interrupted, .code = null, .type = null, .message = "cut", .http_status = null, .request_id = null, .retry = .retryable, .retry_after_ms = null, .attempts = 1, .truncated = false }) };
+    var task = testModelIntentTask();
+    var source = endedHistoryRun(1, "deploy it", .failed, .provider_failure, .handed);
+    source.coverage = .covered;
+    source.terminal_payload.model_error = &failure;
+    var retry = endedHistoryRun(2, "", .dependency_contract_failure, .dependency_contract_failure, .not_handed);
+    retry.input = .retry;
+    retry.recovery_source_run_id = 1;
+    // The failed turn alone; then a retry of it Core refused; then one that
+    // was lost with its process.
+    var runs = [_]?task_state.RunRecord{ source, null };
+    task.durable.runs = runs[0..1];
+    var first = try restore.restart(&task);
+    try std.testing.expectEqual(task_policy.RecoveryDecision.retry, task_policy.recoveryDecision(&first, &first.durable.runs[0].?, open_recovery));
+    runs[1] = retry;
+    task.durable.runs = &runs;
+    var second = try restore.restart(&task);
+    try std.testing.expectEqual(task_policy.RecoveryDecision{ .@"continue" = .plain }, task_policy.recoveryDecision(&second, &second.durable.runs[1].?, open_recovery));
+    runs[1] = endedHistoryRun(2, "", .interrupted, .session_close, .handed);
+    runs[1].?.input = .retry;
+    runs[1].?.recovery_source_run_id = 1;
+    var third = try restore.restart(&task);
+    const lost = &third.durable.runs[1].?;
+    try std.testing.expect(lost.input == .retry);
+    try std.testing.expectEqual(task_policy.RecoveryDecision{ .@"continue" = .note }, task_policy.recoveryDecision(&third, lost, open_recovery));
+    var storage: [2048]u8 = undefined;
+    var note: task_policy.RecoveryNoteBuffer = .{ .bytes = &storage };
+    try task_policy.writeRecoveryNote(&third, lost, &note);
+    try std.testing.expect(std.mem.indexOf(u8, note.written(), "- The user's request: deploy it\n") != null);
 }
 
 test {

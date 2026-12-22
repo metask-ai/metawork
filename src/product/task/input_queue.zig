@@ -71,7 +71,7 @@ pub fn receiveInputReplacingRetry(self: *Runtime, task_id: u64, operation_id: []
     const text = switch (input) {
         .text => |value| value,
         .multimodal => |value| value.text,
-        .skill => null,
+        .skill, .retry => null,
     };
     if (text) |value| {
         if (!std.unicode.utf8ValidateSlice(value)) return error.InvalidInput;
@@ -152,7 +152,7 @@ pub fn editablePosition(self: *const Runtime, task_id: u64, run_id: u64) EditErr
             // A turn a previous rewind already took out of the
             // Conversation is not there to be replaced a second time.
             .superseded => error.RunChanged,
-            .no_position => error.RewindUnavailable,
+            .no_position, .no_message => error.RewindUnavailable,
             .compacted => error.RewindCompacted,
         },
     };
@@ -1641,39 +1641,50 @@ pub const RecoveryReceipt = union(enum) {
     accepted: Submission,
 };
 
-/// The user asked to continue the ended turn of `source_run_id`, the Run
-/// whose card offered it. The decision is made again here, on the Task as
-/// it is now and on the facts Control read for it
-/// (`task_policy.recoveryDecision`). The turn continued is that Run's own,
-/// or, for a continuation Core never took in, the turn it stands for
-/// (`task_policy.recoveryTarget`). One turn is continued at most once at a
-/// time: a waiting continuation of it, or a Run continuing it that Core
-/// took in or still holds, answers a repeated command with its own
-/// submission. `text` is the message the user sees, in the interface's
-/// language; it is taken as an ordinary input, and a lost turn's account
-/// goes with it when its Run is prepared.
-pub fn receiveRecovery(self: *Runtime, task_id: u64, operation_id: []const u8, source_run_id: u64, text: []const u8, facts: task_policy.RecoveryFacts, effects: OperationEffects) RunError!RecoveryReceipt {
+/// The user asked to retry or continue the ended turn of `source_run_id`,
+/// the Run whose card offered it. The decision is made again here, on the
+/// Task as it is now and on the facts Control read for it
+/// (`task_policy.recoveryDecision`); one that no longer offers what the user
+/// pressed refuses the command, and the card shows what is offered now. The
+/// turn taken up is that Run's own, or, for a recovery Core never took in,
+/// the turn it stands for (`task_policy.recoveryTarget`). One turn is taken
+/// up at most once at a time, whichever way: a waiting recovery of it, or a
+/// Run recovering it that Core took in or still holds, answers a repeated
+/// command with its own submission and refuses the other one. A continue's
+/// message is taken as an ordinary input, and a lost turn's account goes
+/// with it when its Run is prepared.
+pub fn receiveRecovery(self: *Runtime, task_id: u64, operation_id: []const u8, source_run_id: u64, request: task_state.RecoveryRequest, facts: task_policy.RecoveryFacts, effects: OperationEffects) RunError!RecoveryReceipt {
     const task = find(self, task_id) orelse return error.UnknownTask;
     const named = task_state.findRunConst(task.durable.runs, source_run_id) orelse return error.RunRecoveryUnavailable;
     const target = task_policy.recoveryTarget(task, named) orelse return error.RunRecoveryUnavailable;
     for (task.input_submissions.items) |record| if (record.recovery) |recovery| {
-        if (recovery.source_run_id == target.id and record.state == .waiting) return .{ .existing = record.submission };
+        if (recovery.source_run_id != target.id or record.state != .waiting) continue;
+        if ((record.input == .retry) != (request == .retry)) return error.RunRecoveryUnavailable;
+        return .{ .existing = record.submission };
     };
     for (task.durable.runs) |entry| if (entry) |run| {
         if (run.recovery_source_run_id != target.id) continue;
         // One Core never took in stands for the turn again.
         if (task_state.terminalPayload(&run) != null and !task_policy.turnTakenIn(&run)) continue;
+        if ((run.input == .retry) != (request == .retry)) return error.RunRecoveryUnavailable;
         if (run.submission) |submission| return .{ .existing = submission };
     };
-    const kind = switch (task_policy.recoveryDecision(task, named, facts)) {
-        .@"continue" => |value| value,
-        .none, .blocked => return error.RunRecoveryUnavailable,
+    const offered = task_policy.recoveryDecision(task, named, facts);
+    const input: RunInput, const with_note = switch (request) {
+        .retry => switch (offered) {
+            .retry => .{ .retry, false },
+            .none, .@"continue", .blocked => return error.RunRecoveryUnavailable,
+        },
+        .@"continue" => |text| switch (offered) {
+            .@"continue" => |kind| .{ .{ .text = text }, kind == .note },
+            .none, .retry, .blocked => return error.RunRecoveryUnavailable,
+        },
     };
     const target_id = target.id;
-    const submission = try self.receiveInput(task_id, operation_id, .{ .text = text }, effects);
+    const submission = try self.receiveInput(task_id, operation_id, input, effects);
     const record = &task.input_submissions.items[task.input_submissions.items.len - 1];
     std.debug.assert(std.mem.eql(u8, record.submission.operationId(), submission.operationId()));
-    record.recovery = .{ .source_run_id = target_id, .kind = kind };
+    record.recovery = .{ .source_run_id = target_id, .with_note = with_note };
     // The offers change now; a reader holding them reads again.
     if (task_state.findRun(task.durable.runs, source_run_id)) |run| run.noteProjectionChange();
     if (task_state.findRun(task.durable.runs, target_id)) |run| run.noteProjectionChange();

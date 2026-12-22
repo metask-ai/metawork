@@ -136,6 +136,7 @@ fn maskSentCredential(context: ?*anyopaque, text: []u8, sent: []const u8) agent.
 /// attachment's name, else the Skill's name.
 fn source(input: *const task_state.RunInputRecord) ?[]const u8 {
     const value = switch (input.*) {
+        .retry => return null,
         .text => |text| text.value,
         .multimodal => |multimodal| multimodal.text orelse
             if (multimodal.attachments.len != 0)

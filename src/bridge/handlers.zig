@@ -604,17 +604,20 @@ pub fn parseTaskStop(payload: []const u8) !std.json.Parsed(TaskStop) {
     return parsePayloadWithLimit(TaskStop, payload, 1024);
 }
 
-/// Continue an ended turn (#701). `text` is the message the user sees, in
-/// the interface's language; `action` names what was offered.
-pub const TaskRecover = struct { operationId: WireText, taskId: WireText, sourceRunId: WireText, action: WireText, text: WireText };
+/// Retry or continue an ended turn (#701). `action` names what was offered.
+/// `text` is the message a continue shows, in the interface's language; a
+/// retry says nothing, so it is null.
+pub const TaskRecover = struct { operationId: WireText, taskId: WireText, sourceRunId: WireText, action: WireText, text: ?WireText };
 pub const max_recover_text_bytes = 1024;
 
 pub fn parseTaskRecover(payload: []const u8) !std.json.Parsed(TaskRecover) {
     var parsed = try parsePayloadWithLimit(TaskRecover, payload, 4 * 1024);
     errdefer parsed.deinit();
     try validateInputOperationId(parsed.value.operationId.value);
-    if (!std.mem.eql(u8, parsed.value.action.value, "continue")) return error.InvalidBridgePayload;
-    const text = parsed.value.text.value;
+    const action = parsed.value.action.value;
+    if (std.mem.eql(u8, action, "retry")) return if (parsed.value.text == null) parsed else error.InvalidBridgePayload;
+    if (!std.mem.eql(u8, action, "continue")) return error.InvalidBridgePayload;
+    const text = (parsed.value.text orelse return error.InvalidBridgePayload).value;
     if (text.len == 0 or text.len > max_recover_text_bytes or !std.unicode.utf8ValidateSlice(text) or
         std.mem.trim(u8, text, " \t\r\n").len == 0) return error.InvalidBridgePayload;
     return parsed;
@@ -1929,9 +1932,17 @@ test "a recovery names the turn, the action offered and the sentence the user se
     );
     defer recover.deinit();
     try std.testing.expectEqualStrings("7", recover.value.sourceRunId.value);
-    try std.testing.expectEqualStrings("继续", recover.value.text.value);
+    try std.testing.expectEqualStrings("继续", recover.value.text.?.value);
+    var retry = try parseTaskRecover(
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"retry","text":null}
+    );
+    defer retry.deinit();
+    try std.testing.expect(retry.value.text == null);
     const invalid = [_][]const u8{
         \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"retry","text":"Continue"},
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"retry"},
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"continue","text":null},
+        \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"rollback","text":null},
         \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"continue","text":""},
         \\{"operationId":"op-1","taskId":"3","sourceRunId":"7","action":"continue","text":"  "},
         \\{"operationId":"op 1","taskId":"3","sourceRunId":"7","action":"continue","text":"Continue"},

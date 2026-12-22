@@ -262,8 +262,11 @@ pub fn executeRun(context: *anyopaque) void {
         observeOutputs(run, .after, terminal.receipts.shown.items);
     }
     run.agent_handoff.store(.finishing, .release);
+    // Core had nothing to retry: the Conversation never held this Run, so
+    // no checkpoint can be taken that ends with it.
+    if (terminal.refused_before_admission) run.core_handoff.store(.not_handed, .release);
     _ = commitAgentTerminal(job.projector, run, &terminal);
-    const checkpoint_eligible = terminal.coreWasInvoked() and
+    const checkpoint_eligible = terminal.coreWasInvoked() and !terminal.refused_before_admission and
         terminal.session_disposition_at_completion == .reusable;
     terminal.deinit();
     agent_run.deinit();
@@ -635,7 +638,7 @@ fn commitAgentTerminal(projector: TextProjector, run: *state.RunRecord, result: 
         result.session_disposition_at_completion,
         diagnostic,
         truncated,
-        false,
+        result.refused_before_admission,
         if (result.model_error) |detail| projectModelError(projector, detail, &run.initialRedactionSecrets()) else null,
         observed.environment_fault,
         result.event_delivery_lost,

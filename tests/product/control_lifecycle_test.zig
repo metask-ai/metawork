@@ -486,6 +486,9 @@ const ReviewScenario = struct {
         /// Counts the Agent's event wakes, for a wait on what Product takes
         /// next. Wire Control's change notifier to it in the configuration.
         wakes: ?*ControlWakes = null,
+        /// The generation of the first checkpoint the fixture Core exports;
+        /// one that is restored needs a real one.
+        checkpoint_generation: u64 = 0,
     };
 
     /// `ready` overrides the snapshot the fixture waits for before returning.
@@ -515,6 +518,7 @@ const ReviewScenario = struct {
         fake_core.permission_tool_namespace = permission.tool_namespace;
         fake_core.permission_arguments_json = permission.arguments_json;
         fake_core.permission_hard_to_undo = permission.hard_to_undo;
+        fake_core.setCheckpointGeneration(permission.checkpoint_generation);
         fake_core.setNextPlan(plan);
         const runtime = try createTestComposition(.{
             .worker_count = 1,
@@ -11306,11 +11310,11 @@ test "a stopped turn is continued once, with an ordinary message, whatever repea
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"recovery\":{\"action\":\"continue\",\"blocker\":null}") != null);
 
     fake_core.releaseControlled();
-    const first = try scenario.control.recoverTaskRun(scenario.task_id, stopped, "continue-1", "Continue");
+    const first = try scenario.control.recoverTaskRun(scenario.task_id, stopped, "continue-1", .{ .@"continue" = "Continue" });
     try std.testing.expectEqual(.accepted, first.outcome);
     // A second click, a lost answer and a reconnection all send the
     // command again with a new identity: each is answered with the first.
-    const repeated = try scenario.control.recoverTaskRun(scenario.task_id, stopped, "continue-2", "Continue");
+    const repeated = try scenario.control.recoverTaskRun(scenario.task_id, stopped, "continue-2", .{ .@"continue" = "Continue" });
     try std.testing.expectEqual(.accepted, repeated.outcome);
     try std.testing.expectEqualStrings("continue-1", repeated.operation_id[0..repeated.operation_id_len]);
     try settleInputScenario(scenario);
@@ -11326,10 +11330,10 @@ test "a stopped turn is continued once, with an ordinary message, whatever repea
         runs += 1;
     };
     try std.testing.expectEqual(@as(usize, 2), runs);
-    const later = try scenario.control.recoverTaskRun(scenario.task_id, stopped, "continue-3", "Continue");
+    const later = try scenario.control.recoverTaskRun(scenario.task_id, stopped, "continue-3", .{ .@"continue" = "Continue" });
     try std.testing.expectEqualStrings("continue-1", later.operation_id[0..later.operation_id_len]);
     // A turn that is not the latest is offered nothing and refused.
-    const refused = try scenario.control.recoverTaskRun(scenario.task_id, continued.id, "continue-4", "Continue");
+    const refused = try scenario.control.recoverTaskRun(scenario.task_id, continued.id, "continue-4", .{ .@"continue" = "Continue" });
     try std.testing.expectEqual(.rejected, refused.outcome);
     try std.testing.expectEqual(task_state.SendInputReason.continue_unavailable, refused.reason.?);
 }
@@ -11346,7 +11350,7 @@ test "a turn the Conversation lost is continued with MetaWork's account of it" {
     } else return error.TestUnexpectedResult;
     const source = try settleRecoverySource(scenario, lost);
     try std.testing.expectEqual(task_state.ConversationCoverage.excluded, source.coverage);
-    const accepted = try scenario.control.recoverTaskRun(scenario.task_id, lost, "continue-lost", "Continue");
+    const accepted = try scenario.control.recoverTaskRun(scenario.task_id, lost, "continue-lost", .{ .@"continue" = "Continue" });
     try std.testing.expectEqual(.accepted, accepted.outcome);
     try settleInputScenario(scenario);
     const continued = recoveryRun(task, lost) orelse {
@@ -11364,6 +11368,296 @@ test "a turn the Conversation lost is continued with MetaWork's account of it" {
     try std.testing.expect(std.mem.startsWith(u8, block, "The previous turn ended before it finished, and the conversation history does not contain that turn. What MetaWork recorded about it:\n"));
     try std.testing.expect(std.mem.indexOf(u8, block, "- The user's request: Summarize the release notes\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, block, "Then continue the user's request."));
+}
+
+/// A Task whose one turn the model service failed, settled and covered. The
+/// fake Core reports every failure as a rejected credential; what is under
+/// test here is what Product does with one the same request may get past.
+fn failedAtModel(configuration: product_control.Configuration, max_runs: usize, input: []const u8) !*ReviewScenario {
+    const scenario = try ReviewScenario.initPermission(configuration, max_runs, .model_error, true, .manual, "\"activeOperation\":null", .{ .input = input, .checkpoint_generation = 1 });
+    errdefer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const run = try settleRecoverySource(scenario, task.durable.runs[0].?.id);
+    try std.testing.expectEqual(task_state.ConversationCoverage.covered, run.coverage);
+    overloaded(run);
+    return scenario;
+}
+
+fn overloaded(run: *task_state.RunRecord) void {
+    const failure = run.terminal_payload.model_error.?;
+    failure.detail.category = .overloaded;
+    failure.detail.retry = .retryable;
+    run.noteProjectionChange();
+}
+
+/// The next restore gives back the Conversation the Task's checkpoint holds.
+fn restoreAsCovered(task: *const task_state.Task) void {
+    const session = &task.durable.checkpoint.?.session;
+    fake_core.setRestoredLogicalId(session.logical_session_id);
+    fake_core.setRestoreHistory(session.last_run_id, session.last_compact_id);
+}
+
+const offered_retry = "\"recovery\":{\"action\":\"retry\",\"blocker\":null}";
+const offered_continue = "\"recovery\":{\"action\":\"continue\",\"blocker\":null}";
+
+test "a failed request is retried once and without a message, whatever repeats the command" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try failedAtModel(checkpoints.configuration(), 3, "Summarize the release notes");
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const failed = task.durable.runs[0].?.id;
+    const storage = try std.testing.allocator.alloc(u8, 512 * 1024);
+    defer std.testing.allocator.free(storage);
+    try std.testing.expect(std.mem.indexOf(u8, try scenario.control.writeAggregateFixture(storage), offered_retry) != null);
+    // A card that still showed Continue is refused, never turned into a
+    // retry, and nothing was accepted for it.
+    const other = try scenario.control.recoverTaskRun(scenario.task_id, failed, "continue-1", .{ .@"continue" = "Continue" });
+    try std.testing.expectEqual(.rejected, other.outcome);
+    try std.testing.expectEqual(task_state.SendInputReason.continue_unavailable, other.reason.?);
+    try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);
+
+    fake_core.setSessionPlan(.controlled);
+    fake_core.rearmControlled();
+    const first = try scenario.control.recoverTaskRun(scenario.task_id, failed, "retry-1", .retry);
+    try std.testing.expectEqual(.accepted, first.outcome);
+    // A second click, a lost answer and a reconnection are all answered with
+    // the first; a Continue of the same turn is not taken beside it.
+    for ([_]struct { operation: []const u8, request: product_control.RecoveryRequest, outcome: @TypeOf(first.outcome) }{
+        .{ .operation = "retry-1", .request = .retry, .outcome = .accepted },
+        .{ .operation = "retry-2", .request = .retry, .outcome = .accepted },
+        .{ .operation = "continue-2", .request = .{ .@"continue" = "Continue" }, .outcome = .rejected },
+    }) |repeat| {
+        const answer = try scenario.control.recoverTaskRun(scenario.task_id, failed, repeat.operation, repeat.request);
+        try std.testing.expectEqual(repeat.outcome, answer.outcome);
+        if (repeat.outcome == .accepted) try std.testing.expectEqualStrings("retry-1", answer.operation_id[0..answer.operation_id_len]);
+    }
+    try waitControlSnapshot(&scenario.control, "\"inputReady\":true");
+    const retried = recoveryRun(task, failed).?;
+    try std.testing.expect(retried.input == .retry);
+    // It takes a message the user adds like any other Run.
+    try std.testing.expectEqual(.accepted, (try scenario.control.sendInput("added", scenario.task_id, .{ .text = "and the contributors" })).outcome);
+    try insertQueued(&scenario.control, scenario.task_id, "added");
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    try std.testing.expectEqual(task_state.RunOutcome.completed, task_state.productTerminalFacts(retried).?.outcome);
+    try std.testing.expectEqual(@as(usize, 1), fake_core.continue_history_runs);
+    var runs: usize = 0;
+    for (task.durable.runs) |entry| if (entry != null) {
+        runs += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 2), runs);
+    const later = try scenario.control.recoverTaskRun(scenario.task_id, failed, "retry-3", .retry);
+    try std.testing.expectEqualStrings("retry-1", later.operation_id[0..later.operation_id_len]);
+
+    // The Renderer reads a Run that holds nothing the user wrote.
+    const page_json = try scenario.control.writeViewFixture(storage, .{ .task_id = scenario.task_id });
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, page_json, .{});
+    defer parsed.deinit();
+    const page = parsed.value.object.get("taskPage").?.object;
+    const shown = page.get("task").?.object.get("runs").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), shown.len);
+    const input = shown[1].object.get("input").?.object;
+    try std.testing.expectEqual(@as(usize, 1), input.count());
+    try std.testing.expectEqualStrings("retry", input.get("kind").?.string);
+    try std.testing.expect(!shown[1].object.get("editAdmitted").?.bool);
+    try std.testing.expectEqualStrings("", page.get("runManifest").?.array.items[1].object.get("excerpt").?.string);
+}
+
+test "editing the turn that failed takes its retry out of the Conversation with it" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try failedAtModel(checkpoints.configuration(), 3, "Summarize the release notes");
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const failed = task.durable.runs[0].?.id;
+    fake_core.setSessionPlan(.immediate);
+    try std.testing.expectEqual(.accepted, (try scenario.control.recoverTaskRun(scenario.task_id, failed, "retry-1", .retry)).outcome);
+    try settleInputScenario(scenario);
+    const retried = recoveryRun(task, failed).?;
+    try expectFakeConversation(0, 3);
+    try std.testing.expectError(error.RewindUnavailable, scenario.control.taskEditablePosition(scenario.task_id, retried.id));
+    const edited = try scenario.control.editTaskInput("edit-failed", scenario.task_id, failed, .{ .text = "Summarize only the fixes" });
+    try std.testing.expectEqual(.accepted, edited.outcome);
+    try settleInputScenario(scenario);
+    try expectFakeConversation(0, 2);
+    try std.testing.expect(task_policy.runSuperseded(task, task_state.findRunConst(task.durable.runs, failed).?));
+    try std.testing.expect(task_policy.runSuperseded(task, recoveryRun(task, failed).?));
+}
+
+test "a retry Core has nothing to send for ends there, and its turn is continued instead" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try failedAtModel(checkpoints.configuration(), 3, "Summarize the release notes");
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const failed = task.durable.runs[0].?.id;
+    fake_core.setSessionPlan(.immediate);
+    fake_core.refuse_next_run_before_admission = wire.STATUS_INVALID_STATE;
+    const exports = fake_core.checkpoint_exports;
+    try std.testing.expectEqual(.accepted, (try scenario.control.recoverTaskRun(scenario.task_id, failed, "retry-1", .retry)).outcome);
+    try settleInputScenario(scenario);
+    const refused = recoveryRun(task, failed).?;
+    const terminal = task_state.productTerminalFacts(refused).?;
+    try std.testing.expectEqual(task_state.RunOutcome.dependency_contract_failure, terminal.outcome);
+    try std.testing.expectEqual(@as(?task_state.RunCause, .dependency_contract_failure), terminal.cause);
+    try std.testing.expectEqual(task_state.CoreHandoff.not_handed, refused.core_handoff.load(.acquire));
+    try std.testing.expectEqual(task_state.ConversationCoverage.excluded, refused.coverage);
+    // The Session was not given up, and no checkpoint claims that Run.
+    try std.testing.expectEqual(@as(usize, 1), fake_core.session_created);
+    try std.testing.expectEqual(@as(usize, 0), fake_core.session_destroyed);
+    try std.testing.expectEqual(exports, fake_core.checkpoint_exports);
+    try expectFakeConversation(0, 2);
+    const storage = try std.testing.allocator.alloc(u8, 512 * 1024);
+    defer std.testing.allocator.free(storage);
+    const snapshot = try scenario.control.writeAggregateFixture(storage);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, offered_continue) != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, offered_retry) == null);
+    fake_core.setCheckpointGeneration(2);
+    const continued = try scenario.control.recoverTaskRun(scenario.task_id, refused.id, "continue-1", .{ .@"continue" = "Continue" });
+    try std.testing.expectEqual(.accepted, continued.outcome);
+    try settleInputScenario(scenario);
+    const last = &task.durable.runs[2].?;
+    try std.testing.expectEqual(@as(?u64, failed), last.recovery_source_run_id);
+    try std.testing.expectEqual(task_state.RunOutcome.completed, task_state.productTerminalFacts(last).?.outcome);
+    try std.testing.expectEqual(task_state.ConversationCoverage.covered, (try settleRecoverySource(scenario, last.id)).coverage);
+    try std.testing.expectEqual(@as(usize, 1), fake_core.session_created);
+}
+
+test "a retry the user stops continues with a message, and one that fails again is retried itself" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try failedAtModel(checkpoints.configuration(), 4, "Summarize the release notes");
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const storage = try std.testing.allocator.alloc(u8, 512 * 1024);
+    defer std.testing.allocator.free(storage);
+    fake_core.setSessionPlan(.model_error);
+    fake_core.setCheckpointGeneration(2);
+    try std.testing.expectEqual(.accepted, (try scenario.control.recoverTaskRun(scenario.task_id, task.durable.runs[0].?.id, "retry-1", .retry)).outcome);
+    try settleInputScenario(scenario);
+    const again = try settleRecoverySource(scenario, task.durable.runs[1].?.id);
+    overloaded(again);
+    fake_core.setSessionPlan(.controlled);
+    fake_core.rearmControlled();
+    try std.testing.expectEqual(.accepted, (try scenario.control.recoverTaskRun(scenario.task_id, again.id, "retry-2", .retry)).outcome);
+    try waitControlSnapshot(&scenario.control, "\"inputReady\":true");
+    const second = &task.durable.runs[2].?;
+    try std.testing.expectEqual(@as(?u64, again.id), second.recovery_source_run_id);
+    fake_core.setCheckpointGeneration(3);
+    try scenario.control.stopTask(scenario.task_id);
+    const stopped = try settleRecoverySource(scenario, second.id);
+    try std.testing.expectEqual(@as(?task_state.RunCause, .user_cancel), task_state.productTerminalFacts(stopped).?.cause);
+    const snapshot = try scenario.control.writeAggregateFixture(storage);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, offered_continue) != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, offered_retry) == null);
+}
+
+test "a retry goes to the model the Task has now, not the one that failed" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try failedAtModel(checkpoints.configuration(), 3, "Summarize the release notes");
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const failed = task.durable.runs[0].?.id;
+    installTwoModelCatalog(&scenario.control);
+    fake_core.setSessionPlan(.immediate);
+    _ = try scenario.control.selectTaskModel(scenario.task_id, taskModelSelectionInput(&scenario.control, task.durable.model_intent.?.revision, "fixture-model-2"));
+    try std.testing.expectEqual(.accepted, (try scenario.control.recoverTaskRun(scenario.task_id, failed, "retry-1", .retry)).outcome);
+    try settleInputScenario(scenario);
+    const retried = recoveryRun(task, failed).?;
+    try std.testing.expectEqual(task_state.RunOutcome.completed, task_state.productTerminalFacts(retried).?.outcome);
+    try std.testing.expectEqualStrings("fixture-model", task.durable.runs[0].?.execution_model);
+    try std.testing.expectEqualStrings("fixture-model-2", retried.execution_model);
+    try expectFakeSessionModel(0, "fixture-model-2");
+}
+
+test "a retry that fails before its Run begins leaves the failed turn to be retried, in a restored Session" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try failedAtModel(checkpoints.configuration(), 3, "Summarize the release notes");
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const failed = task.durable.runs[0].?.id;
+    // The failed turn's Session is gone, and restoring its checkpoint fails.
+    const route = task.runtime.routeId();
+    try std.testing.expect(scenario.control.task_runtime.abandonSessionsInRouteRange(route, route + 1, .unexpected));
+    var detached = beginControlWait(&scenario.control);
+    while (true) : (try detached.next()) {
+        try scenario.control.drainAgentEvents();
+        if (task.runtime.attachment == .detached and task.runtime.close_thread == null) break;
+    }
+    fake_core.forceNextCheckpointRestoreStatus(wire.STATUS_CORE_ERROR);
+    try std.testing.expectEqual(.accepted, (try scenario.control.recoverTaskRun(scenario.task_id, failed, "retry-1", .retry)).outcome);
+    try settleInputScenario(scenario);
+    const waiting = findSubmission(task, "retry-1").?;
+    try std.testing.expectEqual(.failed, waiting.state);
+    // Nothing the user wrote is kept to resend: the turn offers it again.
+    try std.testing.expect(waiting.retry_payload == null);
+    try std.testing.expect(recoveryRun(task, failed) == null);
+    const storage = try std.testing.allocator.alloc(u8, 512 * 1024);
+    defer std.testing.allocator.free(storage);
+    try std.testing.expect(std.mem.indexOf(u8, try scenario.control.writeAggregateFixture(storage), offered_retry) != null);
+    // Nor is the failed submission kept in history, where it would come
+    // back as a message with nothing in it.
+    try std.testing.expect(std.mem.indexOf(u8, checkpoints.history[0..checkpoints.persistence.len], "retry-1") == null);
+    // The next one restores the Conversation and retries in it.
+    restoreAsCovered(task);
+    fake_core.setNextPlan(.immediate);
+    try std.testing.expectEqual(.accepted, (try scenario.control.recoverTaskRun(scenario.task_id, failed, "retry-2", .retry)).outcome);
+    try settleInputScenario(scenario);
+    try std.testing.expectEqual(task_state.RunOutcome.completed, task_state.productTerminalFacts(recoveryRun(task, failed).?).?.outcome);
+    try std.testing.expectEqual(@as(usize, 1), fake_core.continue_history_runs);
+}
+
+test "a retry lost with its process is continued with the request it was sent for" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try failedAtModel(checkpoints.configuration(), 3, "Summarize the release notes");
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const failed = task.durable.runs[0].?.id;
+    fake_core.setSessionPlan(.terminal_poisoned);
+    try std.testing.expectEqual(.accepted, (try scenario.control.recoverTaskRun(scenario.task_id, failed, "retry-1", .retry)).outcome);
+    try settleInputScenario(scenario);
+    const lost = try settleRecoverySource(scenario, recoveryRun(task, failed).?.id);
+    try std.testing.expectEqual(task_state.ConversationCoverage.excluded, lost.coverage);
+    const refused = try scenario.control.recoverTaskRun(scenario.task_id, lost.id, "retry-2", .retry);
+    try std.testing.expectEqual(.rejected, refused.outcome);
+    fake_core.setNextPlan(.immediate);
+    restoreAsCovered(task);
+    try std.testing.expectEqual(.accepted, (try scenario.control.recoverTaskRun(scenario.task_id, lost.id, "continue-1", .{ .@"continue" = "Continue" })).outcome);
+    try settleInputScenario(scenario);
+    fake_core.lock();
+    defer fake_core.unlock();
+    const block = fake_core.recovery_block orelse return error.TestExpectedRecoveryBlock;
+    try std.testing.expect(std.mem.indexOf(u8, block, "- The user's request: Summarize the release notes\n") != null);
+}
+
+test "the reviewer of a retry's request reads what the user asked, not an empty message" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try failedAtModel(checkpoints.configuration(), 3, "Install the released package");
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    fake_core.setSessionPlan(.ui_wait);
+    try std.testing.expectEqual(.accepted, (try scenario.control.recoverTaskRun(scenario.task_id, task.durable.runs[0].?.id, "retry-1", .retry)).outcome);
+    try waitControlSnapshot(&scenario.control, "\"currentRunPhase\":\"waiting_ui\"");
+    var prepared = try scenario.prepare();
+    defer prepared.deinit();
+    try std.testing.expectEqualStrings("Install the released package", prepared.input.user_intent);
+    try std.testing.expectEqual(@as(usize, 0), prepared.input.omitted_user_messages);
+    try scenario.control.respondUi(scenario.task_id, task.runtime.active_run_id, task.runtime.pending_ui_request_id, .{ .permission = .deny_once });
 }
 
 test "Task deletion releases an idle Session without blocking the caller" {

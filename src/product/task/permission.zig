@@ -476,7 +476,7 @@ pub fn preparePermissionReview(
     var writer = std.Io.Writer.fixed(bytes);
     var intent_buffer: [8 * 1024]u8 = undefined;
     defer std.crypto.secureZero(u8, &intent_buffer);
-    const intent = try currentReviewIntent(run, pending.input_adopted_count, &intent_buffer);
+    const intent = try currentReviewIntent(task.durable.runs, run, pending.input_adopted_count, &intent_buffer);
     if (std.mem.trim(u8, intent, " \t\r\n").len == 0) return error.ReviewIntentUnavailable;
     const context = latestReviewContext(run);
     const constraints = if (agent.hostToolPermissionContext(request.tool.namespace, request.tool.name)) |effects| blk: {
@@ -799,11 +799,22 @@ pub fn latestReviewContext(run: *const task_state.RunRecord) []const u8 {
     return run.assistant.list.items[start..end];
 }
 
-pub fn currentReviewIntent(run: *const task_state.RunRecord, adopted_count: u32, buffer: []u8) ![]const u8 {
+/// What the user asked this Run for. A retry works on the request of the
+/// Run it retries, with what the user added to that one.
+pub fn currentReviewIntent(runs: []const ?task_state.RunRecord, run: *const task_state.RunRecord, adopted_count: u32, buffer: []u8) ![]const u8 {
     var root_buffer: [8 * 1024]u8 = undefined;
     defer std.crypto.secureZero(u8, &root_buffer);
+    const request = task_policy.requestTurns(runs, run) orelse return error.ReviewIntentUnavailable;
     var writer = std.Io.Writer.fixed(buffer);
-    try writer.writeAll(try reviewIntent(&run.input, &root_buffer));
+    try writer.writeAll(try reviewIntent(request.words(), &root_buffer));
+    const earlier = request.turns();
+    for (earlier[0 .. earlier.len - 1]) |turn| {
+        const adopted = task_policy.adoptedInputs(turn) catch return error.ReviewIntentUnavailable;
+        for (adopted.items()) |record| {
+            try writer.writeAll("\n\n[Additional user instruction]\n");
+            try writer.writeAll(record.text);
+        }
+    }
     for (1..@as(usize, adopted_count) + 1) |sequence| {
         var found = false;
         for (run.additional_inputs) |entry| if (entry) |record| {
@@ -819,7 +830,8 @@ pub fn currentReviewIntent(run: *const task_state.RunRecord, adopted_count: u32,
 }
 
 pub fn historicalReviewMessageCount(run: *const task_state.RunRecord) usize {
-    var count: usize = 1;
+    // A retry has no message of its own.
+    var count: usize = @intFromBool(run.input != .retry);
     for (run.additional_inputs) |entry| if (entry) |record| {
         if (record.state == .adopted) count += 1;
     };
@@ -841,10 +853,14 @@ pub fn writeReviewHistoryGroup(writer: *std.Io.Writer, run: *const task_state.Ru
     var root_buffer: [8 * 1024]u8 = undefined;
     defer std.crypto.secureZero(u8, &root_buffer);
     try writer.print("{{\"run_id\":\"{d}\",\"messages\":[", .{run.id});
-    try writeHistoricalReviewMessage(writer, text, try reviewIntent(&run.input, &root_buffer), secrets);
+    var separated = false;
+    if (run.input != .retry) {
+        try writeHistoricalReviewMessage(writer, text, try reviewIntent(&run.input, &root_buffer), secrets);
+        separated = true;
+    }
     const count = historicalReviewMessageCount(run);
     var previous: u32 = 0;
-    for (1..count) |_| {
+    for (@intFromBool(separated)..count) |_| {
         var next: ?*const task_state.AdditionalInput = null;
         for (run.additional_inputs) |*entry| if (entry.*) |*record| {
             if (record.state != .adopted) continue;
@@ -853,7 +869,8 @@ pub fn writeReviewHistoryGroup(writer: *std.Io.Writer, run: *const task_state.Ru
             if (next == null or sequence < next.?.sequence.?) next = record;
         };
         const record = next orelse return error.ReviewIntentUnavailable;
-        try writer.writeByte(',');
+        if (separated) try writer.writeByte(',');
+        separated = true;
         try writeHistoricalReviewMessage(writer, text, record.text, secrets);
         previous = record.sequence.?;
     }
@@ -883,6 +900,7 @@ pub fn appendReviewHistory(runs: []const ?task_state.RunRecord, current_id: u64,
     while (index > 0) {
         index -= 1;
         const run = if (runs[index]) |*value| value else continue;
+        if (historicalReviewMessageCount(run) == 0) continue;
         const selected = history_buffer.len - start;
         const separator: usize = if (selected > 0) 1 else 0;
         if (selected + separator + 2 >= capacity) break;
@@ -912,6 +930,7 @@ pub fn appendReviewHistory(runs: []const ?task_state.RunRecord, current_id: u64,
 pub fn reviewIntent(input: *const task_state.RunInputRecord, buffer: []u8) ![]const u8 {
     var writer = std.Io.Writer.fixed(buffer);
     switch (input.*) {
+        .retry => return error.ReviewIntentUnavailable,
         .text => |value| return value.value,
         .skill => |value| std.json.Stringify.value(.{
             .kind = "explicit_skill_selection",
@@ -1368,6 +1387,8 @@ pub const UserHosts = struct {
         for (task.durable.runs) |*entry| {
             const run = if (entry.*) |*value| value else continue;
             switch (run.input) {
+                // The Run it retries is read for itself.
+                .retry => {},
                 .text => |text| self.scan(text.value),
                 .multimodal => |multimodal| if (multimodal.text) |text| self.scan(text),
                 .skill => |skill| for (skill.argument_values) |value| self.scan(value),
