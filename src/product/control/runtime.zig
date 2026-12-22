@@ -19056,6 +19056,7 @@ test "Conversation context observation survives Runs and clears with attachment"
     const task = control.testTaskSlots()[0].?;
     const run = &task.durable.runs[0].?;
     const route = task.runtime.routeId();
+    task.conversation_observation.read(.{ .used_tokens = 60, .window_tokens = 128 });
 
     var warning = try testEnvelope(
         route,
@@ -19072,6 +19073,12 @@ test "Conversation context observation survives Runs and clears with attachment"
         run.id,
         task.conversation_observation.pressure.?.source_run_id,
     );
+    var context_storage: [96 * 1024]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        try control.writeAggregateFixture(&context_storage),
+        "\"context\":" ++ comptime std.mem.trim(u8, contract_fixture.conversation_context, "\r\n"),
+    ) != null);
 
     var compacting = try testEnvelope(
         route,
@@ -19104,19 +19111,33 @@ test "Conversation context observation survives Runs and clears with attachment"
         task_test_state.RunActivity.compacting_context,
         task_test_state.currentActivity(run).?,
     );
-    var context_storage: [96 * 1024]u8 = undefined;
     const context_snapshot = try control.writeAggregateFixture(&context_storage);
     try std.testing.expect(std.mem.indexOf(
         u8,
         context_snapshot,
-        "\"context\":{\"pressure\":null,\"lastAutoCompact\":{\"sourceRunId\":\"7\",\"dropped\":\"4\",\"kept\":\"8\",\"beforeTokens\":\"110\",\"afterTokens\":\"70\"}}",
+        "\"context\":{\"usage\":{\"usedTokens\":\"70\",\"windowTokens\":\"128\"},\"pressure\":null,\"lastAutoCompact\":{\"sourceRunId\":\"7\",\"dropped\":\"4\",\"kept\":\"8\",\"beforeTokens\":\"110\",\"afterTokens\":\"70\"}}",
     ) != null);
     var resumed = try testEnvelope(route, run.id, "{\"run_state\":{\"run_id\":7,\"transition_seq\":2,\"phase\":\"generating\",\"turn\":1,\"tool_calls\":0,\"in_flight_tools\":[]}}");
     defer resumed.deinit();
     try control.applyEvent(&resumed);
     try std.testing.expectEqual(task_test_state.RunActivity.waiting_model, task_test_state.currentActivity(run).?);
 
+    // Core never says pressure has passed. Its next reading does, once the
+    // Conversation is smaller than the size it warns from.
+    try control.applyEvent(&warning);
+    task.conversation_observation.read(.{ .used_tokens = 85, .window_tokens = 128 });
+    try std.testing.expect(task.conversation_observation.pressure != null);
+    task.conversation_observation.read(.{ .used_tokens = 30, .window_tokens = 128 });
+    try std.testing.expect(task.conversation_observation.pressure == null);
+    // A compaction Core could not measure leaves no size to show.
+    var unmeasured = try testEnvelope(route, run.id, "{\"auto_compact\":{\"dropped\":4,\"kept\":8,\"before_tokens\":0,\"after_tokens\":0}}");
+    defer unmeasured.deinit();
+    try control.applyEvent(&unmeasured);
+    try std.testing.expect(task.conversation_observation.usage == null);
+
+    task.conversation_observation.read(.{ .used_tokens = 30, .window_tokens = 128 });
     control.releaseTaskAttachmentNoFail(task, .cold_start);
+    try std.testing.expect(task.conversation_observation.usage == null);
     try std.testing.expect(task.conversation_observation.pressure == null);
     try std.testing.expect(task.conversation_observation.last_auto_compact == null);
 }

@@ -225,7 +225,7 @@ function render(stage: string) {
     archived: false,
     currentRunId: runs.at(-1)!.id,
     currentRunPhase: runs.at(-1)!.phase,
-    context: { pressure: null, lastAutoCompact: null },
+    context: { usage: null, pressure: null, lastAutoCompact: null },
     inputSubmissions: [],
     runs,
     compacts: [],

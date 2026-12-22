@@ -50,6 +50,10 @@ pub const ModelRef = struct {
             self.model_id.len != 0 and self.model_id.len <= Limits.model_id_bytes and
             std.unicode.utf8ValidateSlice(self.source_id) and std.unicode.utf8ValidateSlice(self.model_id);
     }
+
+    pub fn eql(self: ModelRef, other: ModelRef) bool {
+        return std.mem.eql(u8, self.source_id, other.source_id) and std.mem.eql(u8, self.model_id, other.model_id);
+    }
 };
 
 pub const Source = enum {

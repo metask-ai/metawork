@@ -1,0 +1,1 @@
+{"usage":{"usedTokens":"90","windowTokens":"128"},"pressure":{"sourceRunId":"7","currentTokens":"90","warningThreshold":"80","autoCompactThreshold":"100","blockingLimit":"120","severity":"warning"},"lastAutoCompact":null}

@@ -21,6 +21,22 @@ export function formatInteger(locale: string, value: bigint | number): string {
   );
 }
 
+/** A share of a whole. One under 1% keeps a decimal, so it never reads as none. */
+export function formatPercent(locale: string, share: number): string {
+  return new Intl.NumberFormat(locale, {
+    style: "percent",
+    maximumFractionDigits: share < 0.01 ? 1 : 0,
+  }).format(share);
+}
+
+/** Tokens the way model windows are named in every language, such as 200K. */
+export function formatTokens(tokens: string): string {
+  return new Intl.NumberFormat("en-US", {
+    notation: "compact",
+    maximumFractionDigits: 1,
+  }).format(BigInt(tokens));
+}
+
 export function formatDateTime(locale: Locale, date: Date): string {
   return new Intl.DateTimeFormat(locale === "pseudo" ? "en-US" : locale, {
     dateStyle: "medium",

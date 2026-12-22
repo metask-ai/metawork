@@ -787,7 +787,7 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
     else
         writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.writeAll(",\"context\":") catch return error.SnapshotTooLarge;
-    try writeConversationContext(writer, task.conversation_observation);
+    try writeConversationContext(writer, task_policy.contextUsage(task), task.conversation_observation);
     try writeConversationOutputs(writer, input.text, task, input.file_open);
     writer.writeAll(",\"runs\":[") catch return error.SnapshotTooLarge;
     var run_count: usize = 0;
@@ -2493,9 +2493,17 @@ fn writeRunActivity(
 
 fn writeConversationContext(
     writer: *std.Io.Writer,
+    usage: ?agent.ContextUsage,
     observation: task_state.ConversationObservation,
 ) Error!void {
-    writer.writeAll("{\"pressure\":") catch return error.SnapshotTooLarge;
+    writer.writeAll("{\"usage\":") catch return error.SnapshotTooLarge;
+    if (usage) |tokens| {
+        writer.print("{{\"usedTokens\":\"{d}\",\"windowTokens\":\"{d}\"}}", .{
+            tokens.used_tokens,
+            tokens.window_tokens,
+        }) catch return error.SnapshotTooLarge;
+    } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"pressure\":") catch return error.SnapshotTooLarge;
     if (observation.pressure) |pressure| {
         writer.print("{{\"sourceRunId\":\"{d}\",\"currentTokens\":\"{d}\",\"warningThreshold\":\"{d}\",\"autoCompactThreshold\":\"{d}\",\"blockingLimit\":\"{d}\",\"severity\":\"{s}\"}}", .{
             pressure.source_run_id,

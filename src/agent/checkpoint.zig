@@ -87,6 +87,15 @@ pub const DurableBudgetOutcome = enum {
     resource_limit,
 };
 
+/// What the Conversation takes up, as Core reads it while the Session is idle:
+/// the context the next request carries, estimated from the last usage a
+/// provider reported onward.
+pub const ContextUsage = struct {
+    used_tokens: u64,
+    /// The installed model's input window.
+    window_tokens: u64,
+};
+
 pub const Description = struct {
     allocator: std.mem.Allocator,
     session_id: []u8,
@@ -102,6 +111,7 @@ pub const Description = struct {
     model: []u8,
     message_count: u64,
     compact_boundary: u64,
+    context: ContextUsage,
     skill_catalog_revision: ?[]u8,
     mcp_selection_fingerprint: []u8,
     budget_hard_bytes: u64,
@@ -549,6 +559,10 @@ pub fn describe(
         .model = model,
         .message_count = value.conversation.message_count,
         .compact_boundary = value.conversation.compact_boundary,
+        .context = .{
+            .used_tokens = value.context.estimated_tokens,
+            .window_tokens = value.context.window_tokens,
+        },
         .skill_catalog_revision = skill_catalog_revision,
         .mcp_selection_fingerprint = mcp_selection_fingerprint,
         .budget_hard_bytes = value.budget.hard_bytes,

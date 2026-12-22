@@ -1794,6 +1794,62 @@ pub fn lastConversationCompactId(task: *const task_state.Task) u64 {
     return latest;
 }
 
+/// How much of its model's window the Conversation takes up, while that is
+/// the model the next message goes to. A model chosen since has a window of
+/// its own, which nothing has read yet.
+pub fn contextUsage(task: *const task_state.Task) ?agent.ContextUsage {
+    if (task.durable.archived or task.read_only_history != null) return null;
+    const reading = contextReading(task) orelse return null;
+    // Without a choice on record the next message goes to the live Session's
+    // own model; with no Session either, nothing says which it will be.
+    if (task.durable.model_intent) |*intent| {
+        if (!intent.modelRef().eql(reading.model)) return null;
+    } else if (task.runtime.executionConst() == null) return null;
+    return reading.tokens;
+}
+
+/// The size last measured of the Conversation the next message goes into: the
+/// live Session's, or without one that of the checkpoint a Session would be
+/// restored from.
+pub fn contextReading(task: *const task_state.Task) ?task_state.ContextReading {
+    const execution = task.runtime.executionConst() orelse return checkpointContextReading(task);
+    const usage = task.conversation_observation.usage orelse return null;
+    return .{ .model = execution.modelRef() orelse return null, .tokens = usage.tokens };
+}
+
+/// The size kept with the committed checkpoint. It says nothing of the Task
+/// once that checkpoint cannot be restored, nor while it still holds a turn
+/// an edited message replaced.
+pub fn checkpointContextReading(task: *const task_state.Task) ?task_state.ContextReading {
+    const record = if (task.durable.checkpoint) |*value| value else return null;
+    const context = if (record.context) |*value| value else return null;
+    if (task.durable.checkpoint_anchor != .available or !checkpointMatchesCurrentHistory(task, record.*)) return null;
+    for (task.durable.runs) |*entry| {
+        const run = &(entry.* orelse continue);
+        if ((run.superseded_by_run_id orelse continue) > record.session.last_run_id) return null;
+    }
+    return .{
+        .model = .{ .source_id = context.source_id, .model_id = record.session.model },
+        .tokens = .{ .used_tokens = context.used_tokens, .window_tokens = context.window_tokens },
+    };
+}
+
+/// Whether an ended Run gave Core a size to measure. Until the model answers,
+/// a Session just restored has only an estimate of its messages, which leaves
+/// out everything else a request carries.
+pub fn runMeasuredContext(run: *const task_state.RunRecord) bool {
+    const terminal = task_state.productTerminalFacts(run) orelse return false;
+    return terminal.outcome == .completed or !std.meta.eql(run.usage, .{});
+}
+
+/// Likewise a compaction: one that changed nothing measured nothing.
+pub fn compactMeasuredContext(compact: *const task_state.CompactRecord) bool {
+    return switch (task_state.compactProjectionFacts(compact).phase) {
+        .compacted, .degraded => true,
+        else => false,
+    };
+}
+
 pub fn continuationAvailable(capability: task_state.ContinuationCapability) bool {
     return switch (capability) {
         .available => true,
