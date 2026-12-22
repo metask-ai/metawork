@@ -16,7 +16,7 @@ import {
 type HostInvoke = (command: string, payload: NativeSdkJson) => Promise<unknown>;
 
 /**
- * The requests of the Host's `metawork.models` namespace (D13): what each
+ * The requests of the Host's `metawork.models` namespace: what each
  * one sends and how its reply is decoded, named after its command; those of
  * the `customProviders`, `builtinProviders` and `customModels` namespaces
  * within it keep the namespace in their name. The client exposes them as

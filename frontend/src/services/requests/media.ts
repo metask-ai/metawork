@@ -8,7 +8,7 @@ import type {
 import type { FilePreviewLoader } from "../file-preview.ts";
 
 /**
- * The requests of the Host's `metawork.media` namespace (D13): the viewer
+ * The requests of the Host's `metawork.media` namespace: the viewer
  * tier of an image a draft holds or a message was sent with, and the
  * thumbnail tier of those and of any Workspace image. They go through the client's preview resources, which hold
  * this connection's preparation slots, image pool and security epoch. The

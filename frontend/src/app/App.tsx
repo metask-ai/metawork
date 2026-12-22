@@ -216,7 +216,7 @@ function AppContent() {
     import("../contracts/contracts.ts").MediaTarget
   > | null>(null);
   const attachmentViewerOpener = useRef<HTMLButtonElement | null>(null);
-  // A Task's operations hold `task:<id>` (plan §6, D4), one at a time
+  // A Task's operations hold `task:<id>`, one at a time
   // whichever feature starts them: the Task list's rename, archive and
   // delete, the Task's model choice (the Composer's) and its compaction (the
   // Run's). Each holds it through the committed view it waits for.
@@ -843,7 +843,7 @@ function AppContent() {
     appState.draftOpen,
   ]);
   // Shows an inbox handoff's draft in the workbench: the Composer takes it,
-  // and the inbox's Task closes, in one render (plan §10.19.4).
+  // and the inbox's Task closes, in one render.
   function showHandoffDraft(draft: HandoffDraft) {
     navigation.forgetPendingTask();
     composerState.handoff.show(draft);

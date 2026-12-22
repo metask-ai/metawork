@@ -502,7 +502,7 @@ test("a new security epoch keeps a change in flight, and its acceptance still co
   assert.equal(feedbackStore.get().entries["permission:3"], undefined);
 });
 
-// The approval step of snapshot acceptance (plan §7): it observes the
+// The approval step of snapshot acceptance: it observes the
 // request as the snapshot is accepted, before the commit that shows that
 // snapshot, and after the account's step.
 
@@ -899,7 +899,7 @@ test("a failed answer says so and can be given again", async (ctx) => {
   assert.equal(responseStatus(), "awaiting_snapshot");
 });
 
-// The answer and the connection's generation (D9): the Host's state is
+// The answer and the connection's generation: the Host's state is
 // what counts. A new generation starts with no answer of an older one, so
 // a request the Host still shows can be answered again, and an older
 // answer's late result changes nothing.

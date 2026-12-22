@@ -52,7 +52,7 @@ function modelInputBlockerMessageId(
 }
 
 /**
- * The Composer as the workbench shows it (plan §10.19): the notices over
+ * The Composer as the workbench shows it: the notices over
  * it, the Task's context and the Composer itself, over `useComposer`. What
  * other features give it comes from the App: the approval mode menu, the
  * model setup notice and menu actions, the Skill catalog's read failure,

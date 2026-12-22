@@ -5,11 +5,9 @@
 // real tree and the synthetic violation samples in
 // scripts/frontend-boundaries.test.mjs go through the same function.
 //
-// Layer names are the directory names. The approved plan
-// (docs/plans/frontend-architecture.md §9) gave the contracts their own
-// directory, contracts/, renamed the rest of the old bridge/ to services/,
-// and renamed app-state/ to stores/. A rename that forgets this table fails
-// R1 on every file it moved, instead of the rules going quiet.
+// Layer names are the directory names, whose owners
+// docs/project-structure.md §2 defines. A rename that forgets this table
+// fails R1 on every file it moved, instead of the rules going quiet.
 // services/react/ is a layer of its own: the only part of services/ that may
 // use React. stores/react/ is the same for stores/: the React binding of the
 // stores, so that stores/ itself stays React-free (R6).
@@ -47,7 +45,7 @@ export const registeredServiceEntries = {
   "command-timeout.ts":
     "the error a Host command raises when the client stops waiting for it, which features tell apart without the client",
   "requests/":
-    "the typed requests of one Host namespace each, split out of client.ts (D13)",
+    "the typed requests of one Host namespace each, split out of client.ts",
   "react/":
     "the React binding of that channel: HostProvider, which holds the client and its connection, and the session hooks (a layer row of its own)",
   "connection.ts":
@@ -158,7 +156,7 @@ export const nativeSdkImportExceptions = ["native-sdk.d.ts"];
  * services/react/runtime.ts holds what useHostCommand and useHostRead need
  * beyond the session (the generation now, the pending registry, the port):
  * nothing outside services/react takes it, types included, so those are
- * reached only through the hooks that pair them (plan §5.2).
+ * reached only through the hooks that pair them.
  */
 const hostClientModule = "services/client.ts";
 const hostBindingModule = "services/react/host.tsx";

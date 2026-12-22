@@ -180,7 +180,7 @@ export type AccountCommands = {
  * the log.
  *
  * In flight, an operation holds the shared key `account`, and a
- * cancellation `account.cancel` (plan §6), which other features observe
+ * cancellation `account.cancel`, which other features observe
  * with useHostCommandPending. One of each at a time. Both belong to the
  * security epoch they began in as well as their generation: a new one of
  * either ends them, and the result of one that ended so is not shown.
@@ -276,7 +276,7 @@ export function useAccountCommands(feedback: AccountFeedback): AccountCommands {
     [announce],
   );
 
-  // The account's step of snapshot acceptance (plan §7), as a listener of
+  // The account's step of snapshot acceptance, as a listener of
   // the snapshot store, so it runs where the acceptance hub ran it: right
   // after the snapshot is accepted, synchronously inside the acceptance,
   // before the hub's later steps and before any render, so what it says

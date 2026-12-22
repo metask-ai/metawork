@@ -11,8 +11,8 @@ import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 
 // The Task list's commands as the whole App runs them (features/tasks):
 // rename, archive and restore, delete, a Task's pin, and the recovery of
-// the Task history store, with what each holds under `task:<id>` (plan §6,
-// D4). The AppConnection never talks to a Host: the test raises its
+// the Task history store, with what each holds under `task:<id>`.
+// The AppConnection never talks to a Host: the test raises its
 // callbacks, so a snapshot, a new generation and each wait for a committed
 // view happen where the test says. The `metawork.tasks` commands are
 // answered at the client's native bridge, by command name, the same however
@@ -1228,7 +1228,7 @@ test("a stop left unanswered by an older generation does not hold the Task's sto
   await waitFor(() => assert.equal(app.named(command.stop).length, 2));
 });
 
-// Generation semantics (D9): a Task list command's answer that arrives in a
+// Generation semantics: a Task list command's answer that arrives in a
 // newer generation ends the command there and reads no committed view;
 // main read one in the new generation. What the answer would show is gone
 // already, on main too: the new generation closed the dialogs, and reset

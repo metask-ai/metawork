@@ -79,7 +79,7 @@ function notificationTaskMissing() {
 
 /**
  * What navigation needs of the App's other parts. Several features own the
- * state that moving through the window settles (plan §7): the handoff, the
+ * state that moving through the window settles: the handoff, the
  * new task's draft and its submission, the model setup, what search shows.
  * Until they leave the App, the App hands their parts in here.
  */
@@ -117,7 +117,7 @@ export type NavigationInput = {
 };
 
 /**
- * Navigation, the app layer's coordination across features (plan §7): where
+ * Navigation, the app layer's coordination across features: where
  * the person is, in stores/navigation.ts, and every way they move. Opening a
  * Task, a draft, a page, Settings or search; where focus returns when
  * Settings or search closes; the keyboard shortcuts; a Task a system

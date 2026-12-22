@@ -78,7 +78,7 @@ export type HostSession = {
 /**
  * The connection events the app layer's snapshot acceptance hub handles, in
  * the order AppConnection raises them. The hub runs them before rendering:
- * its steps depend on that order (plan §7).
+ * its steps depend on that order.
  */
 export type HostConnectionEvents = Required<
   Pick<
@@ -96,8 +96,8 @@ export type HostConnection = {
   retryTask(taskId: string): void;
   /**
    * The generation now, for the App's continuations that compare it after
-   * an await until their features move to useHostCommand (plan §5.1,
-   * kind 2). Read only.
+   * an await until their features move to useHostCommand.
+   * Read only.
    */
   generation: { readonly current: string };
 };

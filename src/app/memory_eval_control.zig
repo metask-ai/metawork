@@ -1,7 +1,7 @@
-//! The memory evaluation's hold on Product Control (docs/plans/memory-v1.md
-//! §10.2). The evaluation (tests/memory_eval.zig) runs on a worker thread
-//! and asks through `driver()`; the thread that owns Product Control calls
-//! `serve` on each pass and answers. In a Task it reads only what the
+//! The memory evaluation's hold on Product Control. The evaluation
+//! (tests/memory_eval.zig) runs on a worker thread and asks through
+//! `driver()`; the thread that owns Product Control calls `serve` on each
+//! pass and answers. In a Task it reads only what the
 //! Renderer reads -- the Task snapshot and a Run's Tool pages -- and acts
 //! only as a person could: create and delete Tasks, send a message, refuse
 //! an approval, Stop a Run and switch memory. To judge a scenario and clear

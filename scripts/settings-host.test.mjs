@@ -416,7 +416,7 @@ test("an automatic workspace root command is not sent while the session is unava
   assert.equal(host.refreshes.length, 0);
 });
 
-// D9: the row's command, its failure and an answer it waits for belong to
+// The row's command, its failure and an answer it waits for belong to
 // the connection generation it was asked in.
 
 async function newGeneration(app) {

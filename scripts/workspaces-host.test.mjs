@@ -303,7 +303,7 @@ async function openProjectMenuItem(user, name) {
   await user.click(await screen.findByRole("menuitem", { name, exact: true }));
 }
 
-// workspace.choose (plan §6, D4): a directory choice and Add project hold
+// workspace.choose: a directory choice and Add project hold
 // it, and while either is in flight the new task's draft can be neither
 // sent nor moved to another directory or model.
 
@@ -742,7 +742,7 @@ test("a removal whose view cannot be read fails in its confirmation", async (ctx
   assert.equal(remove.disabled, false);
 });
 
-// D9 (plan §5.2): what an older generation held ends with it, and an answer
+// What an older generation held ends with it, and an answer
 // it brings back is not shown, applied or followed by a read of the view.
 
 test("a new generation ends a directory choice's hold; its answer is neither applied nor followed by a view", async (ctx) => {

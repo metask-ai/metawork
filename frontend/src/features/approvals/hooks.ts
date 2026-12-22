@@ -31,7 +31,7 @@ import {
 } from "./response-state.ts";
 import { useUiResponseStates } from "./useUiResponseStates.ts";
 
-/** The approval requests the feature sends (plan §4.2, a narrow port). */
+/** The approval requests the feature sends (a narrow port). */
 type ApprovalHost = {
   tasks: Pick<TaskRequests, "setApprovalMode" | "respondUi">;
 };
@@ -59,7 +59,7 @@ export type GenerationNow = { readonly current: string };
 
 export type Approvals = {
   /**
-   * Whether an approval change holds the Task's other mutations (plan §6):
+   * Whether an approval change holds the Task's other mutations:
    * the Host shows one under way, or this Renderer's own request for it has
    * not ended. The other features read approvals through this alone.
    */
@@ -75,7 +75,7 @@ export type Approvals = {
   /** Answers the Task's pending request. */
   respond(task: TaskView | null, payload: UiResponsePayload): Promise<void>;
   /**
-   * The snapshot acceptance hub's step for a new generation (plan §7): the
+   * The snapshot acceptance hub's step for a new generation: the
    * generation starts with no request of an older one.
    */
   startGeneration(generation: string): void;
@@ -153,7 +153,7 @@ export function useApprovals(
     [],
   );
 
-  // The approvals' steps of snapshot acceptance (plan §7), as a listener of
+  // The approvals' steps of snapshot acceptance, as a listener of
   // the snapshot store, so they run where the acceptance hub ran them:
   // - synchronously inside the acceptance, before any render, so what they
   //   change renders in the batch of the snapshot that caused it, and a

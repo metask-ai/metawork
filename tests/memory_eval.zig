@@ -1,5 +1,4 @@
-//! Opt-in live-model evaluation of memory (docs/plans/memory-v1.md §10.2;
-//! the scenarios are §10.3's S1, S2, S3, S5, S7, S9 and S10).
+//! Opt-in live-model evaluation of memory.
 //!
 //! Each scenario is a writing Task and the Tasks that follow it, each a new
 //! Task and so a new Session, with the memory configuration the application

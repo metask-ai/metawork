@@ -34,7 +34,7 @@ type AttachmentChannel = {
 };
 
 /**
- * The requests of the Host's `metawork.attachments` namespace (D13): adding
+ * The requests of the Host's `metawork.attachments` namespace: adding
  * files to a draft batch by batch, and releasing an attachment a draft no
  * longer holds. The client exposes them as `client.attachments`.
  */

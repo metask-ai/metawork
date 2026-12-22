@@ -106,7 +106,7 @@ export type ModelConfiguration = {
  * The model configuration commands: user-added providers and models, the
  * catalog refresh, the reset of the stored configuration. One at a time,
  * under the shared key `models.configuration`, which the Settings page, the
- * model setup and the composer observe (plan §6); useHostCommand owns their
+ * model setup and the composer observe; useHostCommand owns their
  * generation checks. Each command, accepted or not, failed or not, awaits
  * the committed view in its generation before it answers.
  */

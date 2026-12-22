@@ -48,7 +48,7 @@ export const navigationStore: {
  * What a feature may ask of navigation. The app layer implements it in
  * app/navigation.ts and provides it through stores/react/navigation.ts:
  * opening a Task or a draft also settles the handoff, the drafts and the
- * focus, which several features own (plan §7). Features take it from
+ * focus, which several features own. Features take it from
  * `useNavigationActions()` instead of receiving callbacks as props.
  */
 export type NavigationActions = {

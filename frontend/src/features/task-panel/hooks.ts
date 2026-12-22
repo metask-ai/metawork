@@ -34,7 +34,7 @@ import { useTaskPanelViewStates } from "./useTaskPanelViewStates.ts";
 import { useWorkspaceFileTree } from "./WorkspaceFileTree.tsx";
 
 /**
- * The Host requests the Task panel sends (D13): `metawork.files` and
+ * The Host requests the Task panel sends: `metawork.files` and
  * `metawork.outputs`; none is in `metawork.tasks`.
  */
 type TaskPanelHost = {
@@ -111,7 +111,7 @@ export type TaskPanelInput = {
  * each from the Task's content. The App holds the one instance; the panel's
  * content renders from it in TaskSidePanel.
  *
- * Each read keeps its own latest-request counter (plan §5.1, class 4): a
+ * Each read keeps its own latest-request counter: a
  * file preview per tab, a change's diff per review session, a directory
  * per tree scope. A new generation closes them all, as a security
  * invalidation closes the previews and the review.

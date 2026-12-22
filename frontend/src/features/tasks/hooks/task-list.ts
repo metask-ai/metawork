@@ -37,7 +37,7 @@ import { snapshotStore } from "../../../stores/snapshot.ts";
 import type { ArchiveNoticeValue } from "../ArchiveNotice.tsx";
 import type { TaskMenuAction } from "../TaskList.tsx";
 
-/** The Host requests the Task list sends (D13): `metawork.tasks`. */
+/** The Host requests the Task list sends: `metawork.tasks`. */
 type TaskListHost = {
   tasks: Pick<
     TaskRequests,
@@ -147,7 +147,7 @@ export type TaskList = {
     errors: Record<string, string>;
   };
   /**
-   * The snapshot acceptance hub's step for a new generation (plan §7): the
+   * The snapshot acceptance hub's step for a new generation: the
    * dialogs, the notice and the errors of an older one go.
    */
   startGeneration(): void;
@@ -162,7 +162,7 @@ export type TaskList = {
  * list, the notice's undo and Settings, and each outlives the view that
  * started it.
  *
- * Rename, archive and delete hold their Task's `task:<id>` (plan §6, D4)
+ * Rename, archive and delete hold their Task's `task:<id>`
  * through the committed view each waits for, one at a time with the other
  * operations on that Task, whichever feature starts them. An answer that
  * arrives in a newer generation ends a command there: it reads no view and

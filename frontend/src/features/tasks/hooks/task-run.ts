@@ -35,7 +35,7 @@ import {
 import { createTaskReadingMemory } from "../TaskContent.tsx";
 
 /**
- * The Host requests the Run sends (D13): its commands in `metawork.tasks`,
+ * The Host requests the Run sends: its commands in `metawork.tasks`,
  * the previews and descriptions of its files in `metawork.files`, the
  * thumbnails of the images a message was sent with in `metawork.media`, and
  * the receipt read of a resend whose answer was lost.
@@ -103,7 +103,7 @@ export type TaskRunInput = {
 };
 
 /**
- * The Run of the Task shown (plan §10.19): its history pages and reading
+ * The Run of the Task shown: its history pages and reading
  * positions, the reads of its process and files, and its commands — the
  * compaction, the resend or discard of a failed message, the edit of a sent
  * one and the retry of a Session close. The App holds the one instance; the
@@ -120,10 +120,10 @@ export function useTaskRun(input: TaskRunInput) {
     unavailable: bridgeUnavailable,
     refresh: refreshSnapshot,
   } = useHostSession();
-  // A Task's operations hold `task:<id>` (plan §6, D4), one at a time
+  // A Task's operations hold `task:<id>`, one at a time
   // whichever feature starts them; the compaction is the Run's. Each Host
   // request goes through `request`: an answer of an older generation ends
-  // there (D9), reading no view and showing nothing, while the key is held
+  // there, reading no view and showing nothing, while the key is held
   // through the view the command waits for, as before.
   const taskOperation = useHostCommand({ exclusive: true });
   const request = useHostCommand();

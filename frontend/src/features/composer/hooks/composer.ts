@@ -88,7 +88,7 @@ export type SkillStartResult =
   "opened" | "skill_unavailable" | "draft_too_large" | "connection_unavailable";
 
 /**
- * The Host requests the Composer sends itself (D13): the shown Task's model
+ * The Host requests the Composer sends itself: the shown Task's model
  * choice, the refresh of its Skill catalog, the reads of the Task's earlier
  * messages for the input history, and the check of a referenced file before
  * it is sent. The submission and the handoff send their own.
@@ -181,7 +181,7 @@ export type ComposerInput = {
 };
 
 /**
- * The Composer (plan §10.19): what the next message is, which model and
+ * The Composer: what the next message is, which model and
  * approval mode it goes with, the files it holds, whether it can be sent,
  * and the commands it runs itself — the shown Task's model choice, its
  * directory, its Skill catalog refresh, the input history and a Run's input
@@ -244,7 +244,7 @@ export function useComposer(input: ComposerInput) {
     () => orderedProjects(snapshot.workspaces),
     [snapshot.workspaces],
   );
-  // The shown Task's model choice holds `task:<id>` (plan §6, D4), one at
+  // The shown Task's model choice holds `task:<id>`, one at
   // a time whichever feature starts the Task's operations.
   const taskOperation = useHostCommand({ exclusive: true });
   const [newTaskApprovalOverride, setNewTaskApprovalOverride] =
@@ -457,8 +457,8 @@ export function useComposer(input: ComposerInput) {
       (option) => option.selectionId === selectionId,
     );
     if (!task || !option || bridgeUnavailable) return;
-    // Held under the Task's key; what the choice does after its answer is
-    // as main had it, a late answer included (plan §10.21).
+    // Held under the Task's key. The choice reads the view and settles its
+    // feedback itself, for an answer of an older generation too.
     await taskOperation.run(() => sendTaskModelChoice(task, option), {
       key: `task:${task.id}`,
     });

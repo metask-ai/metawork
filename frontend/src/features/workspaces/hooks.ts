@@ -22,7 +22,7 @@ import type {
   AutomaticWorkspaceRootMutationOutcome,
 } from "./AutomaticWorkspaceRootSetting.tsx";
 
-/** The Host requests this feature sends (D13): `metawork.workspaces`. */
+/** The Host requests this feature sends: `metawork.workspaces`. */
 type WorkspaceHost = Pick<BridgeClient, "workspaces">;
 
 function errorText(error: unknown) {
@@ -53,8 +53,8 @@ export type WorkspaceChoices = {
 
 /**
  * The commands that ask the person for a directory: a choice for a new
- * task's draft, and Add project. Each holds `workspace.choose` (plan §6,
- * D4) from its Host command to the end of the committed view it waits
+ * task's draft, and Add project. Each holds `workspace.choose`
+ * from its Host command to the end of the committed view it waits
  * for, one at a time; other features observe the key. A new generation
  * ends what an older one held, and an answer it brings back is dropped.
  */
