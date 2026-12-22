@@ -10,6 +10,9 @@ const control_api = f.product_control;
 const task_api = f.product_task;
 const state = task_api.testing.state_module;
 const options = @import("edit_after_restore_options");
+const history_fixture = @import("history_schema_fixture");
+const history_schema = history_fixture.schema;
+const sqlite = @import("metawork_storage_sqlite");
 
 const allocator = std.testing.allocator;
 const io = std.testing.io;
@@ -55,6 +58,15 @@ const Provider = struct {
     fn reportUsage(self: *Provider, tokens: u32) !void {
         var buffer: [32]u8 = undefined;
         var report = try self.ask(try std.fmt.bufPrint(&buffer, "usage {d}\n", .{tokens}));
+        report.deinit();
+    }
+
+    /// The next turn makes `count` tool calls before it answers, and the
+    /// reply with call `at` reports usage that makes Core compact by itself
+    /// before the request after it.
+    fn compactDuringNextTurn(self: *Provider, count: usize, at: usize) !void {
+        var buffer: [64]u8 = undefined;
+        var report = try self.ask(try std.fmt.bufPrint(&buffer, "steps {d} {d} {d}\n", .{ count, at, auto_compact_usage }));
         report.deinit();
     }
 
@@ -346,6 +358,59 @@ const Rig = struct {
         try self.host.open(self);
     }
 
+    /// Closes the app, has the history written the way the last build before
+    /// migration 32 wrote it, and opens it with this one. Positions recorded
+    /// after a restore were Core's own there, and an edit still `waiting`
+    /// names the position it was accepted with.
+    fn upgrade(self: *Rig, waiting: ?struct { run_id: u64, text: []const u8 }) !void {
+        const numbering: struct { offset: u64, count: u64 } = if (self.task().runtime.attached()) |attachment|
+            .{ .offset = attachment.binding.numbering.offset, .count = attachment.binding.numbering.message_count }
+        else
+            .{ .offset = 0, .count = 0 };
+        self.host.close();
+        {
+            var arena: std.heap.ArenaAllocator = .init(allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const limits = control_api.persistenceLimits(.{}, 16);
+            const store = try std.fs.path.join(a, &.{ self.root, "store" });
+            var file = try task_api.history.FileStore.init(io, store);
+            defer file.deinit();
+            var saved = try task_api.history.decodeRecovering(allocator, (try file.loadAlloc(a)).?, limits);
+            defer saved.deinit();
+            const old = &saved.value.tasks[0];
+            for (old.runs) |*run| if (run.conversation_position) |*position| {
+                if (position.* > numbering.count) position.* -= numbering.offset;
+            };
+            if (waiting) |old_edit| {
+                const position = for (old.runs) |run| {
+                    if (run.id == old_edit.run_id) break run.conversation_position.?;
+                } else unreachable;
+                var input = old.runs[0].input;
+                input.text = old_edit.text;
+                old.input_submissions = try a.dupe(task_api.history.InputSubmissionWire, &.{.{
+                    .submission = .{ .operation_id = "edit-before-upgrade", .presentation_state = "anchored", .presentation_order = old.next_presentation_order.? },
+                    .input = input,
+                    .state = "waiting",
+                    .rewind_to_position = position,
+                }});
+                old.next_presentation_order.? += 1;
+            }
+            const path = try std.fs.path.join(a, &.{ self.root, "history.db" });
+            {
+                const before = try sqlite.Database.create(io, allocator, .{ .file = path }, history_schema.migrations[0..31]);
+                defer before.destroy() catch unreachable;
+                try history_fixture.insertAtVersion(a, before.capability(), saved.value, 31);
+            }
+            const after = try sqlite.Database.create(io, allocator, .{ .file = path }, history_schema.migrations);
+            defer after.destroy() catch unreachable;
+            const upgraded = try history_schema.codec.load(a, allocator, after.capability(), history_fixture.limits);
+            const bytes = try task_api.history.encodeAlloc(a, upgraded, .{}, limits);
+            try std.testing.expectEqual(.committed, file.commitConfirmed(allocator, bytes));
+        }
+        try self.host.open(self);
+    }
+
     fn editable(self: *Rig, run_id: u64) bool {
         _ = self.host.control.taskEditablePosition(self.task_id, run_id) catch return false;
         return true;
@@ -374,6 +439,36 @@ test "an edit after an automatic compaction and a released Session removes that 
     // Summarized away is gone for good; the oldest turn that was kept is not.
     try std.testing.expect(!rig.editable(runs[2]));
     try std.testing.expect(rig.editable(runs[3]));
+}
+
+test "a compaction in the middle of a long turn leaves edits exact after a restart" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var runs: [6]u64 = undefined;
+    try rig.sayFrom(1, &runs);
+    // Core compacts between two steps of the seventh turn, whose own message
+    // is among the ten kept. The turn works on for longer than that many
+    // messages, so the count alone would not give the compaction away.
+    try rig.provider.compactDuringNextTurn(6, 4);
+    const long = try rig.say("Turn 07");
+    try rig.provider.expect("Turn 07", 1);
+    try rig.restart();
+    for (runs) |run| try std.testing.expect(!rig.editable(run));
+    _ = try rig.edit(long, "Edited 07");
+    try rig.provider.expect("Edited 07", 1);
+
+    // This time the turn outgrows what is kept, so its own message goes too.
+    try rig.provider.compactDuringNextTurn(8, 7);
+    const outgrown = try rig.say("Turn 08");
+    try rig.provider.expect("", 2);
+    try rig.restart();
+    try std.testing.expect(!rig.editable(outgrown));
+    const ninth = try rig.say("Turn 09");
+    _ = try rig.say("Turn 10");
+    try std.testing.expect(!rig.editable(outgrown));
+    _ = try rig.edit(ninth, "Edited 09");
+    try rig.provider.expect("Edited 09", 2);
 }
 
 test "edits stay exact across a second compaction and every restart after it" {
@@ -407,6 +502,74 @@ test "edits stay exact across a second compaction and every restart after it" {
     try std.testing.expect(rig.editable(tenth));
     _ = try rig.edit(second[0], "Edited 09");
     try rig.provider.expect("Edited 06,Edited 09", 2);
+}
+
+/// Nothing sent before the upgrade offers an edit, before its Conversation is
+/// restored or after, and what is sent after it is edited exactly.
+fn expectUpgraded(rig: *Rig, before: []const u64, kept: []const u8, summaries: usize) !void {
+    var request: [128]u8 = undefined;
+    for (before) |run| try std.testing.expect(!rig.editable(run));
+    const first = try rig.say("Turn 21");
+    try rig.provider.expect(try std.fmt.bufPrint(&request, "{s}Turn 21", .{kept}), summaries);
+    _ = try rig.say("Turn 22");
+    for (before) |run| try std.testing.expect(!rig.editable(run));
+    const edited = try rig.edit(first, "Edited 21");
+    try rig.provider.expect(try std.fmt.bufPrint(&request, "{s}Edited 21", .{kept}), summaries);
+    try rig.restart();
+    _ = try rig.edit(edited, "Edited 23");
+    try rig.provider.expect(try std.fmt.bufPrint(&request, "{s}Edited 23", .{kept}), summaries);
+}
+
+test "an upgraded Task that was never compacted edits only what is sent from then on" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var runs: [4]u64 = undefined;
+    try rig.sayFrom(1, runs[0..3]);
+    // The turn this replaces keeps saying so without its position.
+    runs[3] = try rig.edit(runs[2], "Edited 03");
+    try rig.upgrade(.{ .run_id = runs[1], .text = "Edited 02" });
+    try expectUpgraded(&rig, &runs, "Turn 01,Turn 02,Edited 03,", 0);
+    try std.testing.expectEqual(runs[3], state.findRun(rig.task().durable.runs, runs[2]).?.superseded_by_run_id);
+    // The edit that was waiting neither rewound anything nor was sent. Its
+    // text is in the record, as that of any message a restart interrupts.
+    const waiting = rig.task().input_submissions.items[0];
+    try std.testing.expectEqualStrings("edit-before-upgrade", waiting.submission.operationId());
+    try std.testing.expectEqual(.interrupted, waiting.state);
+    try std.testing.expect(waiting.payload == null and waiting.edited_run_id == null);
+    try std.testing.expectEqualStrings("Edited 02", waiting.input.text.value);
+}
+
+test "an upgraded Task that was compacted by hand edits only what is sent from then on" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var runs: [9]u64 = undefined;
+    try rig.sayFrom(1, runs[0..7]);
+    try rig.provider.reportUsage(manual_compact_usage);
+    runs[7] = try rig.say("Turn 08");
+    try rig.provider.reportUsage(1);
+    try rig.compact();
+    runs[8] = try rig.say("Turn 09");
+    try std.testing.expect(rig.task().durable.compact_boundary != 0);
+    try rig.upgrade(null);
+    try std.testing.expectEqual(0, rig.task().durable.compact_boundary);
+    try expectUpgraded(&rig, &runs, "Turn 04,Turn 05,Turn 06,Turn 07,Turn 08,Turn 09,", 1);
+}
+
+test "an upgraded Task that compacted by itself and went on after a restart edits only what is sent from then on" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var runs: [9]u64 = undefined;
+    try rig.sayFrom(1, runs[0..6]);
+    try rig.provider.compactDuringNextTurn(6, 4);
+    runs[6] = try rig.say("Turn 07");
+    try rig.restart();
+    // The history holds two numberings now and nothing that says so.
+    try rig.sayFrom(8, runs[7..]);
+    try rig.upgrade(null);
+    try expectUpgraded(&rig, &runs, "Turn 07,Turn 08,Turn 09,", 1);
 }
 
 test "an edit after a restart removes that turn from a Conversation that was never compacted" {

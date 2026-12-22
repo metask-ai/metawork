@@ -1,14 +1,19 @@
 // A local Anthropic Messages provider for the edit-after-restore test. It
 // answers every turn with one short reply and reports whatever input usage
-// the test last asked for, which is what Core decides a compaction by.
+// the test last asked for, which is what Core decides a compaction by. After
+// `steps <count> <at> <tokens>` the next turn first makes that many Bash
+// calls, and only the call numbered <at> reports <tokens>.
 // Each line on stdin is answered with one line: the turns the last turn
 // request carried, in order, and how many summaries were asked for so far.
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
-import { protocolTextSse } from "./provider_protocol.mjs";
+import { protocolTextSse, protocolToolSse } from "./provider_protocol.mjs";
 
 const marker = /\b(?:Turn|Edited) \d\d\b/g;
 let inputTokens = 1;
+let steps = { count: 0, at: 0, tokens: 0 };
+let step = 0;
+let calls = 0;
 let turns = [];
 let summaries = 0;
 
@@ -25,10 +30,18 @@ const server = createServer((request, response) => {
       return;
     }
     turns = JSON.stringify(messages).match(marker) ?? [];
+    const working = step < steps.count;
+    const reported = working && (step += 1) === steps.at;
+    if (working) calls += 1;
+    const reply = working
+      ? protocolToolSse("anthropic", calls, "Bash", {
+          command: `echo step ${calls}`,
+        })
+      : protocolTextSse("anthropic", "Answered.");
     response.end(
-      protocolTextSse("anthropic", "Answered.").replace(
+      reply.replace(
         '"input_tokens":1',
-        `"input_tokens":${inputTokens}`,
+        `"input_tokens":${reported ? steps.tokens : inputTokens}`,
       ),
     );
   });
@@ -36,8 +49,13 @@ const server = createServer((request, response) => {
 
 const commands = createInterface({ input: process.stdin });
 commands.on("line", (line) => {
-  const [command, value] = line.split(" ");
-  if (command === "usage") inputTokens = Number(value);
+  const [command, ...values] = line.split(" ");
+  if (command === "usage") inputTokens = Number(values[0]);
+  if (command === "steps") {
+    const [count, at, tokens] = values.map(Number);
+    steps = { count, at, tokens };
+    step = 0;
+  }
   process.stdout.write(
     JSON.stringify({ turns: turns.join(","), summaries }) + "\n",
   );

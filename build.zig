@@ -1353,6 +1353,10 @@ pub fn build(b: *std.Build) void {
     });
     history_schema_fixture_module.addImport("metawork_storage_sql", test_modules.metawork_storage_sql);
     history_schema_fixture_module.addImport("product_task_persistence", test_modules.product_task_persistence);
+    history_schema_fixture_module.addImport("product_control_history_schema", test_modules.product_control_history_schema);
+    // An edit after an upgrade starts from a store an older build wrote.
+    edit_after_restore_cases.addImport("history_schema_fixture", history_schema_fixture_module);
+    edit_after_restore_cases.addImport("metawork_storage_sqlite", test_modules.metawork_storage_sqlite);
     const history_schema_tests_module = b.createModule(.{
         .root_source_file = b.path("tests/product/history_schema_test.zig"),
         .target = test_modules.metawork_storage_sqlite.resolved_target,

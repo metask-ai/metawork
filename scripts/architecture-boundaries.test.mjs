@@ -3886,7 +3886,11 @@ test("Product history schema consumes only the Foundation SQL contract", () => {
         /\b([A-Za-z_]\w*)\.addImport\("product_control_history_schema",/g,
       ),
     ].map((match) => match[1]),
-    ["history_schema_tests_module", "product_control"],
+    [
+      "history_schema_fixture_module",
+      "history_schema_tests_module",
+      "product_control",
+    ],
   );
   assert.match(build, /"test-product-history-schema"/);
   assert.match(
