@@ -101,6 +101,7 @@ pub const CompletionTransport = completion.Transport;
 pub const CompletionHttpRequest = completion.HttpRequest;
 pub const CompletionTransportError = completion.TransportError;
 pub const CompletionTransportResponse = completion.TransportResponse;
+pub const ContextUsage = checkpoint.ContextUsage;
 pub const ConversationBounds = surface.ConversationBounds;
 pub const CoreEventKind = control.CoreEventKind;
 pub const Error = surface.Error;

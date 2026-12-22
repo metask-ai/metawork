@@ -121,9 +121,6 @@ const { TaskInformation } = await vite.ssrLoadModule(
 const { NewTaskApprovalModeMenu } = await vite.ssrLoadModule(
   "/src/features/approvals/ApprovalModeMenu.tsx",
 );
-const { ConversationContext } = await vite.ssrLoadModule(
-  "/src/features/composer/ConversationContext.tsx",
-);
 const { useTaskPanelTarget } = await vite.ssrLoadModule(
   "/src/features/task-panel/useTaskPanelTarget.ts",
 );
@@ -810,7 +807,7 @@ function task(overrides = {}) {
     approvalChange: null,
     currentRunId: "0",
     currentRunPhase: null,
-    context: { pressure: null, lastAutoCompact: null },
+    context: { usage: null, pressure: null, lastAutoCompact: null },
     inputSubmissions: [],
     runs: [],
     compacts: [],
@@ -9632,75 +9629,6 @@ test("task information keeps the full-access boundary visible without a mutation
       '.task-permission-fact > span[data-profile="full_access"] svg',
     ),
   );
-});
-
-test("Conversation context only shows pressure; successful compaction removes the surface", async () => {
-  const compact = {
-    sourceRunId: "9",
-    beforeTokens: "54321",
-    afterTokens: "12345",
-    dropped: "17",
-    kept: "23",
-  };
-  for (const lastAutoCompact of [null, compact]) {
-    assert.equal(
-      renderToStaticMarkup(
-        localizedView(
-          createElement(ConversationContext, {
-            context: { pressure: null, lastAutoCompact },
-          }),
-        ),
-      ),
-      "",
-    );
-  }
-  const pressure = {
-    sourceRunId: "7",
-    severity: "warning",
-    currentTokens: "100",
-    warningThreshold: "90",
-    autoCompactThreshold: "200",
-    blockingLimit: "300",
-  };
-  const context = { pressure, lastAutoCompact: compact };
-  const view = render(
-    localizedView(createElement(ConversationContext, { context })),
-  );
-  const user = userEvent.setup({ document: dom.window.document });
-  const trigger = screen.getByRole("button", { name: "Context is filling up" });
-  assert.doesNotMatch(document.body.textContent, /100|54321|12345/);
-  await user.click(trigger);
-  assert.match(document.body.textContent, /Latest observation/);
-  assert.match(document.body.textContent, /100/);
-  assert.doesNotMatch(
-    document.body.textContent,
-    /%|Cache read|54321|12345|Last automatic compaction/,
-  );
-  await user.keyboard("{Escape}");
-  assert.equal(document.activeElement, trigger);
-  view.rerender(
-    localizedView(
-      createElement(ConversationContext, {
-        context: {
-          ...context,
-          pressure: { ...pressure, severity: "critical" },
-        },
-      }),
-    ),
-  );
-  await user.click(
-    screen.getByRole("button", { name: "Context compaction is approaching" }),
-  );
-  view.rerender(
-    localizedView(
-      createElement(ConversationContext, {
-        context: { pressure: null, lastAutoCompact: compact },
-      }),
-    ),
-  );
-  assert.equal(screen.queryByRole("button"), null);
-  assert.equal(screen.queryByRole("dialog"), null);
-  assert.equal(document.querySelector(".composer-context"), null);
 });
 
 test("empty detail pane keeps the file tree control without unrelated header actions", async () => {

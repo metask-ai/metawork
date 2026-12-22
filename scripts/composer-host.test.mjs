@@ -15,7 +15,8 @@ import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 // and the continuation of an ended turn, which leaves the draft alone. The
 // AppConnection never talks to a Host: the test raises its callbacks, so a
 // snapshot, a new generation and each wait for a committed view happen where
-// the test says.
+// the test says. The ring of the Task's context usage is here for the same
+// reason: what it shows follows the Task shown.
 // The commands are answered at the client's native bridge, by command name,
 // the same however the client sends them.
 
@@ -581,4 +582,96 @@ test("a failed stop's diagnostic is in the Task's information until the security
   );
   // The stop's notice stays: only the diagnostic belonged to the old epoch.
   assert.ok(screen.queryByText(t("run.stop_failed")) !== null);
+});
+
+/** The context as the Host's serializer writes it (conversation-context.fixture). */
+const hostContext = JSON.parse(
+  readFileSync(
+    "frontend/src/contracts/__fixtures__/conversation-context.fixture",
+    "utf8",
+  ),
+);
+
+function usage(usedTokens, windowTokens) {
+  return {
+    usedTokens: String(usedTokens),
+    windowTokens: String(windowTokens),
+  };
+}
+
+const ring = () => document.querySelector(".context-usage");
+const ringName = () => ring()?.getAttribute("aria-label") ?? null;
+const ringArc = () =>
+  ring().querySelector("circle:last-of-type").getAttribute("stroke-dasharray");
+
+test("the context ring follows what the Host read of the Task shown, and is absent without a reading", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup(task, snapshot) {
+      task.runs = [finishedRun()];
+      const other = structuredClone(task);
+      Object.assign(other, { id: "4", title: "Other task" });
+      other.context = { ...other.context, usage: usage(5_000, 1_000_000) };
+      snapshot.tasks.push(other);
+    },
+  });
+  const show = async (context) => {
+    Object.assign(app.task.context, context);
+    await app.publish();
+  };
+  assert.equal(ringName(), null);
+
+  await show({ usage: usage(74_200, 200_000) });
+  assert.equal(ringName(), "Context usage 37% used · 74.2K / 200K");
+  assert.equal(parseFloat(ringArc()).toFixed(1), "37.1");
+  assert.equal(ring().dataset.pressure, undefined);
+
+  // The numbers show while it is hovered or focused, and it opens nothing: a
+  // picture to a screen reader, and a click leaves the numbers up.
+  const hints = () => screen.queryAllByText("37% used · 74.2K / 200K").length;
+  const user = userEvent.setup({ document });
+  assert.equal(ring().getAttribute("role"), "img");
+  assert.equal(hints(), 0);
+  await user.hover(ring());
+  await until(() => hints() === 1, "the numbers over the ring");
+  await user.click(ring());
+  await app.publish();
+  assert.equal(hints(), 1);
+  assert.equal(document.querySelectorAll("[role=dialog]").length, 0);
+  await user.unhover(ring());
+  ring().blur();
+  await until(() => hints() === 0, "the numbers go with the pointer");
+  composerInput().focus();
+  for (let step = 0; step < 12 && document.activeElement !== ring(); step += 1)
+    await user.tab();
+  assert.equal(document.activeElement === ring(), true);
+  await until(() => hints() === 1, "the numbers at the keyboard's focus");
+
+  // The Host's own bytes, under pressure; then Core compacts by itself.
+  await show(hostContext);
+  assert.equal(ringName(), "Context is filling up 70% used · 90 / 128");
+  assert.equal(ring().dataset.pressure, "warning");
+  await show({ usage: usage(30, 128), pressure: null });
+  assert.equal(ringName(), "Context usage 23% used · 30 / 128");
+  assert.equal(ring().dataset.pressure, undefined);
+
+  // Another model: nothing until a turn has run on it, then its own window.
+  await show({ usage: null });
+  assert.equal(ringName(), null);
+  await show({ usage: usage(1_200, 1_000_000) });
+  assert.equal(ringName(), "Context usage 0.1% used · 1.2K / 1M");
+  // More than the window: a full ring, and the numbers as they are.
+  await show({ usage: usage(140, 128) });
+  assert.equal(ringName(), "Context usage 109% used · 140 / 128");
+  assert.equal(ringArc(), "100 100");
+
+  fireEvent.click(document.querySelector('.task-list [data-task-id="4"]'));
+  await app.publish();
+  assert.equal(ringName(), "Context usage 0.5% used · 5K / 1M");
+
+  fireEvent.click(
+    [...document.querySelectorAll("button")].find(
+      (button) => button.textContent.trim() === t("task.new"),
+    ),
+  );
+  await until(() => ring() === null, "no ring over a new task's draft");
 });

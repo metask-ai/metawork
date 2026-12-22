@@ -1335,6 +1335,12 @@ export type RunView = {
   outputs: OutputView[];
 };
 export type ConversationContext = {
+  /** What the Conversation takes up of its model's window; null while no
+   * reading holds for the Conversation and the model the Task has now. */
+  usage: {
+    usedTokens: string;
+    windowTokens: string;
+  } | null;
   pressure: {
     sourceRunId: string;
     currentTokens: string;

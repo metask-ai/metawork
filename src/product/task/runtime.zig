@@ -4829,6 +4829,10 @@ pub const Runtime = struct {
             },
             .candidate_ready => {
                 const candidate = &postprocess.payload.candidate;
+                // A fact about the live Session, whether or not this
+                // checkpoint is committed.
+                if (candidate.context) |context| if (postprocess.binding_epoch == task.durable.binding_epoch and task.runtime.attached() != null)
+                    task.conversation_observation.read(context);
                 const overlay = beginCheckpointCoverageOverlay(
                     task,
                     candidate,
@@ -5923,6 +5927,7 @@ pub const Runtime = struct {
                             compact.coverage = .excluded;
                         self.recordCompactFinished(task.durable.id, compact, terminal);
                         compact.terminal_observed = true;
+                        if (!terminal.exclude_on_product_terminal) task.conversation_observation.operationEnded();
                     }
                     task.runtime.active_operation = .none;
                     result.changed = true;
@@ -6015,6 +6020,7 @@ pub const Runtime = struct {
                 terminal.session_disposition_at_completion,
             );
             run.terminal_observed = true;
+            if (run.core_handoff.load(.acquire) == .handed) task.conversation_observation.operationEnded();
             const eligible = terminal.outcome == .completed and
                 terminal.session_disposition_at_completion == .reusable and
                 run.completed_input_counts != null and
@@ -6256,6 +6262,10 @@ pub const Runtime = struct {
         self.releaseQuiescentRunEffects(effects.release);
         for (self.tasks) |entry| if (entry) |task| {
             const has_live_workers = task.runtime.worker_leases.hasLive();
+            if (!has_live_workers) if (task.conversation_observation.usage) |usage| if (usage.outdated) {
+                task.conversation_observation.usage = null;
+                result.changed = true;
+            };
             if (has_live_workers != task.observed_live_workers) {
                 task.observed_live_workers = has_live_workers;
                 // The active operation already accounts for both action gates.

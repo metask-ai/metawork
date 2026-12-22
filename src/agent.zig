@@ -230,6 +230,7 @@ pub const CheckpointSuccess = session_impl.CheckpointSuccess;
 pub const CheckpointFailure = session_impl.CheckpointFailure;
 pub const CheckpointFailureReason = session_impl.CheckpointFailureReason;
 pub const CheckpointDescription = session_impl.CheckpointDescription;
+pub const ContextUsage = session_impl.ContextUsage;
 pub const SessionSnapshot = session_impl.SessionSnapshot;
 pub const PendingUiRequest = session_impl.PendingUiRequest;
 pub const permission_facts = session_impl.permission_facts;

@@ -824,7 +824,9 @@ fn postprocessCheckpoint(
         .success => |*success| {
             postprocess.session_disposition = .reusable;
             const chunk_count = success.checkpoint.chunk_count;
+            const context_usage = success.description.context;
             var candidate = state.CheckpointCandidate{
+                .context = context_usage,
                 .record = takeCheckpointRecord(
                     success,
                     context.task_id,

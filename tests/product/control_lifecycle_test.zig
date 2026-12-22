@@ -12065,6 +12065,103 @@ test "Product Control manual compact uses the active operation lane and appends 
     ) != null);
 }
 
+/// What the Renderer is told the Task's Conversation takes up of its window.
+fn expectShownContext(scenario: *ReviewScenario, expected: ?struct { used: []const u8, window: []const u8 }) !void {
+    const storage = try std.testing.allocator.alloc(u8, 512 * 1024);
+    defer std.testing.allocator.free(storage);
+    const page_json = try scenario.control.writeViewFixture(storage, .{ .task_id = scenario.task_id });
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, page_json, .{});
+    defer parsed.deinit();
+    const task = parsed.value.object.get("taskPage").?.object.get("task").?.object;
+    const usage = task.get("context").?.object.get("usage").?;
+    const shown = expected orelse return std.testing.expect(usage == .null);
+    try std.testing.expectEqualStrings(shown.used, usage.object.get("usedTokens").?.string);
+    try std.testing.expectEqualStrings(shown.window, usage.object.get("windowTokens").?.string);
+}
+
+test "the context shown is what Core describes when a turn or a compaction ends" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try ReviewScenario.initPermission(checkpoints.configuration(), 4, .controlled, true, .manual, null, .{ .input = "Summarize the release notes", .checkpoint_generation = 1 });
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    // Nothing is known of a Conversation whose first turn is still going.
+    try expectShownContext(scenario, null);
+    fake_core.setDescribedContext(90_000, 200_000);
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    try expectShownContext(scenario, .{ .used = "90000", .window = "200000" });
+
+    // The last reading stays up while the next turn runs.
+    fake_core.setSessionPlan(.controlled);
+    fake_core.rearmControlled();
+    fake_core.setCheckpointGeneration(2);
+    try std.testing.expectEqual(.accepted, (try scenario.control.sendInput("second", scenario.task_id, .{ .text = "Now the contributors" })).outcome);
+    try waitControlSnapshot(&scenario.control, "\"inputReady\":true");
+    try expectShownContext(scenario, .{ .used = "90000", .window = "200000" });
+    fake_core.setDescribedContext(150_000, 200_000);
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    try expectShownContext(scenario, .{ .used = "150000", .window = "200000" });
+
+    fake_core.setSessionPlan(.immediate);
+    fake_core.setCheckpointGeneration(3);
+    fake_core.setDescribedContext(20_000, 200_000);
+    _ = try scenario.control.compactTaskAtBinding(scenario.task_id, try scenario.control.taskBindingEpoch(scenario.task_id));
+    try settleInputScenario(scenario);
+    try expectShownContext(scenario, .{ .used = "20000", .window = "200000" });
+
+    // A turn whose reading is lost leaves nothing that still holds.
+    fake_core.forceNextCheckpointExportStatus(wire.STATUS_CORE_ERROR);
+    try std.testing.expectEqual(.accepted, (try scenario.control.sendInput("third", scenario.task_id, .{ .text = "And the date" })).outcome);
+    try settleInputScenario(scenario);
+    try expectShownContext(scenario, null);
+}
+
+test "the context shown never outlives the model or the messages it was read with" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try ReviewScenario.initPermission(checkpoints.configuration(), 4, .immediate, true, .manual, "\"activeOperation\":null", .{ .input = "Summarize the release notes", .checkpoint_generation = 1 });
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const first = task.durable.runs[0].?.id;
+    _ = try settleRecoverySource(scenario, first);
+    try expectShownContext(scenario, .{ .used = "40", .window = "128" });
+
+    // Another model has another window, known once a turn has run on it.
+    // Going back before then leaves the Conversation as it was read.
+    installTwoModelCatalog(&scenario.control);
+    _ = try scenario.control.selectTaskModel(scenario.task_id, taskModelSelectionInput(&scenario.control, task.durable.model_intent.?.revision, "fixture-model-2"));
+    try expectShownContext(scenario, null);
+    _ = try scenario.control.selectTaskModel(scenario.task_id, taskModelSelectionInput(&scenario.control, task.durable.model_intent.?.revision, "fixture-model"));
+    try expectShownContext(scenario, .{ .used = "40", .window = "128" });
+    _ = try scenario.control.selectTaskModel(scenario.task_id, taskModelSelectionInput(&scenario.control, task.durable.model_intent.?.revision, "fixture-model-2"));
+    fake_core.setSessionPlan(.controlled);
+    fake_core.setCheckpointGeneration(2);
+    try std.testing.expectEqual(.accepted, (try scenario.control.sendInput("second", scenario.task_id, .{ .text = "Now the contributors" })).outcome);
+    try waitControlSnapshot(&scenario.control, "\"inputReady\":true");
+    try expectShownContext(scenario, null);
+    fake_core.setDescribedContext(60, 1_000);
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    try expectShownContext(scenario, .{ .used = "60", .window = "1000" });
+
+    // Editing a message takes the turns after it out of the Conversation.
+    fake_core.rearmControlled();
+    fake_core.setCheckpointGeneration(3);
+    const second = task.durable.runs[1].?.id;
+    try std.testing.expectEqual(.accepted, (try scenario.control.editTaskInput("edit-second", scenario.task_id, second, .{ .text = "Only the maintainers" })).outcome);
+    try waitControlSnapshot(&scenario.control, "\"inputReady\":true");
+    try expectShownContext(scenario, null);
+    fake_core.setDescribedContext(50, 1_000);
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    try expectShownContext(scenario, .{ .used = "50", .window = "1000" });
+}
+
 /// Records whether a worker woke Control once a Task's leases, taken after
 /// arming, were all released. Wakes from the thread driving Control are not
 /// a worker's and do not count.

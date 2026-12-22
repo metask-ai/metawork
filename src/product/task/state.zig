@@ -204,12 +204,47 @@ pub const AutoCompactObservation = struct {
     after_tokens: u64,
 };
 
+/// How much of its model's window the Conversation takes up: read when an
+/// operation ends, moved by what Core reports in between.
+pub const ContextUsageObservation = struct {
+    tokens: agent.ContextUsage,
+    /// An operation Core took ended after this was read. The reading that
+    /// ends with it replaces this one; without one, this one is dropped.
+    outdated: bool = false,
+};
+
 /// Runtime-only facts for the currently attached Conversation. They survive
 /// across Runs that reuse the same Session, but never cross attachment or
 /// process boundaries and are not part of Task history persistence.
 pub const ConversationObservation = struct {
+    usage: ?ContextUsageObservation = null,
     pressure: ?ContextPressureObservation = null,
     last_auto_compact: ?AutoCompactObservation = null,
+
+    /// A reading Core took of the idle Session. Core warns of pressure and
+    /// never says it has passed: a reading below the size it warns from does.
+    pub fn read(self: *ConversationObservation, tokens: agent.ContextUsage) void {
+        self.usage = if (tokens.window_tokens == 0) null else .{ .tokens = tokens };
+        if (self.pressure) |pressure| if (tokens.used_tokens < pressure.warning_threshold) {
+            self.pressure = null;
+        };
+    }
+
+    /// The Conversation was cut back or its model replaced: nothing said of
+    /// its size holds any more.
+    pub fn forgetSize(self: *ConversationObservation) void {
+        self.usage = null;
+        self.pressure = null;
+    }
+
+    pub fn operationEnded(self: *ConversationObservation) void {
+        if (self.usage) |*usage| usage.outdated = true;
+    }
+
+    /// Core reported the size while a Run is under way.
+    fn move(self: *ConversationObservation, used_tokens: u64) void {
+        if (self.usage) |*usage| usage.tokens.used_tokens = used_tokens;
+    }
 };
 
 pub const RetryObservation = struct {
@@ -1163,6 +1198,8 @@ pub const CheckpointPostprocessState = enum(u8) {
 
 pub const CheckpointCandidate = struct {
     record: checkpoint_record.Record,
+    /// The context at the export, for the Task to observe.
+    context: ?agent.ContextUsage = null,
     metrics: struct {
         chunk_count: u64,
         export_duration_ns: i128,
@@ -3115,6 +3152,7 @@ pub fn applyEvent(
                 else
                     .warning,
             };
+            task.conversation_observation.move(warning.current_tokens);
         },
         .auto_compact => |compact| {
             if (!validAutoCompact(compact)) {
@@ -3129,6 +3167,11 @@ pub fn applyEvent(
                 .before_tokens = compact.before_tokens,
                 .after_tokens = compact.after_tokens,
             };
+            // Both sizes are zero where Core could not measure them.
+            if (compact.before_tokens != 0)
+                task.conversation_observation.move(compact.after_tokens)
+            else
+                task.conversation_observation.usage = null;
         },
         .retry_notice => |retry| {
             run.provider_retries +|= 1;

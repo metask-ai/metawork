@@ -3916,15 +3916,20 @@ test("Agent output activity and Conversation context are strict typed facts", ()
     max: "3",
     delayMs: "250",
   };
+  // What the Host's own serializer writes, held to this file by its test.
+  const context = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/conversation-context.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  assert.equal(context.usage.windowTokens, "128");
+  assert.equal(context.pressure.severity, "warning");
   observed.tasks[0].context = {
-    pressure: {
-      sourceRunId: "7",
-      currentTokens: "90",
-      warningThreshold: "80",
-      autoCompactThreshold: "100",
-      blockingLimit: "120",
-      severity: "warning",
-    },
+    ...context,
     lastAutoCompact: {
       sourceRunId: "7",
       dropped: "4",
@@ -3934,6 +3939,23 @@ test("Agent output activity and Conversation context are strict typed facts", ()
     },
   };
   assert.deepEqual(decodeAppSnapshot(observed), observed);
+
+  for (const [usage, expected] of [
+    [{ ...context.usage, windowTokens: "0" }, /windowTokens/],
+    [{ ...context.usage, usedTokens: 90 }, /usedTokens/],
+    [{ ...context.usage, usedTokens: "-1" }, /usedTokens/],
+    [{ ...context.usage, percent: "70" }, /expected keys/],
+    [undefined, /expected keys/],
+  ]) {
+    const invalid = clone(observed);
+    invalid.tasks[0].context.usage = usage;
+    if (usage === undefined) delete invalid.tasks[0].context.usage;
+    assert.throws(() => decodeAppSnapshot(invalid), expected);
+  }
+  // Core counts what it would send, which may be more than the window holds.
+  const over = clone(observed);
+  over.tasks[0].context.usage.usedTokens = "140";
+  assert.deepEqual(decodeAppSnapshot(over), over);
 
   const legacyOutput = clone(fixture);
   legacyOutput.tasks[0].runs[0].assistant = "legacy";

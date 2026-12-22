@@ -186,10 +186,14 @@ pub fn prepareRun(
             else => |other| return other,
         };
         switch (outcome) {
-            // `unchanged` is the Conversation already ending where the
-            // rerun needs it to: the edited Run's input never reached
-            // Core. Its turns still leave Product history below.
-            .rewound, .unchanged => rewound = true,
+            .rewound => {
+                rewound = true;
+                task.conversation_observation.forgetSize();
+            },
+            // The Conversation already ending where the rerun needs it to:
+            // the edited Run's input never reached Core. Its turns still
+            // leave Product history below.
+            .unchanged => rewound = true,
             .refused => |refusal| return switch (refusal.refusal) {
                 .compacted => error.RewindCompacted,
                 .invalid_position, .out_of_range, .not_user_message => {
@@ -1218,6 +1222,7 @@ pub fn applyModelIntent(
     }
     // Every fallible Host allocation precedes the Session mutation.
     try access.setModel(intent.model_id);
+    task.conversation_observation.forgetSize();
     task.durable.execution_model = replacement.value;
     effects.text.discardPrevious(previous);
     self.allocator.free(installed.model);

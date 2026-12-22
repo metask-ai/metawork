@@ -1783,6 +1783,21 @@ pub fn lastConversationCompactId(task: *const task_state.Task) u64 {
     return latest;
 }
 
+/// How much of its model's window the Conversation takes up, while that is
+/// the model the next message goes to. A model chosen since has a window of
+/// its own, which nothing has read yet.
+pub fn contextUsage(task: *const task_state.Task) ?agent.ContextUsage {
+    const usage = task.conversation_observation.usage orelse return null;
+    const execution = task.runtime.executionConst() orelse return null;
+    if (task.durable.model_intent) |*intent| {
+        const chosen = intent.modelRef();
+        const installed = execution.modelRef() orelse return null;
+        if (!std.mem.eql(u8, chosen.source_id, installed.source_id) or
+            !std.mem.eql(u8, chosen.model_id, installed.model_id)) return null;
+    }
+    return usage.tokens;
+}
+
 pub fn continuationAvailable(capability: task_state.ContinuationCapability) bool {
     return switch (capability) {
         .available => true,

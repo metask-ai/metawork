@@ -126,6 +126,7 @@ export function ComposerFooter({
   contextHeader,
   textareaRef,
   approvalModeControl,
+  contextUsage,
   archived,
   closing,
   unavailable,
@@ -201,6 +202,8 @@ export function ComposerFooter({
   contextHeader?: ReactNode;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   approvalModeControl?: ReactNode;
+  /** The Task's context usage, shown beside the model it is measured by. */
+  contextUsage?: ReactNode;
   archived: boolean;
   closing: boolean;
   unavailable: boolean;
@@ -1154,6 +1157,7 @@ export function ComposerFooter({
               {workspaceEditable && workspaceContext}
             </div>
             <div className="composer-model-actions">
+              {contextUsage}
               {modelLabel && (
                 <span className="composer-model-context">
                   <span className="sr-only">{t("account.model")}</span>

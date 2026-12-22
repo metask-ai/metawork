@@ -61,7 +61,7 @@ MetaWork 的视觉记忆点不是装饰性的暖色、通用衬线大标题、�
 - Workspace current / Task pinned Skill catalog、typed Skill Run 与独立 Skill rejection；
 - Run 状态、六种终止原因，以及 Session 是否仍可继续；当前 AgentCore typed `run_state` observation 由 Product 投影为 Current activity，并按 transition sequence 丢弃过期观察。
 
-因此当前产品在 Task 内容区显示用户输入、Agent 可见输出、权限决策面、唯一当前状态、紧凑 Tool 摘要和必要的终止结果；工具异常详情按需在所属 Tool 行下方展开，不展示 Run 用量，context pressure 提醒按需出现在 Composer 附近，历史自动压缩记录不单独占据入口。普通信息不足时，Agent 通过可见回复说明问题并结束当前 Run，用户从 Composer 继续，不进入结构化 Question wait。可见的工具摘要按 Host 锚点呈现在所属 Run 的阅读流中。当前 PermissionProfile 只定义并开放 `请求批准 | 完全访问`；Plan、plan approval、空的 Files changed 概览模块、持久权限管理和 custom UI 均保持隐藏。成果只在所属 Run 存在可信交付记录时展示紧凑文件列表，不显示空模块；文件名、相对路径和大小描述交付时的记录，不能当作当前文件仍存在或未变更的证明。脱敏时隐藏整条路径，不显示猜测的文件名。文件动作由 Host 重新验证后开放，普通工具文字和文件变化不产生该列表。Renderer 不解析工具参数、stdout 或普通文本来猜测这些状态；Current activity 只来自 Host 对受序列保护的 `run_state` 以及 typed text、Tool、retry、context 和 output control event 的产品投影。当前 Renderer 合同已提供独立 Workspace projection、Task-bound ExecutionConfig facts、正式设置 route、设置与 New task 共享的默认 API/模型选择，以及 New task 的 PermissionProfile 选择；跨重启 rebind 等仍须等对应 capability 落地后才能宣称可用，差距由 [验证规范](validation.md)明确记录。
+因此当前产品在 Task 内容区显示用户输入、Agent 可见输出、权限决策面、唯一当前状态、紧凑 Tool 摘要和必要的终止结果；工具异常详情按需在所属 Tool 行下方展开，不展示 Run 用量；当前对话的上下文用量由模型选择器左侧的圆环表示（见 [§11](#11-按需详情与信息归属)），历史自动压缩记录不单独占据入口。普通信息不足时，Agent 通过可见回复说明问题并结束当前 Run，用户从 Composer 继续，不进入结构化 Question wait。可见的工具摘要按 Host 锚点呈现在所属 Run 的阅读流中。当前 PermissionProfile 只定义并开放 `请求批准 | 完全访问`；Plan、plan approval、空的 Files changed 概览模块、持久权限管理和 custom UI 均保持隐藏。成果只在所属 Run 存在可信交付记录时展示紧凑文件列表，不显示空模块；文件名、相对路径和大小描述交付时的记录，不能当作当前文件仍存在或未变更的证明。脱敏时隐藏整条路径，不显示猜测的文件名。文件动作由 Host 重新验证后开放，普通工具文字和文件变化不产生该列表。Renderer 不解析工具参数、stdout 或普通文本来猜测这些状态；Current activity 只来自 Host 对受序列保护的 `run_state` 以及 typed text、Tool、retry、context 和 output control event 的产品投影。当前 Renderer 合同已提供独立 Workspace projection、Task-bound ExecutionConfig facts、正式设置 route、设置与 New task 共享的默认 API/模型选择，以及 New task 的 PermissionProfile 选择；跨重启 rebind 等仍须等对应 capability 落地后才能宣称可用，差距由 [验证规范](validation.md)明确记录。
 
 上述边界同时约束 Agent 对话渲染：工作过程必须在 terminal 前随真实 Snapshot revision 可见，终态的折叠入口遵循[对话渲染机制](#72-agent-对话渲染机制)；过程与正式回复保持主次层级，用户可以检查 Tool 证据而无需离开阅读上下文。该信息架构只呈现实际到达的 commentary 与 typed activity，不承诺 Provider 在每个 Tool turn 输出自然语言，也不允许 Renderer 为提高信息密度而生成中间对话、推断模型意图或补造进度。
 
@@ -1058,7 +1058,7 @@ Renderer 只显示 Host capability projection 声明的模式，不独立审核�
 信息按事实的生命周期放置：
 
 - Run 的 input/output/cache read/cache creation 统计不进入对话、任务信息或右栏，也不保留空 disclosure、隐藏组件或兼容入口；Host/Bridge 的统计、持久化和数据合同不变。不合并为 Task 用量，也不推算总运行耗时；
-- Composer 仅在当前 attached Conversation 有 Host pressure 观测时显示对应 warning/critical 的可读提醒；只有用户打开后才展示最近观测说明和 current/auto-compact/blocking token 数。没有 pressure 时整块隐藏，即使存在 lastAutoCompact 历史也不创建入口；不展示压缩前后 token、dropped/kept、伪百分比、连续实时用量、raw source Run identity 或跨 attachment 历史。Host 清除 pressure 后提醒与已展开详情同步卸载，不由 Renderer 计时或历史推断恢复；
+- 模型选择器左侧的 16px 圆环表示当前对话占用了模型上下文窗口的多少，只在 Host 给出 `context.usage` 时显示：新建任务页、第一轮回复结束前、应用重启后、换了模型而新模型还没跑过一轮、编辑消息回退后还没跑完、以及这一轮没有读到用量时都不显示，也不显示 0% 或估计值。圆弧最多画满一圈，数字照实写。鼠标悬停或键盘聚焦时显示「已用 x% · 已用 / 总量」；圆环只供查看，不是按钮，点击不打开任何内容。有 Host pressure 时圆环用警示色，读屏名称改为「上下文用量正在升高」；警示只看 Host 的 pressure，Renderer 不另设百分比阈值。上下文状态只在圆环一处显示：不展示分类明细、pressure 的各个阈值、压缩前后 token、dropped/kept、运行中的连续用量、raw source Run identity 或跨 attachment 历史，存在 lastAutoCompact 历史也不创建入口。输入框变窄时左侧操作先换行，圆环不占用模型名和发送按钮原有的位置；
 - 标题栏的“任务信息”使用独立 info 图标，仅在用户打开后展示已绑定的 Manual 工作目录名称、实际执行模型、固定 permission profile（受 capability gate 控制）与最近一轮的 MCP 三态（没有 Run 时为创建时；本进程没有该事实时不显示）。工作目录行仅在目录名称可公开时显示，并提供打开目录的图标按钮。按钮复用项目菜单的打开资格与失败反馈，长名称可以换行。模型取当前 Run 的冻结 execution；没有当前 Run 时取最近一轮 Run，并标明“最近一轮模型”；没有 Run 时不展示执行模型，不用 Composer 选择或 global default 伪造执行事实。MCP 不是实时连接状态。用户指令同样跟随当前轮或最近一轮 Run，分两行显示：“全局指令”给出已使用（截断时注明截断到 32 KiB）、未设置、文件为空、读取失败及原因、被拒绝、本轮未能更新（沿用之前装入的版本，或这一轮没有带上这份指令）或没有用户主目录；“项目指令”先给出这一轮实际打开的工作目录根部 `AGENTS.md` 的路径，再给出同一套状态，Automatic 工作目录不显示这一行。该 Run 没有指令记录（当前 Host 进程之前的历史）时两行都不显示，不按当前文件或设置补写。不增加通用设置页或第二个概览；
 - pendingUi 不派生定位入口，不存已读或自动展开记忆；只有原始主区审批提供操作按钮。新请求自身不触发滚动、焦点移动或面板开合。
 
@@ -1679,7 +1679,7 @@ Account 错误必须保留本地 Workspace、Task 和草稿。凭据库失败按
 - 状态在无颜色条件下仍可识别；
 - 长英文、中文和 pseudo-locale 不溢出；
 - `queued / running / waiting_user` 的可见 Stop 只出现在 Composer 发送位置；顶部标题栏不重复出现，`stopping` 阻止重复请求并等待真实 terminal；
-- 右侧栏常驻开关可由键盘操作，无 Task 时也能独立开合；Task 切换、删除、目标失效不改变布局显隐或保存比例；任务信息纯图标与上下文压力提醒可由键盘操作，缺少 pressure 时不显示上下文入口；Run 用量和历史 auto compact 不独立展示；
+- 右侧栏常驻开关可由键盘操作，无 Task 时也能独立开合；Task 切换、删除、目标失效不改变布局显隐或保存比例；任务信息纯图标与上下文用量圆环可由键盘聚焦；没有用量数据时不显示圆环，低用量、接近上限、悬停与 320 px 窄窗在浅色和深色下分别检查；Run 用量和历史 auto compact 不独立展示；
 - 右侧只挂载活动标签的成果列表、文件预览或同 Run File Changes Review，非活动内容退出 DOM 并保留有效资源与视图状态；列表入口只显示图标且没有关闭按钮。关闭最后一个文件或审查标签时，已有的文件列表恢复为无标签布局。若没有列表则隐藏面板。顶部只保留任务信息和侧栏开关，文件树仅从侧栏内部入口按需展开；Review 保持明确 Task + Run 身份并直接呈现连续差异；Escape 隐藏侧栏并回到有效 opener；
 - 文件菜单在图片、视频、文件卡片、正文链接、文件树、文件预览标签和右栏图片上都是同样五项，显示出来的图片最上面另有复制图片，菜单里的按键与滚轮不翻动它所在的对话；右键、菜单键与 Shift+F10 均可打开，弹出前没有请求，Esc 返回焦点；不可点击的卡片可聚焦、读出文件名与大小、不读成按钮；置灰原因、断连、取消与迟到结果分别验证；长文件名、200% 缩放与约 390 px 窄窗换行不溢出，粗指针下卡片不低于 44 px；
 - 普通 Run start/terminal、新 pendingUi 和 usage revision 不自动开合右栏、不抢焦点；切换 Task 或对象失效不泄漏旧详情和已读取 bytes，晚到 Promise 不覆盖新对象；隐藏右栏保留当前 Task 会话，切换 Task 清空会话；
