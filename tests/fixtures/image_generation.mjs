@@ -61,6 +61,10 @@ let active = 0;
 let imageCalls = 0;
 let dialogueCalls = 0;
 let videoPolls = 0;
+let pictureDownloads = 0;
+// Where a "picture" mode's answer says its picture is: the test's transport
+// brings the made-up HTTPS origin here.
+const picturePath = "/out/a.png?Expires=1&Signature=synthetic-signature";
 let videoDownloads = 0;
 const pending = [];
 let paired = false;
@@ -92,10 +96,49 @@ function image(response) {
     }),
   );
 }
+// The picture's own server, no part of the gateway.
+function picture(request, response) {
+  pictureDownloads++;
+  trace({
+    kind: "picture_download",
+    method: request.method,
+    // Nothing the caller holds may come along.
+    credentials: Boolean(
+      request.headers.authorization ||
+      request.headers["proxy-authorization"] ||
+      request.headers.cookie ||
+      request.headers["x-api-key"],
+    ),
+    acceptEncoding: request.headersDistinct["accept-encoding"],
+  });
+  if (mode === "picture-missing") {
+    response.writeHead(404);
+    return response.end("<Error><Code>NoSuchKey</Code></Error>");
+  }
+  if (mode === "picture-redirect") {
+    response.writeHead(302, {
+      location: `http://127.0.0.1:${server.address().port}/forbidden`,
+    });
+    return response.end();
+  }
+  response.writeHead(200, {
+    "content-type": "image/png",
+    "content-length": png.length,
+  });
+  const half = png.subarray(0, png.length >> 1);
+  if (mode === "picture-broken" && pictureDownloads === 1)
+    return response.write(half, () => request.socket.destroy());
+  if (mode === "picture-hold") {
+    response.on("close", () => trace({ kind: "picture_closed" }));
+    return response.write(half);
+  }
+  response.end(png);
+}
 const server = createServer(async (request, response) => {
   try {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
+    if (request.url === picturePath) return picture(request, response);
     if (request.url === "/v1/videos" || request.url.startsWith("/v1/videos/")) {
       const videoAcceptEncoding = request.headersDistinct["accept-encoding"];
       const videoToken =
@@ -227,7 +270,7 @@ const server = createServer(async (request, response) => {
       if (
         !["fixture-image", "qwen-image-3.0-pro"].includes(payload.model) ||
         payload.n !== 1 ||
-        payload.response_format !== "b64_json" ||
+        payload.response_format !== "url" ||
         typeof payload.prompt !== "string"
       )
         throw Error("image payload");
@@ -289,6 +332,23 @@ const server = createServer(async (request, response) => {
             ],
           }),
         );
+      if (mode.startsWith("picture")) {
+        const url = {
+          "picture-data": `data:image/png;base64,${png.toString("base64")}`,
+          "picture-http": `http://pictures.fixture.invalid${picturePath}`,
+        }[mode];
+        response.writeHead(200, { "content-type": "application/json" });
+        return response.end(
+          JSON.stringify({
+            data: [
+              {
+                b64_json: "",
+                url: url ?? `https://pictures.fixture.invalid${picturePath}`,
+              },
+            ],
+          }),
+        );
+      }
       if (mode === "bad-json") return response.end("{");
       if (mode === "bad-base64")
         return response.end(JSON.stringify({ data: [{ b64_json: "!!!" }] }));
@@ -904,6 +964,7 @@ const server = createServer(async (request, response) => {
       );
     if (
       encoded.includes("synthetic-image-key") ||
+      encoded.includes("synthetic-signature") ||
       (!explicitImageRead && encoded.includes(png.toString("base64")))
     )
       throw Error("image secret/body leaked to conversation");

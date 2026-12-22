@@ -3198,7 +3198,7 @@ pub const Session = struct {
                 .invalid_arguments, .cancelled => .user,
                 .capacity => .internal,
                 .provider_rejected, .invalid_response, .unsupported_output => .external_service,
-                .unavailable, .not_sent, .outcome_unknown => .unknown,
+                .unavailable, .not_sent, .outcome_unknown, .download_failed => .unknown,
             },
             image_generation.OutputFailure.Code => switch (reason) {
                 .cancelled => .user,
@@ -3278,10 +3278,11 @@ pub const Session = struct {
         return wire.HOST_FAILED;
     }
 
-    /// GenerateImage's failure with what the provider answered, or where the
-    /// request failed, when the call got that far.
+    /// GenerateImage's failure with what its last request was answered, or
+    /// where that failed, when the call got that far: how the answer carried
+    /// the picture, and how often it was downloaded, tell which request it was.
     fn imageToolFailed(self: *Session, run_id: u64, reason: image_generation.Failure, evidence: ImageEvidence) u32 {
-        if (evidence.http_status == null and evidence.transport_error == null) return self.toolFailed(run_id, reason);
+        if (evidence.http_status == null and evidence.transport_error == null and evidence.answered_with == null) return self.toolFailed(run_id, reason);
         const log = @import("metawork_log_contract");
         const sink = self.agent_runtime.log_sink orelse return wire.HOST_FAILED;
         sink.record(if (reason == .cancelled) .info else .@"error", .@"host_tool.failed", .{
@@ -3293,15 +3294,36 @@ pub const Session = struct {
                 .invalid_arguments, .cancelled => log.Origin.user,
                 .capacity => .internal,
                 .provider_rejected, .invalid_response, .unsupported_output => .external_service,
+                .download_failed => if (evidence.http_status != null) log.Origin.external_service else .unknown,
                 .unavailable, .not_sent, .outcome_unknown => .unknown,
             },
             .http_status = evidence.http_status,
             .transport_error = evidence.transport_error,
+            .answered_with = evidence.answered_with,
+            .attempts = evidence.downloads,
         });
         return wire.HOST_FAILED;
     }
 
-    const ImageEvidence = struct { http_status: ?u16 = null, transport_error: ?image_generation.TransportError = null, reason: ?image_generation.Reason = null };
+    /// How a saved picture arrived. Nothing else says whether it was
+    /// downloaded, or how often that took.
+    fn imageSaved(self: *Session, run_id: u64, evidence: ImageEvidence) u32 {
+        if (self.agent_runtime.log_sink) |sink| sink.record(.info, .@"host_tool.image_saved", .{
+            .task_id = self.task_id,
+            .run_id = run_id,
+            .answered_with = evidence.answered_with,
+            .attempts = evidence.downloads,
+        });
+        return wire.HOST_OK;
+    }
+
+    const ImageEvidence = struct {
+        http_status: ?u16 = null,
+        transport_error: ?image_generation.TransportError = null,
+        answered_with: ?image_generation.AnsweredWith = null,
+        downloads: u8 = 0,
+        reason: ?image_generation.Reason = null,
+    };
 
     pub fn executeImage(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return wire.HOST_FATAL));
@@ -3334,7 +3356,7 @@ pub const Session = struct {
         result_out.* = .{ .ptr = @constCast(encoded.ptr), .len = encoded.len };
         _ = runtime.image_results_created.fetchAdd(1, .monotonic);
         return switch (outcome) {
-            .saved => wire.HOST_OK,
+            .saved => self.imageSaved(run_id, evidence),
             .failed => |reason| self.imageToolFailed(run_id, reason, evidence),
             .output_failure => |failure| self.toolFailed(run_id, failure.code),
         };
@@ -3434,7 +3456,13 @@ pub const Session = struct {
             .deadline_ns = 0,
             .io = runtime.io,
         };
-        defer evidence.* = .{ .http_status = call.http_status, .transport_error = call.transport_error, .reason = call.reason };
+        defer evidence.* = .{
+            .http_status = call.http_status,
+            .transport_error = call.transport_error,
+            .answered_with = call.answered_with,
+            .downloads = call.downloads,
+            .reason = call.reason,
+        };
         self.image_calls.append(&call.node);
         self.generated += 1;
         self.unlock();

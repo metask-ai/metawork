@@ -154,6 +154,7 @@ pub const Event = enum {
     @"agent.runtime_shutdown_failed",
     @"app.timer_gap",
     @"host_tool.failed",
+    @"host_tool.image_saved",
     @"http.request_failed",
     @"http.stats",
     @"http.connections_retired",

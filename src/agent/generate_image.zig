@@ -76,12 +76,14 @@ test "GenerateImage every valid receipt fits the minimum result budget including
 test "GenerateImage failures name a reason only when they have one" {
     var buffer: [image.min_result_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("{\"status\":\"provider_rejected\"}", try result(&buffer, .{ .failed = .provider_rejected }, null));
+    try std.testing.expectEqualStrings("{\"status\":\"download_failed\"}", try result(&buffer, .{ .failed = .download_failed }, null));
     for ([_]struct { image.Failure, image.Reason, []const u8 }{
         .{ .provider_rejected, .insufficient_balance, "{\"status\":\"provider_rejected\",\"reason\":\"insufficient_balance\"}" },
         .{ .provider_rejected, .quota_exhausted, "{\"status\":\"provider_rejected\",\"reason\":\"quota_exhausted\"}" },
         .{ .provider_rejected, .content_rejected, "{\"status\":\"provider_rejected\",\"reason\":\"content_rejected\"}" },
         .{ .outcome_unknown, .timeout, "{\"status\":\"outcome_unknown\",\"reason\":\"timeout\"}" },
         .{ .not_sent, .timeout, "{\"status\":\"not_sent\",\"reason\":\"timeout\"}" },
+        .{ .download_failed, .timeout, "{\"status\":\"download_failed\",\"reason\":\"timeout\"}" },
     }) |case| try std.testing.expectEqualStrings(case[2], try result(&buffer, .{ .failed = case[0] }, case[1]));
 }
 
