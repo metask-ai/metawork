@@ -357,9 +357,10 @@ export class TaskRequests {
     );
   }
   /**
-   * Continues the ended turn `sourceRunId` (#701). `text` is the message the
-   * user sees, in the interface language. A repeated command for the same
-   * turn is answered with the continuation it already started.
+   * Retries or continues the ended turn `sourceRunId` (#701). A retry sends
+   * its failed request again, and its `text` is null; a continue's `text` is
+   * the message the user sees, in the interface language. The same action
+   * repeated for the same turn is answered with the one it already started.
    */
   async recover(
     operationId: string,
