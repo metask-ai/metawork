@@ -22,6 +22,7 @@ import {
 import { navigationStore } from "../../../stores/navigation.ts";
 import { useStore } from "../../../stores/react/use-store.ts";
 import { snapshotStore } from "../../../stores/snapshot.ts";
+import { taskHasWork } from "../../../stores/selectors.ts";
 import { selectableTask } from "../../../stores/task-visibility.ts";
 import {
   draftWithoutAttachments,
@@ -38,7 +39,7 @@ import {
   TaskStopFeedbackController,
   type TaskStopFeedback,
 } from "../task-stop-feedback.ts";
-import { localSubmissionQueued, taskHasWork } from "../message-queue.ts";
+import { localSubmissionQueued } from "../message-queue.ts";
 import type { DraftAudience } from "./attachments.ts";
 import type { ComposerDrafts } from "./drafts.ts";
 import { newComposerOperationId } from "../drafts.ts";
@@ -200,6 +201,12 @@ export type ComposerSubmissionInput = {
   readingAnchor(task: TaskView | null, sequence: number): LocalSubmissionAnchor;
   /** The Run's: keeps a Task's history back to `runId` (features/tasks). */
   retainHistory(taskId: string, runId: string): void;
+  /** The Run's: notes a message the user sends to a Task (features/tasks). */
+  noteSentInput(
+    taskId: string,
+    operationId: string,
+    delivery: InputDelivery,
+  ): void;
 };
 
 /** One message for `send`, after its draft was admitted. */
@@ -792,6 +799,7 @@ export function useComposerSubmission(input: ComposerSubmissionInput) {
       snapshotStore.get()?.tasks.find((task) => task.id === taskId) ?? null,
       ++localSubmissionSequence.current,
     );
+    if (taskId) input.noteSentInput(taskId, operationId, request.delivery);
     const retained = localSubmissionsRef.current.filter(
       (entry) => entry.reusableDraft,
     );

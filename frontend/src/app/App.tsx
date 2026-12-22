@@ -531,6 +531,7 @@ function AppContent() {
     },
     readingAnchor: localReadingAnchor,
     retainHistory: run.retainHistory,
+    noteSentInput: run.noteSentInput,
   });
   const {
     setNewTaskApprovalOverride,

@@ -29,6 +29,18 @@ export function pendingInputContinuation(
     : null;
 }
 
+/**
+ * Whether the Task has work in hand: an operation, a continuation or a
+ * waiting message. A message sent now waits in its queue.
+ */
+export function taskHasWork(task: TaskView | null | undefined) {
+  return Boolean(
+    task?.activeOperation ||
+    pendingInputContinuation(task ?? null) ||
+    task?.inputSubmissions.some((record) => record.state === "waiting"),
+  );
+}
+
 function activeCompact(task: TaskNavigation) {
   if (!("compacts" in task))
     return task.activeCompactPhase === null

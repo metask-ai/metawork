@@ -3,6 +3,7 @@ import type {
   AppSnapshot,
   FilePreviewLoadOptions,
   FileTarget,
+  InputDelivery,
   MediaTarget,
   SendInputReason,
   SendInputResult,
@@ -26,6 +27,8 @@ import {
   type ShellStatus,
   type StatusAudience,
 } from "../../../stores/feedback-state.ts";
+import { taskHasWork } from "../../../stores/selectors.ts";
+import { snapshotStore } from "../../../stores/snapshot.ts";
 import {
   earlierHistoryGoal,
   historyProgress,
@@ -207,6 +210,24 @@ export function useTaskRun(input: TaskRunInput) {
     [client],
   );
 
+  /**
+   * Notes an input the user sends to a Task themselves, as it goes: once it
+   * reads in the conversation, the conversation shows it and follows. A
+   * message that waits in the Task's queue is not noted, so the reader keeps
+   * their place now and when its turn starts by itself.
+   */
+  function noteSentInput(
+    taskId: string,
+    operationId: string,
+    delivery: InputDelivery = "next_run",
+  ) {
+    const working = taskHasWork(
+      snapshotStore.get()?.tasks.find((task) => task.id === taskId),
+    );
+    if (working && delivery === "next_run") return;
+    taskReadingMemory.sent.set(taskId, { operationId, intoRun: working });
+  }
+
   // The Host result is already committed. A failed follow-up refresh is
   // published by the connection owner, never reported as a failed operation.
   async function refreshCommittedView() {
@@ -224,6 +245,7 @@ export function useTaskRun(input: TaskRunInput) {
     const audience = { scope: "task" as const, taskId };
     const token = feedback.begin(`input-retry:${key}`, audience);
     const operationId = newOperationId();
+    if (!discard) noteSentInput(taskId, operationId);
     let current = true;
     try {
       const outcome = await request.run<SendInputResult | boolean>(() =>
@@ -299,6 +321,8 @@ export function useTaskRun(input: TaskRunInput) {
     const audience = { scope: "task" as const, taskId };
     const token = feedback.begin(key, audience);
     const operationId = newOperationId();
+    // An edit takes the place of its turn; it never waits in the queue.
+    taskReadingMemory.sent.set(taskId, { operationId, intoRun: false });
     try {
       const result = await client.tasks.editInput(operationId, taskId, runId, {
         kind: "text",
@@ -351,6 +375,7 @@ export function useTaskRun(input: TaskRunInput) {
     const operationId =
       unconfirmedRecoveries.current.get(unconfirmed) ?? newOperationId();
     unconfirmedRecoveries.current.set(unconfirmed, operationId);
+    noteSentInput(taskId, operationId);
     let current = true;
     try {
       const outcome = await request.run(() =>
@@ -608,6 +633,7 @@ export function useTaskRun(input: TaskRunInput) {
   const startGeneration = useCallback(() => {
     setHistoryRequests({});
     taskReadingMemory.reading.clear();
+    taskReadingMemory.sent.clear();
     taskReadingMemory.processDisclosure.clear();
     taskReadingMemory.toolDisclosure.clear();
   }, [taskReadingMemory]);
@@ -658,6 +684,7 @@ export function useTaskRun(input: TaskRunInput) {
     },
     /** Keeps the shown Task's history loaded down to a Run. */
     retainHistory: retainTaskHistory,
+    noteSentInput,
     loadRunTools,
     loadAttachmentThumbnail,
     loadFilePreview,

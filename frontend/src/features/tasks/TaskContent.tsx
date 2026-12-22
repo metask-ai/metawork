@@ -83,6 +83,7 @@ import { Button } from "../../components/ui/button.tsx";
 import { useAutosizeTextarea } from "../../components/ui/textarea.tsx";
 import { useI18n, type I18nValue, type MessageId } from "../../i18n/context.ts";
 import { formatInteger } from "../../i18n/formatters.ts";
+import { isRunInFlight } from "../../stores/selectors.ts";
 import {
   RunProcess,
   RunStage,
@@ -130,6 +131,32 @@ type ReadingState = {
     neighbors?: { id: string; offset: number }[];
   };
 };
+/** An input the user sent to a Task that its conversation has not shown yet. */
+type SentInput = {
+  operationId: string;
+  /**
+   * Sent into the Run that was going. Should that Run not take it, it waits
+   * in the queue and later starts a turn by itself, which is not the user
+   * sending it.
+   */
+  intoRun: boolean;
+};
+/** Whether an input the user sent reads at the end of the conversation now. */
+function sentInputShown(
+  task: TaskView,
+  local: readonly LocalReadingInput[] | undefined,
+  { operationId, intoRun }: SentInput,
+) {
+  const latest = task.runs.at(-1);
+  if (intoRun)
+    return latest?.additionalInputs.some(
+      (input) => input.operationId === operationId,
+    );
+  return (
+    latest?.submission?.operationId === operationId ||
+    local?.some((input) => input.operationId === operationId)
+  );
+}
 function readingAnchor(viewport: HTMLDivElement): ReadingState["anchor"] {
   const bounds = viewport.getBoundingClientRect();
   const entries = [
@@ -194,6 +221,8 @@ function restoreReadingAnchor(viewport: HTMLDivElement, saved: ReadingState) {
 export function createTaskReadingMemory() {
   const memory = {
     reading: new Map<string, ReadingState>(),
+    /** The last input the user sent to each Task, until it shows there. */
+    sent: new Map<string, SentInput>(),
     processDisclosure: new Map<string, boolean>(),
     toolDisclosure: new Map<string, ReadonlySet<string>>(),
   };
@@ -206,8 +235,9 @@ export function createTaskReadingMemory() {
         runIds: ReadonlySet<string>;
       },
     ) {
-      for (const taskId of memory.reading.keys())
-        if (!taskIds.has(taskId)) memory.reading.delete(taskId);
+      for (const entries of [memory.reading, memory.sent])
+        for (const taskId of entries.keys())
+          if (!taskIds.has(taskId)) entries.delete(taskId);
       for (const entries of [memory.processDisclosure, memory.toolDisclosure]) {
         for (const key of entries.keys()) {
           const [taskId, runId] = key.split(":");
@@ -853,7 +883,8 @@ export function TaskContent({
   }, [toolsCache, task?.id, securityEpoch]);
   const viewport = useRef<HTMLDivElement>(null);
   const [localMemory] = useState(createTaskReadingMemory);
-  const { reading, processDisclosure, toolDisclosure } = memory ?? localMemory;
+  const { reading, sent, processDisclosure, toolDisclosure } =
+    memory ?? localMemory;
   const restoringTask = useRef<string | null>(null);
   /**
    * Where this view last put the scroll position or saw it settle. A scroll
@@ -863,11 +894,11 @@ export function TaskContent({
   /** Runs while the reader's scrolling waits to settle. */
   const readerScroll = useRef<ReturnType<typeof setTimeout> | null>(null);
   /**
-   * How far above the bottom the reader's latest scroll event left them.
-   * Output that arrives while their scrolling settles moves the bottom away,
-   * and that distance is not theirs.
+   * Where the reader's latest scroll event left them, and how far above the
+   * bottom. Output that arrives while their scrolling settles moves the
+   * bottom away, and that distance is not theirs.
    */
-  const readerDistance = useRef<number | null>(null);
+  const readerAt = useRef<{ top: number; distance: number } | null>(null);
   /** Destination of a smooth scroll this view started, until it ends. */
   const smoothTarget = useRef<number | null>(null);
   /** Records a position this view set; it replaces any smooth scroll. */
@@ -878,7 +909,7 @@ export function TaskContent({
   function cancelReaderScroll() {
     if (readerScroll.current !== null) clearTimeout(readerScroll.current);
     readerScroll.current = null;
-    readerDistance.current = null;
+    readerAt.current = null;
   }
 
   const previousTaskId = useRef<string | null>(null);
@@ -887,6 +918,8 @@ export function TaskContent({
     taskId: string;
     firstRunId: string | null;
     height: number;
+    /** The Run in flight then. */
+    activeRunId: string | null;
   } | null>(null);
   const [showJumpLatest, setShowJumpLatest] = useState(false);
   const [railPosition] = useState(createRailPosition);
@@ -1239,12 +1272,19 @@ export function TaskContent({
     const taskId = task?.id ?? null;
     const before = previousLayout.current;
     const firstRunId = task?.runs[0]?.id ?? null;
+    const activeRunId = task && isRunInFlight(task) ? task.currentRunId : null;
     previousLayout.current = taskId
-      ? { taskId, firstRunId, height: node.scrollHeight }
+      ? { taskId, firstRunId, height: node.scrollHeight, activeRunId }
       : null;
+    // The turn on screen ended with this commit, whether or not a queued
+    // message started the next one in it.
+    const turnEnded =
+      before?.taskId === taskId &&
+      before.activeRunId !== null &&
+      before.activeRunId !== activeRunId;
     // Scrolling in the Task shown before does not carry over to this one.
     if (previousTaskId.current !== taskId) cancelReaderScroll();
-    if (!taskId) {
+    if (!task || !taskId) {
       node.scrollTop = 0;
       placed(node);
       setShowJumpLatest(false);
@@ -1271,7 +1311,7 @@ export function TaskContent({
         node.scrollTop = saved.scrollTop;
       placed(node);
       if (saved) reading.set(taskId, { ...saved, scrollTop: node.scrollTop });
-      setShowJumpLatest(saved ? !saved.followingLatest : false);
+      settlePosition(node, task);
       previousTaskId.current = taskId;
       return;
     }
@@ -1287,10 +1327,14 @@ export function TaskContent({
     if (saved && !saved.followingLatest && restoreReadingAnchor(node, saved)) {
       placed(node);
       reading.set(taskId, { ...saved, scrollTop: node.scrollTop });
-      setShowJumpLatest(true);
+      settlePosition(node, task, turnEnded);
       return;
     }
-    if (prepended) {
+    // Earlier history leaves a view that follows at the bottom.
+    if (
+      prepended &&
+      (readerScroll.current !== null || saved?.followingLatest === false)
+    ) {
       node.scrollTop =
         (saved?.scrollTop ?? node.scrollTop) +
         node.scrollHeight -
@@ -1300,18 +1344,14 @@ export function TaskContent({
         scrollTop: node.scrollTop,
         followingLatest: false,
       });
-      setShowJumpLatest(true);
+      settlePosition(node, task, turnEnded);
       return;
     }
     if (!saved || saved.followingLatest) {
       node.scrollTop = node.scrollHeight;
       placed(node);
-      reading.set(taskId, {
-        scrollTop: node.scrollTop,
-        followingLatest: true,
-      });
-      setShowJumpLatest(false);
-    }
+      follow(node, taskId);
+    } else settlePosition(node, task, turnEnded);
   }, [task?.id, task?.runs, revision, history?.loading]);
   useLayoutEffect(() => {
     historyRequestPending.current = history?.loading ?? false;
@@ -1328,6 +1368,23 @@ export function TaskContent({
     }
     if (restoringTask.current !== null) return;
     if (scrollToRun(pendingJump.runId)) setPendingJump(null);
+  });
+  // What the user sent themselves brings the view to the latest once it
+  // reads in the conversation, from wherever they were and before any
+  // position still waiting for history is restored.
+  useLayoutEffect(() => {
+    const node = viewport.current;
+    const input = task && sent.get(task.id);
+    if (!node || !input || !sentInputShown(task, localSubmissions, input))
+      return;
+    sent.delete(task.id);
+    cancelPendingJump();
+    cancelReaderScroll();
+    restoringTask.current = null;
+    previousTaskId.current = task.id;
+    node.scrollTop = node.scrollHeight;
+    placed(node);
+    follow(node, task.id);
   });
   // The rail follows the reading position without re-rendering the
   // conversation; only a change of overflow re-renders this component.
@@ -1353,6 +1410,35 @@ export function TaskContent({
     const overflow = node.scrollHeight > node.clientHeight + 1;
     if (overflow !== scrollable) setScrollable(overflow);
   });
+  /** The latest output is followed from where this view is, or is going. */
+  function follow(node: HTMLDivElement, taskId: string) {
+    reading.set(taskId, {
+      scrollTop: smoothTarget.current ?? node.scrollTop,
+      followingLatest: true,
+    });
+    railPosition.set(railCurrentRun(rail, null, true));
+    setShowJumpLatest(false);
+  }
+  /**
+   * What the position means once this view or the layout, not the reader,
+   * has moved it. Between turns, and as one ends, the very bottom is the
+   * latest, so following goes on from there. During a turn it is not: a step
+   * folding away brings the bottom up to someone reading above it, and the
+   * next output would take them along. The jump shows only while something
+   * lies below.
+   */
+  function settlePosition(
+    node: HTMLDivElement,
+    shown: TaskView,
+    turnEnded = false,
+  ) {
+    const following = reading.get(shown.id)?.followingLatest ?? true;
+    const below =
+      scrollFloor(node) - (smoothTarget.current ?? node.scrollTop) >= 1;
+    if (!following && !below && (turnEnded || !isRunInFlight(shown)))
+      follow(node, shown.id);
+    else setShowJumpLatest(!following && below);
+  }
   /**
    * Whether the reader is scrolling is read from the position alone: a
    * scroll event that does not land where this view last put the position
@@ -1379,20 +1465,27 @@ export function TaskContent({
       Math.abs(node.scrollTop - placedAt) <= 0.5
     ) {
       placedTop.current = node.scrollTop;
+      settlePosition(node, task);
       return;
     }
     if (floor - node.scrollTop < 1) {
+      const reader = readerAt.current;
+      if (reader && node.scrollTop < reader.top && isRunInFlight(task)) {
+        // Content shrank under a reader still scrolling: the bottom came up
+        // to them, they did not reach it.
+        reader.top = node.scrollTop;
+        settlePosition(node, task);
+        return;
+      }
       cancelReaderScroll();
       placedTop.current = node.scrollTop;
-      reading.set(task.id, {
-        scrollTop: node.scrollTop,
-        followingLatest: true,
-      });
-      railPosition.set(railCurrentRun(rail, null, true));
-      setShowJumpLatest(false);
+      follow(node, task.id);
       return;
     }
-    readerDistance.current = floor - node.scrollTop;
+    readerAt.current = {
+      top: node.scrollTop,
+      distance: floor - node.scrollTop,
+    };
     readerScroll.current ??= setTimeout(
       settleReaderScroll,
       readerScrollSettleMs,
@@ -1408,15 +1501,16 @@ export function TaskContent({
       anchor,
     });
     railPosition.set(railCurrentRun(rail, anchor?.runId ?? null, false));
+    settlePosition(node, task);
     if (node.scrollTop < saved.scrollTop) loadEarlierHistory();
   }
   const settleReaderScroll = useEventCallback(() => {
     if (readerScroll.current === null) return;
-    const distance = readerDistance.current;
+    const distance = readerAt.current?.distance;
     cancelReaderScroll();
     const node = viewport.current;
     if (node && task && restoringTask.current === null)
-      settleReading(node, task.id, distance ?? undefined);
+      settleReading(node, task, distance);
   });
   /**
    * How far above the bottom scrolling stopped decides following: near the
@@ -1425,30 +1519,25 @@ export function TaskContent({
    */
   function settleReading(
     node: HTMLDivElement,
-    taskId: string,
+    shown: TaskView,
     distance = scrollFloor(node) - node.scrollTop,
   ) {
     if (distance <= followDistance) {
       node.scrollTop = node.scrollHeight;
       placed(node);
-      reading.set(taskId, {
-        scrollTop: node.scrollTop,
-        followingLatest: true,
-      });
-      railPosition.set(railCurrentRun(rail, null, true));
-      setShowJumpLatest(false);
+      follow(node, shown.id);
       return;
     }
     const scrolledUp = node.scrollTop < (placedTop.current ?? node.scrollTop);
     placedTop.current = node.scrollTop;
     const anchor = readingAnchor(node);
-    reading.set(taskId, {
+    reading.set(shown.id, {
       scrollTop: node.scrollTop,
       followingLatest: false,
       anchor,
     });
     railPosition.set(railCurrentRun(rail, anchor?.runId ?? null, false));
-    setShowJumpLatest(true);
+    settlePosition(node, shown);
     if (scrolledUp) loadEarlierHistory();
   }
   /** A smooth scroll this view started has ended; short of its target, the reader stopped it. */
@@ -1459,7 +1548,7 @@ export function TaskContent({
       Math.abs(node.scrollTop - Math.min(target, scrollFloor(node))) >
         followDistance
     )
-      settleReading(node, task.id);
+      settleReading(node, task);
     else placedTop.current = node.scrollTop;
   }
   function onViewportScrollEnd() {
@@ -1515,18 +1604,13 @@ export function TaskContent({
     if (!node || !task) return;
     cancelPendingJump();
     cancelReaderScroll();
-    reading.set(task.id, {
-      scrollTop: node.scrollHeight,
-      followingLatest: true,
-    });
-    railPosition.set(railCurrentRun(rail, null, true));
     const floor = scrollFloor(node);
     if (floor - node.scrollTop < 1) placed(node);
     else {
       smoothTarget.current = floor;
       node.scrollTo({ top: node.scrollHeight, behavior: "smooth" });
     }
-    setShowJumpLatest(false);
+    follow(node, task.id);
   }
   /** Ends a waiting rail jump and stops the history it asked for. */
   function cancelPendingJump() {
@@ -1615,7 +1699,7 @@ export function TaskContent({
       followingLatest: false,
       anchor: readingAnchor(node),
     });
-    setShowJumpLatest(true);
+    setShowJumpLatest(scrollFloor(node) - node.scrollTop >= 1);
     setPendingJump({
       taskId: task.id,
       runId,
@@ -1640,24 +1724,34 @@ export function TaskContent({
     });
     setShowJumpLatest(false);
   }, [task?.id]);
+  const onLayoutResize = useEventCallback(() => {
+    const node = viewport.current;
+    // While the reader's scrolling settles, the position stays theirs.
+    if (
+      !node ||
+      !task ||
+      restoringTask.current !== null ||
+      readerScroll.current !== null
+    )
+      return;
+    const saved = reading.get(task.id);
+    if (!saved || saved.followingLatest) {
+      node.scrollTop = node.scrollHeight;
+      placed(node);
+      return;
+    }
+    if (restoreReadingAnchor(node, saved)) placed(node);
+    reading.set(task.id, { ...saved, scrollTop: node.scrollTop });
+    settlePosition(node, task);
+  });
   useEffect(() => {
     const node = viewport.current;
     const content = node?.firstElementChild;
     if (!node || !content || !task || typeof ResizeObserver === "undefined")
       return;
-    const observer = new ResizeObserver(() => {
-      const saved = reading.get(task.id);
-      // While the reader's scrolling settles, the position stays theirs.
-      if (restoringTask.current !== null || readerScroll.current !== null)
-        return;
-      if (!saved || saved.followingLatest) {
-        node.scrollTop = node.scrollHeight;
-        placed(node);
-      } else {
-        if (restoreReadingAnchor(node, saved)) placed(node);
-        reading.set(task.id, { ...saved, scrollTop: node.scrollTop });
-      }
-    });
+    const observer = new ResizeObserver(onLayoutResize);
+    // What lies below also changes with the height of the viewport.
+    observer.observe(node);
     observer.observe(content);
     return () => observer.disconnect();
   }, [task?.id, reading]);

@@ -13,7 +13,8 @@ import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 // and the discard of a failed message, the resend and the delete of a stopped
 // one, the edit of a message already sent, the continuation of an ended turn,
 // the restart of the execution process, the retry of a Session close, and the
-// compaction, with the feedback each shows and the committed view each reads.
+// compaction, with the feedback each shows and the committed view each reads;
+// and where the conversation stands after each way the user sends something.
 // The AppConnection never talks to a Host: the test raises its callbacks, so
 // a snapshot, a new generation and each wait for a committed view happen
 // where the test says. The Host commands are answered at the client's native
@@ -130,6 +131,8 @@ const command = {
   recover: "metawork.tasks.recover",
   deleteInput: "metawork.tasks.deleteInput",
   restartExecution: "metawork.execution.restart",
+  sendInput: "metawork.tasks.sendInput",
+  insertInput: "metawork.tasks.insertInput",
 };
 
 function deferred() {
@@ -985,3 +988,283 @@ test("the Composer's file picker loads earlier files through the Run's history",
   );
   await waitFor(() => assert.ok(app.scope().beforeRunId !== null));
 });
+
+/**
+ * Lays the conversation out as a browser does, across its remounts: a 400px
+ * viewport over content `height` px high, which holds the position within it.
+ */
+function layOutConversation(ctx, height) {
+  const tops = new WeakMap();
+  const conversation = (element) =>
+    element.classList.contains("ai-conversation-viewport");
+  const geometry = {
+    scrollHeight: { get: (element) => (conversation(element) ? height : 0) },
+    clientHeight: { get: (element) => (conversation(element) ? 400 : 0) },
+    scrollTop: {
+      get: (element) => tops.get(element) ?? 0,
+      set: (element, value) =>
+        tops.set(
+          element,
+          conversation(element)
+            ? Math.max(0, Math.min(value, height - 400))
+            : value,
+        ),
+    },
+  };
+  for (const [name, { get, set }] of Object.entries(geometry))
+    Object.defineProperty(HTMLElement.prototype, name, {
+      configurable: true,
+      get() {
+        return get(this);
+      },
+      set(value) {
+        set?.(this, value);
+      },
+    });
+  ctx.after(() => {
+    for (const name of Object.keys(geometry))
+      delete HTMLElement.prototype[name];
+  });
+  const viewport = () => document.querySelector(".ai-conversation-viewport");
+  return {
+    latest: height - 400,
+    top: () => viewport().scrollTop,
+    /** The reader scrolls up to `top` and stops there. */
+    scrollUp(top) {
+      viewport().scrollTop = top;
+      fireEvent.scroll(viewport());
+      fireEvent(viewport(), new window.Event("scrollend"));
+      assert.equal(jumpShown(), true);
+    },
+  };
+}
+const jumpShown = () =>
+  screen.queryByRole("button", { name: t("task.jump_latest") }) !== null;
+
+/** The Task's Run `id`, still going, started by `operationId` if by a message. */
+function goingRun(id, operationId = null, additionalInputs = []) {
+  return Object.assign(structuredClone(fixture.tasks[0].runs[0]), {
+    id,
+    additionalInputs,
+    submission: operationId && {
+      operationId,
+      receivedAtUnixMs: null,
+      presentationOrder: "9",
+      anchorRunId: null,
+      afterOutputCount: 0,
+    },
+  });
+}
+function working(task, ...runs) {
+  Object.assign(task, {
+    runs,
+    currentRunId: runs.at(-1).id,
+    currentRunPhase: "running",
+    activeOperation: { kind: "run", id: runs.at(-1).id },
+  });
+}
+/** A message waiting in the Task's queue. */
+const queuedInput = (operationId, phase = "queued") => ({
+  ...failedInput(operationId),
+  state: "waiting",
+  reason: null,
+  retryAvailable: undefined,
+  queue: { phase, insertBlocker: null, insertNotice: null },
+});
+const takenInput = (operationId) => ({
+  submission: null,
+  id: "1",
+  afterOutputCount: 0,
+  operationId,
+  text: "And the tests",
+  redacted: false,
+  sequence: 1,
+  adoptedTurn: null,
+  order: null,
+  state: "pending",
+  transferredToRunId: null,
+  continuationReason: null,
+});
+
+function typeAndSend(text, keys = {}) {
+  fireEvent.change(composerInput(), { target: { value: text } });
+  fireEvent.keyDown(composerInput(), { key: "Enter", ...keys });
+}
+
+test("a message to an idle Task brings a scrolled-up conversation to the latest at once, and a refusal leaves it there", async (ctx) => {
+  const view = layOutConversation(ctx, 2000);
+  const app = await renderApp(ctx, {
+    setup: (task) => (task.runs = [finishedRun()]),
+  });
+  view.scrollUp(300);
+  typeAndSend("Check again");
+  await waitFor(() => assert.equal(app.named(command.sendInput).length, 1));
+  const [, { operationId }] = app.named(command.sendInput)[0];
+  assert.equal(view.top(), view.latest);
+  assert.equal(jumpShown(), false);
+  // The message stays at the end of the conversation with its reason.
+  await app.answer(command.sendInput, refused("3", operationId, "task_busy"));
+  await app.viewsRead();
+  assert.equal(view.top(), view.latest);
+  assert.equal(screen.getAllByText("Check again").length, 1);
+});
+
+test("a queued message moves nothing when it is sent, waits or starts its turn", async (ctx) => {
+  const view = layOutConversation(ctx, 2000);
+  const app = await renderApp(ctx, {
+    setup: (task) => working(task, goingRun("7")),
+  });
+  view.scrollUp(300);
+  typeAndSend("Afterwards");
+  await waitFor(() => assert.equal(app.named(command.sendInput).length, 1));
+  const [, { operationId, delivery }] = app.named(command.sendInput)[0];
+  assert.equal(delivery, "next_run");
+  assert.equal(view.top(), 300);
+  await app.answer(command.sendInput, accepted("3", operationId));
+  app.task.inputSubmissions = [queuedInput(operationId)];
+  await app.publish();
+  assert.equal(view.top(), 300);
+  app.task.inputSubmissions = [];
+  working(app.task, finishedRun({ id: "7" }), goingRun("8", operationId));
+  await app.publish();
+  assert.equal(view.top(), 300);
+  assert.equal(jumpShown(), true);
+});
+
+/** The ways to add to the turn that is going; each leaves its command. */
+const insertions = [
+  {
+    name: "Ctrl+Enter with a draft",
+    inputs: [],
+    insert: () => typeAndSend("And the tests", { ctrlKey: true }),
+    sent: command.sendInput,
+  },
+  {
+    name: "Insert now in the queue",
+    inputs: [queuedInput("queued-1")],
+    insert: () =>
+      fireEvent.click(
+        screen.getByRole("button", { name: t("queue.insert_now") }),
+      ),
+    sent: command.insertInput,
+  },
+];
+for (const { name, inputs, insert, sent } of insertions) {
+  /** Task 3 at work, its conversation scrolled up, once `insert` was sent. */
+  async function inserted(ctx) {
+    const view = layOutConversation(ctx, 2000);
+    const app = await renderApp(ctx, {
+      setup: (task) => {
+        working(task, goingRun("7"));
+        task.inputSubmissions = structuredClone(inputs);
+      },
+    });
+    view.scrollUp(300);
+    insert();
+    await waitFor(() => assert.equal(app.named(sent).length, 1));
+    const [, { operationId }] = app.named(sent)[0];
+    app.task.inputSubmissions = [queuedInput(operationId, "inserting")];
+    await app.publish();
+    // It still waits above the Composer; the conversation shows nothing new.
+    assert.equal(view.top(), 300);
+    return { app, view, operationId };
+  }
+
+  test(`${name} brings the conversation to the latest once the turn takes the message`, async (ctx) => {
+    const { app, view, operationId } = await inserted(ctx);
+    await app.answer(sent, accepted("3", operationId));
+    // Another message queued meanwhile does not take the place of this one.
+    const before = app.named(command.sendInput).length;
+    typeAndSend("Afterwards");
+    await waitFor(() =>
+      assert.equal(app.named(command.sendInput).length, before + 1),
+    );
+    assert.equal(view.top(), 300);
+    app.task.inputSubmissions = [];
+    working(app.task, goingRun("7", null, [takenInput(operationId)]));
+    await app.publish();
+    assert.equal(view.top(), view.latest);
+    assert.equal(jumpShown(), false);
+  });
+
+  test(`${name} moves nothing when the message waits for a turn of its own after all`, async (ctx) => {
+    const { app, view, operationId } = await inserted(ctx);
+    app.task.inputSubmissions = [queuedInput(operationId)];
+    await app.publish();
+    app.task.inputSubmissions = [];
+    working(app.task, finishedRun({ id: "7" }), goingRun("8", operationId));
+    await app.publish();
+    assert.equal(view.top(), 300);
+    assert.equal(jumpShown(), true);
+  });
+}
+
+for (const { name, setup, start, sent } of [
+  {
+    name: "Continue",
+    setup: continuableTask,
+    start: async () =>
+      fireEvent.click(
+        await screen.findByRole("button", { name: t("run.continue") }),
+      ),
+    sent: command.recover,
+  },
+  {
+    name: "Retry",
+    setup: (task) => {
+      continuableTask(task);
+      task.runs[0].recovery = { action: "retry", blocker: null };
+    },
+    start: async () =>
+      fireEvent.click(
+        await screen.findByRole("button", { name: t("run.retry") }),
+      ),
+    sent: command.recover,
+  },
+  {
+    name: "Resending a message that did not run",
+    setup: (task) => {
+      task.runs = [finishedRun()];
+      task.inputSubmissions = [failedInput()];
+    },
+    start: async () =>
+      fireEvent.click(
+        await screen.findByRole("button", { name: t("input.retry_original") }),
+      ),
+    sent: command.retryInput,
+  },
+  {
+    // Its queued messages stop with the edit, which waits behind none.
+    name: "Editing an earlier message",
+    setup: editableTask,
+    start: () => edit("Edited request"),
+    sent: command.editInput,
+  },
+])
+  test(`${name} brings the conversation to the latest once its turn starts, and moves nothing if refused`, async (ctx) => {
+    const view = layOutConversation(ctx, 2000);
+    const app = await renderApp(ctx, { setup });
+    view.scrollUp(300);
+    await start();
+    await waitFor(() => assert.equal(app.named(sent).length, 1));
+    const [, first] = app.named(sent)[0];
+    assert.equal(view.top(), 300);
+    await app.answer(sent, refused("3", first.operationId, "task_busy"));
+    await app.viewsRead();
+    await app.publish();
+    assert.equal(view.top(), 300);
+    assert.equal(jumpShown(), true);
+    if (sent === command.editInput)
+      fireEvent.click(screen.getByRole("button", { name: t("run.submit") }));
+    else await start();
+    await waitFor(() => assert.equal(app.named(sent).length, 2));
+    const [, { operationId }] = app.named(sent)[1];
+    await app.answer(sent, accepted("3", operationId));
+    app.task.inputSubmissions = [];
+    working(app.task, ...app.task.runs, goingRun("9", operationId));
+    // An edit replaces turns, which starts the history over.
+    if (sent === command.editInput) app.snapshot.historyEpoch = "2";
+    await app.publish();
+    assert.equal(view.top(), view.latest);
+    assert.equal(jumpShown(), false);
+  });

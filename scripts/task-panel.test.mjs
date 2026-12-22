@@ -4552,19 +4552,25 @@ function streamingTask(text) {
   });
 }
 
-/** Captures the conversation's ResizeObserver callback for the test body. */
+/**
+ * Captures the conversation's ResizeObserver callback, and what it observes,
+ * for the test body.
+ */
 function withResizeObserver(body) {
   const previousObserver = globalThis.ResizeObserver;
   let resize;
+  const observed = [];
   globalThis.ResizeObserver = class {
     constructor(callback) {
       resize = callback;
     }
-    observe() {}
+    observe(target) {
+      observed.push(target);
+    }
     disconnect() {}
   };
   try {
-    body(() => act(() => resize()));
+    body(() => act(() => resize()), observed);
   } finally {
     globalThis.ResizeObserver = previousObserver;
   }
@@ -4583,24 +4589,45 @@ function followingConversation(options = {}) {
   const view = render(taskContentElement(streamingTask(text), "1", options));
   const viewport = document.querySelector(".ai-conversation-viewport");
   let height = 1000;
+  let visible = 400;
   let top = 600;
-  const floor = () => Math.max(0, height - 400);
+  const floor = () => Math.max(0, height - visible);
   Object.defineProperties(viewport, {
     scrollHeight: { configurable: true, get: () => height },
-    clientHeight: { configurable: true, value: 400 },
+    clientHeight: { configurable: true, get: () => visible },
     scrollTop: {
       configurable: true,
-      get: () => Math.min(top, floor()),
+      get: () => top,
       set: (value) => {
         top = Math.max(0, Math.min(value, floor()));
       },
     },
   });
+  // Shrinking for a moment moves the position for good, as in a browser.
+  const setHeight = (value, viewportHeight = visible) => {
+    height = value;
+    visible = viewportHeight;
+    top = Math.min(top, floor());
+  };
   fireEvent.scroll(viewport);
   return {
     viewport,
-    setHeight: (value) => {
-      height = value;
+    setHeight,
+    /** The reader scrolls to `value` and stops there. */
+    scrollTo: (value) => {
+      viewport.scrollTop = value;
+      fireEvent.scroll(viewport);
+      scrollEnd(viewport);
+    },
+    /** Shows `value`, whose content is `contentHeight` high. */
+    show: (value, contentHeight, overrides = {}) => {
+      setHeight(contentHeight);
+      view.rerender(
+        taskContentElement(value, String(++revision), {
+          ...options,
+          ...overrides,
+        }),
+      );
     },
     /** New output makes the content 200px taller. */
     output: () => {
@@ -4791,6 +4818,285 @@ test("the reader stops Jump to latest's smooth scroll where it is, and that plac
   viewport.scrollTop = 700;
   fireEvent.scroll(viewport);
   scrollEnd(viewport);
+  assert.equal(jumpToLatestShown(), true);
+});
+
+/** The streaming Task once its Run has ended and its process has folded. */
+const endedTask = (overrides = {}) =>
+  task({ runs: [run({ id: "9" })], ...overrides });
+/** The ended Task with one more Run, still going, after it. */
+function nextTurnTask(nextRun = {}, overrides = {}) {
+  return task({
+    currentRunId: "10",
+    currentRunPhase: "running",
+    runs: [
+      run({ id: "9" }),
+      { ...streamingTask("next").runs[0], id: "10", ...nextRun },
+    ],
+    ...overrides,
+  });
+}
+/** Where an input the user or the queue sent reads in a Run. */
+const submitted = (operationId) => ({
+  operationId,
+  anchorRunId: null,
+  afterOutputCount: 0,
+  presentationOrder: "1",
+  receivedAtUnixMs: null,
+});
+const following = (memory, id = "3") =>
+  memory.reading.get(id)?.followingLatest ?? true;
+
+test("a turn that folds away to one screen hides the jump and follows the next turn", () => {
+  const memory = createTaskReadingMemory();
+  const { viewport, scrollTo, show } = followingConversation({ memory });
+  scrollTo(100);
+  assert.equal(jumpToLatestShown(), true);
+  show(endedTask(), 380);
+  assert.equal(jumpToLatestShown(), false);
+  assert.equal(following(memory), true);
+  show(nextTurnTask(), 1400);
+  assert.equal(viewport.scrollTop, 1000);
+  assert.equal(jumpToLatestShown(), false);
+});
+
+test("a long conversation whose ended turn folds up to the reader follows from the bottom", () => {
+  const memory = createTaskReadingMemory();
+  const { viewport, scrollTo, setHeight, show } = followingConversation({
+    memory,
+  });
+  setHeight(3000);
+  scrollTo(1800);
+  show(endedTask(), 1500);
+  assert.equal(viewport.scrollTop, 1100);
+  assert.equal(jumpToLatestShown(), false);
+  show(nextTurnTask(), 1900);
+  assert.equal(viewport.scrollTop, 1500);
+
+  // Folding that leaves something below keeps the reader where they are.
+  show(streamingTask("again"), 3000);
+  scrollTo(500);
+  show(endedTask(), 1500);
+  assert.equal(viewport.scrollTop, 500);
+  assert.equal(following(memory), false);
+  assert.equal(jumpToLatestShown(), true);
+  show(nextTurnTask(), 1900);
+  assert.equal(viewport.scrollTop, 500);
+});
+
+test("a turn that ends as the queue starts the next one still follows from the bottom", () => {
+  const { viewport, scrollTo, show } = followingConversation();
+  scrollTo(100);
+  show(nextTurnTask(), 380);
+  assert.equal(jumpToLatestShown(), false);
+  show(nextTurnTask({ elapsedMs: "13000" }), 1400);
+  assert.equal(viewport.scrollTop, 1000);
+});
+
+test("content shrinking during a turn hides the jump without following", () => {
+  withResizeObserver((resize) => {
+    const memory = createTaskReadingMemory();
+    const { viewport, scrollTo, setHeight, show } = followingConversation({
+      memory,
+    });
+    scrollTo(100);
+    // A step folds away: nothing is below for a moment.
+    show(streamingTask("first step"), 380);
+    assert.equal(jumpToLatestShown(), false);
+    fireEvent.scroll(viewport);
+    resize();
+    assert.equal(following(memory), false);
+    // What the turn writes next does not take the reader along.
+    show(streamingTask("first step, second"), 1400);
+    assert.equal(viewport.scrollTop, 0);
+    assert.equal(jumpToLatestShown(), true);
+    // The same when the layout changes without a new view.
+    setHeight(380);
+    resize();
+    assert.equal(jumpToLatestShown(), false);
+    setHeight(1400);
+    resize();
+    assert.equal(viewport.scrollTop, 0);
+    assert.equal(following(memory), false);
+    assert.equal(jumpToLatestShown(), true);
+  });
+});
+
+test("content shrinking under a reader still scrolling is not them reaching the bottom", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const memory = createTaskReadingMemory();
+  const { viewport, setHeight, show } = followingConversation({ memory });
+  viewport.scrollTop = 300;
+  fireEvent.scroll(viewport);
+  // The browser moves the position up to the new bottom.
+  setHeight(500);
+  assert.equal(viewport.scrollTop, 100);
+  fireEvent.scroll(viewport);
+  act(() => t.mock.timers.tick(500));
+  assert.equal(following(memory), false);
+  assert.equal(jumpToLatestShown(), false);
+  show(streamingTask("first more"), 1400);
+  assert.equal(viewport.scrollTop, 100);
+  assert.equal(jumpToLatestShown(), true);
+});
+
+test("a taller viewport that shows everything hides the jump", () => {
+  withResizeObserver((resize, observed) => {
+    const memory = createTaskReadingMemory();
+    const { viewport, scrollTo, setHeight, show } = followingConversation({
+      memory,
+    });
+    assert.equal(observed.includes(viewport), true);
+    show(endedTask(), 1000);
+    scrollTo(100);
+    assert.equal(jumpToLatestShown(), true);
+    setHeight(1000, 1000);
+    resize();
+    assert.equal(jumpToLatestShown(), false);
+    assert.equal(following(memory), true);
+  });
+});
+
+test("earlier history loaded above a view that follows leaves it following", () => {
+  const memory = createTaskReadingMemory();
+  const { viewport, output, show } = followingConversation({ memory });
+  output();
+  const streaming = streamingTask("first more");
+  show(
+    task({ ...streaming, runs: [run({ id: "1" }), ...streaming.runs] }),
+    2000,
+  );
+  assert.equal(following(memory), true);
+  assert.equal(viewport.scrollTop, 1600);
+  assert.equal(jumpToLatestShown(), false);
+});
+
+test("what the user sent shows and is followed once it reads in the conversation", () => {
+  const sending = {
+    operationId: "op-1",
+    anchor: {
+      anchorRunId: "9",
+      afterOutputCount: 1,
+      afterPresentationOrder: "0",
+      sequence: 1,
+    },
+    content: createElement("p", { key: "op-1" }, "Sending"),
+  };
+  for (const [name, idle, intoRun, shown, overrides] of [
+    [
+      "a message this window is still sending",
+      true,
+      false,
+      endedTask(),
+      { localSubmissions: [sending] },
+    ],
+    [
+      "a turn that started",
+      true,
+      false,
+      nextTurnTask({ submission: submitted("op-1") }),
+    ],
+    [
+      "a message the running turn took",
+      false,
+      true,
+      (() => {
+        const value = streamingTask("first");
+        value.runs[0].additionalInputs = [
+          {
+            submission: submitted("op-1"),
+            id: "1",
+            afterOutputCount: 1,
+            operationId: "op-1",
+            text: "And the tests",
+            redacted: false,
+            sequence: 1,
+            adoptedTurn: null,
+            order: null,
+            state: "pending",
+            transferredToRunId: null,
+            continuationReason: null,
+          },
+        ];
+        return value;
+      })(),
+    ],
+  ]) {
+    const memory = createTaskReadingMemory();
+    const { viewport, scrollTo, show } = followingConversation({ memory });
+    if (idle) show(endedTask(), 2000);
+    scrollTo(300);
+    assert.equal(jumpToLatestShown(), true, name);
+    memory.sent.set("3", { operationId: "op-1", intoRun });
+    // Until it reads there, the view stays.
+    show(idle ? endedTask() : streamingTask("first"), 2000);
+    assert.equal(viewport.scrollTop, 300, name);
+    show(shown, 2200, overrides);
+    assert.equal(viewport.scrollTop, 1800, name);
+    assert.equal(jumpToLatestShown(), false, name);
+    // It counts once: scrolling up afterwards is the reader's again.
+    scrollTo(300);
+    show(shown, 2400, overrides);
+    assert.equal(viewport.scrollTop, 300, name);
+    cleanup();
+  }
+});
+
+test("a turn the user did not just send keeps the reader's place", () => {
+  for (const [name, sent, operationId] of [
+    ["a queued message's turn", null, "queued-1"],
+    ["a scheduled turn", null, null],
+    [
+      "a message the running turn did not take",
+      { operationId: "op-1", intoRun: true },
+      "op-1",
+    ],
+  ]) {
+    const memory = createTaskReadingMemory();
+    const { viewport, scrollTo, setHeight, show } = followingConversation({
+      memory,
+    });
+    setHeight(2000);
+    scrollTo(300);
+    if (sent) memory.sent.set("3", sent);
+    const submission = operationId && submitted(operationId);
+    show(nextTurnTask({ submission }), 2200);
+    show(nextTurnTask({ submission, elapsedMs: "13000" }), 2400);
+    assert.equal(viewport.scrollTop, 300, name);
+    assert.equal(following(memory), false, name);
+    assert.equal(jumpToLatestShown(), true, name);
+    cleanup();
+  }
+});
+
+test("sending in one Task moves no other, and is followed when its Task shows again", () => {
+  const memory = createTaskReadingMemory();
+  const { viewport, scrollTo, show } = followingConversation({ memory });
+  const other = (overrides) =>
+    task({ id: "4", runs: [run({ id: "19" })], ...overrides });
+  show(endedTask(), 2000);
+  scrollTo(300);
+  show(other(), 2000);
+  scrollTo(700);
+  // Task 3's turn starts while Task 4 shows.
+  memory.sent.set("3", { operationId: "op-1", intoRun: false });
+  show(other({ recentOrder: "2" }), 2200);
+  assert.equal(viewport.scrollTop, 700);
+  assert.equal(following(memory, "4"), false);
+  show(nextTurnTask({ submission: submitted("op-1") }), 2400);
+  assert.equal(viewport.scrollTop, 2000);
+  assert.equal(jumpToLatestShown(), false);
+  show(other({ recentOrder: "2" }), 2200);
+  assert.equal(viewport.scrollTop, 700);
+  assert.equal(jumpToLatestShown(), true);
+
+  // Folding away in one Task ends nothing in the other either.
+  show(nextTurnTask({ submission: submitted("op-1") }), 2400);
+  scrollTo(300);
+  show(endedTask(), 380);
+  assert.equal(following(memory), true);
+  show(other({ recentOrder: "2" }), 2200);
+  assert.equal(viewport.scrollTop, 700);
   assert.equal(jumpToLatestShown(), true);
 });
 
