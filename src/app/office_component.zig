@@ -13,8 +13,8 @@ const Dir = Io.Dir;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Allocator = std.mem.Allocator;
 
-/// The directory in the data directory that holds every product component.
-pub const directory_name = "components";
+/// This component's directory among the product components.
+const directory_name = "office-python";
 
 /// Wakes the main thread to collect what a job reported.
 pub const Wake = struct {
@@ -33,8 +33,8 @@ pub const Coordinator = struct {
     installer: Installer,
     management: model.Management,
 
-    pub fn init(a: Allocator, io: Io, data_dir: []const u8, input_lock: []const u8, fetcher: download.Fetcher, wake: Wake, management: model.Management, sink: ?log.Sink) !Coordinator {
-        return .{ .installer = try Installer.init(a, io, data_dir, input_lock, fetcher, wake, sink), .management = management };
+    pub fn init(a: Allocator, io: Io, components: []const u8, input_lock: []const u8, fetcher: download.Fetcher, wake: Wake, management: model.Management, sink: ?log.Sink) !Coordinator {
+        return .{ .installer = try Installer.init(a, io, components, input_lock, fetcher, wake, sink), .management = management };
     }
 
     /// Starts recovery once the Coordinator has its final address.
@@ -137,11 +137,11 @@ pub const Installer = struct {
     const mailbox_capacity = 8;
     const Work = union(enum) { recover, install: bool };
 
-    pub fn init(a: Allocator, io: Io, data_dir: []const u8, input_lock: []const u8, fetcher: download.Fetcher, wake: Wake, sink: ?log.Sink) !Installer {
+    pub fn init(a: Allocator, io: Io, components: []const u8, input_lock: []const u8, fetcher: download.Fetcher, wake: Wake, sink: ?log.Sink) !Installer {
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
         const spec = try model.Spec.selected(arena.allocator(), input_lock);
-        const path = try std.fs.path.join(arena.allocator(), &.{ data_dir, directory_name, "office-python" });
+        const path = try std.fs.path.join(arena.allocator(), &.{ components, directory_name });
         const root = try Dir.cwd().createDirPathOpen(io, path, .{ .open_options = .{ .iterate = true, .follow_symlinks = false } });
         return .{ .arena = arena, .io = io, .root = root, .root_path = path, .spec = spec, .fetcher = fetcher, .log_sink = sink, .wake = wake };
     }
@@ -1098,11 +1098,11 @@ pub const TestHarness = struct {
     runtime: model.Runtime = .{},
     coordinator: Coordinator = undefined,
 
-    pub fn create(a: Allocator, io: Io, data_dir: []const u8, input_lock: []const u8, fetcher: download.Fetcher, sink: ?log.Sink) !*TestHarness {
+    pub fn create(a: Allocator, io: Io, components: []const u8, input_lock: []const u8, fetcher: download.Fetcher, sink: ?log.Sink) !*TestHarness {
         const self = try a.create(TestHarness);
         errdefer a.destroy(self);
         self.* = .{ .allocator = a };
-        self.coordinator = try Coordinator.init(a, io, data_dir, input_lock, fetcher, .{}, self.management(), sink);
+        self.coordinator = try Coordinator.init(a, io, components, input_lock, fetcher, .{}, self.management(), sink);
         return self;
     }
     pub fn management(self: *TestHarness) model.Management {
@@ -1157,7 +1157,7 @@ test "Office component consent, cancellation, bad digest, storage failure and cr
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "components/office-python/staging/partial");
+    try tmp.dir.createDirPath(io, directory_name ++ "/staging/partial");
     const path = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(path);
     var fetcher: TestFetcher = .{ .pause = true };
@@ -1357,7 +1357,7 @@ test "Office component names the interpreter of the generation it verified, and 
     try std.testing.expectEqualStrings(SmallGeneration.name, &c.runtime.ready().?);
     const interpreter = jobs.interpreter_fn(jobs.context, c.runtime.ready().?, &buffer).?;
     try std.testing.expect(std.fs.path.isAbsolute(interpreter));
-    const expected = try std.fs.path.join(a, &.{ path, directory_name, "office-python", SmallGeneration.name, SmallGeneration.module });
+    const expected = try std.fs.path.join(a, &.{ path, directory_name, SmallGeneration.name, SmallGeneration.module });
     defer a.free(expected);
     if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, expected, '/', '\\');
     try std.testing.expectEqualStrings(expected, interpreter);
@@ -1385,7 +1385,7 @@ test "Office component stays ready after Python writes bytecode beside the modul
         try small.publish(&installer);
     }
     try std.testing.expectEqual(model.Phase.ready, try small.relaunch(path));
-    const gen = try tmp.dir.openDir(io, "components/office-python/" ++ SmallGeneration.name, .{});
+    const gen = try tmp.dir.openDir(io, directory_name ++ "/" ++ SmallGeneration.name, .{});
     defer gen.close(io);
     // What an interpreter run without -B leaves behind.
     try gen.createDirPath(io, "python/Lib/__pycache__");
@@ -1418,7 +1418,7 @@ test "Office component startup finds a missing or resized file from metadata, an
         defer installer.deinit();
         try small.publish(&installer);
     }
-    const gen = try tmp.dir.openDir(io, "components/office-python/" ++ SmallGeneration.name, .{});
+    const gen = try tmp.dir.openDir(io, directory_name ++ "/" ++ SmallGeneration.name, .{});
     defer gen.close(io);
     try std.testing.expectEqual(model.Phase.ready, try small.relaunch(path));
     // A listed file deleted, or of another size, needs repair.
@@ -1954,7 +1954,7 @@ test "Office component installs and repairs the real pinned runtime and collects
         try c.coordinator.installer.root.access(io, &old, .{});
     }
     {
-        const lease_name = try std.fs.path.join(a, &.{ "components", "office-python", &old, "in-use" });
+        const lease_name = try std.fs.path.join(a, &.{ directory_name, &old, "in-use" });
         defer a.free(lease_name);
         const lease = try tmp.dir.createFile(io, lease_name, .{ .read = true, .lock = .shared });
         defer lease.close(io);

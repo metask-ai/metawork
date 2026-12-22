@@ -191,8 +191,8 @@ const Bound = struct {
 
 /// Where the local mirror lives.
 pub const MirrorPlace = union(enum) {
-    /// `message.sqlite` in this directory.
-    directory: []const u8,
+    /// This database file, absolute.
+    file: []const u8,
     /// Memory only, as when the file cannot be used.
     memory,
 };
@@ -1295,7 +1295,7 @@ pub const Coordinator = struct {
 
     fn openMirror(self: *Coordinator) void {
         const opened: ?cache.Opened = switch (self.mirror_place orelse .memory) {
-            .directory => |directory| if (self.mirror.reopened >= reopen_limit) cache.openMemory(self.io, self.allocator, self.log_sink) else cache.open(self.io, self.allocator, directory, self.log_sink),
+            .file => |path| if (self.mirror.reopened >= reopen_limit) cache.openMemory(self.io, self.allocator, self.log_sink) else cache.open(self.io, self.allocator, path, self.log_sink),
             .memory => cache.openMemory(self.io, self.allocator, self.log_sink),
         };
         if (opened) |value| {
@@ -1320,14 +1320,8 @@ pub const Coordinator = struct {
         self.mirror.database = null;
         self.mirror.reopened +|= 1;
         if (broken == error.Corrupt) if (self.mirror_place) |place| switch (place) {
-            .directory => |directory| {
-                const path = std.fs.path.join(self.allocator, &.{ directory, inbox.cache_database_name }) catch null;
-                if (path) |value| {
-                    defer self.allocator.free(value);
-                    cache.quarantine(self.io, self.allocator, value) catch {
-                        self.mirror.reopened = reopen_limit;
-                    };
-                }
+            .file => |path| cache.quarantine(self.io, self.allocator, path) catch {
+                self.mirror.reopened = reopen_limit;
             },
             .memory => {},
         };

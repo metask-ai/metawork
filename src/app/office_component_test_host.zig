@@ -1,6 +1,7 @@
 //! Test executable for process-boundary acceptance.
 const std = @import("std");
 const component = @import("office_component.zig");
+const data_directories = @import("data_directories.zig");
 const download = @import("office_component_download.zig");
 const model = @import("metawork_product_office_component");
 const instance_lease = @import("instance_lease.zig");
@@ -35,9 +36,10 @@ pub fn main(init: std.process.Init) !void {
     var downloads: download.Http = .{ .engine = &engine };
     var local: component.TestFetcher = .{ .input_dir = if (args.len == 3) args[2] else null };
     var meter: Meter = .{ .inner = downloads.fetcher() };
+    const components = try data_directories.path(a, args[1], .components);
     // Product's Runtime stands alone here, in place of Product Control.
     // Without a wake, reports are collected before each answer.
-    const office = try component.TestHarness.create(init.gpa, io, args[1], @embedFile("office_input_lock"), if (local.input_dir != null) local.fetcher() else meter.fetcher(), null);
+    const office = try component.TestHarness.create(init.gpa, io, components, @embedFile("office_input_lock"), if (local.input_dir != null) local.fetcher() else meter.fetcher(), null);
     defer office.destroy();
     office.start();
     var buffer: [1024]u8 = undefined;

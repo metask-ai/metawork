@@ -27,22 +27,18 @@ pub const Paths = struct {
     allocator: std.mem.Allocator = undefined,
     data_buffer: [path_capacity]u8 = undefined,
     automatic_workspace_buffer: [path_capacity]u8 = undefined,
-    account_buffer: [path_capacity]u8 = undefined,
-    workbench_buffer: [path_capacity]u8 = undefined,
     checkpoints_buffer: [path_capacity]u8 = undefined,
     attachments_buffer: [path_capacity]u8 = undefined,
     attachments_len: usize = 0,
     file_change_blobs_buffer: [path_capacity]u8 = undefined,
     skill_staging_buffer: [path_capacity]u8 = undefined,
-    mcp_buffer: [path_capacity]u8 = undefined,
     data_len: usize = 0,
     automatic_workspace_len: ?usize = null,
-    account_len: usize = 0,
-    workbench_len: usize = 0,
     checkpoints_len: usize = 0,
     file_change_blobs_len: usize = 0,
     skill_staging_len: usize = 0,
-    mcp_len: usize = 0,
+    /// Where each registered directory is.
+    directories: std.EnumArray(Directory, []const u8) = .initFill(""),
     canonical_user_home: ?[:0]u8 = null,
 
     pub fn init(
@@ -96,16 +92,9 @@ pub const Paths = struct {
         ) catch null;
         self.automatic_workspace_len = if (automatic_workspace) |value| value.len else null;
 
-        self.account_len = (try native_sdk.app_dirs.join(
-            native_sdk.app_dirs.currentPlatform(),
-            &self.account_buffer,
-            &.{ self.dataDir(), Directory.account.name() },
-        )).len;
-        self.workbench_len = (try native_sdk.app_dirs.join(
-            native_sdk.app_dirs.currentPlatform(),
-            &self.workbench_buffer,
-            &.{ self.dataDir(), Directory.workbench.name() },
-        )).len;
+        errdefer self.freeDirectories();
+        for (std.enums.values(Directory)) |name|
+            self.directories.set(name, try data_directories.path(allocator, self.dataDir(), name));
         self.checkpoints_len = (try native_sdk.app_dirs.join(
             native_sdk.app_dirs.currentPlatform(),
             &self.checkpoints_buffer,
@@ -122,11 +111,6 @@ pub const Paths = struct {
             &self.skill_staging_buffer,
             &.{ self.workbenchDir(), "skill-staging" },
         )).len;
-        self.mcp_len = (try native_sdk.app_dirs.join(
-            native_sdk.app_dirs.currentPlatform(),
-            &self.mcp_buffer,
-            &.{ self.dataDir(), Directory.mcp.name() },
-        )).len;
 
         self.canonical_user_home = if (configured_user_home) |home|
             resolveCanonicalDirectory(io, allocator, home)
@@ -137,10 +121,23 @@ pub const Paths = struct {
     pub fn deinit(self: *Paths) void {
         if (self.canonical_user_home) |home| self.allocator.free(home);
         self.canonical_user_home = null;
+        self.freeDirectories();
     }
 
+    fn freeDirectories(self: *Paths) void {
+        for (&self.directories.values) |value| self.allocator.free(value);
+        self.directories = .initFill("");
+    }
+
+    /// The whole data directory, for its owners only: the instance claim and
+    /// lease, the execution process, the identity migration and the checks
+    /// that protect it. A module gets its own `directory`.
     pub fn dataDir(self: *const Paths) []const u8 {
         return self.data_buffer[0..self.data_len];
+    }
+
+    pub fn directory(self: *const Paths, which: Directory) []const u8 {
+        return self.directories.get(which);
     }
 
     pub fn automaticWorkspaceSystemRoot(self: *const Paths) ?[]const u8 {
@@ -149,11 +146,11 @@ pub const Paths = struct {
     }
 
     pub fn accountDir(self: *const Paths) []const u8 {
-        return self.account_buffer[0..self.account_len];
+        return self.directory(.account);
     }
 
     pub fn workbenchDir(self: *const Paths) []const u8 {
-        return self.workbench_buffer[0..self.workbench_len];
+        return self.directory(.workbench);
     }
 
     pub fn skillStagingDir(self: *const Paths) []const u8 {
@@ -173,7 +170,7 @@ pub const Paths = struct {
     }
 
     pub fn mcpDir(self: *const Paths) []const u8 {
-        return self.mcp_buffer[0..self.mcp_len];
+        return self.directory(.mcp);
     }
 };
 

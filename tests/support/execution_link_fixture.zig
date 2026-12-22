@@ -686,7 +686,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (flags.data_root) |data_root| fault.install(init.io, .{
         .role = .execution,
-        .data_root = data_root,
+        .directory = try std.fs.path.join(init.arena.allocator(), &.{ data_root, "faults" }),
         .identity = .{
             .version = version,
             .artifact_kind = fault_artifact_kind,

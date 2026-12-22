@@ -8094,7 +8094,7 @@ test "ManageMemory across the execution link keeps scopes apart, follows the swi
     {
         const data = try tmp.dir.openDir(std.testing.io, "data", .{});
         defer data.close(std.testing.io);
-        control.openMemory(engine.files(0), data);
+        control.openMemory(engine.files(0), engine.files(0).ensureDir(std.testing.io, data, "memory", null));
     }
     var model_vault: TaskSwitchVault = .{};
     defer for (&model_vault.keys) |*key| std.crypto.secureZero(u8, key);
@@ -8321,7 +8321,7 @@ test "the memory evaluation walks every path of all seven scenarios over the exe
     {
         const data = try tmp.dir.openDir(io, "data", .{});
         defer data.close(io);
-        control.openMemory(engine.files(0), data);
+        control.openMemory(engine.files(0), engine.files(0).ensureDir(io, data, "memory", null));
     }
     var model_vault: TaskSwitchVault = .{};
     defer for (&model_vault.keys) |*key| std.crypto.secureZero(u8, key);

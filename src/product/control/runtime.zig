@@ -3843,11 +3843,12 @@ pub const Runtime = struct {
         return self.containsKnownCredential(text);
     }
 
-    /// Opens the memory store under the data directory. The store reports
-    /// an unusable directory itself and stays unavailable.
-    pub fn openMemory(self: *Runtime, files: memory.store.Files, data_root: std.Io.Dir) void {
+    /// Opens the memory store in `directory`, its own, which it takes over;
+    /// or an error where that directory could not be opened. The store
+    /// reports an unusable directory itself and stays unavailable.
+    pub fn openMemory(self: *Runtime, files: memory.store.Files, directory: anyerror!std.Io.Dir) void {
         std.debug.assert(self.memory_store == null);
-        self.memory_store = memory.Store.open(self.allocator, self.io, files, data_root, .{
+        self.memory_store = memory.Store.open(self.allocator, self.io, files, directory, .{
             .context = self,
             .contains_fn = containsKnownCredentialText,
         }, self.log_sink);

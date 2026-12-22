@@ -2463,6 +2463,8 @@ test "an execution process that faults in a Run leaves a record of its own, whic
     defer root_dir.cleanup();
     const root = try root_dir.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(root);
+    const faults = try std.fs.path.join(allocator, &.{ root, "faults" });
+    defer allocator.free(faults);
 
     var wake: Wake = .{};
     var owner: execution_client.Owner = undefined;
@@ -2507,7 +2509,7 @@ test "an execution process that faults in a Run leaves a record of its own, whic
 
         // The process's own record, under its own role.
         var record_storage: [fault.record_bytes]u8 = undefined;
-        const record = fault.readRoleRecord(io, root, .execution, &record_storage) orelse
+        const record = fault.readRoleRecord(io, faults, .execution, &record_storage) orelse
             return error.NoExecutionRecord;
         try std.testing.expectEqual(fault.Role.execution, record.role);
         try std.testing.expectEqual(range.process_id, record.pid);
@@ -2524,21 +2526,21 @@ test "an execution process that faults in a Run leaves a record of its own, whic
         // wrote to it.
         try std.testing.expectError(
             error.FileNotFound,
-            root_dir.dir.access(io, fault.directory_name ++ std.fs.path.sep_str ++ fault.record_file_name, .{}),
+            root_dir.dir.access(io, "faults/" ++ fault.record_file_name, .{}),
         );
 
         // Reported for the process lost, and only for it: another id, or a
         // process spawned after this record was written, finds nothing.
         var summary_storage: [8 * 1024]u8 = undefined;
-        try std.testing.expectEqualStrings("", fault.reportExecutionLoss(io, root, range.process_id +% 1, range.spawned_unix_ms, &summary_storage));
-        try std.testing.expectEqualStrings("", fault.reportExecutionLoss(io, root, range.process_id, record.process_started_at_unix_ms + 1, &summary_storage));
-        const summary = fault.reportExecutionLoss(io, root, range.process_id, range.spawned_unix_ms, &summary_storage);
+        try std.testing.expectEqualStrings("", fault.reportExecutionLoss(io, faults, range.process_id +% 1, range.spawned_unix_ms, &summary_storage));
+        try std.testing.expectEqualStrings("", fault.reportExecutionLoss(io, faults, range.process_id, record.process_started_at_unix_ms + 1, &summary_storage));
+        const summary = fault.reportExecutionLoss(io, faults, range.process_id, range.spawned_unix_ms, &summary_storage);
         try std.testing.expect(std.mem.startsWith(u8, summary, "The execution process ended with a fault."));
         var task_text: [32]u8 = undefined;
         try std.testing.expect(std.mem.indexOf(u8, summary, try std.fmt.bufPrint(&task_text, "Task {d} Run", .{task_id})) != null);
         const written = try root_dir.dir.readFileAlloc(
             io,
-            fault.directory_name ++ std.fs.path.sep_str ++ fault.execution_report_file_name,
+            "faults/" ++ fault.execution_report_file_name,
             allocator,
             .limited(16 * 1024),
         );

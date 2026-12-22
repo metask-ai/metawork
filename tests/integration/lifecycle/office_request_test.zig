@@ -275,9 +275,9 @@ const Rig = struct {
         try configureProvider(&self.control, self.provider.endpoint);
         // Application's half of the component, as the app wires it: the
         // installer wakes Control, and each pass collects its reports.
-        const data = try std.fs.path.join(allocator, &.{ self.root, "data" });
-        defer allocator.free(data);
-        self.coordinator = try component.Coordinator.init(allocator, io, data, @embedFile("office_input_lock"), self.fetcher.fetcher(), .{ .context = &self.wakes, .wake_fn = wakeControl }, self.control.officeComponentManagement(), null);
+        const components = try std.fs.path.join(allocator, &.{ self.root, "data", "components" });
+        defer allocator.free(components);
+        self.coordinator = try component.Coordinator.init(allocator, io, components, @embedFile("office_input_lock"), self.fetcher.fetcher(), .{ .context = &self.wakes, .wake_fn = wakeControl }, self.control.officeComponentManagement(), null);
         if (input_dir == null) SmallGeneration.narrow(&self.coordinator);
         self.control.attachOfficeComponentJobs(self.coordinator.jobs());
         self.coordinator.start();

@@ -173,7 +173,7 @@ pub fn build(b: *std.Build) void {
     artifacts.tests.step.dependOn(&memory_store_tests.step);
     // The Bridge replies Settings reads, and the data-directory protection.
     memory_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-memory-bridge", .root_module = test_modules.bridge, .filters = &.{"memory replies"} })).step);
-    memory_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-memory", .root_module = test_modules.app, .filters = &.{"every Host store kept in the data directory"} })).step);
+    memory_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-memory", .root_module = test_modules.app, .filters = &.{"every registered directory is closed"} })).step);
     // The Foundation fs family's own tests. Application composes its own
     // engine in wireAgentCore, without fault points.
     const metawork_fs_contract = b.createModule(.{
@@ -260,7 +260,7 @@ pub fn build(b: *std.Build) void {
         .optimize = test_modules.app.optimize,
         .link_libc = true,
     });
-    for ([_][]const u8{ "no_follow_file", "metawork_product_office_component", "metawork_log_contract", "metawork_app_identity", "metawork_http_transport", "office_input_lock" }) |name|
+    for ([_][]const u8{ "no_follow_file", "metawork_product_office_component", "metawork_log_contract", "metawork_app_identity", "metawork_http_transport", "metawork_fs_contract", "office_input_lock" }) |name|
         office_host_module.addImport(name, existingImport(test_modules.app, name));
     if (test_modules.app.resolved_target.?.result.os.tag == .macos) {
         if (b.sysroot) |sysroot| office_host_module.addFrameworkPath(.{
@@ -916,7 +916,7 @@ pub fn build(b: *std.Build) void {
     identity_migration_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-models-credential-accounts", .root_module = test_modules.models_providers, .filters = &.{"credential accounts"} })).step);
     identity_migration_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-credential-locators", .root_module = test_modules.product_mcp_configuration, .filters = &.{"credential locators are read"} })).step);
     b.step("test-app-paths", "Verify Application canonical path allocation, artifact isolation and the data directory registry")
-        .dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.app, .filters = &.{ "Application canonical paths test roots", "canonical user home", "product and automation data roots", "registered directory", "protected data directory" } })).step);
+        .dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.app, .filters = &.{ "Application canonical paths test roots", "canonical user home", "product and automation data roots", "registered directory", "protected data directory", "folders in the data directory" } })).step);
     b.step("test-permission-review", "Run the independent permission reviewer tests")
         .dependOn(&b.addRunArtifact(permission_review_tests).step);
     // The evaluation entries build into the executable, so its modules carry

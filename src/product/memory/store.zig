@@ -17,7 +17,6 @@ const fs = @import("metawork_fs_contract");
 const log = @import("metawork_log_contract");
 const format = @import("format.zig");
 
-pub const directory_name = "memory";
 const global_name = "global";
 const projects_name = "projects";
 const prefix = fs.Prefix.init("memory");
@@ -211,19 +210,22 @@ pub const Store = struct {
     global: ?ScopeState = null,
     projects: std.ArrayList(ScopeState) = .empty,
 
-    /// Opens or creates `memory/` under `data_root` and reads every scope.
+    /// Reads every scope in `directory`, the store's own, which it takes over
+    /// and closes; or an error where that directory could not be opened. The
+    /// store keeps the handle, so it is opened without the right to list: on
+    /// Windows a kept handle that listed its directory stops later flushes.
     /// Never fails: an unusable directory is reported and the store stays
     /// unavailable.
     pub fn open(
         allocator: std.mem.Allocator,
         io: std.Io,
         files: fs.Files,
-        data_root: std.Io.Dir,
+        directory: anyerror!std.Io.Dir,
         credentials: CredentialCheck,
         log_sink: ?log.Sink,
     ) Store {
         var store: Store = .{ .allocator = allocator, .io = io, .files = files, .credentials = credentials, .log_sink = log_sink };
-        store.load(data_root) catch |err| {
+        store.load(directory) catch |err| {
             store.close();
             log.storageOpenFailed(log_sink, .memory, err);
         };
@@ -261,10 +263,8 @@ pub const Store = struct {
         self.allocator.free(info.name);
     }
 
-    fn load(self: *Store, data_root: std.Io.Dir) !void {
-        const root = try self.files.ensureDir(self.io, data_root, directory_name, null);
-        root.close(self.io);
-        self.root = try self.files.openDir(self.io, data_root, directory_name, .{}, null);
+    fn load(self: *Store, directory: anyerror!std.Io.Dir) !void {
+        self.root = try directory;
         self.loadSettings();
         const global_dir = try self.openScopeDir(self.root.?, global_name, true, null);
         self.global = .{ .scope = .global, .dir = global_dir };

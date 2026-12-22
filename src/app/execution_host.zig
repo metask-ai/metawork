@@ -36,17 +36,12 @@ pub const mode_flag = "--execution-host";
 pub const stop_grace_ms: u64 = 5_000;
 
 pub const CoreState = struct {
-    data_root: []const u8,
+    /// AgentCore's own directory, absolute.
+    directory: []const u8,
 
-    pub fn directory(self: CoreState, allocator: std.mem.Allocator) ![]u8 {
-        if (!std.fs.path.isAbsolute(self.data_root)) return error.InvalidDataRoot;
-        return std.fs.path.join(allocator, &.{ self.data_root, "agentcore" });
-    }
-
-    fn prepare(self: CoreState, io: std.Io, allocator: std.mem.Allocator) !void {
-        const root = try self.directory(allocator);
-        defer allocator.free(root);
-        var dir = try std.Io.Dir.cwd().createDirPathOpen(io, root, .{
+    fn prepare(self: CoreState, io: std.Io) !void {
+        if (!std.fs.path.isAbsolute(self.directory)) return error.InvalidStateDirectory;
+        var dir = try std.Io.Dir.cwd().createDirPathOpen(io, self.directory, .{
             .open_options = .{ .follow_symlinks = false },
             .permissions = if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700),
         });
@@ -214,7 +209,7 @@ pub const Host = struct {
         var self_argv: [2 + max_extra_arguments][]const u8 = undefined;
         const argv: []const []const u8 = switch (spawn) {
             .self => |options| blk: {
-                options.state.prepare(io, allocator) catch return .spawn_failed;
+                options.state.prepare(io) catch return .spawn_failed;
                 const extra = options.arguments;
                 std.debug.assert(extra.len <= max_extra_arguments);
                 const path_len = std.process.executablePath(io, &path_storage) catch
@@ -584,7 +579,8 @@ pub fn processNumber(route_id: u64) u64 {
 /// `--session-id-floor=<decimal>`. A number, so it cannot redirect anything.
 pub const session_floor_flag = "--session-id-floor=";
 
-/// The window's data root for the execution process's fault record and AgentCore state.
+/// The window's data root, from which the execution process finds its fault
+/// record and AgentCore's state, and closes the rest to the Agent.
 pub const data_root_flag = "--data-root=";
 
 /// The data root the window passed, if it passed one. The caller owns it.
@@ -595,7 +591,7 @@ pub fn dataRoot(args: std.process.Args, gpa: std.mem.Allocator) ?[]u8 {
     while (iterator.next()) |argument| {
         if (!std.mem.startsWith(u8, argument, data_root_flag)) continue;
         const value = argument[data_root_flag.len..];
-        if (value.len == 0) return null;
+        if (!std.fs.path.isAbsolute(value)) return null;
         return gpa.dupe(u8, value) catch null;
     }
     return null;
@@ -629,12 +625,14 @@ test "execution host prepares an absolute Core state directory and replaces stal
     defer tmp.cleanup();
     const data = try tmp.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(data);
-    const relative: CoreState = .{ .data_root = "relative" };
-    try std.testing.expectError(error.InvalidDataRoot, relative.prepare(io, allocator));
-    const state: CoreState = .{ .data_root = data };
-    try state.prepare(io, allocator);
+    const directory = try std.fs.path.join(allocator, &.{ data, "agentcore" });
+    defer allocator.free(directory);
+    const relative: CoreState = .{ .directory = "relative" };
+    try std.testing.expectError(error.InvalidStateDirectory, relative.prepare(io));
+    const state: CoreState = .{ .directory = directory };
+    try state.prepare(io);
     try tmp.dir.writeFile(io, .{ .sub_path = "agentcore/models.toml", .data = "[models]\ngpt-5 = 1\n" });
-    try state.prepare(io, allocator);
+    try state.prepare(io);
     const table = try tmp.dir.readFileAlloc(io, "agentcore/models.toml", allocator, .limited(1024));
     defer allocator.free(table);
     try std.testing.expectEqualStrings("# Intentionally empty: use host model declarations and protocol defaults.\n", table);

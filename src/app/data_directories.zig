@@ -1,11 +1,14 @@
 //! Every directory directly inside MetaWork's data directory
-//! (docs/data-storage.md, "放哪里").
+//! (docs/data-storage.md, "放哪里"). The composition alone knows where the
+//! data directory is; it hands each module the path of its own directory,
+//! which only a registered one has.
 //!
 //! Registering a directory protects it. What the Agent may not write and
 //! what a Task may not read without a person are both derived from this
 //! table; there is no second list to keep in step.
 
 const std = @import("std");
+const fs = @import("metawork_fs_contract");
 
 /// A tag is the directory's name on disk.
 pub const Directory = enum {
@@ -48,6 +51,25 @@ pub const protected = blk: {
     break :blk list;
 };
 
+/// `directory`'s absolute path in the data directory `root`.
+pub fn path(allocator: std.mem.Allocator, root: []const u8, directory: Directory) std.mem.Allocator.Error![]u8 {
+    return std.fs.path.join(allocator, &.{ root, directory.name() });
+}
+
+/// Opens a registered directory, given its own absolute path, making it in
+/// the existing data directory when missing. Follows no link. The caller
+/// owns the handle.
+pub fn open(io: std.Io, files: fs.Files, directory: []const u8, options: fs.OpenDirOptions) !std.Io.Dir {
+    const name = std.fs.path.basename(directory);
+    if (std.meta.stringToEnum(Directory, name) == null) return error.UnregisteredDirectory;
+    const root = std.fs.path.dirname(directory) orelse return error.UnregisteredDirectory;
+    const parent = try std.Io.Dir.openDirAbsolute(io, root, .{ .follow_symlinks = false });
+    defer parent.close(io);
+    const created = try files.ensureDir(io, parent, name, null);
+    created.close(io);
+    return files.openDir(io, parent, name, options, null);
+}
+
 /// Files directly in the data directory, and each protected directory.
 pub const deny_pattern_count = protected.len + 1;
 
@@ -89,4 +111,24 @@ test "every registered directory is closed to the Agent but the automatic Worksp
         try std.testing.expectEqual(directory != .workspaces, found);
     }
     try std.testing.expectEqual(std.enums.values(Directory).len, patterns.len);
+}
+
+test "only a registered directory opens, made in the data directory when missing" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var engine: @import("metawork_fs_engine").Engine = undefined;
+    engine.init(io);
+    defer engine.deinit();
+    const drafts = try path(std.testing.allocator, root, .drafts);
+    defer std.testing.allocator.free(drafts);
+    const opened = try open(io, engine.files(0), drafts, .{});
+    opened.close(io);
+    try std.testing.expectEqual(.directory, (try tmp.dir.statFile(io, "drafts", .{})).kind);
+    const unknown = try std.fs.path.join(std.testing.allocator, &.{ root, "unregistered" });
+    defer std.testing.allocator.free(unknown);
+    try std.testing.expectError(error.UnregisteredDirectory, open(io, engine.files(0), unknown, .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "unregistered", .{}));
 }

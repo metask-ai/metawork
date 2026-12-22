@@ -11,7 +11,6 @@ const fs = @import("metawork_fs_contract");
 const log = @import("metawork_log_contract");
 const format = @import("format.zig");
 
-pub const directory_name = "drafts";
 const prefix = fs.Prefix.init("drafts");
 const quarantine_suffix = ".quarantine";
 
@@ -55,19 +54,20 @@ pub const Store = struct {
     total_bytes: u64 = 0,
     handoffs: usize = 0,
 
-    /// Opens or creates the store directory of `identity` under `data_root`
-    /// and takes stock of its files. Never fails: an unusable directory is
+    /// Opens or creates the store directory of `identity` in `directory`,
+    /// where drafts are kept, and takes stock of its files. Closes
+    /// `directory`; an error is why it could not be opened. Never fails: an unusable directory is
     /// reported and the store stays unavailable.
     pub fn open(
         allocator: std.mem.Allocator,
         io: std.Io,
         files: fs.Files,
-        data_root: std.Io.Dir,
+        directory: anyerror!std.Io.Dir,
         identity: format.StoreIdentity,
         log_sink: ?log.Sink,
     ) Store {
         var store: Store = .{ .allocator = allocator, .io = io, .files = files, .log_sink = log_sink, .identity = identity };
-        store.load(data_root) catch |err| {
+        store.load(directory) catch |err| {
             store.close();
             log.storageOpenFailed(log_sink, .drafts, err);
         };
@@ -94,8 +94,8 @@ pub const Store = struct {
         return self.dir != null;
     }
 
-    fn load(self: *Store, data_root: std.Io.Dir) !void {
-        const root = try self.files.ensureDir(self.io, data_root, directory_name, null);
+    fn load(self: *Store, directory: anyerror!std.Io.Dir) !void {
+        const root = try directory;
         defer root.close(self.io);
         const created = try self.files.ensureDir(self.io, root, &self.identity, null);
         created.close(self.io);
