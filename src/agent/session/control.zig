@@ -309,6 +309,10 @@ pub const TerminalResult = struct {
     /// `tool_loop` and `tripped()`, AgentCore's environment-fault breaker
     /// ended the Run; `tool_loop` alone also covers other breakers.
     environment_fault: ?EnvironmentFault = null,
+    /// Core refused a `continue_history` Run before admitting it: the Run
+    /// never entered the Conversation, its id is still unused in Core, and
+    /// the Session goes on. Such a Run has no checkpoint to export.
+    refused_before_admission: bool = false,
 
     pub fn coreWasInvoked(self: *const TerminalResult) bool {
         return self.raw_status_code != null;

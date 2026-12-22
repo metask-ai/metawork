@@ -494,8 +494,16 @@ pub const FakeSession = struct {
         self.condition.broadcast(fixtureIo());
     }
 
-    /// Records one admitted turn. The caller holds the Session lock.
-    fn recordTurnLocked(self: *FakeSession) void {
+    /// Records one admitted turn. The caller holds the Session lock. A Run
+    /// that continues from history adds no user message, only what the model
+    /// answers.
+    fn recordTurnLocked(self: *FakeSession, continues_history: bool) void {
+        if (continues_history) {
+            if (self.message_count + 1 > max_conversation_messages) return;
+            self.conversation[self.message_count] = .assistant;
+            self.message_count += 1;
+            return;
+        }
         if (self.message_count + 2 > max_conversation_messages) return;
         self.conversation[self.message_count] = .user;
         self.conversation[self.message_count + 1] = .assistant;
@@ -614,6 +622,12 @@ pub const FakeCore = struct {
     /// The last Run's `Selected Skill` block text (#201); null when it had none.
     selected_skill_block: ?[]const u8 = null,
     selected_skill_block_storage: [512]u8 = undefined,
+    /// Runs admitted with `RUN_INPUT_CONTINUE_HISTORY` (#701).
+    continue_history_runs: usize = 0,
+    /// The next Run is refused with this status before it is admitted, as
+    /// real Core refuses one it cannot take: no event, its id unused and the
+    /// Conversation as it was.
+    refuse_next_run_before_admission: ?u32 = null,
     /// The note the last text Run carried as its recovery block (#701).
     recovery_block: ?[]const u8 = null,
     recovery_block_storage: [64 * 1024]u8 = undefined,
@@ -2656,13 +2670,23 @@ pub fn sessionRunInput(
                 );
             fake_core.unlock();
         },
+        wire.RUN_INPUT_CONTINUE_HISTORY => if (typed_input.text.len != 0 or typed_input.skill_id.len != 0 or
+            typed_input.catalog_revision.len != 0 or typed_input.arguments_json.len != 0 or
+            typed_input.parts != null or typed_input.part_count != 0)
+        {
+            diagnostic(out_error);
+            return wire.STATUS_INVALID_ARGUMENT;
+        },
         else => {
             diagnostic(out_error);
             return wire.STATUS_INVALID_ARGUMENT;
         },
     }
+    const continues_history = typed_input.kind_code == wire.RUN_INPUT_CONTINUE_HISTORY;
     fake_core.lock();
     fake_core.run_calls += 1;
+    const refusal = fake_core.refuse_next_run_before_admission;
+    fake_core.refuse_next_run_before_admission = null;
     const rejected_credential = fake_core.rejected_credential_digest;
     const admission_gate = fake_core.admission_gate;
     const admission_hold = fake_core.admission_hold;
@@ -2677,11 +2701,16 @@ pub fn sessionRunInput(
         diagnostic(out_error);
         return wire.STATUS_BUSY;
     }
+    if (refusal) |status| {
+        session.unlock();
+        diagnostic(out_error);
+        return status;
+    }
     session.running = true;
     session.run_id = run_id;
     const abort_refused = session.refused_abort_run_id == run_id;
     session.refused_abort_run_id = null;
-    session.recordTurnLocked();
+    session.recordTurnLocked(continues_history);
     session.input_accepted = 0;
     session.input_adopted = 0;
     const plan = session.plan;
@@ -2692,6 +2721,11 @@ pub fn sessionRunInput(
     const permission_generation = session.policy_generation;
     session.broadcast();
     session.unlock();
+    if (continues_history) {
+        fake_core.lock();
+        defer fake_core.unlock();
+        fake_core.continue_history_runs += 1;
+    }
 
     // Real Core announces `starting` as transition 1 of every Run it admits.
     // This fake announces it only for a Run that takes input, one admitted

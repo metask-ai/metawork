@@ -230,6 +230,7 @@ pub const TerminalResult = struct {
     model_error: ?control.ModelError,
     permission_verification: ?control.PermissionVerification = null,
     environment_fault: ?control.EnvironmentFault = null,
+    refused_before_admission: bool = false,
 
     pub fn from(value: *const control.TerminalResult) TerminalResult {
         return .{
@@ -258,6 +259,7 @@ pub const TerminalResult = struct {
             .model_error = value.model_error,
             .permission_verification = value.permission_verification,
             .environment_fault = value.environment_fault,
+            .refused_before_admission = value.refused_before_admission,
         };
     }
 
@@ -300,6 +302,7 @@ pub const TerminalResult = struct {
             .model_error = self.model_error,
             .permission_verification = self.permission_verification,
             .environment_fault = self.environment_fault,
+            .refused_before_admission = self.refused_before_admission,
         };
     }
 };

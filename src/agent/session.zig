@@ -299,6 +299,7 @@ const OwnedRunInput = union(enum) {
         text_len: usize,
         block: sdk.types.ContextBlockV1,
     },
+    continue_history,
     skill: struct {
         skill_id: []u8,
         catalog_revision: []u8,
@@ -340,6 +341,7 @@ const OwnedRunInput = union(enum) {
                 block.text = sdk.bytesView(storage[recovery.text.len..]);
                 return .{ .recovery = .{ .storage = storage, .text_len = recovery.text.len, .block = block } };
             },
+            .continue_history => .continue_history,
             .skill => |skill| {
                 if (skill.skill_id.len == 0 or skill.catalog_revision.len == 0 or
                     !std.unicode.utf8ValidateSlice(skill.skill_id) or
@@ -412,6 +414,7 @@ const OwnedRunInput = union(enum) {
             .multimodal => |*parts| parts.deinit(allocator),
             .text => |text| allocator.free(text),
             .recovery => |recovery| allocator.free(recovery.storage),
+            .continue_history => {},
             .skill => |skill| {
                 allocator.free(skill.skill_id);
                 allocator.free(skill.catalog_revision);
@@ -2547,6 +2550,17 @@ pub const Session = struct {
                 .part_count = 0,
                 .reserved = [_]u64{0} ** 2,
             },
+            .continue_history => .{
+                .struct_size = @sizeOf(wire.RunInputV1),
+                .kind_code = wire.RUN_INPUT_CONTINUE_HISTORY,
+                .text = sdk.bytesView(""),
+                .skill_id = sdk.bytesView(""),
+                .catalog_revision = sdk.bytesView(""),
+                .arguments_json = sdk.bytesView(""),
+                .parts = null,
+                .part_count = 0,
+                .reserved = [_]u64{0} ** 2,
+            },
             .skill => |skill| skill_input: {
                 skill_scratch = std.heap.FixedBufferAllocator.init(skill.encoding_scratch);
                 const arguments_json = sdk.encodeSkillArguments(
@@ -2596,6 +2610,7 @@ pub const Session = struct {
         }
         while (self.abort_calls_in_progress != 0) self.wait();
         const closing = self.state == .closing;
+        const continues_history = self.run_input.? == .continue_history;
         var completed_input = self.run_input.?;
         self.run_input = null;
         completed_input.deinit(self.agent_runtime.allocator);
@@ -2604,6 +2619,7 @@ pub const Session = struct {
         var raw_stop_reason_code: ?u32 = null;
         var failure: ?TerminalFailure = null;
         var durable_budget: ?DurableBudgetObservation = null;
+        var refused_before_admission = false;
         if (!diagnostic_valid) {
             self.dependency_contract_failure = true;
             failure = .dependency_contract;
@@ -2672,7 +2688,9 @@ pub const Session = struct {
                         .required_checkpoint_bytes = result.required_checkpoint_bytes,
                     };
                     failure = .abi_status;
-                    if (disposition.? == .poisoned) self.state = .poisoned;
+                    refused_before_admission = continues_history and
+                        self.continueRefusedBeforeAdmissionLocked(known_status, run_id);
+                    if (disposition.? == .poisoned and !refused_before_admission) self.state = .poisoned;
                 }
             }
         } else {
@@ -2735,6 +2753,9 @@ pub const Session = struct {
             durable_budget,
         );
         terminal.permission_verification = verification;
+        // A later check that found the Session unusable outranks the refusal.
+        terminal.refused_before_admission = refused_before_admission and
+            terminal.failure == .abi_status and terminal.session_disposition_at_completion != .poisoned;
         self.broadcast();
         self.unlock();
         _ = self.agent_runtime.notifyEventConsumer();
@@ -3009,6 +3030,35 @@ pub const Session = struct {
             .unbound, .failed => false,
         };
         if (!value.registered or !matches or value.lifecycle != .idle) self.state = .poisoned;
+    }
+
+    /// Whether Core refused a `continue_history` Run before admitting it.
+    /// Core answers INVALID_STATE both for a Conversation with nothing to
+    /// continue, which leaves the Session as it was, and for a poisoned
+    /// Session, and neither reports an event. Only a Session that describes
+    /// itself idle with this Run's id unused was refused before admission;
+    /// anything less certain is not, and the status decides as always.
+    // Deliberate read-only exception to unlocked Core effects, as in
+    // `confirmRunDispositionLocked`.
+    fn continueRefusedBeforeAdmissionLocked(self: *Session, status: sdk.Status, run_id: u64) bool {
+        if (self.input_window_started or self.terminal_phase != null) return false;
+        switch (status) {
+            // Core's own refusals of a Run it has not admitted.
+            .busy, .stale_run => return true,
+            .invalid_state => {},
+            else => return false,
+        }
+        var encoded = emptyOwnedBytes();
+        defer releaseOwned(self.agent_runtime.api, &encoded);
+        var diagnostic = emptyOwnedBytes();
+        defer releaseOwned(self.agent_runtime.api, &diagnostic);
+        if (self.agent_runtime.api.sessionControl().describe()(self.raw, &encoded, &diagnostic) != wire.STATUS_OK) return false;
+        const bytes = sdk.borrowedBytes(.{ .ptr = encoded.ptr, .len = encoded.len }) catch return false;
+        var parsed = sdk.decodeSessionDescription(self.agent_runtime.allocator, bytes) catch return false;
+        defer parsed.deinit();
+        const value = parsed.value;
+        return value.lifecycle == .idle and value.registered and value.last_run_id < run_id and
+            self.bindDescribedIdentityLocked(value.session_id);
     }
 
     fn dispositionLocked(self: *const Session) SessionDisposition {
