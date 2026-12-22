@@ -150,6 +150,10 @@ pub const command_words = [_]CommandWord{
     .{ .id = .os_credentials, .word = "Microsoft\\Protect", .macos = false },
     .{ .id = .os_credentials, .word = "Microsoft/Protect", .macos = false },
     .{ .id = .os_credentials, .word = "Library/Keychains", .windows = false },
+    // The history's file name only. The directories around it also hold the
+    // Office Python, automatic Workspaces and this Task's attachments, which
+    // ordinary commands spell. Application's test holds its file names to it.
+    .{ .id = .metawork_data, .word = "workbench-history" },
 };
 
 pub fn currentPlatform() ?Platform {
@@ -288,12 +292,13 @@ test "other AI tools' folders are not places" {
 
 test "every place has entries on every platform MetaWork ships" {
     for (std.enums.values(Id)) |id| {
-        // One is Application's to list, the other is only read from history.
-        if (id == .metawork_data or id == .ai_tools) continue;
+        // Only read from history.
+        if (id == .ai_tools) continue;
         for ([_]Platform{ .windows, .macos }) |platform| {
             var found = false;
             for (locations) |location| found = found or (location.id == id and location.on(platform));
-            try testing.expect(found);
+            // MetaWork's own directories are Application's to list.
+            try testing.expect(found or id == .metawork_data);
             var named = false;
             for (command_words) |word| named = named or (word.id == id and commandWordOn(word, platform));
             try testing.expect(named);

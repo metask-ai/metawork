@@ -291,7 +291,7 @@ Product 主线程作答的 Host tool 调用（`ManageScheduledTasks`）同样在
 - 敏感位置表由 Product 拥有（`src/product/permission/sensitive.zig`）。
   - Application 在启动时按当前用户的目录解析一次：HOME；Windows 上的 `%APPDATA%` 和 `%LOCALAPPDATA%`，环境变量给出的位置和 HOME 下的默认位置都算；macOS 上的 `~/Library`；以及 MetaWork 数据目录里的状态目录。存在的位置同时记它的最终路径；启动时还不存在的位置，另记它所在基准目录（HOME、`%APPDATA%` 等）的最终路径接上其余部分，这样之后才建出来的位置经 junction 或 8.3 短名访问时也认得出。
   - 本 Task 自己的附件目录 `<attachments>/<task id>` 按设计可读；内置 Office Skill 随应用安装，不在数据目录里。
-  - 同一张表生成 Bash 字面词。字面规则只拦得住命令里直接写出的位置，换一种写法（通配符、拆开引号、先 `cd`）就认不出来，**不是保护边界**；Windows 上没有沙箱。
+  - 同一张表生成 Bash 字面词，每个位置在每个平台上至少有一个。字面规则只拦得住命令里直接写出的位置，换一种写法（通配符、拆开引号、先 `cd`）就认不出来，**不是保护边界**；Windows 上没有沙箱。MetaWork 自己的数据只登记历史库的文件名 `workbench-history`（SQLite 库、它的 `-wal` 和旧格式的文件都含这个词）；数据目录和其中的目录名不登记，因为 Office 的 Python、自动 Workspace 和本 Task 的附件都在里面，普通命令也会写到，所以命令里只写出数据目录的其他内容时不会询问。
 - MetaWork 数据目录对 built-in Write/Edit 关闭，由两层负责：
   - **Agent Runtime**：给每个 Session 下发固定的 deny 规则，覆盖数据目录根下的文件，以及各个状态目录（`src/app/paths.zig` 的 `protected_data_directories`）；
   - **Product**：在回调里复核整个数据目录，去掉自动 Workspace 根目录，字面路径和最终路径都查。
