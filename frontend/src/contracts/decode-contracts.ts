@@ -3027,6 +3027,18 @@ function decodeEnvironmentFault(
   return result;
 }
 
+/**
+ * The one guidance the Host gives each first-party reason (`runFeedback` in
+ * src/product/task/policy.zig). Recharge never comes without its reason.
+ */
+const providerReasonGuidance: Record<
+  (typeof runProviderReasons)[number],
+  (typeof runGuidances)[number]
+> = {
+  metask_insufficient_balance: "recharge",
+  metask_account_suspended: "none",
+};
+
 function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
   return value === null
     ? null
@@ -3153,9 +3165,12 @@ function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
             feedbackPath + ".reason",
             "provider reason requires a primary Metask model error",
           );
-        // The only current reason maps to recharge; other reasons may not.
-        if ((guidance === "recharge") !== (reason !== null))
-          fail(feedbackPath, "recharge guidance requires its provider reason");
+        if (
+          reason === null
+            ? guidance === "recharge"
+            : guidance !== providerReasonGuidance[reason]
+        )
+          fail(feedbackPath, "guidance must match its provider reason");
         if (
           (guidance === "account_settings" || guidance === "model_settings") &&
           (result.outcome !== "failed" ||

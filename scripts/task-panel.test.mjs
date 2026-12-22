@@ -6148,6 +6148,68 @@ test("an environment-breaker Run names the connector or folder and opens Connect
   folder.unmount();
 });
 
+test("a suspended Metask account is named on the card, which sends the user to no page of ours", async () => {
+  const { modelError } = await metaskBalanceSample();
+  const state = structuredClone(appSnapshotFixture);
+  const sourceTask = state.tasks[0];
+  Object.assign(sourceTask, {
+    currentRunId: "0",
+    currentRunPhase: null,
+    activeOperation: null,
+  });
+  Object.assign(sourceTask.runs[0], {
+    phase: "failed",
+    activity: null,
+    finishedAtUnixMs: "1764801000000",
+    terminal: {
+      ...terminal("failed", "provider_failure"),
+      environmentFault: null,
+      modelError: {
+        ...modelError,
+        category: "permission",
+        httpStatus: 403,
+        code: "account_suspended",
+        type: "account_suspended",
+        message: "account suspended",
+      },
+      feedback: { guidance: "none", reason: "metask_account_suspended" },
+    },
+    recovery: { action: "continue", blocker: null },
+  });
+  // As the Host sends it, through the decoder that once refused it.
+  const value = decodeProductStateFixture(state).tasks[0];
+  for (const locale of ["en-US", "zh-CN"]) {
+    const view = render(
+      taskContentElement(
+        value,
+        "1",
+        {
+          onOpenSettings() {},
+          onContinueRun() {},
+          recharge: { available: true, busy: false, onOpen() {} },
+        },
+        locale,
+      ),
+    );
+    const card = view.container.querySelector(".run-terminal-activity");
+    const shown = card.textContent;
+    assert.ok(
+      shown.includes(
+        translate(locale, "run.model_error.reason.metask_account_suspended"),
+      ),
+    );
+    assert.ok(
+      !shown.includes(translate(locale, "run.model_error.category.permission")),
+    );
+    assert.ok(shown.includes("account suspended"));
+    assert.deepEqual(
+      [...card.querySelectorAll("button")].map((button) => button.textContent),
+      [translate(locale, "run.continue")],
+    );
+    view.unmount();
+  }
+});
+
 test("recharge stays unavailable while disconnected or an Account command is in flight", async () => {
   const sample = await metaskBalanceSample();
   for (const props of [

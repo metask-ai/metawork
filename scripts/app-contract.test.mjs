@@ -1163,6 +1163,98 @@ test("Metask balance reason accepts the Host fixture and stays bound to a primar
   assert.throws(() => decodeAppSnapshot(value), /expected keys/);
 });
 
+test("each first-party reason decodes only with the guidance the Host gives it, in body, history page and manifest", () => {
+  const sample = JSON.parse(
+    readFileSync(
+      new URL(
+        "../src/product/control/model_error_metask_balance.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const suspended = {
+    ...sample.modelError,
+    category: "permission",
+    message: "account suspended",
+    code: "account_suspended",
+    type: "account_suspended",
+    httpStatus: 403,
+  };
+  const ended = (modelError, guidance, reason) => ({
+    ...terminal("failed", "provider_failure"),
+    modelError,
+    feedback: { guidance, reason },
+  });
+  const plain = ended(sample.modelError, "none", null);
+  // One Run per page: the older Run is on the history page, the newer one
+  // is the Task's visible Run, and the manifest names both.
+  const view = (older, newer) => {
+    const value = endedFixture("failed", newer);
+    const task = value.tasks[0];
+    const run = task.runs[0];
+    task.runs.unshift({ ...clone(run), id: "6", terminal: older });
+    return productViewFixture(value, {
+      ...initialViewScope,
+      taskId: task.id,
+      runLimit: 1,
+      beforeRunId: run.id,
+    });
+  };
+  // What Product produces passes, and reads the same in all three.
+  for (const facts of [
+    ended(suspended, "none", "metask_account_suspended"),
+    ended(sample.modelError, "recharge", "metask_insufficient_balance"),
+    plain,
+  ]) {
+    const decoded = decodeScopedSnapshot(view(facts, facts));
+    assert.deepEqual(
+      [
+        ...decoded.historyPage.runs,
+        ...decoded.taskPage.task.runs,
+        ...decoded.taskPage.runManifest,
+      ].map((run) => run.terminal),
+      [facts, facts, facts, facts],
+    );
+  }
+  for (const [modelError, guidance, reason] of [
+    [sample.modelError, "recharge", null],
+    [sample.modelError, "none", "metask_insufficient_balance"],
+    [sample.modelError, "account_settings", "metask_insufficient_balance"],
+    [sample.modelError, "wait", "metask_insufficient_balance"],
+    [suspended, "recharge", "metask_account_suspended"],
+    [suspended, "wait", "metask_account_suspended"],
+    [suspended, "review_context", "metask_account_suspended"],
+  ]) {
+    const facts = ended(modelError, guidance, reason);
+    for (const wire of [view(facts, plain), view(plain, facts)])
+      assert.throws(
+        () => decodeScopedSnapshot(wire),
+        /feedback: guidance must match its provider reason/,
+        `${guidance} with ${reason}`,
+      );
+  }
+  // The manifest alone meets the same rule: its Run is on neither page.
+  const manifestOnly = (facts) => {
+    const wire = view(facts, plain);
+    wire.scope.beforeRunId = null;
+    wire.historyPage = null;
+    return wire;
+  };
+  assert.doesNotThrow(() =>
+    decodeScopedSnapshot(
+      manifestOnly(ended(suspended, "none", "metask_account_suspended")),
+    ),
+  );
+  assert.throws(
+    () =>
+      decodeScopedSnapshot(
+        manifestOnly(ended(suspended, "recharge", "metask_account_suspended")),
+      ),
+    /runManifest.*feedback: guidance must match its provider reason/,
+  );
+});
+
 test("typed Bash presentation rejects contradictory or malformed detail", () => {
   const candidate = clone(fixture);
   const tool = {
