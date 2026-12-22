@@ -5297,6 +5297,16 @@ function shownConversation(ctx, value, overrides = {}) {
   const page = render(taskContentElement(value, "1", options));
   layout.frame();
   assert.equal(layout.top(), layout.bottom());
+  // A real click runs microtasks between its listeners, so React renders
+  // what its capturing one changed before its bubbling one runs, and what
+  // both changed before the browser opens a details element. Dispatched from
+  // a script it does not, which hides whatever relies on one render.
+  const rendered = () => flushSync(() => {});
+  document
+    .querySelector(".ai-conversation-viewport")
+    .addEventListener("click", rendered, true);
+  window.addEventListener("click", rendered);
+  ctx.after(() => window.removeEventListener("click", rendered));
   return {
     ...layout,
     memory,
@@ -5460,10 +5470,6 @@ const openable = [
 ];
 for (const { name, value, before = [], control, overrides } of openable)
   test(`opening ${name} at the bottom keeps the row in place, and closing it follows again`, async (ctx) => {
-    // A browser opens a details element after the click has been rendered.
-    const rendered = () => flushSync(() => {});
-    window.addEventListener("click", rendered);
-    ctx.after(() => window.removeEventListener("click", rendered));
     const view = shownConversation(ctx, value, overrides);
     for (const opened of before) {
       view.click(opened());
@@ -5696,6 +5702,33 @@ function MenuButton() {
     "Menu",
   );
 }
+
+test("content that opens by itself is followed, also after a click that left it closed", (ctx) => {
+  let openCard;
+  function BusyCard() {
+    const [open, setOpen] = useState(false);
+    openCard = () => setOpen(true);
+    return createElement(
+      "section",
+      null,
+      createElement("button", { "aria-expanded": open }, "Busy"),
+      open && createElement("p", { "data-height": 300 }, "Content"),
+    );
+  }
+  const view = shownConversation(ctx, working(longRun(), workingRun(1)), {
+    renderRunSupplement: ({ runId }) =>
+      runId === "9" && createElement(BusyCard),
+  });
+  const card = () => screen.getByRole("button", { name: "Busy" });
+  const bottom = view.bottom();
+  view.click(card());
+  act(() => openCard());
+  view.frame();
+  assert.equal(card().getAttribute("aria-expanded"), "true");
+  assert.equal(view.bottom() > bottom, true);
+  assert.equal(view.top(), view.bottom());
+  assert.equal(following(view.memory), true);
+});
 
 test("Task reading restoration and short content do not automatically page history", () => {
   const memory = createTaskReadingMemory();

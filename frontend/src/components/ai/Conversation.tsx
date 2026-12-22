@@ -34,6 +34,7 @@ export function Conversation({
   onViewportPointerDown,
   onViewportTouchStart,
   onViewportClickCapture,
+  onViewportClick,
   children,
   jumpToLatest,
   rail,
@@ -47,6 +48,7 @@ export function Conversation({
   onViewportPointerDown?: HTMLAttributes<HTMLDivElement>["onPointerDown"];
   onViewportTouchStart?: HTMLAttributes<HTMLDivElement>["onTouchStart"];
   onViewportClickCapture?: HTMLAttributes<HTMLDivElement>["onClickCapture"];
+  onViewportClick?: HTMLAttributes<HTMLDivElement>["onClick"];
   children: ReactNode;
   jumpToLatest?: {
     label: string;
@@ -107,6 +109,7 @@ export function Conversation({
         }}
         onTouchStart={inside(onViewportTouchStart)}
         onClickCapture={inside(onViewportClickCapture)}
+        onClick={inside(onViewportClick)}
         tabIndex={0}
       >
         <div className="ai-conversation-content">{children}</div>

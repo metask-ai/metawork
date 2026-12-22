@@ -932,7 +932,7 @@ export function TaskContent({
   } | null>(null);
   /** Parts the user opened whose records are still being read. */
   const opening = useRef(new Set<Element>());
-  const [, setToggles] = useState(0);
+  const [toggles, setToggles] = useState(0);
   /** Records a position this view set; it replaces any smooth scroll. */
   function placed(node: HTMLDivElement) {
     placedTop.current = node.scrollTop;
@@ -1423,10 +1423,14 @@ export function TaskContent({
     placed(node);
     follow(node, task.id);
   });
-  // What the user opened or closed shows in the commit its click made.
   useLayoutEffect(() => {
     settleToggle();
   });
+  // The click has been handled and rendered: a control that shows no change
+  // by now opened nothing. The browser opens a details element after that.
+  useLayoutEffect(() => {
+    if (!toggled.current?.control.matches("summary")) toggled.current = null;
+  }, [toggles]);
   // The rail follows the reading position without re-rendering the
   // conversation; only a change of overflow re-renders this component.
   useLayoutEffect(() => {
@@ -1500,8 +1504,13 @@ export function TaskContent({
    * The user opens or closes content in the conversation. Every such control
    * says so to assistive technology, and the keyboard clicks it too, so no
    * part of the conversation has to deal with scrolling.
+   *
+   * This only notes where the control is, before anything handles the click.
+   * A real click renders what a capturing handler changes before the control
+   * handles it, so rendering is asked for on the way up (`onViewportClick`),
+   * together with the control's own update.
    */
-  function onDisclosureClick(target: EventTarget) {
+  function noteToggle(target: EventTarget) {
     const node = viewport.current;
     const control =
       target instanceof Element ? target.closest(disclosureSelector) : null;
@@ -1515,8 +1524,6 @@ export function TaskContent({
       partTop: viewportOffset(node, part),
       wasOpen: disclosureOpen(control),
     };
-    // Renders with the control's own update.
-    setToggles((value) => value + 1);
   }
   /**
    * Once what the user opened or closed shows so, its control is put back
@@ -1533,11 +1540,7 @@ export function TaskContent({
       toggled.current = null;
       return false;
     }
-    if (stays && disclosureOpen(control) === toggle.wasOpen) {
-      // The browser opens a details element only after its click.
-      if (!control.matches("summary")) toggled.current = null;
-      return false;
-    }
+    if (stays && disclosureOpen(control) === toggle.wasOpen) return false;
     toggled.current = null;
     cancelReaderScroll();
     node.scrollTop += stays
@@ -1916,7 +1919,10 @@ export function TaskContent({
         if (event.target === event.currentTarget) cancelPendingJump();
       }}
       onViewportTouchStart={stopSmoothScroll}
-      onViewportClickCapture={(event) => onDisclosureClick(event.target)}
+      onViewportClickCapture={(event) => noteToggle(event.target)}
+      onViewportClick={() => {
+        if (toggled.current) setToggles((value) => value + 1);
+      }}
       onViewportKeyDown={(event) => {
         const visiblePendingApproval =
           task?.pendingUi &&
