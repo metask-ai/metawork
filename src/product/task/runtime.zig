@@ -12059,9 +12059,13 @@ test "a read whose arguments name no path is the tool's to refuse, and arguments
 test "Bash PolicyKeys fails closed on unreadable arguments and flags credential-store commands in full_access" {
     const allocator = std.testing.allocator;
     const root = if (@import("builtin").os.tag == .windows) "C:\\workspace" else "/workspace";
-    const Case = struct { arguments: []const u8, reaches: bool, full_access_allows: bool };
+    const Case = struct { arguments: []const u8, reason: ?[]const u8 = null, reaches: bool, full_access_allows: bool };
     for ([_]Case{
         .{ .arguments = "{\"command\":\"ls ~/.ssh\"}", .reaches = false, .full_access_allows = true },
+        // AgentCore may find a stored password written into a file where
+        // MetaWork's own words do not.
+        .{ .arguments = "{\"command\":\"D=~/.ssh; . $D/env > out.txt\"}", .reaches = false, .full_access_allows = true },
+        .{ .arguments = "{\"command\":\"D=~/.ssh; . $D/env > out.txt\"}", .reason = "credential_to_file", .reaches = true, .full_access_allows = false },
         // An unrouted command (no sensitive-word match) reaching decision.zig in
         // full_access could only have come from AgentCore's own safety ceiling.
         .{ .arguments = "{\"command\":\"echo hello\"}", .reaches = false, .full_access_allows = false },
@@ -12082,13 +12086,14 @@ test "Bash PolicyKeys fails closed on unreadable arguments and flags credential-
             .session_id = "s",
             .run_id = 1,
             .tool_call_id = "t",
-            .hard_to_undo = false,
+            .hard_to_undo = case.reason != null,
             .tool = .{ .namespace = .builtin, .name = "Bash", .binding = "" },
             .canonical_arguments_digest = "d",
             .policy_generation = 1,
             .arguments_json = case.arguments,
             .responses = &.{ .deny_once, .allow_once },
             .candidate = null,
+            .reason = case.reason,
         };
         var keys: PolicyKeys = .{};
         const request = try keys.request(allocator, root, permission, facts);

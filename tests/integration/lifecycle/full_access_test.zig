@@ -4,7 +4,7 @@
 //!    execute without approval prompts or UI history records, writes into
 //!    `<MetaWork Data>` are still hard-denied without prompting, and AgentCore
 //!    `core_safety` requests (`.env` writes and commands writing a stored
-//!    password into a file) AND compound
+//!    password into a file, also when they name `.ssh`) AND compound
 //!    `ls ~/.ssh && security find-generic-password` commands still display
 //!    approval cards.
 //! 2. In `manual` mode, reading `.ssh` and running `Bash` mentioning `.ssh`
@@ -382,6 +382,15 @@ test "full_access executes .ssh read and Bash without prompts while keeping prot
     try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done5).?.outcome);
     try std.testing.expectEqual(@as(usize, 3), task.durable.ui_history_count);
     try std.testing.expectEqual(state.UiRecordState.denied, task.durable.ui_history[2].?.state);
+
+    // 6. A `.ssh` command only AgentCore reads as writing a stored password into a file STILL triggers an approval card.
+    const run6 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Credential file ssh bash." });
+    const req6 = try rig.awaitPrompt(task_id, req5);
+    try rig.control.respondUi(task_id, run6, req6, .{ .permission = .deny_once });
+    const done6 = try rig.settle(task_id, run6);
+    try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done6).?.outcome);
+    try std.testing.expectEqual(@as(usize, 4), task.durable.ui_history_count);
+    try std.testing.expectEqual(state.UiRecordState.denied, task.durable.ui_history[3].?.state);
 }
 
 test "manual mode still prompts on .ssh read and Bash, and idle switches work both ways" {
