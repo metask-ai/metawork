@@ -17,7 +17,7 @@ zig-out/package/metawork-<version>-windows-arm64.zip
 
 交互式安装和卸载检测到 MetaWork 正在运行时，会先征求用户确认。点击“确定”后，向导请求应用正常退出，并显示等待提示。宽限期结束后，向导会强制结束安装目录中仍在运行的应用进程。正在执行的任务会停止。点击“取消”会退出向导，应用继续运行。如果自动关闭失败，可从系统托盘退出 MetaWork 后点击“重试”。静默模式（`/S`）检测到应用运行时以退出码 2 结束。替换或卸载前，SDK 先把旧版本整体移到安装目录下的 `.native-old\`；有其他程序占用其中文件、移不动时，旧版本原样保留，交互式向导列出占用的程序并提供“重试”，静默模式以退出码 4 结束。卸载时已移开但仍被占用、删不掉的文件留在 `.native-old\`，Windows 在用户下次登录时删除，卸载程序以退出码 3010 结束。
 
-装好之后由 SDK 在应用内更新（见 [Product 架构](product-architecture.md#28-应用内更新)）：更新包解到安装目录的 `app.next\`，启动器在「重启以更新」或下次打开时换上新版。这条路径不运行安装器，也不运行安装钩子，「设置 → 应用」里显示的版本号保持安装时的值。不是用安装程序装的副本不能自动更新，界面提示去官网下载安装程序。
+装好之后由 SDK 在应用内更新（见 [Product 架构](product-architecture.md#28-应用内更新)）：更新包解到安装目录的 `app.next\`，启动器在「重启以更新」或下次打开时换上新版。有其他程序占用安装目录里的文件、换不过去时，启动器短暂重试，仍不行就退回旧版并打开它，已下载的新版留到下次再换，界面说明没有装上。换版的是安装目录根部那个启动器，新版本启动后才用自带的替换它，所以启动器的改动从再下一次更新起生效。这条路径不运行安装器，也不运行安装钩子，「设置 → 应用」里显示的版本号保持安装时的值。不是用安装程序装的副本不能自动更新，界面提示去官网下载安装程序。
 
 ## 工具与执行
 
@@ -66,7 +66,7 @@ npm run package:windows -- arm64 --signing none
 
 1. 构建所选架构的 ReleaseSafe Host 和 Renderer，检查 GUI subsystem、PE machine、automation isolation 和主包资源边界。SDK 生成安装镜像和单文件 NSIS 包，根启动器启动 `app\bin\metawork.exe`。
 2. 复核 `windows_nsis.zig` 在 MUI2 之后、页面及语言宏之前 include 项目 hooks，安装前后钩子仍在相应阶段，初始目录与 helper 接口仍适用。CI 编译正确位置，并要求两种错误位置触发编译错误。
-3. 复核 `createDesktopArtifact` 复用干净的预置 staging 并在其后枚举整个安装镜像。图标、rg 和许可证由脚本在 SDK 调用前放入既有相对路径。CI 对真实安装后的这四个文件逐字节比对源镜像，staging 另与仓库图标及锁定的目标包核对。从已发布版本原地升级的 CI 场景还依赖 SDK 的三点行为：不带 `/D` 的静默安装装进卸载项登记的目录；写入前先把原有的 `app`、`app.next`、`app.prev` 移到 `.native-old\` 再删掉；装好后 `app` 与整个安装镜像（不含 `install\`）逐文件一致。SDK 改变其中任何一点，这个场景都会失败。
+3. 复核 `createDesktopArtifact` 复用干净的预置 staging 并在其后枚举整个安装镜像。图标、rg 和许可证由脚本在 SDK 调用前放入既有相对路径。CI 对真实安装后的这四个文件逐字节比对源镜像，staging 另与仓库图标及锁定的目标包核对。从已发布版本原地升级的 CI 场景还依赖 SDK 的三点行为：不带 `/D` 的静默安装装进卸载项登记的目录；写入前先把原有的 `app`、`app.next`、`app.prev`（以及换版中途暂存旧备份的 `.native-switch-prev`）移到 `.native-old\` 再删掉；装好后 `app` 与整个安装镜像（不含 `install\`）逐文件一致。SDK 改变其中任何一点，这个场景都会失败。
 4. 打包脚本使用 `app.zon`，以 `--installer --update-archive` 从同一安装镜像产出安装器和更新 ZIP（改名为 `metawork-<版本>-windows-<x64|arm64>.zip`，见[更新包与签名 feed](release.md#更新包与签名-feed)）。默认的 `--signing none` 向 SDK 传入 `--no-sign`。`--signing required` 使用清单中的 `installer.sign_command`，由同一 Certum EV 封装签署和验证 Host、SDK 启动器、卸载器及最终安装器。产物使用既有架构文件名，输出字节数与 SHA-256。
 
 安装包通过 Renderer 资源携带仓库根目录的 [MetaWork MIT 许可证](../LICENSE)。
