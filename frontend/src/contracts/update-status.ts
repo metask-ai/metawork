@@ -59,6 +59,12 @@ export type UpdateStatus = {
   authorization: "required" | "pending" | null;
   /** The release the launcher or helper switched to, in the launch it did. */
   lastUpdated: { from: string; to: string } | null;
+  /**
+   * The release the Windows launcher could not switch to because a file was
+   * held open, in the launch that went back to the installed version. The
+   * release stays `ready`.
+   */
+  installFailed: { from: string; to: string } | null;
 };
 
 const path = "$.updates";
@@ -97,6 +103,7 @@ export function decodeUpdateStatus(value: unknown): UpdateStatus {
     error: null,
     authorization: null,
     lastUpdated: null,
+    installFailed: null,
   };
   for (const line of lines) {
     const space = line.indexOf(" ");
@@ -149,6 +156,15 @@ export function decodeUpdateStatus(value: unknown): UpdateStatus {
         };
         break;
       }
+      case "install": {
+        const pair = /^failed (\S+) (\S+)$/.exec(text);
+        if (!pair) fail(path, "invalid failed install");
+        status.installFailed = {
+          from: version(pair[1]!, "installed version"),
+          to: version(pair[2]!, "failed version"),
+        };
+        break;
+      }
       default:
         fail(path, "unknown status line");
     }
@@ -161,6 +177,8 @@ export function decodeUpdateStatus(value: unknown): UpdateStatus {
     fail(path, "inconsistent failure");
   if ((status.state === "downloading") !== (status.percent !== null))
     fail(path, "inconsistent progress");
+  if (status.lastUpdated !== null && status.installFailed !== null)
+    fail(path, "inconsistent switch result");
   if (
     (status.state === "available" ||
       status.state === "downloading" ||

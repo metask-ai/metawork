@@ -570,7 +570,7 @@ MetaWork 只做三件事：
 
 - **界面：** Renderer 经内置 bridge 发 5 条 `native-sdk.updates.*` 请求，从 `updates:status` 读状态（[Renderer Bridge 合同](renderer-bridge-contract.md#应用内更新)），呈现见 [UI 设计规范](ui-design.md#58-左下角账号入口)。
 - **后台下载的触发：** Renderer 的更新 hook 在状态变为发现新版时请求下载；状态带 `authorization`（macOS 需要管理员授权才能替换的安装）时不自动下载，用户本次运行取消过的版本不再自动下载，下载失败不自动重试。重启前有任务在运行时由界面确认；重启经 SDK 退出，走正常关闭路径，正在运行的 Run 随退出中断，按既有恢复规则继续。
-- **日志：** Application 在 `App.start` 用 `updater.engine.attach` 挂一个只读观察者、`App.stop` 时摘下。SDK 在持有投递锁时调用它，所以它只复制状态、写日志，从不向引擎发请求。`state`、`version`、`error`、`reason`、`authorization` 任一变化时记一条 `update.state`，带上 `installed` 和 `channel`，`state = error` 记 warn；状态带 `last updated` 时记一次 `update.installed`。不记进度和耗时，不推导挂上之前发生的事。
+- **日志：** Application 在 `App.start` 用 `updater.engine.attach` 挂一个只读观察者、`App.stop` 时摘下。SDK 在持有投递锁时调用它，所以它只复制状态、写日志，从不向引擎发请求。`state`、`version`、`error`、`reason`、`authorization` 任一变化时记一条 `update.state`，带上 `installed` 和 `channel`，`state = error` 记 warn；状态带 `last updated` 时记一次 `update.installed`，带 `install failed` 时记一次 `update.install_failed`（warn）。不记进度和耗时，不推导挂上之前发生的事。
 
 ### 2.9 用户指令
 

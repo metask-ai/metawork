@@ -29,6 +29,7 @@ pub const Event = enum {
     @"inbox.event_discarded",
     @"update.state",
     @"update.installed",
+    @"update.install_failed",
     @"app.previous_exit_unclean",
     @"app.fault_capture_unavailable",
     @"app.office_skill_unavailable",

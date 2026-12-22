@@ -203,24 +203,32 @@ export function presentUpdate(
           dismiss: null,
         },
       );
-    case "ready":
-      return status.authorization === null
-        ? shown(ready, {
-            body: {
-              id:
-                platform === "macos"
-                  ? "updates.ready_macos"
-                  : "updates.ready_windows",
-            },
-            action: { action: "restart", label: "updates.restart_to_install" },
-            dismiss: "updates.later",
-          })
-        : shown(ready, {
-            body: { id: "updates.ready_protected" },
-            detail: { id: "updates.ready_protected_detail" },
-            action: { action: "restart", label: "updates.restart_and_install" },
-            dismiss: "updates.later",
-          });
+    case "ready": {
+      if (status.authorization !== null)
+        return shown(ready, {
+          body: { id: "updates.ready_protected" },
+          detail: { id: "updates.ready_protected_detail" },
+          action: { action: "restart", label: "updates.restart_and_install" },
+          dismiss: "updates.later",
+        });
+      // The last restart could not switch to this release. A newer release
+      // downloaded since has not been tried yet.
+      const blocked = status.installFailed?.to === status.version;
+      return shown(
+        blocked ? { id: "updates.install_failed", values: { version } } : ready,
+        {
+          body: {
+            id: blocked
+              ? "updates.install_failed_detail"
+              : platform === "macos"
+                ? "updates.ready_macos"
+                : "updates.ready_windows",
+          },
+          action: { action: "restart", label: "updates.restart_to_install" },
+          dismiss: "updates.later",
+        },
+      );
+    }
     case "error": {
       // A failure that still names a release is a download to retry; a
       // failed check has forgotten its release.
