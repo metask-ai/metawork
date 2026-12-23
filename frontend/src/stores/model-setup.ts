@@ -59,12 +59,14 @@ export type ModelSetupNotice = {
 
 /**
  * A note that never holds a choice back: while the Models store cannot be
- * read, Custom models wait for it and every other source works on.
+ * trusted, Custom models wait for the next start and every other source
+ * works on.
  */
 export function customModelsUnavailableNotice(
   models: ModelsView,
 ): ModelSetupNotice | null {
-  return models.persistenceHealth === "recovery_required"
+  return models.persistenceHealth === "read_failed" ||
+    models.persistenceHealth === "outcome_unknown"
     ? { reason: "custom_models_unavailable", action: "models" }
     : null;
 }

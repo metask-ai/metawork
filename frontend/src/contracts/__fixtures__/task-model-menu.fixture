@@ -1,6 +1,6 @@
 [
   {"persistenceHealth":"ready","customState":"ready","customEnabled":true,"metaskCatalog":"ready","menuSources":["metask","other"],"availability":"available"},
-  {"persistenceHealth":"recovery_required","customState":"ready","customEnabled":true,"metaskCatalog":"ready","menuSources":["metask"],"availability":"available"},
+  {"persistenceHealth":"read_failed","customState":"ready","customEnabled":true,"metaskCatalog":"ready","menuSources":["metask"],"availability":"available"},
   {"persistenceHealth":"ready","customState":"disabled","customEnabled":false,"metaskCatalog":"ready","menuSources":["metask"],"availability":"available"},
   {"persistenceHealth":"ready","customState":"configuring","customEnabled":true,"metaskCatalog":"ready","menuSources":["metask"],"availability":"available"},
   {"persistenceHealth":"ready","customState":"ready","customEnabled":true,"metaskCatalog":"loading","menuSources":["other"],"availability":"available"},
@@ -8,6 +8,6 @@
   {"persistenceHealth":"ready","customState":"ready","customEnabled":true,"metaskCatalog":"needs_authentication","menuSources":["other"],"availability":"available"},
   {"persistenceHealth":"unavailable","customState":"ready","customEnabled":true,"metaskCatalog":"loading","menuSources":[],"availability":"catalog_loading"},
   {"persistenceHealth":"ready","customState":"disabled","customEnabled":false,"metaskCatalog":"loading","menuSources":[],"availability":"catalog_loading"},
-  {"persistenceHealth":"recovery_required","customState":"ready","customEnabled":true,"metaskCatalog":"failed","menuSources":[],"availability":"catalog_unavailable"},
+  {"persistenceHealth":"outcome_unknown","customState":"ready","customEnabled":true,"metaskCatalog":"failed","menuSources":[],"availability":"catalog_unavailable"},
   {"persistenceHealth":"ready","customState":"configuring","customEnabled":true,"metaskCatalog":"unavailable","menuSources":[],"availability":"catalog_unavailable"}
 ]

@@ -715,7 +715,7 @@ Host 将 Desired Registry 的完整非敏感 typed connection、authorization op
 
 `models` 不再发布专用 `imageGeneration` 选择、revision 或候选投影；对话 Provider 与 Composer 只消费对话模型列表。Host 的图片模型解析、候选所有权和目录回退规则由 [Product 架构](product-architecture.md#21-models-aggregate-与-account-handoff)拥有。Renderer 通过现有工具及审批详情显示真实调用结果，不保存或重建图片执行 authority。
 
-Models canonical 显式恢复使用 `metawork.models.resetStore`，payload 精确为 `{ expectedRevision }`，返回既有 Execution command result。该命令只在同一 snapshot 的 `models.persistenceHealth = recovery_required` 时可呈现，Bridge 只严格解析 Product revision；Product Control 与 Models owner 在执行时必须再次确认 recovery eligibility。执行时 Host 重新读取并严格解码 canonical：合法当前 schema 被非破坏性重装，中断测试完成确定性收敛；读取失败或资源耗尽拒绝且不写盘；只有文件缺失或严格确认损坏才安装当前格式的空 store：解不开（当前或未知 schema）或超出字节上限的文件先另存原字节（可读的复制、超限的改名），原文件所指的自定义模型 Key 保留在系统凭据库；另存了文件时 `models.errorCode = credentials_retained`，重启或下次重置清除。重置不要求没有在途的目录请求，也不重新加载 Metask 目录。成功表示 canonical 已恢复为可信 Models 状态，不保证配置被清空，也不表示旧 bytes 被迁移、归档或启发式解释。`ready` 与 `unavailable` 必须拒绝；Renderer 不提交路径、文件内容、schema、reset mode、generation 或重放标志。该命令不修改 Account、Workspace、Task、Run 或对话历史，既有 Task-owned execution binding 不被重写。
+`models.persistenceHealth` 取 `ready | read_failed | outcome_unknown | unavailable`：`read_failed` 表示启动时没能读出已保存的自定义模型、原文件没有改动；`outcome_unknown` 表示不能确认最近的更改是否已保存；`unavailable` 表示没有文件能力。没有恢复命令，Host 在下次启动时重新读取；Renderer 只说明原因。含义见 [Product 架构](product-architecture.md#21-models-aggregate-与-account-handoff)。
 
 Custom Provider credential 替换使用 `metawork.models.customProviders.replaceCredential`，payload 精确为 `{ providerId, expectedProviderRevision, apiKey }`。`apiKey` 是用户在本地桌面 Renderer 中显式填写的非空 opaque string，UTF-8 bytes 不得超过 4096；Bridge 只做严格 shape/容量校验并在本次同步调用中转交 Models，不得记录、缓存、投影、返回或异步保留该字段。Models 使用既有两阶段事务，先持久撤销旧 readiness，再写入 credential vault，最后以新的 provider/source generation 恢复为待测试状态。任一中途失败都不得让旧 readiness 配上新 credential；已有 Task/Run 的 owned binding 不受影响。
 
@@ -725,7 +725,7 @@ Metask 目录模型 `models.providers[].models[]` 另有必需的 `reasoningEffo
 
 Metask 目录模型另有必需的 `vipLock`：当前账号可以使用时为 null，VIP 等级不够时精确为 `{ minLevel }`，`minLevel` 是 1–99 的整数或 null（服务没有给出要几级）。Renderer 只凭它是否为 null 判断能不能选，`minLevel` 只用来写文字，不与 `account.summary.vipLevel` 比较。自定义服务商的模型没有这个字段。
 
-设置模型的推理强度使用 `metawork.models.setReasoningEffort`，payload 精确为 `{ modelRef: { sourceId, modelId }, reasoningEffort }`，`reasoningEffort` 是上述取值之一，不能为 null 或 `none`。结果精确为 `{ accepted, errorCode }`，`errorCode` 取 `none | unavailable | persistence_failed`，与 `accepted` 一致：`unavailable` 表示这一档现在不能设（目录不可用、模型不在当前目录或不提供这一档），`persistence_failed` 表示写入失败、Host 记住的值不变。与当前记住的值相同时直接接受。命令只改 Models 的记忆，不改 Task、Scheduled Task、起始偏好或正在运行的 Run，各 Task 从下一轮起使用。
+设置模型的推理强度使用 `metawork.models.setReasoningEffort`，payload 精确为 `{ modelRef: { sourceId, modelId }, reasoningEffort }`，`reasoningEffort` 是上述取值之一，不能为 null 或 `none`。结果精确为 `{ accepted, errorCode }`，`errorCode` 取 `none | unavailable | read_failed | persistence_failed`，与 `accepted` 一致：`unavailable` 表示这一档现在不能设（目录不可用、模型不在当前目录或不提供这一档），`read_failed` 表示启动时没能读出已保存的推理强度，这次不能更改，原文件不动；`persistence_failed` 表示写入失败、Host 记住的值不变。与当前记住的值相同时直接接受。命令只改 Models 的记忆，不改 Task、Scheduled Task、起始偏好或正在运行的 Run，各 Task 从下一轮起使用。
 
 读取 Metask 模型的当前负载使用 `metawork.models.readLoad`。它是异步 command，绑定窗口与主线程，request 精确为 `{ generation, requestId }`，`requestId` 是非零 u64 string；多余字段、连接代不符或零 `requestId` 返回 handler failure。response result 精确为 `{ requestId, state, models }`，`state = ready | superseded | unavailable`，`models[]` 精确为 `{ modelId, level }`，`modelId` 是 Metask 目录模型的 `id`，`level = normal | busy | congested | recovering | unavailable`；非 ready 时 `models` 为空。服务没有给出或给出未知取值的模型不在 `models` 中，这不是失败。`unavailable` 包括未登录、查询失败、期间换了账号和连接断开，不带原因。新请求让未完成的旧请求以 `superseded` 结束。结果不进入 Snapshot 或 Product view，Host 不保存。
 
@@ -775,6 +775,13 @@ Models snapshot 中的 `builtinProviderPresets[]` 精确发布 `id + displayName
 - `metawork.settings.describe`：payload 为 `{}`，结果为设置。Renderer 在每次建立连接后读取一次。
 - `metawork.settings.update`：payload 恰好带一项 `displayLanguage`、`automaticErrorReports` 或 `modelSetupIntroduced`，结果为 `{ accepted, settings }`；`accepted = false` 表示没有记录，`settings` 是 Host 当前的值。
 - `metawork.settings.importLegacy`：过渡兼容，见[过渡兼容](transition-compatibility.md)。payload 带上述三项中的至少一项，是 0.3.x 及更早版本留在 WebView localStorage 里的值；Host 只填补用户尚未决定的项，结果同 `update`。
+
+## 坏了重新开始的配置
+
+用户配置坏了时 Host 自动另存原文件、从空状态继续（[数据存储规范](data-storage.md#5-读不了怎么办)），是否已经告诉用户由另存的副本自己记着，Renderer 不保存。两条命令都是同步命令，要求当前连接的窗口并在主线程处理，payload 未知字段拒绝，结果都是 `{ configs }`：还没告诉用户的配置，取值为 `scheduled_tasks`、`custom_models`、`reasoning_efforts`、`connectors`、`skill_enablement`、`skill_installations`、`settings`、`automatic_workspaces`、`web_sites`、`memory`。
+
+- `metawork.configRecovery.describe`：payload 为 `{}`。Renderer 在每次建立连接后读取一次；连接以后才发现坏了的配置，下次连接时显示，例如第一次打开网页时才读取的本机网页登记。
+- `metawork.configRecovery.acknowledge`：payload 为 `{ configs }`，是用户看过的那几份，未知取值拒绝。没能记下的留在结果里，下次启动再提示。
 
 ## 旧版留下的凭据
 

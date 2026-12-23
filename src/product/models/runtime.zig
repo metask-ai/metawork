@@ -2,7 +2,7 @@
 
 const log = @import("metawork_log_contract");
 const std = @import("std");
-const no_follow_file = @import("no_follow_file");
+const config_file = @import("config_file");
 const http_contract = @import("metawork_http_contract");
 const builtin = @import("builtin");
 const contract = @import("metawork_product_models_contract");
@@ -134,7 +134,7 @@ pub const TestSupport = if (builtin.is_test) struct {
     /// Clears the starting preference in models.json too, which no product
     /// path does: a preference is only ever replaced by a confirmed choice.
     pub fn clearStoredPreference(runtime: *Runtime) !void {
-        if (!runtime.store_healthy) return error.TestUnexpectedResult;
+        if (!runtime.storeHealthy()) return error.TestUnexpectedResult;
         var candidate = try runtime.registry.clone();
         defer candidate.deinit();
         if (candidate.defaultSelection() == null) return;
@@ -224,7 +224,7 @@ pub const TestSupport = if (builtin.is_test) struct {
             default_selection_revision,
         );
         runtime.metask.generation = catalog_generation;
-        runtime.store_healthy = true;
+        runtime.store_health = .ready;
         if (runtime.metask_public_catalog == null) {
             const public_catalog = try runtime.allocator.create(metask_provider.PublicCatalog);
             public_catalog.* = .{};
@@ -277,15 +277,14 @@ pub const Operation = enum {
     update_base_url,
     replace_credential,
     set_reasoning_effort,
-    reset_store,
     read_load,
     read_ratios,
 };
 
 /// The step of a change that failed: fresh generations, building the
-/// canonical bytes, the credential store, the registry's own bookkeeping,
-/// committing, reading the store back, or replacing it with an empty one.
-const FailureStage = enum { entropy, encode, credential, registry, commit, load, replace };
+/// canonical bytes, the credential store, the registry's own bookkeeping, or
+/// committing.
+const FailureStage = enum { entropy, encode, credential, registry, commit };
 
 const CanonicalCommitOutcome = enum {
     committed,
@@ -424,10 +423,14 @@ pub const Runtime = struct {
     main_thread_id: std.Thread.Id,
     registry: registry_impl.Registry,
     store: ?registry_impl.FileStore = null,
-    /// models.json can be trusted and written: the Custom Providers and the
-    /// starting preference stand on it. Nothing Metask does reads it.
-    store_healthy: bool = false,
+    /// Whether models.json can be trusted and written: the Custom Providers
+    /// and the starting preference stand on it. Nothing Metask does reads it.
+    /// One that is not ready stays so until the next start reads it again.
+    store_health: contract.PersistenceHealth = .unavailable,
     log_sink: ?log.Sink = null,
+    /// How a damaged models.json or reasoning-efforts.json is set aside.
+    /// Set before `start`.
+    config_recovery: ?config_file.Recovery = null,
     credential_vault: ?ports.CredentialVault = null,
     /// Where the Metask credential of the moment comes from, beside the vault.
     /// Read once per resolution; Models keeps no Metask token.
@@ -442,14 +445,10 @@ pub const Runtime = struct {
     /// The last preference write was not confirmed, so the preference in
     /// memory is no evidence of what models.json holds. Never published.
     preference_unconfirmed: bool = false,
-    /// What the last explicit reset could not do: keys a discarded file named
-    /// that could not be read may still be in the credential store. Held
-    /// until the next reset or start; nothing is persisted about it.
-    reset_notice: enum { none, credentials_retained } = .none,
     provider_views: [1]contract.ProviderView = undefined,
     resident: std.ArrayList(Resident) = .empty,
     /// reasoning-efforts.json beside models.json; null while Models is not
-    /// started or its directory could not be opened.
+    /// started, or while its file cannot be used: nothing is then written.
     efforts_store: ?registry_impl.FileStore = null,
     /// The effort each Metask model was last chosen at, shared by every Task.
     /// Empty when the file is missing or cannot be read; models.json has no
@@ -488,7 +487,7 @@ pub const Runtime = struct {
         next: union(enum) {
             none,
             /// At this time, in front or not: a load, its second try, a
-            /// try with another credential, a reload after a reset.
+            /// try with another credential.
             soon: u64,
             /// When Account next has a credential to give.
             credential,
@@ -680,7 +679,7 @@ pub const Runtime = struct {
         self.assertMainThread();
         if (self.store) |*store| store.deinit();
         self.store = null;
-        self.store_healthy = false;
+        self.store_health = .unavailable;
         if (self.efforts_store) |*store| store.deinit();
         self.efforts_store = null;
         freeReasoningEfforts(self.allocator, &self.reasoning_efforts);
@@ -717,22 +716,15 @@ pub const Runtime = struct {
             .safe_diagnostic = "",
         };
         return .{
-            .availability = if (self.store_healthy) .ready else .unavailable,
-            .persistence_health = if (self.store_healthy)
-                .ready
-            else if (self.store != null)
-                .recovery_required
-            else
-                .unavailable,
+            .availability = if (self.storeHealthy()) .ready else .unavailable,
+            .persistence_health = self.store_health,
             .providers = self.provider_views[0..],
             .default_selection = self.registry.defaultSelection(),
             .default_selection_display_name = if (self.registry.default_display_name.len == 0) null else self.registry.default_display_name,
             .selection_revision = self.registry.selection_revision,
             .operation = self.metaskOperation(),
-            .error_code = if (!self.store_healthy)
+            .error_code = if (!self.storeHealthy())
                 .persistence_unavailable
-            else if (self.reset_notice == .credentials_retained)
-                .credentials_retained
             else
                 self.metaskError(),
             .builtin_provider_presets = builtin_providers.views(),
@@ -799,7 +791,7 @@ pub const Runtime = struct {
         if (std.mem.eql(u8, target.source_id, contract.metask_source_id)) return self.lookupMetask(target.model_id, bound);
         // Before any provider is looked for: a models.json this version
         // cannot read lists none, and that is "not now", never "gone".
-        if (!self.store_healthy) return .not_ready;
+        if (!self.storeHealthy()) return .not_ready;
         const provider = findProviderView(self.registry.views(), target.source_id) orelse return .source_changed;
         if (!provider.enabled) return .source_changed;
         if (bound) |generation| if (provider.source_generation != generation) return .source_changed;
@@ -1223,7 +1215,7 @@ pub const Runtime = struct {
 
     fn writeMetaskRecord(self: *Runtime) void {
         const source = if (self.metask_source) |*value| value else return;
-        if (!self.store_healthy or source.recorded(self.registry.metaskSource())) return;
+        if (!self.storeHealthy() or source.recorded(self.registry.metaskSource())) return;
         var candidate = self.registry.clone() catch return;
         defer candidate.deinit();
         candidate.configureMetaskSource(source.principal.view(), source.generation) catch return;
@@ -1288,7 +1280,7 @@ pub const Runtime = struct {
     /// bindings on that value exist whether or not its account is back.
     pub fn pendingMetaskAdoption(self: *const Runtime) ?MetaskAdoption {
         self.assertMainThread();
-        if (!self.store_healthy) return null;
+        if (!self.storeHealthy()) return null;
         const source = self.registry.metaskSource() orelse return null;
         const derived = registry_impl.metaskSourceGeneration(source.principal_ref);
         return if (source.source_generation == derived) null else .{ .stored = source.source_generation, .derived = derived };
@@ -1327,13 +1319,12 @@ pub const Runtime = struct {
         const public_catalog = self.metask_public_catalog orelse return .unavailable;
         if (!public_catalog.reasoningChoices(target.model_id).offers(effort)) return .unavailable;
         if (contract.rememberedReasoningEffort(self.reasoning_efforts.items, target.model_id) == effort) return .accepted;
+        const store = if (self.efforts_store) |*value| value else return .read_failed;
         var next = self.nextReasoningEfforts(public_catalog, target.model_id, effort) catch |err| {
             self.recordFailure(.set_reasoning_effort, .encode, err, contract.ReasoningEffortResult.persistence_failed);
             return .persistence_failed;
         };
         const saved = saved: {
-            // A store that could not be opened at start was not written to.
-            const store = if (self.efforts_store) |*value| value else break :saved false;
             const bytes = encodeReasoningEfforts(self.allocator, next.items) catch |err| {
                 self.recordFailure(.set_reasoning_effort, .encode, err, contract.ReasoningEffortResult.persistence_failed);
                 break :saved false;
@@ -1372,13 +1363,22 @@ pub const Runtime = struct {
 
     fn restoreReasoningEfforts(self: *Runtime, absolute_directory: []const u8) void {
         freeReasoningEfforts(self.allocator, &self.reasoning_efforts);
-        var store = registry_impl.FileStore.initNamed(self.io, absolute_directory, reasoning_efforts_file_name) catch return;
-        // Whatever cannot be read is an empty table; the next choice replaces it.
-        if (store.loadAlloc(self.allocator) catch null) |bytes| {
-            defer self.allocator.free(bytes);
-            self.reasoning_efforts = decodeReasoningEfforts(self.allocator, bytes) catch .empty;
-        }
+        var store = registry_impl.FileStore.initNamed(self.io, absolute_directory, reasoning_efforts_file_name, .reasoning_efforts) catch return;
+        if (self.config_recovery) |recovery| store.adopt(recovery);
+        self.readReasoningEfforts(&store) catch |err| {
+            store.deinit();
+            return log.storageOpenFailed(self.log_sink, .models, err);
+        };
         self.efforts_store = store;
+    }
+
+    fn readReasoningEfforts(self: *Runtime, store: *registry_impl.FileStore) !void {
+        const bytes = try store.loadAllocWithCause(self.allocator) orelse return;
+        defer self.allocator.free(bytes);
+        self.reasoning_efforts = decodeReasoningEfforts(self.allocator, bytes) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return store.setAside(err),
+        };
     }
 
     /// Best-effort memory of a confirmed interactive consumer choice. This
@@ -1392,7 +1392,7 @@ pub const Runtime = struct {
 
     fn commitPreference(self: *Runtime, target: contract.ModelRef) contract.CommandResult {
         self.assertMainThread();
-        if (!self.store_healthy) return .rejected(.persistence_unavailable);
+        if (!self.storeHealthy()) return .rejected(.persistence_unavailable);
         const display_name = self.preferenceDisplayName(target);
         if (self.registry.defaultSelection()) |current| {
             // After an unconfirmed write, retained memory is not evidence of
@@ -1431,7 +1431,7 @@ pub const Runtime = struct {
         self.assertMainThread();
         contract.validateCustomProviderCommand(command) catch
             return .rejected(.invalid_provider);
-        if (!self.store_healthy) return .rejected(.persistence_unavailable);
+        if (!self.storeHealthy()) return .rejected(.persistence_unavailable);
         const operation: Operation = switch (command) {
             .create => .create_provider,
             .update => .update_provider,
@@ -1534,7 +1534,7 @@ pub const Runtime = struct {
         result: contract.CustomModelTestResult,
     ) contract.CommandResult {
         self.assertMainThread();
-        if (!self.store_healthy) return .rejected(.persistence_unavailable);
+        if (!self.storeHealthy()) return .rejected(.persistence_unavailable);
         var candidate = self.registry.clone() catch |err| return .rejected(mapRegistryError(err));
         defer candidate.deinit();
         candidate.completeTest(command, result == .connected) catch |err|
@@ -1606,110 +1606,12 @@ pub const Runtime = struct {
         });
     }
 
-    /// Recovers the Models canonical store without destroying a valid current
-    /// schema. Anything else is replaced with the current empty schema after
-    /// the person explicitly asked, its bytes set aside first.
-    pub fn resetStore(self: *Runtime) contract.CommandResult {
-        self.assertMainThread();
-        if (self.store == null or self.store_healthy)
-            return .rejected(.persistence_unavailable);
-        const store = if (self.store) |*value| value else return .rejected(.persistence_unavailable);
-        const bytes_optional = store.loadAllocWithCause(self.allocator) catch |err| return switch (err) {
-            // Too large to read here: set aside as it is, unread.
-            error.TooLarge => self.installEmpty(store, .too_large),
-            error.OutOfMemory => self.refuse(.reset_store, .load, err, .local_resource_exhausted),
-            else => self.refuse(.reset_store, .load, err, .persistence_unavailable),
-        };
-        if (bytes_optional) |bytes| {
-            defer self.allocator.free(bytes);
-            // An empty file names no key and holds nothing to keep.
-            if (bytes.len == 0) return self.installEmpty(store, .missing);
-            var restored = registry_impl.decode(self.allocator, bytes) catch |err| {
-                if (err == error.OutOfMemory) return .rejected(.local_resource_exhausted);
-                if (registry_impl.isRetiredCanonical(self.allocator, bytes)) return self.installEmpty(store, .{ .retired = bytes });
-                return self.installEmpty(store, .{ .unreadable = bytes });
-            };
-            defer restored.deinit();
-            if (restored.reconcileInterruptedTests()) {
-                const reconciled = registry_impl.encodeAlloc(self.allocator, &restored) catch |err|
-                    return self.refuse(.reset_store, .encode, err, mapRegistryError(err));
-                defer self.allocator.free(reconciled);
-                if (commitCanonical(self.allocator, store, reconciled).failure()) |err|
-                    return self.refuse(.reset_store, .commit, err, .persistence_unavailable);
-            }
-            self.registry.replace(&restored);
-            self.setStoreHealthy(true, .unknown);
-            // The catalog never depended on this file. Its record is not
-            // written back yet: an older version's generation in it is for
-            // the adoption that follows a reset to find.
-            if (self.metask_source == null) self.metask_source = MetaskSource.fromRecord(self.registry.metaskSource());
-            self.reset_notice = .none;
-            self.drainCredentialCleanup();
-            return .acceptedResult();
-        }
-        return self.installEmpty(store, .missing);
-    }
-
-    /// What an empty store replaces, and so what is kept and cleaned.
-    const EmptySource = union(enum) {
-        /// No file, or an empty one: nothing to keep.
-        missing,
-        /// A retired schema, cut over without anyone asking: set aside, its
-        /// keys kept.
-        retired: []const u8,
-        /// A file this version cannot decode, discarded at the person's
-        /// word: set aside, its keys kept and reported.
-        unreadable: []const u8,
-        /// A file too large to read here: set aside unread, reported.
-        too_large,
-    };
-
-    fn installEmpty(self: *Runtime, store: *registry_impl.FileStore, source: EmptySource) contract.CommandResult {
-        self.replaceWithEmpty(store, source) catch |err| return self.refuse(.reset_store, .replace, err, switch (err) {
-            error.OutOfMemory, error.Capacity, error.InvalidProvider, error.GenerationMismatch, error.ProviderNotFound, error.ModelNotFound, error.InvalidData => mapRegistryError(err),
-            else => .persistence_unavailable,
-        });
-        return .acceptedResult();
-    }
-
-    fn replaceWithEmpty(self: *Runtime, store: *registry_impl.FileStore, source: EmptySource) !void {
-        // A file set aside keeps every key it names, and so do the providers
-        // memory read from it: whoever repairs the copy finds them still in
-        // the credential store. Only deletions already owed go ahead.
-        var candidate = switch (source) {
-            .missing => try self.registry.resetCandidate(),
-            .retired, .unreadable, .too_large => try self.registry.pendingDeletionsCandidate(),
-        };
-        defer candidate.deinit();
-        const retained = switch (source) {
-            .missing, .retired => false,
-            .unreadable, .too_large => true,
-        };
-        // The empty store records the Metask source memory holds: the
-        // catalog in hand stays, and so does its account's identity.
-        // Whatever can fail without writing is done before the original
-        // is set aside.
-        if (self.metask_source) |*metask|
-            try candidate.configureMetaskSource(metask.principal.view(), metask.generation);
-        const encoded = try registry_impl.encodeAlloc(self.allocator, &candidate);
-        defer self.allocator.free(encoded);
-        var aside_name: [80]u8 = undefined;
-        var aside: ?[]const u8 = null;
-        switch (source) {
-            .missing => {},
-            .retired, .unreadable => |bytes| try store.quarantine(bytes),
-            .too_large => aside = try store.quarantineFile(&aside_name),
-        }
-        if (commitCanonical(self.allocator, store, encoded).failure()) |err| {
-            // A file set aside unread goes back, so the next reset or start
-            // finds it as it was; a copy left the original in place.
-            if (aside) |name| store.restoreQuarantined(name);
-            return err;
-        }
-        self.registry.replace(&candidate);
-        self.setStoreHealthy(true, .unknown);
-        self.reset_notice = if (retained) .credentials_retained else .none;
-        self.drainCredentialCleanup();
+    /// What a start itself writes. A file it cannot write is not trusted
+    /// with the changes that follow either.
+    fn commitAtStart(self: *Runtime, store: *registry_impl.FileStore, encoded: []const u8) void {
+        const err = commitCanonical(self.allocator, store, encoded).failure() orelse return;
+        log.storageOpenFailed(self.log_sink, .models, err);
+        self.store_health = .outcome_unknown;
     }
 
     pub fn createWithCredential(
@@ -1747,7 +1649,7 @@ pub const Runtime = struct {
         base_url: []const u8,
     ) contract.CommandResult {
         self.assertMainThread();
-        if (!self.store_healthy) return .rejected(.persistence_unavailable);
+        if (!self.storeHealthy()) return .rejected(.persistence_unavailable);
         var candidate = self.registry.clone() catch |err|
             return .rejected(mapRegistryError(err));
         defer candidate.deinit();
@@ -1786,7 +1688,7 @@ pub const Runtime = struct {
         spec: contract.CustomProviderSpec,
     ) contract.CommandResult {
         self.assertMainThread();
-        if (!self.store_healthy) return .rejected(.persistence_unavailable);
+        if (!self.storeHealthy()) return .rejected(.persistence_unavailable);
         contract.validateCustomProviderSpec(spec) catch return .rejected(.invalid_provider);
         if (secret.len == 0 or secret.len > contract.Limits.credential_bytes or !http_contract.validHeaderValue(secret))
             return .rejected(.invalid_provider);
@@ -1837,7 +1739,7 @@ pub const Runtime = struct {
         };
         var result = self.commitCandidate(&committed, true, .authority, operation);
         if (!result.accepted) {
-            if (self.store_healthy) self.drainCredentialCleanup();
+            if (self.storeHealthy()) self.drainCredentialCleanup();
             return result;
         }
         // The new source as committed: the view publishes the same values.
@@ -1855,7 +1757,7 @@ pub const Runtime = struct {
         selection: contract.CustomProviderSelectionCommand,
     ) contract.CommandResult {
         self.assertMainThread();
-        if (!self.store_healthy) return .rejected(.persistence_unavailable);
+        if (!self.storeHealthy()) return .rejected(.persistence_unavailable);
         if (secret.len == 0 or secret.len > contract.Limits.credential_bytes or !http_contract.validHeaderValue(secret))
             return .rejected(.invalid_provider);
         const vault = self.credential_vault orelse return .rejected(.capture_unavailable);
@@ -2046,7 +1948,10 @@ pub const Runtime = struct {
             .committed => {},
             .not_committed => |err| return self.refuse(operation, .commit, err, .persistence_unavailable),
             .unresolved => |err| {
-                if (class == .authority) self.setStoreHealthy(false, log.storageFailureOrigin(err));
+                if (class == .authority) {
+                    log.storageHealthChanged(self.log_sink, .models, self.store_health, contract.PersistenceHealth.outcome_unknown, log.storageFailureOrigin(err));
+                    self.store_health = .outcome_unknown;
+                }
                 return self.refuse(operation, .commit, err, .persistence_unavailable);
             },
         }
@@ -2074,16 +1979,13 @@ pub const Runtime = struct {
             .origin = switch (stage) {
                 // The bytes MetaWork builds and its own registry are its own.
                 .encode, .registry => log.Origin.internal,
-                .entropy, .credential, .commit, .load, .replace => if (err == error.OutOfMemory) log.Origin.internal else log.storageFailureOrigin(err),
+                .entropy, .credential, .commit => if (err == error.OutOfMemory) log.Origin.internal else log.storageFailureOrigin(err),
             },
         });
     }
 
-    fn setStoreHealthy(self: *Runtime, healthy: bool, origin: log.Origin) void {
-        const from: contract.PersistenceHealth = if (self.store_healthy) .ready else .recovery_required;
-        const to: contract.PersistenceHealth = if (healthy) .ready else .recovery_required;
-        log.storageHealthChanged(self.log_sink, .models, from, to, origin);
-        self.store_healthy = healthy;
+    fn storeHealthy(self: *const Runtime) bool {
+        return self.store_health == .ready;
     }
 
     fn restore(self: *Runtime, absolute_directory: []const u8) void {
@@ -2093,75 +1995,39 @@ pub const Runtime = struct {
         self.registry.replace(&empty);
         empty.deinit();
         self.metask_source = null;
-        self.reset_notice = .none;
         self.store = registry_impl.FileStore.init(self.io, absolute_directory) catch |err| {
             log.storageOpenFailed(self.log_sink, .models, err);
+            self.store_health = .read_failed;
             return;
         };
-        self.store_healthy = true;
-        defer if (self.store_healthy) log.storageOpened(self.log_sink, .models, registry_impl.schema_version, 0);
-        const bytes_optional = self.store.?.loadAllocWithCause(self.allocator) catch |err| {
+        const store = &self.store.?;
+        if (self.config_recovery) |recovery| store.adopt(recovery);
+        self.store_health = .ready;
+        defer if (self.storeHealthy()) log.storageOpened(self.log_sink, .models, registry_impl.schema_version, 0);
+        self.readStore(store) catch |err| {
             log.storageOpenFailed(self.log_sink, .models, err);
-            self.store_healthy = false;
-            return;
+            self.store_health = .read_failed;
         };
-        const bytes = bytes_optional orelse {
-            self.initializeEmptyStore();
-            return;
-        };
+    }
+
+    /// Without a file, or with a damaged one set aside, the Custom part starts
+    /// empty and nothing is written: nobody chose an empty list.
+    fn readStore(self: *Runtime, store: *registry_impl.FileStore) !void {
+        const bytes = try store.loadAllocWithCause(self.allocator) orelse return;
         defer self.allocator.free(bytes);
         var restored = registry_impl.decode(self.allocator, bytes) catch |err| {
-            const schema = registry_impl.canonicalSchema(self.allocator, bytes) orelse 0;
-            if (schema == 1 or schema == 2) {
-                self.replaceWithEmpty(&self.store.?, .{ .retired = bytes }) catch |cause| {
-                    self.store_healthy = false;
-                    log.storageOpenFailed(self.log_sink, .models, cause);
-                };
-                return;
-            }
-            self.store_healthy = false;
-            log.storageOpenFailed(self.log_sink, .models, if (schema > registry_impl.schema_version) error.VersionUnknown else err);
-            return;
+            if (err == error.OutOfMemory) return err;
+            return store.setAside(err);
         };
-        self.installRestored(&restored);
-    }
-
-    fn installRestored(self: *Runtime, restored: *registry_impl.Registry) void {
+        defer restored.deinit();
         if (restored.reconcileInterruptedTests()) {
-            const reconciled = registry_impl.encodeAlloc(self.allocator, restored) catch |err| {
-                log.storageOpenFailed(self.log_sink, .models, err);
-                self.store_healthy = false;
-                self.registry.replace(restored);
-                restored.deinit();
-                return;
-            };
+            const reconciled = try registry_impl.encodeAlloc(self.allocator, &restored);
             defer self.allocator.free(reconciled);
-            if (commitCanonical(self.allocator, &self.store.?, reconciled).failure()) |err| {
-                log.storageOpenFailed(self.log_sink, .models, err);
-                self.store_healthy = false;
-            }
+            self.commitAtStart(store, reconciled);
         }
-        self.registry.replace(restored);
-        restored.deinit();
+        self.registry.replace(&restored);
         self.metask_source = MetaskSource.fromRecord(self.registry.metaskSource());
         self.drainCredentialCleanup();
-    }
-
-    fn initializeEmptyStore(self: *Runtime) void {
-        var empty = registry_impl.Registry.init(self.allocator);
-        defer empty.deinit();
-        const encoded = registry_impl.encodeAlloc(self.allocator, &empty) catch |err| {
-            log.storageOpenFailed(self.log_sink, .models, err);
-            self.store_healthy = false;
-            return;
-        };
-        defer self.allocator.free(encoded);
-        if (commitCanonical(self.allocator, &self.store.?, encoded).failure()) |err| {
-            log.storageOpenFailed(self.log_sink, .models, err);
-            self.store_healthy = false;
-            return;
-        }
-        self.registry.replace(&empty);
     }
 
     /// Records a key the store no longer has. When that cannot be recorded
@@ -2179,7 +2045,7 @@ pub const Runtime = struct {
     }
 
     fn drainCredentialCleanup(self: *Runtime) void {
-        if (!self.store_healthy) return;
+        if (!self.storeHealthy()) return;
         const vault = self.credential_vault orelse return;
         var snapshot: std.ArrayList([]u8) = .empty;
         defer {
@@ -2875,7 +2741,7 @@ test "Models Runtime owns durable custom providers and source resolution" {
         const previous_selection_revision = restored.view().selection_revision;
         try TestVault.delete(&vault, TestVault.slot);
         try std.testing.expect((try TestSupport.resolveFixtureSelection(&restored)) == null);
-        try std.testing.expect(restored.store_healthy);
+        try std.testing.expect(restored.storeHealthy());
         try std.testing.expect(restored.exact(.{ .source_id = TestVault.slot, .model_id = "gpt-5" }, restored.views()[0].source_generation, restored.views()[0].catalog_generation) == null);
         try std.testing.expect(restored.view().default_selection != null);
         try std.testing.expect(restored.view().selection_revision == previous_selection_revision);
@@ -2894,7 +2760,7 @@ test "Models Runtime owns durable custom providers and source resolution" {
             restarted.stop();
             restarted.deinit();
         }
-        try std.testing.expect(restarted.store_healthy);
+        try std.testing.expect(restarted.storeHealthy());
         try std.testing.expectEqual(@as(usize, 1), restarted.views().len);
         try std.testing.expect(restarted.exact(.{ .source_id = TestVault.slot, .model_id = "gpt-5" }, restarted.views()[0].source_generation, restarted.views()[0].catalog_generation) == null);
         try std.testing.expect(restarted.view().default_selection != null);
@@ -3092,11 +2958,11 @@ test "Models explicit resolution uses the target Metask protocol and rejects sta
     try std.testing.expect((try runtime.resolveModel(target, source_generation, catalog_generation +% 1)) == null);
     try std.testing.expect((try runtime.resolveModel(target, 0, catalog_generation)) == null);
     // A models.json that cannot be trusted has no say in Metask.
-    runtime.store_healthy = false;
+    runtime.store_health = .outcome_unknown;
     var untrusted = (try runtime.resolveModel(target, source_generation, catalog_generation)).?;
     untrusted.deinit();
     try std.testing.expectEqual(contract.ManagementError.model_not_found, runtime.prepareMediaCandidate(.image).rejected);
-    runtime.store_healthy = true;
+    runtime.store_health = .ready;
 
     try std.testing.expectEqual(contract.ModelsError.none, try TestSupport.refreshMetaskCatalog(&runtime, "principal", &.{}));
     try std.testing.expect((try runtime.resolveModel(target, source_generation, catalog_generation)) == null);
@@ -3304,7 +3170,7 @@ test "Metask catalog drift keeps a tracked global default durable" {
         try std.testing.expectEqual(contract.ModelsError.none, try TestSupport.refreshMetaskCatalogWithCredential(&runtime, "principal-1", "replacement-secret", &.{.{ .id = "model-2", .display_name = "Model Two" }}));
 
         const drifted = runtime.view();
-        try std.testing.expect(runtime.store_healthy);
+        try std.testing.expect(runtime.storeHealthy());
         try std.testing.expectEqualStrings("metask", drifted.default_selection.?.source_id);
         try std.testing.expectEqualStrings("model-1", drifted.default_selection.?.model_id);
         try std.testing.expectEqualStrings("metask", drifted.default_selection.?.source_id);
@@ -3324,7 +3190,7 @@ test "Metask catalog drift keeps a tracked global default durable" {
             restarted.stop();
             restarted.deinit();
         }
-        try std.testing.expect(restarted.store_healthy);
+        try std.testing.expect(restarted.storeHealthy());
         const restored = restarted.view();
         try std.testing.expectEqual(
             contract.CatalogState.needs_authentication,
@@ -3339,7 +3205,7 @@ test "Metask catalog drift keeps a tracked global default durable" {
     }
 }
 
-test "Models bootstrap initializes canonical store and ignores retired files" {
+test "Models without a models.json starts empty, writes none and ignores retired files" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var directory_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -3360,214 +3226,131 @@ test "Models bootstrap initializes canonical store and ignores retired files" {
         runtime.deinit();
     }
 
-    try std.testing.expect(runtime.store_healthy);
+    try std.testing.expect(runtime.storeHealthy());
     const view = runtime.view();
     try std.testing.expect(view.default_selection == null);
     try std.testing.expectEqual(@as(usize, 0), view.custom_providers.len);
-    const bytes = (try runtime.store.?.loadAlloc(std.testing.allocator)) orelse
-        return error.TestExpectedEqual;
+    try std.testing.expect(try runtime.store.?.loadAlloc(std.testing.allocator) == null);
+}
+
+/// A models.json of every kind that cannot be used, but one that cannot be read.
+const damaged_stores = [_][]const u8{
+    // Retired schemas.
+    "{\"schema\":2,\"metask\":{\"principal_ref\":\"old\",\"model_id\":\"disabled\",\"protocol\":\"anthropic_messages\",\"source_generation\":1,\"selection_revision\":2},\"default_selection\":{\"source_id\":\"metask\",\"model_id\":\"disabled\"},\"selection_revision\":3,\"pending_credential_deletions\":[],\"custom_providers\":[]}",
+    "{\"schema\":2,\"metask\":null,\"default_selection\":null,\"selection_revision\":0,\"pending_credential_deletions\":[\"custom-provider-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"custom-provider-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"],\"custom_providers\":[{\"id\":\"custom-provider-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}]}",
+    newer_store,
+    "{\"schema\":3,\"metask\":null,\"default_selection\":null,\"selection_revision\":0,\"pending_credential_deletions\":[]}",
+    "{\"schema\":3,\"metask\":null,\"default_selection\":null,\"selection_revision\":0,\"pending_credential_deletions\":[],\"custom_providers\":[],\"unknown\":true}",
+    "not-json",
+    "",
+    &(.{' '} ** (70 * 1024)),
+};
+
+fn expectStoreFile(dir: std.Io.Dir, expected: []const u8) !void {
+    const bytes = try dir.readFileAlloc(std.testing.io, registry_impl.store_file_name, std.testing.allocator, .limited(1024 * 1024));
     defer std.testing.allocator.free(bytes);
-    try std.testing.expectEqualStrings(
-        "{\"schema\":3,\"metask\":null,\"default_selection\":null,\"selection_revision\":0,\"pending_credential_deletions\":[],\"custom_providers\":[]}",
-        bytes,
-    );
+    try std.testing.expectEqualStrings(expected, bytes);
 }
 
-test "retired Models canonical is quarantined exactly before continuing with an empty store" {
-    const retired = "{\"schema\":2,\"metask\":{\"principal_ref\":\"old\",\"model_id\":\"disabled\",\"protocol\":\"anthropic_messages\",\"source_generation\":1,\"selection_revision\":2},\"default_selection\":{\"source_id\":\"metask\",\"model_id\":\"disabled\"},\"selection_revision\":3,\"pending_credential_deletions\":[],\"custom_providers\":[]}";
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(root);
-    try writeTestFile(&tmp.dir, registry_impl.store_file_name, retired);
-    var vault: TestVault = .{};
-    var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(root, vault.port());
-    defer {
-        runtime.stop();
-        runtime.deinit();
-    }
-    try std.testing.expectEqual(contract.PersistenceHealth.ready, runtime.view().persistence_health);
-    try std.testing.expect(runtime.view().default_selection == null);
-    try std.testing.expectEqual(@as(u64, 0), runtime.view().providers[0].source_generation);
-    const current = (try runtime.store.?.loadAlloc(std.testing.allocator)).?;
-    defer std.testing.allocator.free(current);
-    var decoded = try registry_impl.decode(std.testing.allocator, current);
-    defer decoded.deinit();
-    try std.testing.expect(decoded.defaultSelection() == null);
-    var dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true, .follow_symlinks = false });
-    defer dir.close(std.testing.io);
-    var it = dir.iterate();
-    var count: usize = 0;
-    while (try it.next(std.testing.io)) |entry| {
-        if (!std.mem.endsWith(u8, entry.name, ".quarantine")) continue;
-        const file = try no_follow_file.open(dir, std.testing.io, entry.name, .{ .follow_symlinks = false });
-        defer file.close(std.testing.io);
-        var bytes: [retired.len]u8 = undefined;
-        try std.testing.expectEqual(bytes.len, try file.readPositionalAll(std.testing.io, &bytes, 0));
-        try std.testing.expectEqualStrings(retired, &bytes);
-        count += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 1), count);
-}
-
-test "a retired Models file is set aside with every key it names kept" {
-    const retired = "{\"schema\":2,\"metask\":null,\"default_selection\":null,\"selection_revision\":0,\"pending_credential_deletions\":[\"custom-provider-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"custom-provider-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"],\"custom_providers\":[{\"id\":\"custom-provider-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}]}";
-    for ([_]bool{ false, true }) |explicit_reset| {
+test "a damaged models.json is set aside at start, with every key it names kept" {
+    for (damaged_stores) |damaged| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
         defer std.testing.allocator.free(root);
+        try writeTestFile(&tmp.dir, registry_impl.store_file_name, damaged);
         var vault: CleanupTestVault = .{};
-        {
-            if (!explicit_reset) try writeTestFile(&tmp.dir, registry_impl.store_file_name, retired);
+        // Nothing takes the file's place, so the second start finds none.
+        for (0..2) |_| {
             var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
+            runtime.config_recovery = config_file.testing.recovery(null);
             try runtime.start(root, vault.port());
             defer {
                 runtime.stop();
                 runtime.deinit();
             }
-            if (explicit_reset) {
-                try tmp.dir.deleteFile(std.testing.io, registry_impl.store_file_name);
-                try writeTestFile(&tmp.dir, registry_impl.store_file_name, retired);
-                runtime.store_healthy = false;
-                try std.testing.expect(runtime.resetStore().accepted);
-            }
-            try std.testing.expect(runtime.store_healthy);
-            try std.testing.expectEqual(@as(usize, 0), runtime.views().len);
-            try std.testing.expect(runtime.view().default_selection == null);
-            const saved = (try runtime.store.?.loadAlloc(std.testing.allocator)).?;
-            defer std.testing.allocator.free(saved);
-            var decoded = try registry_impl.decode(std.testing.allocator, saved);
-            defer decoded.deinit();
-            try std.testing.expectEqual(@as(usize, 0), decoded.credentialDeletions().len);
-            const aside = (try quarantinedFile(&tmp.dir)).?;
+            const view = runtime.view();
+            try std.testing.expectEqual(contract.PersistenceHealth.ready, view.persistence_health);
+            try std.testing.expect(view.default_selection == null);
+            try std.testing.expectEqual(0, view.custom_providers.len);
+            try std.testing.expectEqual(0, view.providers[0].source_generation);
+            try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, registry_impl.store_file_name, .{}));
+            const aside = (try quarantinedFile(&tmp.dir)) orelse return error.TestExpectedEqual;
             defer std.testing.allocator.free(aside);
-            try std.testing.expectEqualStrings(retired, aside);
+            try std.testing.expectEqualStrings(damaged, aside);
         }
-        var restarted = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-        try restarted.start(root, vault.port());
-        defer {
-            restarted.stop();
-            restarted.deinit();
-        }
-        try std.testing.expectEqual(@as(usize, 0), vault.call_count);
+        try std.testing.expectEqual(0, vault.call_count);
     }
 }
 
-test "a retired Models file whose key ids cannot be read is set aside all the same" {
-    for ([_][]const u8{
-        "{\"schema\":2,\"pending_credential_deletions\":[],\"custom_providers\":[{\"id\":\"invalid-slot\"}]}",
-        "{\"schema\":2,\"custom_providers\":[]}",
-    }) |retired| {
+test "a damaged models.json that cannot be set aside stays as it is until a start can" {
+    for (damaged_stores) |damaged| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
         defer std.testing.allocator.free(root);
-        try writeTestFile(&tmp.dir, registry_impl.store_file_name, retired);
+        try writeTestFile(&tmp.dir, registry_impl.store_file_name, damaged);
         var vault: CleanupTestVault = .{};
+        var records: log.testing.Records = .{};
         var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
+        runtime.log_sink = records.sink();
         try runtime.start(root, vault.port());
-        defer {
-            runtime.stop();
-            runtime.deinit();
-        }
-        try std.testing.expect(runtime.store_healthy);
-        try std.testing.expectEqual(@as(usize, 0), vault.call_count);
-        const aside = (try quarantinedFile(&tmp.dir)).?;
-        defer std.testing.allocator.free(aside);
-        try std.testing.expectEqualStrings(retired, aside);
-    }
-}
-
-test "Models bootstrap rejects damaged canonical shapes" {
-    const inputs = [_][]const u8{
-        "{\"schema\":3,\"metask\":null,\"default_selection\":null,\"selection_revision\":0,\"pending_credential_deletions\":[]}",
-        "{\"schema\":3,\"metask\":null,\"default_selection\":null,\"selection_revision\":0,\"pending_credential_deletions\":[],\"custom_providers\":[],\"unknown\":true}",
-        "not-json",
-        // A newer version's file, and an empty one: read, never rewritten.
-        "{\"schema\":4}",
-        "",
-    };
-    for (inputs) |input| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var directory_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const directory_len = try tmp.dir.realPath(std.testing.io, &directory_storage);
-        try writeTestFile(&tmp.dir, registry_impl.store_file_name, input);
-
-        var vault: TestVault = .{};
-        var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-        try runtime.start(directory_storage[0..directory_len], vault.port());
-        defer {
-            runtime.stop();
-            runtime.deinit();
-        }
-
-        try std.testing.expect(!runtime.store_healthy);
+        defer runtime.deinit();
+        try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "models", .@"error" = "Unsupported", .origin = "unknown" });
+        try std.testing.expectEqual(1, records.count);
+        runtime.log_sink = null;
         try std.testing.expectEqual(contract.CatalogState.unavailable, runtime.view().availability);
-        try std.testing.expectEqual(
-            contract.PersistenceHealth.recovery_required,
-            runtime.view().persistence_health,
-        );
-        const bytes = (try runtime.store.?.loadAlloc(std.testing.allocator)) orelse
-            return error.TestExpectedEqual;
-        defer std.testing.allocator.free(bytes);
-        try std.testing.expectEqualStrings(input, bytes);
+        try std.testing.expectEqual(contract.PersistenceHealth.read_failed, runtime.view().persistence_health);
+        // The Metask catalog never stood on this file.
+        try std.testing.expectEqual(contract.ModelsError.none, try TestSupport.refreshMetaskCatalog(&runtime, "principal", &catalog_one));
+        try std.testing.expectEqual(contract.MetaskCatalogAvailability.ready, runtime.metaskCatalog());
+        runtime.stop();
+        try expectStoreFile(tmp.dir, damaged);
+
+        runtime.config_recovery = config_file.testing.recovery(null);
+        try runtime.start(root, vault.port());
+        defer runtime.stop();
+        try std.testing.expectEqual(contract.PersistenceHealth.ready, runtime.view().persistence_health);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, registry_impl.store_file_name, .{}));
+        const aside = (try quarantinedFile(&tmp.dir)) orelse return error.TestExpectedEqual;
+        defer std.testing.allocator.free(aside);
+        try std.testing.expectEqualStrings(damaged, aside);
+        try std.testing.expectEqual(0, vault.call_count);
     }
 }
 
-test "Models reset replaces damaged canonical bytes with current empty schema" {
+test "a models.json that cannot be read is never replaced, and is there once it can be" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var directory_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const directory_len = try tmp.dir.realPath(std.testing.io, &directory_storage);
-    try writeTestFile(
-        &tmp.dir,
-        registry_impl.store_file_name,
-        "{\"schema\":3,\"metask\":null,\"default_selection\":null,\"selection_revision\":0,\"pending_credential_deletions\":[]}",
-    );
-
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
     var vault: TestVault = .{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    var records: log.testing.Records = .{};
-    runtime.log_sink = records.sink();
-    try runtime.start(directory_storage[0..directory_len], vault.port());
-    defer {
-        runtime.stop();
-        runtime.deinit();
+    runtime.config_recovery = config_file.testing.recovery(null);
+    try runtime.start(root, vault.port());
+    defer runtime.deinit();
+    try createTestProviderWithModel(&runtime, "kept-secret", .{
+        .display_name = "Kept",
+        .protocol = .openai_responses,
+        .normalized_base_url = "https://api.openai.com/v1/responses",
+    }, .{ .id = "gpt-5", .display_name = "GPT-5" });
+    runtime.stop();
+    {
+        var unreadable = try config_file.testing.Unreadable.hold(tmp.dir, registry_impl.store_file_name);
+        defer unreadable.release();
+        try runtime.start(root, vault.port());
+        defer runtime.stop();
+        try std.testing.expectEqual(contract.PersistenceHealth.read_failed, runtime.view().persistence_health);
+        try std.testing.expectEqual(0, runtime.views().len);
     }
-    try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "models", .@"error" = "InvalidData", .origin = "unknown" });
-    try std.testing.expectEqual(1, records.count);
-    try std.testing.expect(!runtime.store_healthy);
-    try std.testing.expectEqual(
-        contract.PersistenceHealth.recovery_required,
-        runtime.view().persistence_health,
-    );
-    try std.testing.expect(runtime.resetStore().accepted);
-    try std.testing.expect(runtime.store_healthy);
-    try records.expect(1, .@"storage.health_changed", .info, .{ .store = "models", .from = "recovery_required", .to = "ready", .origin = "unknown" });
-    try std.testing.expectEqual(2, records.count);
-    try std.testing.expectEqual(contract.PersistenceHealth.ready, runtime.view().persistence_health);
-    try std.testing.expectEqual(@as(usize, 0), runtime.views().len);
-    try std.testing.expect(runtime.view().default_selection == null);
-    const bytes = (try runtime.store.?.loadAlloc(std.testing.allocator)) orelse
-        return error.TestExpectedEqual;
-    defer std.testing.allocator.free(bytes);
-    try std.testing.expectEqualStrings(
-        "{\"schema\":3,\"metask\":null,\"default_selection\":null,\"selection_revision\":0,\"pending_credential_deletions\":[],\"custom_providers\":[]}",
-        bytes,
-    );
-    // The damaged bytes were set aside, exactly, before being replaced.
-    const aside = (try quarantinedFile(&tmp.dir)) orelse return error.TestExpectedEqual;
-    defer std.testing.allocator.free(aside);
-    try std.testing.expectEqualStrings(
-        "{\"schema\":3,\"metask\":null,\"default_selection\":null,\"selection_revision\":0,\"pending_credential_deletions\":[]}",
-        aside,
-    );
+    try runtime.start(root, vault.port());
+    defer runtime.stop();
+    try std.testing.expectEqual(1, runtime.views().len);
+    try std.testing.expect(vault.present);
+    try std.testing.expect(try quarantinedFile(&tmp.dir) == null);
 }
 
-test "Models reset rejects healthy store and non-destructively recovers a valid canonical" {
+test "a start settles the test an earlier run left unfinished" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var directory_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -3581,59 +3364,7 @@ test "Models reset rejects healthy store and non-destructively recovers a valid 
     }
     try createTestProviderWithModel(
         &runtime,
-        "reset-secret",
-        .{
-            .display_name = "Reset me",
-            .protocol = .openai_responses,
-            .normalized_base_url = "https://api.openai.com/v1/responses",
-        },
-        .{ .id = "gpt-5", .display_name = "GPT-5" },
-    );
-    try std.testing.expect(vault.present);
-    try std.testing.expectEqual(
-        contract.ManagementError.persistence_unavailable,
-        runtime.resetStore().error_code.?,
-    );
-    try std.testing.expect(vault.present);
-    try std.testing.expectEqual(@as(usize, 1), runtime.views().len);
-
-    const canonical_before = (try runtime.store.?.loadAlloc(std.testing.allocator)) orelse
-        return error.TestExpectedEqual;
-    defer std.testing.allocator.free(canonical_before);
-
-    // A prior uncertain result must not authorize destroying a canonical that
-    // strict readback now proves valid.
-    runtime.store_healthy = false;
-    try std.testing.expectEqual(
-        contract.PersistenceHealth.recovery_required,
-        runtime.view().persistence_health,
-    );
-    try std.testing.expect(runtime.resetStore().accepted);
-    try std.testing.expect(vault.present);
-    try std.testing.expectEqual(@as(usize, 1), runtime.views().len);
-    try std.testing.expect(runtime.view().default_selection == null);
-    try std.testing.expectEqual(@as(usize, 0), runtime.registry.credentialDeletions().len);
-    const canonical_after = (try runtime.store.?.loadAlloc(std.testing.allocator)) orelse
-        return error.TestExpectedEqual;
-    defer std.testing.allocator.free(canonical_after);
-    try std.testing.expectEqualStrings(canonical_before, canonical_after);
-}
-
-test "Models reset durably reconciles interrupted tests in a valid canonical" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var directory_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const directory_len = try tmp.dir.realPath(std.testing.io, &directory_storage);
-    var vault: TestVault = .{};
-    var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(directory_storage[0..directory_len], vault.port());
-    defer {
-        runtime.stop();
-        runtime.deinit();
-    }
-    try createTestProviderWithModel(
-        &runtime,
-        "reset-secret",
+        "kept-secret",
         .{
             .display_name = "Interrupted",
             .protocol = .openai_responses,
@@ -3653,9 +3384,9 @@ test "Models reset durably reconciles interrupted tests in a valid canonical" {
         runtime.views()[0].models[0].test_status,
     );
 
-    runtime.store_healthy = false;
-    try std.testing.expect(runtime.resetStore().accepted);
-    try std.testing.expect(runtime.store_healthy);
+    runtime.stop();
+    try runtime.start(directory_storage[0..directory_len], vault.port());
+    try std.testing.expect(runtime.storeHealthy());
     try std.testing.expectEqual(
         contract.CustomModelTestStatus.failed,
         runtime.views()[0].models[0].test_status,
@@ -3669,21 +3400,6 @@ test "Models reset durably reconciles interrupted tests in a valid canonical" {
     try std.testing.expect(!restored.reconcileInterruptedTests());
 }
 
-test "Models reset rejects unavailable persistence capability" {
-    var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    runtime.startUnavailable();
-    defer runtime.deinit();
-
-    try std.testing.expectEqual(
-        contract.PersistenceHealth.unavailable,
-        runtime.view().persistence_health,
-    );
-    try std.testing.expectEqual(
-        contract.ManagementError.persistence_unavailable,
-        runtime.resetStore().error_code.?,
-    );
-}
-
 fn writeTestFile(dir: *std.Io.Dir, name: []const u8, bytes: []const u8) !void {
     const file = try dir.createFile(std.testing.io, name, .{ .exclusive = true });
     defer file.close(std.testing.io);
@@ -3691,7 +3407,7 @@ fn writeTestFile(dir: *std.Io.Dir, name: []const u8, bytes: []const u8) !void {
     try file.sync(std.testing.io);
 }
 
-/// The one file a reset set aside in `dir`, or null when there is none.
+/// The one file set aside in `dir`, or null when there is none.
 fn quarantinedFile(dir: *std.Io.Dir) !?[]u8 {
     var listing = try dir.openDir(std.testing.io, ".", .{ .iterate = true, .follow_symlinks = false });
     defer listing.close(std.testing.io);
@@ -4681,16 +4397,11 @@ test "a Metask request without a credential waits for Account, and models.json n
     try std.testing.expectEqual(@as(?u64, 2 * due), runtime.metaskCatalogNext());
     // A models.json that cannot be trusted has no say in the catalog: the
     // beat stays, and the person's request starts and lands.
-    runtime.store_healthy = false;
+    runtime.store_health = .outcome_unknown;
     try std.testing.expectEqual(@as(?u64, 2 * due), runtime.metaskCatalogNext());
     const generation = fixture.provider().catalog_generation;
     _ = try fixture.complete(fixture.begin(.user, 17, 2 * due).outcome.started, &catalog_two, 2 * due);
     try std.testing.expect(fixture.provider().catalog_generation != generation);
-    // A reset leaves the catalog as it is, its account recorded.
-    try std.testing.expect(runtime.resetStore().accepted);
-    try std.testing.expectEqual(contract.CatalogState.ready, fixture.provider().catalog_state);
-    try std.testing.expect(runtime.metaskCatalogNext() != null);
-    try std.testing.expectEqualStrings("principal", runtime.registry.metaskSource().?.principal_ref);
 }
 
 test "Metask resolution reads the credential once, for the catalog's account only" {
@@ -4771,7 +4482,7 @@ test "one lookup answers every source state for both identities" {
     try std.testing.expect((try runtime.resolveModel(custom, provider.source_generation, provider.catalog_generation)) == null);
     try std.testing.expect(runtime.lookup(custom, .{ .bound = provider.source_generation }) == .not_ready);
     // models.json has no say in Metask.
-    runtime.store_healthy = false;
+    runtime.store_health = .outcome_unknown;
     try std.testing.expect(runtime.lookup(metask, .current) == .present);
 
     // A models.json this version cannot decode leaves no provider to find:
@@ -4788,9 +4499,9 @@ test "one lookup answers every source state for both identities" {
         unread.stop();
         unread.deinit();
     }
-    try std.testing.expect(!unread.store_healthy);
+    try std.testing.expect(!unread.storeHealthy());
     try std.testing.expect(unread.lookup(custom, .{ .bound = provider.source_generation }) == .not_ready);
-    unread.store_healthy = true;
+    unread.store_health = .ready;
     try std.testing.expect(unread.lookup(custom, .{ .bound = provider.source_generation }) == .source_changed);
 }
 
@@ -4894,9 +4605,10 @@ test "a model's reasoning effort is remembered for every Task and only where its
     try std.testing.expectEqual(@as(?contract.ReasoningEffort, null), runtime.reasoningEffortToApply(kimi));
 }
 
-test "a reasoning-efforts file this version cannot read is an empty table the next choice replaces" {
+test "a damaged reasoning-efforts file is set aside and the next choice starts an empty table" {
     for ([_][]const u8{
         "not json",
+        "",
         \\{"schema":2,"entries":[]}
         ,
         \\{"schema":1,"entries":[{"source_id":"metask","model_id":"kimi","effort":"none"}]}
@@ -4907,20 +4619,21 @@ test "a reasoning-efforts file this version cannot read is an empty table the ne
         ,
         \\{"schema":1,"entries":[],"extra":true}
         ,
-    }) |unreadable| {
+    }) |damaged| {
         var fixture: MetaskCatalogFixture = undefined;
         try fixture.init();
         defer fixture.deinit();
         const runtime = &fixture.runtime;
-        try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = reasoning_efforts_file_name, .data = unreadable });
+        try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = reasoning_efforts_file_name, .data = damaged });
         var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const len = try fixture.tmp.dir.realPath(std.testing.io, &path);
         runtime.stop();
+        runtime.config_recovery = config_file.testing.recovery(null);
         try runtime.start(path[0..len], fixture.vault.port());
         runtime.metask_credentials = fixture.credentials.port();
         try std.testing.expectEqual(@as(usize, 0), runtime.reasoning_efforts.items.len);
         // models.json is not touched by it.
-        try std.testing.expect(runtime.store_healthy);
+        try std.testing.expect(runtime.storeHealthy());
         _ = runtime.followMetaskPrincipal("principal", 17);
         try std.testing.expect(try fixture.complete(fixture.begin(.due, 17, 0).outcome.started, &reasoning_catalog, 0));
         try std.testing.expectEqual(@as(?contract.ReasoningEffort, .max), testSelectedEffort(runtime, "kimi"));
@@ -4930,7 +4643,64 @@ test "a reasoning-efforts file this version cannot read is an empty table the ne
         try std.testing.expectEqualStrings(
             \\{"schema":1,"entries":[{"source_id":"metask","model_id":"kimi","effort":"high"}]}
         , saved);
+        const aside = (try quarantinedFile(&fixture.tmp.dir)) orelse return error.TestExpectedEqual;
+        defer std.testing.allocator.free(aside);
+        try std.testing.expectEqualStrings(damaged, aside);
     }
+}
+
+test "emptying the store never deletes a key the user saved" {
+    // The file is gone or damaged; the user never removed the provider.
+    for ([_]?[]const u8{ null, "", "not-json" }) |left| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const length = try tmp.dir.realPath(std.testing.io, &path);
+        var vault: TestVault = .{};
+        var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
+        try runtime.start(path[0..length], vault.port());
+        defer {
+            runtime.stop();
+            runtime.deinit();
+        }
+        try createTestProviderWithModel(&runtime, "kept-secret", .{
+            .display_name = "Kept key",
+            .protocol = .openai_responses,
+            .normalized_base_url = "https://api.openai.com/v1/responses",
+        }, .{ .id = "gpt-5", .display_name = "GPT-5" });
+        runtime.stop();
+        try tmp.dir.deleteFile(std.testing.io, registry_impl.store_file_name);
+        if (left) |bytes| try writeTestFile(&tmp.dir, registry_impl.store_file_name, bytes);
+        runtime.config_recovery = config_file.testing.recovery(null);
+        try runtime.start(path[0..length], vault.port());
+        try std.testing.expectEqual(0, runtime.views().len);
+        try std.testing.expect(vault.present);
+    }
+}
+
+test "a reasoning-efforts file that cannot be read is never written over" {
+    var fixture: MetaskCatalogFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const runtime = &fixture.runtime;
+    const kept = "{\"schema\":1,\"entries\":[{\"source_id\":\"metask\",\"model_id\":\"kimi\",\"effort\":\"low\"}]}";
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = reasoning_efforts_file_name, .data = kept });
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try fixture.tmp.dir.realPath(std.testing.io, &path);
+    runtime.stop();
+    {
+        var unreadable = try config_file.testing.Unreadable.hold(fixture.tmp.dir, reasoning_efforts_file_name);
+        defer unreadable.release();
+        try runtime.start(path[0..len], fixture.vault.port());
+    }
+    runtime.metask_credentials = fixture.credentials.port();
+    try std.testing.expect(runtime.storeHealthy());
+    _ = runtime.followMetaskPrincipal("principal", 17);
+    try std.testing.expect(try fixture.complete(fixture.begin(.due, 17, 0).outcome.started, &reasoning_catalog, 0));
+    try std.testing.expectEqual(contract.ReasoningEffortResult.read_failed, runtime.setReasoningEffort(.{ .source_id = contract.metask_source_id, .model_id = "kimi" }, .high));
+    const saved = try testReadEfforts(fixture.tmp.dir);
+    defer std.testing.allocator.free(saved);
+    try std.testing.expectEqualStrings(kept, saved);
 }
 
 test "a switched account's catalog loads whatever models.json can take" {
@@ -4942,7 +4712,7 @@ test "a switched account's catalog loads whatever models.json can take" {
         _ = runtime.followMetaskPrincipal("principal", 17);
         try std.testing.expect(try fixture.complete(fixture.begin(.due, 17, 0).outcome.started, &catalog_one, 0));
         switch (case) {
-            .untrusted => runtime.store_healthy = false,
+            .untrusted => runtime.store_health = .outcome_unknown,
             .write_fails => runtime.store.?.commit_fault = .write_failed,
         }
         _ = runtime.followMetaskPrincipal("other", 18);
@@ -4954,9 +4724,9 @@ test "a switched account's catalog loads whatever models.json can take" {
         try std.testing.expectEqual(derived, fixture.provider().source_generation);
         try std.testing.expect(runtime.lookup(.{ .source_id = contract.metask_source_id, .model_id = "model-1" }, .{ .bound = derived }) == .present);
         try std.testing.expectEqualStrings("principal", runtime.registry.metaskSource().?.principal_ref);
-        try std.testing.expectEqual(case == .write_fails, runtime.store_healthy);
+        try std.testing.expectEqual(case == .write_fails, runtime.storeHealthy());
         // Once models.json takes a write, the next catalog that lands records it.
-        runtime.store_healthy = true;
+        runtime.store_health = .ready;
         runtime.store.?.commit_fault = .none;
         _ = try fixture.completeAs("other", runtime.beginMetaskCatalogRequest(.user, credential, 1).outcome.started, &catalog_one, 1);
         try std.testing.expectEqualStrings("other", runtime.registry.metaskSource().?.principal_ref);
@@ -4965,37 +4735,6 @@ test "a switched account's catalog loads whatever models.json can take" {
 
 /// What an older version wrote: a drawn generation, not the derived one.
 const older_record = "{\"schema\":3,\"metask\":{\"principal_ref\":\"principal\",\"source_generation\":1234},\"default_selection\":null,\"selection_revision\":0,\"pending_credential_deletions\":[],\"custom_providers\":[]}";
-
-test "an older version's generation is rewritten from the record, whatever account memory holds" {
-    const recorded = older_record;
-    for ([_][]const u8{ "principal", "other" }) |landed| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const length = try tmp.dir.realPath(std.testing.io, &path);
-        // Started on a file this version cannot read, an account's catalog
-        // landed; the file then turned out to be an older version's.
-        try writeTestFile(&tmp.dir, registry_impl.store_file_name, "{\"schema\":4}");
-        var vault: TestVault = .{};
-        var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-        try runtime.start(path[0..length], vault.port());
-        defer {
-            runtime.stop();
-            runtime.deinit();
-        }
-        try std.testing.expectEqual(contract.ModelsError.none, try TestSupport.refreshMetaskCatalog(&runtime, landed, &catalog_one));
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = registry_impl.store_file_name, .data = recorded });
-        try std.testing.expect(runtime.resetStore().accepted);
-        const adoption = runtime.pendingMetaskAdoption() orelse return error.TestExpectedEqual;
-        try std.testing.expectEqual(@as(u64, 1234), adoption.stored);
-        try std.testing.expectEqual(registry_impl.metaskSourceGeneration("principal"), adoption.derived);
-        runtime.adoptMetaskGeneration(adoption);
-        // Memory keeps the account whose content it holds; the record follows it.
-        try std.testing.expectEqual(registry_impl.metaskSourceGeneration(landed), runtime.view().providers[0].source_generation);
-        try std.testing.expectEqualStrings(landed, runtime.registry.metaskSource().?.principal_ref);
-        try std.testing.expect(runtime.pendingMetaskAdoption() == null);
-    }
-}
 
 test "an older version's generation outlasts a switch until Schedule has moved its bindings" {
     var tmp = std.testing.tmpDir(.{});
@@ -5039,14 +4778,14 @@ test "a commit that only keeps records stops nothing when its outcome is unknown
     runtime.store.?.commit_fault = .outcome_unknown;
     // The tombstone a new provider is reserved under.
     try std.testing.expect(!runtime.createWithCredential("provider-secret", spec).accepted);
-    try std.testing.expect(runtime.store_healthy);
+    try std.testing.expect(runtime.storeHealthy());
     runtime.store.?.commit_fault = .none;
     try createTestProviderWithModel(runtime, "provider-secret", spec, .{ .id = "gpt-5" });
     // A record of the Metask source.
     _ = runtime.followMetaskPrincipal("principal", 17);
     runtime.store.?.commit_fault = .outcome_unknown;
     try std.testing.expect(try fixture.complete(fixture.begin(.due, 17, 0).outcome.started, &catalog_one, 0));
-    try std.testing.expect(runtime.store_healthy);
+    try std.testing.expect(runtime.storeHealthy());
     // A tombstone whose key is gone.
     runtime.store.?.commit_fault = .none;
     var reserved = try runtime.registry.clone();
@@ -5055,14 +4794,14 @@ test "a commit that only keeps records stops nothing when its outcome is unknown
     try std.testing.expect(runtime.commitCandidate(&reserved, false, .bookkeeping, null).accepted);
     runtime.store.?.commit_fault = .outcome_unknown;
     runtime.drainCredentialCleanup();
-    try std.testing.expect(runtime.store_healthy);
+    try std.testing.expect(runtime.storeHealthy());
     try std.testing.expectEqual(@as(usize, 1), runtime.registry.credentialDeletions().len);
     // A key the store lost, recorded nowhere.
     const provider = runtime.views()[0];
     runtime.store.?.commit_fault = .write_failed;
     fixture.vault.present = false;
     _ = try runtime.resolveModel(.{ .source_id = provider.id, .model_id = "gpt-5" }, provider.source_generation, provider.catalog_generation);
-    try std.testing.expect(runtime.store_healthy);
+    try std.testing.expect(runtime.storeHealthy());
     // A change to what a Custom Provider can do is another matter.
     runtime.store.?.commit_fault = .outcome_unknown;
     const current = runtime.views()[0];
@@ -5072,7 +4811,7 @@ test "a commit that only keeps records stops nothing when its outcome is unknown
         .expected_catalog_generation = current.catalog_generation,
         .model = .{ .id = "gpt-6" },
     } }).accepted);
-    try std.testing.expect(!runtime.store_healthy);
+    try std.testing.expect(!runtime.storeHealthy());
     try std.testing.expectEqual(@as(usize, 2), records.count);
     inline for (.{ "create_provider", "add_model" }, 0..) |operation, index| try records.expect(index, .@"models.operation_failed", .@"error", .{
         .operation = operation,
@@ -5113,8 +4852,8 @@ test "denied canonical readback reports one environmental health transition for 
     } };
     try std.testing.expect(!runtime.submitCommand(command).accepted);
     try std.testing.expect(!runtime.submitCommand(command).accepted);
-    try std.testing.expectEqual(contract.PersistenceHealth.recovery_required, runtime.view().persistence_health);
-    try records.expect(0, .@"storage.health_changed", .@"error", .{ .store = "models", .from = "ready", .to = "recovery_required", .origin = "environment" });
+    try std.testing.expectEqual(contract.PersistenceHealth.outcome_unknown, runtime.view().persistence_health);
+    try records.expect(0, .@"storage.health_changed", .@"error", .{ .store = "models", .from = "ready", .to = "outcome_unknown", .origin = "environment" });
     // The command whose readback was denied is recorded once. The second
     // finds the store already unavailable and records nothing.
     try records.expect(1, .@"models.operation_failed", .@"error", .{
@@ -5129,88 +4868,11 @@ test "denied canonical readback reports one environmental health transition for 
 
 const newer_store = "{\"schema\":4,\"pending_credential_deletions\":[\"custom-provider-cccccccccccccccccccccccccccccccc\"],\"custom_providers\":[{\"id\":\"custom-provider-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"newer\":true},{\"id\":\"custom-provider-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}]}";
 
-test "an explicit reset sets the original aside and keeps every key it names" {
-    var oversized: [70 * 1024]u8 = undefined;
-    @memset(&oversized, ' ');
-    const Row = struct { bytes: []const u8, aside: bool };
-    for ([_]Row{
-        .{ .bytes = newer_store, .aside = true },
-        .{ .bytes = "not-json", .aside = true },
-        .{ .bytes = &oversized, .aside = true },
-        // An empty file is a missing one: nothing is set aside or kept.
-        .{ .bytes = "", .aside = false },
-    }, 0..) |row, index| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const length = try tmp.dir.realPath(std.testing.io, &path);
-        try writeTestFile(&tmp.dir, registry_impl.store_file_name, row.bytes);
-        var vault: CleanupTestVault = .{};
-        var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-        try runtime.start(path[0..length], vault.port());
-        defer {
-            runtime.stop();
-            runtime.deinit();
-        }
-        try std.testing.expect(!runtime.store_healthy);
-        if (index == 0) {
-            // A catalog request underway holds no reset back, and outlives it.
-            try std.testing.expectEqual(contract.ModelsError.none, try TestSupport.refreshMetaskCatalog(&runtime, "principal", &catalog_one));
-            _ = runtime.beginMetaskCatalogRequest(.user, .{ .ready = .{ .principal_ref = "principal", .generation = TestSupport.FakeMetaskCredentials.default_generation } }, 0).outcome.started;
-        }
-        try std.testing.expect(runtime.resetStore().accepted);
-        try std.testing.expect(runtime.store_healthy);
-        try std.testing.expectEqual(@as(usize, 0), vault.call_count);
-        try std.testing.expectEqual(row.aside, runtime.view().error_code == .credentials_retained);
-        const aside = try quarantinedFile(&tmp.dir);
-        defer if (aside) |bytes| std.testing.allocator.free(bytes);
-        try std.testing.expectEqual(row.aside, aside != null);
-        if (aside) |bytes| try std.testing.expectEqualStrings(row.bytes, bytes);
-        if (index == 0) {
-            try std.testing.expectEqual(contract.MetaskCatalogAvailability.ready, runtime.metaskCatalog());
-            try std.testing.expect(runtime.metask.request != null);
-        }
-    }
-}
-
-test "a reset that cannot commit leaves models.json where it can be read again" {
-    var oversized: [70 * 1024]u8 = undefined;
-    @memset(&oversized, ' ');
-    for ([_][]const u8{ newer_store, &oversized }) |original| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const length = try tmp.dir.realPath(std.testing.io, &path);
-        try writeTestFile(&tmp.dir, registry_impl.store_file_name, original);
-        var vault: CleanupTestVault = .{};
-        var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-        try runtime.start(path[0..length], vault.port());
-        defer {
-            runtime.stop();
-            runtime.deinit();
-        }
-        runtime.store.?.commit_fault = .write_failed;
-        try std.testing.expect(!runtime.resetStore().accepted);
-        try std.testing.expect(!runtime.store_healthy);
-        try std.testing.expectEqual(@as(usize, 0), vault.call_count);
-        // Read as bytes: one too large is set aside unread, and put back.
-        const still = try tmp.dir.readFileAlloc(std.testing.io, registry_impl.store_file_name, std.testing.allocator, .limited(1024 * 1024));
-        defer std.testing.allocator.free(still);
-        try std.testing.expectEqualStrings(original, still);
-        // The next attempt sets it aside and says its keys stay.
-        runtime.store.?.commit_fault = .none;
-        try std.testing.expect(runtime.resetStore().accepted);
-        try std.testing.expectEqual(@as(usize, 0), vault.call_count);
-        try std.testing.expectEqual(contract.ModelsError.credentials_retained, runtime.view().error_code);
-    }
-}
-
 test "a preference that cannot be saved publishes no notice of its own" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const length = try tmp.dir.realPath(std.testing.io, &path);
-    try writeTestFile(&tmp.dir, registry_impl.store_file_name, "not-json");
     var vault: CleanupTestVault = .{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
     try runtime.start(path[0..length], vault.port());
@@ -5218,13 +4880,12 @@ test "a preference that cannot be saved publishes no notice of its own" {
         runtime.stop();
         runtime.deinit();
     }
-    try std.testing.expect(runtime.resetStore().accepted);
-    try std.testing.expectEqual(contract.ModelsError.credentials_retained, runtime.view().error_code);
+    const notice = runtime.view().error_code;
     const choice: contract.ModelRef = .{ .source_id = contract.metask_source_id, .model_id = "model-1" };
     runtime.store.?.commit_fault = .write_failed;
     try std.testing.expect(!runtime.rememberPreference(choice).accepted);
-    try std.testing.expectEqual(contract.ModelsError.credentials_retained, runtime.view().error_code);
+    try std.testing.expectEqual(notice, runtime.view().error_code);
     runtime.store.?.commit_fault = .none;
     try std.testing.expect(runtime.rememberPreference(choice).accepted);
-    try std.testing.expectEqual(contract.ModelsError.credentials_retained, runtime.view().error_code);
+    try std.testing.expectEqual(notice, runtime.view().error_code);
 }

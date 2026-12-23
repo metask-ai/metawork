@@ -75,7 +75,6 @@ type ModelsHost = Pick<BridgeClient, "models">;
 export type ModelConfiguration = {
   /** Asks for the catalog again, with its feedback. */
   refreshCatalog(): void;
-  resetStore(expectedRevision: string): Promise<boolean>;
   createCustomProvider: (
     input: Parameters<ModelRequests["createCustomProvider"]>[0],
   ) => Promise<ProviderCreateResult>;
@@ -103,8 +102,8 @@ export type ModelConfiguration = {
 };
 
 /**
- * The model configuration commands: user-added providers and models, the
- * catalog refresh, the reset of the stored configuration. One at a time,
+ * The model configuration commands: user-added providers and models and the
+ * catalog refresh. One at a time,
  * under the shared key `models.configuration`, which the Settings page, the
  * model setup and the composer observe; useHostCommand owns their
  * generation checks. Each command, accepted or not, failed or not, awaits
@@ -152,8 +151,6 @@ export function useModelConfiguration(
         );
       });
     },
-    resetStore: (expectedRevision) =>
-      configure(() => client.models.resetStore(expectedRevision)),
     createCustomProvider: (input) =>
       settledValue(run(() => client.models.createCustomProvider(input))),
     createBuiltinProvider: (input) =>
@@ -259,7 +256,9 @@ export function useReasoningEffort() {
                 : attentionStatus(
                     result.value.errorCode === "unavailable"
                       ? "model_picker.effort_unavailable"
-                      : "model_picker.effort_not_saved",
+                      : result.value.errorCode === "read_failed"
+                        ? "model_picker.effort_read_failed"
+                        : "model_picker.effort_not_saved",
                     audience,
                   ),
         },

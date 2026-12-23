@@ -49,6 +49,8 @@ export const zhCN: Record<MessageId, string> = {
   "model_picker.vip_locked": "当前等级暂不可用",
   "model_picker.effort_unavailable": "这个推理强度现在不能设置。",
   "model_picker.effort_not_saved": "推理强度没有保存，仍按原来的设置。",
+  "model_picker.effort_read_failed":
+    "暂时无法读取已保存的推理强度，这次不能更改。原文件没有改动，请重启 MetaWork 再试。",
   "task.project_change_body": "更改所属项目会保留这条会话的工作目录。",
   "task.project_change_not_confirmed":
     "项目归属变更尚未确认，请刷新查看当前归属。",
@@ -186,7 +188,7 @@ export const zhCN: Record<MessageId, string> = {
   "model_setup.preparing": "正在准备模型…",
   "model_setup.choose": "选择可用模型后即可发送。",
   "model_setup.custom_models_unavailable":
-    "自定义模型配置无法读取，自定义模型暂不可用；Metask 模型照常可用。",
+    "自定义模型暂不可用，Metask 模型照常可用。请重启 MetaWork 再试。",
   "model_setup.account_suspended":
     "Metask 账号已被停用，请到 Metask 官网查看原因。",
   "model_setup.catalog_failed": "模型加载失败，请重试。",
@@ -737,6 +739,8 @@ export const zhCN: Record<MessageId, string> = {
   "mcp.banner.recovery.title": "连接器设置需要恢复",
   "mcp.banner.recovery.body":
     "页面显示最后确认的配置，但在恢复完成前暂停变更。",
+  "mcp.banner.read_failed.body":
+    "暂时无法读取已保存的连接器。原文件没有改动，请重启 MetaWork 再试。",
   "mcp.banner.outcome_unknown.title": "上一次保存结果不确定",
   "mcp.banner.outcome_unknown.body":
     "MetaWork 已隐藏未经确认的配置，并暂停任务使用连接器，直到恢复完成。",
@@ -1144,6 +1148,8 @@ export const zhCN: Record<MessageId, string> = {
   "skills.clear_search": "清除搜索",
   "skills.unavailable_title": "技能管理暂不可用",
   "skills.unavailable_body": "MetaWork 无法打开本地技能清单，请刷新后重试。",
+  "skills.read_failed_body":
+    "暂时无法读取已保存的技能安装记录，技能管理已暂停。原文件没有改动，请重启 MetaWork 再试。",
   "skills.empty_title": "还没有本地技能",
   "skills.empty_body":
     "导入 .skill、.zip 安装包，或选择包含 SKILL.md 的文件夹。",
@@ -1155,6 +1161,8 @@ export const zhCN: Record<MessageId, string> = {
   "skills.catalog_issues_help":
     "请调整技能文件后刷新目录。启用或停用单个技能无法解决来源冲突。",
   "skills.catalog_unavailable": "目录尚未就绪或查询失败，请刷新重试。",
+  "skills.enablement_read_failed":
+    "暂时无法读取已保存的技能开关，技能暂不可用。原文件没有改动，请重启 MetaWork 再试。",
   "skills.personal_directory_error": "个人技能目录检查失败：{reason}。",
   "skills.directory_error.unreadable": "无法读取",
   "skills.directory_error.unsupported_entry": "目录类型不支持",
@@ -2107,6 +2115,8 @@ export const zhCN: Record<MessageId, string> = {
     "记忆保存在这台电脑的 MetaWork 里，不跟 Metask 账号走，切换账号后仍是同一份。记忆会随任务发给所用的模型，包括自定义模型。",
   "settings.memory.enabled": "使用记忆",
   "settings.memory.switch_failed": "设置没有保存成功，请重试。",
+  "settings.memory.read_failed":
+    "暂时无法读取已保存的记忆开关，这次不能更改。原文件没有改动，请重启 MetaWork 再试。",
   "settings.memory.loading": "正在加载…",
   "settings.memory.load_failed": "记忆没有加载出来。",
   "settings.memory.reload": "重新加载",
@@ -2159,7 +2169,7 @@ export const zhCN: Record<MessageId, string> = {
   "settings.automatic_workspace.health.persistence_unavailable":
     "当前安装无法保存自动工作区位置设置。",
   "settings.automatic_workspace.health.read_failed":
-    "MetaWork 无法读取已保存的位置。请选择文件夹或恢复系统默认位置。",
+    "暂时无法读取已保存的位置，新自动工作区暂停创建。原设置没有改动，请重启 MetaWork 再试。",
   "settings.automatic_workspace.health.corrupt":
     "已保存的位置设置无效。请选择文件夹或恢复系统默认位置。",
   "settings.automatic_workspace.health.write_failed":
@@ -2198,18 +2208,10 @@ export const zhCN: Record<MessageId, string> = {
     "模型请求将向 {host} 发送 API Key。",
   "settings.get_api_key": "获取 API Key",
   "settings.open_provider_docs": "查看官方文档",
-  "settings.models_reset_message": "自定义模型配置无法读取",
-  "settings.models_reset_detail":
-    "Metask 模型照常可用，自定义模型暂不可用。恢复会先重新读取：本版本能读的配置原样恢复；读不了的（可能由另一个版本写入或已损坏）会另存原文件，并清空自定义模型。账户、Task、Workspace 和对话不会改变。",
-  "settings.models_reset_action": "恢复模型配置",
-  "settings.models_reset_dialog_title": "恢复模型配置？",
-  "settings.models_reset_dialog_body":
-    "MetaWork 会先验证并恢复现有配置。本版本读不了的配置会另存原文件，再清空自定义模型，原文件里的自定义模型 Key 仍保留在系统凭据库中；账户、Task、Workspace 与对话会保留。",
-  "settings.models_credentials_retained":
-    "原配置文件已另存，其中的自定义模型 Key 仍在系统凭据库中。",
-  "settings.models_reset_confirm": "恢复并继续",
-  "settings.models_reset_pending": "正在恢复…",
-  "settings.models_reset_failed": "模型配置恢复结果尚未确认",
+  "settings.models.read_failed":
+    "暂时无法读取已保存的自定义模型，Metask 模型照常可用。原文件没有改动，请重启 MetaWork 再试。",
+  "settings.models.outcome_unknown":
+    "无法确认自定义模型最近的更改是否保存，自定义模型暂不可用，Metask 模型照常可用。请重启 MetaWork 再试。",
   "permission.mode.manual": "人工审批",
   "permission.mode.manual.help": "常规编辑自动执行，其他操作按需确认",
   "permission.mode.auto_review": "自动审批",
@@ -2329,6 +2331,8 @@ export const zhCN: Record<MessageId, string> = {
   "settings.custom_provider_credential.invalid": "凭据被拒绝",
   "settings.catalog_count": "模型 {models}",
   "settings.language_help": "更改会立即应用到这台设备。",
+  "settings.read_failed":
+    "暂时无法读取已保存的设置，这次的更改不会保存，自动发送诊断报告保持关闭。原文件没有改动，请重启 MetaWork 再试。",
   "settings.new_task_model_invalid":
     "之前选择的模型已不可用；请重新选择模型后再发送。",
   "settings.custom_model_add": "添加模型",
@@ -2544,7 +2548,8 @@ export const zhCN: Record<MessageId, string> = {
   "scheduled.occurrence.rejected": "未能开始",
   "scheduled.occurrence.starting": "正在启动",
   "scheduled.persistence.unavailable": "当前设备不支持持久定时任务。",
-  "scheduled.persistence.read_failed": "无法读取已保存的定时任务。",
+  "scheduled.persistence.read_failed":
+    "暂时无法读取已保存的定时任务，自动触发已停止。原文件没有改动，请重启 MetaWork 再试。",
   "scheduled.persistence.corrupt":
     "定时任务数据已损坏。为避免重复运行，自动触发已停止。",
   "scheduled.persistence.write_failed": "最近的更改未能保存，自动触发已停止。",
@@ -2558,6 +2563,23 @@ export const zhCN: Record<MessageId, string> = {
     "最近的任务更改未能保存。你可以继续工作，MetaWork 会在后续更改时再次尝试保存。",
   "task.persistence.outcome_unknown":
     "无法确认最近的任务更改是否已保存。你可以继续工作，后续更改会再次尝试保存。",
+  "config_recovery.title": "有配置文件损坏，相关内容已重置，原文件已另存。",
+  "config_recovery.acknowledge": "知道了",
+  "config_recovery.scheduled_tasks":
+    "定时任务：已清空，不会再运行，需要时请重新创建。",
+  "config_recovery.custom_models":
+    "自定义模型：已清空，请重新添加。以前的 Key 仍在系统凭据库中。",
+  "config_recovery.reasoning_efforts": "推理强度：已恢复默认。",
+  "config_recovery.connectors": "连接器：已清空，请重新添加。",
+  "config_recovery.skill_enablement": "技能开关：已恢复默认。",
+  "config_recovery.skill_installations":
+    "技能安装记录：已清空，技能文件没有改动。",
+  "config_recovery.settings":
+    "界面语言等设置：已恢复默认，自动发送诊断报告已关闭。",
+  "config_recovery.automatic_workspaces": "自动工作区位置：已改为 {path}。",
+  "config_recovery.web_sites":
+    "本地网页：地址会改变，网页以前在浏览器里保存的内容可能看不到。",
+  "config_recovery.memory": "记忆开关：已恢复为开启。",
   "persistence.recovery.action": "使用新的存储继续",
   "persistence.recovery.original_retained": "当前文件会保留为恢复副本。",
   "persistence.recovery.task.title": "替换已保存的任务历史？",

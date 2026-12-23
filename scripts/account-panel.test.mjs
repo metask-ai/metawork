@@ -244,7 +244,6 @@ function renderSettings(account, models = readyModels, options = {}) {
       }),
       onRemoveCustomModel: async () => false,
       onTestCustomModel: async () => false,
-      onResetModels: async () => false,
       onChooseAutomaticWorkspaceRoot: async () => false,
       onResetAutomaticWorkspaceRoot: async () => false,
       onRetryAutomaticWorkspaceRoot: async () => false,
@@ -839,45 +838,35 @@ test("Account usage formatting preserves decimal precision without number coerci
   assert.equal(formatAccountSyncedAt("18446744073709551615", "en-US"), null);
 });
 
-test("Models canonical recovery preserves Account identity without restoring default selectors", () => {
+test("custom models that cannot be used say why, and offer nothing to press", () => {
   const accountMarkup = renderSettings(readyAccount, readyModels, {
     initialSection: "account",
   });
-  const modelsMarkup = renderSettings(
-    readyAccount,
-    {
-      ...readyModels,
-      persistenceHealth: "recovery_required",
-      errorCode: "persistence_unavailable",
-    },
-    { initialSection: "models" },
-  );
   assert.match(accountMarkup, /Metask User/);
-  assert.match(modelsMarkup, /Custom model configuration cannot be read/);
-  const retainedMarkup = renderSettings(
-    readyAccount,
-    { ...readyModels, errorCode: "credentials_retained" },
-    { initialSection: "models" },
-  );
-  assert.match(retainedMarkup, /The original configuration was saved aside/);
-  assert.doesNotMatch(modelsMarkup, />Sign in with Metask</);
-  assert.doesNotMatch(modelsMarkup, /id="settings-model"/);
-  assert.match(modelsMarkup, />Recover model configuration</);
+  for (const persistenceHealth of ["read_failed", "outcome_unknown"]) {
+    const markup = renderSettings(
+      readyAccount,
+      {
+        ...readyModels,
+        persistenceHealth,
+        errorCode: "persistence_unavailable",
+      },
+      { initialSection: "models" },
+    );
+    const message = translate("en-US", `settings.models.${persistenceHealth}`);
+    assert.ok(markup.includes(message), persistenceHealth);
+    assert.doesNotMatch(markup, />Sign in with Metask</);
+    assert.doesNotMatch(markup, /id="settings-model"/);
+    assert.doesNotMatch(markup, /Recover/);
+  }
 });
 
-test("Models without a persistence capability do not offer destructive reset", () => {
-  const markup = renderSettings(
-    readyAccount,
-    {
-      ...readyModels,
-      availability: "unavailable",
-      persistenceHealth: "unavailable",
-      errorCode: "persistence_unavailable",
-    },
-    { initialSection: "models" },
-  );
-  assert.doesNotMatch(markup, />Recover model configuration</);
-  assert.doesNotMatch(markup, /id="settings-model"/);
+test("saved settings that cannot be read say so in General", () => {
+  const message = translate("en-US", "settings.read_failed");
+  const general = (settingsReadFailed) =>
+    renderSettings(readyAccount, readyModels, { settingsReadFailed });
+  assert.ok(general(true).includes(message));
+  assert.ok(!general(false).includes(message));
 });
 
 test("Execution commands never enter the Account busy or error scope", () => {

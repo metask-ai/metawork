@@ -34,20 +34,6 @@ const stdio_io_buffer_bytes: usize = 4096;
 const max_stdio_argv_count: usize = 129;
 const max_stdio_argv_bytes: usize = 64 * 1024;
 
-/// Each quarantine move is one exclusive rename through `files`, which must
-/// outlive the store it is given to: a taken target keeps both sides, and
-/// nothing is copied or replaced.
-pub fn quarantineMove(files: *const fs.Files) mcp_configuration.QuarantineMove {
-    return .{ .context = @ptrCast(@constCast(files)), .move_fn = moveQuarantine };
-}
-
-fn moveQuarantine(context: ?*anyopaque, io: std.Io, source: std.Io.Dir, target: std.Io.Dir, request: mcp_configuration.QuarantineMove.Request) mcp_configuration.FileStoreError!void {
-    const files: *const fs.Files = @ptrCast(@alignCast(context orelse return error.WriteFailed));
-    var storage: [25]u8 = undefined;
-    io.checkCancel() catch return error.WriteFailed;
-    files.move(io, source, request.sourceName(), target, request.targetName(&storage), .exclusive, null) catch return error.WriteFailed;
-}
-
 pub const CredentialStore = struct {
     io: std.Io,
     runtime: *native_sdk.Runtime,

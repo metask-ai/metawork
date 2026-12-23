@@ -53,6 +53,8 @@ export const enUS = {
     "This reasoning effort can't be set right now.",
   "model_picker.effort_not_saved":
     "The reasoning effort wasn't saved; the previous one still applies.",
+  "model_picker.effort_read_failed":
+    "Your saved reasoning effort cannot be read right now, so it cannot be changed. The original file was not changed. Restart MetaWork to try again.",
   "task.project_change_body":
     "Changing the project keeps this chat’s working directory.",
   "task.project_change_not_confirmed":
@@ -221,7 +223,7 @@ export const enUS = {
   "model_setup.preparing": "Preparing the model…",
   "model_setup.choose": "Choose an available model before sending.",
   "model_setup.custom_models_unavailable":
-    "Custom model configuration cannot be read, so custom models are unavailable for now. Metask models work as usual.",
+    "Custom models are unavailable right now. Metask models still work. Restart MetaWork to try again.",
   "model_setup.account_suspended":
     "Your Metask account is suspended. See the Metask website for details.",
   "model_setup.catalog_failed":
@@ -824,6 +826,8 @@ export const enUS = {
   "mcp.banner.recovery.title": "Connector settings need recovery",
   "mcp.banner.recovery.body":
     "The last known configuration is shown, but changes are paused until recovery completes.",
+  "mcp.banner.read_failed.body":
+    "Your saved connectors cannot be read right now. The original file was not changed. Restart MetaWork to try again.",
   "mcp.banner.outcome_unknown.title": "The last save result is unknown",
   "mcp.banner.outcome_unknown.body":
     "MetaWork has hidden the unconfirmed configuration and paused connector access for tasks until recovery is complete.",
@@ -1287,6 +1291,8 @@ export const enUS = {
   "skills.unavailable_title": "Skill management is unavailable",
   "skills.unavailable_body":
     "MetaWork could not open its local Skill inventory. Refresh to try again.",
+  "skills.read_failed_body":
+    "Your saved skill installation records cannot be read right now, so skill management is paused. The original file was not changed. Restart MetaWork to try again.",
   "skills.empty_title": "No local Skills yet",
   "skills.empty_body":
     "Import a .skill or .zip package, or choose a folder containing SKILL.md.",
@@ -1299,6 +1305,8 @@ export const enUS = {
     "Adjust Skill files and refresh. Individual Skill enablement does not resolve source conflicts.",
   "skills.catalog_unavailable":
     "The catalog is not ready or its query failed. Refresh to retry.",
+  "skills.enablement_read_failed":
+    "Your saved skill switches cannot be read right now, so skills are unavailable. The original file was not changed. Restart MetaWork to try again.",
   "skills.personal_directory_error":
     "Could not check the personal Skill directory: {reason}.",
   "skills.directory_error.unreadable": "unreadable",
@@ -2373,6 +2381,8 @@ export const enUS = {
     "Memory is kept in MetaWork on this computer, not in your Metask account: switching accounts keeps the same memory. Memory is sent with each task to the model it uses, custom models included.",
   "settings.memory.enabled": "Use memory",
   "settings.memory.switch_failed": "The setting could not be saved. Try again.",
+  "settings.memory.read_failed":
+    "The saved memory switch cannot be read right now, so it cannot be changed. The original file was not changed. Restart MetaWork to try again.",
   "settings.memory.loading": "Loading…",
   "settings.memory.load_failed": "Memory could not be loaded.",
   "settings.memory.reload": "Reload",
@@ -2433,7 +2443,7 @@ export const enUS = {
   "settings.automatic_workspace.health.persistence_unavailable":
     "Automatic Workspace location settings are unavailable in this installation.",
   "settings.automatic_workspace.health.read_failed":
-    "MetaWork could not read the saved location. Choose a folder or restore the system default.",
+    "The saved location cannot be read right now, so new automatic workspaces are paused. The original setting was not changed. Restart MetaWork to try again.",
   "settings.automatic_workspace.health.corrupt":
     "The saved location setting is invalid. Choose a folder or restore the system default.",
   "settings.automatic_workspace.health.write_failed":
@@ -2473,19 +2483,10 @@ export const enUS = {
     "Model requests will send the API key to {host}.",
   "settings.get_api_key": "Get an API key",
   "settings.open_provider_docs": "Open official documentation",
-  "settings.models_reset_message": "Custom model configuration cannot be read",
-  "settings.models_reset_detail":
-    "Metask models work as usual; custom models are unavailable for now. Recovery first reads the configuration again: what this version can read is restored as it is; what it cannot read (written by another version, or damaged) is saved aside and the custom models are cleared. Your account, Tasks, Workspaces, and conversations are unchanged.",
-  "settings.models_reset_action": "Recover model configuration",
-  "settings.models_reset_dialog_title": "Recover model configuration?",
-  "settings.models_reset_dialog_body":
-    "MetaWork first validates and restores the existing configuration. A configuration this version cannot read is saved aside, then the custom models are cleared; the custom model keys it names stay in the system credential store, and your account, Tasks, Workspaces, and conversations stay intact.",
-  "settings.models_credentials_retained":
-    "The original configuration was saved aside. The custom model keys it names are still in the system credential store.",
-  "settings.models_reset_confirm": "Recover and continue",
-  "settings.models_reset_pending": "Recovering…",
-  "settings.models_reset_failed":
-    "Model configuration recovery result not yet confirmed",
+  "settings.models.read_failed":
+    "Your saved custom models cannot be read right now. Metask models still work. The original file was not changed. Restart MetaWork to try again.",
+  "settings.models.outcome_unknown":
+    "MetaWork cannot tell whether the latest change to custom models was saved, so they are unavailable right now. Metask models still work. Restart MetaWork to try again.",
   "permission.mode.manual": "Manual approval",
   "permission.mode.manual.help":
     "Routine edits run automatically and other actions may need approval",
@@ -2620,6 +2621,8 @@ export const enUS = {
   "settings.custom_provider_credential.invalid": "Credential rejected",
   "settings.catalog_count": "Models {models}",
   "settings.language_help": "Changes apply immediately on this device.",
+  "settings.read_failed":
+    "Your saved settings cannot be read right now. Changes will not be saved, and automatic diagnostic reports stay off. The original file was not changed. Restart MetaWork to try again.",
   "settings.new_task_model_invalid":
     "The previously selected model is no longer available. Choose another model before sending.",
   "settings.custom_model_add": "Add model",
@@ -2876,7 +2879,8 @@ export const enUS = {
   "scheduled.occurrence.starting": "Starting",
   "scheduled.persistence.unavailable":
     "Durable schedules are not available on this device.",
-  "scheduled.persistence.read_failed": "Saved schedules could not be read.",
+  "scheduled.persistence.read_failed":
+    "Your saved scheduled tasks cannot be read right now, so automatic runs are stopped. The original file was not changed. Restart MetaWork to try again.",
   "scheduled.persistence.corrupt":
     "Schedule data is damaged. Automatic runs are stopped to prevent duplicates.",
   "scheduled.persistence.write_failed":
@@ -2891,6 +2895,25 @@ export const enUS = {
     "The latest task change could not be saved. You can keep working while MetaWork retries later changes.",
   "task.persistence.outcome_unknown":
     "MetaWork could not confirm whether the latest task change was saved. You can keep working while later changes retry the save.",
+  "config_recovery.title":
+    "Some configuration files were damaged. What they held has been reset, and the original files were kept as copies.",
+  "config_recovery.acknowledge": "Got it",
+  "config_recovery.scheduled_tasks":
+    "Scheduled tasks: cleared. They will not run again; create them again if you need them.",
+  "config_recovery.custom_models":
+    "Custom models: cleared; add them again. Their earlier keys are still in the system credential store.",
+  "config_recovery.reasoning_efforts": "Reasoning effort: back to the default.",
+  "config_recovery.connectors": "Connectors: cleared; add them again.",
+  "config_recovery.skill_enablement": "Skill switches: back to the default.",
+  "config_recovery.skill_installations":
+    "Skill installation records: cleared. The skill files were not changed.",
+  "config_recovery.settings":
+    "Display language and other settings: back to the default. Automatic diagnostic reports are off.",
+  "config_recovery.automatic_workspaces":
+    "Automatic workspace location: now {path}.",
+  "config_recovery.web_sites":
+    "Local web pages: their addresses will change. What the pages stored in the browser before may no longer be visible.",
+  "config_recovery.memory": "Memory switch: on again.",
   "persistence.recovery.action": "Start with a clean store",
   "persistence.recovery.original_retained":
     "The current file will be retained as a recovery copy.",

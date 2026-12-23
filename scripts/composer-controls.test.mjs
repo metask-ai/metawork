@@ -563,9 +563,6 @@ function settingsElement(account, overrides = {}) {
       cancelDisabled: false,
       onBack() {},
       onRefresh() {},
-      onResetModels() {
-        return Promise.resolve(false);
-      },
       onChooseAutomaticWorkspaceRoot() {
         return Promise.resolve(false);
       },
@@ -5577,16 +5574,6 @@ test("Models keeps user-added model management available when the official catal
   assert.equal(screen.queryByRole("button", { name: "Sync again" }), null);
   assert.ok(screen.getByRole("button", { name: "Add model" }));
   assert.deepEqual(view.selections.model, []);
-});
-
-test("Models keeps canonical storage recovery available without official model settings", () => {
-  renderModelSettings({
-    models: settingsModels({}, { persistenceHealth: "recovery_required" }),
-  });
-  assert.ok(
-    screen.getByRole("button", { name: "Recover model configuration" }),
-  );
-  assert.equal(screen.queryByText("Model One"), null);
 });
 
 test("current Run switches between Send and Stop without disrupting IME", () => {

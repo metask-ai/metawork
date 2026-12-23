@@ -611,7 +611,7 @@ test("all-source discovery keeps Provider authority and per-model readiness chec
   );
   // Only Custom Providers stand on the Models store.
   models.availability = "unavailable";
-  models.persistenceHealth = "recovery_required";
+  models.persistenceHealth = "read_failed";
   assert.deepEqual(
     newTaskModelSelectionState(models, null).options.map(
       (option) => option.modelRef,

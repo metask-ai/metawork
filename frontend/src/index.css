@@ -510,6 +510,7 @@ summary::-webkit-details-marker {
 }
 
 .confirmation-notice-copy small {
+  overflow-wrap: anywhere;
   color: var(--ui-content-muted);
   font-size: var(--text-caption);
   line-height: 1.4;

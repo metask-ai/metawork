@@ -7786,7 +7786,9 @@ const TestScheduleSupport = struct {
     now: u64 = 1_000,
     commit_result: product_control.SchedulePersistenceCommit = .committed,
     commits: usize = 0,
-    recoveries: usize = 0,
+    /// Why a file whose bytes cannot be decoded stays where it is.
+    set_aside_error: ?anyerror = null,
+    set_aside: usize = 0,
     notification_kind: ?product_control.ScheduleNotificationKind = null,
     notification_task_id: u64 = 0,
 
@@ -7811,13 +7813,10 @@ const TestScheduleSupport = struct {
         return self.commit_result;
     }
 
-    fn recover(
-        context: ?*anyopaque,
-        bytes: []const u8,
-    ) product_control.SchedulePersistenceCommit {
+    fn setAside(context: ?*anyopaque, _: anyerror) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(context.?));
-        self.recoveries += 1;
-        return commit(context, bytes);
+        self.set_aside += 1;
+        if (self.set_aside_error) |err| return err;
     }
 
     fn timer(self: *@This()) product_control.ScheduleTimer {
@@ -7835,7 +7834,7 @@ const TestScheduleSupport = struct {
             .context = self,
             .enabled = true,
             .commit_fn = commit,
-            .recover_fn = recover,
+            .set_aside_fn = setAside,
         };
     }
 
@@ -7868,7 +7867,7 @@ const TestScheduleSupport = struct {
 };
 
 test "retired Schedule data starts empty without locking interactive Task creation" {
-    for ([_]product_control.SchedulePersistenceCommit{ .committed, .failed, .environment_failed, .outcome_unknown }) |recovery| {
+    for ([_]?anyerror{ null, error.AccessDenied }) |set_aside_error| {
         fake_core.reset();
         const runtime = try createTestComposition(.{
             .worker_count = 1,
@@ -7879,7 +7878,7 @@ test "retired Schedule data starts empty without locking interactive Task creati
             shutdownTestComposition(runtime) catch unreachable;
             deinitTestComposition(runtime);
         }
-        var schedule_support: TestScheduleSupport = .{ .commit_result = recovery };
+        var schedule_support: TestScheduleSupport = .{ .set_aside_error = set_aside_error };
         const retired_schedule =
             "{\"schema_version\":1,\"next_id\":2,\"items\":[{\"id\":1,\"epoch\":1,\"title\":\"retired provider\",\"execution_generation\":1,\"execution_provider\":\"openai\",\"execution_model\":\"gpt-test\",\"permission_profile\":\"approval_required\",\"input\":{\"kind\":\"text\",\"text\":\"inspect\"},\"recurrence\":{\"kind\":\"once\",\"at_unix_seconds\":2},\"enabled\":true,\"health\":\"ready\",\"failure_reason\":null,\"next_run_at_unix_seconds\":2,\"occurrences\":[]}]}";
         var configuration = productControlConfiguration();
@@ -7902,12 +7901,11 @@ test "retired Schedule data starts empty without locking interactive Task creati
         try installControlExecution(&control);
         try account_contract.validateView(control.accountView());
         try std.testing.expect(control.newTaskAdmissionView().available);
-        try std.testing.expectEqual(switch (recovery) {
-            .committed => product_control.SchedulePersistenceHealth.ready,
-            .failed, .environment_failed => .write_failed,
-            .outcome_unknown => .outcome_unknown,
-        }, control.schedule.persistenceHealth());
-        try std.testing.expectEqual(@as(usize, 1), schedule_support.recoveries);
+        try std.testing.expectEqual(
+            if (set_aside_error == null) product_control.SchedulePersistenceHealth.ready else .corrupt,
+            control.schedule.persistenceHealth(),
+        );
+        try std.testing.expectEqual(@as(usize, 1), schedule_support.set_aside);
         const commits_before = schedule_support.commits;
         const task_id = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
         try std.testing.expect(task_id != 0);

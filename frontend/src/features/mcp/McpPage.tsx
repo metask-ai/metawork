@@ -1452,8 +1452,21 @@ export function McpPage({
         <Alert variant="warning" className="mcp-state-banner">
           <Icon name="warning" />
           <div>
-            <strong>{t("mcp.banner.recovery.title")}</strong>
-            <p>{t("mcp.banner.recovery.body")}</p>
+            <strong>
+              {t(
+                // Without a list to show, the saved one was not read.
+                management.desiredGeneration === null
+                  ? "mcp.unavailable_title"
+                  : "mcp.banner.recovery.title",
+              )}
+            </strong>
+            <p>
+              {t(
+                management.desiredGeneration === null
+                  ? "mcp.banner.read_failed.body"
+                  : "mcp.banner.recovery.body",
+              )}
+            </p>
           </div>
         </Alert>
       );

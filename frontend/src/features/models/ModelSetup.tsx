@@ -25,7 +25,7 @@ const actionLabels: Record<ModelSetupAction, MessageId> = {
 };
 
 const reasonMessages: Record<ModelSetupReason, MessageId> = {
-  persistence: "settings.models_reset_message",
+  persistence: "model_setup.custom_models_unavailable",
   preparing: "model_setup.preparing",
   execution_unavailable: "model_setup.execution_unavailable",
   checking: "account.checking.title",

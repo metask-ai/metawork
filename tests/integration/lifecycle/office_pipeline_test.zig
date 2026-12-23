@@ -7,6 +7,7 @@ const control_api = f.product_control;
 const task_api = f.product_task;
 const state = task_api.testing.state_module;
 const options = @import("office_pipeline_options");
+const config_file = @import("config_file");
 
 /// A Session belongs to a Task, and these tests do not model one. The values
 /// are therefore fixed and nonzero: zero is invalid by construction on the
@@ -569,6 +570,69 @@ test "Skill catalog keeps personal Skills when the built-in root disappears afte
     try std.testing.expect(hasSkill(after, "personal-marker"));
 }
 
+const resource_skill = "---\nname: qa-resource-context\ndescription: QA-only marker\n---\n" ++
+    "When explicitly invoked, read the bundled qa-reference.txt, then reply exactly QA_SKILL_OK_7429 followed by its reference marker. Do not modify files or access links.\n";
+
+fn skillControl(
+    runtime: *agent.Runtime,
+    root: []const u8,
+    management: @FieldType(control_api.Configuration, "skill_management"),
+    enablement: *f.product_skill.enablement.FileStore,
+) !control_api.Runtime {
+    var configuration = f.productControlConfiguration();
+    configuration.directories.canonical_user_home = root;
+    configuration.run_clock.now_unix_ms_fn = struct {
+        fn now(_: ?*anyopaque) ?u64 {
+            return 1_800_000_000_000;
+        }
+    }.now;
+    configuration.skill_management = management;
+    configuration.skill_enablement = .{ .file_store = enablement };
+    return control_api.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 4,
+        .max_tasks = 1,
+        .max_runs_per_task = 2,
+    }, configuration);
+}
+
+/// Runs the only Skill of a new Task and expects the marker from its resource.
+fn runResourceSkill(control: *control_api.Runtime, directory: std.Io.Dir, work: []const u8, mode: []const u8) !void {
+    const task_id = try control.createTask(.{ .workspace_root = work, .trust = .explicitly_trusted, .approval_mode = .full_access }, try control_api.TestSupport.fixtureModelSelection(control));
+    const task = control.testTask(task_id).?;
+    const workspace_id = task.durable.workspace_id;
+    _ = (try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = try control.workspaceEpoch(workspace_id) } })).?.available;
+    for (0..5000) |_| {
+        try control.drainAgentEvents();
+        const available = try control.workspaceCatalog(workspace_id);
+        if (available.availability == .ready or available.availability == .degraded) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.SkillCatalogTimeout;
+    const catalog = try control.workspaceCatalog(workspace_id);
+    try std.testing.expectEqual(@as(usize, 1), catalog.skills.len);
+    const input: control_api.TaskRunInput = if (std.mem.eql(u8, mode, "skill-resource-typed")) .{ .skill = .{
+        .skill_id = catalog.skills[0].skill_id,
+        .catalog_revision = catalog.revision,
+        .selection_revision = catalog.selection_revision.?,
+        .argument_values = &.{},
+    } } else .{ .text = "Invoke qa-resource-context, read the bundled qa-reference.txt and return its marker. Do not search outside the Skill." };
+    const id = try f.runPreparedTask(control, task_id, input);
+    for (0..10000) |_| {
+        try control.drainAgentEvents();
+        if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.SkillResourceTimeout;
+    const run = state.findRun(task.durable.runs, id).?;
+    const terminal = state.productTerminalFacts(run).?;
+    try std.testing.expectEqual(task_api.RunOutcome.completed, terminal.outcome);
+    try std.testing.expect(std.mem.indexOf(u8, run.assistant.list.items, "QA_SKILL_OK_7429 QA028_DIRECTORY_REFERENCE_7429") != null);
+    try std.testing.expect(run.event_stream_finalized);
+    const trace = try directory.readFileAlloc(std.testing.io, "trace.jsonl", std.testing.allocator, .limited(256 * 1024));
+    defer std.testing.allocator.free(trace);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "fixture_error") == null);
+    try std.testing.expect(std.mem.indexOf(u8, trace, "skill-resource-read") != null);
+}
+
 // Same canonical runtime, Product executor and local Provider infrastructure;
 // the asset is the issue's relative-only definition, imported through Product.
 test "Skill resource context reads a managed import through tool and typed inputs" {
@@ -584,8 +648,7 @@ test "Skill resource context reads a managed import through tool and typed input
         defer std.testing.allocator.free(stage);
         const work = try std.fs.path.join(std.testing.allocator, &.{ root, "work" });
         defer std.testing.allocator.free(work);
-        try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "source/SKILL.md", .data = "---\nname: qa-resource-context\ndescription: QA-only marker\n---\n" ++
-            "When explicitly invoked, read the bundled qa-reference.txt, then reply exactly QA_SKILL_OK_7429 followed by its reference marker. Do not modify files or access links.\n" });
+        try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "source/SKILL.md", .data = resource_skill });
         try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "source/qa-reference.txt", .data = "QA028_DIRECTORY_REFERENCE_7429" });
         var provider = try Provider.start(root, mode);
         defer provider.deinit();
@@ -598,21 +661,7 @@ test "Skill resource context reads a managed import through tool and typed input
         defer std.crypto.secureZero(u8, &vault.key);
         var store: f.product_skill.management.FileStore = .{ .io = std.testing.io, .dir = temporary.dir };
         var enablement: f.product_skill.enablement.FileStore = .{ .io = std.testing.io, .dir = temporary.dir };
-        var configuration = f.productControlConfiguration();
-        configuration.directories.canonical_user_home = root;
-        configuration.run_clock.now_unix_ms_fn = struct {
-            fn now(_: ?*anyopaque) ?u64 {
-                return 1_800_000_000_000;
-            }
-        }.now;
-        configuration.skill_management = .{ .file_store = &store, .staging_root = stage };
-        configuration.skill_enablement = .{ .file_store = &enablement };
-        var control = try control_api.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
-            .worker_count = 1,
-            .queue_capacity = 4,
-            .max_tasks = 1,
-            .max_runs_per_task = 2,
-        }, configuration);
+        var control = try skillControl(runtime, root, .{ .file_store = &store, .staging_root = stage }, &enablement);
         defer control.deinit();
         try control.startCustomProviders(root, vault.capability());
         defer control.stopCustomProviders();
@@ -622,39 +671,7 @@ test "Skill resource context reads a managed import through tool and typed input
         try control.preflightSkillImport(preparation.id, preparation.revision, preparation.effect);
         const installed = try control.commitSkillImport(preparation.id, preparation.revision, preparation.effect);
         try awaitPersonalCatalog(&control);
-        const task_id = try control.createTask(.{ .workspace_root = work, .trust = .explicitly_trusted, .approval_mode = .full_access }, try control_api.TestSupport.fixtureModelSelection(&control));
-        const task = control.testTask(task_id).?;
-        const workspace_id = task.durable.workspace_id;
-        _ = (try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = try control.workspaceEpoch(workspace_id) } })).?.available;
-        for (0..5000) |_| {
-            try control.drainAgentEvents();
-            const available = try control.workspaceCatalog(workspace_id);
-            if (available.availability == .ready or available.availability == .degraded) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-        } else return error.SkillCatalogTimeout;
-        const catalog = try control.workspaceCatalog(workspace_id);
-        try std.testing.expectEqual(@as(usize, 1), catalog.skills.len);
-        const input: control_api.TaskRunInput = if (std.mem.eql(u8, mode, "skill-resource-typed")) .{ .skill = .{
-            .skill_id = catalog.skills[0].skill_id,
-            .catalog_revision = catalog.revision,
-            .selection_revision = catalog.selection_revision.?,
-            .argument_values = &.{},
-        } } else .{ .text = "Invoke qa-resource-context, read the bundled qa-reference.txt and return its marker. Do not search outside the Skill." };
-        const id = try f.runPreparedTask(&control, task_id, input);
-        for (0..10000) |_| {
-            try control.drainAgentEvents();
-            if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
-            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-        } else return error.SkillResourceTimeout;
-        const run = state.findRun(task.durable.runs, id).?;
-        const terminal = state.productTerminalFacts(run).?;
-        try std.testing.expectEqual(task_api.RunOutcome.completed, terminal.outcome);
-        try std.testing.expect(std.mem.indexOf(u8, run.assistant.list.items, "QA_SKILL_OK_7429 QA028_DIRECTORY_REFERENCE_7429") != null);
-        try std.testing.expect(run.event_stream_finalized);
-        const trace = try temporary.dir.readFileAlloc(std.testing.io, "trace.jsonl", std.testing.allocator, .limited(256 * 1024));
-        defer std.testing.allocator.free(trace);
-        try std.testing.expect(std.mem.indexOf(u8, trace, "fixture_error") == null);
-        try std.testing.expect(std.mem.indexOf(u8, trace, "skill-resource-read") != null);
+        try runResourceSkill(&control, temporary.dir, work, mode);
 
         _ = try control.uninstallSkill(installed.install_id);
         try awaitPersonalCatalog(&control);
@@ -686,6 +703,80 @@ test "Skill resource context reads a managed import through tool and typed input
         try std.testing.expectEqual(@as(usize, 0), control.skillCatalog().issues.len);
         try std.testing.expectError(error.FileNotFound, temporary.dir.statFile(std.testing.io, ".agents/skills/external-review", .{ .follow_symlinks = false }));
     }
+}
+
+// The record says only which Skills MetaWork installed. The Skills are their
+// files: without it they run as before, listed as Skills put there by hand.
+test "Skill resource context survives a damaged installation record" {
+    var temporary = std.testing.tmpDir(.{ .iterate = true });
+    defer temporary.cleanup();
+    const root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    for ([_][]const u8{ "source", "stage", "work" }) |dir| try temporary.dir.createDir(std.testing.io, dir, .default_dir);
+    const source = try std.fs.path.join(std.testing.allocator, &.{ root, "source" });
+    defer std.testing.allocator.free(source);
+    const stage = try std.fs.path.join(std.testing.allocator, &.{ root, "stage" });
+    defer std.testing.allocator.free(stage);
+    const work = try std.fs.path.join(std.testing.allocator, &.{ root, "work" });
+    defer std.testing.allocator.free(work);
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "source/SKILL.md", .data = resource_skill });
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "source/qa-reference.txt", .data = "QA028_DIRECTORY_REFERENCE_7429" });
+    const mode = "skill-resource-typed";
+    var provider = try Provider.start(root, mode);
+    defer provider.deinit();
+    const runtime = try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    var vault: Vault = .{};
+    defer std.crypto.secureZero(u8, &vault.key);
+    var store: f.product_skill.management.FileStore = .{ .io = std.testing.io, .dir = temporary.dir };
+    var enablement: f.product_skill.enablement.FileStore = .{ .io = std.testing.io, .dir = temporary.dir };
+    {
+        var control = try skillControl(runtime, root, .{ .file_store = &store, .staging_root = stage }, &enablement);
+        defer control.deinit();
+        try awaitPersonalCatalog(&control);
+        const preparation = try control.prepareSkillImport(source, .local_directory, .{ .scope = .personal });
+        try control.preflightSkillImport(preparation.id, preparation.revision, preparation.effect);
+        _ = try control.commitSkillImport(preparation.id, preparation.revision, preparation.effect);
+        try awaitPersonalCatalog(&control);
+        var storage: [8192]u8 = undefined;
+        const view = try control.readSkillScope(.management, .personal, &storage);
+        try std.testing.expect(std.mem.indexOf(u8, view, "\"sourceKind\":\"local_directory\"") != null);
+    }
+
+    const damaged = "{ not a record";
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = f.product_skill.management.file_name, .data = damaged });
+    store.adopt(config_file.testing.recovery(null));
+    var control = try skillControl(runtime, root, .{ .file_store = &store, .staging_root = stage, .restored_bytes = damaged }, &enablement);
+    defer control.deinit();
+    try control.startCustomProviders(root, vault.capability());
+    defer control.stopCustomProviders();
+    try configureProvider(&control, provider.endpoint);
+    try awaitPersonalCatalog(&control);
+    try std.testing.expectError(error.FileNotFound, temporary.dir.statFile(std.testing.io, f.product_skill.management.file_name, .{}));
+
+    var storage: [8192]u8 = undefined;
+    const view = try control.readSkillScope(.management, .personal, &storage);
+    for ([_][]const u8{
+        "\"installId\":null,\"sourceKind\":\"external\"",
+        "\"managementState\":\"externally_managed\"",
+        "\"canExport\":false,\"canReimport\":false,\"canUninstall\":true",
+        "\"enabled\":true",
+    }) |fact| {
+        errdefer std.debug.print("missing {s} in {s}\n", .{ fact, view });
+        try std.testing.expect(std.mem.indexOf(u8, view, fact) != null);
+    }
+    try runResourceSkill(&control, temporary.dir, work, mode);
+    // Importing it again offers to replace those files, which records it again.
+    const again = try control.prepareSkillImport(source, .local_directory, .{ .scope = .personal });
+    try std.testing.expect(again.effect == .replace_directory);
+    try control.preflightSkillImport(again.id, again.revision, again.effect);
+    _ = try control.commitSkillImport(again.id, again.revision, again.effect);
+    try awaitPersonalCatalog(&control);
+    const managed = try control.readSkillScope(.management, .personal, &storage);
+    try std.testing.expect(std.mem.indexOf(u8, managed, "\"canExport\":true,\"canReimport\":true,\"canUninstall\":true") != null);
 }
 
 test "canonical saturated stream and slow history return to the main loop for Stop" {

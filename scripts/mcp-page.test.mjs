@@ -1246,6 +1246,24 @@ test("MCP page distinguishes unavailable, empty, filtered, and redacted states",
   );
   assert.ok(screen.getByText("Connectors are unavailable"));
 
+  // The saved list could not be read: nothing to show, and nothing to press.
+  view.rerender(
+    pageElement({
+      availability: "unavailable",
+      managementHealth: "recovery_required",
+      operation: "idle",
+      desiredGeneration: null,
+      runtimeAlignment: "unknown",
+      redacted: false,
+      servers: [],
+    }),
+  );
+  assert.ok(screen.getByText("Connectors are unavailable"));
+  assert.ok(
+    screen.getByText(/^Your saved connectors cannot be read right now/),
+  );
+  assert.equal(screen.queryByRole("button", { name: "Add manually" }), null);
+
   view.rerender(
     pageElement({
       availability: "ready",

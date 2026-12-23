@@ -17,7 +17,6 @@ pub const RendererBridgeConnect = struct {
     contractRevision: u32,
 };
 pub const EventDisconnect = struct { generation: []const u8 };
-pub const ModelsResetStore = struct { expectedRevision: []const u8 };
 pub const ModelsSetReasoningEffort = struct {
     modelRef: struct {
         sourceId: []const u8,
@@ -342,6 +341,9 @@ pub const SettingsChange = struct {
     automaticErrorReports: ?bool = null,
     modelSetupIntroduced: ?bool = null,
 };
+
+/// The damaged configurations whose notice the user saw, by name.
+pub const ConfigRecoveryAcknowledge = struct { configs: []const []const u8 };
 
 /// Which draft: exactly one id, the one its kind names.
 pub const DraftSlot = struct {

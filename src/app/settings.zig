@@ -7,11 +7,12 @@
 //! Automatic error reports are off whenever the user's choice cannot be
 //! known: when the store is unavailable, and after an undecodable file was
 //! set aside. Only a user who never had a settings file gets the default,
-//! on. A set-aside file leaves its quarantine copy in the directory, so a
+//! on. A set-aside file leaves its copy in the directory, so a
 //! later launch that finds no settings file still knows one existed.
 
 const std = @import("std");
 const fs = @import("metawork_fs_contract");
+const config_file = @import("config_file");
 const log = @import("metawork_log_contract");
 const data_directories = @import("data_directories.zig");
 
@@ -21,8 +22,6 @@ pub const schema: u32 = 1;
 pub const max_file_bytes = 4096;
 
 const prefix = fs.Prefix.init("settings");
-const quarantine_stem = ".settings.";
-const quarantine_suffix = ".quarantine";
 
 pub const Language = enum { @"en-US", @"zh-CN", pseudo };
 
@@ -164,56 +163,37 @@ pub const Store = struct {
         self.dir = try data_directories.open(self.io, self.files, directory, .{ .iterate = true });
         const dir = self.dir.?;
         _ = self.files.sweep(self.io, dir, prefix);
-        const file = self.files.openFile(self.io, dir, file_name, .{}, null) catch |err| switch (err) {
-            error.NotFound => {
-                // No file: a new user, unless an earlier one was set aside.
-                if (try hasQuarantine(self.io, dir)) self.values = .{ .automatic_error_reports = false };
-                return;
-            },
-            else => return err,
+        const file: config_file.File = .{
+            .config = .settings,
+            .io = self.io,
+            .dir = dir,
+            .name = file_name,
+            .max_bytes = max_file_bytes,
+            .recovery = .{ .files = self.files, .log_sink = self.log_sink },
         };
-        var buffer: [max_file_bytes + 1]u8 = undefined;
-        const count = blk: {
-            defer file.close(self.io);
-            break :blk try file.readPositionalAll(self.io, &buffer, 0);
-        };
-        self.values = decode(self.allocator, buffer[0..count]) catch |err| switch (err) {
+        const bytes = try file.load(self.allocator) orelse return self.startWithoutFile();
+        defer self.allocator.free(bytes);
+        self.values = decode(self.allocator, bytes) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return self.quarantine(err),
+            else => {
+                try file.setAside(err);
+                return self.startWithoutFile();
+            },
         };
     }
 
-    /// Sets the undecodable file aside, then records automatic reports as
-    /// off: the user may have turned them off in the file just lost.
-    fn quarantine(self: *Store, reason: anyerror) !void {
-        const dir = self.dir.?;
-        var random: [16]u8 = undefined;
-        try std.Io.randomSecure(self.io, &random);
-        var name_storage: [quarantine_stem.len + 32 + quarantine_suffix.len]u8 = undefined;
-        const name = std.fmt.bufPrint(&name_storage, quarantine_stem ++ "{s}" ++ quarantine_suffix, .{std.fmt.bytesToHex(random, .lower)}) catch unreachable;
-        try self.files.move(self.io, dir, file_name, dir, name, .exclusive, null);
-        if (self.log_sink) |sink| sink.record(.warn, .@"storage.quarantined", .{ .store = log.Store.settings, .stage = .decode, .reason = reason, .origin = log.Origin.unknown });
+    /// A new user, or one whose file was set aside. The latter may have
+    /// turned automatic reports off in the file just lost, so they are off.
+    fn startWithoutFile(self: *Store) !void {
+        if (!try config_file.hasCopy(self.io, self.dir.?, .settings)) return;
         self.values = .{ .automatic_error_reports = false };
-        // Best effort: if this write fails, the quarantine copy keeps the
-        // next launch from taking the user for a new one.
+        // Best effort: if this write fails, the copy keeps the next launch
+        // from taking the user for a new one.
         self.commit(self.values) catch |err| {
             if (self.log_sink) |sink| sink.record(.warn, .@"storage.quarantined", .{ .store = log.Store.settings, .stage = .replace, .reason = err, .origin = log.Origin.unknown });
         };
     }
 };
-
-fn hasQuarantine(io: std.Io, dir: std.Io.Dir) !bool {
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (isQuarantineName(entry.name)) return true;
-    }
-    return false;
-}
-
-fn isQuarantineName(name: []const u8) bool {
-    return std.mem.startsWith(u8, name, quarantine_stem) and std.mem.endsWith(u8, name, quarantine_suffix) and
-        name.len > quarantine_stem.len + quarantine_suffix.len;
-}
 
 pub fn encode(allocator: std.mem.Allocator, values: Values) std.mem.Allocator.Error![]u8 {
     return std.json.Stringify.valueAlloc(allocator, Wire{
@@ -224,10 +204,9 @@ pub fn encode(allocator: std.mem.Allocator, values: Values) std.mem.Allocator.Er
     }, .{ .emit_null_optional_fields = false });
 }
 
-/// Strict: an unknown field, another schema or an oversized file is not
-/// understood, and nothing in it is trusted.
+/// Strict: an unknown field or another schema is not understood, and nothing
+/// in it is trusted.
 pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !Values {
-    if (bytes.len > max_file_bytes) return error.SettingsTooLarge;
     const parsed = try std.json.parseFromSlice(Wire, allocator, bytes, .{ .ignore_unknown_fields = false });
     defer parsed.deinit();
     if (parsed.value.schema != schema) return error.UnsupportedSchema;
@@ -281,7 +260,7 @@ const Fixture = struct {
         var it = dir.iterate();
         var count: usize = 0;
         while (try it.next(testing.io)) |entry| {
-            if (isQuarantineName(entry.name)) count += 1;
+            if (std.mem.endsWith(u8, entry.name, ".unseen.quarantine")) count += 1;
         }
         return count;
     }
@@ -319,23 +298,52 @@ test "settings: decisions survive a reopen and absent fields stay undecided" {
     try testing.expectEqualStrings("{\"schema\":1,\"display_language\":\"zh-CN\",\"automatic_error_reports\":false}", bytes);
 }
 
-test "settings: an undecodable file is set aside and automatic reports turn off" {
+test "settings: a damaged file is set aside and automatic reports turn off" {
+    for ([_][]const u8{
+        "{\"schema\":1,\"automatic_error_reports\":true,\"unknown\":1}",
+        "",
+        &(.{' '} ** (max_file_bytes + 1)),
+    }) |damaged| {
+        var fixture: Fixture = undefined;
+        fixture.init();
+        defer fixture.deinit();
+        try fixture.writeSettings(damaged);
+        {
+            var store = fixture.open();
+            defer store.deinit();
+            try testing.expect(store.view().available);
+            try testing.expect(!store.automaticReportsAllowed());
+            try testing.expect(!store.view().automatic_error_reports);
+        }
+        try testing.expectEqual(@as(usize, 1), try fixture.quarantineCount());
+        // The off decision was written, so it holds on the next launch.
+        var store = fixture.open();
+        defer store.deinit();
+        try testing.expectEqual(false, store.values.automatic_error_reports.?);
+    }
+}
+
+test "settings: a file that cannot be read is never written over" {
     var fixture: Fixture = undefined;
     fixture.init();
     defer fixture.deinit();
-    try fixture.writeSettings("{\"schema\":1,\"automatic_error_reports\":true,\"unknown\":1}");
+    const saved = "{\"schema\":1,\"automatic_error_reports\":false}";
+    try fixture.writeSettings(saved);
+    var dir = try fixture.tmp.dir.openDir(testing.io, directory_name, .{});
+    defer dir.close(testing.io);
     {
+        var unreadable = try config_file.testing.Unreadable.hold(dir, file_name);
+        defer unreadable.release();
         var store = fixture.open();
         defer store.deinit();
-        try testing.expect(store.view().available);
+        try testing.expect(!store.view().available);
         try testing.expect(!store.automaticReportsAllowed());
-        try testing.expect(!store.view().automatic_error_reports);
+        try testing.expectError(error.Unavailable, store.commit(.{ .automatic_error_reports = true }));
     }
-    try testing.expectEqual(@as(usize, 1), try fixture.quarantineCount());
-    // The off decision was written, so it holds on the next launch.
-    var store = fixture.open();
-    defer store.deinit();
-    try testing.expectEqual(false, store.values.automatic_error_reports.?);
+    const kept = try dir.readFileAlloc(testing.io, file_name, testing.allocator, .limited(max_file_bytes));
+    defer testing.allocator.free(kept);
+    try testing.expectEqualStrings(saved, kept);
+    try testing.expectEqual(@as(usize, 0), try fixture.quarantineCount());
 }
 
 test "settings: a set-aside file keeps automatic reports off even when the rewrite was lost" {
@@ -347,7 +355,7 @@ test "settings: a set-aside file keeps automatic reports off even when the rewri
         var store = fixture.open();
         defer store.deinit();
     }
-    // As if the rewrite after the quarantine had failed.
+    // As if the rewrite after setting it aside had failed.
     try fixture.tmp.dir.deleteFile(testing.io, directory_name ++ "/" ++ file_name);
     var store = fixture.open();
     defer store.deinit();
@@ -357,7 +365,7 @@ test "settings: a set-aside file keeps automatic reports off even when the rewri
     try testing.expect(store.automaticReportsAllowed());
 }
 
-test "settings: another schema, an unknown language or an oversized file is not understood" {
+test "settings: another schema or an unknown language is not understood" {
     try testing.expectError(error.UnsupportedSchema, decode(testing.allocator, "{\"schema\":2}"));
     for ([_][]const u8{
         "{\"schema\":1,\"display_language\":\"fr-FR\"}",
@@ -366,8 +374,6 @@ test "settings: another schema, an unknown language or an oversized file is not 
     }) |bytes| {
         if (decode(testing.allocator, bytes)) |_| return error.TestUnexpectedResult else |_| {}
     }
-    const large = [_]u8{' '} ** (max_file_bytes + 1);
-    try testing.expectError(error.SettingsTooLarge, decode(testing.allocator, &large));
 }
 
 test "settings: an unavailable store refuses changes and sends no automatic reports" {

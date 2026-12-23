@@ -8,6 +8,7 @@ const renderer_errors = @import("renderer_errors.zig");
 const inbox = @import("metawork_product_inbox");
 const feedback = @import("metawork_product_feedback");
 const drafts = @import("metawork_product_drafts");
+const config_file = @import("config_file");
 const native_sdk = @import("native_sdk");
 const account_contract = @import("metawork_account_contract");
 const models_contract = @import("metawork_product_models_contract");
@@ -84,6 +85,16 @@ fn settingsChange(wire: handlers.SettingsChange) !SettingsChange {
         .automatic_error_reports = wire.automaticErrorReports,
         .model_setup_introduced = wire.modelSetupIntroduced,
     };
+}
+
+fn writeConfigs(output: []u8, configs: std.EnumSet(config_file.Config)) ![]const u8 {
+    var writer: std.Io.Writer = .fixed(output);
+    try writer.writeAll("{\"configs\":[");
+    var entries = configs.iterator();
+    var first = true;
+    while (entries.next()) |config| : (first = false) try writer.print("{s}\"{t}\"", .{ if (first) "" else ",", config });
+    try writer.writeAll("]}");
+    return writer.buffered();
 }
 
 fn writeSettingsView(output: []u8, view: SettingsView) ![]const u8 {
@@ -266,6 +277,14 @@ pub const SettingsHost = struct {
     import_legacy_fn: *const fn (*anyopaque, SettingsChange) bool,
 };
 
+/// The damaged configuration files that were set aside and that the user was
+/// not told about yet (src/app/config_notices.zig).
+pub const ConfigRecoveryHost = struct {
+    context: *anyopaque,
+    pending_fn: *const fn (*anyopaque) std.EnumSet(config_file.Config),
+    acknowledge_fn: *const fn (*anyopaque, std.EnumSet(config_file.Config)) void,
+};
+
 /// Transition T4 (src/app/identity_migration/legacy_import.zig): the old
 /// credentials the identity migration left for the user. Only a release
 /// build of the release identity on macOS sets a host; without one there is
@@ -340,7 +359,6 @@ fn draftSlot(wire: handlers.DraftSlot) !drafts.Slot {
 pub const ModelsHost = struct {
     context: *anyopaque,
     refresh_catalog_fn: *const fn (*anyopaque) models_contract.CommandResult,
-    reset_store_fn: *const fn (*anyopaque, u64) models_contract.CommandResult,
     /// Each answers its newest read once, at once or later; one it replaces
     /// is the caller's to settle.
     read_load_fn: *const fn (*anyopaque, models_contract.MenuSink(.load)) void,
@@ -348,10 +366,6 @@ pub const ModelsHost = struct {
 
     fn refreshCatalog(self: ModelsHost) models_contract.CommandResult {
         return self.refresh_catalog_fn(self.context);
-    }
-
-    fn resetStore(self: ModelsHost, expected_revision: u64) models_contract.CommandResult {
-        return self.reset_store_fn(self.context, expected_revision);
     }
 };
 
@@ -545,6 +559,7 @@ pub const Dispatcher = struct {
     inbox_host: ?InboxHost = null,
     feedback_host: ?FeedbackHost = null,
     settings_host: ?SettingsHost = null,
+    config_recovery_host: ?ConfigRecoveryHost = null,
     legacy_credentials_host: ?LegacyCredentialsHost = null,
     drafts_host: ?DraftsHost = null,
     bootstrap_window_id: native_sdk.platform.WindowId,
@@ -630,6 +645,10 @@ pub const Dispatcher = struct {
         self.feedback_host = host;
     }
 
+    pub fn setConfigRecoveryHost(self: *Dispatcher, host: ?ConfigRecoveryHost) void {
+        self.config_recovery_host = host;
+    }
+
     pub fn setSettingsHost(self: *Dispatcher, host: ?SettingsHost) void {
         self.settings_host = host;
     }
@@ -697,6 +716,8 @@ pub const Dispatcher = struct {
             .{ .name = commands.settings_describe, .function = describeSettings },
             .{ .name = commands.settings_update, .function = updateSettings },
             .{ .name = commands.settings_import_legacy, .function = importLegacySettings },
+            .{ .name = commands.config_recovery_describe, .function = describeConfigRecovery },
+            .{ .name = commands.config_recovery_acknowledge, .function = acknowledgeConfigRecovery },
             .{ .name = commands.identity_legacy_credentials, .function = legacyCredentials },
             .{ .name = commands.drafts_describe, .function = describeDrafts },
             .{ .name = commands.connect, .function = connectEvents },
@@ -761,7 +782,6 @@ pub const Dispatcher = struct {
             .{ .name = commands.account_open_account_page, .function = accountOpenAccountPage },
             .{ .name = commands.account_open_membership, .function = accountOpenMembership },
             .{ .name = commands.models_refresh_catalog, .function = modelsRefreshCatalog },
-            .{ .name = commands.models_reset_store, .function = modelsResetStore },
             .{ .name = commands.models_set_reasoning_effort, .function = modelsSetReasoningEffort },
             .{ .name = commands.custom_provider_create, .function = customProviderCreate },
             .{ .name = commands.builtin_provider_create, .function = builtinProviderCreate },
@@ -1416,6 +1436,33 @@ pub const Dispatcher = struct {
         if (change.count() == 0) return error.InvalidBridgePayload;
         const host = self.settings_host orelse return error.InvalidBridgePayload;
         return writeSettingsResult(output, host.import_legacy_fn(host.context, change), host.describe_fn(host.context));
+    }
+
+    fn describeConfigRecovery(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
+        defer parsed.deinit();
+        const host = self.config_recovery_host orelse return error.InvalidBridgePayload;
+        return writeConfigs(output, host.pending_fn(host.context));
+    }
+
+    /// The reply carries what is still to be shown.
+    fn acknowledgeConfigRecovery(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.ConfigRecoveryAcknowledge, invocation.request.payload);
+        defer parsed.deinit();
+        var seen: std.EnumSet(config_file.Config) = .empty;
+        for (parsed.value.configs) |name|
+            seen.insert(std.meta.stringToEnum(config_file.Config, name) orelse return error.InvalidBridgePayload);
+        const host = self.config_recovery_host orelse return error.InvalidBridgePayload;
+        host.acknowledge_fn(host.context, seen);
+        return writeConfigs(output, host.pending_fn(host.context));
     }
 
     /// Transition T4: describes the old credentials left for the user, or
@@ -3884,28 +3931,6 @@ pub const Dispatcher = struct {
         return encodeExecutionResult(output, host.refreshCatalog());
     }
 
-    fn modelsResetStore(
-        context: *anyopaque,
-        invocation: native_sdk.bridge.Invocation,
-        output: []u8,
-    ) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        var callback = try self.callbacks.enter();
-        defer callback.deinit();
-        try self.requireManagementAuthority(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(
-            handlers.ModelsResetStore,
-            invocation.request.payload,
-        );
-        defer parsed.deinit();
-        const host = self.models_host orelse
-            return encodeExecutionResult(output, .rejected(.persistence_unavailable));
-        return encodeExecutionResult(
-            output,
-            host.resetStore(try handlers.parseWireId(parsed.value.expectedRevision)),
-        );
-    }
-
     /// The two reads of the model menu, each with its own command and answer.
     fn MenuReader(comptime fact: models_contract.MenuFact) type {
         return struct {
@@ -3974,6 +3999,7 @@ pub const Dispatcher = struct {
         const error_code: []const u8 = switch (control.setModelReasoningEffort(target, parsed.value.reasoningEffort)) {
             .accepted => "none",
             .unavailable => "unavailable",
+            .read_failed => "read_failed",
             .persistence_failed => "persistence_failed",
         };
         var writer = std.Io.Writer.fixed(output);
@@ -9894,13 +9920,6 @@ test "Dispatcher validates authority before domain calls and preserves committed
             return self.models_result;
         }
 
-        fn resetModels(
-            context: *anyopaque,
-            _: u64,
-        ) models_contract.CommandResult {
-            return refreshModels(context);
-        }
-
         fn readModelLoad(_: *anyopaque, _: models_contract.MenuSink(.load)) void {
             unreachable;
         }
@@ -9966,7 +9985,6 @@ test "Dispatcher validates authority before domain calls and preserves committed
     dispatcher.setModelsHost(.{
         .context = &harness,
         .refresh_catalog_fn = Harness.refreshModels,
-        .reset_store_fn = Harness.resetModels,
         .read_load_fn = Harness.readModelLoad,
         .read_ratios_fn = Harness.readModelRatios,
     });
@@ -10381,6 +10399,31 @@ test "Dispatcher validates authority before domain calls and preserves committed
         try std.testing.expect(settings_harness.imported.?.display_language == null);
         settings_harness.accept = false;
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"modelSetupIntroduced\":true}}", source, &response), "{\"accepted\":false,\"settings\":{\"displayLanguage\":\"zh-CN\",\"automaticErrorReports\":false,\"modelSetupIntroduced\":false,\"available\":true}}") != null);
+        const ConfigRecoveryHarness = struct {
+            pending: std.EnumSet(config_file.Config) = .initMany(&.{ .scheduled_tasks, .settings }),
+
+            fn describe(context: *anyopaque) std.EnumSet(config_file.Config) {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                return self.pending;
+            }
+            fn acknowledge(context: *anyopaque, seen: std.EnumSet(config_file.Config)) void {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                self.pending = self.pending.differenceWith(seen);
+            }
+        };
+        var config_recovery_harness: ConfigRecoveryHarness = .{};
+        dispatcher.setConfigRecoveryHost(.{ .context = &config_recovery_harness, .pending_fn = ConfigRecoveryHarness.describe, .acknowledge_fn = ConfigRecoveryHarness.acknowledge });
+        defer dispatcher.setConfigRecoveryHost(null);
+        for ([_][2][]const u8{
+            .{ "describe\",\"payload\":{}}", "{\"configs\":[\"scheduled_tasks\",\"settings\"]}" },
+            .{ "acknowledge\",\"payload\":{\"configs\":[\"settings\"]}}", "{\"configs\":[\"scheduled_tasks\"]}" },
+            .{ "acknowledge\",\"payload\":{\"configs\":[\"scheduled_tasks\"]}}", "{\"configs\":[]}" },
+        }) |case| {
+            var request: [256]u8 = undefined;
+            const text = try std.fmt.bufPrint(&request, "{{\"id\":\"recovery\",\"command\":\"metawork.configRecovery.{s}", .{case[0]});
+            try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(text, source, &response), case[1]) != null);
+        }
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"recovery\",\"command\":\"metawork.configRecovery.acknowledge\",\"payload\":{\"configs\":[\"history\"]}}", source, &response), "configs") == null);
         // Transition T4: without a host there is nothing to import; with one,
         // each action reaches it and its answer comes back as recorded.
         const describe_legacy = "{\"id\":\"legacy\",\"command\":\"metawork.identity.legacyCredentials\",\"payload\":{\"action\":\"describe\"}}";
@@ -10685,25 +10728,6 @@ test "Dispatcher validates authority before domain calls and preserves committed
     ) != null);
     try std.testing.expectEqual(@as(usize, 2), harness.account_calls);
     try std.testing.expectEqual(@as(usize, 1), harness.models_calls);
-    var reset_request_storage: [256]u8 = undefined;
-    const reset_request = try std.fmt.bufPrint(
-        &reset_request_storage,
-        "{{\"id\":\"reset-models\",\"command\":\"metawork.models.resetStore\",\"payload\":{{\"expectedRevision\":\"{d}\"}}}}",
-        .{control.currentRevision()},
-    );
-    const reset_response = native_dispatcher.dispatch(
-        reset_request,
-        source,
-        &response,
-    );
-    try std.testing.expect(std.mem.indexOf(u8, reset_response, "\"accepted\":true") != null);
-    try std.testing.expectEqual(@as(usize, 2), harness.models_calls);
-    const malformed_reset = native_dispatcher.dispatch(
-        "{\"id\":\"bad-reset\",\"command\":\"metawork.models.resetStore\",\"payload\":{\"expectedRevision\":\"1\",\"extra\":true}}",
-        source,
-        &response,
-    );
-    try std.testing.expect(std.mem.indexOf(u8, malformed_reset, "\"handler_failed\"") != null);
     // A model's effort: an exact payload, and one answer per refusal.
     var effort_request_storage: [256]u8 = undefined;
     for ([_]struct { effort: []const u8, answer: []const u8 }{
@@ -10883,7 +10907,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
     // Models commands are routed through the Models host and never manufacture
     // an Account attempt identity.
     try std.testing.expectEqual(@as(usize, 4), harness.account_calls);
-    try std.testing.expectEqual(@as(usize, 3), harness.models_calls);
+    try std.testing.expectEqual(@as(usize, 2), harness.models_calls);
     try std.testing.expect(std.mem.indexOf(
         u8,
         metask_default,
@@ -12725,9 +12749,6 @@ test "a menu read answers its own request once, and a newer one of its kind or a
         fn refresh(_: *anyopaque) models_contract.CommandResult {
             unreachable;
         }
-        fn reset(_: *anyopaque, _: u64) models_contract.CommandResult {
-            unreachable;
-        }
         fn load(context: *anyopaque, read: models_contract.MenuSink(.load)) void {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.read = read;
@@ -12777,7 +12798,7 @@ test "a menu read answers its own request once, and a newer one of its kind or a
     }, .{}, 3);
     dispatcher.control = null;
     defer dispatcher.deinit();
-    dispatcher.setModelsHost(.{ .context = &harness, .refresh_catalog_fn = Host.refresh, .reset_store_fn = Host.reset, .read_load_fn = Host.load, .read_ratios_fn = Host.readRatios });
+    dispatcher.setModelsHost(.{ .context = &harness, .refresh_catalog_fn = Host.refresh, .read_load_fn = Host.load, .read_ratios_fn = Host.readRatios });
     const native = dispatcher.register(@import("policy.zig").product(.release));
     const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
     const connect = "{\"id\":\"c\",\"command\":\"" ++ commands.connect ++ "\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}";

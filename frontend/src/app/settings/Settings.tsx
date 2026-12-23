@@ -35,6 +35,7 @@ export function Settings({
   focusTarget,
   onSectionChange,
   onBack,
+  settingsReadFailed,
   legacyImport,
   automaticErrorReports,
   account,
@@ -48,6 +49,8 @@ export function Settings({
   /** The section shown, as it changes. */
   onSectionChange?: (section: string) => void;
   onBack: () => void;
+  /** The Host could not read the settings it keeps, and changes none. */
+  settingsReadFailed: boolean;
   /** Transition T4: the row offering to import old credentials, if any. */
   legacyImport: ReactNode;
   automaticErrorReports: {
@@ -77,6 +80,7 @@ export function Settings({
       onBack={onBack}
       general={
         <GeneralSettings
+          readFailed={settingsReadFailed}
           legacyImport={legacyImport}
           automaticWorkspaceRoot={
             <AutomaticWorkspaceRootSetting
@@ -102,7 +106,6 @@ export function Settings({
       models={
         <ModelSettings
           models={snapshot.models}
-          revision={snapshot.revision}
           customProviderCapabilities={{
             management: snapshot.capabilities.customProviderManagement,
             secretCapture: snapshot.capabilities.customProviderSecretCapture,
