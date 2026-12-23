@@ -773,6 +773,31 @@ test "drafts store: prune removes drafts the history no longer reaches" {
     try testing.expect(!store.contains(.{ .new = .{ .handoff = ("1" ** 32).* } }));
 }
 
+test "drafts store: a set-aside copy stays as long as its Task, however many there are" {
+    var fixture: Fixture = undefined;
+    fixture.init();
+    defer fixture.deinit();
+    const ids = [_]u64{ 1, 1, 1, 1, 1, 2 };
+    for (ids) |id| {
+        var name: [16]u8 = undefined;
+        try fixture.writeRaw(try std.fmt.bufPrint(&name, "task-{d}.json", .{id}), "not json");
+        var store = fixture.open();
+        defer store.deinit();
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        try testing.expect(store.read(arena.allocator(), .{ .task = id }) == .missing);
+    }
+    try fixture.writeRaw(".notes.0123456789abcdef.quarantine", "theirs");
+    var store = fixture.open();
+    defer store.deinit();
+    _ = store.prune(.{ .tasks = &.{ 1, 2 }, .workspaces = &.{} });
+    try testing.expectEqual(ids.len + 1, try fixture.count(".quarantine"));
+    _ = store.prune(.{ .tasks = &.{1}, .workspaces = &.{} });
+    try testing.expectEqual(ids.len, try fixture.count(".quarantine"));
+    _ = store.prune(.{ .tasks = &.{}, .workspaces = &.{} });
+    try testing.expectEqual(@as(usize, 1), try fixture.count(".quarantine"));
+}
+
 test "drafts store: another history's directory is neither read nor touched" {
     var fixture: Fixture = undefined;
     fixture.init();

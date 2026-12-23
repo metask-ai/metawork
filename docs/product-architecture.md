@@ -993,7 +993,7 @@ Composer 草稿是用户写下还没发送的内容，由 Product 的草稿存�
 
 上限：文字 512 KiB（UTF-8 字节），Skill 草稿的身份与参数合计 128 KiB，交接引用的原文 256 KiB；单个文件 1 MiB，交接记录 4 KiB，最多 128 条交接，一个目录最多 4096 个文件、合计 64 MiB。Renderer 读写的值还要放得进一条 Bridge 消息。到了上限一律拒绝新写入，已有内容不动，不按条数淘汰旧草稿。
 
-读写由 Application 的草稿 I/O 线程经 Foundation fs 端口执行（`src/app/drafts_coordinator.zig`，客户端编号 `drafts`），主线程只做解码、校验和编码。同一槽位排队中的写入被新写入取代。写入是 `replace`，删除是 `remove`。解不开的文件改名为 `.<原名>.<16 位十六进制>.quarantine`，该槽位按空处理并记日志，隔离文件不自动删；物理读失败时只回答 `unavailable`，不改文件。退出时排队的写入最多等 1 s。
+读写由 Application 的草稿 I/O 线程经 Foundation fs 端口执行（`src/app/drafts_coordinator.zig`，客户端编号 `drafts`），主线程只做解码、校验和编码。同一槽位排队中的写入被新写入取代。写入是 `replace`，删除是 `remove`。解不开的文件改名为 `.<原名>.<16 位十六进制>.quarantine`，该槽位按空处理并记日志；副本不限个数，任务（或 Workspace）不在了才随启动时的清理一起删；物理读失败时只回答 `unavailable`，不改文件。退出时排队的写入最多等 1 s。
 
 草稿存储在 Product Control 读完历史后、Bridge 打开之前开始：历史不可读时，本次启动草稿不可用，Renderer 只在内存里保留草稿。同一次启动内，历史库被恢复为新的存储时，Task 原样写入新库，草稿仍用启动时的目录；下次启动按新身份打开新目录，旧目录里的草稿留在原处。
 
