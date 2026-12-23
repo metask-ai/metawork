@@ -5759,30 +5759,23 @@ test("Enter queues during an active run with a Ctrl+Enter hint, and Ctrl+Enter /
   await fixture.publish();
   await screen.findByText("third queued");
 
-  // Hint appears only on the first insertable queued item, keeping aria-label stable.
-  const hints = screen.getAllByText("Queued · Ctrl+Enter to insert now");
-  assert.equal(hints.length, 1);
-  assert.ok(
-    hints[0]
-      .closest(".composer-queue-item")
-      .textContent.includes("first queued"),
-  );
+  // Only the shortcut target advertises it, in the tooltip alone.
+  assert.equal(screen.queryAllByText(/Ctrl\+Enter/).length, 0);
   const insertButtons = screen.getAllByRole("button", { name: "Insert now" });
   assert.equal(insertButtons.length, 4);
   assert.equal(insertButtons[0].disabled, true);
   assert.equal(insertButtons[1].disabled, false);
-  assert.equal(insertButtons[1].title, "Insert now (Ctrl+Enter)");
+  assert.ok(insertButtons[1].querySelector(".lucide-arrow-up"));
+  assert.ok(screen.getByTitle("Insert now (Ctrl+Enter)") === insertButtons[1]);
   assert.equal(insertButtons[2].title, "Insert now");
 
-  // Typing a draft hides the queue shortcut hint and reverts the button title; clearing restores both.
+  // Typing a draft removes the shortcut from the tooltip until cleared.
   fireEvent.change(fixture.textarea, { target: { value: "typing draft" } });
-  assert.equal(screen.queryByText("Queued · Ctrl+Enter to insert now"), null);
   assert.equal(
     screen.getAllByRole("button", { name: "Insert now" })[1].title,
     "Insert now",
   );
   fireEvent.change(fixture.textarea, { target: { value: "" } });
-  assert.ok(screen.getByText("Queued · Ctrl+Enter to insert now"));
   assert.equal(
     screen.getAllByRole("button", { name: "Insert now" })[1].title,
     "Insert now (Ctrl+Enter)",
@@ -5823,7 +5816,7 @@ test("Enter queues during an active run with a Ctrl+Enter hint, and Ctrl+Enter /
   });
   await fixture.publish();
   await waitFor(() => {
-    const nextHint = screen.getByText("Queued · Ctrl+Enter to insert now");
+    const nextHint = screen.getByTitle("Insert now (Ctrl+Enter)");
     assert.ok(
       nextHint
         .closest(".composer-queue-item")
@@ -5846,7 +5839,7 @@ test("Enter queues during an active run with a Ctrl+Enter hint, and Ctrl+Enter /
     );
     await fixture.publish();
     await waitFor(() => {
-      const nextHint = screen.getByText("Queued · Ctrl+Enter to insert now");
+      const nextHint = screen.getByTitle("Insert now (Ctrl+Enter)");
       assert.ok(
         nextHint
           .closest(".composer-queue-item")
@@ -5886,7 +5879,7 @@ test("Queue shortcut hint hides and Ctrl+Enter does not insert when the composer
   ];
   await fixture.publish();
   await screen.findByText("waiting item");
-  assert.ok(screen.getByText("Queued · Ctrl+Enter to insert now"));
+  assert.ok(screen.getByTitle("Insert now (Ctrl+Enter)"));
 
   const inserts = [];
   ctx.mock.method(
@@ -5902,10 +5895,7 @@ test("Queue shortcut hint hides and Ctrl+Enter does not insert when the composer
   fixture.task.lifecycle = "closing";
   await fixture.publish();
   await waitFor(() =>
-    assert.equal(
-      Boolean(screen.queryByText("Queued · Ctrl+Enter to insert now")),
-      false,
-    ),
+    assert.equal(screen.queryAllByTitle("Insert now (Ctrl+Enter)").length, 0),
   );
   assert.equal(
     screen.getByRole("button", { name: "Insert now" }).title,
