@@ -14,7 +14,7 @@ const fs = @import("metawork_fs_contract");
 pub const Directory = enum {
     account,
     agentcore,
-    /// The Office Skills earlier releases published; left on disk.
+    /// The Office Skills earlier releases published; deleted at start.
     @"builtin-office",
     components,
     /// The Native SDK's single-instance lock (macOS and Linux).
@@ -29,8 +29,8 @@ pub const Directory = enum {
     /// What each Run left in the files it delivered.
     outputs,
     settings,
-    /// The installers Windows releases 0.3.3 to 0.3.8 downloaded; left on
-    /// disk (docs/transition-compatibility.md, "旧更新器的下载目录").
+    /// The installers Windows releases 0.3.3 to 0.3.8 downloaded; deleted at
+    /// start (docs/transition-compatibility.md, "旧版本留下的程序目录").
     updates,
     @"web-sites",
     workbench,

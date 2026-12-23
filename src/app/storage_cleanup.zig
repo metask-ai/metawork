@@ -1,7 +1,7 @@
 //! Deletes from the data directory what nothing uses any more
 //! (docs/data-storage.md, "删"), on a thread of its own: what AgentCore kept
-//! for a deleted Task's Session, and a deleted Task's automatic Workspace
-//! directory while it is empty.
+//! for a deleted Task's Session, a deleted Task's automatic Workspace
+//! directory while it is empty, and what earlier releases left behind.
 //!
 //! All of it is best effort. A failure is logged and nothing else waits or
 //! fails with it; what quitting or a failure leaves, `start` finds again by
@@ -26,7 +26,7 @@ const sessions_directory = [_][]const u8{ "agentcore", "sessions" };
 const stack_bytes: usize = 2 * 1024 * 1024;
 
 /// What a failure is logged as.
-const Leftover = enum { session, workspace };
+const Leftover = enum { session, workspace, retired };
 
 const Job = struct { leftover: Leftover, path: []u8 };
 
@@ -37,6 +37,8 @@ pub const Places = struct {
     /// The default automatic Workspace location. One a person chose is never
     /// gone through.
     workspaces: ?[]const u8,
+    /// Directories only earlier releases used.
+    retired: []const []const u8,
 };
 
 pub const Cleaner = struct {
@@ -53,15 +55,17 @@ pub const Cleaner = struct {
 
     /// Lists what the last start or a deleted Task left, before any Session
     /// opens, and deletes it in the background. `keeps` is null when the
-    /// history does not say everything that is in use: then nothing goes.
+    /// history does not say everything that is in use: then only what earlier
+    /// releases left goes.
     pub fn start(self: *Cleaner, keeps: ?CleanupKeeps) void {
         std.debug.assert(self.thread == null);
+        for (self.places.retired) |path| self.add(.retired, &.{path});
         if (keeps) |known| {
             self.listSessions(known.session_ids) catch |err| self.failed(.session, err);
             if (known.workspace_keys) |keys| self.listWorkspaces(keys) catch |err| self.failed(.workspace, err);
         }
         self.thread = thread_start.spawn(.{ .stack_size = stack_bytes }, run, .{self}) catch |err| {
-            self.failed(.session, err);
+            self.failed(.retired, err);
             return self.clear();
         };
     }
@@ -167,7 +171,7 @@ pub const Cleaner = struct {
 
     fn delete(self: *Cleaner, job: Job) !void {
         switch (job.leftover) {
-            .session => try std.Io.Dir.cwd().deleteTree(self.io, job.path),
+            .session, .retired => try std.Io.Dir.cwd().deleteTree(self.io, job.path),
             // The system refuses while there is anything in it, a hidden
             // file included. Nothing is looked at first.
             .workspace => std.Io.Dir.deleteDirAbsolute(self.io, job.path) catch |err| switch (err) {
@@ -188,6 +192,7 @@ pub const Cleaner = struct {
 
 // ---------------------------------------------------------------- tests
 
+const builtin = @import("builtin");
 const history_store = @import("history_store.zig");
 const Fixture = @import("stores.zig").testing.Fixture;
 const Start = @import("stores.zig").testing.Start;
@@ -205,6 +210,7 @@ const orphan_key = "00112233aabbccdd";
 const Site = struct {
     temporary: std.testing.TmpDir,
     fixture: Fixture,
+    retired: [2][]const u8,
     cleaner: Cleaner,
     records: log.testing.Records = .{ .only = .@"storage.cleanup_failed" },
 
@@ -213,6 +219,7 @@ const Site = struct {
         errdefer self.temporary.cleanup();
         try self.fixture.init(&self.temporary);
         self.records = .{ .only = .@"storage.cleanup_failed" };
+        self.retired = .{ self.fixture.paths.directory(.updates), self.fixture.paths.directory(.@"builtin-office") };
     }
 
     fn deinit(self: *Site) void {
@@ -229,6 +236,7 @@ const Site = struct {
             .places = .{
                 .agentcore = self.fixture.paths.directory(.agentcore),
                 .workspaces = self.fixture.paths.automaticWorkspaceSystemRoot(),
+                .retired = &self.retired,
             },
         };
         const keeps = try control.cleanupKeeps(testing.allocator);
@@ -347,6 +355,18 @@ const Site = struct {
             else => return err,
         };
         return true;
+    }
+
+    /// A link to a directory. Windows needs no privilege for a junction.
+    fn link(target: []const u8, path: []const u8) !void {
+        if (builtin.os.tag != .windows) return std.Io.Dir.symLinkAbsolute(io, target, path, .{ .is_directory = true });
+        const result = try std.process.run(testing.allocator, io, .{
+            .argv = &.{ "cmd.exe", "/d", "/c", "mklink", "/J", path, target },
+            .create_no_window = true,
+        });
+        defer testing.allocator.free(result.stdout);
+        defer testing.allocator.free(result.stderr);
+        try testing.expect(result.term == .exited and result.term.exited == 0);
     }
 };
 
@@ -493,6 +513,30 @@ test "storage cleanup keeps the automatic location a person chose, and every emp
         try testing.expectEqual(!readable, try site.hasWorkspace(orphan_key));
         // The long results do not depend on it.
         try testing.expect(!try site.hasSession(orphan_session));
+    }
+}
+
+test "storage cleanup deletes what earlier releases left, and only the links in it" {
+    var site: Site = undefined;
+    try site.init();
+    defer site.deinit();
+    // Even a history that cannot be read has nothing to do with these.
+    try site.fixture.writeDamagedHistory();
+    try Site.makeFile(site.fixture.root, "outside", "kept.txt");
+    const outside = try std.fs.path.join(testing.allocator, &.{ site.fixture.root, "outside" });
+    defer testing.allocator.free(outside);
+    const updates = site.fixture.paths.directory(.updates);
+    try Site.makeFile(updates, "0.3.8", "MetaWork-setup.exe");
+    const inner = try std.fs.path.join(testing.allocator, &.{ updates, "0.3.8", "linked" });
+    defer testing.allocator.free(inner);
+    try Site.link(outside, inner);
+    try Site.link(outside, site.fixture.paths.directory(.@"builtin-office"));
+    // Twice: nothing left to delete is no failure.
+    for (0..2) |_| {
+        try site.cleanOnce();
+        for (site.retired) |path| try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, path, .{}));
+        try testing.expect(try Site.exists(outside, "kept.txt"));
+        try testing.expectEqual(0, site.records.count);
     }
 }
 

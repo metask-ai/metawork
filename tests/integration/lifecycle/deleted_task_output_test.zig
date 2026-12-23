@@ -179,7 +179,7 @@ const Rig = struct {
                 .allocator = allocator,
                 .io = io,
                 .log_sink = null,
-                .places = .{ .agentcore = state_directory, .workspaces = null },
+                .places = .{ .agentcore = state_directory, .workspaces = null, .retired = &.{} },
             };
             const keeps = (try self.control.cleanupKeeps(allocator)).?;
             defer keeps.deinit(allocator);

@@ -1972,9 +1972,11 @@ pub fn run(init: std.process.Init) !void {
     app.platform.web_sites = &web_sites_state;
     app.drafts_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.drafts));
     app.drafts_directory = paths_state.directory(.drafts);
+    const retired_directories = [_][]const u8{ paths_state.directory(.updates), paths_state.directory(.@"builtin-office") };
     app.cleanup_places = .{
         .agentcore = paths_state.directory(.agentcore),
         .workspaces = paths_state.automaticWorkspaceSystemRoot(),
+        .retired = &retired_directories,
     };
     app.memory_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.memory));
     app.memory_directory = paths_state.directory(.memory);
