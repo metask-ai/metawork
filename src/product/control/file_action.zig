@@ -16,8 +16,8 @@ pub const Action = enum {
     check,
 
     pub fn accepts(self: Action, target: file_target.Target) bool {
-        // A kept copy is Product's own file: it is shown, and nothing else.
-        if (target == .output_version) return false;
+        // A kept copy is Product's own file: it is shown, and saved elsewhere.
+        if (target == .output_version) return self == .save;
         return switch (self) {
             // Only a delivery recorded the content there is to compare with.
             .check => target == .output,

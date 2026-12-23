@@ -1289,7 +1289,19 @@ export type OutputView = {
   contentVersion: string | null;
   redacted: boolean;
 };
-export type ConversationOutputView = OutputView & { runId: string };
+/// `versionCount` is there when the output has several versions; which they are
+/// is asked for when they are to be shown.
+export type ConversationOutputView = OutputView & {
+  runId: string;
+  versionCount?: number;
+};
+/// One version of an output, under the Run that made it. `sizeBytes` is null
+/// when its content was not recorded.
+export type OutputVersionView = {
+  runId: string;
+  sizeBytes: string | null;
+  version: FileVersion;
+};
 export type InstructionUseState =
   | "applied"
   | "absent"

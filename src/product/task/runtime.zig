@@ -2993,11 +2993,23 @@ pub const Runtime = struct {
     /// Which version of an output a Run left. Null when the conversation shows
     /// no such output in that Run.
     pub fn outputVersion(self: *const Runtime, task_id: u64, run_id: u64, output_id: [16]u8) ?task_policy.OutputVersion {
+        const task, const output = self.versionedOutput(task_id, output_id) orelse return null;
+        return task_policy.outputVersion(task, output, run_id);
+    }
+
+    /// Every version of an output, from the first. None when the conversation
+    /// shows no such output. The caller owns the list.
+    pub fn outputVersions(self: *const Runtime, allocator: std.mem.Allocator, task_id: u64, output_id: [16]u8) std.mem.Allocator.Error![]task_policy.MadeOutputVersion {
+        const task, const output = self.versionedOutput(task_id, output_id) orelse return &.{};
+        return task_policy.madeOutputVersions(allocator, task, output);
+    }
+
+    fn versionedOutput(self: *const Runtime, task_id: u64, output_id: [16]u8) ?struct { *const task_state.Task, *const task_state.OutputRecord } {
         const task = self.findConst(task_id) orelse return null;
         if (task.deletion != .idle) return null;
         const output = task_policy.outputByIdentity(task, output_id) orelse return null;
         if (output.redacted or output.locator.len == 0) return null;
-        return task_policy.outputVersion(task, output, run_id);
+        return .{ task, output };
     }
 
     pub fn outputFileReference(

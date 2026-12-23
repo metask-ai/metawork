@@ -1690,6 +1690,7 @@ pub const FilePreviewMedia = struct {
 };
 pub const FileDescription = file_preview.Description;
 pub const FileVersion = control_files.FileVersion;
+pub const OutputVersion = control_files.OutputVersion;
 
 comptime {
     // A generated video and a delivered one are played by the same element
@@ -2448,6 +2449,7 @@ pub const Runtime = struct {
     pub const beginFilePreview = control_files.beginFilePreview;
     pub const beginFileDescription = control_files.beginFileDescription;
     pub const fileVersion = control_files.fileVersion;
+    pub const outputVersions = control_files.outputVersions;
     pub const beginFileThumbnail = control_files.beginFileThumbnail;
     pub const beginDirectory = control_files.beginDirectory;
     const queueFilePreview = control_files.queueFilePreview;
@@ -27671,10 +27673,10 @@ test "Output check deadline and shutdown cancel then join before releasing froze
 }
 
 test "File actions accept each identity exactly as declared" {
-    // An earlier version is only looked at: no action reaches its kept copy.
+    // Of an earlier version there is only the kept copy, to save elsewhere.
     const targets = [_]FileTarget{ testReference(7, "file-3-1-1-1"), testOutput(@splat(3)), .{ .workspace = testWorkspacePath(3, 1, "image.jpg") }, .{ .output_version = testOutput(@splat(3)).output } };
     for (targets) |target| for (std.enums.values(FileAction)) |action| {
-        try std.testing.expectEqual(target != .output_version and (action != .check or target == .output), action.accepts(target));
+        try std.testing.expectEqual(if (target == .output_version) action == .save else action != .check or target == .output, action.accepts(target));
     };
     var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
     var control = try testRuntime();
