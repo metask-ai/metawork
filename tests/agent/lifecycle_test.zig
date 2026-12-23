@@ -5357,9 +5357,11 @@ test "a scheduled Task's Session publishes its permission request and waits like
     } }, std.testing.io) catch {};
     try std.testing.expectEqual(@as(?u64, request_id), session.pendingUiRequest());
     fake_core.lock();
-    try std.testing.expectEqual(@as(usize, 0), fake_core.ui_unavailable_callbacks);
-    try std.testing.expectEqual(@as(usize, 0), fake_core.abort_calls);
+    const ui_unavailable_callbacks = fake_core.ui_unavailable_callbacks;
+    const abort_calls = fake_core.abort_calls;
     fake_core.unlock();
+    try std.testing.expectEqual(@as(usize, 0), ui_unavailable_callbacks);
+    try std.testing.expectEqual(@as(usize, 0), abort_calls);
     try session.respondPermission(run_id, request_id, .allow_once);
     fake_core.releaseControlled();
     try session.waitRun(run_id);
@@ -7392,8 +7394,9 @@ test "Session create and restore enforce stall_gate via set_run_policy" {
         rawSession(fresh).runPolicy().?,
     );
     fake_core.lock();
-    try std.testing.expectEqual(@as(usize, 1), fake_core.run_policy_updates);
+    const fresh_run_policy_updates = fake_core.run_policy_updates;
     fake_core.unlock();
+    try std.testing.expectEqual(@as(usize, 1), fresh_run_policy_updates);
 
     try closeSession(fresh, .session_close);
     try runtime.releaseClosedSession(fresh);
@@ -7405,8 +7408,9 @@ test "Session create and restore enforce stall_gate via set_run_policy" {
         rawSession(restored.session).runPolicy().?,
     );
     fake_core.lock();
-    try std.testing.expectEqual(@as(usize, 2), fake_core.run_policy_updates);
+    const restored_run_policy_updates = fake_core.run_policy_updates;
     fake_core.unlock();
+    try std.testing.expectEqual(@as(usize, 2), restored_run_policy_updates);
 }
 
 test "Session create and restore fail closed and destroy raw handle when set_run_policy fails" {
@@ -7421,9 +7425,11 @@ test "Session create and restore fail closed and destroy raw handle when set_run
     fake_core.forceNextRunPolicyStatus(wire.STATUS_CORE_ERROR);
     try std.testing.expectError(error.CoreCallFailed, openSession(runtime));
     fake_core.lock();
-    try std.testing.expectEqual(@as(usize, 1), fake_core.session_created);
-    try std.testing.expectEqual(@as(usize, 1), fake_core.session_destroyed);
+    const fresh_session_created = fake_core.session_created;
+    const fresh_session_destroyed = fake_core.session_destroyed;
     fake_core.unlock();
+    try std.testing.expectEqual(@as(usize, 1), fresh_session_created);
+    try std.testing.expectEqual(@as(usize, 1), fresh_session_destroyed);
 
     fake_core.forceNextRunPolicyStatus(wire.STATUS_CORE_ERROR);
     var source = CheckpointRestoreSource{ .bytes = "fixture-checkpoint" };
@@ -7432,8 +7438,9 @@ test "Session create and restore fail closed and destroy raw handle when set_run
         runtime.restoreSessionRoute(restoreOptions(source.source(), "000000000000000000000002", 0, 0)),
     );
     fake_core.lock();
-    try std.testing.expectEqual(@as(usize, 2), fake_core.session_destroyed);
+    const restored_session_destroyed = fake_core.session_destroyed;
     fake_core.unlock();
+    try std.testing.expectEqual(@as(usize, 2), restored_session_destroyed);
 
     // Slot was cleanly freed and a subsequent Session succeeds.
     const fresh = try openSession(runtime);
@@ -7465,6 +7472,8 @@ test "Session create retains poisoned candidate when set_run_policy and destroy 
 
     try runtime.shutdown();
     fake_core.lock();
-    try std.testing.expectEqual(fake_core.session_created, fake_core.session_destroyed);
+    const session_created = fake_core.session_created;
+    const session_destroyed = fake_core.session_destroyed;
     fake_core.unlock();
+    try std.testing.expectEqual(session_created, session_destroyed);
 }
