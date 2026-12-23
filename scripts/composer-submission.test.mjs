@@ -2672,6 +2672,32 @@ test("App sets a model's reasoning effort through Models and keeps Host's value 
   assert.equal(screen.queryByRole("radiogroup"), null);
 });
 
+test("the task model menu omits routine help but still explains a VIP lock", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx);
+  const user = userEvent.setup({ document });
+  const model = fixture.snapshot.models.providers[0].models[0];
+  fixture.task.modelIntent = {
+    modelRef: { sourceId: "metask", modelId: model.id },
+    selectionRevision: "1",
+    state: "committed",
+  };
+  await fixture.publish();
+  const trigger = screen.getByRole("combobox", { name: "Model" });
+  await user.click(trigger);
+  await screen.findByRole("option", { name: model.displayName });
+  assert.equal(document.querySelectorAll(".model-picker-context").length, 0);
+  await user.keyboard("{Escape}");
+
+  model.vipLock = { minLevel: 3 };
+  await fixture.publish();
+  const warning = "The current model needs a higher VIP level.";
+  await waitFor(() => assert.equal(trigger.title, warning));
+  await user.click(trigger);
+  assert.ok(
+    (await screen.findByText(warning)).matches(".model-picker-context"),
+  );
+});
+
 test("App new Task and existing Tasks list every source while existing Tasks keep their actual Run model", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
   const provider = fixture.snapshot.models.providers[0];

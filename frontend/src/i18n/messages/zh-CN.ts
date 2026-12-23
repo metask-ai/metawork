@@ -2349,7 +2349,6 @@ export const zhCN: Record<MessageId, string> = {
   "settings.choose_selection": "选择",
   "settings.change_selection": "更改",
   "settings.view_selection": "查看选项",
-  "settings.task_model_help": "选择此任务发送消息时使用的模型。",
   "settings.task_model_locked": "当前模型需要更高的 VIP 等级。",
   "settings.task_model_catalog_loading": "模型目录正在更新，完成后可继续选择。",
   "settings.task_model_catalog_unavailable":

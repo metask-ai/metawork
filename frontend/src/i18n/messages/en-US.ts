@@ -2640,8 +2640,6 @@ export const enUS = {
   "settings.change_selection": "Change",
   "settings.view_selection": "View options",
   "settings.task_model_locked": "The current model needs a higher VIP level.",
-  "settings.task_model_help":
-    "Choose the model for messages sent in this task.",
   "settings.task_model_catalog_loading":
     "The model catalog is updating. You can choose a model when it finishes.",
   "settings.task_model_catalog_unavailable":

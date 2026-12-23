@@ -237,7 +237,6 @@ export function ModelSelector({
             className="composer-model-menu model-picker-popup"
             style={pickerStyle}
             data-detail-placement={placement}
-            data-metrics={hasMultiplier || undefined}
             data-details-active={showDetails || undefined}
             onKeyDownCapture={(event) => {
               if (

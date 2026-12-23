@@ -7183,6 +7183,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .task-project-context:hover,
 .task-project-context:has(.task-list-action:focus-visible),
 .task-project-context[data-menu-open="true"],
+.model-picker-row[data-selected],
 .task-list-entry:hover .task-list-item,
 .task-list-entry:has(.task-list-action:focus-visible) .task-list-item,
 .task-list-item[aria-expanded="true"],
@@ -13873,11 +13874,7 @@ button.run-output-file,
 /* Compact model catalog: Host-provided names and declared input capabilities. */
 .composer-model-menu.model-picker-popup {
   /* Only the catalog participates in positioning. The details float beside it. */
-  --model-picker-catalog-width: 320px;
-  width: min(
-    var(--model-picker-catalog-width),
-    calc(100vw - 2 * var(--model-picker-padding))
-  );
+  width: min(320px, calc(100vw - 2 * var(--model-picker-padding)));
   min-width: 0;
   padding: 0;
   border: 0;
@@ -13890,9 +13887,6 @@ button.run-output-file,
     var(--metask-primary) 12%,
     var(--ui-surface-panel)
   );
-}
-.model-picker-popup[data-metrics] {
-  --model-picker-catalog-width: 400px;
 }
 .model-picker-layout {
   position: relative;
@@ -13917,6 +13911,9 @@ button.run-output-file,
   font-size: var(--text-micro);
 }
 .model-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   min-height: 0;
   max-height: 416px;
   overflow-y: auto;
@@ -13939,11 +13936,8 @@ button.run-output-file,
   font-weight: 400;
   line-height: 1.5;
 }
-.model-picker-row[data-selected] {
-  background: var(--ui-action-selected-surface);
-}
 .model-picker-row[data-selected] .model-picker-name {
-  font-weight: 500;
+  font-weight: 600;
 }
 /* A locked model cannot be chosen, but its details can be read. */
 .model-picker-row[data-disabled] {
