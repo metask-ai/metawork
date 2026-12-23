@@ -17,6 +17,7 @@ import {
   useFileMenuTrigger,
 } from "../../components/FileMenu.tsx";
 import { MediaLightboxPopup } from "../../components/MediaLightboxPopup.tsx";
+import { VersionNote } from "../../components/VersionNote.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
@@ -31,6 +32,7 @@ import {
   type FileDescriber,
   type FilePreviewLoader,
 } from "./reply-files.ts";
+import { useFileDescription } from "./useFileDescription.ts";
 
 export type ReplyVideoItem = {
   target: FileTarget;
@@ -38,6 +40,8 @@ export type ReplyVideoItem = {
   openable?: boolean;
   /** A new one is other content: the video is read again. */
   contentVersion?: string | null;
+  /** Of an earlier version: opens the file as it is now. */
+  onLatest?: (opener: HTMLButtonElement | null) => void;
 };
 type Options = {
   load: FilePreviewLoader;
@@ -121,6 +125,7 @@ function useVideoSource(
   const [answer, setAnswer] = useState<{
     id: string;
     preview?: FilePreview;
+    asCard?: boolean;
     fail?: () => void;
   } | null>(null);
   const result = load && answer?.id === identity ? answer : null;
@@ -151,7 +156,11 @@ function useVideoSource(
       const video = value.video;
       if (!video?.valid()) {
         value.release?.();
-        setAnswer({ id: identity, preview: value });
+        setAnswer({
+          id: identity,
+          preview: value,
+          asCard: previewNotInline(target, value),
+        });
         return;
       }
       release = value.release;
@@ -168,7 +177,7 @@ function useVideoSource(
   const video = preview?.video?.valid() ? preview.video : undefined;
   return {
     video,
-    asCard: !!preview && previewNotInline(preview),
+    asCard: !!result?.asCard,
     failed: !!result && !video,
     fail: result?.fail,
   };
@@ -612,6 +621,10 @@ function VideoGallery({
     !strip || viewer ? load : undefined,
     !!viewer,
   );
+  const version = useFileDescription(
+    viewer && item.target.kind === "outputVersion" ? item.target : null,
+    describe,
+  )?.version;
   const { video } = source;
   const [ready, setReady] = useState<{
     video: FilePreviewVideo;
@@ -695,6 +708,20 @@ function VideoGallery({
             name={fileName(item.displayPath)}
             motion={viewer}
             finalFocus={opener}
+            note={
+              version && (
+                <VersionNote
+                  version={version}
+                  onLatest={
+                    item.onLatest &&
+                    (() => {
+                      setViewer(null);
+                      item.onLatest?.(opener.current);
+                    })
+                  }
+                />
+              )
+            }
             navigation={
               strip && (
                 <MediaChoices
@@ -756,7 +783,11 @@ function VideoGallery({
               role="status"
             >
               {t(
-                source.failed ? "video_preview.failed" : "file_preview.loading",
+                !source.failed
+                  ? "file_preview.loading"
+                  : version?.unavailable
+                    ? `outputs.version.${version.unavailable}`
+                    : "video_preview.failed",
               )}
             </p>
           </MediaLightboxPopup>

@@ -8,6 +8,7 @@ const credential_match = @import("product_credential_match");
 const agent = @import("metawork_agent_contract");
 const checkpoint_record = @import("product_task_checkpoint_record");
 const checkpoint_store = @import("product_task_checkpoint_store");
+const output_store = @import("product_task_output_store");
 const agent_session = @import("product_task_agent_session");
 const state = @import("product_task_state");
 const policy = @import("product_task_policy");
@@ -147,6 +148,7 @@ pub const RunJob = struct {
     notifier: Notifier,
     projector: TextProjector,
     checkpoint: CheckpointResources,
+    outputs: ?*output_store.Store = null,
     access: ?agent_session.Access = null,
 
     pub fn sessionAccess(self: *RunJob) *agent_session.Access {
@@ -255,11 +257,13 @@ pub fn executeRun(context: *anyopaque) void {
     // Session's begin wake came before the store and Core may say nothing
     // until it ends, so the pass that sees the Run running needs this wake.
     job.notifier.notify();
-    observeOutputs(run, .before, &.{});
+    const exiting: *const std.atomic.Value(bool) = if (job.outputs) |store| &store.stopping else &never_exiting;
+    observeOutputs(run, .before, &.{}, exiting);
     var terminal = agent_run.execute();
+    const terminal_allocator = terminal.allocator;
     if (terminal.coreWasInvoked()) {
-        refreshShownOutputs(run, terminal.receipts.shown.items);
-        observeOutputs(run, .after, terminal.receipts.shown.items);
+        refreshShownOutputs(run, terminal.receipts.shown.items, exiting);
+        observeOutputs(run, .after, terminal.receipts.shown.items, exiting);
     }
     run.agent_handoff.store(.finishing, .release);
     // Core had nothing to retry: the Conversation never held this Run, so
@@ -268,6 +272,9 @@ pub fn executeRun(context: *anyopaque) void {
     _ = commitAgentTerminal(job.projector, run, &terminal);
     const checkpoint_eligible = terminal.coreWasInvoked() and !terminal.refused_before_admission and
         terminal.session_disposition_at_completion == .reusable;
+    var shown = terminal.receipts.shown;
+    defer shown.deinit(terminal_allocator);
+    terminal.receipts.shown = .empty;
     terminal.deinit();
     agent_run.deinit();
     _ = checkpoint_eligible and postprocessCheckpoint(
@@ -279,24 +286,33 @@ pub fn executeRun(context: *anyopaque) void {
     );
     job.releaseSessionAccess();
     job.notifier.notify();
+    if (job.outputs) |store| keepOutputs(store, job.task_id, run, shown.items);
+}
+
+/// Copies what the Run left in the files it showed or changed, under the
+/// contents its record names. The Run has ended by now: nobody waits for the
+/// copies, and the lease this job still holds keeps the Task's next Run from
+/// changing the files meanwhile.
+fn keepOutputs(store: *output_store.Store, task_id: u64, run: *const state.RunRecord, shown: []const agent.OutputReceipt) void {
+    const delivery = if (run.file_delivery) |*value| value else return;
+    const execution = run.execution orelse return;
+    for (shown) |*receipt|
+        delivery.keepCopy(store, task_id, receipt.pathView(), .{ .size_bytes = receipt.size_bytes, .sha256 = receipt.sha256 });
+    for (execution.tracked_outputs) |*output|
+        if (output.after) |content| delivery.keepCopy(store, task_id, output.locator, content);
+    execution.copies_over_limit = store.overLimit(task_id);
 }
 
 /// Reads every file this Run showed once more as it ended, so its record
 /// holds what the file is when the turn is over: a file shown early and
-/// changed later needs no second showing. A file whose size and modification
-/// time have not moved since it was shown is not read again. One that cannot
-/// be read now (gone, changing, the Run stopped) keeps the facts it was shown
-/// with.
-fn refreshShownOutputs(run: *state.RunRecord, shown: []agent.OutputReceipt) void {
+/// changed later needs no second showing. One that cannot be read now (gone,
+/// changing, the check cut short) keeps the facts it was shown with.
+fn refreshShownOutputs(run: *state.RunRecord, shown: []agent.OutputReceipt, exiting: *const std.atomic.Value(bool)) void {
     const delivery = run.file_delivery orelse return;
-    const cancelled: std.atomic.Value(bool) = .init(false);
     for (shown) |*receipt| {
-        if (run.pending_termination.load(.acquire) != .none) return;
-        if (delivery.stamp_fn) |stamp| {
-            const now = stamp(delivery.input.context, receipt.pathView(), &cancelled) orelse continue;
-            if (now.size_bytes == receipt.size_bytes and now.modified_ns == receipt.modified_ns) continue;
-        }
-        switch (delivery.input.inspect_fn(delivery.input.context, receipt.pathView(), &cancelled)) {
+        if (endCheckCut(run, exiting)) return;
+        if (!mayHaveChanged(&delivery, receipt.pathView(), receipt.size_bytes, receipt.modified_ns, exiting)) continue;
+        switch (delivery.input.inspect_fn(delivery.input.context, receipt.pathView(), exiting)) {
             .verified => |facts| {
                 receipt.size_bytes = facts.size_bytes;
                 receipt.sha256 = facts.sha256;
@@ -311,24 +327,51 @@ fn refreshShownOutputs(run: *state.RunRecord, shown: []agent.OutputReceipt) void
 /// Whether a file was updated during the Run, for every path an earlier Run
 /// showed. A path this Run showed again is this Run's own output, as it was
 /// when the Run ended, so it is not said to have been updated.
-fn observeOutputs(run: *state.RunRecord, phase: enum { before, after }, shown: []const agent.OutputReceipt) void {
+fn observeOutputs(run: *state.RunRecord, phase: enum { before, after }, shown: []const agent.OutputReceipt, exiting: *const std.atomic.Value(bool)) void {
     const delivery = run.file_delivery orelse return;
     const execution = run.execution orelse return;
-    const cancelled: std.atomic.Value(bool) = .init(false);
     for (execution.tracked_outputs) |*output| {
-        if (run.pending_termination.load(.acquire) != .none) return;
-        if (phase == .after and output.before == null) continue;
-        if (phase == .after) if (for (shown) |*receipt| {
+        if (phase == .before) {
+            // Stopped before it began, a Run changes nothing.
+            if (run.pending_termination.load(.acquire) != .none) return;
+            output.before = switch (delivery.input.inspect_fn(delivery.input.context, output.locator, exiting)) {
+                .verified => |facts| facts,
+                .failed => null,
+            };
+            continue;
+        }
+        if (endCheckCut(run, exiting)) return;
+        const before = output.before orelse continue;
+        if (for (shown) |*receipt| {
             if (std.mem.eql(u8, receipt.pathView(), output.locator)) break true;
         } else false) continue;
-        const observation = delivery.input.inspect_fn(delivery.input.context, output.locator, &cancelled);
-        if (observation != .verified) continue;
-        if (phase == .before) {
-            output.before = observation.verified.sha256;
-        } else {
-            output.changed = !std.mem.eql(u8, &output.before.?, &observation.verified.sha256);
+        if (!mayHaveChanged(&delivery, output.locator, before.size_bytes, before.modified_ns, exiting)) continue;
+        switch (delivery.input.inspect_fn(delivery.input.context, output.locator, exiting)) {
+            .verified => |facts| if (!std.mem.eql(u8, &before.sha256, &facts.sha256)) {
+                output.after = .{ .size_bytes = facts.size_bytes, .sha256 = facts.sha256 };
+            },
+            .failed => {},
         }
     }
+}
+
+/// Without a store of copies there is no exit to hear of.
+const never_exiting: std.atomic.Value(bool) = .init(false);
+
+/// Whether the check of a Run's files as it ends goes no further: only when
+/// the application exits. A Run stopped before that keeps the reason it was
+/// stopped for, so the exit is asked about on its own too.
+fn endCheckCut(run: *const state.RunRecord, exiting: *const std.atomic.Value(bool)) bool {
+    return exiting.load(.acquire) or run.pending_termination.load(.acquire) == .app_shutdown;
+}
+
+/// Whether a file has to be read again to say what it holds. One with the size
+/// and modification time it was last read with has not changed, and one that
+/// cannot be located has nothing to say.
+fn mayHaveChanged(delivery: *const state.OwnedFileDelivery, path: []const u8, size_bytes: u64, modified_ns: i96, exiting: *const std.atomic.Value(bool)) bool {
+    const stamp = delivery.stamp_fn orelse return true;
+    const now = stamp(delivery.input.context, path, exiting) orelse return false;
+    return now.size_bytes != size_bytes or now.modified_ns != modified_ns;
 }
 
 test "Run output observation compares against bytes at execution start" {
@@ -347,15 +390,15 @@ test "Run output observation compares against bytes at execution start" {
     run.execution = &execution;
     run.pending_termination = .init(.none);
     run.file_delivery = .{ .input = .{ .context = &source, .inspect_fn = Source.inspect }, .release_fn = Source.release };
-    observeOutputs(&run, .before, &.{});
-    observeOutputs(&run, .after, &.{});
-    try std.testing.expect(!artifacts[0].changed);
+    observeOutputs(&run, .before, &.{}, &never_exiting);
+    observeOutputs(&run, .after, &.{}, &never_exiting);
+    try std.testing.expect(artifacts[0].after == null);
     source.byte = 3;
     var shown = [_]agent.OutputReceipt{try .init(("02" ** 8).*, "report.docx", .{ .size_bytes = 4, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 })};
-    observeOutputs(&run, .after, &shown);
-    try std.testing.expect(!artifacts[0].changed);
-    observeOutputs(&run, .after, &.{});
-    try std.testing.expect(artifacts[0].changed);
+    observeOutputs(&run, .after, &shown, &never_exiting);
+    try std.testing.expect(artifacts[0].after == null);
+    observeOutputs(&run, .after, &.{}, &never_exiting);
+    try std.testing.expectEqual(state.OutputRecord.Digest{ .size_bytes = 4, .sha256 = @splat(3) }, artifacts[0].after.?);
 }
 
 test "the end of a Run reads a shown file again only when its size or modification time moved" {
@@ -388,13 +431,13 @@ test "the end of a Run reads a shown file again only when its size or modificati
     };
     var shown = [_]agent.OutputReceipt{try .init(("02" ** 8).*, "report.docx", .{ .size_bytes = 4, .sha256 = @splat(2), .kind = .file, .modified_ns = 10 })};
 
-    refreshShownOutputs(&run, &shown);
+    refreshShownOutputs(&run, &shown, &never_exiting);
     try std.testing.expectEqual(@as(usize, 0), source.reads);
     try std.testing.expectEqual(agent.OutputKind.file, shown[0].kind);
 
     source.byte = 3;
     source.modified_ns = 11;
-    refreshShownOutputs(&run, &shown);
+    refreshShownOutputs(&run, &shown, &never_exiting);
     try std.testing.expectEqual(@as(usize, 1), source.reads);
     try std.testing.expectEqual(@as(u8, 3), shown[0].sha256[0]);
     try std.testing.expectEqual(agent.OutputKind.image, shown[0].kind);
@@ -402,20 +445,58 @@ test "the end of a Run reads a shown file again only when its size or modificati
 
     source.missing = true;
     source.modified_ns = 12;
-    refreshShownOutputs(&run, &shown);
+    refreshShownOutputs(&run, &shown, &never_exiting);
     try std.testing.expectEqual(@as(usize, 1), source.reads);
     try std.testing.expectEqual(@as(i96, 11), shown[0].modified_ns);
+}
 
-    run.file_delivery.?.stamp_fn = null;
-    source.missing = false;
-    source.byte = 4;
-    run.pending_termination = .init(.user_cancel);
-    refreshShownOutputs(&run, &shown);
-    try std.testing.expectEqual(@as(usize, 1), source.reads);
-    run.pending_termination = .init(.none);
-    refreshShownOutputs(&run, &shown);
-    try std.testing.expectEqual(@as(usize, 2), source.reads);
-    try std.testing.expectEqual(@as(u8, 4), shown[0].sha256[0]);
+test "a Run is checked as it ends whatever stopped it, except the exit" {
+    const Source = struct {
+        modified_ns: i96 = 10,
+        reads: usize = 0,
+        fn inspect(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) agent.FileDeliveryInspection {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.reads += 1;
+            return .{ .verified = .{ .size_bytes = 4, .sha256 = @splat(@intCast(self.modified_ns)), .kind = .file, .modified_ns = self.modified_ns } };
+        }
+        fn stamp(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) ?state.OwnedFileDelivery.OutputStamp {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return .{ .size_bytes = 4, .modified_ns = self.modified_ns };
+        }
+        fn release(_: *anyopaque) void {}
+    };
+    for (std.enums.values(state.PendingInterruption)) |reason| for ([_]bool{ false, true }) |exits| {
+        errdefer std.debug.print("{t}, exits {}\n", .{ reason, exits });
+        var source: Source = .{};
+        var tracked = [_]state.TrackedOutput{.{ .id = ("01" ** 16).*, .locator = @constCast("earlier.docx") }};
+        var execution: state.RunExecution = .{ .tracked_outputs = &tracked };
+        var run: state.RunRecord = undefined;
+        run.execution = &execution;
+        run.pending_termination = .init(.none);
+        run.file_delivery = .{
+            .input = .{ .context = &source, .inspect_fn = Source.inspect },
+            .release_fn = Source.release,
+            .stamp_fn = Source.stamp,
+        };
+        var shown = [_]agent.OutputReceipt{try .init(("02" ** 8).*, "report.docx", .{ .size_bytes = 4, .sha256 = @splat(10), .kind = .file, .modified_ns = 10 })};
+        observeOutputs(&run, .before, &.{}, &never_exiting);
+        try std.testing.expectEqual(@as(usize, 1), source.reads);
+
+        run.pending_termination = .init(reason);
+        const exiting: std.atomic.Value(bool) = .init(exits);
+        // Nothing moved, nothing is read.
+        refreshShownOutputs(&run, &shown, &exiting);
+        observeOutputs(&run, .after, &shown, &exiting);
+        try std.testing.expectEqual(@as(usize, 1), source.reads);
+
+        source.modified_ns = 11;
+        refreshShownOutputs(&run, &shown, &exiting);
+        observeOutputs(&run, .after, &shown, &exiting);
+        const checked = !exits and reason != .app_shutdown;
+        try std.testing.expectEqual(@as(usize, if (checked) 3 else 1), source.reads);
+        try std.testing.expectEqual(@as(u8, if (checked) 11 else 10), shown[0].sha256[0]);
+        try std.testing.expectEqual(checked, tracked[0].after != null);
+    };
 }
 
 pub fn cancelRun(context: *anyopaque) void {

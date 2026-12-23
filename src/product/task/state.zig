@@ -7,6 +7,7 @@ const std = @import("std");
 const agent = @import("metawork_agent_contract");
 const models_contract = @import("metawork_product_models_contract");
 const checkpoint_record = @import("product_task_checkpoint_record");
+const output_store = @import("product_task_output_store");
 const task_attachment = @import("product_task_attachment");
 const task_deletion = @import("product_task_deletion");
 const task_recovery = @import("product_task_recovery");
@@ -1391,7 +1392,33 @@ pub const OutputRecord = struct {
     digest: ?Digest,
     redacted: bool = false,
 
-    pub const Digest = struct { size_bytes: u64, sha256: [32]u8 };
+    pub const Digest = output_store.Content;
+};
+
+/// A file an earlier Run delivered, as this Run left it after changing it
+/// without showing it again. History holds it in this shape.
+pub const UpdatedOutput = struct {
+    /// The identity the conversation knows the file by, in lowercase hex.
+    id: [32]u8,
+    /// Null for every update of a Run recorded before contents were.
+    content: ?Content,
+
+    pub const Content = struct {
+        size_bytes: u64,
+        /// Lowercase hex.
+        sha256: [64]u8,
+    };
+
+    pub fn of(id: [32]u8, content: OutputRecord.Digest) UpdatedOutput {
+        return .{ .id = id, .content = .{ .size_bytes = content.size_bytes, .sha256 = std.fmt.bytesToHex(content.sha256, .lower) } };
+    }
+
+    pub fn digest(self: *const UpdatedOutput) ?OutputRecord.Digest {
+        const content = self.content orelse return null;
+        var result: OutputRecord.Digest = .{ .size_bytes = content.size_bytes, .sha256 = undefined };
+        _ = std.fmt.hexToBytes(&result.sha256, &content.sha256) catch return null;
+        return result;
+    }
 };
 
 pub const OwnedFileReaders = struct {
@@ -1412,11 +1439,22 @@ pub const OwnedFileDelivery = struct {
     /// names only the kind of failure.
     last_error_fn: ?*const fn (*anyopaque) ?anyerror = null,
     /// A file's size and modification time, read without reading the file:
-    /// the check at the end of a Run reads a file shown in it again only when
-    /// these moved since it was shown. Null when the file cannot be located.
+    /// the check at the end of a Run reads a file again only when these moved
+    /// since the Run last read it. Null when the file cannot be located.
     stamp_fn: ?*const fn (*anyopaque, []const u8, *const std.atomic.Value(bool)) ?OutputStamp = null,
 
+    /// Writes the file into a new empty file, from one stable read, and says
+    /// what it wrote. Null when nothing keeps copies.
+    copy_fn: ?@FieldType(output_store.Source, "copy_fn") = null,
+
     pub const OutputStamp = struct { size_bytes: u64, modified_ns: i96 };
+
+    /// Keeps the file at `path` as one of the Task's versions, if it still
+    /// holds `content`. Worker threads only.
+    pub fn keepCopy(self: *const OwnedFileDelivery, store: *output_store.Store, task_id: u64, path: []const u8, content: OutputRecord.Digest) void {
+        const copy = self.copy_fn orelse return;
+        store.keep(task_id, content, .{ .context = self.input.context, .path = path, .copy_fn = copy });
+    }
 
     pub fn lastError(self: *const OwnedFileDelivery) ?anyerror {
         const read = self.last_error_fn orelse return null;
@@ -1469,13 +1507,17 @@ pub const RunExecution = struct {
     /// bounded trusted tail before finalization, without borrowing Agent state.
     terminal_receipts: agent.TerminalReceipts = .{},
     tracked_outputs: []TrackedOutput = &.{},
+    /// The worker's last word on the Task's copies: they hold too much.
+    copies_over_limit: bool = false,
 };
 
 pub const TrackedOutput = struct {
     id: [32]u8,
     locator: []u8,
-    before: ?[32]u8 = null,
-    changed: bool = false,
+    /// What the file was as the Run began.
+    before: ?@FieldType(agent.FileDeliveryInspection, "verified") = null,
+    /// What the Run left in the file, once it changed it.
+    after: ?OutputRecord.Digest = null,
 };
 
 pub const RunRecord = struct {
@@ -1510,7 +1552,7 @@ pub const RunRecord = struct {
     video_execution: ?OwnedVideoExecution = null,
     file_readers: ?OwnedFileReaders = null,
     file_delivery: ?OwnedFileDelivery = null,
-    updated_output_ids: []const [32]u8 = &.{},
+    updated_outputs: []const UpdatedOutput = &.{},
 
     /// Runtime-only monotonic admission time. Never restored from history.
     admitted_at_ms: ?u64 = null,

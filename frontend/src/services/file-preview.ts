@@ -68,7 +68,8 @@ function mediaKey(target: ThumbnailTarget): string {
     case "reference":
       return `reference:${target.taskId}:${target.runId}:${target.fileReferenceId}`;
     case "output":
-      return `output:${target.taskId}:${target.runId}:${target.outputId}`;
+    case "outputVersion":
+      return `${target.kind}:${target.taskId}:${target.runId}:${target.outputId}`;
     case "workspace":
       return `workspace:${target.taskId}:${target.workspaceId}:${target.workspaceEpoch}:${target.path}`;
   }

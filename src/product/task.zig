@@ -151,6 +151,7 @@ pub const ModelSelectionAvailability = view.ModelSelectionAvailability;
 pub const history = @import("product_task_persistence");
 pub const checkpoint_store = @import("product_task_checkpoint_store");
 pub const file_change_store = @import("product_task_file_change_store");
+pub const output_store = @import("product_task_output_store");
 
 /// Test-only lifecycle seam. Production consumers cannot obtain Task's
 /// Session Binding implementation through the Product root.

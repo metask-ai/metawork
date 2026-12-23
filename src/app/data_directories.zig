@@ -26,6 +26,8 @@ pub const Directory = enum {
     logs,
     mcp,
     memory,
+    /// What each Run left in the files it delivered.
+    outputs,
     settings,
     /// The installers Windows releases 0.3.3 to 0.3.8 downloaded; left on
     /// disk (docs/transition-compatibility.md, "旧更新器的下载目录").

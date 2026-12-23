@@ -13,6 +13,7 @@ pub const Client = enum(fs_engine.Client) {
     mcp_quarantine = 4,
     memory = 5,
     web_sites = 6,
+    outputs = 7,
 };
 
 comptime {

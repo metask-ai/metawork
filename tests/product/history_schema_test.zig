@@ -94,6 +94,7 @@ const merged_migrations = [_]struct { []const u8, []const u8 }{
     .{ "checkpoint_message_count", "a1f6dd069b0ffaf6fe2c27a795ccdfe06d11d0317ff32bc06c63d3bfd990d214" },
     .{ "checkpoint_context", "c701607b1addc2e721275579de9a873666c431c18c1f721d9122f9e6f20b181b" },
     .{ "run_tool_mcp_name", "e180ecf43e4819a1a2fe1f92eb27cc975a10d5eed14052ad92a4a6c83331f6d6" },
+    .{ "run_updated_output_contents", "41985c19cd61c97388d9de0cc7a3b18feba7ad8299eadf435e2a0a22a533efca" },
 };
 
 test "a merged history migration never changes" {
@@ -1937,7 +1938,7 @@ test "production SQL history preserves Outputs metadata without file contents" {
         .{ .id = "03" ** 16, .locator = "generated-images/a.png", .kind = "image", .anchor = null, .size_bytes = null, .sha256 = null, .redacted = false },
     };
     state.tasks[0].runs[0].outputs = &outputs;
-    state.tasks[0].runs[0].updated_output_ids = &.{("01" ** 16).*};
+    state.tasks[0].runs[0].updated_outputs = &.{.{ .id = ("01" ** 16).*, .content = .{ .size_bytes = 43, .sha256 = ("ef" ** 32).* } }};
     // A place is an order in the Task's presentation.
     const task = &state.tasks[0];
     task.presentation_format = 1;
@@ -3005,6 +3006,51 @@ test "a connector tool's own name migrates from 0033 unset, round trips, and the
     try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{unreadable}));
     try std.testing.expectError(error.Invalid, history.load(a, db.capability()));
     try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..33]));
+}
+
+test "an update recorded by its identity alone migrates from 0034 with no content, and the store refuses contents that do not match" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    var state = try history.fixture(a);
+    try std.testing.expectEqualStrings("run_updated_output_contents", schema.migrations[34].name);
+    const run = &state.tasks[0].runs[0];
+    run.updated_outputs = &.{ .{ .id = ("0b" ** 16).*, .content = null }, .{ .id = ("0a" ** 16).*, .content = null } };
+    {
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..34]);
+        defer old.destroy() catch unreachable;
+        try insertAtVersion(a, old.capability(), state, 34);
+    }
+    const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer db.destroy() catch unreachable;
+    try expectSame(a, db.capability(), state);
+
+    var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+    defer repo.deinit();
+    try repo.seed(state, .{});
+    run.updated_outputs = &.{
+        .{ .id = ("0b" ** 16).*, .content = .{ .size_bytes = 9, .sha256 = ("ab" ** 32).* } },
+        .{ .id = ("0a" ** 16).*, .content = .{ .size_bytes = 0, .sha256 = ("cd" ** 32).* } },
+    };
+    {
+        var tx = try repo.prepare(state, .{}, @splat(1));
+        defer tx.deinit();
+        try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+    }
+    try expectSame(a, db.capability(), state);
+    // One content short, and a content that names no digest.
+    for ([_][]const u8{
+        "[{\"size_bytes\":9,\"sha256\":\"" ++ "ab" ** 32 ++ "\"}]",
+        "[{\"size_bytes\":9,\"sha256\":\"" ++ "ab" ** 32 ++ "\"},{\"size_bytes\":9,\"sha256\":\"" ++ "AB" ** 32 ++ "\"}]",
+    }) |text| {
+        const broken: sql.Mutation = .{ .statement = .{ .sql = "UPDATE runs SET updated_output_contents_json=?1", .params = &.{.{ .text = text }} } };
+        try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{broken}));
+        try std.testing.expectError(error.Invalid, history.load(a, db.capability()));
+    }
+    try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..34]));
 }
 
 test "environment faults migrate from 0021 unset, round trip with their Run, and read null without one" {
