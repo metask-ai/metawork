@@ -37,6 +37,7 @@ import {
 import {
   ModelSelector,
   type ModelMenuActions,
+  type MembershipPage,
   type ModelSelectorOption,
 } from "./ModelSelector.tsx";
 import { SlashMenu, slashOptionId } from "./SlashMenu.tsx";
@@ -163,6 +164,7 @@ export function ComposerFooter({
   modelLabel,
   modelTriggerRef,
   modelMenuActions,
+  membership,
   modelOptions,
   selectedModelId,
   modelEditable,
@@ -245,6 +247,7 @@ export function ComposerFooter({
   modelTriggerRef?: RefObject<HTMLButtonElement | null>;
   modelOptions: ModelSelectorOption[];
   modelMenuActions?: ModelMenuActions;
+  membership?: MembershipPage;
   selectedModelId: string;
   modelEditable: boolean;
   modelSelectionDisabled: boolean;
@@ -1166,6 +1169,7 @@ export function ComposerFooter({
                   <ModelSelector
                     triggerRef={modelTriggerRef}
                     modelMenuActions={modelMenuActions}
+                    membership={membership}
                     label={modelLabel}
                     options={modelOptions}
                     selectedId={selectedModelId}

@@ -43,6 +43,7 @@ export type ModelSetupReason =
   | "account_suspended"
   | "catalog_failed"
   | "model_unavailable"
+  | "model_locked"
   | "choose"
   | "provider_unavailable"
   | "schedule_unavailable"
@@ -86,6 +87,7 @@ export function modelSetupNotice({
   admission,
   selected,
   valid,
+  locked = false,
   hasReadyModels,
   customProvidersAvailable,
   schedulesAvailable,
@@ -95,6 +97,8 @@ export function modelSetupNotice({
   admission: NewTaskAdmissionView;
   selected: ModelRef | null;
   valid: boolean;
+  /** The selected model is in the catalog, above the account's VIP level. */
+  locked?: boolean;
   hasReadyModels: boolean;
   customProvidersAvailable: boolean;
   schedulesAvailable: boolean;
@@ -167,7 +171,7 @@ export function modelSetupNotice({
         action: customProvidersAvailable ? "models" : null,
       };
     return {
-      reason: "model_unavailable",
+      reason: locked ? "model_locked" : "model_unavailable",
       action: hasReadyModels ? "choose_model" : "models",
     };
   }

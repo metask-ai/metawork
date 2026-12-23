@@ -384,6 +384,7 @@ export function useModelSetup<Draft>(
             requestedModel ??
             snapshot.models.defaultSelection,
           valid: newTaskModel.valid,
+          locked: newTaskModel.vipLock !== null,
           hasReadyModels,
           customProvidersAvailable,
           schedulesAvailable:

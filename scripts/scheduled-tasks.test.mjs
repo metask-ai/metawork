@@ -1218,6 +1218,43 @@ test("a newly chosen Metask model waits out its connection before saving", async
   assert.equal(screen.queryByText(/Can't reach Metask right now/), null);
 });
 
+test("a schedule is not saved on a newly chosen model above the account's level", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  const snapshot = scheduleSnapshot();
+  const [model] = snapshot.models.providers[0].models;
+  model.vipLock = { minLevel: 3 };
+  snapshot.models.providers[0].models.push({
+    ...model,
+    id: "open-model",
+    displayName: "Open model",
+    vipLock: null,
+  });
+  renderDom(scheduledElement(snapshot));
+  fireEvent.click(screen.getByRole("button", { name: "New" }));
+  fireEvent.change(screen.getByLabelText("Name"), {
+    target: { value: "Work summary" },
+  });
+  fireEvent.change(screen.getByLabelText("Instruction"), {
+    target: { value: "Summarize current work" },
+  });
+  const confirm = () => screen.getByRole("button", { name: "Confirm" });
+  assert.equal(confirm().disabled, true);
+  assert.ok(screen.getByText(/needs a higher VIP level/));
+  await user.click(screen.getByRole("combobox", { name: "Model" }));
+  const locked = await screen.findByRole("option", { name: /VIP3 or higher/ });
+  assert.equal(locked.getAttribute("aria-disabled"), "true");
+  await user.click(screen.getByRole("option", { name: "Open model" }));
+  assert.equal(confirm().disabled, false);
+  assert.ok(screen.queryByText(/needs a higher VIP level/) === null);
+  cleanup();
+
+  // An edit that keeps the stored binding resolves no model.
+  renderDom(scheduledElement(snapshot));
+  fireEvent.click(screen.getByRole("button", { name: "Edit", exact: true }));
+  assert.equal(confirm().disabled, false);
+  assert.ok(screen.queryByText(/needs a higher VIP level/) === null);
+});
+
 test("schedule instructions have no separate Skill or Workspace configuration", () => {
   const snapshot = structuredClone(fixture);
   snapshot.capabilities.automaticWorkspaces = true;

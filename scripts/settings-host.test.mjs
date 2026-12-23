@@ -149,6 +149,7 @@ const accountRequests = [
   "refreshSummary",
   "openRecharge",
   "openAccountPage",
+  "openMembership",
   "logout",
 ];
 

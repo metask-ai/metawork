@@ -320,6 +320,17 @@ test "the menu shows the remembered effort while offered, and a Run asks for not
     try std.testing.expectEqual(@as(?ReasoningEffort, null), rememberedReasoningEffort(&remembered, "glm"));
 }
 
+/// A Metask model the account's VIP level is too low for, as the catalog
+/// says. The interface offers no choice of it and nothing picks it by itself;
+/// a Task already on it still sends, and the gateway decides.
+pub const VipLock = struct {
+    /// The highest level taken for one: two digits, far above any Metask has.
+    pub const max_level: u8 = 99;
+
+    /// The level that opens the model; null when the catalog names none.
+    min_level: ?u8 = null,
+};
+
 pub const ModelMetadataProvenance = enum {
     unknown,
     user_declared,
@@ -334,6 +345,8 @@ pub const ModelView = struct {
     metadata_provenance: ModelMetadataProvenance = .provider_declared,
     /// Null when the model offers no effort to choose.
     reasoning_effort: ?ReasoningEffortView = null,
+    /// Null when the account may use the model.
+    vip_lock: ?VipLock = null,
 };
 
 pub const ProviderView = struct {

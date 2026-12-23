@@ -45,6 +45,8 @@ export const zhCN: Record<MessageId, string> = {
     "模型已保存，连接测试未通过。可重新测试，或到模型设置中修改。",
   "quick_model.rejected": "模型保存失败，请检查配置并重新输入 API Key。",
   "model_picker.effort.max": "最高",
+  "model_picker.vip_from": "VIP{level} 起可用",
+  "model_picker.vip_locked": "当前等级暂不可用",
   "model_picker.effort_unavailable": "这个推理强度现在不能设置。",
   "model_picker.effort_not_saved": "推理强度没有保存，仍按原来的设置。",
   "task.project_change_body": "更改所属项目会保留这条会话的工作目录。",
@@ -187,6 +189,7 @@ export const zhCN: Record<MessageId, string> = {
   "model_setup.no_models":
     "当前 Metask 账号没有可用对话模型，请重试或查看模型设置。",
   "model_setup.model_unavailable": "所选模型暂不可用，请重新选择或检查配置。",
+  "model_setup.model_locked": "所选模型需要更高的 VIP 等级，请选择其他模型。",
   "model_setup.provider_unavailable":
     "自己的模型服务尚未就绪，请检查配置并测试模型。",
   "model_setup.execution_unavailable":
@@ -618,6 +621,9 @@ export const zhCN: Record<MessageId, string> = {
     "MetaWork 无法完成该账号操作，请使用此处显示的恢复操作。",
   "account.recharge_open_failed": "无法打开 Metask 充值页面，请稍后重试。",
   "account.account_page_open_failed": "无法打开 Metask 账户页面，请稍后重试。",
+  "account.view_membership": "查看会员权益",
+  "account.membership_browser_hint": "在浏览器中打开 Metask 会员页面",
+  "account.membership_open_failed": "无法打开 Metask 会员页面，请稍后重试。",
   "execution.command_rejected": "模型配置未更新，请刷新后重试。",
   "execution.command_failed": "模型配置结果尚未确认",
   "account.cancel_rejected": "该账号操作已经结束，MetaWork 已检查最新状态。",
@@ -2337,6 +2343,7 @@ export const zhCN: Record<MessageId, string> = {
   "settings.change_selection": "更改",
   "settings.view_selection": "查看选项",
   "settings.task_model_help": "选择此任务发送消息时使用的模型。",
+  "settings.task_model_locked": "当前模型需要更高的 VIP 等级。",
   "settings.task_model_catalog_loading": "模型目录正在更新，完成后可继续选择。",
   "settings.task_model_catalog_unavailable":
     "当前模型目录不可用；任务仍保留原模型，目录恢复后可再次选择。",

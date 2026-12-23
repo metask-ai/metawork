@@ -110,6 +110,8 @@ Metask 的输入能力仅来自 `capabilities.input.{text,image,pdf,audio,video}
 
 Metask 的推理强度只来自 `capabilities.reasoning`：`supported` 为 true 时，`efforts` 按返回顺序去掉 `none`、本版不认识的取值和重复项，剩下至少两档才算这个对话模型可选，`default_effort` 只在它是其中一档时保留；生图、生视频模型和自定义服务商没有可选档位。`reasoning.disable` 仍只供 ViewImage 关闭思考，旧 `effort`、`thinking` 声明和网关的 `translated` 都不参与。每个模型记住用户上次为它选的档位，全部 Task 共用，模型之间互不影响。Models 投影每个可选模型的档位和选中项：记住的档位仍可选就选中它，否则选中 `default_effort`，都没有就不预选。每一轮交给 Agent 的是这一轮所用模型记住且仍可选的档位，否则不指定（null），由模型取默认；新 Task、已有 Task 与 Scheduled occurrence 都这样取，Task 和 Scheduled Task 都不保存档位。目录少了某一档时不删除记忆，这一档回来后恢复。
 
+Metask 模型是否受 VIP 等级限制只看模型根级的 `vip_locked`：为 `true` 表示当前账号的等级不够；`min_vip_level` 只用来说明要几级，不参与判断，不是 1–99 的整数时视为没有给出。两个字段缺失、为 null 或类型不对都当作没有限制，不使目录无效：能不能用最终由网关决定。锁定是目录内容的一部分，随目录刷新更新，升级后下一次目录就解除。锁定的模型保留在目录里，顺序不变，`ModelsView` 带上 `vip_lock`；Host 自动挑选看图、生图和生视频模型时跳过它，与默认模型不在目录时一样取下一个合格的，没有就按没有模型处理。锁定不改变精确目标的解析和准入：已有 Task 与 Scheduled Task 照常发送，由网关拒绝或放行。
+
 Metask 当前只消费模型根级 `max_input_tokens` 与 `max_tokens`，分别保存为 metadata 的输入与输出 token 上限；暂不解析或应用 `capabilities.limits`，也不从其中回退、补齐或推断根级字段。Token 值只接纳十进制非负 JSON integer，零、缺失、null 表示未知；负数、字符串、浮点、指数或 u64 溢出使整个目录无效。所有已知字段校验在模型筛选之前完成。其他限制的字段校对与消费另行确定。Custom Provider 的声明仍允许 null 表示未知，已有持久数据省略新增能力字段时保持其原有声明；`models.json` 写出时省略声明里的 null，读时缺省即 null，这是当前格式的写法规则，各版本都能读；本地配置中的已退役 `metadata.limits` 只在读取时丢弃，不能覆盖 token 或能力，后续写出不再包含它，其他未知持久字段仍拒绝。
 
 Models 的目录失败只改变 Models 自己的状态：不调用 Account abort、不改变登录状态，也不补写 Account error；catalog worker 不拥有 committed state，陈旧 completion 只能销毁。

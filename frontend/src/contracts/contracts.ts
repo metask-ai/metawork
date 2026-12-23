@@ -302,12 +302,19 @@ export type ReasoningEffortResult = {
   accepted: boolean;
   errorCode: "none" | "unavailable" | "persistence_failed";
 };
+/**
+ * Why the account may not use a Metask model yet: its VIP level is too low.
+ * `minLevel` is the level that opens it, null when Metask names none.
+ */
+export type VipLock = { minLevel: number | null };
 export type CatalogModelView = {
   id: string;
   displayName: string;
   metadata: ModelMetadata;
   metadataProvenance: ModelMetadataProvenance;
   reasoningEffort: ReasoningEffortChoice | null;
+  /** Null when the account may use the model. */
+  vipLock: VipLock | null;
 };
 export type ModelsView = {
   availability: ModelsCatalogState;

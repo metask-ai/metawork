@@ -357,7 +357,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 读取 Metask 模型的当前负载或消耗倍率失败：warn，`operation=read_load` 或 `read_ratios`，带 `error`、`origin` 和 HTTP 观察（执行编号、状态码、请求编号）。界面只说没有查到，不带 `reason`。取消和 401（已记 `account.credential_rejected`）不记。
 - 系统凭据库的失败按原因记：锁定（此刻不能请求解锁）、拒绝访问、其他。Account 的 `account.state_changed` 与 `account.attempt_finished` 以错误码 `credential_store_{read,write,delete}_{locked,denied,failed}` 记，锁定与拒绝访问的 `origin` 为 `environment`，其他仍为 `internal`；Models 的 `models.operation_failed` 与 `app.identity_migration` 的 `error` 记 `CredentialStoreLocked` 或 `CredentialStoreAccessDenied`，归为 `environment`。不记服务名、条目名或凭据内容。
 - Account 记 `account.operation_failed`，补两类没有用户尝试记录的失败：
-  - 系统打不开充值页或账户页：error，`operation=open_recharge` 或 `open_account_page`，带系统错误名，Host 不在自己线程上记 `internal`，其余记 `environment`。
+  - 系统打不开充值页、账户页或会员页：error，`operation=open_recharge`、`open_account_page` 或 `open_membership`，带系统错误名，Host 不在自己线程上记 `internal`，其余记 `environment`。
   - 后台刷新余额摘要失败：warn，`operation=refresh_summary`，带界面原因和 HTTP 观察（执行编号、状态码、请求编号）。用户自己点的刷新已有 `account.attempt_finished`；取消和 401（已记 `account.credential_rejected`）不记。
   - VIP 等级没有查到：warn，`operation=load_vip_level`，字段同上，不记等级；用户自己点的刷新也由它记，取消和 401 不记。
   - 头像下载失败：warn，`operation=load_avatar`，字段同上；头像的地址、版本和字节都不记。404（头像已换）、取消和 401 不记。

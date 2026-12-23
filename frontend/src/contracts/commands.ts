@@ -109,6 +109,7 @@ export const commands = {
   accountRefreshSummary: "metawork.account.refreshSummary",
   accountOpenRecharge: "metawork.account.openRecharge",
   accountOpenAccountPage: "metawork.account.openAccountPage",
+  accountOpenMembership: "metawork.account.openMembership",
   modelsRefreshCatalog: "metawork.models.refreshCatalog",
   modelsResetStore: "metawork.models.resetStore",
   modelsReadLoad: "metawork.models.readLoad",

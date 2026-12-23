@@ -157,6 +157,7 @@
             .{ .name = "metawork.account.refreshSummary", .origins = .{"zero://app"} },
             .{ .name = "metawork.account.openRecharge", .origins = .{"zero://app"} },
             .{ .name = "metawork.account.openAccountPage", .origins = .{"zero://app"} },
+            .{ .name = "metawork.account.openMembership", .origins = .{"zero://app"} },
             .{ .name = "metawork.account.logout", .origins = .{"zero://app"} },
             .{ .name = "metawork.models.refreshCatalog", .origins = .{"zero://app"} },
             .{ .name = "metawork.models.resetStore", .origins = .{"zero://app"} },

@@ -114,6 +114,7 @@ pub const account_retry_refresh = "metawork.account.retryRefresh";
 pub const account_refresh_summary = "metawork.account.refreshSummary";
 pub const account_open_recharge = "metawork.account.openRecharge";
 pub const account_open_account_page = "metawork.account.openAccountPage";
+pub const account_open_membership = "metawork.account.openMembership";
 pub const models_refresh_catalog = "metawork.models.refreshCatalog";
 pub const models_reset_store = "metawork.models.resetStore";
 pub const models_read_load = "metawork.models.readLoad";
@@ -276,6 +277,7 @@ pub const product = [_][]const u8{
     account_refresh_summary,
     account_open_recharge,
     account_open_account_page,
+    account_open_membership,
     models_refresh_catalog,
     models_reset_store,
     models_read_load,

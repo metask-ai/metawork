@@ -1267,10 +1267,7 @@ pub const Runtime = struct {
         const credential = (self.readMetaskCredential(&storage) catch return .{ .rejected = .local_resource_exhausted }) orelse
             return .{ .rejected = .authorization_unavailable };
         const selected = switch (kind) {
-            .image => if (catalog.hasImageModel(contract.metask_default_image_model))
-                contract.metask_default_image_model
-            else
-                catalog.firstImageModelId(),
+            .image => catalog.selectImageModel(contract.metask_default_image_model),
             .video => catalog.selectVideoModel(contract.metask_default_video_model),
         };
         var candidate = contract.OwnedMediaCandidate.copy(
@@ -4398,6 +4395,38 @@ const MetaskCatalogFixture = struct {
 const catalog_one = [_]contract.ModelView{.{ .id = "model-1", .display_name = "Model One" }};
 const catalog_two = [_]contract.ModelView{ .{ .id = "model-1", .display_name = "Model One" }, .{ .id = "model-2", .display_name = "Model Two" } };
 const catalog_two_reordered = [_]contract.ModelView{ .{ .id = "model-2", .display_name = "Model Two" }, .{ .id = "model-1", .display_name = "Model One" } };
+
+test "a model the account's level locks keeps its place, still resolves, and opens with the next catalog" {
+    var fixture: MetaskCatalogFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const runtime = &fixture.runtime;
+    const locked = [_]contract.ModelView{ .{ .id = "model-1", .display_name = "Model One", .vip_lock = .{ .min_level = 3 } }, .{ .id = "model-2", .display_name = "Model Two" } };
+    const target: contract.ModelRef = .{ .source_id = contract.metask_source_id, .model_id = "model-1" };
+    _ = runtime.followMetaskPrincipal("principal", 17);
+    var now: u64 = 0;
+    var generation: u64 = 0;
+    for ([_]struct { models: []const contract.ModelView, lock: ?contract.VipLock }{
+        .{ .models = &catalog_two, .lock = null },
+        .{ .models = &locked, .lock = .{ .min_level = 3 } },
+        // The account's level went up: no restart, only the next catalog.
+        .{ .models = &catalog_two, .lock = null },
+    }) |step| {
+        try std.testing.expect(try fixture.complete(fixture.begin(.user, 17, now).outcome.started, step.models, now));
+        now += 1000;
+        const provider = fixture.provider();
+        try std.testing.expect(provider.catalog_generation != generation);
+        generation = provider.catalog_generation;
+        try std.testing.expectEqual(@as(usize, 2), provider.models.len);
+        try std.testing.expectEqualStrings("model-1", provider.models[0].id);
+        try std.testing.expectEqual(step.lock, provider.models[0].vip_lock);
+        try std.testing.expectEqual(@as(?contract.VipLock, null), provider.models[1].vip_lock);
+        // A Task on it is not refused here: the gateway decides.
+        try std.testing.expect(runtime.lookup(target, .current) == .present);
+        var candidate = (try runtime.resolveModel(target, provider.source_generation, provider.catalog_generation)).?;
+        candidate.deinit();
+    }
+}
 
 test "a menu read that learned nothing is recorded once by its own name and changes nothing" {
     var fixture: MetaskCatalogFixture = undefined;

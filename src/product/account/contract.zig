@@ -49,16 +49,20 @@ pub const recharge_page_url = "https://www.metask-ai.com/app/billing";
 /// Where the person changes their picture and profile: the OAuth contract
 /// grants no client the right to.
 pub const account_page_url = "https://www.metask-ai.com/app/account";
+/// Where Metask says what each VIP level brings.
+pub const membership_page_url = "https://www.metask-ai.com/app/subscription";
 
 /// The fixed Metask pages Account asks the system browser to open.
 pub const MetaskPage = enum {
     recharge,
     account,
+    membership,
 
     pub fn url(self: MetaskPage) []const u8 {
         return switch (self) {
             .recharge => recharge_page_url,
             .account => account_page_url,
+            .membership => membership_page_url,
         };
     }
 };
@@ -71,6 +75,10 @@ test "Metask pages use their canonical URLs" {
     try std.testing.expectEqualStrings(
         "https://www.metask-ai.com/app/account",
         MetaskPage.account.url(),
+    );
+    try std.testing.expectEqualStrings(
+        "https://www.metask-ai.com/app/subscription",
+        MetaskPage.membership.url(),
     );
 }
 
@@ -377,6 +385,8 @@ pub const AccountCommand = enum {
     open_recharge,
     /// Opens the Metask account page, where the picture is changed.
     open_account_page,
+    /// Opens the Metask page of the VIP levels.
+    open_membership,
     logout,
 };
 

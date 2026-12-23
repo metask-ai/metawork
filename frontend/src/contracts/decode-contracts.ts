@@ -121,6 +121,7 @@ import {
   type ReasoningEffort,
   type ReasoningEffortChoice,
   type ReasoningEffortResult,
+  type VipLock,
   type NewTaskAdmissionView,
   type ModelMetadata,
   type ModelMetadataProvenance,
@@ -1893,6 +1894,13 @@ function decodeReasoningEffortChoice(
     fail(`${path}.selected`, "expected one of the offered efforts");
   return { efforts, selected };
 }
+function decodeVipLock(value: unknown, path: string): VipLock {
+  const { minLevel } = object(value, path, ["minLevel"]);
+  return {
+    minLevel:
+      minLevel === null ? null : vipLevelValue(minLevel, `${path}.minLevel`, 1),
+  };
+}
 function decodeCatalogModels(value: unknown, path: string): CatalogModelView[] {
   const models = arrayValue(value, path, (value, modelPath) => {
     const model = object(value, modelPath, [
@@ -1901,6 +1909,7 @@ function decodeCatalogModels(value: unknown, path: string): CatalogModelView[] {
       "metadata",
       "metadataProvenance",
       "reasoningEffort",
+      "vipLock",
     ]);
     return {
       id: stringValue(model.id, `${modelPath}.id`),
@@ -1915,6 +1924,11 @@ function decodeCatalogModels(value: unknown, path: string): CatalogModelView[] {
         model.reasoningEffort,
         `${modelPath}.reasoningEffort`,
         decodeReasoningEffortChoice,
+      ),
+      vipLock: nullableObject(
+        model.vipLock,
+        `${modelPath}.vipLock`,
+        decodeVipLock,
       ),
     };
   });

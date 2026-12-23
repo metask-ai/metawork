@@ -182,6 +182,24 @@ test("The Metask account page opens through one fixed empty-payload command", as
   ]);
 });
 
+test("The Metask membership page opens through one fixed empty-payload command", async () => {
+  const calls = [];
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return { accepted: true, errorCode: "none", attemptId: null };
+    }),
+  });
+  assert.deepEqual(await client.account.openMembership(), {
+    accepted: true,
+    errorCode: "none",
+    attemptId: null,
+  });
+  assert.deepEqual(calls, [
+    { command: "metawork.account.openMembership", payload: {} },
+  ]);
+});
+
 test("External links use one typed Host command and decode its closed outcome set", async () => {
   const calls = [];
   const client = new BridgeClient({

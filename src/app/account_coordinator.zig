@@ -116,6 +116,8 @@ pub const Coordinator = struct {
             return self.runtime.openRechargePage();
         if (command == .open_account_page)
             return self.runtime.openAccountPage();
+        if (command == .open_membership)
+            return self.runtime.openMembershipPage();
         const previous = self.runtime.attemptBefore();
         if (command == .refresh_summary) {
             const receipt = self.runtime.beginAttempt(command);

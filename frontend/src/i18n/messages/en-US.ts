@@ -47,6 +47,8 @@ export const enUS = {
   "quick_model.rejected":
     "Couldn't save this model. Check the settings and re-enter your API key.",
   "model_picker.effort.max": "Max",
+  "model_picker.vip_from": "VIP{level} or higher",
+  "model_picker.vip_locked": "Needs a higher level",
   "model_picker.effort_unavailable":
     "This reasoning effort can't be set right now.",
   "model_picker.effort_not_saved":
@@ -224,6 +226,8 @@ export const enUS = {
     "No conversation models are available for this Metask account. Retry or review Models settings.",
   "model_setup.model_unavailable":
     "The selected model is unavailable. Choose another available model or review its configuration.",
+  "model_setup.model_locked":
+    "The selected model needs a higher VIP level. Choose another model.",
   "model_setup.provider_unavailable":
     "Your model service is not ready. Review its configuration and test a model.",
   "model_setup.execution_unavailable":
@@ -692,6 +696,11 @@ export const enUS = {
     "Couldn't open the Metask recharge page. Try again shortly.",
   "account.account_page_open_failed":
     "Couldn't open the Metask account page. Try again shortly.",
+  "account.view_membership": "View membership benefits",
+  "account.membership_browser_hint":
+    "Open the Metask membership page in your browser",
+  "account.membership_open_failed":
+    "Couldn't open the Metask membership page. Try again shortly.",
   "execution.command_rejected":
     "The model settings were not updated. Refresh and try again.",
   "execution.command_failed": "Model configuration result not yet confirmed",
@@ -2624,6 +2633,7 @@ export const enUS = {
   "settings.choose_selection": "Choose",
   "settings.change_selection": "Change",
   "settings.view_selection": "View options",
+  "settings.task_model_locked": "The current model needs a higher VIP level.",
   "settings.task_model_help":
     "Choose the model for messages sent in this task.",
   "settings.task_model_catalog_loading":

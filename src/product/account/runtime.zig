@@ -63,6 +63,7 @@ const AttemptAction = enum {
     refresh_summary,
     open_recharge,
     open_account_page,
+    open_membership,
     logout,
     refresh_token,
     load_identity,
@@ -1112,7 +1113,7 @@ pub const Runtime = struct {
     }
 
     /// What Account names in a failure record that has no attempt of its own.
-    const Operation = enum { open_recharge, open_account_page, refresh_summary, load_vip_level, load_avatar };
+    const Operation = enum { open_recharge, open_account_page, open_membership, refresh_summary, load_vip_level, load_avatar };
 
     fn attemptOutcome(error_code: contract.ErrorCode) contract.AccountAttempt.Outcome {
         return switch (error_code) {
@@ -1506,6 +1507,10 @@ pub const Runtime = struct {
         return result;
     }
 
+    pub fn openMembershipPage(self: *Runtime) contract.AccountCommandResult {
+        return self.openMetaskPage(.membership);
+    }
+
     fn openMetaskPage(self: *Runtime, page: contract.MetaskPage) contract.AccountCommandResult {
         self.assertMainThread();
         if (self.account.view().state != .authenticated)
@@ -1519,6 +1524,7 @@ pub const Runtime = struct {
                 .operation = switch (page) {
                     .recharge => Operation.open_recharge,
                     .account => Operation.open_account_page,
+                    .membership => Operation.open_membership,
                 },
                 .reason = contract.ErrorCode.account_operation_failed,
                 .@"error" = err,
@@ -2672,6 +2678,7 @@ pub const TestSupport = if (builtin.is_test) struct {
         authorization_open_count: usize = 0,
         recharge_open_count: usize = 0,
         account_page_open_count: usize = 0,
+        membership_open_count: usize = 0,
         timer_start_count: usize = 0,
         timer_cancel_count: usize = 0,
         last_timer_id: ?u64 = null,
@@ -2783,6 +2790,8 @@ pub const TestSupport = if (builtin.is_test) struct {
                 self.recharge_open_count += 1;
             } else if (std.mem.eql(u8, url, contract.account_page_url)) {
                 self.account_page_open_count += 1;
+            } else if (std.mem.eql(u8, url, contract.membership_page_url)) {
+                self.membership_open_count += 1;
             } else return error.InvalidUrl;
             if (self.page_open_fails) return error.OpenFailed;
         }
@@ -3281,7 +3290,7 @@ test "incomplete profile identity still issues an authorization lease" {
     try std.testing.expectEqual(lease.authorization_generation, runtime.authorization().use().ready);
 }
 
-test "recharge page opens only for an authenticated Account" {
+test "the recharge and membership pages open only for an authenticated Account" {
     var transport: RuntimeTestTransport = .{};
     var runtime = try initRuntimeForUnitTest(&transport);
     var platform: TestSupport.Platform = .{ .now_unix_seconds = 100 };
@@ -3295,6 +3304,7 @@ test "recharge page opens only for an authenticated Account" {
         contract.ErrorCode.invalid_state,
         runtime.openRechargePage().error_code,
     );
+    try std.testing.expectEqual(contract.ErrorCode.invalid_state, runtime.openMembershipPage().error_code);
 
     var authenticated = try TestSupport.prepareAuthenticated(
         &runtime,
@@ -3329,6 +3339,15 @@ test "recharge page opens only for an authenticated Account" {
         .@"error" = "OpenFailed",
         .origin = "environment",
     });
+
+    // The membership page opens by the same rules.
+    const membership = runtime.openMembershipPage();
+    try std.testing.expectEqual(contract.ErrorCode.account_operation_failed, membership.error_code);
+    try std.testing.expectEqual(@as(usize, 2), records.count);
+    try records.expect(1, .@"account.operation_failed", .@"error", .{ .operation = "open_membership", .reason = "account_operation_failed", .@"error" = "OpenFailed", .origin = "environment" });
+    platform.page_open_fails = false;
+    try std.testing.expect(runtime.openMembershipPage().accepted);
+    try std.testing.expectEqual(@as(usize, 2), platform.membership_open_count);
 }
 
 test "prepared attempt disposition distinguishes all four transition classes" {

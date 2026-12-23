@@ -1758,6 +1758,34 @@ test("the VIP level is a whole number the Host learned, or not known, and only a
   );
 });
 
+test("a catalog model's VIP lock names the level that opens it, or none", () => {
+  for (const vipLock of [
+    null,
+    { minLevel: null },
+    { minLevel: 1 },
+    { minLevel: 5 },
+  ]) {
+    const candidate = clone(fixture);
+    candidate.models.providers[0].models[0].vipLock = vipLock;
+    assert.deepEqual(decodeAppSnapshot(candidate), candidate);
+  }
+  for (const vipLock of [
+    undefined,
+    true,
+    {},
+    { minLevel: 0 },
+    { minLevel: 100 },
+    { minLevel: "3" },
+    { minLevel: 3, locked: true },
+  ]) {
+    const candidate = clone(fixture);
+    const model = candidate.models.providers[0].models[0];
+    if (vipLock === undefined) delete model.vipLock;
+    else model.vipLock = vipLock;
+    assert.throws(() => decodeAppSnapshot(candidate));
+  }
+});
+
 test("Models recovery-required health crosses the strict snapshot decoder", () => {
   const recoveryRequired = clone(fixture);
   recoveryRequired.models.availability = "unavailable";

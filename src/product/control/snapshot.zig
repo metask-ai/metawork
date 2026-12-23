@@ -398,6 +398,8 @@ pub fn writeCatalogModels(writer: *std.Io.Writer, models: []const models_contrac
         try writeModelMetadata(writer, model.metadata);
         writer.print(",\"metadataProvenance\":\"{s}\",\"reasoningEffort\":", .{@tagName(model.metadata_provenance)}) catch return error.SnapshotTooLarge;
         writeReasoningEffort(writer, model.reasoning_effort) catch return error.SnapshotTooLarge;
+        writer.writeAll(",\"vipLock\":") catch return error.SnapshotTooLarge;
+        writeVipLock(writer, model.vip_lock) catch return error.SnapshotTooLarge;
         writer.writeByte('}') catch return error.SnapshotTooLarge;
     }
     writer.writeByte(']') catch return error.SnapshotTooLarge;
@@ -413,6 +415,11 @@ pub fn writeReasoningEffort(writer: *std.Io.Writer, value: ?models_contract.Reas
     try writer.writeAll("],\"selected\":");
     if (view.selected) |effort| try writer.print("\"{s}\"", .{@tagName(effort)}) else try writer.writeAll("null");
     try writer.writeByte('}');
+}
+
+fn writeVipLock(writer: *std.Io.Writer, value: ?models_contract.VipLock) std.Io.Writer.Error!void {
+    const lock = value orelse return writer.writeAll("null");
+    if (lock.min_level) |level| try writer.print("{{\"minLevel\":{d}}}", .{level}) else try writer.writeAll("{\"minLevel\":null}");
 }
 
 pub fn writeCustomProviders(

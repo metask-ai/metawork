@@ -945,8 +945,8 @@ function AppContent() {
     (entry) =>
       entry &&
       !entry.key.startsWith("task:project:") &&
-      // A recharge page a Run's card asked for answers on that card.
-      !entry.key.startsWith("account:recharge:run:") &&
+      // A Metask page a Run's card asked for answers on that card.
+      !entry.key.startsWith("account:page:run:") &&
       entry.audience.scope === "task" &&
       entry.audience.taskId === activeTask?.id,
   );
@@ -959,12 +959,12 @@ function AppContent() {
       .filter(
         (entry) =>
           entry?.tone === "attention" &&
-          entry.key.startsWith("account:recharge:run:") &&
+          entry.key.startsWith("account:page:run:") &&
           entry.audience.scope === "task" &&
           entry.audience.taskId === activeTask?.id,
       )
       .sort((left, right) => (right?.cycle ?? 0) - (left?.cycle ?? 0))[0]
-      ?.key.slice("account:recharge:run:".length) ?? null;
+      ?.key.slice("account:page:run:".length) ?? null;
   // The Composer as the workbench shows it (features/composer), with what
   // other features give it.
   const composerFooter = (
@@ -1014,6 +1014,10 @@ function AppContent() {
             }
           : undefined
       }
+      membership={{
+        disabled: bridgeUnavailable || accountBusy,
+        open: () => account.openMembership(),
+      }}
       skillReadFailure={<SkillReadFailure scope={composerSkills} />}
       reasoningEffort={reasoningEffort}
       conversationFiles={filesInConversation}
