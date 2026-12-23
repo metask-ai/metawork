@@ -626,6 +626,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-agent-present-files", .root_module = test_modules.agent_present_files },
         .{ .name = "metawork-product-attachment", .root_module = test_modules.product_attachment },
         .{ .name = "metawork-product-control", .root_module = test_modules.product_control_runtime },
+        .{ .name = "metawork-product-control-account-projection", .root_module = test_modules.product_control_account_projection },
         .{ .name = "metawork-product-control-executor", .root_module = test_modules.product_control_executor },
         .{ .name = "metawork-product-control-file-preview", .root_module = test_modules.product_control_file_preview },
         .{ .name = "metawork-product-control-file-target", .root_module = test_modules.product_control_file_target },
@@ -712,6 +713,8 @@ pub fn build(b: *std.Build) void {
             b.step("test-product-task-terminal", "Run the Run terminal legality rules").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_execution)
             b.step("test-product-task-execution", "Run Product Task executor and terminal publication tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == test_modules.product_control_account_projection)
+            product_control_step.dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_control_runtime) {
             product_control_step.dependOn(&b.addRunArtifact(tests).step);
             const audit = b.addTest(.{
