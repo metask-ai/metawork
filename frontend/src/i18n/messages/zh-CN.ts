@@ -1722,6 +1722,8 @@ export const zhCN: Record<MessageId, string> = {
   "outputs.updated_short": "已更新",
   "outputs.version": "第 {number} 版",
   "outputs.version.latest": "看最新",
+  "outputs.version.current": "最新",
+  "outputs.versions": "{count} 个版本",
   "outputs.version.too_large": "文件太大，没有保存",
   "outputs.version.cleared": "已清理",
   "outputs.version.not_kept": "当时没有保存",

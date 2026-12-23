@@ -12885,6 +12885,78 @@ button.run-output-file,
 .run-output .file-menu-status {
   padding-inline: 9px;
 }
+/* What tells one version from another is below the name, and all of it. */
+.run-output-copy[data-stacked] {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+}
+.run-output-copy[data-stacked] .run-output-meta {
+  display: block;
+  max-width: none;
+  white-space: normal;
+}
+.run-output-media > .file-type-icon {
+  width: 16px;
+  height: 16px;
+  color: var(--ui-content-muted);
+}
+.output-versions-toggle {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 4px;
+  min-height: 28px;
+  padding-inline: 8px;
+  border-radius: 6px;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+  cursor: pointer;
+}
+.output-versions-toggle:hover:not(:disabled) {
+  color: var(--ui-content-primary);
+  background: var(--ui-surface-panel);
+}
+.output-versions-toggle svg {
+  width: 12px;
+  height: 12px;
+  transition: transform 140ms ease;
+}
+.output-versions-toggle[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+.run-output-card > .file-menu-scope {
+  grid-column: 1 / -1;
+}
+/* A version starts under the file's name. */
+.output-versions {
+  margin: 0;
+  padding: 0 0 6px 28px;
+  list-style: none;
+}
+.output-versions .run-output-row,
+.output-versions .run-output-file {
+  min-height: 36px;
+}
+.output-versions .run-output-file {
+  font-size: var(--text-label);
+}
+.output-versions-state {
+  padding: 6px 10px;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+}
+@media (pointer: coarse) {
+  .output-versions-toggle,
+  .output-versions .run-output-file {
+    min-height: 44px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .output-versions-toggle svg {
+    transition: none;
+  }
+}
 .reply-video {
   position: relative;
   border-radius: 8px;

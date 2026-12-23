@@ -1281,7 +1281,8 @@ test("two generated and two presented images of a reply share one grid, one tile
   assert.ok(mounted.container.querySelector(".reply-image-choice") === null);
 });
 
-test("what a later turn changed shows as this turn left it, read only, with the way to the latest", async () => {
+test("what a later turn changed shows as this turn left it, read only, with the way to the latest", async (t) => {
+  installImageEncoding(t, { decode: async () => {} });
   const { handler } = handlerFixture();
   const versionOf = (outputId) => ({
     ...outputTarget(outputId),
@@ -1357,10 +1358,20 @@ test("what a later turn changed shows as this turn left it, read only, with the 
   const huge = screen.getByRole("button", {
     name: "Preview huge.zip, Version 1, Too large to keep",
   });
-  // The Host's copy takes no file action.
-  fireEvent.contextMenu(report);
+  // The Host's copy can be saved elsewhere, and there is nothing else to do
+  // with it; without one there is nothing at all.
+  fireEvent.contextMenu(huge);
   assert.ok(!screen.queryByRole("menu"));
-  assert.equal(report.hasAttribute("aria-keyshortcuts"), false);
+  assert.equal(huge.hasAttribute("aria-keyshortcuts"), false);
+  fireEvent.contextMenu(report);
+  assert.deepEqual(
+    within(await screen.findByRole("menu"))
+      .getAllByRole("menuitem")
+      .map((item) => item.textContent),
+    ["Save as…"],
+  );
+  await user.keyboard("{Escape}");
+  await waitFor(() => assert.ok(!screen.queryByRole("menu")));
   await user.click(report);
   await user.click(huge);
   await user.click(
@@ -1388,11 +1399,18 @@ test("what a later turn changed shows as this turn left it, read only, with the 
   await user.click(photo);
   const dialog = await screen.findByRole("dialog");
   await within(dialog).findByText("Version 4");
+  const save = () => within(dialog).queryByRole("button", { name: "Save as…" });
+  await act(async () =>
+    fireEvent.load(dialog.querySelector(".media-lightbox-stage img")),
+  );
+  assert.ok(save());
+  assert.ok(!within(dialog).queryByRole("button", { name: "Open folder" }));
   // The viewer steps to the picture that has no copy and says why.
   const choices = within(dialog).getAllByRole("button", { name: /\.png/ });
   await user.click(choices[1]);
   await within(dialog).findByText("Version 3");
   assert.ok(within(dialog).getByText("Not kept at the time"));
+  assert.ok(!save());
   await user.click(choices[0]);
   await within(dialog).findByText("Version 4");
   await user.click(within(dialog).getByRole("button", { name: "View latest" }));

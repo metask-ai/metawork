@@ -19,6 +19,7 @@ import {
 } from "../../../services/react/host.tsx";
 import type { FileRequests } from "../../../services/requests/files.ts";
 import type { MediaRequests } from "../../../services/requests/media.ts";
+import type { OutputRequests } from "../../../services/requests/outputs.ts";
 import type { TaskRequests } from "../../../services/requests/tasks.ts";
 import { useI18n, type MessageId } from "../../../i18n/context.ts";
 import {
@@ -35,11 +36,13 @@ import {
   narrowHistoryGoals,
   type HistoryGoal,
 } from "../history.ts";
+import type { OutputVersionsLoader } from "../reply-files.ts";
 import { createTaskReadingMemory } from "../TaskContent.tsx";
 
 /**
  * The Host requests the Run sends: its commands in `metawork.tasks`,
  * the previews and descriptions of its files in `metawork.files`, the
+ * versions of its outputs in `metawork.outputs`, the
  * thumbnails of the images a message was sent with in `metawork.media`, and
  * the receipt read of a resend whose answer was lost.
  */
@@ -58,6 +61,7 @@ type TaskRunHost = {
   >;
   files: Pick<FileRequests, "preview" | "describe">;
   media: Pick<MediaRequests, "thumbnail">;
+  outputs: Pick<OutputRequests, "versions">;
 } & Pick<BridgeClient, "fetchSnapshot">;
 
 function errorText(error: unknown) {
@@ -207,6 +211,11 @@ export function useTaskRun(input: TaskRunInput) {
   const describeFile = useCallback(
     (target: FileTarget, options?: FilePreviewLoadOptions) =>
       client.files.describe(target, options),
+    [client],
+  );
+  const loadOutputVersions = useCallback<OutputVersionsLoader>(
+    (taskId, runId, outputId) =>
+      client.outputs.versions(taskId, runId, outputId),
     [client],
   );
 
@@ -690,6 +699,7 @@ export function useTaskRun(input: TaskRunInput) {
     loadFilePreview,
     loadFileThumbnail,
     describeFile,
+    loadOutputVersions,
     compact: compactTask,
     retryInput: (taskId: string, operationId: string) =>
       void actOnFailedInput(taskId, operationId, false),
