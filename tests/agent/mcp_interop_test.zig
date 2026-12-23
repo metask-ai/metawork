@@ -1883,7 +1883,9 @@ fn expectProductionCatalogBudget(hanging_loaded: bool) !void {
     defer budget.release();
     var preparation = try prepareHttpFixture(source_a.endpoint, "2026-07-28");
     defer preparation.deinit();
-    preparation.registry.?.value.servers[0].timeout_ms = 350;
+    // Only the server whose gate stays shut needs a short timeout. A keeps
+    // its initial configuration when B is added to the membership.
+    if (hanging_loaded) preparation.registry.?.value.servers[0].timeout_ms = 350;
     var initial = try mcp_platform.buildRuntime(std.testing.io, a, &preparation, .{ .http_engine = &http_engine, .catalog_budget = budget });
     defer initial.deinit();
     try budget.begin(0, false);
@@ -1905,7 +1907,7 @@ fn expectProductionCatalogBudget(hanging_loaded: bool) !void {
     if (hanging_loaded) try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.release", .data = "release" });
     try appendHttpCandidate(&preparation, source_b.endpoint);
     preparation.registry.?.value.generation = 2;
-    preparation.registry.?.value.servers[1].timeout_ms = 350;
+    if (!hanging_loaded) preparation.registry.?.value.servers[1].timeout_ms = 350;
     preparation.server_states[0] = .disabled;
     var candidate = try mcp_platform.buildRuntime(std.testing.io, a, &preparation, .{ .http_engine = &http_engine, .catalog_budget = budget });
     defer candidate.deinit();
