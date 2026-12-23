@@ -19626,6 +19626,27 @@ const DeliveredFile = struct {
     fn release(_: *anyopaque) void {}
 };
 
+/// A Save dialog nobody has answered yet: what it was asked with.
+const AskedSave = struct {
+    name: [32]u8 = undefined,
+    name_len: usize = 0,
+
+    fn port(self: *AskedSave) product_control.FileSavePort {
+        return .{ .context = self, .validate_path_fn = validate, .begin_fn = begin, .cancel_fn = cancel };
+    }
+
+    fn validate(_: []const u8) error{InvalidOutputPath}!void {}
+
+    fn begin(context: *anyopaque, id: u64, _: u64, name: []const u8, _: *const product_control.FileSavePort.Completion) !u64 {
+        const self: *AskedSave = @ptrCast(@alignCast(context));
+        @memcpy(self.name[0..name.len], name);
+        self.name_len = name.len;
+        return id;
+    }
+
+    fn cancel(_: *anyopaque, _: u64) void {}
+};
+
 /// What a preview gave, read to its end.
 const PreviewedText = struct {
     state: ?product_control.FilePreviewState = null,
@@ -19744,12 +19765,40 @@ test "what a Run leaves in a delivered file is kept as its version, cleared for 
     shown = .{};
     try std.testing.expectEqualStrings("two", try shown.read(&control, .{ .output_version = .{ .task_id = task_id, .run_id = second.id, .id = id } }));
 
+    // An earlier version can be saved elsewhere: its copy, checked against
+    // what it was kept for, under a name that is not the file's own.
+    const saved: product_control.FileTarget = .{ .output_version = .{ .task_id = task_id, .run_id = second.id, .id = id } };
+    var asked: AskedSave = .{};
+    control.setFileSave(asked.port());
+    try std.testing.expect(control.beginFileAction(1, saved, .save) == .choosing);
+    const unused: product_control.FileSavePort.Completion = undefined;
+    _ = try control.requestFileSave(1, 1, &unused);
+    try std.testing.expectEqualStrings("report-v2.docx", asked.name[0..asked.name_len]);
+    const source = try control.borrowFileSaveSource(1);
+    try std.testing.expectEqualStrings(directory, source.workspace_root);
+    try std.testing.expectEqual(DeliveredFile.contentOf("two"), source.expected.?);
+    try std.testing.expectEqual(.cancelled, control.completeFileSave(1, .cancelled).immediate);
+
     store.max_task_bytes = "three".len;
     file.next = "three";
     const third = try runInstructionTurn(&control, task_id, "third");
     try std.testing.expect(third.execution == null);
     try std.testing.expectEqual(product_control.FileVersion{ .number = 2, .copy = .cleared }, version(&control, task_id, second.id).?);
     try std.testing.expectEqual(product_control.FileVersion{ .number = 4, .copy = .kept }, version(&control, task_id, third.id).?);
+
+    const listed_target: product_control.FileTarget.Output = .{ .task_id = task_id, .run_id = first.id, .id = id };
+    {
+        const versions = try control.outputVersions(std.testing.allocator, listed_target);
+        defer std.testing.allocator.free(versions);
+        try std.testing.expectEqualSlices(product_control.OutputVersion, &.{
+            .{ .run_id = first.id, .size_bytes = 3, .version = .{ .number = 1, .copy = .not_kept } },
+            .{ .run_id = second.id, .size_bytes = 3, .version = .{ .number = 2, .copy = .cleared } },
+            .{ .run_id = stopped_id, .size_bytes = 4, .version = .{ .number = 3, .copy = .cleared } },
+            .{ .run_id = third.id, .size_bytes = 5, .version = .{ .number = 4, .copy = .kept } },
+        }, versions);
+    }
+    // Cleared since it was listed: said so, and no dialog opens.
+    try std.testing.expectEqual(.missing, control.beginFileAction(2, saved, .save).immediate);
 
     // Deleted while a Run is at work: that Run's copies are made before the
     // Task's directory goes, so none is left behind.
@@ -19768,6 +19817,7 @@ test "what a Run leaves in a delivered file is kept as its version, cleared for 
         control.syncLifecycle();
     }
     try std.testing.expect(control.task_runtime.taskWorkspaceId(task_id) != null);
+    try std.testing.expectEqual(@as(usize, 0), (try control.outputVersions(std.testing.allocator, listed_target)).len);
     try std.testing.expectEqual(task_id, try store.highestTaskNumber());
     gate.set(std.testing.io);
     var released = beginControlWait(&control);

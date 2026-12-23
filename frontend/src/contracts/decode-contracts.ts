@@ -1,6 +1,7 @@
 import type {
   ConversationOutputView,
   FileVersion,
+  OutputVersionView,
   ProjectPinResult,
   SearchCursor,
   TaskPinnedResult,
@@ -2184,7 +2185,7 @@ export function decodeFileDescription(
     versioned ? ["state", "file", "version"] : ["state", "file"],
   );
   const version = versioned
-    ? { version: decodeFileVersion(item.version) }
+    ? { version: decodeFileVersion(item.version, "$.version") }
     : undefined;
   const state = enumValue(item.state, "$.state", [
     "ready",
@@ -2232,17 +2233,36 @@ export function decodeFileDescription(
     },
   };
 }
-function decodeFileVersion(value: unknown): FileVersion {
-  const item = object(value, "$.version", ["number", "unavailable"]);
+function decodeFileVersion(value: unknown, path: string): FileVersion {
+  const item = object(value, path, ["number", "unavailable"]);
   if (!Number.isSafeInteger(item.number) || Number(item.number) < 1)
-    fail("$.version.number", "expected a version number");
+    fail(`${path}.number`, "expected a version number");
   return {
     number: Number(item.number),
     unavailable:
       item.unavailable === null
         ? null
-        : enumValue(item.unavailable, "$.version.unavailable", versionGaps),
+        : enumValue(item.unavailable, `${path}.unavailable`, versionGaps),
   };
+}
+/// Every version of an output, the first one first; none when the output is
+/// gone or out of reach.
+export function decodeOutputVersions(value: unknown): OutputVersionView[] {
+  const item = object(value, "$", ["versions"]);
+  const versions = arrayValue(item.versions, "$.versions", (raw, path) => {
+    const entry = object(raw, path, ["runId", "sizeBytes", "version"]);
+    return {
+      runId: positiveWireId(entry.runId, `${path}.runId`),
+      sizeBytes:
+        entry.sizeBytes === null
+          ? null
+          : u64WireInteger(entry.sizeBytes, `${path}.sizeBytes`),
+      version: decodeFileVersion(entry.version, `${path}.version`),
+    };
+  });
+  if (versions.some(({ version }, index) => version.number !== index + 1))
+    fail("$.versions", "versions are numbered in order");
+  return versions;
 }
 /// One side of an image the Host derives from: past this it is a file.
 function sourceSide(value: unknown, path: string): number {
@@ -3988,12 +4008,25 @@ function decodeConversationOutputs(
   const ids = new Set<string>();
   const paths = new Set<string>();
   return arrayValue(value, path, (raw, itemPath): ConversationOutputView => {
+    const versioned = Object.hasOwn(record(raw, itemPath), "versionCount");
     const item = object(raw, itemPath, [
       ...presentOutputFields(raw, itemPath),
       "runId",
+      ...(versioned ? ["versionCount"] : []),
     ]);
     const runId = positiveWireId(item.runId, `${itemPath}.runId`);
-    const output = { ...decodeOutputFields(item, itemPath), runId };
+    const output = {
+      ...decodeOutputFields(item, itemPath),
+      runId,
+      ...(versioned ? { versionCount: Number(item.versionCount) } : {}),
+    };
+    if (
+      versioned &&
+      (!Number.isSafeInteger(item.versionCount) ||
+        Number(item.versionCount) < 2 ||
+        output.redacted)
+    )
+      fail(itemPath, "invalid output version count");
     if (
       !runIds.has(runId) ||
       ids.has(output.id) ||

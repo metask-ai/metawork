@@ -88,6 +88,7 @@ pub const snapshot_chunk = "metawork.app.snapshot.chunk";
 pub const file_action = "metawork.files.action";
 pub const cancel_file_action = "metawork.files.cancelAction";
 pub const register_output = "metawork.outputs.register";
+pub const output_versions = "metawork.outputs.versions";
 pub const read_run_process = "metawork.tasks.process";
 pub const preview_file = "metawork.files.preview";
 pub const describe_file = "metawork.files.describe";
@@ -116,6 +117,8 @@ pub const account_refresh_summary = "metawork.account.refreshSummary";
 pub const account_open_recharge = "metawork.account.openRecharge";
 pub const account_open_account_page = "metawork.account.openAccountPage";
 pub const models_refresh_catalog = "metawork.models.refreshCatalog";
+pub const models_read_load = "metawork.models.readLoad";
+pub const models_read_ratios = "metawork.models.readRatios";
 pub const models_set_reasoning_effort = "metawork.models.setReasoningEffort";
 pub const custom_provider_create = "metawork.models.customProviders.create";
 pub const builtin_provider_create = "metawork.models.builtinProviders.create";
@@ -248,6 +251,7 @@ pub const product = [_][]const u8{
     file_action,
     cancel_file_action,
     register_output,
+    output_versions,
     read_run_process,
     preview_file,
     describe_file,
@@ -276,6 +280,8 @@ pub const product = [_][]const u8{
     account_open_recharge,
     account_open_account_page,
     models_refresh_catalog,
+    models_read_load,
+    models_read_ratios,
     models_set_reasoning_effort,
     custom_provider_create,
     builtin_provider_create,

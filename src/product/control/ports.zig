@@ -77,6 +77,7 @@ pub const ModelsManagement = struct {
     join_metask_catalog_request_fn: *const fn (*anyopaque) bool,
     complete_metask_catalog_request_fn: *const fn (*anyopaque, u64, *models_ports.OwnedCatalogCompletion, u64) bool,
     fail_metask_catalog_request_fn: *const fn (*anyopaque, u64, models_contract.CatalogFailure, u64) bool,
+    record_menu_read_failure_fn: *const fn (*anyopaque, models_contract.MenuFact, models_contract.CatalogFailure) void,
     pub fn prepareMediaCandidate(self: ModelsManagement, kind: models_contract.MediaKind) models_contract.MediaPreparation {
         return self.prepare_media_candidate_fn(self.context, kind);
     }
@@ -137,6 +138,9 @@ pub const ModelsManagement = struct {
     }
     pub fn failMetaskCatalogRequest(self: ModelsManagement, id: u64, failure: models_contract.CatalogFailure, now_ms: u64) bool {
         return self.fail_metask_catalog_request_fn(self.context, id, failure, now_ms);
+    }
+    pub fn recordMenuReadFailure(self: ModelsManagement, fact: models_contract.MenuFact, failure: models_contract.CatalogFailure) void {
+        self.record_menu_read_failure_fn(self.context, fact, failure);
     }
 };
 
@@ -497,6 +501,9 @@ pub const FileSaveInput = struct {
     io: std.Io,
     workspace_root: []const u8,
     relative_path: []const u8,
+    /// What the source must hold to be saved: a kept copy that holds anything
+    /// else is damaged. Null for a file that is saved as it is.
+    expected: ?product_task.output_store.Content = null,
 };
 pub const FileSave = struct {
     pub const Result = union(enum) { selected: OwnedFileSave, cancelled, failed: anyerror };

@@ -269,6 +269,7 @@ pub const task_port = [_]PortMethod{
     .{ .name = "nextRetryAttachment", .category = .query },
     .{ .name = "outputFileReference", .category = .query },
     .{ .name = "outputVersion", .category = .query },
+    .{ .name = "outputVersions", .category = .query },
     .{ .name = "outputRegistrationReference", .category = .query },
     .{ .name = "ownsFileChangeArtifact", .category = .query },
     .{ .name = "permissionReviewCurrent", .category = .query },

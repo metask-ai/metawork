@@ -579,6 +579,11 @@ test("the conversation lists each output once per path, whatever made it", () =>
   const decoded = decodeAppSnapshot(list(generated, delivered)).taskPage.task;
   assert.deepEqual(decoded.conversationOutputs[0], generated);
   assert.deepEqual(decoded.conversationOutputs[1], delivered);
+  const versioned = { ...delivered, versionCount: 2 };
+  assert.deepEqual(
+    decodeAppSnapshot(list(versioned)).taskPage.task.conversationOutputs,
+    [versioned],
+  );
   // Media generated before every output was read: no bytes to check.
   const video = {
     ...generated,
@@ -604,6 +609,9 @@ test("the conversation lists each output once per path, whatever made it", () =>
     [{ ...generated, fileReferenceId: "file-3-1-4-1" }],
     [{ ...generated, kind: "file", sizeBytes: null, contentVersion: null }],
     [{ ...generated, contentVersion: null }],
+    [{ ...generated, versionCount: 1 }],
+    [{ ...generated, versionCount: "2" }],
+    [{ ...hidden, versionCount: 2 }],
     [{ ...hidden, contentVersion: generated.contentVersion }],
     [{ ...generated, runId: "999" }],
     [{ ...generated, displayPath: "../sky.png" }],

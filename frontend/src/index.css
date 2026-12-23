@@ -12886,6 +12886,78 @@ button.run-output-file,
 .run-output .file-menu-status {
   padding-inline: 9px;
 }
+/* What tells one version from another is below the name, and all of it. */
+.run-output-copy[data-stacked] {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+}
+.run-output-copy[data-stacked] .run-output-meta {
+  display: block;
+  max-width: none;
+  white-space: normal;
+}
+.run-output-media > .file-type-icon {
+  width: 16px;
+  height: 16px;
+  color: var(--ui-content-muted);
+}
+.output-versions-toggle {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 4px;
+  min-height: 28px;
+  padding-inline: 8px;
+  border-radius: 6px;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+  cursor: pointer;
+}
+.output-versions-toggle:hover:not(:disabled) {
+  color: var(--ui-content-primary);
+  background: var(--ui-surface-panel);
+}
+.output-versions-toggle svg {
+  width: 12px;
+  height: 12px;
+  transition: transform 140ms ease;
+}
+.output-versions-toggle[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+.run-output-card > .file-menu-scope {
+  grid-column: 1 / -1;
+}
+/* A version starts under the file's name. */
+.output-versions {
+  margin: 0;
+  padding: 0 0 6px 28px;
+  list-style: none;
+}
+.output-versions .run-output-row,
+.output-versions .run-output-file {
+  min-height: 36px;
+}
+.output-versions .run-output-file {
+  font-size: var(--text-label);
+}
+.output-versions-state {
+  padding: 6px 10px;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+}
+@media (pointer: coarse) {
+  .output-versions-toggle,
+  .output-versions .run-output-file {
+    min-height: 44px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .output-versions-toggle svg {
+    transition: none;
+  }
+}
 .reply-video {
   position: relative;
   border-radius: 8px;
@@ -13894,18 +13966,27 @@ button.run-output-file,
   font-size: var(--text-micro);
   font-weight: 400;
 }
-.model-picker-load[data-load="normal"] {
+.model-picker-load[data-load="busy"],
+.model-picker-load[data-load="recovering"] {
   color: color-mix(in srgb, var(--ui-content-warning) 68%, #eab308);
 }
-.model-picker-load[data-load="busy"] {
+.model-picker-load[data-load="congested"] {
   color: color-mix(in srgb, var(--ui-content-warning) 60%, #f97316);
 }
-.model-picker-load[data-load="queued"] {
+.model-picker-load[data-load="unavailable"] {
   color: var(--ui-content-error);
 }
+.model-picker-load[data-load="unknown"],
+.model-picker-load[data-load="failed"] {
+  color: var(--ui-content-muted);
+}
 .model-picker-multiplier {
-  min-width: 44px;
-  text-align: right;
+  /* A long number reaches left into the gap; it never moves the load. */
+  display: flex;
+  justify-content: flex-end;
+  flex: 0 0 44px;
+  min-width: 0;
+  white-space: nowrap;
   font-size: var(--text-label);
   font-variant-numeric: tabular-nums;
   color: var(--ui-content-muted);
@@ -13922,6 +14003,11 @@ button.run-output-file,
   color: var(--ui-content-primary);
   font-size: var(--text-lead);
   font-weight: 500;
+}
+.model-picker-fact-note {
+  color: var(--ui-content-muted);
+  font-size: var(--text-micro);
+  font-weight: 400;
 }
 .model-picker-fact .model-picker-score {
   color: var(--ui-action-primary);

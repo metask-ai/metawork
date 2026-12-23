@@ -1,26 +1,52 @@
+import type { ModelLoadLevel } from "../../contracts/model-menu.ts";
 import { useI18n } from "../../i18n/context.ts";
 
-type Load = "idle" | "normal" | "busy" | "queued";
+/**
+ * A model's load level, or why there is none: its answer has not come, the
+ * answer says nothing of this model, or no answer could be had.
+ */
+export type ModelLoadState = ModelLoadLevel | "pending" | "unknown" | "failed";
 
-/** Optional display data only. The catalog currently supplies no such metrics. */
+/**
+ * A model's usage multiplier, or why there is none: its answer has not come,
+ * the answer gives this model none, or no answer could be had.
+ */
+export type ModelMultiplier = number | "pending" | "none" | "failed";
+
+/** Optional display data only. The catalog itself supplies none of it. */
 export type ModelPresentation = {
   recommendation?: string;
   description?: string;
-  load?: Load;
+  load?: ModelLoadState;
   aaScore?: number;
-  multiplier?: number;
+  multiplier?: ModelMultiplier;
 };
 
-const levels = { idle: 1, normal: 2, busy: 3 } as const;
+const bars = { normal: 1, busy: 2, congested: 3, recovering: 2 } as const;
 
+/** The details always name the load; the list shows only what is not normal. */
 export function ModelLoad({
   load,
   compact = false,
 }: {
-  load: Load;
+  load: ModelLoadState;
   compact?: boolean;
 }) {
   const { t } = useI18n();
+  if (load === "pending" || load === "unknown" || load === "failed")
+    return compact ? null : (
+      <span className="model-picker-load" data-load={load}>
+        {/* The line keeps its height while the answer is on its way. */}
+        {load === "pending"
+          ? "\u00a0"
+          : t(
+              load === "failed"
+                ? "model_picker.check_failed"
+                : "model_picker.unknown",
+            )}
+      </span>
+    );
+  if (compact && load === "normal") return null;
   const label = t(`model_picker.load.${load}`);
   return (
     <span
@@ -31,7 +57,7 @@ export function ModelLoad({
       aria-label={compact ? label : undefined}
     >
       <svg width="8" height="14" viewBox="0 0 8 14" aria-hidden="true">
-        {load === "queued" ? (
+        {load === "unavailable" ? (
           <>
             <path
               d="M4 2v6.5"
@@ -51,7 +77,7 @@ export function ModelLoad({
               height="3"
               rx="0.6"
               fill={
-                levels[load] >= threshold ? "currentColor" : "var(--ui-border)"
+                bars[load] >= threshold ? "currentColor" : "var(--ui-border)"
               }
             />
           ))
@@ -77,10 +103,21 @@ export function ModelMetrics({
           <dd className="model-picker-score">{aaScore}</dd>
         </dl>
       )}
-      {multiplier != null && (
+      {multiplier !== undefined && multiplier !== "none" && (
         <dl className="model-picker-detail-section model-picker-fact">
           <dt>{t("model_picker.multiplier")}</dt>
-          <dd>{multiplier}×</dd>
+          <dd>
+            {/* The line keeps its height while the answer is on its way. */}
+            {multiplier === "pending" ? (
+              "\u00a0"
+            ) : multiplier === "failed" ? (
+              <span className="model-picker-fact-note">
+                {t("model_picker.check_failed")}
+              </span>
+            ) : (
+              `${multiplier}×`
+            )}
+          </dd>
         </dl>
       )}
     </>

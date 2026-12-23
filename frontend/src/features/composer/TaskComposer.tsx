@@ -21,6 +21,7 @@ import type { ConversationFile } from "./conversation-files.ts";
 import type { ComposerAttachment } from "./slash.ts";
 import type { Composer } from "./hooks/composer.ts";
 import type { ComposerDrafts } from "./hooks/drafts.ts";
+import { useModelMenu } from "./hooks/model-menu.ts";
 import type { ModelMenuActions } from "./ModelSelector.tsx";
 import { automaticWorkspaceOptionId } from "./WorkspaceContextSelector.tsx";
 import { MessageQueue } from "./MessageQueue.tsx";
@@ -180,6 +181,7 @@ export function TaskComposer({
     submission,
     handoff: handoffState,
   } = state;
+  const modelMenu = useModelMenu(modelOptions, snapshot.account.accountId);
   const handoff = handoffState.current;
   const originalMessage = handoffState.originalMessage;
   const currentStopFeedback = submission.stopFeedback;
@@ -452,7 +454,8 @@ export function TaskComposer({
               : selectedModelLabel
             : taskModelLabel || null
         }
-        modelOptions={modelOptions}
+        modelOptions={modelMenu.options}
+        onModelMenuShownChange={modelMenu.onMenuShownChange}
         selectedModelId={selectedModelId}
         modelEditable={
           newTaskDraftActive

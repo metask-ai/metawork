@@ -1073,6 +1073,52 @@ test("the retired Models setters have no client API", () => {
   assert.equal(client.configureMetaskSelection, undefined);
 });
 
+test("a model menu read names its connection and accepts only its own answer", async () => {
+  const calls = [];
+  const models = [{ modelId: "glm-5.3", level: "busy" }];
+  let requestId = "1";
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return { requestId, state: "ready", models };
+    }),
+  });
+  assert.deepEqual(await client.models.readLoad("4"), {
+    requestId: "1",
+    state: "ready",
+    models,
+  });
+  await assert.rejects(client.models.readLoad("4"));
+  requestId = "3";
+  assert.equal((await client.models.readLoad("5")).state, "ready");
+  requestId = "4";
+  models.splice(0, 1, { modelId: "glm-5.3", ratio: 0.059 });
+  assert.deepEqual((await client.models.readRatios("5")).models, models);
+  await assert.rejects(client.models.readRatios("5"));
+  assert.deepEqual(calls, [
+    {
+      command: "metawork.models.readLoad",
+      payload: { generation: "4", requestId: "1" },
+    },
+    {
+      command: "metawork.models.readLoad",
+      payload: { generation: "4", requestId: "2" },
+    },
+    {
+      command: "metawork.models.readLoad",
+      payload: { generation: "5", requestId: "3" },
+    },
+    {
+      command: "metawork.models.readRatios",
+      payload: { generation: "5", requestId: "4" },
+    },
+    {
+      command: "metawork.models.readRatios",
+      payload: { generation: "5", requestId: "5" },
+    },
+  ]);
+});
+
 test("a model's reasoning effort is set through Models and its two refusals stay distinct", async () => {
   const calls = [];
   const results = [

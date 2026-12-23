@@ -463,12 +463,13 @@ pub fn inspect(io: std.Io, request: Request, cancelled: *const std.atomic.Value(
     return read(io, request, cancelled, .none);
 }
 
-/// Copies the file as it is now, from one stable read. Destination is a
-/// caller-owned empty temporary file, never the published Save As name. The
-/// caller discards it on every failure and publishes it only after authority is
-/// revalidated. What was delivered earlier does not decide what is saved.
-pub fn copyCurrent(io: std.Io, request: Request, cancelled: *const std.atomic.Value(bool), destination: std.Io.File) !void {
-    _ = try read(io, request, cancelled, .{ .checked = destination });
+/// Copies the file as it is now, from one stable read, and says what it was.
+/// Destination is a caller-owned empty temporary file, never the published Save
+/// As name. The caller discards it on every failure and publishes it only after
+/// authority is revalidated. What was delivered earlier does not decide what is
+/// saved.
+pub fn copyCurrent(io: std.Io, request: Request, cancelled: *const std.atomic.Value(bool), destination: std.Io.File) !Inspection {
+    return read(io, request, cancelled, .{ .checked = destination });
 }
 
 /// Writes what one stable read of the file holds into `destination`, a new
@@ -497,6 +498,9 @@ pub const Save = struct {
     root: []const u8,
     relative: []const u8,
     destination: []const u8,
+    /// The only content to save, for a source that is a record of one: a kept
+    /// copy. Null saves the source as it is.
+    expected_sha256: ?[32]u8 = null,
     pending: ?Pending = null,
 
     const Pending = struct {
@@ -577,7 +581,8 @@ pub const Save = struct {
             self.pending.?.atomic_file.file.close(self.io);
             self.pending.?.atomic_file.file = readable;
         }
-        try copyCurrent(self.io, .{ .workspace_root = self.root, .relative_path = self.relative, .main_thread_id = self.main_thread_id }, cancelled, self.pending.?.atomic_file.file);
+        const copied = try copyCurrent(self.io, .{ .workspace_root = self.root, .relative_path = self.relative, .main_thread_id = self.main_thread_id }, cancelled, self.pending.?.atomic_file.file);
+        if (self.expected_sha256) |sha256| if (!std.mem.eql(u8, &copied.sha256, &sha256)) return error.KeptCopyDamaged;
         self.pending.?.copied_identity = try self.pending.?.atomic_file.file.stat(self.io);
     }
 
@@ -1377,6 +1382,32 @@ test "Save As cancellation, discard and a missing source preserve existing bytes
     try std.testing.expectError(error.FileNotFound, stage.execute());
     try expectSaveContents(tmp.dir, "target.txt", "original target");
     try expectSaveFiles(tmp.dir, 1);
+}
+
+test "Save As of a kept copy saves the content it was kept for, and nothing else" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "copy", .data = "damaged since" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "target.txt", .data = "original target" });
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const selected = try std.fs.path.join(std.testing.allocator, &.{ root, "target.txt" });
+    defer std.testing.allocator.free(selected);
+    var save = try Save.init(std.testing.allocator, std.testing.io, .{ .workspace_root = root, .relative_path = "copy", .main_thread_id = std.Thread.getCurrentId() }, selected);
+    defer save.deinit();
+    var sha256: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("first version", &sha256, .{});
+    save.expected_sha256 = sha256;
+    var stage: TestSave = .{ .save = &save, .operation = .stage };
+    try std.testing.expectError(error.KeptCopyDamaged, stage.execute());
+    try expectSaveContents(tmp.dir, "target.txt", "original target");
+    try expectSaveFiles(tmp.dir, 2);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "copy", .data = "first version" });
+    try stage.execute();
+    var publish: TestSave = .{ .save = &save, .operation = .publish };
+    try publish.execute();
+    try expectSaveContents(tmp.dir, "target.txt", "first version");
+    try expectSaveFiles(tmp.dir, 2);
 }
 
 test "Save As refuses a target modified after selection or newly occupied before publication" {

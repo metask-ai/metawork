@@ -96,6 +96,7 @@ export function ModelSelector({
   pending,
   contextTitle,
   onSelect,
+  onMenuShownChange,
   modelMenuActions,
   reasoningEffortPending = false,
   onSelectReasoningEffort,
@@ -109,6 +110,8 @@ export function ModelSelector({
   pending: boolean;
   contextTitle?: string;
   onSelect: (id: string) => void;
+  /** The menu opens (true), or has left the screen after closing (false). */
+  onMenuShownChange?: (shown: boolean) => void;
   modelMenuActions?: ModelMenuActions;
   reasoningEffortPending?: boolean;
   onSelectReasoningEffort?: (effort: ReasoningEffort) => void;
@@ -120,7 +123,7 @@ export function ModelSelector({
   const sideDetails = placement !== "inline";
   const hasLoad = options.some((model) => model.presentation?.load != null);
   const hasMultiplier = options.some(
-    (model) => model.presentation?.multiplier != null,
+    (model) => model.presentation?.multiplier !== undefined,
   );
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [detailsActive, setDetailsActive] = useState(false);
@@ -168,7 +171,11 @@ export function ModelSelector({
         if (open) {
           setPreviewId(selectedId);
           setDetailsActive(false);
+          onMenuShownChange?.(true);
         }
+      }}
+      onOpenChangeComplete={(open) => {
+        if (!open) onMenuShownChange?.(false);
       }}
       onValueChange={(id) => {
         if (id !== null) onSelect(id);
@@ -219,7 +226,7 @@ export function ModelSelector({
             className="composer-model-menu model-picker-popup"
             style={pickerStyle}
             data-detail-placement={placement}
-            data-metrics={hasLoad || hasMultiplier || undefined}
+            data-metrics={hasMultiplier || undefined}
             data-details-active={showDetails || undefined}
             onKeyDownCapture={(event) => {
               if (
@@ -297,13 +304,13 @@ export function ModelSelector({
                           <span
                             className="model-picker-multiplier"
                             title={
-                              model.presentation?.multiplier != null
+                              typeof model.presentation?.multiplier === "number"
                                 ? t("model_picker.multiplier")
                                 : undefined
                             }
                           >
-                            {model.presentation?.multiplier != null &&
-                              `${model.presentation.multiplier}×`}
+                            {typeof model.presentation?.multiplier ===
+                              "number" && `${model.presentation.multiplier}×`}
                           </span>
                         )}
                       </Select.Item>

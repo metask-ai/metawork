@@ -401,6 +401,12 @@ pub const InboxPeopleRead = struct {
     requestId: []const u8,
 };
 
+/// Either read of the model menu.
+pub const ModelsMenuRead = struct {
+    generation: []const u8,
+    requestId: []const u8,
+};
+
 pub const InboxFileOpen = struct {
     generation: []const u8,
     binding: []const u8,
@@ -899,6 +905,7 @@ pub const RunProcessRequest = struct {
     /// Optional end of the requested range, after `afterOrder`.
     throughOrder: ?[]const u8 = null,
 };
+pub const OutputVersionsRequest = struct { taskId: []const u8, runId: []const u8, outputId: []const u8 };
 pub const FilePreviewRequest = struct { generation: []const u8, previewId: []const u8, target: FileTarget };
 pub const FileChangeDiffRequest = struct {
     taskId: []const u8,

@@ -618,6 +618,8 @@ const App = struct {
         (self.dispatcher orelse @panic("Bridge Dispatcher is not composed")).setModelsHost(.{
             .context = models_management,
             .refresh_catalog_fn = refreshModelsCatalog,
+            .read_load_fn = readModelLoad,
+            .read_ratios_fn = readModelRatios,
         });
         self.dispatcher.?.setSettingsHost(.{
             .context = self,
@@ -2194,6 +2196,16 @@ fn followAuthorization(context: *anyopaque, authorization: account_contract.Auth
 fn refreshModelsCatalog(context: *anyopaque) models_contract.CommandResult {
     const coordinator: *models_coordinator.Coordinator = @ptrCast(@alignCast(context));
     return coordinator.refreshCatalog();
+}
+
+fn readModelLoad(context: *anyopaque, read: models_contract.MenuSink(.load)) void {
+    const coordinator: *models_coordinator.Coordinator = @ptrCast(@alignCast(context));
+    coordinator.readModelLoad(read);
+}
+
+fn readModelRatios(context: *anyopaque, read: models_contract.MenuSink(.ratio)) void {
+    const coordinator: *models_coordinator.Coordinator = @ptrCast(@alignCast(context));
+    coordinator.readModelRatios(read);
 }
 
 test "Application remains a composition root with explicit platform limits" {

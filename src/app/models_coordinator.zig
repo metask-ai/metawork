@@ -153,101 +153,209 @@ const ProbeJob = struct {
     }
 };
 
-const CatalogJob = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    transport: metask_transport.Transport,
-    notifier: ProbeNotifier,
-    request_id: u64,
-    authorization_generation: u64,
-    lease: account_contract.OwnedAuthorizationLease,
-    lease_active: bool = true,
-    cancellation: metask_transport.Cancellation,
-    completion: ?models_metask.OwnedCatalogCompletion = null,
-    failure: models_contract.CatalogFailure = .{ .code = .catalog_invalid, .retryable = false },
-    unauthorized: ?account_contract.UnauthorizedReport = null,
-    finished: std.atomic.Value(bool) = .init(false),
-    thread: ?std.Thread = null,
-
-    fn create(
+/// One request of Models to the gateway on a thread of its own. It holds the
+/// one credential it was given until it ends, and tells Account of a 401.
+fn MetaskJob(comptime Request: type) type {
+    return struct {
         allocator: std.mem.Allocator,
         io: std.Io,
         transport: metask_transport.Transport,
         notifier: ProbeNotifier,
-        request_id: u64,
-        lease: *account_contract.OwnedAuthorizationLease,
-    ) std.mem.Allocator.Error!*CatalogJob {
-        const self = try allocator.create(CatalogJob);
-        errdefer allocator.destroy(self);
-        self.* = .{
-            .allocator = allocator,
-            .io = io,
-            .transport = transport,
-            .notifier = notifier,
-            .request_id = request_id,
-            .authorization_generation = lease.authorization_generation,
-            .lease = lease.take(),
-            .cancellation = metask_transport.Cancellation.init(io),
-        };
-        return self;
-    }
+        /// Models' own number for a catalog request; a menu read has none.
+        request_id: u64 = 0,
+        authorization_generation: u64,
+        lease: account_contract.OwnedAuthorizationLease,
+        lease_active: bool = true,
+        /// Whose request it is, for the main thread: the worker lets go of the
+        /// lease as soon as it ends.
+        account: []const u8,
+        cancellation: metask_transport.Cancellation,
+        completion: ?Request.Completion = null,
+        failure: models_contract.CatalogFailure = .{ .code = .catalog_invalid, .retryable = false },
+        unauthorized: ?account_contract.UnauthorizedReport = null,
+        finished: std.atomic.Value(bool) = .init(false),
+        thread: ?std.Thread = null,
 
-    fn start(self: *CatalogJob) std.Thread.SpawnError!void {
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
-    }
+        const Job = @This();
 
-    fn run(self: *CatalogJob) void {
-        defer {
-            self.lease.deinit();
-            self.lease_active = false;
-            self.finished.store(true, .release);
-            self.notifier.notify();
+        fn create(
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            transport: metask_transport.Transport,
+            notifier: ProbeNotifier,
+            lease: *account_contract.OwnedAuthorizationLease,
+        ) std.mem.Allocator.Error!*Job {
+            const self = try allocator.create(Job);
+            errdefer allocator.destroy(self);
+            const account = try allocator.dupe(u8, lease.principal_ref);
+            self.* = .{
+                .allocator = allocator,
+                .io = io,
+                .transport = transport,
+                .notifier = notifier,
+                .authorization_generation = lease.authorization_generation,
+                .lease = lease.take(),
+                .account = account,
+                .cancellation = metask_transport.Cancellation.init(io),
+            };
+            return self;
         }
-        var session = models_metask.CatalogSession.init(self.allocator);
+
+        fn start(self: *Job) std.Thread.SpawnError!void {
+            self.thread = try std.Thread.spawn(.{}, run, .{self});
+        }
+
+        fn run(self: *Job) void {
+            defer {
+                self.lease.deinit();
+                self.lease_active = false;
+                self.finished.store(true, .release);
+                self.notifier.notify();
+            }
+            const control: metask_transport.RequestControl = .{
+                .cancellation = &self.cancellation,
+                .deadline = .fromNow(self.io, .{ .raw = Request.timeout, .clock = .boot }),
+            };
+            var http: models_contract.CatalogHttp = .{};
+            self.completion = Request.perform(self.allocator, self.transport, &self.lease, control, &http) catch |err| {
+                // What it means for the next try is Models' to say.
+                self.failure = models_metask.failure(err);
+                self.failure.http = http;
+                // The gateway's reason is not parsed: Account asks Metask itself.
+                if (err == error.Unauthorized) if (self.unauthorized) |report| report.report(self.authorization_generation, .other, Request.consumer);
+                return;
+            };
+        }
+
+        fn cancel(self: *Job) void {
+            self.cancellation.cancel();
+        }
+
+        fn join(self: *Job) void {
+            const thread = self.thread orelse return;
+            thread.join();
+            self.thread = null;
+        }
+
+        fn deinit(self: *Job) void {
+            std.debug.assert(self.thread == null);
+            if (self.completion) |*completion| completion.deinit();
+            if (self.lease_active) self.lease.deinit();
+            const allocator = self.allocator;
+            allocator.free(self.account);
+            self.* = undefined;
+            allocator.destroy(self);
+        }
+    };
+}
+
+const CatalogJob = MetaskJob(struct {
+    const Completion = models_metask.OwnedCatalogCompletion;
+    const consumer: account_contract.CredentialConsumer = .catalog;
+    const timeout: std.Io.Duration = .fromSeconds(30);
+
+    fn perform(allocator: std.mem.Allocator, transport: metask_transport.Transport, lease: *const account_contract.OwnedAuthorizationLease, control: metask_transport.RequestControl, http: *models_contract.CatalogHttp) models_metask.Error!Completion {
+        var session = models_metask.CatalogSession.init(allocator);
         defer session.deinit();
-        const deadline = std.Io.Clock.Timestamp.fromNow(self.io, .{
-            .raw = .fromSeconds(30),
-            .clock = .boot,
+        defer http.* = session.http;
+        try session.loadModels(transport, lease.access_token, lease.principal_ref, control);
+        return .init(&session);
+    }
+});
+
+/// One fact of the model menu: the one request for it, and the read waiting
+/// for an answer. Each fact goes by itself, so neither waits for the other.
+fn MenuRead(comptime fact: models_contract.MenuFact) type {
+    return struct {
+        job: ?*Job = null,
+        read: ?models_contract.MenuSink(fact) = null,
+
+        const Self = @This();
+        const Job = MetaskJob(struct {
+            const Completion = models_metask.MenuAnswer(fact);
+            const consumer: account_contract.CredentialConsumer = switch (fact) {
+                .load => .model_load,
+                .ratio => .model_ratios,
+            };
+            /// Within the time the Renderer waits for its answer.
+            const timeout: std.Io.Duration = .fromSeconds(8);
+
+            fn perform(allocator: std.mem.Allocator, transport: metask_transport.Transport, lease: *const account_contract.OwnedAuthorizationLease, control: metask_transport.RequestControl, http: *models_contract.CatalogHttp) models_metask.Error!Completion {
+                return .load(allocator, transport, lease.access_token, lease.principal_ref, control, http);
+            }
         });
-        const control: metask_transport.RequestControl = .{
-            .cancellation = &self.cancellation,
-            .deadline = deadline,
-        };
-        session.loadModels(
-            self.transport,
-            self.lease.access_token,
-            self.lease.principal_ref,
-            control,
-        ) catch |err| {
-            // What it means for the next try is Models' to say.
-            self.failure = models_metask.failure(err);
-            self.failure.http = session.http;
-            // The gateway's reason is not parsed: Account asks Metask itself.
-            if (err == error.Unauthorized) if (self.unauthorized) |report| report.report(self.authorization_generation, .other, .catalog);
-            return;
-        };
-        self.completion = models_metask.OwnedCatalogCompletion.init(&session);
-    }
 
-    fn cancel(self: *CatalogJob) void {
-        self.cancellation.cancel();
-    }
+        fn begin(self: *Self, owner: *Coordinator, read: models_contract.MenuSink(fact)) void {
+            self.read = read;
+            // One cancelled for another account has its place until it ends;
+            // the drain then sends one for this read.
+            if (self.job == null) self.request(owner);
+        }
 
-    fn join(self: *CatalogJob) void {
-        const thread = self.thread orelse return;
-        thread.join();
-        self.thread = null;
-    }
+        fn request(self: *Self, owner: *Coordinator) void {
+            const exhausted: models_contract.CatalogFailure = .{ .code = .local_resource_exhausted, .cause = error.OutOfMemory, .retryable = false };
+            // Nobody signed in, or a login still being confirmed: Account says so.
+            var lease = (owner.credentials.take() catch return self.fail(owner, exhausted)) orelse return self.answer(null);
+            defer lease.deinit();
+            const notifier = owner.probe_notifier orelse return self.answer(null);
+            const job = Job.create(std.heap.c_allocator, owner.io, owner.metask_transport, notifier, &lease) catch return self.fail(owner, exhausted);
+            job.unauthorized = owner.unauthorized;
+            job.start() catch {
+                job.deinit();
+                return self.fail(owner, exhausted);
+            };
+            self.job = job;
+        }
 
-    fn deinit(self: *CatalogJob) void {
-        std.debug.assert(self.thread == null);
-        if (self.completion) |*completion| completion.deinit();
-        if (self.lease_active) self.lease.deinit();
-        const allocator = self.allocator;
-        self.* = undefined;
-        allocator.destroy(self);
-    }
-};
+        fn fail(self: *Self, owner: *Coordinator, failure: models_contract.CatalogFailure) void {
+            owner.management.recordMenuReadFailure(fact, failure);
+            self.answer(null);
+        }
+
+        fn answer(self: *Self, models: ?[]const fact.Model()) void {
+            const read = self.read orelse return;
+            self.read = null;
+            read.answer(models);
+        }
+
+        /// What was asked for one account is never answered for another.
+        fn follow(self: *Self, authorization: account_contract.Authorization) void {
+            const job = self.job orelse return;
+            // A read waiting behind a cancelled request came after it.
+            if (job.cancellation.isCancelled()) return;
+            switch (authorization) {
+                .checking, .recovering => return,
+                .signed_out => {},
+                .available => |current| if (std.mem.eql(u8, job.account, current.account_id)) return,
+            }
+            job.cancel();
+            self.answer(null);
+        }
+
+        fn drain(self: *Self, owner: *Coordinator) void {
+            const job = self.job orelse return;
+            if (!job.finished.load(.acquire)) return;
+            job.join();
+            defer job.deinit();
+            self.job = null;
+            if (job.cancellation.isCancelled()) {
+                if (self.read != null) self.request(owner);
+            } else if (job.completion) |*completion| {
+                self.answer(completion.models);
+            } else self.fail(owner, job.failure);
+        }
+
+        /// The Bridge has already settled whoever was waiting.
+        fn shutdown(self: *Self) void {
+            self.read = null;
+            const job = self.job orelse return;
+            job.cancel();
+            job.join();
+            job.deinit();
+            self.job = null;
+        }
+    };
+}
 
 /// The one platform timer the catalog uses.
 pub const timer_id: u64 = 0x4d57_4d44;
@@ -274,6 +382,8 @@ pub const Coordinator = struct {
     completion_transport: ?agent.CompletionTransport = null,
     probe_job: ?*ProbeJob = null,
     catalog_job: ?*CatalogJob = null,
+    load: MenuRead(.load) = .{},
+    ratios: MenuRead(.ratio) = .{},
     host: ?Host = null,
     /// Where a 401 on the Account token goes.
     unauthorized: ?account_contract.UnauthorizedReport = null,
@@ -568,7 +678,23 @@ pub const Coordinator = struct {
             .signed_out => if (self.management.followMetaskPrincipal(null, 0).dropped) self.cancelCatalog(),
             .available => |current| if (self.management.followMetaskPrincipal(current.account_id, current.generation).dropped) self.cancelCatalog(),
         }
+        self.load.follow(authorization);
+        self.ratios.follow(authorization);
         self.reconcile();
+    }
+
+    /// Reads what the gateway says of the models now, for the account signed
+    /// in. One request of a fact runs at a time: a read while it does is
+    /// answered by it. The caller settles a read it replaces; only the newest
+    /// is answered.
+    pub fn readModelLoad(self: *Coordinator, read: models_contract.MenuSink(.load)) void {
+        self.assertMainThread();
+        self.load.begin(self, read);
+    }
+
+    pub fn readModelRatios(self: *Coordinator, read: models_contract.MenuSink(.ratio)) void {
+        self.assertMainThread();
+        self.ratios.begin(self, read);
     }
 
     pub fn refreshCatalog(self: *Coordinator) models_contract.CommandResult {
@@ -603,10 +729,11 @@ pub const Coordinator = struct {
             _ = self.management.failMetaskCatalogRequest(id, .{ .code = .catalog_unavailable, .retryable = false }, now);
             return .rejected(.catalog_unavailable);
         };
-        const job = CatalogJob.create(std.heap.c_allocator, self.io, self.metask_transport, notifier, id, &lease.?) catch {
+        const job = CatalogJob.create(std.heap.c_allocator, self.io, self.metask_transport, notifier, &lease.?) catch {
             _ = self.management.failMetaskCatalogRequest(id, .{ .code = .local_resource_exhausted, .retryable = false }, now);
             return .rejected(.local_resource_exhausted);
         };
+        job.request_id = id;
         job.unauthorized = self.unauthorized;
         job.start() catch {
             _ = self.management.failMetaskCatalogRequest(id, .{ .code = .local_resource_exhausted, .retryable = false }, now);
@@ -639,6 +766,8 @@ pub const Coordinator = struct {
 
     pub fn drain(self: *Coordinator) void {
         self.assertMainThread();
+        self.load.drain(self);
+        self.ratios.drain(self);
         if (self.catalog_job) |job| {
             if (job.finished.load(.acquire)) {
                 job.join();
@@ -679,6 +808,8 @@ pub const Coordinator = struct {
             job.deinit();
             self.catalog_job = null;
         }
+        self.load.shutdown();
+        self.ratios.shutdown();
         if (self.probe_job) |job| {
             job.cancel();
             job.join();
@@ -984,6 +1115,254 @@ test "a catalog request takes a credential only when due, and goes with the acco
     coordinator.drain();
     try std.testing.expect(coordinator.catalog_job == null);
     try std.testing.expectEqual(@as(usize, 2), fixture.taken);
+}
+
+/// The gateway's answers to the model menu, one request of a fact at a time,
+/// each held until let go.
+const MenuFixture = struct {
+    account: ?[]const u8 = "account-load",
+    status: u16 = 200,
+    body: []const u8 = "{\"object\":\"list\",\"data\":[{\"model_id\":\"model-a\",\"level\":\"busy\"}]}",
+    requests: std.atomic.Value(usize) = .init(0),
+    release: std.Io.Event = .unset,
+    ratio_status: u16 = 200,
+    ratio_requests: std.atomic.Value(usize) = .init(0),
+    ratio_release: std.Io.Event = .unset,
+    /// Each ratio read's answer: its first number, or none learned.
+    ratios: [8]?f64 = undefined,
+    ratios_answered: usize = 0,
+    /// The answers each load read got: how many models, or none learned.
+    answers: [8]?usize = undefined,
+    answered: usize = 0,
+    last_level: ?models_contract.ModelLoadLevel = null,
+    reported: ?account_contract.CredentialConsumer = null,
+    failures: usize = 0,
+    failure: ?models_contract.CatalogFailure = null,
+    failed_fact: ?models_contract.MenuFact = null,
+
+    fn take(context: *anyopaque) std.mem.Allocator.Error!?account_contract.OwnedAuthorizationLease {
+        const self: *MenuFixture = @ptrCast(@alignCast(context));
+        return account_contract.OwnedAuthorizationLease.init(std.testing.allocator, self.account orelse return null, "load-access", 6) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => unreachable,
+        };
+    }
+    fn modelsHttp(context: *anyopaque, request: metask_transport.Request, output: []u8) metask_transport.TransportError!metask_transport.Response {
+        const self: *MenuFixture = @ptrCast(@alignCast(context));
+        if (request.kind == .model_ratios) {
+            _ = self.ratio_requests.fetchAdd(1, .acq_rel);
+            self.ratio_release.waitUncancelable(std.testing.io);
+            if (request.control.?.cancellation.isCancelled()) return error.Cancelled;
+            const body = "{\"base_model\":\"model-a\",\"models\":[{\"id\":\"model-a\",\"ratio\":0.059}]}";
+            @memcpy(output[0..body.len], body);
+            return .{ .status = self.ratio_status, .body = output[0..body.len] };
+        }
+        std.debug.assert(request.kind == .model_load);
+        _ = self.requests.fetchAdd(1, .acq_rel);
+        self.release.waitUncancelable(std.testing.io);
+        if (request.control.?.cancellation.isCancelled()) return error.Cancelled;
+        @memcpy(output[0..self.body.len], self.body);
+        return .{ .status = self.status, .body = output[0..self.body.len] };
+    }
+    fn report(context: *anyopaque, generation: u64, _: account_contract.Unauthorized, consumer: account_contract.CredentialConsumer) void {
+        const self: *MenuFixture = @ptrCast(@alignCast(context));
+        std.debug.assert(generation == 6);
+        self.reported = consumer;
+    }
+    fn answer(context: *anyopaque, models: ?[]const models_contract.ModelLoad) void {
+        const self: *MenuFixture = @ptrCast(@alignCast(context));
+        self.answers[self.answered] = if (models) |list| list.len else null;
+        self.answered += 1;
+        self.last_level = if (models) |list| if (list.len == 0) null else list[0].level else null;
+    }
+    fn answerRatios(context: *anyopaque, models: ?[]const models_contract.ModelRatio) void {
+        const self: *MenuFixture = @ptrCast(@alignCast(context));
+        self.ratios[self.ratios_answered] = if (models) |list| list[0].ratio else null;
+        self.ratios_answered += 1;
+    }
+    fn record(context: *anyopaque, fact: models_contract.MenuFact, failure: models_contract.CatalogFailure) void {
+        const self: *MenuFixture = @ptrCast(@alignCast(context));
+        self.failed_fact = fact;
+        self.failures += 1;
+        self.failure = failure;
+    }
+    fn follow(_: *anyopaque, _: ?[]const u8, _: u64) models_contract.MetaskFollow {
+        return .{ .changed = false, .dropped = false };
+    }
+    fn notDue(_: *anyopaque, _: u64) bool {
+        return false;
+    }
+    fn stop(_: *anyopaque) void {}
+    fn notify(_: *anyopaque) void {}
+
+    fn coordinator(self: *MenuFixture) Coordinator {
+        var management: control_ports.ModelsManagement = undefined;
+        management.context = self;
+        management.follow_metask_principal_fn = follow;
+        management.metask_catalog_due_fn = notDue;
+        management.record_menu_read_failure_fn = record;
+        management.stop_custom_providers_fn = stop;
+        var result = Coordinator.init(.{ .context = self, .take_fn = take }, .{ .context = self, .perform_fn = modelsHttp }, management, std.Thread.getCurrentId(), std.testing.io);
+        result.setProbeNotifier(.{ .context = self, .notify_fn = notify });
+        result.setUnauthorizedReport(.{ .context = self, .report_fn = report });
+        return result;
+    }
+    fn sink(self: *MenuFixture) models_contract.MenuSink(.load) {
+        return .{ .context = self, .answer_fn = answer };
+    }
+    fn ratioSink(self: *MenuFixture) models_contract.MenuSink(.ratio) {
+        return .{ .context = self, .answer_fn = answerRatios };
+    }
+    /// Lets the request underway go and drains what it brought.
+    fn settle(self: *MenuFixture, target: *Coordinator) !void {
+        const job = target.load.job.?;
+        self.release.set(std.testing.io);
+        while (!job.finished.load(.acquire)) try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        self.release.reset();
+        target.drain();
+    }
+    fn settleRatios(self: *MenuFixture, target: *Coordinator) !void {
+        const job = target.ratios.job.?;
+        self.ratio_release.set(std.testing.io);
+        while (!job.finished.load(.acquire)) try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        self.ratio_release.reset();
+        target.drain();
+    }
+};
+
+test "a load read while one is underway is answered by it, and the next one asks again" {
+    var fixture: MenuFixture = .{};
+    var coordinator = fixture.coordinator();
+    coordinator.readModelLoad(fixture.sink());
+    // The menu closed and opened again before the answer: still one request,
+    // and only the newest read is answered.
+    coordinator.readModelLoad(fixture.sink());
+    coordinator.drain();
+    try std.testing.expectEqual(@as(usize, 0), fixture.answered);
+    // A renewed token for the same account leaves the request alone.
+    coordinator.follow(.{ .available = .{ .account_id = "account-load", .generation = 7 } });
+    try fixture.settle(&coordinator);
+    try std.testing.expectEqualSlices(?usize, &.{1}, fixture.answers[0..fixture.answered]);
+    try std.testing.expectEqual(models_contract.ModelLoadLevel.busy, fixture.last_level.?);
+    try std.testing.expectEqual(@as(usize, 1), fixture.requests.load(.acquire));
+    // Nothing is kept: a later read is a new request.
+    coordinator.readModelLoad(fixture.sink());
+    fixture.body = "{\"object\":\"list\",\"data\":[]}";
+    try fixture.settle(&coordinator);
+    try std.testing.expectEqualSlices(?usize, &.{ 1, 0 }, fixture.answers[0..fixture.answered]);
+    try std.testing.expectEqual(@as(usize, 2), fixture.requests.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), fixture.failures);
+}
+
+test "a load asked for one account is never answered for the next" {
+    var fixture: MenuFixture = .{};
+    var coordinator = fixture.coordinator();
+    coordinator.readModelLoad(fixture.sink());
+    // The switch answers the read at once and does not wait for the network.
+    coordinator.follow(.{ .available = .{ .account_id = "account-next", .generation = 1 } });
+    try std.testing.expectEqualSlices(?usize, &.{null}, fixture.answers[0..fixture.answered]);
+    fixture.account = "account-next";
+    // The next account's read waits for the cancelled request to end, and a
+    // further publication of that account leaves it waiting.
+    coordinator.readModelLoad(fixture.sink());
+    coordinator.follow(.{ .available = .{ .account_id = "account-next", .generation = 2 } });
+    try std.testing.expectEqual(@as(usize, 1), fixture.answered);
+    try fixture.settle(&coordinator);
+    try std.testing.expectEqual(@as(usize, 1), fixture.answered);
+    try std.testing.expectEqualStrings("account-next", coordinator.load.job.?.account);
+    try fixture.settle(&coordinator);
+    try std.testing.expectEqualSlices(?usize, &.{ null, 1 }, fixture.answers[0..fixture.answered]);
+    // Signing out ends one the same way. None of this is a failure.
+    coordinator.readModelLoad(fixture.sink());
+    coordinator.follow(.signed_out);
+    try std.testing.expectEqualSlices(?usize, &.{ null, 1, null }, fixture.answers[0..fixture.answered]);
+    try fixture.settle(&coordinator);
+    try std.testing.expect(coordinator.load.job == null);
+    try std.testing.expectEqual(@as(usize, 3), fixture.answered);
+    try std.testing.expectEqual(@as(usize, 0), fixture.failures);
+    // Nobody signed in: no request at all.
+    fixture.account = null;
+    coordinator.readModelLoad(fixture.sink());
+    try std.testing.expectEqualSlices(?usize, &.{ null, 1, null, null }, fixture.answers[0..fixture.answered]);
+    try std.testing.expectEqual(@as(usize, 3), fixture.requests.load(.acquire));
+}
+
+test "a load that fails is asked for once, recorded once, and tells Account of a refused token" {
+    for ([_]struct { u16, []const u8, models_contract.CatalogError }{
+        .{ 401, "{\"error\":{\"code\":\"token_expired\"}}", error.Unauthorized },
+        .{ 403, "{\"error\":{\"code\":\"account_suspended\"}}", error.Forbidden },
+        .{ 503, "", error.ServiceUnavailable },
+        .{ 200, "{\"object\":\"list\"", error.ProtocolInvalid },
+    }) |case| {
+        var fixture: MenuFixture = .{ .status = case[0], .body = case[1] };
+        var coordinator = fixture.coordinator();
+        coordinator.readModelLoad(fixture.sink());
+        try fixture.settle(&coordinator);
+        try std.testing.expectEqualSlices(?usize, &.{null}, fixture.answers[0..fixture.answered]);
+        try std.testing.expect(coordinator.load.job == null);
+        try std.testing.expectEqual(@as(usize, 1), fixture.requests.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 1), fixture.failures);
+        try std.testing.expectEqual(case[2], fixture.failure.?.cause.?);
+        try std.testing.expectEqual(@as(?u16, case[0]), fixture.failure.?.http.http_status);
+        try std.testing.expectEqual(@as(?account_contract.CredentialConsumer, if (case[0] == 401) .model_load else null), fixture.reported);
+    }
+    // Closing with a request underway joins it and answers nobody.
+    var fixture: MenuFixture = .{};
+    var coordinator = fixture.coordinator();
+    coordinator.readModelLoad(fixture.sink());
+    fixture.release.set(std.testing.io);
+    coordinator.shutdown();
+    try std.testing.expect(coordinator.load.job == null);
+    try std.testing.expectEqual(@as(usize, 0), fixture.answered);
+}
+
+test "the load and the ratios are asked, answered and failed apart, and one account change voids both" {
+    var fixture: MenuFixture = .{};
+    var coordinator = fixture.coordinator();
+    coordinator.readModelLoad(fixture.sink());
+    coordinator.readModelRatios(fixture.ratioSink());
+    // Neither waits for the other: the ratios land while the load is out.
+    try fixture.settleRatios(&coordinator);
+    try std.testing.expectEqualSlices(?f64, &.{0.059}, fixture.ratios[0..fixture.ratios_answered]);
+    try std.testing.expectEqual(@as(usize, 0), fixture.answered);
+    // One failing leaves the other as it is, and is recorded by its own name.
+    fixture.ratio_status = 503;
+    coordinator.readModelRatios(fixture.ratioSink());
+    try fixture.settleRatios(&coordinator);
+    try std.testing.expectEqualSlices(?f64, &.{ 0.059, null }, fixture.ratios[0..fixture.ratios_answered]);
+    try std.testing.expectEqual(models_contract.MenuFact.ratio, fixture.failed_fact.?);
+    try std.testing.expectEqual(models_contract.CatalogError.ServiceUnavailable, fixture.failure.?.cause.?);
+    try fixture.settle(&coordinator);
+    try std.testing.expectEqualSlices(?usize, &.{1}, fixture.answers[0..fixture.answered]);
+    try std.testing.expectEqual(@as(usize, 1), fixture.failures);
+    // A refused token tells Account who sent it.
+    fixture.ratio_status = 401;
+    coordinator.readModelRatios(fixture.ratioSink());
+    try fixture.settleRatios(&coordinator);
+    try std.testing.expectEqual(account_contract.CredentialConsumer.model_ratios, fixture.reported.?);
+    // Another account, or none, answers both reads at once.
+    fixture.ratio_status = 200;
+    for ([_]account_contract.Authorization{ .{ .available = .{ .account_id = "account-next", .generation = 1 } }, .signed_out }) |next| {
+        fixture.answered = 0;
+        fixture.ratios_answered = 0;
+        coordinator.readModelLoad(fixture.sink());
+        coordinator.readModelRatios(fixture.ratioSink());
+        coordinator.follow(next);
+        try std.testing.expectEqualSlices(?usize, &.{null}, fixture.answers[0..fixture.answered]);
+        try std.testing.expectEqualSlices(?f64, &.{null}, fixture.ratios[0..fixture.ratios_answered]);
+        try fixture.settle(&coordinator);
+        try fixture.settleRatios(&coordinator);
+        try std.testing.expect(coordinator.load.job == null and coordinator.ratios.job == null);
+        try std.testing.expectEqual(@as(usize, 1), fixture.ratios_answered);
+    }
+    // Closing joins both requests and answers nobody.
+    coordinator.readModelLoad(fixture.sink());
+    coordinator.readModelRatios(fixture.ratioSink());
+    fixture.release.set(std.testing.io);
+    fixture.ratio_release.set(std.testing.io);
+    coordinator.shutdown();
+    try std.testing.expect(coordinator.load.job == null and coordinator.ratios.job == null);
+    try std.testing.expectEqual(@as(usize, 1), fixture.ratios_answered);
 }
 
 test "a media request refused for its token tells Account the generation it sends" {
