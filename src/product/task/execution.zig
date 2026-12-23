@@ -456,9 +456,10 @@ pub fn executeCompact(context: *anyopaque) void {
     const job: *CompactJob = @ptrCast(@alignCast(context));
     defer job.finish();
     const compact = job.compact;
-    compact.agent_handoff.store(.starting, .release);
-    job.notifier.notify();
     compact.agent_handoff.store(.running, .release);
+    // Control reads the handoff on a lifecycle pass, and nothing else wakes
+    // it until the compaction ends: the wake follows the store.
+    job.notifier.notify();
     var terminal = job.sessionAccess().executePreparedCompact(compact.id) catch |err| {
         compact.agent_handoff.store(.finishing, .release);
         _ = commitCompactProductTerminal(

@@ -792,20 +792,23 @@ test "Task recent order advances once for a completed or failed Run" {
     }
 }
 
-/// Records a wake a worker sends Control while the Run it watches is handed
-/// to Core.
-const RunHandoffWakeProbe = struct {
+/// Records the wakes a worker sends Control by what the handoff of the Run or
+/// compaction it watches says at that moment.
+const HandoffWakeProbe = struct {
     const Handoff = @FieldType(task_state.RunRecord, "agent_handoff");
 
     control_thread: std.Thread.Id,
     handoff: std.atomic.Value(?*const Handoff) = .init(null),
     woke_running: std.atomic.Value(bool) = .init(false),
+    /// What the first wake after the worker took it up said.
+    first: Handoff = .init(.queued),
 
     fn wake(context: ?*anyopaque) bool {
         const self: *@This() = @ptrCast(@alignCast(context.?));
         if (std.Thread.getCurrentId() == self.control_thread) return true;
-        const handoff = self.handoff.load(.acquire) orelse return true;
-        if (handoff.load(.acquire) == .running) self.woke_running.store(true, .release);
+        const handoff = (self.handoff.load(.acquire) orelse return true).load(.acquire);
+        _ = self.first.cmpxchgStrong(.queued, handoff, .acq_rel, .acquire);
+        if (handoff == .running) self.woke_running.store(true, .release);
         return true;
     }
 };
@@ -817,8 +820,8 @@ test "a Run whose Core reports nothing shows running: its worker wakes Control a
     // first Task's Run holds the one worker, so the second Task's Run is
     // watched from before its worker begins.
     fake_core.reset();
-    var probe: RunHandoffWakeProbe = .{ .control_thread = std.Thread.getCurrentId() };
-    var wakes: ControlWakes = .{ .also = .{ .context = &probe, .wake = RunHandoffWakeProbe.wake } };
+    var probe: HandoffWakeProbe = .{ .control_thread = std.Thread.getCurrentId() };
+    var wakes: ControlWakes = .{ .also = .{ .context = &probe, .wake = HandoffWakeProbe.wake } };
     const runtime = try createTestComposition(.{
         .worker_count = 1,
         .queue_capacity = 2,
@@ -875,6 +878,88 @@ test "a Run whose Core reports nothing shows running: its worker wakes Control a
         if (woke) break;
     }
     try std.testing.expectEqual(task_state.RunPhase.running, task_policy.currentRunPhase(task).?);
+
+    fake_core.releaseControlled();
+    var ended = wakes.begin();
+    while (true) : (try ended.next()) {
+        try control.drainAgentEvents();
+        if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
+    }
+}
+
+test "a compaction shows compacting as soon as its worker starts it: the wake comes after the handoff" {
+    // Nothing else wakes Control until a compaction ends, so the worker's
+    // first wake is the one that has to say it is running. Another Task's Run
+    // holds the one worker, so the compaction is watched from before it.
+    fake_core.reset();
+    var probe: HandoffWakeProbe = .{ .control_thread = std.Thread.getCurrentId() };
+    var wakes: ControlWakes = .{ .also = .{ .context = &probe, .wake = HandoffWakeProbe.wake } };
+    const runtime = try createTestComposition(.{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_sessions = 2,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady },
+    });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var configuration = productControlConfiguration();
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 2,
+        .max_runs_per_task = 1,
+    }, configuration);
+    defer control.deinit();
+    defer fake_core.releaseControlled();
+    try installControlExecution(&control);
+
+    const compacted = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, compacted, .{ .text = "something to compact" });
+    const task = control.testTask(compacted).?;
+    var settled = wakes.begin();
+    while (true) : (try settled.next()) {
+        try control.drainAgentEvents();
+        if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
+    }
+    // Only this Task has a Session yet: Core holds its compaction.
+    fake_core.setSessionPlan(.controlled);
+
+    var gate = fixture.CallbackSignal{};
+    gate.arm();
+    fake_core.lock();
+    fake_core.admission_gate = &gate;
+    fake_core.unlock();
+    defer {
+        fake_core.lock();
+        fake_core.admission_gate = null;
+        fake_core.unlock();
+        gate.markFinished();
+    }
+    const holder = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, holder, .{ .text = "hold the worker" });
+    gate.waitUntilEntered();
+    fake_core.lock();
+    fake_core.admission_gate = null;
+    fake_core.unlock();
+
+    _ = try control.compactTaskAtBinding(compacted, task.durable.binding_epoch);
+    const compact = &task.durable.compacts[0].?;
+    try std.testing.expectEqual(.queued, task_state.compactProjectionFacts(compact).phase);
+    probe.handoff.store(&compact.agent_handoff, .release);
+    gate.markFinished();
+
+    var started = wakes.begin();
+    while (true) : (try started.next()) {
+        const first = probe.first.load(.acquire);
+        try control.drainAgentEvents();
+        if (first == .queued) continue;
+        try std.testing.expectEqual(.running, first);
+        break;
+    }
+    try std.testing.expectEqual(.compacting, task_state.compactProjectionFacts(compact).phase);
 
     fake_core.releaseControlled();
     var ended = wakes.begin();
