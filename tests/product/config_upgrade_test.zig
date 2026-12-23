@@ -401,6 +401,59 @@ test "connectors with an unfinished change stay with it until it is finished" {
     try data.expectEntries("mcp", &.{});
 }
 
+test "the first connector's unfinished change is finished where it is, before there is a connector file" {
+    const first = "{\"schema_version\":1,\"base_generation\":0,\"target_generation\":1,\"candidate_locators\":[\"v1/new\"],\"retired_locators\":[]}";
+    const Vault = struct {
+        deleted: usize = 0,
+
+        fn delete(context: ?*anyopaque, locator: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.deleted += 1;
+            return std.mem.eql(u8, locator, "v1/new");
+        }
+    };
+    {
+        var data: Data = undefined;
+        try data.init();
+        defer data.deinit();
+        try data.write("mcp/transaction.json", first);
+        var vault: Vault = .{};
+        for ([_]bool{ true, false }) |unfinished| {
+            const configs = data.launch();
+            const registry = try configs.file(.connectors);
+            const transaction = try configs.file(.connector_change);
+            for ([_]config_file.File{ registry, transaction }) |file|
+                try testing.expectEqualStrings(if (unfinished) "mcp" else "settings", std.fs.path.basename(file.directory));
+            // What MCP startup does with them (src/app/mcp_startup.zig).
+            var store: mcp.FileStore = .{ .registry = registry, .transaction = transaction };
+            try testing.expect(try store.loadAlloc(testing.allocator) == null);
+            const cleanup: mcp.CredentialCleanup = .{ .context = &vault, .available = true, .delete_fn = Vault.delete };
+            try testing.expectEqual(unfinished, try store.recoverPendingCredentialTransaction(testing.allocator, null, cleanup, mcp.testing.limits));
+            try testing.expectEqual(@as(usize, 1), vault.deleted);
+            try data.expectEntries("mcp", &.{});
+        }
+    }
+    // Connectors in `settings` are the ones in use, and while nobody can say
+    // whether there are any, none are.
+    var data: Data = undefined;
+    try data.init();
+    defer data.deinit();
+    try data.tmp.dir.createDirPath(io, "settings");
+    try data.write("mcp/transaction.json", first);
+    {
+        const denied: Denied = try .hold(data.root, "settings");
+        defer denied.release();
+        const configs = data.launch();
+        for ([_]Config{ .connectors, .connector_change }) |config|
+            if (configs.file(config)) |_| return error.TestUnexpectedResult else |_| {};
+    }
+    try data.write("settings/connectors.json", samples[2].bytes);
+    const configs = data.launch();
+    try expectOwnerReads(&configs, samples[2]);
+    try testing.expectEqualStrings("connector-change.json", (try configs.file(.connector_change)).name);
+    try data.expect("mcp/transaction.json", first);
+}
+
 test "half-written files and the retired lock go, and what is not known stays" {
     var data: Data = undefined;
     try data.seed();

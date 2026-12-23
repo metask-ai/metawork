@@ -23,8 +23,9 @@
 //! Set-aside copies move first, under their own names, which say whether the
 //! user was told, and a file whose copies could not all move waits for them.
 //! While a connector change is not finished, the connectors stay where they
-//! are with it: MCP startup finishes it there, and the next launch moves
-//! them. Anything else in the earlier directories stays: 0.3.10's
+//! are with it, also when it was to add the first one and there is no
+//! connector file yet: MCP startup finishes it there, and the next launch
+//! moves them. Anything else in the earlier directories stays: 0.3.10's
 //! `mcp/.quarantine/`, which still counts as a copy (`hasQuarantine`), and
 //! what an interrupted 0.3.10 recovery left.
 //!
@@ -90,10 +91,11 @@ pub fn resolve(directories: *const data_directories.Paths, places: *Files) void 
         moveCopies(old, places.get(config) catch unreachable) catch waiting.insert(config);
     }
     const change = earlierFile(directories, places, .connector_change).?;
-    if (waiting.contains(.connector_change) or change.exists() catch true) waiting.insert(.connectors);
+    const unfinished = change.exists() catch true;
+    if (unfinished or waiting.contains(.connector_change)) waiting.insert(.connectors);
     for (std.enums.values(Config)) |config| {
         const old = earlierFile(directories, places, config) orelse continue;
-        if (config != .connector_change) places.set(config, settle(old, places.get(config) catch unreachable, waiting.contains(config)));
+        if (config != .connector_change) places.set(config, settle(old, places.get(config) catch unreachable, waiting.contains(config), unfinished and config == .connectors));
     }
     // The change in progress is always beside the connectors it changes.
     if (places.get(.connectors)) |connectors| {
@@ -123,11 +125,12 @@ fn earlierFile(directories: *const data_directories.Paths, places: *const Files,
     return file;
 }
 
-fn settle(old: File, new: File, waiting: bool) anyerror!File {
+/// `held`: the earlier place is in use even without `old` itself.
+fn settle(old: File, new: File, waiting: bool, held: bool) anyerror!File {
     const here = old.exists() catch true;
     if (here and !waiting) move(old, old.name, new, new.name) catch {};
     if (try new.exists()) return new;
-    return if (old.exists() catch true) old else new;
+    return if (held or old.exists() catch true) old else new;
 }
 
 /// Releases wrote the memory switch under the memory store's own prefix.
