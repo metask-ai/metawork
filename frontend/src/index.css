@@ -4630,6 +4630,32 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   transition: none;
 }
 
+@media (min-width: 820px) {
+  .app-columns,
+  .workspace-sidebar {
+    background: var(--ui-surface-panel-2);
+  }
+
+  .workspace-task-list {
+    background: var(--ui-surface-canvas);
+  }
+
+  /* The adjoining surface draws the divider in the navigation's last pixel. */
+  .primary-sidebar {
+    border-right-color: transparent;
+  }
+
+  .primary-sidebar + .workspace-task-list,
+  .app-window[data-left-open="false"]
+    .workspace-sidebar:has(> .primary-sidebar)
+    + .task-stage {
+    margin-left: -1px;
+    overflow: clip;
+    border-left: 1px solid var(--ui-border);
+    border-radius: 12px 0 0 12px;
+  }
+}
+
 .task-stage-title {
   flex: none;
   min-width: 0;
