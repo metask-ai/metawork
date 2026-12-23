@@ -3,11 +3,13 @@ import type {
   ModelMetadata,
   ReasoningEffort,
   ReasoningEffortChoice,
+  VipLock,
 } from "../../contracts/contracts.ts";
 import { BrandIcon, type Brand } from "../../components/ui/BrandIcon.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Select } from "../../components/ui/select.tsx";
 import { useI18n } from "../../i18n/context.ts";
+import { vipLockText } from "../../stores/new-task-model-selection.ts";
 import {
   ModelLoad,
   ModelMetrics,
@@ -77,6 +79,8 @@ export type ModelSelectorOption = {
   vendor?: Brand;
   metadata?: ModelMetadata | null;
   reasoningEffort?: ReasoningEffortChoice | null;
+  /** Set while the account's VIP level is too low to choose the model. */
+  vipLock?: VipLock | null;
   /** Optional facts scoped to this source and model. Never inferred from names. */
   presentation?: ModelPresentation;
 };
@@ -85,6 +89,9 @@ export type ModelMenuActions = {
   add: () => void;
   manage: () => void;
 };
+
+/** Opens the page that says what each VIP level brings. */
+export type MembershipPage = { disabled: boolean; open: () => void };
 
 export function ModelSelector({
   label,
@@ -98,6 +105,7 @@ export function ModelSelector({
   onSelect,
   onMenuShownChange,
   modelMenuActions,
+  membership,
   reasoningEffortPending = false,
   onSelectReasoningEffort,
 }: {
@@ -113,6 +121,7 @@ export function ModelSelector({
   /** The menu opens (true), or has left the screen after closing (false). */
   onMenuShownChange?: (shown: boolean) => void;
   modelMenuActions?: ModelMenuActions;
+  membership?: MembershipPage;
   reasoningEffortPending?: boolean;
   onSelectReasoningEffort?: (effort: ReasoningEffort) => void;
 }) {
@@ -140,6 +149,8 @@ export function ModelSelector({
   const selectPreviewEffort =
     preview?.selectionId === selectedId ? onSelectReasoningEffort : undefined;
   const showDetails = detailsActive || (sideDetails && selected !== undefined);
+  const lockText = (model: ModelSelectorOption) =>
+    model.vipLock ? vipLockText(model.vipLock, t) : null;
   const inputCapabilities = (model: ModelSelectorOption) => {
     const caps = model.metadata?.capabilities;
     return (
@@ -236,13 +247,15 @@ export function ModelSelector({
                 setDetailsActive(true);
             }}
           >
-            <div className="model-picker-layout">
-              <div
-                className="model-picker-catalog"
-                onPointerLeave={() => {
-                  if (sideDetails && selected) setPreviewId(null);
-                }}
-              >
+            {/* The details keep the model in view while the pointer is over
+                them, or their buttons could not be reached. */}
+            <div
+              className="model-picker-layout"
+              onPointerLeave={() => {
+                if (sideDetails && selected) setPreviewId(null);
+              }}
+            >
+              <div className="model-picker-catalog">
                 {contextTitle && (
                   <p className="model-picker-context">{contextTitle}</p>
                 )}
@@ -258,16 +271,20 @@ export function ModelSelector({
                       <Select.Item
                         className="model-picker-row"
                         value={model.selectionId}
+                        disabled={Boolean(model.vipLock)}
                         label={
                           model.menuLabel ||
                           model.displayName ||
                           model.selectionId
                         }
-                        aria-label={
+                        aria-label={[
                           model.menuLabel ||
-                          model.displayName ||
-                          model.selectionId
-                        }
+                            model.displayName ||
+                            model.selectionId,
+                          lockText(model),
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
                         onPointerEnter={() => {
                           setPreviewId(model.selectionId);
                           if (sideDetails) setDetailsActive(true);
@@ -284,6 +301,11 @@ export function ModelSelector({
                               model.displayName ||
                               model.selectionId}
                           </Select.ItemText>
+                          {model.vipLock && (
+                            <span className="model-picker-tag" data-muted>
+                              {lockText(model)}
+                            </span>
+                          )}
                           {model.presentation?.recommendation && (
                             <span className="model-picker-tag">
                               {model.presentation.recommendation}
@@ -378,6 +400,26 @@ export function ModelSelector({
                       <Icon name="close" />
                     </button>
                   </div>
+                  {preview.vipLock && (
+                    <div className="model-picker-lock">
+                      <span>{lockText(preview)}</span>
+                      {membership && (
+                        <button
+                          type="button"
+                          className="focus-ring"
+                          disabled={membership.disabled}
+                          title={t("account.membership_browser_hint")}
+                          onClick={() => {
+                            setOpen(false);
+                            membership.open();
+                          }}
+                        >
+                          {t("account.view_membership")}
+                          <Icon name="external-link" />
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {preview.presentation?.recommendation && (
                     <span className="model-picker-tag">
                       {preview.presentation.recommendation}

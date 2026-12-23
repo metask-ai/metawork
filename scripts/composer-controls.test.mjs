@@ -486,6 +486,7 @@ const readySettingsAccount = {
       errorCode: "none",
       safeDiagnostic: "",
     },
+    vipLevel: null,
   },
   avatarRevision: null,
 };
@@ -3457,6 +3458,127 @@ test("the wide model menu previews each model's efforts and only edits the selec
   await user.click(screen.getByRole("button", { name: "Model details" }));
   assert.ok(
     await screen.findByRole("complementary", { name: "Model details" }),
+  );
+});
+
+test("a model above the account's VIP level can be read about but not chosen", async (ctx) => {
+  Object.defineProperty(document.documentElement, "clientWidth", {
+    configurable: true,
+    get: () => 960,
+  });
+  ctx.after(() => {
+    delete document.documentElement.clientWidth;
+  });
+  const originalRect =
+    dom.window.HTMLDivElement.prototype.getBoundingClientRect;
+  ctx.mock.method(
+    dom.window.HTMLDivElement.prototype,
+    "getBoundingClientRect",
+    function () {
+      return this.classList.contains("model-picker-positioner")
+        ? new dom.window.DOMRect(356, 100, 320, 240)
+        : originalRect.call(this);
+    },
+  );
+  const user = userEvent.setup({ document });
+  const chosen = [];
+  const opened = [];
+  const menu = {
+    modelEditable: true,
+    modelLabel: "Alpha",
+    selectedModelId: "alpha",
+    modelOptions: [
+      { selectionId: "alpha", displayName: "Alpha", vipLock: null },
+      { selectionId: "beta", displayName: "Beta", vipLock: { minLevel: 3 } },
+      { selectionId: "gamma", displayName: "Gamma" },
+      {
+        selectionId: "delta",
+        displayName: "Delta",
+        vipLock: { minLevel: null },
+      },
+    ],
+    onSelectModel: (id) => chosen.push(id),
+    membership: { disabled: false, open: () => opened.push(true) },
+  };
+  renderComposer(menu);
+  const trigger = screen.getByRole("combobox", { name: "Model" });
+  await user.click(trigger);
+  const details = await screen.findByRole("complementary", {
+    name: "Model details",
+  });
+  const heading = () =>
+    within(details).getByRole("heading", { level: 3 }).textContent;
+  // Every model keeps its place, and only the locked ones say why.
+  assert.deepEqual(
+    screen
+      .getAllByRole("option")
+      .map((option) => [
+        option.getAttribute("aria-label"),
+        option.getAttribute("aria-disabled"),
+      ]),
+    [
+      ["Alpha", null],
+      ["Beta · VIP3 or higher", "true"],
+      ["Gamma", null],
+      ["Delta · Needs a higher level", "true"],
+    ],
+  );
+  assert.ok(details.querySelector(".model-picker-lock") === null);
+  // The keyboard reaches it, and Enter leaves the choice as it was.
+  await user.keyboard("{ArrowDown}");
+  assert.equal(heading(), "Beta");
+  await user.keyboard("{Enter}");
+  const beta = screen.getByRole("option", { name: /Beta/ });
+  await user.hover(beta);
+  await user.click(beta);
+  assert.deepEqual(chosen, []);
+  assert.equal(trigger.getAttribute("aria-expanded"), "true");
+  assert.ok(within(details).getByText("VIP3 or higher"));
+  // Its details stay while the pointer is on them, so their button works.
+  // userEvent names no element the pointer goes to, so it moves by hand.
+  const move = (from, to) =>
+    fireEvent(
+      from,
+      new dom.window.MouseEvent("pointerout", {
+        bubbles: true,
+        relatedTarget: to,
+      }),
+    );
+  move(beta, details);
+  assert.equal(heading(), "Beta");
+  move(details, document.body);
+  assert.equal(heading(), "Alpha");
+  await user.hover(screen.getByRole("option", { name: "Gamma" }));
+  await user.hover(beta);
+  move(beta, details);
+  fireEvent.click(
+    within(details).getByRole("button", { name: "View membership benefits" }),
+  );
+  assert.deepEqual(opened, [true]);
+  assert.equal(trigger.getAttribute("aria-expanded"), "false");
+
+  await user.click(trigger);
+  await user.hover(await screen.findByRole("option", { name: /Delta/ }));
+  assert.ok(
+    within(
+      screen.getByRole("complementary", { name: "Model details" }),
+    ).getByText("Needs a higher level"),
+  );
+  // An unlocked model is chosen as ever.
+  await user.click(screen.getByRole("option", { name: "Gamma" }));
+  assert.deepEqual(chosen, ["gamma"]);
+  cleanup();
+
+  renderComposer({
+    ...menu,
+    membership: { ...menu.membership, disabled: true },
+  });
+  await user.click(screen.getByRole("combobox", { name: "Model" }));
+  await user.hover(await screen.findByRole("option", { name: /Beta/ }));
+  assert.equal(
+    (await screen.findByRole("button", { name: "View membership benefits" }))
+      .disabled,
+    true,
   );
 });
 

@@ -111,17 +111,17 @@ export type AccountFeedback = {
   update(transition: (current: ShellStatusState) => ShellStatusState): void;
 };
 
-/**
- * Where the recharge page was asked for: Account settings (null), or the
- * card of a Run that failed for the balance.
- */
-export type RechargeOrigin = { taskId: string; runId: string } | null;
+/** The Run whose failure card asked for a Metask page; it answers there. */
+export type RunPageOrigin = { taskId: string; runId: string };
 
-/** The feedback key of the recharge page asked for from `origin`. */
-export function rechargeFeedbackKey(origin: RechargeOrigin = null): string {
-  return origin
-    ? `account:recharge:run:${origin.runId}`
-    : "account:recharge:settings";
+type PageFeedback = { source: string; audience: StatusAudience };
+
+/** A card asks for one page alone, so its Run is enough to name the result. */
+function runPageFeedback(origin: RunPageOrigin): PageFeedback {
+  return {
+    source: `account:page:run:${origin.runId}`,
+    audience: { scope: "task", taskId: origin.taskId },
+  };
 }
 
 /** The account's operations whose result Account settings shows. */
@@ -156,9 +156,12 @@ export type AccountCommands = {
   refreshSummary(): void;
   logout(): void;
   cancel(): void;
-  openRecharge(origin?: RechargeOrigin): void;
+  /** Opens the recharge page, for a Run's card or for Account settings. */
+  openRecharge(origin?: RunPageOrigin): void;
   /** Opens the Metask account page, where the picture and profile change. */
   openAccountPage(): void;
+  /** Opens the VIP levels' page, for a Run's card or for the model menu. */
+  openMembership(origin?: RunPageOrigin): void;
   /** Dismisses the account's result `key` in the cycle shown. */
   dismissFeedback(key: string, cycle: number): void;
 };
@@ -370,10 +373,11 @@ export function useAccountCommands(feedback: AccountFeedback): AccountCommands {
   /// changes in the account; only a page that did not open says so, by the
   /// control that asked for it.
   function openMetaskPage(
-    source: string,
-    audience: StatusAudience,
+    { source, audience }: PageFeedback,
     failure:
-      "account.recharge_open_failed" | "account.account_page_open_failed",
+      | "account.recharge_open_failed"
+      | "account.account_page_open_failed"
+      | "account.membership_open_failed",
     invoke: () => Promise<AccountCommandResult>,
   ) {
     void command.run(
@@ -407,21 +411,33 @@ export function useAccountCommands(feedback: AccountFeedback): AccountCommands {
     logout: () =>
       runAccountCommand(() => client.account.logout(), "account:logout"),
     cancel: cancelAccountOperation,
-    openRecharge: (origin = null) =>
+    openRecharge: (origin) =>
       openMetaskPage(
-        rechargeFeedbackKey(origin),
         origin
-          ? { scope: "task", taskId: origin.taskId }
-          : { scope: "account" },
+          ? runPageFeedback(origin)
+          : {
+              source: "account:recharge:settings",
+              audience: { scope: "account" },
+            },
         "account.recharge_open_failed",
         () => client.account.openRecharge(),
       ),
     openAccountPage: () =>
       openMetaskPage(
-        "account:account_page",
-        { scope: "account" },
+        { source: "account:account_page", audience: { scope: "account" } },
         "account.account_page_open_failed",
         () => client.account.openAccountPage(),
+      ),
+    openMembership: (origin) =>
+      openMetaskPage(
+        origin
+          ? runPageFeedback(origin)
+          : {
+              source: "account:membership:model-menu",
+              audience: { scope: "execution" },
+            },
+        "account.membership_open_failed",
+        () => client.account.openMembership(),
       ),
     dismissFeedback: (key, cycle) =>
       port.current.feedback.update((state) =>

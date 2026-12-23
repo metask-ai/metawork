@@ -116,6 +116,8 @@ pub const Coordinator = struct {
             return self.runtime.openRechargePage();
         if (command == .open_account_page)
             return self.runtime.openAccountPage();
+        if (command == .open_membership)
+            return self.runtime.openMembershipPage();
         const previous = self.runtime.attemptBefore();
         if (command == .refresh_summary) {
             const receipt = self.runtime.beginAttempt(command);
@@ -583,6 +585,12 @@ const SummaryTransport = struct {
             @memcpy(output[0..body.len], body);
             return .{ .status = 200, .body = output[0..body.len] };
         }
+        // Its own request on its own thread; only the history counts here.
+        if (request.kind == .vip_level) {
+            const body = "{\"level\":1}";
+            @memcpy(output[0..body.len], body);
+            return .{ .status = 200, .body = output[0..body.len] };
+        }
         if (!std.mem.eql(u8, request.bearer orelse "", self.bearer))
             return error.ProtocolFailed;
         self.request_count += 1;
@@ -654,6 +662,7 @@ test "Account summary auto-sync requests usage stats directly and preserves stal
     try std.testing.expectEqual(@as(usize, 1), transport.history_request_count);
     try std.testing.expectEqual(account_contract.SummaryAvailability.ready, ready.summary.history.availability);
     try std.testing.expectEqualStrings("60", ready.summary.history.days[0].total_tokens);
+    try std.testing.expectEqual(@as(?u8, 1), ready.summary.vip_level);
 
     transport.fail_history = true;
     const refresh = coordinator.commandSink().submit(.refresh_summary);

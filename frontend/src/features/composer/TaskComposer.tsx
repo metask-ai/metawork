@@ -22,7 +22,7 @@ import type { ComposerAttachment } from "./slash.ts";
 import type { Composer } from "./hooks/composer.ts";
 import type { ComposerDrafts } from "./hooks/drafts.ts";
 import { useModelMenu } from "./hooks/model-menu.ts";
-import type { ModelMenuActions } from "./ModelSelector.tsx";
+import type { MembershipPage, ModelMenuActions } from "./ModelSelector.tsx";
 import { automaticWorkspaceOptionId } from "./WorkspaceContextSelector.tsx";
 import { MessageQueue } from "./MessageQueue.tsx";
 import {
@@ -71,6 +71,7 @@ export function TaskComposer({
   modelNotice,
   connectionNotice,
   modelMenuActions,
+  membership,
   skillReadFailure,
   reasoningEffort,
   conversationFiles,
@@ -94,6 +95,8 @@ export function TaskComposer({
   /** The connection's notice, which stands in for the model's while shown. */
   connectionNotice?: ReactNode;
   modelMenuActions?: ModelMenuActions;
+  /** The VIP levels' page, opened by the account (features/account). */
+  membership?: MembershipPage;
   skillReadFailure: ReactNode;
   reasoningEffort: {
     pending: boolean;
@@ -201,14 +204,15 @@ export function TaskComposer({
     (entry) =>
       entry &&
       !entry.key.startsWith("task:project:") &&
-      // A recharge page a Run's card asked for answers on that card.
-      !entry.key.startsWith("account:recharge:run:") &&
+      // A Metask page a Run's card asked for answers on that card.
+      !entry.key.startsWith("account:page:run:") &&
       entry.audience.scope === "task" &&
       entry.audience.taskId === activeTask?.id,
   );
   const composerCatalogFeedback =
     statuses.entries[`composer-catalog:${composerDraftScope}`];
   const modelsCatalogFeedback = statuses.entries["models:catalog"];
+  const membershipFeedback = statuses.entries["account:membership:model-menu"];
   const queued =
     activeTask && !newTaskDraftActive ? queuedMessages(activeTask) : [];
   const nextInsertableQueued = firstInsertableQueuedMessage(queued);
@@ -256,6 +260,7 @@ export function TaskComposer({
         ...taskOperationFeedback,
         composerCatalogFeedback,
         modelsCatalogFeedback,
+        membershipFeedback,
       ].map((entry) =>
         entry && entry.tone === "attention" && !entry.dismissed ? (
           <FeedbackNotice
@@ -345,6 +350,7 @@ export function TaskComposer({
         }
         modelTriggerRef={composerModelTrigger}
         modelMenuActions={modelMenuActions}
+        membership={membership}
         textareaRef={composer}
         sendDisabledReason={inputDisabledReason}
         approvalModeControl={approvalModeControl}
@@ -490,9 +496,12 @@ export function TaskComposer({
                   : t(
                       taskModelState.selectable && modelOptions.length === 0
                         ? "settings.task_model_catalog_unavailable"
-                        : taskModelSelectionMessageId(
-                            activeTask?.modelSelectionAvailability,
-                          ),
+                        : taskModelState.selectable &&
+                            composerModelOption?.vipLock
+                          ? "settings.task_model_locked"
+                          : taskModelSelectionMessageId(
+                              activeTask?.modelSelectionAvailability,
+                            ),
                     )
         }
         modelNotice={modelNotice}

@@ -96,6 +96,19 @@ const ModelEntry = struct {
     video_generation: bool = false,
     /// What a dialogue model offers to choose; nothing for any other.
     reasoning: contract.ReasoningEffortChoices = .{},
+    vip_lock: ?contract.VipLock = null,
+
+    fn seesImages(self: *const ModelEntry) bool {
+        return self.protocol != null and contract.ModelFacts.fromMetadata(self.metadata).image_input == true;
+    }
+
+    fn generatesImages(self: *const ModelEntry) bool {
+        return self.image_generation;
+    }
+
+    fn generatesVideos(self: *const ModelEntry) bool {
+        return self.video_generation;
+    }
 };
 
 /// One account's catalog as Metask answered it. It holds no token: whoever
@@ -239,6 +252,7 @@ pub const CatalogSession = struct {
                 .id = entry.id.view(),
                 .display_name = entry.display_name.view(),
                 .metadata = entry.metadata,
+                .vip_lock = entry.vip_lock,
             };
             count += 1;
         }
@@ -275,31 +289,24 @@ pub const CatalogSession = struct {
         return .fromMetadata(self.models.items[index].metadata);
     }
 
-    pub fn firstImageModelId(self: *const CatalogSession) ?[]const u8 {
-        for (self.models.items) |*entry| if (entry.image_generation) return entry.id.view();
-        return null;
-    }
-
-    pub fn hasImageModel(self: *const CatalogSession, id: []const u8) bool {
-        const index = self.findModel(id) orelse return false;
-        return self.models.items[index].image_generation;
-    }
-
     pub fn selectVisionModel(self: *const CatalogSession) ?[]const u8 {
-        var first: ?[]const u8 = null;
-        for (self.models.items) |*entry| {
-            if (entry.protocol == null or contract.ModelFacts.fromMetadata(entry.metadata).image_input != true) continue;
-            const id = entry.id.view();
-            if (std.mem.eql(u8, id, contract.metask_default_vision_model)) return id;
-            if (first == null) first = id;
-        }
-        return first;
+        return self.selectModel(contract.metask_default_vision_model, ModelEntry.seesImages);
+    }
+
+    pub fn selectImageModel(self: *const CatalogSession, preferred: []const u8) ?[]const u8 {
+        return self.selectModel(preferred, ModelEntry.generatesImages);
     }
 
     pub fn selectVideoModel(self: *const CatalogSession, preferred: []const u8) ?[]const u8 {
+        return self.selectModel(preferred, ModelEntry.generatesVideos);
+    }
+
+    /// The preferred model, else the first one that serves. One the account
+    /// may not use is as good as absent.
+    fn selectModel(self: *const CatalogSession, preferred: []const u8, comptime serves: fn (*const ModelEntry) bool) ?[]const u8 {
         var first: ?[]const u8 = null;
         for (self.models.items) |*entry| {
-            if (!entry.video_generation) continue;
+            if (entry.vip_lock != null or !serves(entry)) continue;
             const id = entry.id.view();
             if (std.mem.eql(u8, id, preferred)) return id;
             if (first == null) first = id;
@@ -413,6 +420,7 @@ const PublicModel = struct {
     image_generation: bool = false,
     dialogue: bool = false,
     reasoning: contract.ReasoningEffortChoices = .{},
+    vip_lock: ?contract.VipLock = null,
 };
 
 /// Secret-free, fixed-capacity Models projection. Network workers mutate the
@@ -447,6 +455,7 @@ pub const PublicCatalog = struct {
             storage.image_generation = source.image_generation;
             storage.dialogue = source.protocol != null;
             storage.reasoning = source.reasoning;
+            storage.vip_lock = source.vip_lock;
             if (source.image_generation) self.image_model_count += 1;
             if (storage.dialogue) self.model_count += 1;
         }
@@ -503,6 +512,7 @@ pub const PublicCatalog = struct {
                     .efforts = storage.reasoning.slice(),
                     .selected = storage.reasoning.selected(contract.rememberedReasoningEffort(remembered, storage.id.view())),
                 },
+                .vip_lock = storage.vip_lock,
             };
             count += 1;
         }
@@ -548,6 +558,7 @@ pub const TestSupport = if (builtin.is_test) struct {
                 .metadata = model.metadata,
                 .protocol = .anthropic_messages,
                 .reasoning = reasoning,
+                .vip_lock = model.vip_lock,
             }) catch return error.OutOfMemory;
         }
     }
@@ -712,6 +723,21 @@ const ModelWire = struct {
     max_input_tokens: std.json.Value = .null,
     max_tokens: std.json.Value = .null,
     capabilities: ?ModelCapabilitiesWire = null,
+    vip_locked: std.json.Value = .null,
+    min_vip_level: std.json.Value = .null,
+
+    /// `vip_locked` alone locks the model; the level only words it. What this
+    /// version cannot read locks nothing: the gateway decides all the same.
+    fn vipLock(self: ModelWire) ?contract.VipLock {
+        if (self.vip_locked != .bool or !self.vip_locked.bool) return null;
+        const text = switch (self.min_vip_level) {
+            .number_string => |text| text,
+            else => return .{},
+        };
+        for (text) |byte| if (!std.ascii.isDigit(byte)) return .{};
+        const level = std.fmt.parseInt(u8, text, 10) catch return .{};
+        return .{ .min_level = if (level == 0 or level > contract.VipLock.max_level) null else level };
+    }
 };
 
 const CapabilityWire = struct { supported: ?bool = null };
@@ -895,6 +921,7 @@ fn parseModels(
                 .max_output_tokens = try tokenLimit(model.max_tokens),
                 .capabilities = capabilities.projection(),
             },
+            .vip_lock = model.vipLock(),
         };
         // Endpoint declarations own both model purpose and execution protocol.
         // A dialogue endpoint does not admit a mixed media-generation model.
@@ -1489,8 +1516,8 @@ test "one OAuth catalog request owns both purpose projections across reset and i
     try std.testing.expectEqual(contract.Protocol.anthropic_messages, session.modelProtocol("chat").?);
     try std.testing.expect(!session.hasModel("image"));
     try std.testing.expectError(error.ModelNotFound, session.prepareSourceCandidate("image", 1, "catalog-only-secret"));
-    try std.testing.expect(session.hasImageModel("image"));
-    try std.testing.expect(!session.hasImageModel("chat"));
+    try std.testing.expectEqualStrings("image", session.selectImageModel("image").?);
+    try std.testing.expect(!std.mem.eql(u8, "chat", session.selectImageModel("chat").?));
     var image_storage: [contract.Limits.model_entries]contract.ModelView = undefined;
     try std.testing.expectEqual(@as(usize, 2), session.writeImageModelViews(&image_storage).len);
     try std.testing.expectEqual(@as(?u64, 42), image_storage[0].metadata.max_output_tokens);
@@ -1614,7 +1641,7 @@ test "image endpoints exclude dialogue resolution and enter only the public imag
     session.models = parsed.entries;
     parsed.entries = .empty;
     try std.testing.expect(!session.hasModel("media"));
-    try std.testing.expect(session.hasImageModel("media"));
+    try std.testing.expectEqualStrings("media", session.selectImageModel("missing").?);
     try std.testing.expect(session.modelProtocol("media") == null);
     try std.testing.expectError(error.ModelNotFound, session.prepareSourceCandidate("media", 1, "oauth-access"));
     try std.testing.expectEqualStrings("chat", session.firstModelId().?);
@@ -1875,6 +1902,12 @@ test "catalog content is the same models with the same declarations, in any orde
         \\{"id":"b","object":"model","type":"model","display_name":"B","capabilities":{"endpoints":{"images_generations":{"supported":true}}}}
         \\]}
         ,
+        // A model the account may not use any more.
+        \\{"object":"list","has_more":false,"data":[
+        \\{"id":"a","object":"model","type":"model","display_name":"A","max_tokens":10,"min_vip_level":3,"vip_locked":true,"capabilities":{"endpoints":{"messages":{"supported":true}},"input":{"image":{"supported":true}}}},
+        \\{"id":"b","object":"model","type":"model","display_name":"B","capabilities":{"endpoints":{"images_generations":{"supported":true}}}}
+        \\]}
+        ,
         // A model gone.
         \\{"object":"list","has_more":false,"data":[
         \\{"id":"a","object":"model","type":"model","display_name":"A","max_tokens":10,"capabilities":{"endpoints":{"messages":{"supported":true}},"input":{"image":{"supported":true}}}}
@@ -1900,5 +1933,76 @@ test "catalog content is the same models with the same declarations, in any orde
         try TestSupport.loadCatalogResponse(&other, "principal", "token", body);
         try std.testing.expect(!current.sameContent(&other));
         try std.testing.expect(!other.sameContent(&current));
+    }
+}
+
+test "a model is locked by vip_locked alone, and its level only words it" {
+    const Case = struct { fields: []const u8, lock: ?contract.VipLock };
+    for ([_]Case{
+        // An answer from before the VIP levels, and one that locks nothing.
+        .{ .fields = "", .lock = null },
+        .{ .fields = ",\"min_vip_level\":null,\"vip_locked\":false", .lock = null },
+        .{ .fields = ",\"min_vip_level\":3,\"vip_locked\":false", .lock = null },
+        .{ .fields = ",\"min_vip_level\":3", .lock = null },
+        .{ .fields = ",\"min_vip_level\":1,\"vip_locked\":true", .lock = .{ .min_level = 1 } },
+        .{ .fields = ",\"min_vip_level\":5,\"vip_locked\":true", .lock = .{ .min_level = 5 } },
+        // Locked, with no level to name.
+        .{ .fields = ",\"vip_locked\":true", .lock = .{} },
+        .{ .fields = ",\"min_vip_level\":null,\"vip_locked\":true", .lock = .{} },
+        .{ .fields = ",\"min_vip_level\":0,\"vip_locked\":true", .lock = .{} },
+        .{ .fields = ",\"min_vip_level\":-3,\"vip_locked\":true", .lock = .{} },
+        .{ .fields = ",\"min_vip_level\":2.5,\"vip_locked\":true", .lock = .{} },
+        .{ .fields = ",\"min_vip_level\":\"3\",\"vip_locked\":true", .lock = .{} },
+        .{ .fields = ",\"min_vip_level\":1000,\"vip_locked\":true", .lock = .{} },
+        // Not a statement this version reads: the catalog stands without it.
+        .{ .fields = ",\"min_vip_level\":3,\"vip_locked\":null", .lock = null },
+        .{ .fields = ",\"min_vip_level\":3,\"vip_locked\":1", .lock = null },
+        .{ .fields = ",\"min_vip_level\":3,\"vip_locked\":\"true\"", .lock = null },
+        .{ .fields = ",\"min_vip_level\":{\"level\":3},\"vip_locked\":{\"locked\":true}", .lock = null },
+    }) |case| {
+        const body = try std.fmt.allocPrint(std.testing.allocator, "{{\"object\":\"list\",\"has_more\":false,\"data\":[{{\"id\":\"m\",\"object\":\"model\",\"type\":\"model\",\"capabilities\":{{\"endpoints\":{{\"messages\":{{\"supported\":true}}}}}}{s}}}]}}", .{case.fields});
+        defer std.testing.allocator.free(body);
+        var session = CatalogSession.init(std.testing.allocator);
+        defer session.deinit();
+        try TestSupport.loadCatalogResponse(&session, "principal", "token", body);
+        var public: PublicCatalog = .{};
+        public.replaceFromSession(&session);
+        var storage: [1]contract.ModelView = undefined;
+        // A locked model stays in the list, in its place, and still resolves.
+        try std.testing.expectEqual(case.lock, public.modelViews(&.{})[0].vip_lock);
+        try std.testing.expectEqual(case.lock, session.writeModelViews(&storage)[0].vip_lock);
+        try std.testing.expect(session.hasModel("m") and public.hasModel("m"));
+        var candidate = try session.prepareSourceCandidate("m", 1, "oauth-access");
+        candidate.deinit();
+    }
+}
+
+test "what picks a model by itself passes over the locked ones" {
+    const body_format =
+        \\{{"object":"list","has_more":false,"data":[
+        \\{{"id":"see-first","object":"model","type":"model","vip_locked":{},"capabilities":{{"endpoints":{{"messages":{{"supported":true}}}},"input":{{"image":{{"supported":true}}}}}}}},
+        \\{{"id":"{s}","object":"model","type":"model","vip_locked":{},"capabilities":{{"endpoints":{{"messages":{{"supported":true}}}},"input":{{"image":{{"supported":true}}}}}}}},
+        \\{{"id":"draw-first","object":"model","type":"model","vip_locked":{},"capabilities":{{"endpoints":{{"images_generations":{{"supported":true}}}}}}}},
+        \\{{"id":"draw","object":"model","type":"model","vip_locked":{},"capabilities":{{"endpoints":{{"images_generations":{{"supported":true}}}}}}}},
+        \\{{"id":"film-first","object":"model","type":"model","vip_locked":{},"capabilities":{{"endpoints":{{"videos":{{"supported":true}}}}}}}},
+        \\{{"id":"film","object":"model","type":"model","vip_locked":{},"capabilities":{{"endpoints":{{"videos":{{"supported":true}}}}}}}}
+        \\]}}
+    ;
+    const vision = contract.metask_default_vision_model;
+    const Case = struct { first: bool, preferred: bool, vision: ?[]const u8, image: ?[]const u8, video: ?[]const u8 };
+    for ([_]Case{
+        .{ .first = false, .preferred = false, .vision = vision, .image = "draw", .video = "film" },
+        .{ .first = true, .preferred = false, .vision = vision, .image = "draw", .video = "film" },
+        .{ .first = false, .preferred = true, .vision = "see-first", .image = "draw-first", .video = "film-first" },
+        .{ .first = true, .preferred = true, .vision = null, .image = null, .video = null },
+    }) |case| {
+        const body = try std.fmt.allocPrint(std.testing.allocator, body_format, .{ case.first, vision, case.preferred, case.first, case.preferred, case.first, case.preferred });
+        defer std.testing.allocator.free(body);
+        var session = CatalogSession.init(std.testing.allocator);
+        defer session.deinit();
+        try TestSupport.loadCatalogResponse(&session, "principal", "token", body);
+        try std.testing.expectEqualDeep(case.vision, session.selectVisionModel());
+        try std.testing.expectEqualDeep(case.image, session.selectImageModel("draw"));
+        try std.testing.expectEqualDeep(case.video, session.selectVideoModel("film"));
     }
 }

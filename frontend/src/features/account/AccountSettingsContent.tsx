@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import type { AccountView } from "../../contracts/contracts.ts";
 import { SettingsAvatar } from "./AccountAvatar.tsx";
+import { AccountName } from "./AccountName.tsx";
 import { SignOutConfirmation } from "../../components/SignOutConfirmation.tsx";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
@@ -86,7 +87,16 @@ export function AccountSettingsContent({
             onEdit={onOpenAccountPage}
           />
           <div className="settings-identity-copy">
-            <strong title={accountIdentityTitle}>{accountIdentityTitle}</strong>
+            {authenticated ? (
+              <AccountName
+                name={accountIdentityTitle}
+                vipLevel={account.summary.vipLevel}
+              />
+            ) : (
+              <strong title={accountIdentityTitle}>
+                {accountIdentityTitle}
+              </strong>
+            )}
             {authenticated ? (
               <div className="settings-identity-meta">
                 {account.emailHint &&

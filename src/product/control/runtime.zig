@@ -12941,6 +12941,7 @@ test "Product Control snapshot serializer preserves complete Account summary his
                     .days = &history_days,
                     .synced_at_unix_ms = "1720000000000",
                 },
+                .vip_level = 3,
             },
             .avatar_revision = 7,
         },
@@ -12953,6 +12954,7 @@ test "Product Control snapshot serializer preserves complete Account summary his
     try std.testing.expectEqualStrings("7", parsed.value.object.get("account").?.object.get("avatarRevision").?.string);
     const summary = parsed.value.object.get("account").?.object.get("summary").?.object;
     try std.testing.expect(summary.get("wallet") == null and summary.get("usage") == null);
+    try std.testing.expectEqual(@as(i64, 3), summary.get("vipLevel").?.integer);
     const history = summary.get("history").?.object;
     try std.testing.expectEqualStrings("2025-09-15", history.get("startDate").?.string);
     try std.testing.expectEqualStrings("10", history.get("days").?.array.items[0].object.get("totalTokens").?.string);

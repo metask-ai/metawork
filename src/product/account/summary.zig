@@ -1,4 +1,5 @@
-//! Account-owned, secret-free Metask daily usage history summary.
+//! Account-owned, secret-free Metask account summary: the daily usage history
+//! and the VIP level, each asked for by itself.
 const std = @import("std");
 const contract = @import("metawork_account_contract");
 
@@ -370,6 +371,24 @@ fn daysInMonth(year: i64, month: i64) i64 {
     };
 }
 
+/// The level `/api/me/vip` answers. Nothing else in the answer is read.
+pub fn parseVipLevel(body: []const u8) ProtocolError!u8 {
+    var scratch: [16 * 1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    const answer = std.json.parseFromSliceLeaky(struct { level: std.json.Value }, fixed.allocator(), body, .{
+        .ignore_unknown_fields = true,
+        .parse_numbers = false,
+        .allocate = .alloc_if_needed,
+    }) catch return error.InvalidSummaryResponse;
+    const text = switch (answer.level) {
+        .number_string => |text| text,
+        else => return error.InvalidSummaryResponse,
+    };
+    for (text) |byte| if (!std.ascii.isDigit(byte)) return error.InvalidSummaryResponse;
+    const level = std.fmt.parseInt(u8, text, 10) catch return error.InvalidSummaryResponse;
+    return if (level > contract.Limits.vip_level) error.InvalidSummaryResponse else level;
+}
+
 pub const HistoryOutcome = union(enum) {
     not_requested,
     succeeded: UsageHistoryData,
@@ -386,6 +405,11 @@ pub const Completion = struct {
     pub fn principalRef(self: *const Completion) []const u8 {
         return self.principal_ref[0..self.principal_ref_len];
     }
+};
+
+pub const VipLevelOutcome = union(enum) {
+    succeeded: u8,
+    failed: contract.ErrorCode,
 };
 
 /// The account a summary belongs to. Its credential changes every renewal
@@ -474,6 +498,8 @@ pub const State = struct {
     operation: contract.SummaryOperation = .idle,
     usage_eligibility: contract.UsageEligibility = .unknown,
     history: HistoryState = .{},
+    /// What Metask last answered for this account; a later failure keeps it.
+    vip_level: ?u8 = null,
     authority: ?Authority = null,
     active_attempt_id: ?u64 = null,
     next_attempt_id: u64 = 1,
@@ -531,6 +557,13 @@ pub const State = struct {
         return true;
     }
 
+    /// The level answered to the request this account's summary began; a
+    /// summary taken away takes the request with it.
+    pub fn learnVipLevel(self: *State, level: u8) void {
+        std.debug.assert(self.authority != null);
+        self.vip_level = level;
+    }
+
     pub fn clear(self: *State) bool {
         const changed = self.authority != null or self.active_attempt_id != null or
             self.operation != .idle or self.usage_eligibility != .unknown or
@@ -545,6 +578,7 @@ pub const State = struct {
             .operation = self.operation,
             .usage_eligibility = self.usage_eligibility,
             .history = self.history.view(),
+            .vip_level = self.vip_level,
         };
     }
 };
@@ -662,4 +696,53 @@ test "summary state ignores a completion of another attempt or account and enabl
     try std.testing.expectEqual(contract.UsageEligibility.enabled, view.usage_eligibility);
     try std.testing.expectEqual(contract.SummaryAvailability.unavailable, view.history.availability);
     try std.testing.expectEqual(contract.ErrorCode.metask_service_unavailable, view.history.error_code);
+}
+
+test "a VIP level is a plain integer Metask could give, and nothing else of the answer is read" {
+    const Case = struct { body: []const u8, level: ?u8 };
+    for ([_]Case{
+        .{ .body = "{\"level\":0}", .level = 0 },
+        .{ .body = "{\"level\":1,\"computed_level\":4,\"level_source\":\"recharge\",\"cycle_start\":\"2026-12-23\",\"cycle_end\":\"2027-06-23\",\"recharge_cny_minor\":69900,\"bonus_sent_mu\":300000,\"next\":{\"level\":2,\"perks\":[1,2]}}", .level = 1 },
+        .{ .body = "{\"next\":null,\"level\":5}", .level = 5 },
+        .{ .body = "{\"level\":99}", .level = 99 },
+        .{ .body = "{\"level\":100}", .level = null },
+        .{ .body = "{\"level\":300}", .level = null },
+        .{ .body = "{\"level\":-1}", .level = null },
+        .{ .body = "{\"level\":1.0}", .level = null },
+        .{ .body = "{\"level\":1e0}", .level = null },
+        .{ .body = "{\"level\":\"1\"}", .level = null },
+        .{ .body = "{\"level\":true}", .level = null },
+        .{ .body = "{\"level\":null}", .level = null },
+        .{ .body = "{\"computed_level\":1}", .level = null },
+        .{ .body = "{\"level\":1,\"level\":2}", .level = null },
+        .{ .body = "[1]", .level = null },
+        .{ .body = "<html></html>", .level = null },
+        .{ .body = "", .level = null },
+    }) |case| {
+        if (case.level) |level|
+            try std.testing.expectEqual(level, try parseVipLevel(case.body))
+        else
+            try std.testing.expectError(error.InvalidSummaryResponse, parseVipLevel(case.body));
+    }
+}
+
+test "a VIP level is the account's: kept while its history is read again, gone with the account" {
+    var state: State = .{};
+    const first = try state.begin("42");
+    // Not known is not level 0.
+    try std.testing.expectEqual(@as(?u8, null), state.view().vip_level);
+    state.learnVipLevel(0);
+    try std.testing.expectEqual(@as(?u8, 0), state.view().vip_level);
+    try std.testing.expect(state.fail(first.attempt_id, .metask_service_unavailable));
+    const second = try state.begin("42");
+    try std.testing.expectEqual(@as(?u8, 0), state.view().vip_level);
+    state.learnVipLevel(2);
+    try std.testing.expectEqual(@as(?u8, 2), state.view().vip_level);
+    try std.testing.expect(state.fail(second.attempt_id, .deadline_exceeded));
+    try std.testing.expectEqual(@as(?u8, 2), state.view().vip_level);
+    _ = try state.begin("43");
+    try std.testing.expectEqual(@as(?u8, null), state.view().vip_level);
+    state.learnVipLevel(3);
+    try std.testing.expect(state.clear());
+    try std.testing.expectEqual(@as(?u8, null), state.view().vip_level);
 }

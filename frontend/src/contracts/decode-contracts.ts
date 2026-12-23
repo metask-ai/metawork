@@ -121,6 +121,7 @@ import {
   type ReasoningEffort,
   type ReasoningEffortChoice,
   type ReasoningEffortResult,
+  type VipLock,
   type NewTaskAdmissionView,
   type ModelMetadata,
   type ModelMetadataProvenance,
@@ -1483,6 +1484,12 @@ function decodeAccountAttempt(value: unknown, path: string) {
     safeDiagnostic,
   };
 }
+/** A VIP level as the Host takes one: two digits at most. */
+function vipLevelValue(value: unknown, path: string, min: 0 | 1) {
+  const level = numberValue(value, path);
+  if (level < min || level > 99) fail(path, "expected VIP level");
+  return level;
+}
 function decodeAccount(value: unknown, path: string): AccountView {
   const item = object(value, path, [
     "state",
@@ -1534,6 +1541,7 @@ function decodeAccount(value: unknown, path: string): AccountView {
     "operation",
     "usageEligibility",
     "history",
+    "vipLevel",
   ]);
   const operation = enumValue(
     summaryItem.operation,
@@ -1684,12 +1692,17 @@ function decodeAccount(value: unknown, path: string): AccountView {
     (history.availability !== "unavailable" || history.errorCode !== "none")
   )
     fail(historyPath, "disabled usage must remain unavailable");
+  const vipLevel =
+    summaryItem.vipLevel === null
+      ? null
+      : vipLevelValue(summaryItem.vipLevel, `${summaryPath}.vipLevel`, 0);
   if (
     state !== "authenticated" &&
     (operation !== "idle" ||
       usageEligibility !== "unknown" ||
       history.availability !== "unavailable" ||
-      history.errorCode !== "none")
+      history.errorCode !== "none" ||
+      vipLevel !== null)
   )
     fail(summaryPath, "a non-authenticated Account must hide its summary");
   const avatarRevision =
@@ -1709,7 +1722,7 @@ function decodeAccount(value: unknown, path: string): AccountView {
     phoneHint,
     errorCode,
     safeDiagnostic,
-    summary: { operation, usageEligibility, history },
+    summary: { operation, usageEligibility, history, vipLevel },
     avatarRevision,
   };
 }
@@ -1876,6 +1889,13 @@ function decodeReasoningEffortChoice(
     fail(`${path}.selected`, "expected one of the offered efforts");
   return { efforts, selected };
 }
+function decodeVipLock(value: unknown, path: string): VipLock {
+  const { minLevel } = object(value, path, ["minLevel"]);
+  return {
+    minLevel:
+      minLevel === null ? null : vipLevelValue(minLevel, `${path}.minLevel`, 1),
+  };
+}
 function decodeCatalogModels(value: unknown, path: string): CatalogModelView[] {
   const models = arrayValue(value, path, (value, modelPath) => {
     const model = object(value, modelPath, [
@@ -1884,6 +1904,7 @@ function decodeCatalogModels(value: unknown, path: string): CatalogModelView[] {
       "metadata",
       "metadataProvenance",
       "reasoningEffort",
+      "vipLock",
     ]);
     return {
       id: stringValue(model.id, `${modelPath}.id`),
@@ -1898,6 +1919,11 @@ function decodeCatalogModels(value: unknown, path: string): CatalogModelView[] {
         model.reasoningEffort,
         `${modelPath}.reasoningEffort`,
         decodeReasoningEffortChoice,
+      ),
+      vipLock: nullableObject(
+        model.vipLock,
+        `${modelPath}.vipLock`,
+        decodeVipLock,
       ),
     };
   });
@@ -3068,7 +3094,8 @@ function decodeEnvironmentFault(
 
 /**
  * The one guidance the Host gives each first-party reason (`runFeedback` in
- * src/product/task/policy.zig). Recharge never comes without its reason.
+ * src/product/task/policy.zig). A Metask page to open never comes without its
+ * reason.
  */
 const providerReasonGuidance: Record<
   (typeof runProviderReasons)[number],
@@ -3076,6 +3103,8 @@ const providerReasonGuidance: Record<
 > = {
   metask_insufficient_balance: "recharge",
   metask_account_suspended: "none",
+  metask_vip_level_required: "membership",
+  metask_concurrency_limited: "none",
 };
 
 function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
@@ -3206,7 +3235,7 @@ function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
           );
         if (
           reason === null
-            ? guidance === "recharge"
+            ? guidance === "recharge" || guidance === "membership"
             : guidance !== providerReasonGuidance[reason]
         )
           fail(feedbackPath, "guidance must match its provider reason");

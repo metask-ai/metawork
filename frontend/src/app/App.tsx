@@ -954,26 +954,26 @@ function AppContent() {
     (entry) =>
       entry &&
       !entry.key.startsWith("task:project:") &&
-      // A recharge page a Run's card asked for answers on that card.
-      !entry.key.startsWith("account:recharge:run:") &&
+      // A Metask page a Run's card asked for answers on that card.
+      !entry.key.startsWith("account:page:run:") &&
       entry.audience.scope === "task" &&
       entry.audience.taskId === activeTask?.id,
   );
   const composerCatalogFeedback =
     statuses.entries[`composer-catalog:${composerDraftScope}`];
-  // The Run of the shown Task whose card asked for the recharge page that
-  // did not open, the latest one if several did (features/account).
-  const rechargeFailedRunId =
+  // The Run of the shown Task whose card asked for a Metask page that did
+  // not open, the latest one if several did (features/account).
+  const pageFailedRunId =
     Object.values(statuses.entries)
       .filter(
         (entry) =>
           entry?.tone === "attention" &&
-          entry.key.startsWith("account:recharge:run:") &&
+          entry.key.startsWith("account:page:run:") &&
           entry.audience.scope === "task" &&
           entry.audience.taskId === activeTask?.id,
       )
       .sort((left, right) => (right?.cycle ?? 0) - (left?.cycle ?? 0))[0]
-      ?.key.slice("account:recharge:run:".length) ?? null;
+      ?.key.slice("account:page:run:".length) ?? null;
   // The Composer as the workbench shows it (features/composer), with what
   // other features give it.
   const composerFooter = (
@@ -1023,6 +1023,10 @@ function AppContent() {
             }
           : undefined
       }
+      membership={{
+        disabled: bridgeUnavailable || accountBusy,
+        open: () => account.openMembership(),
+      }}
       skillReadFailure={<SkillReadFailure scope={composerSkills} />}
       reasoningEffort={reasoningEffort}
       conversationFiles={filesInConversation}
@@ -1604,14 +1608,16 @@ function AppContent() {
                 requestingStop={composerState.submission.requestingStop}
                 onShowOutputs={taskPanel.showOutputs}
                 onInspectDraft={() => composer.current?.focus()}
-                recharge={{
+                metaskPages={{
                   available: snapshot.account.state === "authenticated",
                   busy: accountBusy,
-                  onOpen: (runId) => {
-                    if (activeTask)
-                      account.openRecharge({ taskId: activeTask.id, runId });
+                  onOpen: (page, runId) => {
+                    if (!activeTask) return;
+                    const origin = { taskId: activeTask.id, runId };
+                    if (page === "recharge") account.openRecharge(origin);
+                    else account.openMembership(origin);
                   },
-                  failedRunId: rechargeFailedRunId,
+                  failedRunId: pageFailedRunId,
                 }}
                 onPreviewFile={taskPanel.openFilePreview}
                 workspaceRoot={

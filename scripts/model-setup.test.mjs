@@ -1001,6 +1001,22 @@ test("Host preparation, failures and default selection are not first-use setup",
     reason: "choose",
     action: "choose_model",
   });
+  // A chosen model above the account's level is told apart from one gone.
+  const signedIn = structuredClone(state);
+  signedIn.account.state = "authenticated";
+  Object.assign(signedIn.models.providers[0], {
+    catalogState: "ready",
+    errorCode: "none",
+  });
+  const selected = { sourceId: "metask", modelId: "model" };
+  for (const [locked, reason] of [
+    [true, "model_locked"],
+    [false, "model_unavailable"],
+  ])
+    assert.deepEqual(
+      classify(signedIn, { selected, locked, hasReadyModels: true }),
+      { reason, action: "choose_model" },
+    );
   state.models.availability = "loading";
   assert.deepEqual(classify(state), { reason: "loading", action: null });
 });

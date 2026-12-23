@@ -58,14 +58,14 @@ export function TaskConversation({
   | "renderPendingUi"
   | "onReport"
   | "onRunError"
-  | "recharge"
+  | "metaskPages"
   | "renderRunSupplement"
   | "webLink"
   | "onOpenSentAttachment"
 >) {
   const { generation, unavailable } = useHostSession();
   const navigation = useNavigationActions();
-  const recharge = given.recharge;
+  const metaskPages = given.metaskPages;
   return (
     <>
       <TaskContent
@@ -104,7 +104,7 @@ export function TaskConversation({
         onOpenSettings={navigation.openSettings}
         onOpenConnectors={() => navigation.openAppPage("mcp")}
         connectorNames={connectorNames}
-        recharge={given.recharge}
+        metaskPages={given.metaskPages}
         onPreviewFile={given.onPreviewFile}
         loadRunTools={run.loadRunTools}
         securityEpoch={snapshot.securityEpoch}
@@ -122,14 +122,14 @@ export function TaskConversation({
         onRespond={given.onRespond}
         renderPendingUi={given.renderPendingUi}
       />
-      {task && recharge?.available && !unavailable && (
+      {task && metaskPages?.available && !unavailable && (
         <BalanceRechargePrompt
           key={`${generation}:${snapshot.securityEpoch}:${snapshot.historyEpoch}:${snapshot.account.accountId}:${task.id}`}
           task={task}
           covered={covered}
-          busy={recharge.busy}
+          busy={metaskPages.busy}
           returnFocus={composer}
-          onOpenRecharge={recharge.onOpen}
+          onOpenRecharge={(runId) => metaskPages.onOpen("recharge", runId)}
         />
       )}
     </>

@@ -66,6 +66,7 @@ pub const Projection = struct {
     history_synced_at_unix_ms: FixedText(account.Limits.decimal_bytes) = .{},
     history_error_code: account.ErrorCode = .none,
     history_safe_diagnostic: FixedText(account.Limits.safe_diagnostic_bytes) = .{},
+    vip_level: ?u8 = null,
     avatar_revision: ?u64 = null,
 
     pub fn init(allocator: std.mem.Allocator) std.mem.Allocator.Error!Projection {
@@ -115,6 +116,7 @@ pub const Projection = struct {
         self.history_synced_at_unix_ms.setNoFail(summary.history.synced_at_unix_ms);
         self.history_error_code = summary.history.error_code;
         self.history_safe_diagnostic.setNoFail(summary.history.safe_diagnostic);
+        self.vip_level = summary.vip_level;
         self.avatar_revision = source.avatar_revision;
     }
 
@@ -159,6 +161,7 @@ pub const Projection = struct {
                     .error_code = self.history_error_code,
                     .safe_diagnostic = self.history_safe_diagnostic.view(),
                 },
+                .vip_level = self.vip_level,
             },
             .avatar_revision = self.avatar_revision,
         };
@@ -216,6 +219,7 @@ test "Account projection copies the complete summary without allocating" {
                     .days = &history_days,
                     .synced_at_unix_ms = "1720000000000",
                 },
+                .vip_level = 3,
             },
         },
     };
@@ -228,5 +232,6 @@ test "Account projection copies the complete summary without allocating" {
     try std.testing.expectEqualStrings("2025-09-15", view.summary.history.start_date);
     try std.testing.expectEqualStrings("10", view.summary.history.days[0].total_tokens);
     try std.testing.expectEqual(@as(?u64, 7), view.avatar_revision);
+    try std.testing.expectEqual(@as(?u8, 3), view.summary.vip_level);
     try std.testing.expectEqual(allocations_after_init, failing.alloc_index);
 }

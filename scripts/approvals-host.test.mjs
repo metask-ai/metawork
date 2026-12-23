@@ -590,6 +590,7 @@ test("the approval step follows the account's: its announcement is the one read"
     Object.assign(account.summary, {
       operation: "idle",
       usageEligibility: "unknown",
+      vipLevel: null,
     });
     Object.assign(account.summary.history, {
       availability: "unavailable",

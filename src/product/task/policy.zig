@@ -448,6 +448,7 @@ pub const RunGuidance = enum {
     account_settings,
     model_settings,
     recharge,
+    membership,
     review_context,
     revise_instruction,
     wait,
@@ -464,6 +465,19 @@ pub const RunProviderReason = enum {
     metask_insufficient_balance,
     /// The account itself is suspended; signing in again does not help.
     metask_account_suspended,
+    /// The account's VIP level is too low for the model.
+    metask_vip_level_required,
+    /// As many of the account's requests are underway as it may have.
+    metask_concurrency_limited,
+
+    /// Whether only the user's account can clear it, so the same request
+    /// meets the same answer until it does. Requests that end clear the last.
+    fn standsUntilAccountChanges(self: RunProviderReason) bool {
+        return switch (self) {
+            .metask_insufficient_balance, .metask_account_suspended, .metask_vip_level_required => true,
+            .metask_concurrency_limited => false,
+        };
+    }
 };
 
 /// Why a Run ended and the one place that can fix it, if any. What may be
@@ -478,6 +492,8 @@ pub const RunFeedback = struct {
 const metask_error_codes = [_]struct { code: []const u8, reason: RunProviderReason }{
     .{ .code = "insufficient_balance", .reason = .metask_insufficient_balance },
     .{ .code = "account_suspended", .reason = .metask_account_suspended },
+    .{ .code = "vip_level_required", .reason = .metask_vip_level_required },
+    .{ .code = "concurrency_limited", .reason = .metask_concurrency_limited },
 };
 
 /// Advice never grants execution, login, payment, or model mutation authority.
@@ -495,6 +511,9 @@ pub fn runFeedback(
         .metask_insufficient_balance => .recharge,
         // Only the Metask website can say why, so no action here helps.
         .metask_account_suspended => .none,
+        .metask_vip_level_required => .membership,
+        // Its own words already say to wait for the others.
+        .metask_concurrency_limited => .none,
     } else switch (outcome) {
         .completed, .dependency_contract_failure => .none,
         .cancelled => .none,
@@ -869,6 +888,47 @@ test "a suspended Metask account is told apart from a refused login" {
     try std.testing.expectEqual(.none, suspended.guidance);
     detail.source = .custom_provider;
     try std.testing.expectEqual(@as(?RunProviderReason, null), runFeedback(.failed, .provider_failure, &detail, null).reason);
+}
+
+test "a level too low for the model and too many requests at once are told by their codes alone" {
+    const Case = struct { code: []const u8, category: agent.ModelError.Category, status: u16, reason: RunProviderReason, guidance: RunGuidance, near: []const []const u8 };
+    for ([_]Case{
+        .{ .code = "vip_level_required", .category = .permission, .status = 403, .reason = .metask_vip_level_required, .guidance = .membership, .near = &.{ "VIP_LEVEL_REQUIRED", "vip_level_required ", "vip_level", "vip_required", "level_required" } },
+        .{ .code = "concurrency_limited", .category = .rate_limited, .status = 429, .reason = .metask_concurrency_limited, .guidance = .none, .near = &.{ "Concurrency_Limited", " concurrency_limited", "concurrency_limit", "rate_limited", "concurrency_limited_v2" } },
+    }) |case| {
+        var detail: task_state.RunModelError = .{ .source = .metask, .detail = try agent.ModelError.init(.{
+            .run_id = 1,
+            .category = case.category,
+            .code = case.code,
+            .message = "gateway words",
+            .http_status = case.status,
+            .retry = .retryable,
+            .attempts = 3,
+        }) };
+        const told = runFeedback(.failed, .provider_failure, &detail, null);
+        try std.testing.expectEqual(@as(?RunProviderReason, case.reason), told.reason);
+        try std.testing.expectEqual(case.guidance, told.guidance);
+        // Neither the category nor the status carries it, and it is Metask's alone.
+        detail.detail.category = .unknown;
+        try std.testing.expectEqual(@as(?RunProviderReason, case.reason), runFeedback(.failed, .provider_failure, &detail, null).reason);
+        detail.source = .custom_provider;
+        try std.testing.expectEqual(@as(?RunProviderReason, null), runFeedback(.failed, .provider_failure, &detail, null).reason);
+        for (case.near) |code| {
+            const near: task_state.RunModelError = .{ .source = .metask, .detail = try agent.ModelError.init(.{
+                .run_id = 1,
+                .category = case.category,
+                .code = code,
+                .type = case.code,
+                .message = case.code,
+                .http_status = case.status,
+                .retry = .retryable,
+                .attempts = 3,
+            }) };
+            const plain = runFeedback(.failed, .provider_failure, &near, null);
+            try std.testing.expectEqual(@as(?RunProviderReason, null), plain.reason);
+            try std.testing.expect(plain.guidance != .membership);
+        }
+    }
 }
 
 test "settings advice names a page only when that page alone can fix the provider failure" {
@@ -1646,7 +1706,7 @@ fn retryable(run: *const task_state.RunRecord) bool {
     const terminal = task_state.productTerminalPayload(run) orelse return false;
     if (terminal.outcome != .failed or terminal.cause != .provider_failure) return false;
     const failure = terminal.model_error orelse return false;
-    if (providerReason(failure) != null) return false;
+    if (providerReason(failure)) |reason| if (reason.standsUntilAccountChanges()) return false;
     return switch (failure.detail.category) {
         .timeout, .connection, .stream_interrupted => true,
         .rate_limited, .overloaded, .server_error => failure.detail.retry == .retryable,
@@ -3293,10 +3353,12 @@ test "a request the model service failed is sent again, where the same request m
         };
         try std.testing.expectEqual(expected, recoveryDecision(&task, run, open_facts));
     };
-    // What only the user's account can clear comes first.
+    // What only the user's account can clear comes first; a limit the other
+    // requests' end clears is retried like any other.
     for (metask_error_codes) |entry| {
         failure = try modelFailure(.metask, .rate_limited, .retryable, entry.code);
-        try std.testing.expectEqual(plain, recoveryDecision(&task, run, open_facts));
+        const expected: RecoveryDecision = if (entry.reason == .metask_concurrency_limited) .retry else plain;
+        try std.testing.expectEqual(expected, recoveryDecision(&task, run, open_facts));
     }
     failure = try modelFailure(.custom_provider, .connection, .retryable, null);
     // Retried after a compaction too, but not a turn the Conversation lost:

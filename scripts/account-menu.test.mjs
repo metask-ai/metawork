@@ -140,7 +140,7 @@ function identityElement(callbacks, accountView = account, locale = "en-US") {
       },
     },
     createElement(AccountIdentity, {
-      account: accountView,
+      account: { summary: { vipLevel: null }, ...accountView },
       updates: updatesWith(upToDate),
       onOpenWebsite() {},
       active: false,
@@ -260,6 +260,46 @@ test("authenticated account identity shows a compact person avatar without an ic
 
   assert.equal(within(menu).queryByRole("radiogroup"), null);
   assert.equal(within(menu).queryByRole("radio"), null);
+});
+
+test("the account menu shows the VIP level the Host learned, and nothing while it is not known", async () => {
+  const user = userEvent.setup({ document: dom.window.document });
+  const name = "A display name far too long for one line of the account menu";
+  for (const [vipLevel, label] of [
+    [0, "VIP0"],
+    [1, "VIP1"],
+    [5, "VIP5"],
+    [null, null],
+  ]) {
+    renderIdentity(
+      {},
+      {
+        state: "authenticated",
+        actions: actions({ logout: true }),
+        displayName: name,
+        summary: { vipLevel },
+      },
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Account and application menu" }),
+    );
+    const menu = await screen.findByRole("menu");
+    const heading = menu.querySelector(".account-menu-heading");
+    // The whole name, and the level after it.
+    assert.equal(heading.querySelector("strong").title, name);
+    assert.equal(heading.textContent, name + (label ?? ""));
+    assert.doesNotMatch(menu.textContent, /membership|Recharge/i);
+    cleanup();
+  }
+  // Signing out shows none, whatever the last account had.
+  renderIdentity(
+    {},
+    { state: "signed_out", actions: actions({ login: true }) },
+  );
+  await user.click(
+    screen.getByRole("button", { name: /Account and application menu/ }),
+  );
+  assert.doesNotMatch((await screen.findByRole("menu")).textContent, /VIP/);
 });
 
 test("authenticated account without a username uses its email hint", () => {

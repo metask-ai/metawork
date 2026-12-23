@@ -101,6 +101,37 @@ test("a new Task resolves its starting preference into an explicit source-qualif
   );
 });
 
+test("a selected model the account's level locks stays selected, with its reason and no target", () => {
+  const models = metaskModels();
+  models.providers[0].models[0].vipLock = { minLevel: 3 };
+  for (const requested of [null, { sourceId: "metask", modelId: "model-1" }]) {
+    const state = newTaskModelSelectionState(models, requested);
+    assert.equal(state.selectedModelLabel, "Model one");
+    assert.equal(
+      state.selectedModelId,
+      modelOptionId({ sourceId: "metask", modelId: "model-1" }),
+    );
+    assert.equal(state.valid, false);
+    assert.equal(state.intent, null);
+    assert.deepEqual(state.vipLock, { minLevel: 3 });
+    // The menu stays open to every model, in the catalog's order.
+    assert.equal(state.editable, true);
+    assert.deepEqual(
+      state.options.map((option) => [option.displayName, option.vipLock]),
+      [
+        ["Model one", { minLevel: 3 }],
+        ["Model two", undefined],
+      ],
+    );
+  }
+  // The next catalog opens it, and the same choice is good again.
+  models.providers[0].models[0].vipLock = null;
+  const opened = newTaskModelSelectionState(models, null);
+  assert.equal(opened.valid, true);
+  assert.equal(opened.vipLock, null);
+  assert.equal(opened.intent.targetModelRef.modelId, "model-1");
+});
+
 test("a saved Metask display name selects the current ID and generations", () => {
   const models = metaskModels();
   models.defaultSelectionDisplayName = "Model one";
