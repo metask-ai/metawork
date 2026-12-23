@@ -2252,7 +2252,9 @@ export type PersistenceRecoveryOutcome =
   | "unavailable"
   | "failed"
   | "outcome_unknown"
-  | "shutting_down";
+  | "shutting_down"
+  /** Nothing was replaced: the store can be read now, after a restart. */
+  | "readable";
 export type WorkspaceView = {
   id: string;
   epoch: string;

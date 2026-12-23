@@ -6,8 +6,9 @@ import { useTaskListContext } from "./hooks/task-list.ts";
 
 /**
  * The Task list's notice that the saved Task history cannot be used, with
- * the recovery the Host offers for it. A degraded history, or none, shows
- * nothing here.
+ * the recovery the Host offers for it: none the first time the history could
+ * not be read, since a restart usually ends that. A degraded history, or
+ * none, shows nothing here.
  */
 export function TaskHistoryRecovery({
   capabilities,
@@ -24,21 +25,31 @@ export function TaskHistoryRecovery({
   const { unavailable } = useHostSession();
   const { recoverHistory } = useTaskListContext();
   const health = capabilities.taskHistoryPersistenceHealth;
+  const recoverable = capabilities.taskHistoryRecoveryAvailable;
   if (health === "ready" || health === "degraded" || health === "unavailable")
     return null;
   return (
     <ConfirmationNotice
       className="task-persistence-error"
-      message={t(`task.persistence.${health}`)}
+      message={t(
+        health === "read_failed" && recoverable
+          ? "task.persistence.read_failed_again"
+          : `task.persistence.${health}`,
+      )}
       detail={t("persistence.recovery.original_retained")}
       actionLabel={t("persistence.recovery.action")}
       dialogTitle={t("persistence.recovery.task.title")}
-      dialogDescription={t("persistence.recovery.task.body")}
+      dialogDescription={t(
+        // Only these replace a history whose Tasks are not in the list.
+        health === "read_failed" || health === "corrupt"
+          ? "persistence.recovery.task.body_unread"
+          : "persistence.recovery.task.body",
+      )}
       cancelLabel={t("persistence.recovery.cancel")}
       confirmLabel={t("persistence.recovery.confirm")}
       pendingLabel={t("persistence.recovery.running")}
       failureMessage={t("persistence.recovery.failed")}
-      actionAvailable={capabilities.taskHistoryRecoveryAvailable}
+      actionAvailable={recoverable}
       disabled={unavailable}
       onConfirm={() => recoverHistory(revision)}
     />

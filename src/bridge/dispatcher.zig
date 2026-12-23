@@ -7421,6 +7421,7 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
             error.WorkspaceIdentityUntrusted,
             error.WorkspaceRemovalInProgress,
             error.ScheduledTaskPersistenceUnavailable,
+            error.TaskPersistenceUnavailable,
             error.ScheduledTaskEpochMismatch,
             error.UnknownScheduledTask,
             error.ScheduledTaskNeedsAttention,

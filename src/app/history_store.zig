@@ -10,6 +10,8 @@ const wire = @import("metawork_product_task").history;
 pub const file_name = "workbench-history.sqlite";
 const import_name = ".workbench-history.import.sqlite";
 const recovery_prefix = ".workbench-history.sqlite-recovery.";
+/// Empty. There while the last start could not read the history.
+const unread_name = ".workbench-history.unread";
 const Credential = struct {
     bytes: [4096]u8 = @splat(0),
     length: usize = 0,
@@ -132,7 +134,15 @@ pub const Store = struct {
     pending: ?product.PreparedHistoryCommit = null,
     pending_publication: ?[32]u8 = null,
     incompatible: bool = false,
+    /// The history on disk was not taken: no commit, maintenance or other
+    /// write may reach it. Only a recovery replaces it.
     restore_failed: bool = true,
+    /// With `restore_failed`: what is on disk was read and cannot be used.
+    /// Otherwise it only could not be read, which says nothing about it.
+    damaged: bool = false,
+    /// With `restore_failed`: the start before this one could not read the
+    /// history either.
+    unread_before: bool = false,
     /// The history migrations this build knows; a test sets an older prefix
     /// to act as a build from before a migration.
     migrations: []const sql.Migration = product.history_migrations,
@@ -141,6 +151,8 @@ pub const Store = struct {
     credentials: std.ArrayList(*Credential) = .empty,
     credential_capacity_failed: bool = false,
     publish_sync_fault: bool = false,
+    /// Why opening the file fails, as a full disk or a lack of memory would.
+    open_fault: ?anyerror = null,
     random_fault: bool = false,
     security_epoch: u64 = 1,
     requires_reopen: bool = false,
@@ -195,6 +207,7 @@ pub const Store = struct {
     }
 
     fn open(self: *Store) !void {
+        if (builtin.is_test) if (self.open_fault) |err| return err;
         const database = sqlite.Database.create(self.io, self.allocator, .{ .file = self.path }, self.migrations) catch |err| {
             if (err == error.VersionUnknown) self.incompatible = true;
             return err;
@@ -226,7 +239,18 @@ pub const Store = struct {
         self.initial_migrations_applied = 0;
         self.legacy_import_failed = false;
         self.import_degraded = false;
-        errdefer self.restore_failed = true;
+        return self.take(allocator, new_history_floor) catch |err| {
+            self.restore_failed = true;
+            self.damaged = isDamage(err);
+            if (!self.damaged and !self.incompatible) self.unread_before = self.noteUnread();
+            // Nothing writes to a history that was not taken, and whoever
+            // repairs the file finds it closed.
+            self.close();
+            return err;
+        };
+    }
+
+    fn take(self: *Store, allocator: std.mem.Allocator, new_history_floor: u64) !?wire.RecoveredState {
         if (!try self.exists(file_name)) {
             if (try self.hasSqlRecoveryEvidence()) return error.RecoveryPending;
             const original = self.legacy.loadAlloc(allocator) catch |err| {
@@ -277,8 +301,7 @@ pub const Store = struct {
         const relocations = try product.loadHistoryRelocations(arena.allocator(), self.database.?.capability());
         if (self.database.?.capability().maintain(.confirm) != .ok) return error.ReadFailed;
         try self.syncPublished();
-        self.restore_failed = false;
-        self.requires_reopen = false;
+        self.taken();
         return .{ .arena = arena, .value = loaded.value, .preserved = loaded.preserved, .degraded = self.import_degraded, .relocations = relocations };
     }
 
@@ -398,9 +421,25 @@ pub const Store = struct {
         const published = product.loadHistory(arena.allocator(), self.allocator, self.database.?.capability(), self.limits) catch return error.PublishOutcomeUnknown;
         self.repository.?.seed(published.value, published.preserved) catch return error.PublishOutcomeUnknown;
         self.pending_publication = null;
+        self.taken();
+        self.legacy_import_failed = false;
+    }
+
+    /// The history on disk is the one this process holds.
+    fn taken(self: *Store) void {
         self.restore_failed = false;
         self.requires_reopen = false;
-        self.legacy_import_failed = false;
+        self.legacy.dir.deleteFile(self.io, unread_name) catch {};
+    }
+
+    /// Leaves word for the next start that this one could not read the
+    /// history; whether the last one had. Best effort: without it the next
+    /// start only takes its own failure for the first.
+    fn noteUnread(self: *Store) bool {
+        const note = self.legacy.dir.createFile(self.io, unread_name, .{ .exclusive = true, .resolve_beneath = true }) catch |err|
+            return err == error.PathAlreadyExists;
+        note.close(self.io);
+        return false;
     }
 
     fn newToken(self: *Store) !wire.CommitToken {
@@ -594,6 +633,7 @@ pub const Store = struct {
             if (self.resolvePending() == .outcome_unknown) return .outcome_unknown;
             return self.commitLocked(candidate);
         }
+        if (self.restore_failed and !self.replaceable(candidate)) return .failed;
         const token = self.newToken() catch return .failed;
         candidate.token = token;
         self.publish(candidate.value, candidate.preserved, true, token) catch |err| {
@@ -602,6 +642,23 @@ pub const Store = struct {
             return .failed;
         };
         return .committed;
+    }
+
+    /// Looks again at a history the start could not take, since what kept it
+    /// may be over. A history that reads now is never replaced; one that
+    /// still cannot be read is only when the last start could not either.
+    fn replaceable(self: *Store, candidate: *wire.Candidate) bool {
+        const again = self.refreshConfirmedWithCause();
+        self.close();
+        if (again) |_| {
+            candidate.readable = true;
+            return false;
+        } else |err| {
+            // Nothing is there to replace.
+            if (err == error.FileNotFound or isDamage(err) or self.unread_before) return true;
+            candidate.failure_origin = log.storageFailureOrigin(err);
+            return false;
+        }
     }
 
     fn resolvePublication(self: *Store) bool {
@@ -616,8 +673,7 @@ pub const Store = struct {
         if (self.database.?.capability().maintain(.confirm) != .ok) return false;
         self.syncPublished() catch return false;
         self.pending_publication = null;
-        self.restore_failed = false;
-        self.requires_reopen = false;
+        self.taken();
         return true;
     }
 
@@ -663,7 +719,7 @@ pub const Store = struct {
         // This pass is the maintenance; the release need not run it again.
         _ = self.maintenance_due.swap(false, .seq_cst);
         const ready = self.maintenanceReady();
-        return .{ .epoch = epoch, .restore_failed = self.restore_failed, .ready = ready };
+        return .{ .epoch = epoch, .ready = ready };
     }
 
     fn registerCredential(self: *Store, value: []const u8, retained: bool) void {
@@ -781,6 +837,30 @@ pub const Store = struct {
         self.requires_reopen = false;
     }
 };
+
+/// Whether `err` means that the history was read and cannot be used. Any
+/// other failure, an unknown one included, only means that it was not read:
+/// in use, no permission, a disk error or a full disk, no memory, an upgrade
+/// that did not finish.
+fn isDamage(err: anyerror) bool {
+    return switch (err) {
+        // SQLite: damaged, or no database at all.
+        error.Corrupt,
+        // A database without a history, or with one that breaks its rules.
+        error.EmptyHistory,
+        error.MissingState,
+        error.MissingColumn,
+        error.Invalid,
+        // Only what an interrupted recovery left is there.
+        error.RecoveryPending,
+        // The older format, imported once, and a Task that cannot be restored.
+        error.TaskStoreEmpty,
+        error.TaskStoreTooLarge,
+        error.TaskStoreCorrupt,
+        => true,
+        else => false,
+    };
+}
 
 fn commitFixture(store: *Store, bytes: []const u8, confirmed: bool) wire.Commit {
     var recovered = wire.decodeRecovering(store.allocator, bytes, store.limits) catch return .failed;
@@ -1050,7 +1130,7 @@ test "SQLite history failed reopen and explicit publication both allow a new Tas
     }
 }
 
-fn testHistory(a: std.mem.Allocator, task_count: usize, run_count: usize, body: []const u8) !wire.StateWire {
+pub fn testHistory(a: std.mem.Allocator, task_count: usize, run_count: usize, body: []const u8) !wire.StateWire {
     const workspaces = try a.alloc(wire.WorkspaceWire, 1);
     workspaces[0] = .{ .id = 1, .epoch = 1, .kind = "manual", .canonical_root = if (builtin.os.tag == .windows) "C:/history" else "/history", .display_name = "history", .visible = true, .recent_order = 1 };
     const tasks = try a.alloc(wire.TaskWire, task_count);
@@ -2008,6 +2088,88 @@ test "SQLite history reopens a poisoned maintenance connection before retry" {
     bytes = try wire.encodeAlloc(arena.allocator(), state, .{}, store.limits);
     try std.testing.expectEqual(wire.Commit.committed, commitFixture(&store, bytes, true));
     try std.testing.expect(!store.requires_reopen);
+}
+
+test "SQLite history that cannot be opened or upgraded stays as it was, and is taken once it can" {
+    const a = std.testing.allocator;
+    for ([_]anyerror{ error.StorageFull, error.OutOfMemory, error.Busy, error.PathUnavailable, error.MigrationFailed, error.Unexpected }) |fault| {
+        var temporary = std.testing.tmpDir(.{});
+        defer temporary.cleanup();
+        const directory = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a);
+        defer a.free(directory);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const bytes = try wire.encodeAlloc(arena.allocator(), try testHistory(arena.allocator(), 1, 1, "kept words"), .{}, product.persistenceLimits(.{}, 0));
+        {
+            var store = try Store.init(std.testing.io, a, directory);
+            defer store.deinit();
+            if (try store.loadFixtureAlloc(a)) |loaded| a.free(loaded);
+            try std.testing.expectEqual(wire.Commit.committed, commitFixture(&store, bytes, true));
+        }
+        const before = try temporary.dir.readFileAlloc(std.testing.io, file_name, a, .limited(16 * 1024 * 1024));
+        defer a.free(before);
+        for ([_]bool{ false, true }) |again| {
+            var store = try Store.init(std.testing.io, a, directory);
+            defer store.deinit();
+            store.open_fault = fault;
+            try std.testing.expectError(fault, store.loadFixtureAlloc(a));
+            try std.testing.expect(store.restore_failed and !store.damaged);
+            try std.testing.expectEqual(again, store.unread_before);
+            var state = (try wire.decodeRecovering(a, bytes, store.limits));
+            defer state.deinit();
+            var candidate: wire.Candidate = .{ .value = state.value, .preserved = state.preserved };
+            // The second start may give it up, but it reads again by then.
+            if (again) store.open_fault = null;
+            try std.testing.expectEqual(wire.Commit.failed, store.recover(&candidate));
+            try std.testing.expectEqual(again, candidate.readable);
+            if (!again) {
+                const after = try temporary.dir.readFileAlloc(std.testing.io, file_name, a, .limited(16 * 1024 * 1024));
+                defer a.free(after);
+                try std.testing.expectEqualSlices(u8, before, after);
+            }
+        }
+        var store = try Store.init(std.testing.io, a, directory);
+        defer store.deinit();
+        try std.testing.expect(try store.exists(unread_name));
+        var restored = (try store.load(a, 1)).?;
+        defer restored.deinit();
+        try std.testing.expectEqualStrings("kept words", restored.value.tasks[0].runs[0].assistant);
+        try std.testing.expect(!try store.exists(unread_name));
+    }
+}
+
+test "SQLite history that was not taken gets no credential maintenance" {
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const directory = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(directory);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const bytes = try wire.encodeAlloc(arena.allocator(), try testHistory(arena.allocator(), 1, 1, "late-known-value"), .{}, product.persistenceLimits(.{}, 0));
+    {
+        var store = try Store.init(std.testing.io, a, directory);
+        defer store.deinit();
+        if (try store.loadFixtureAlloc(a)) |loaded| a.free(loaded);
+        try std.testing.expectEqual(wire.Commit.committed, commitFixture(&store, bytes, true));
+    }
+    {
+        var store = try Store.init(std.testing.io, a, directory);
+        defer store.deinit();
+        // Everything was read, and the disk refused the last step.
+        store.publish_sync_fault = true;
+        try std.testing.expectError(error.SyncFailed, store.loadFixtureAlloc(a));
+        store.publish_sync_fault = false;
+        try std.testing.expect(!store.syncCredentials(&.{"late-known-value"}, true, .{}).ready.?);
+        store.credential("late-known-value", true);
+        try std.testing.expectEqual(wire.Commit.failed, commitFixture(&store, bytes, true));
+        try std.testing.expect(store.instance() == null);
+    }
+    var store = try Store.init(std.testing.io, a, directory);
+    defer store.deinit();
+    var restored = (try store.load(a, 1)).?;
+    defer restored.deinit();
+    try std.testing.expectEqualStrings("late-known-value", restored.value.tasks[0].runs[0].assistant);
 }
 
 test "SQLite recovery failures never reuse a closed connection or retire a valid legacy store" {

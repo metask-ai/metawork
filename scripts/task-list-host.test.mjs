@@ -958,11 +958,13 @@ test("a damaged Task history offers recovery with the revision it shows and read
   assert.deepEqual(app.named(command.recoverHistory)[0][1], {
     expectedRevision: app.snapshot.revision,
   });
-  await app.answer(command.recoverHistory, { outcome: "stale_revision" });
+  // The history may read again by then: nothing is replaced, and a restart
+  // brings the Tasks back.
+  await app.answer(command.recoverHistory, { outcome: "readable" });
   await waitFor(() =>
     assertShown(
-      screen.queryByText(t("persistence.recovery.stale_revision")),
-      "the stale revision",
+      screen.queryByText(t("persistence.recovery.readable")),
+      "that the history can be read again",
     ),
   );
   // The confirmation stays open over the notice: confirm there again.
@@ -994,6 +996,55 @@ test("a damaged Task history offers recovery with the revision it shows and read
       "the Task history notice",
     ),
   );
+});
+
+test("a Task history that could not be read asks for a restart first, and offers to give it up only after another such start", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup(snapshot) {
+      snapshot.capabilities.taskHistoryPersistenceHealth = "read_failed";
+      snapshot.capabilities.taskHistoryRecoveryAvailable = false;
+    },
+  });
+  const notice = () => document.querySelector(".task-persistence-error");
+  const says = (id) =>
+    waitFor(() =>
+      assert.equal(notice()?.querySelector("span")?.textContent, t(id)),
+    );
+  const dialogSays = async (id) => {
+    fireEvent.click(within(notice()).getByRole("button"));
+    await waitFor(() => assertShown(screen.queryByText(t(id)), id));
+    fireEvent.click(
+      within(deleteDialog()).getByRole("button", {
+        name: t("persistence.recovery.cancel"),
+      }),
+    );
+    await waitFor(() => assertNotShown(deleteDialog(), "the confirmation"));
+  };
+  await says("task.persistence.read_failed");
+  assertNotShown(
+    within(notice()).queryByRole("button"),
+    "a button on the first notice",
+  );
+
+  app.snapshot.capabilities.taskHistoryRecoveryAvailable = true;
+  await app.publish();
+  await says("task.persistence.read_failed_again");
+  assertShown(
+    within(notice()).queryByText(t("persistence.recovery.original_retained")),
+    "that the file is kept",
+  );
+  await dialogSays("persistence.recovery.task.body_unread");
+
+  app.snapshot.capabilities.taskHistoryPersistenceHealth = "corrupt";
+  await app.publish();
+  await says("task.persistence.corrupt");
+  await dialogSays("persistence.recovery.task.body_unread");
+
+  // A write that failed replaces nothing the list does not show.
+  app.snapshot.capabilities.taskHistoryPersistenceHealth = "write_failed";
+  await app.publish();
+  await says("task.persistence.write_failed");
+  await dialogSays("persistence.recovery.task.body");
 });
 
 // Archive's own generation checks (main's rules): an answer that arrives

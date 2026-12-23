@@ -9441,6 +9441,7 @@ const persistenceRecoveryOutcomes = [
   "failed",
   "outcome_unknown",
   "shutting_down",
+  "readable",
 ] as const satisfies readonly PersistenceRecoveryOutcome[];
 export function decodePersistenceRecoveryResult(value: unknown) {
   const item = object(value, "$", ["outcome"]);

@@ -1087,6 +1087,9 @@ pub const PersistenceRecoveryOutcome = enum {
     failed,
     outcome_unknown,
     shutting_down,
+    /// Nothing was replaced: the store can be read now, and the next start
+    /// takes it.
+    readable,
 };
 pub const ScheduleNotificationKind = product_schedule.NotificationKind;
 pub const ScheduleNotification = product_schedule.Notification;
@@ -2156,7 +2159,7 @@ pub const Runtime = struct {
         var task_persistence_health: TaskPersistenceHealth =
             if (!configuration.task_persistence.enabled) .unavailable else if (configuration.task_persistence.restore_degraded) .degraded else .ready;
         if (configuration.task_persistence.restore_failed)
-            task_persistence_health = .read_failed;
+            task_persistence_health = if (configuration.task_persistence.restore_damaged) .corrupt else .read_failed;
         const checkpoint_store_health: checkpoint_store.Health =
             if (configuration.checkpoint_store.file_store != null and
             !configuration.checkpoint_store.open_failed)
@@ -2379,7 +2382,7 @@ pub const Runtime = struct {
         // Skill records name Workspace ids; the allocator must never hand out
         // an id they still claim, whatever history survived.
         control.workspace.reserveIdentity(control.skill.maxWorkspaceId());
-        _ = control.schedule.recoverInterruptedNoFail(
+        if (!control.history_writer.untaken()) _ = control.schedule.settleInterruptedNoFail(
             control.scheduleRedaction(),
         );
         if (control.schedule.takeChanged()) control.bumpRevision();
@@ -5767,6 +5770,7 @@ pub const Runtime = struct {
         defer self.publishScheduleChangesNoFail();
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
+        if (self.history_writer.untaken()) return error.TaskPersistenceUnavailable;
         const authority = self.scheduleAuthority();
         self.schedule.runNow(
             id,
@@ -5898,7 +5902,11 @@ pub const Runtime = struct {
     }
 
     pub fn recoverTaskHistory(self: *Runtime, expected_revision: u64) PersistenceRecoveryOutcome {
-        return self.history_writer.recover(expected_revision);
+        const outcome = self.history_writer.recover(expected_revision);
+        // The scheduled Tasks waited for a history; this pass settles and
+        // arms them.
+        if (outcome == .recovered) self.syncLifecycle();
+        return outcome;
     }
 
     pub fn recoverScheduledTaskStore(
@@ -7855,7 +7863,6 @@ pub const Runtime = struct {
         const store = self.checkpoint_store orelse return;
         self.task_runtime.reconcileCheckpointStoreNoFail(
             store,
-            &self.checkpoint_store_health,
             self.taskRuntimeCheckpointEffects(),
         );
     }
@@ -8862,10 +8869,7 @@ pub const Runtime = struct {
         // Maintenance is also not ready while the original transaction is
         // unresolved. Keep that stronger fact visible until token resolution.
         if (!ready and self.history_writer.health != .outcome_unknown) {
-            // The snapshot historically projects write_failed here even when
-            // the initial open failed. No credential write was attempted then.
-            const initial_failure = status.restore_failed and self.history_writer.health == .read_failed;
-            self.history_writer.markWriteFailed(if (initial_failure) null else .unknown);
+            self.history_writer.markWriteFailed(.unknown);
         }
     }
 
@@ -24046,6 +24050,7 @@ test "a history store from a newer build is never offered for recovery" {
     var control = try testRuntime();
     defer control.deinit();
     control.task_persistence = persistence.capability(null);
+    control.task_persistence.restore_unread_before = true;
     for ([_]TaskPersistenceHealth{ .read_failed, .corrupt, .write_failed }) |health| {
         control.history_writer.health = health;
         control.task_persistence.restore_incompatible = false;
@@ -28428,7 +28433,7 @@ test "history allowance admits more than sixteen Runs beyond the old shared proj
     var owned = try control.history_writer.captureCandidate(null);
     defer owned.deinit();
     try std.testing.expectEqual(@as(usize, 25), owned.candidate.value.tasks[0].runs.len);
-    try std.testing.expect(task_persistence.validateCandidate(&owned.candidate.value, control.taskPersistenceLimits()) == null);
+    try std.testing.expect(try task_persistence.validateCandidate(std.testing.allocator, &owned.candidate.value, control.taskPersistenceLimits()) == null);
 }
 
 test "directory selection at capacity preserves entry intent until successful creation or explicit add" {

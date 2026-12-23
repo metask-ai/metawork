@@ -498,8 +498,10 @@ pub const Runtime = struct {
     /// claims and registers it, Product Control launches it once Schedule's
     /// call has returned and settles the result back (`settleLaunch`).
     /// In memory only: a claim a crash leaves is interrupted at the next
-    /// start (`recoverInterruptedNoFail`).
+    /// start (`settleInterruptedNoFail`).
     pending_launch: ?PendingLaunch = null,
+    /// Whether the claims an earlier process left were settled.
+    interrupted_settled: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -938,7 +940,8 @@ pub const Runtime = struct {
         tasks: TaskEffects,
     ) bool {
         self.completion_confirmation_failed_task = null;
-        var changed = self.reconcileWorkspaceNoFail(binding, redaction);
+        var changed = self.settleInterruptedNoFail(redaction);
+        changed = self.reconcileWorkspaceNoFail(binding, redaction) or changed;
         changed = self.reconcileCompletionNoFail(tasks, redaction) or changed;
         return changed;
     }
@@ -1586,7 +1589,11 @@ pub const Runtime = struct {
         return true;
     }
 
-    pub fn recoverInterruptedNoFail(self: *Runtime, redaction: Redaction) bool {
+    /// Settles once, before anything else is judged, what an earlier process
+    /// claimed and never launched.
+    pub fn settleInterruptedNoFail(self: *Runtime, redaction: Redaction) bool {
+        if (self.interrupted_settled) return false;
+        self.interrupted_settled = true;
         if (self.persistence_health != .ready) return false;
         const interrupted = for (self.store.items) |entry| {
             const item = entry orelse continue;
@@ -3899,7 +3906,7 @@ test "startup claim recovery is fail closed on allocation failure and explicit r
         try runtime.store.markSkipped(item, 200, 200, 0);
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = index });
         runtime.allocator = failing.allocator();
-        const recovered = runtime.recoverInterruptedNoFail(redaction);
+        const recovered = runtime.settleInterruptedNoFail(redaction);
         runtime.allocator = std.testing.allocator;
         if (!recovered) {
             try std.testing.expectEqual(PersistenceHealth.write_failed, runtime.persistenceHealth());
@@ -3982,7 +3989,7 @@ test "restart never replays a launched occurrence after a failed or indeterminat
         effects.commit_result = .committed;
         var restored = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 8192 }, .{ .timer = effects.timer(), .persistence = effects.persistence() });
         defer restored.deinit();
-        _ = restored.recoverInterruptedNoFail(redaction);
+        _ = restored.settleInterruptedNoFail(redaction);
         _ = restored.setBackgroundAvailable(true, testBinding(), redaction);
         effects.now = 400;
         testOnTimer(&restored, testBinding(), redaction, tasks.effects());

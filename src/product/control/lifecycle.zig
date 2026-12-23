@@ -99,7 +99,11 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
     while (pending_continuations.next()) |task_id| {
         if (self.schedule.hasPendingSubmittedOccurrence(task_id)) self.task_runtime.gateScheduledContinuation(task_id);
     }
-    if (self.schedule.reconcileNoFail(
+    // Without the Task history no occurrence can be told to have ended, and
+    // a new one's Task cannot be kept: every plan waits, unjudged. The first
+    // pass with a history settles and arms them.
+    const plans_wait = self.history_writer.untaken();
+    if (!plans_wait and self.schedule.reconcileNoFail(
         schedule_authority.binding(),
         self.scheduleRedaction(),
         self.scheduleTaskEffects(),
@@ -112,7 +116,7 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
     if (task_driver.driveDeletions(self).changed) changed = true;
     const schedule_was_waiting = !self.shutting_down and self.schedule.hasTaskHistoryWaits() and
         !self.history_writer.requiredBlocked() and self.schedule.releaseTaskHistoryWaits();
-    if (!self.shutting_down and (timer_elapsed or schedule_was_waiting)) {
+    if (!self.shutting_down and !plans_wait and (timer_elapsed or schedule_was_waiting)) {
         // A claimed occurrence is launched once Schedule's call has
         // returned; on the timer its failure is recorded, not reported.
         if (self.schedule.onTimer(

@@ -499,6 +499,8 @@ fn startWaitingInput(self: *Runtime, task_id: u64, index: usize, facts: *const p
             .checkpoint_unavailable => .checkpoint_unavailable,
             .execution_rebind_required => .execution_rebind_required,
             .workspace_unavailable => .workspace_unavailable,
+            // The checkpoint could not be read; sending again reads it again.
+            .session_recovery_failed => if (task.runtime.last_restore_failure == .checkpoint_io) .checkpoint_unavailable else .binding_unavailable,
             else => .binding_unavailable,
         } else .binding_unavailable;
         failWaitingInput(self, task_id, index, .{ .reason = reason });

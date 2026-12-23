@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const log = @import("metawork_log_contract");
 const product_control = @import("metawork_product_control");
 const schedule_persistence = @import("product_schedule_persistence");
@@ -248,7 +249,7 @@ pub fn takeTaskRestore(context: ?*anyopaque) anyerror!?product_task.history.Reco
 
 pub fn taskStoreCredentials(context: ?*anyopaque, values: []const []const u8, complete: bool, scrub: product_task.history.CredentialScrub) product_task.history.CredentialStatus {
     const stores: *Stores = @ptrCast(@alignCast(context orelse return .{ .epoch = 0, .ready = false }));
-    const store = if (stores.task) |*value| value else return .{ .epoch = 0, .ready = false, .restore_failed = stores.task_restore_failed };
+    const store = if (stores.task) |*value| value else return .{ .epoch = 0, .ready = false };
     return store.syncCredentials(values, complete, scrub);
 }
 
@@ -358,7 +359,8 @@ test "SQLite history startup reports incompatible migrations and preserves faile
         defer snapshot.deinit();
         const capabilities = snapshot.value.object.get("context").?.object.get("capabilities").?.object;
         try std.testing.expect(!capabilities.get("taskHistoryPersistence").?.bool);
-        try std.testing.expectEqualStrings("write_failed", capabilities.get("taskHistoryPersistenceHealth").?.string);
+        try std.testing.expectEqualStrings("read_failed", capabilities.get("taskHistoryPersistenceHealth").?.string);
+        try std.testing.expect(!capabilities.get("taskHistoryRecoveryAvailable").?.bool);
         try std.testing.expectEqual(@as(usize, 0), health.count);
         try std.testing.expectEqual(@as(usize, 1), records.count);
         try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "history", .@"error" = @errorName(case.err), .origin = @tagName(case.origin) });
@@ -492,19 +494,63 @@ const RecoveryFixture = struct {
         std.testing.allocator.free(fixture.root);
     }
 
-    /// A history this build cannot open: one of its migrations applied
-    /// under another name.
-    fn writeUnreadableHistory(fixture: *RecoveryFixture) !void {
+    fn workbench(fixture: *RecoveryFixture) !std.Io.Dir {
+        return std.Io.Dir.cwd().createDirPathOpen(std.testing.io, fixture.paths.workbenchDir(), .{ .open_options = .{ .iterate = true } });
+    }
+
+    fn historyBytes(fixture: *RecoveryFixture) ![]u8 {
+        var dir = try fixture.workbench();
+        defer dir.close(std.testing.io);
+        return dir.readFileAlloc(std.testing.io, history_store.file_name, std.testing.allocator, .limited(16 * 1024 * 1024));
+    }
+
+    fn writeHistoryBytes(fixture: *RecoveryFixture, bytes: []const u8) !void {
+        var dir = try fixture.workbench();
+        defer dir.close(std.testing.io);
+        try dir.writeFile(std.testing.io, .{ .sub_path = history_store.file_name, .data = bytes });
+    }
+
+    /// A file that is no database.
+    fn writeDamagedHistory(fixture: *RecoveryFixture) !void {
+        try fixture.writeHistoryBytes("not a database " ** 512);
+    }
+
+    /// A history with Task 1, closed again.
+    fn writeHistory(fixture: *RecoveryFixture) !void {
+        const a = std.testing.allocator;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var dir = try fixture.workbench();
+        dir.close(std.testing.io);
+        var store = try history_store.Store.init(std.testing.io, a, fixture.paths.workbenchDir());
+        defer store.deinit();
+        var published = (try store.load(a, 1)).?;
+        published.deinit();
+        var candidate: product_task.history.Candidate = .{ .value = try history_store.testHistory(arena.allocator(), 1, 1, "kept words") };
+        try std.testing.expectEqual(product_task.history.Commit.committed, store.commit(&candidate, true));
+    }
+
+    /// Runs one statement on the history as nobody but a disk fault would.
+    fn alterHistory(fixture: *RecoveryFixture, statement: []const u8) !void {
         const sqlite = @import("metawork_storage_sqlite");
         const a = std.testing.allocator;
-        const io = std.testing.io;
-        try std.Io.Dir.cwd().createDirPath(io, fixture.paths.workbenchDir());
         const path = try std.fs.path.join(a, &.{ fixture.paths.workbenchDir(), history_store.file_name });
         defer a.free(path);
-        var changed = product_control.history_migrations[0];
-        changed.name = "different_first_migration";
-        const db = try sqlite.Database.create(io, a, .{ .file = path }, &.{changed});
-        try db.destroy();
+        const db = try sqlite.Database.create(std.testing.io, a, .{ .file = path }, product_control.history_migrations);
+        defer db.destroy() catch unreachable;
+        try std.testing.expectEqual(.committed, db.capability().mutate(&.{.{ .statement = .{ .sql = statement } }}));
+    }
+
+    /// How many histories were set aside.
+    fn setAside(fixture: *RecoveryFixture) !usize {
+        var dir = try fixture.workbench();
+        defer dir.close(std.testing.io);
+        var entries = dir.iterate();
+        var count: usize = 0;
+        while (try entries.next(std.testing.io)) |entry| {
+            if (std.mem.endsWith(u8, entry.name, history_store.file_name ++ ".bak")) count += 1;
+        }
+        return count;
     }
 
     const earlier_output: product_task.output_store.Content = .{ .size_bytes = 14, .sha256 = @splat(7) };
@@ -554,6 +600,8 @@ const RecoveryFixture = struct {
                 .context = stores,
                 .restore_fn = takeTaskRestore,
                 .restore_failed = stores.task_restore_failed,
+                .restore_damaged = if (stores.task) |store| store.damaged else false,
+                .restore_unread_before = if (stores.task) |store| store.unread_before else false,
                 .restore_incompatible = if (stores.task) |store| store.incompatible else false,
                 .credentials_fn = taskStoreCredentials,
                 .generation_commit_fn = commitTaskStoreGeneration,
@@ -594,7 +642,7 @@ test "SQLite history recovery leaves the set-aside history's blobs through the n
     var fixture: RecoveryFixture = undefined;
     try fixture.init(&temporary);
     defer fixture.deinit();
-    try fixture.writeUnreadableHistory();
+    try fixture.writeDamagedHistory();
     const set_aside = try fixture.writeBlobs(1);
     {
         var stores: Stores = undefined;
@@ -617,6 +665,255 @@ test "SQLite history recovery leaves the set-aside history's blobs through the n
     // The recovered history owns from 2 up; 1 stays with the history set aside.
     try std.testing.expectEqual(@as(u64, 2), control.task_runtime.owned_task_floor);
     try std.testing.expectEqual([4]bool{ true, true, true, true }, try RecoveryFixture.kept(&stores, set_aside));
+}
+
+/// One start over the fixture's history.
+const Launch = struct {
+    stores: Stores,
+    control: *product_control.Runtime,
+
+    fn start(self: *Launch, fixture: *RecoveryFixture) !void {
+        self.control = try std.testing.allocator.create(product_control.Runtime);
+        errdefer std.testing.allocator.destroy(self.control);
+        try fixture.launch(&self.stores, self.control);
+    }
+
+    fn stop(self: *Launch) void {
+        self.control.deinit();
+        self.stores.deinit();
+        std.testing.allocator.destroy(self.control);
+    }
+
+    fn recover(self: *Launch) product_control.PersistenceRecoveryOutcome {
+        return self.control.recoverTaskHistory(self.control.currentRevision());
+    }
+
+    fn expectHealth(self: *Launch, health: @TypeOf(self.control.history_writer.health), recoverable: bool) !void {
+        try std.testing.expectEqual(health, self.control.history_writer.health);
+        try std.testing.expectEqual(recoverable, self.control.taskHistoryRecoveryAvailable());
+    }
+};
+
+/// What keeps a healthy history file from being read, and goes away again.
+const Obstacle = union(enum) {
+    /// Another program holds the file open for itself (Windows).
+    in_use: if (builtin.os.tag == .windows) std.os.windows.HANDLE else void,
+    /// Another program locked its content (Windows).
+    locked: config_file.testing.Unreadable,
+    /// The user may not read it.
+    denied,
+
+    const Kind = std.meta.Tag(Obstacle);
+    const kinds: []const Kind = if (builtin.os.tag == .windows) &.{ .in_use, .locked, .denied } else &.{.denied};
+    const everyone = "*S-1-1-0";
+
+    fn put(kind: Kind, fixture: *RecoveryFixture) !Obstacle {
+        const a = std.testing.allocator;
+        const path = try std.fs.path.joinZ(a, &.{ fixture.paths.workbenchDir(), history_store.file_name });
+        defer a.free(path);
+        var dir = try fixture.workbench();
+        defer dir.close(std.testing.io);
+        switch (kind) {
+            .in_use => if (builtin.os.tag == .windows) {
+                const wide = try std.unicode.utf8ToUtf16LeAllocZ(a, path);
+                defer a.free(wide);
+                const handle = windows.CreateFileW(wide.ptr, windows.generic_read, 0, null, windows.open_existing, 0, null);
+                if (handle == std.os.windows.INVALID_HANDLE_VALUE) return error.TestObstacle;
+                return .{ .in_use = handle };
+            } else unreachable,
+            .locked => return .{ .locked = try .hold(dir, history_store.file_name) },
+            .denied => {
+                if (builtin.os.tag == .windows)
+                    try icacls(path, "/deny", everyone ++ ":(RD)")
+                else
+                    _ = try config_file.testing.Unreadable.hold(dir, history_store.file_name);
+                return .denied;
+            },
+        }
+    }
+
+    fn remove(self: *Obstacle, fixture: *RecoveryFixture) !void {
+        const a = std.testing.allocator;
+        switch (self.*) {
+            .in_use => |handle| if (builtin.os.tag == .windows) std.os.windows.CloseHandle(handle),
+            .locked => |*held| held.release(),
+            .denied => {
+                const path = try std.fs.path.joinZ(a, &.{ fixture.paths.workbenchDir(), history_store.file_name });
+                defer a.free(path);
+                if (builtin.os.tag == .windows) return icacls(path, "/remove:d", everyone);
+                var dir = try fixture.workbench();
+                defer dir.close(std.testing.io);
+                try dir.setFilePermissions(std.testing.io, history_store.file_name, .fromMode(0o600), .{});
+            },
+        }
+    }
+
+    fn icacls(path: []const u8, option: []const u8, value: []const u8) !void {
+        const a = std.testing.allocator;
+        const result = try std.process.run(a, std.testing.io, .{ .argv = &.{ "icacls.exe", path, option, value } });
+        defer a.free(result.stdout);
+        defer a.free(result.stderr);
+        if (result.term != .exited or result.term.exited != 0) return error.TestObstacle;
+    }
+
+    const windows = struct {
+        const generic_read: u32 = 0x8000_0000;
+        const open_existing: u32 = 3;
+        extern "kernel32" fn CreateFileW(name: [*:0]const u16, access: u32, share: u32, security: ?*anyopaque, disposition: u32, flags: u32, template: ?std.os.windows.HANDLE) callconv(.winapi) std.os.windows.HANDLE;
+    };
+};
+
+test "SQLite history that could not be read is left alone until two starts in a row could not" {
+    for (Obstacle.kinds) |kind| {
+        var temporary = std.testing.tmpDir(.{});
+        defer temporary.cleanup();
+        var fixture: RecoveryFixture = undefined;
+        try fixture.init(&temporary);
+        defer fixture.deinit();
+        try fixture.writeHistory();
+        const before = try fixture.historyBytes();
+        defer std.testing.allocator.free(before);
+
+        var obstacle = try Obstacle.put(kind, &fixture);
+        {
+            var launch: Launch = undefined;
+            try launch.start(&fixture);
+            defer launch.stop();
+            // Learning a credential asks the store for maintenance.
+            launch.stores.task.?.credential("kept words", true);
+            launch.control.syncHistoryCredentials(&.{}, null);
+            try launch.expectHealth(.read_failed, false);
+            try std.testing.expectEqual(.unavailable, launch.recover());
+        }
+        {
+            var launch: Launch = undefined;
+            try launch.start(&fixture);
+            defer launch.stop();
+            try launch.expectHealth(.read_failed, true);
+            // What was in the way is gone by the time the user gives up.
+            try obstacle.remove(&fixture);
+            try std.testing.expectEqual(.readable, launch.recover());
+        }
+        const after = try fixture.historyBytes();
+        defer std.testing.allocator.free(after);
+        try std.testing.expectEqualSlices(u8, before, after);
+        try std.testing.expectEqual(0, try fixture.setAside());
+        for (0..2) |_| {
+            var launch: Launch = undefined;
+            try launch.start(&fixture);
+            defer launch.stop();
+            try launch.expectHealth(.ready, false);
+            try std.testing.expect(launch.control.draftsTaskExists(1));
+        }
+        // A start that read it again starts the count over.
+        obstacle = try Obstacle.put(kind, &fixture);
+        defer obstacle.remove(&fixture) catch {};
+        var launch: Launch = undefined;
+        try launch.start(&fixture);
+        defer launch.stop();
+        try launch.expectHealth(.read_failed, false);
+    }
+}
+
+test "SQLite history that stays unreadable can be given up, and is kept" {
+    for (Obstacle.kinds) |kind| {
+        var temporary = std.testing.tmpDir(.{});
+        defer temporary.cleanup();
+        var fixture: RecoveryFixture = undefined;
+        try fixture.init(&temporary);
+        defer fixture.deinit();
+        try fixture.writeHistory();
+        const before = try fixture.historyBytes();
+        defer std.testing.allocator.free(before);
+        var obstacle = try Obstacle.put(kind, &fixture);
+        {
+            var launch: Launch = undefined;
+            try launch.start(&fixture);
+            launch.stop();
+        }
+        {
+            var launch: Launch = undefined;
+            try launch.start(&fixture);
+            defer launch.stop();
+            // A file another program holds for itself cannot be moved either.
+            const outcome: product_control.PersistenceRecoveryOutcome = if (kind == .in_use) .failed else .recovered;
+            try std.testing.expectEqual(outcome, launch.recover());
+            try launch.expectHealth(if (kind == .in_use) .read_failed else .ready, kind == .in_use);
+        }
+        if (kind != .in_use) {
+            if (kind == .locked) try obstacle.remove(&fixture);
+            try std.testing.expectEqual(1, try fixture.setAside());
+            continue;
+        }
+        try obstacle.remove(&fixture);
+        try std.testing.expectEqual(0, try fixture.setAside());
+        const after = try fixture.historyBytes();
+        defer std.testing.allocator.free(after);
+        try std.testing.expectEqualSlices(u8, before, after);
+    }
+}
+
+test "SQLite history that is damaged can be replaced in the first start, after Tasks ran too" {
+    const Damage = enum { garbage, empty_file, broken_record };
+    for (std.enums.values(Damage)) |damage| {
+        var temporary = std.testing.tmpDir(.{});
+        defer temporary.cleanup();
+        var fixture: RecoveryFixture = undefined;
+        try fixture.init(&temporary);
+        defer fixture.deinit();
+        switch (damage) {
+            .garbage => try fixture.writeDamagedHistory(),
+            .empty_file => try fixture.writeHistoryBytes(""),
+            // Task 1 is there, and 1 is the next number to give out.
+            .broken_record => {
+                try fixture.writeHistory();
+                try fixture.alterHistory("UPDATE history_state SET next_task_id=X'0000000000000001'");
+            },
+        }
+        {
+            var launch: Launch = undefined;
+            try launch.start(&fixture);
+            defer launch.stop();
+            try launch.expectHealth(.corrupt, true);
+            // What a Run leaves: a change that waits for a write.
+            launch.control.history_writer.noteDurableChange();
+            launch.control.syncHistoryCredentials(&.{}, null);
+            try launch.expectHealth(.corrupt, true);
+            try std.testing.expectEqual(.recovered, launch.recover());
+            try launch.expectHealth(.ready, false);
+        }
+        try std.testing.expectEqual(1, try fixture.setAside());
+        var launch: Launch = undefined;
+        try launch.start(&fixture);
+        defer launch.stop();
+        try launch.expectHealth(.ready, false);
+    }
+}
+
+test "SQLite history the user put back before giving it up is not replaced" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var fixture: RecoveryFixture = undefined;
+    try fixture.init(&temporary);
+    defer fixture.deinit();
+    try fixture.writeHistory();
+    const good = try fixture.historyBytes();
+    defer std.testing.allocator.free(good);
+    try fixture.alterHistory("UPDATE history_state SET next_task_id=X'0000000000000001'");
+    {
+        var launch: Launch = undefined;
+        try launch.start(&fixture);
+        defer launch.stop();
+        try launch.expectHealth(.corrupt, true);
+        try fixture.writeHistoryBytes(good);
+        try std.testing.expectEqual(.readable, launch.recover());
+    }
+    try std.testing.expectEqual(0, try fixture.setAside());
+    var launch: Launch = undefined;
+    try launch.start(&fixture);
+    defer launch.stop();
+    try launch.expectHealth(.ready, false);
+    try std.testing.expect(launch.control.draftsTaskExists(1));
 }
 
 test "SQLite history first published owns no Task number already on disk" {
@@ -655,7 +952,7 @@ test "SQLite history recovered while a blob store is unread owns no Task number"
     var fixture: RecoveryFixture = undefined;
     try fixture.init(&temporary);
     defer fixture.deinit();
-    try fixture.writeUnreadableHistory();
+    try fixture.writeDamagedHistory();
     const set_aside = try fixture.writeBlobs(1);
     {
         // Another holder keeps the file-change store from opening.

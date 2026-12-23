@@ -812,7 +812,7 @@ test "version 29 resets a manual or absent default mode to automatic review once
         // A Task keeps its own mode whatever the default becomes.
         state.tasks[0].permission_profile = case.task.profile;
         state.tasks[0].permission_review_delegated = case.task.delegated;
-        try std.testing.expect(history.wire.validateCandidate(&state, history.limits) == null);
+        try std.testing.expect(try history.wire.validateCandidate(std.testing.allocator, &state, history.limits) == null);
         {
             const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..28]);
             defer old.destroy() catch unreachable;
@@ -1832,7 +1832,7 @@ test "history typed JSON accepts owner enums without losing their Product semant
                 if (comptime std.mem.eql(u8, binding[0], "permission_namespace")) task.ui_history[0].permission.?.tool_namespace = "unknown";
                 break :blk .{ "UPDATE task_ui_history SET payload=?1", try std.json.Stringify.valueAlloc(a, task.ui_history[0], .{}) };
             };
-            try std.testing.expect(history.wire.validateCandidate(&state, history.limits) != null);
+            try std.testing.expect(try history.wire.validateCandidate(std.testing.allocator, &state, history.limits) != null);
             // JSON syntax remains valid; nested domain meaning belongs to Product.
             try std.testing.expectEqual(sql.MutationOutcome.committed, database.capability().mutate(&.{.{ .statement = .{ .sql = statement, .params = &.{.{ .text = payload }} }, .expected_changes = .{ .exactly = 1 } }}));
             if (history.load(a, database.capability())) |_| return error.UnknownJsonEnumAccepted else |_| {}
@@ -1869,7 +1869,7 @@ test "history SQL round trips the full failed input reason domain and rejects ot
             },
             .expected_changes = .{ .exactly = 1 },
         }}));
-        try std.testing.expectError(error.InvalidEnumTag, history.load(allocator, database.capability()));
+        try std.testing.expectError(error.Invalid, history.load(allocator, database.capability()));
     }
 }
 
@@ -2165,6 +2165,69 @@ test "a failed page cannot publish a partial history aggregate" {
     try std.testing.expectError(error.QueryFailed, history.load(arena.allocator(), .{ .context = &fault, .query_fn = Fault.query, .mutate_fn = Fault.mutate, .maintain_fn = Fault.maintain }));
     try std.testing.expect(fault.delivered != 0);
     try expectSame(arena.allocator(), database.capability(), state);
+}
+
+test "running out of memory anywhere while a history loads never looks like damage" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .memory, schema.migrations);
+    defer database.destroy() catch unreachable;
+    const state = try history.fixture(arena.allocator());
+    // With a place in the conversation, the check that each is taken once
+    // needs memory too.
+    const task = &state.tasks[0];
+    task.presentation_format = 1;
+    task.next_presentation_order = 2;
+    for (task.input_submissions, 0..) |*input, i| {
+        input.submission.presentation_state = if (i == 0) "anchored" else "legacy";
+        input.submission.presentation_order = if (i == 0) 1 else null;
+    }
+    for (task.runs) |*run| {
+        if (run.submission) |*submission| submission.presentation_state = "legacy";
+        for (run.additional_inputs) |*input| {
+            if (input.submission) |*submission| submission.presentation_state = "legacy";
+        }
+    }
+    try std.testing.expect(task.input_submissions.len != 0);
+    _ = try save(arena.allocator(), database.capability(), state);
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        _ = scratch.reset(.retain_capacity);
+        var failing = std.testing.FailingAllocator.init(scratch.allocator(), .{ .fail_index = index });
+        const loaded = schema.codec.loadPreserving(failing.allocator(), std.testing.allocator, database.capability(), history.limits);
+        if (loaded) |_| break else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+    }
+    try std.testing.expect(index > 100);
+}
+
+test "a history query says whether the file is damaged or could not be read" {
+    const Fault = struct {
+        outcome: sql.QueryOutcome,
+        fn query(ctx: *anyopaque, _: []const u8, _: []const sql.Value, _: sql.RowReceiver) sql.QueryOutcome {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.outcome;
+        }
+        fn mutate(_: *anyopaque, _: []const sql.Mutation) sql.MutationOutcome {
+            return .unavailable;
+        }
+        fn maintain(_: *anyopaque, _: sql.Maintenance) sql.QueryOutcome {
+            return .unavailable;
+        }
+    };
+    for (std.enums.values(sql.QueryOutcome)) |outcome| {
+        if (outcome == .ok) continue;
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var fault: Fault = .{ .outcome = outcome };
+        try std.testing.expectError(switch (outcome) {
+            .corrupt => error.Corrupt,
+            .busy => error.Busy,
+            .definite_io_failure => error.IoFailed,
+            else => error.QueryFailed,
+        }, history.load(arena.allocator(), .{ .context = &fault, .query_fn = Fault.query, .mutate_fn = Fault.mutate, .maintain_fn = Fault.maintain }));
+    }
 }
 
 test "repository commits only changed rows and keeps witness atomic" {
@@ -2704,7 +2767,7 @@ test "a Run keeps the turn it continues, why its process went, whether Core had 
     run.unfinished_tools = &unfinished;
     // A source must be one of the Task's own Runs: no save takes one that
     // is not.
-    try std.testing.expect(history.wire.validateCandidate(&state, history.limits) != null);
+    try std.testing.expect(try history.wire.validateCandidate(std.testing.allocator, &state, history.limits) != null);
     try std.testing.expectError(error.Invalid, repo.prepare(state, .{}, @splat(1)));
     run.recovery_source_run_id = null;
     {
@@ -2750,7 +2813,7 @@ test "a Run keeps the turn it continues, why its process went, whether Core had 
     // is held where the column is read, so bytes are never read as a name.
     const bytes: sql.Mutation = .{ .statement = .{ .sql = "UPDATE runs SET unfinished_tool_names_json='[[66,97,115,104]]'" } };
     try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{bytes}));
-    try std.testing.expectError(error.UnexpectedToken, history.load(a, db.capability()));
+    try std.testing.expectError(error.Invalid, history.load(a, db.capability()));
     const valid: sql.Mutation = .{ .statement = .{ .sql = "UPDATE runs SET execution_loss='unexpected',recovery_source_run_id=NULL,core_received_input=0,unfinished_tool_names_json=NULL" } };
     try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{valid}));
     // A failed turn may end with its Session's close; it carries no loss.

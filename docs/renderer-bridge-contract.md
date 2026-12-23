@@ -745,7 +745,7 @@ Models snapshot 中的 `builtinProviderPresets[]` 精确发布 `id + displayName
 
 ## 历史存储健康状态
 
-`capabilities` 在既有 Task/Schedule persistence health 旁精确发布 `taskHistoryRecoveryAvailable` 与 `scheduledTaskRecoveryAvailable`，并在 `taskHistoryRecoveryAvailable` 之后发布 `retainedTaskHistoryCount`：当前版本无法恢复、按原字节保留的 Task record 数量，十进制 wire integer，不随 commit 清零。两者只在对应 Application file capability 存在且 health 为 `read_failed | corrupt | write_failed | outcome_unknown` 时为 true；`ready | degraded | unavailable` 必须为 false。显式命令分别为 `metawork.tasks.recoverHistory` 与 `metawork.scheduledTasks.recoverStore`，payload 精确为 `{ expectedRevision }`，结果精确为 `{ outcome }`，outcome 取 `recovered | stale_revision | not_required | unavailable | failed | outcome_unknown | shutting_down`。命令只请求对应 Product owner 用当前内存真相替换 store；Renderer 不提交路径、文件内容、reset mode 或重放标志。
+`capabilities` 在既有 Task/Schedule persistence health 旁精确发布 `taskHistoryRecoveryAvailable` 与 `scheduledTaskRecoveryAvailable`，并在 `taskHistoryRecoveryAvailable` 之后发布 `retainedTaskHistoryCount`：当前版本无法恢复、按原字节保留的 Task record 数量，十进制 wire integer，不随 commit 清零。两者只在对应 Application file capability 存在且 health 为 `read_failed | corrupt | write_failed | outcome_unknown` 时为 true；`ready | degraded | unavailable` 必须为 false。Task 历史为 `read_failed` 时，只有上一次启动也没读出来才为 true。显式命令分别为 `metawork.tasks.recoverHistory` 与 `metawork.scheduledTasks.recoverStore`，payload 精确为 `{ expectedRevision }`，结果精确为 `{ outcome }`，outcome 取 `recovered | stale_revision | not_required | unavailable | failed | outcome_unknown | shutting_down | readable`；`readable` 只由 Task 历史返回，表示它现在能读出来、没有被替换，下次启动采用。命令只请求对应 Product owner 用当前内存真相替换 store；Renderer 不提交路径、文件内容、reset mode 或重放标志。
 
 ## 应用内更新
 

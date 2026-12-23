@@ -2556,9 +2556,11 @@ export const zhCN: Record<MessageId, string> = {
   "scheduled.persistence.outcome_unknown":
     "无法确认最近的更改是否保存。为避免重复运行，自动触发已停止。",
   "task.persistence.read_failed":
-    "无法读取已保存的任务历史。你可以继续工作，但本次使用中的新内容不会保存。",
+    "暂时读不出任务历史，原文件没有改动。请重启 MetaWork 再试。重启前新内容不会保存，定时任务也不会执行。",
+  "task.persistence.read_failed_again":
+    "重启后仍然读不出任务历史，原文件没有改动。请确认磁盘还有空间，也没有其他程序占用它。也可以改用新的任务历史；在此之前新内容不会保存，定时任务也不会执行。",
   "task.persistence.corrupt":
-    "已保存的任务历史无效。MetaWork 已保留原文件；你可以继续工作，但本次使用中的新内容不会保存。",
+    "已保存的任务历史无效，原文件已保留。你可以继续工作，但恢复之前新内容不会保存，定时任务也不会执行。",
   "task.persistence.write_failed":
     "最近的任务更改未能保存。你可以继续工作，MetaWork 会在后续更改时再次尝试保存。",
   "task.persistence.outcome_unknown":
@@ -2585,6 +2587,8 @@ export const zhCN: Record<MessageId, string> = {
   "persistence.recovery.task.title": "替换已保存的任务历史？",
   "persistence.recovery.task.body":
     "MetaWork 会保留当前历史文件，再将本次使用中仍可用的任务和工作区保存为新的任务历史。",
+  "persistence.recovery.task.body_unread":
+    "MetaWork 会保留当前历史文件，再将本次使用中仍可用的任务和工作区保存为新的任务历史。原来的任务不会再出现在列表里。",
   "persistence.recovery.scheduled.title": "替换已保存的定时任务？",
   "persistence.recovery.scheduled.hard_cut":
     "当前定时任务文件会保留为恢复副本。",
@@ -2599,6 +2603,8 @@ export const zhCN: Record<MessageId, string> = {
   "persistence.recovery.outcome_unknown":
     "无法确认替换是否完成，请确认当前状态后再重试。",
   "persistence.recovery.shutting_down": "MetaWork 正在退出，无法开始恢复。",
+  "persistence.recovery.readable":
+    "现在能读出任务历史了，没有替换。请重启 MetaWork。",
   "persistence.recovery.failed": "未能替换存储。",
   "mcp.mutation.busy": "此服务正在进行授权操作。",
   "mcp.mutation.cancelled": "已取消确认。",
