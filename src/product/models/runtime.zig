@@ -371,7 +371,7 @@ const ReasoningEffortsWire = struct {
     entries: []const ReasoningEffortEntryWire,
 };
 
-fn encodeReasoningEfforts(allocator: std.mem.Allocator, entries: []const contract.RememberedReasoningEffort) std.mem.Allocator.Error![]u8 {
+pub fn encodeReasoningEfforts(allocator: std.mem.Allocator, entries: []const contract.RememberedReasoningEffort) std.mem.Allocator.Error![]u8 {
     const wires = try allocator.alloc(ReasoningEffortEntryWire, entries.len);
     defer allocator.free(wires);
     for (entries, wires) |entry, *wire| wire.* = .{
@@ -383,7 +383,7 @@ fn encodeReasoningEfforts(allocator: std.mem.Allocator, entries: []const contrac
 }
 
 /// Strict: anything this version would not write is no table at all.
-fn decodeReasoningEfforts(allocator: std.mem.Allocator, bytes: []const u8) !std.ArrayList(contract.RememberedReasoningEffort) {
+pub fn decodeReasoningEfforts(allocator: std.mem.Allocator, bytes: []const u8) !std.ArrayList(contract.RememberedReasoningEffort) {
     const parsed = try std.json.parseFromSlice(ReasoningEffortsWire, allocator, bytes, .{ .ignore_unknown_fields = false });
     defer parsed.deinit();
     if (parsed.value.schema != reasoning_efforts_schema) return error.InvalidData;

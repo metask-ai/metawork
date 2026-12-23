@@ -1375,6 +1375,30 @@ pub fn build(b: *std.Build) void {
     const history_schema_tests_run = b.addRunArtifact(history_schema_tests);
     artifacts.tests.step.dependOn(&history_schema_tests_run.step);
     b.step("test-product-history-schema", "Run Product history schema and real Storage persistence tests").dependOn(&history_schema_tests_run.step);
+    const app_settings_module = b.createModule(.{
+        .root_source_file = b.path("src/app/settings.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    for ([_][]const u8{ "metawork_fs_contract", "metawork_log_contract" }) |name|
+        app_settings_module.addImport(name, existingImport(test_modules.app, name));
+    const stored_formats_module = b.createModule(.{
+        .root_source_file = b.path("tests/product/stored_formats_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    stored_formats_module.addImport("app_settings", app_settings_module);
+    stored_formats_module.addImport("metawork_product_memory", existingImport(test_modules.app, "metawork_product_memory"));
+    stored_formats_module.addImport("product_models_providers", test_modules.models_providers);
+    stored_formats_module.addImport("product_models_runtime", test_modules.models_runtime);
+    stored_formats_module.addImport("product_mcp_configuration", test_modules.product_mcp_configuration);
+    stored_formats_module.addImport("product_schedule_persistence", test_modules.product_schedule_persistence);
+    stored_formats_module.addImport("product_skill_enablement", test_modules.product_skill_enablement);
+    stored_formats_module.addImport("product_skill_management", test_modules.product_skill_management);
+    stored_formats_module.addImport("product_workspace_configuration", test_modules.product_workspace_configuration);
+    const stored_formats_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-stored-formats", .root_module = stored_formats_module }));
+    artifacts.tests.step.dependOn(&stored_formats_run.step);
+    b.step("test-stored-formats", "Read, save and reopen a sample of every configuration format a release wrote").dependOn(&stored_formats_run.step);
     const single_instance_step = b.step(
         "test-single-instance",
         "Run Application single-instance, data-root lease and real second-launch tests",
