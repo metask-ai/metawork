@@ -1104,6 +1104,7 @@ export const runGuidances = [
   "account_settings",
   "model_settings",
   "recharge",
+  "membership",
   "review_context",
   "revise_instruction",
   "wait",
@@ -1118,6 +1119,8 @@ export const runGuidances = [
 export const runProviderReasons = [
   "metask_insufficient_balance",
   "metask_account_suspended",
+  "metask_vip_level_required",
+  "metask_concurrency_limited",
 ] as const;
 /** Why a Run ended and the one place that can fix it, if any. */
 export type RunFeedback = {

@@ -124,6 +124,10 @@ export const zhCN: Record<MessageId, string> = {
     "Metask 账户余额和套餐额度不足。",
   "run.model_error.reason.metask_account_suspended":
     "Metask 账号已被停用，请到 Metask 官网查看原因。",
+  "run.model_error.reason.metask_vip_level_required":
+    "这个模型需要更高的 VIP 等级。",
+  "run.model_error.reason.metask_concurrency_limited":
+    "账户同时进行的请求已达上限，请等其他任务完成后再试。",
   "run.guidance.review_context": "缩短下一条消息，或在可用时整理对话。",
   "run.guidance.revise_instruction": "调整指令或缩小请求范围后继续。",
   "run.guidance.wait": "请稍后再试。",

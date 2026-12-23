@@ -952,9 +952,9 @@ function AppContent() {
   );
   const composerCatalogFeedback =
     statuses.entries[`composer-catalog:${composerDraftScope}`];
-  // The Run of the shown Task whose card asked for the recharge page that
-  // did not open, the latest one if several did (features/account).
-  const rechargeFailedRunId =
+  // The Run of the shown Task whose card asked for a Metask page that did
+  // not open, the latest one if several did (features/account).
+  const pageFailedRunId =
     Object.values(statuses.entries)
       .filter(
         (entry) =>
@@ -1592,14 +1592,16 @@ function AppContent() {
                 requestingStop={composerState.submission.requestingStop}
                 onShowOutputs={taskPanel.showOutputs}
                 onInspectDraft={() => composer.current?.focus()}
-                recharge={{
+                metaskPages={{
                   available: snapshot.account.state === "authenticated",
                   busy: accountBusy,
-                  onOpen: (runId) => {
-                    if (activeTask)
-                      account.openRecharge({ taskId: activeTask.id, runId });
+                  onOpen: (page, runId) => {
+                    if (!activeTask) return;
+                    const origin = { taskId: activeTask.id, runId };
+                    if (page === "recharge") account.openRecharge(origin);
+                    else account.openMembership(origin);
                   },
-                  failedRunId: rechargeFailedRunId,
+                  failedRunId: pageFailedRunId,
                 }}
                 onPreviewFile={taskPanel.openFilePreview}
                 workspaceRoot={

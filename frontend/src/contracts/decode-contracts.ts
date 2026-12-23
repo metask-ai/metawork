@@ -3099,7 +3099,8 @@ function decodeEnvironmentFault(
 
 /**
  * The one guidance the Host gives each first-party reason (`runFeedback` in
- * src/product/task/policy.zig). Recharge never comes without its reason.
+ * src/product/task/policy.zig). A Metask page to open never comes without its
+ * reason.
  */
 const providerReasonGuidance: Record<
   (typeof runProviderReasons)[number],
@@ -3107,6 +3108,8 @@ const providerReasonGuidance: Record<
 > = {
   metask_insufficient_balance: "recharge",
   metask_account_suspended: "none",
+  metask_vip_level_required: "membership",
+  metask_concurrency_limited: "none",
 };
 
 function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
@@ -3237,7 +3240,7 @@ function decodeRunTerminal(value: unknown, path: string): RunView["terminal"] {
           );
         if (
           reason === null
-            ? guidance === "recharge"
+            ? guidance === "recharge" || guidance === "membership"
             : guidance !== providerReasonGuidance[reason]
         )
           fail(feedbackPath, "guidance must match its provider reason");

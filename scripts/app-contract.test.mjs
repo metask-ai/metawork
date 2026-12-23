@@ -1182,6 +1182,21 @@ test("each first-party reason decodes only with the guidance the Host gives it, 
     type: "account_suspended",
     httpStatus: 403,
   };
+  const level = {
+    ...suspended,
+    message: "VIP 3 or above",
+    code: "vip_level_required",
+    type: "permission_error",
+  };
+  const busy = {
+    ...sample.modelError,
+    category: "rate_limited",
+    message: "too many requests at once",
+    code: "concurrency_limited",
+    type: "rate_limit_error",
+    httpStatus: 429,
+    retry: "retryable",
+  };
   const ended = (modelError, guidance, reason) => ({
     ...terminal("failed", "provider_failure"),
     modelError,
@@ -1206,6 +1221,8 @@ test("each first-party reason decodes only with the guidance the Host gives it, 
   for (const facts of [
     ended(suspended, "none", "metask_account_suspended"),
     ended(sample.modelError, "recharge", "metask_insufficient_balance"),
+    ended(level, "membership", "metask_vip_level_required"),
+    ended(busy, "none", "metask_concurrency_limited"),
     plain,
   ]) {
     const decoded = decodeScopedSnapshot(view(facts, facts));
@@ -1226,6 +1243,11 @@ test("each first-party reason decodes only with the guidance the Host gives it, 
     [suspended, "recharge", "metask_account_suspended"],
     [suspended, "wait", "metask_account_suspended"],
     [suspended, "review_context", "metask_account_suspended"],
+    [level, "membership", null],
+    [level, "none", "metask_vip_level_required"],
+    [level, "recharge", "metask_vip_level_required"],
+    [busy, "wait", "metask_concurrency_limited"],
+    [busy, "membership", "metask_concurrency_limited"],
   ]) {
     const facts = ended(modelError, guidance, reason);
     for (const wire of [view(facts, plain), view(plain, facts)])

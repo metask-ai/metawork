@@ -149,6 +149,10 @@ export const enUS = {
     "Your Metask balance and plan quota are insufficient.",
   "run.model_error.reason.metask_account_suspended":
     "Your Metask account is suspended. See the Metask website for details.",
+  "run.model_error.reason.metask_vip_level_required":
+    "This model needs a higher VIP level.",
+  "run.model_error.reason.metask_concurrency_limited":
+    "Your account has reached its limit of requests at the same time. Wait for other tasks to finish, then try again.",
   "run.guidance.review_context":
     "Shorten your next message or compact the conversation when available.",
   "run.guidance.revise_instruction":
