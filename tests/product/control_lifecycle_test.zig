@@ -792,20 +792,23 @@ test "Task recent order advances once for a completed or failed Run" {
     }
 }
 
-/// Records a wake a worker sends Control while the Run it watches is handed
-/// to Core.
-const RunHandoffWakeProbe = struct {
+/// Records the wakes a worker sends Control by what the handoff of the Run or
+/// compaction it watches says at that moment.
+const HandoffWakeProbe = struct {
     const Handoff = @FieldType(task_state.RunRecord, "agent_handoff");
 
     control_thread: std.Thread.Id,
     handoff: std.atomic.Value(?*const Handoff) = .init(null),
     woke_running: std.atomic.Value(bool) = .init(false),
+    /// What the first wake after the worker took it up said.
+    first: Handoff = .init(.queued),
 
     fn wake(context: ?*anyopaque) bool {
         const self: *@This() = @ptrCast(@alignCast(context.?));
         if (std.Thread.getCurrentId() == self.control_thread) return true;
-        const handoff = self.handoff.load(.acquire) orelse return true;
-        if (handoff.load(.acquire) == .running) self.woke_running.store(true, .release);
+        const handoff = (self.handoff.load(.acquire) orelse return true).load(.acquire);
+        _ = self.first.cmpxchgStrong(.queued, handoff, .acq_rel, .acquire);
+        if (handoff == .running) self.woke_running.store(true, .release);
         return true;
     }
 };
@@ -817,8 +820,8 @@ test "a Run whose Core reports nothing shows running: its worker wakes Control a
     // first Task's Run holds the one worker, so the second Task's Run is
     // watched from before its worker begins.
     fake_core.reset();
-    var probe: RunHandoffWakeProbe = .{ .control_thread = std.Thread.getCurrentId() };
-    var wakes: ControlWakes = .{ .also = .{ .context = &probe, .wake = RunHandoffWakeProbe.wake } };
+    var probe: HandoffWakeProbe = .{ .control_thread = std.Thread.getCurrentId() };
+    var wakes: ControlWakes = .{ .also = .{ .context = &probe, .wake = HandoffWakeProbe.wake } };
     const runtime = try createTestComposition(.{
         .worker_count = 1,
         .queue_capacity = 2,
@@ -875,6 +878,88 @@ test "a Run whose Core reports nothing shows running: its worker wakes Control a
         if (woke) break;
     }
     try std.testing.expectEqual(task_state.RunPhase.running, task_policy.currentRunPhase(task).?);
+
+    fake_core.releaseControlled();
+    var ended = wakes.begin();
+    while (true) : (try ended.next()) {
+        try control.drainAgentEvents();
+        if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
+    }
+}
+
+test "a compaction shows compacting as soon as its worker starts it: the wake comes after the handoff" {
+    // Nothing else wakes Control until a compaction ends, so the worker's
+    // first wake is the one that has to say it is running. Another Task's Run
+    // holds the one worker, so the compaction is watched from before it.
+    fake_core.reset();
+    var probe: HandoffWakeProbe = .{ .control_thread = std.Thread.getCurrentId() };
+    var wakes: ControlWakes = .{ .also = .{ .context = &probe, .wake = HandoffWakeProbe.wake } };
+    const runtime = try createTestComposition(.{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_sessions = 2,
+        .event_ready_notifier = .{ .context = &wakes, .notify_fn = ControlWakes.eventReady },
+    });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var configuration = productControlConfiguration();
+    configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 2,
+        .max_tasks = 2,
+        .max_runs_per_task = 1,
+    }, configuration);
+    defer control.deinit();
+    defer fake_core.releaseControlled();
+    try installControlExecution(&control);
+
+    const compacted = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, compacted, .{ .text = "something to compact" });
+    const task = control.testTask(compacted).?;
+    var settled = wakes.begin();
+    while (true) : (try settled.next()) {
+        try control.drainAgentEvents();
+        if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
+    }
+    // Only this Task has a Session yet: Core holds its compaction.
+    fake_core.setSessionPlan(.controlled);
+
+    var gate = fixture.CallbackSignal{};
+    gate.arm();
+    fake_core.lock();
+    fake_core.admission_gate = &gate;
+    fake_core.unlock();
+    defer {
+        fake_core.lock();
+        fake_core.admission_gate = null;
+        fake_core.unlock();
+        gate.markFinished();
+    }
+    const holder = try control.createTask(productControlTaskInput(), try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try runPreparedTask(&control, holder, .{ .text = "hold the worker" });
+    gate.waitUntilEntered();
+    fake_core.lock();
+    fake_core.admission_gate = null;
+    fake_core.unlock();
+
+    _ = try control.compactTaskAtBinding(compacted, task.durable.binding_epoch);
+    const compact = &task.durable.compacts[0].?;
+    try std.testing.expectEqual(.queued, task_state.compactProjectionFacts(compact).phase);
+    probe.handoff.store(&compact.agent_handoff, .release);
+    gate.markFinished();
+
+    var started = wakes.begin();
+    while (true) : (try started.next()) {
+        const first = probe.first.load(.acquire);
+        try control.drainAgentEvents();
+        if (first == .queued) continue;
+        try std.testing.expectEqual(.running, first);
+        break;
+    }
+    try std.testing.expectEqual(.compacting, task_state.compactProjectionFacts(compact).phase);
 
     fake_core.releaseControlled();
     var ended = wakes.begin();
@@ -11430,6 +11515,129 @@ test "a turn the Conversation lost is continued with MetaWork's account of it" {
     try std.testing.expect(std.mem.startsWith(u8, block, "The previous turn ended before it finished, and the conversation history does not contain that turn. What MetaWork recorded about it:\n"));
     try std.testing.expect(std.mem.indexOf(u8, block, "- The user's request: Summarize the release notes\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, block, "Then continue the user's request."));
+}
+
+/// Reports a tool call of the active Run as Core does, and lets Product take
+/// it in: its start and, when it has answered, its result.
+fn reportStep(scenario: *ReviewScenario, id: []const u8, command: []const u8, result: ?[]const u8) !void {
+    const run_id = scenario.control.testTask(scenario.task_id).?.runtime.active_run_id;
+    const core = &fake_core.sessions[0];
+    const input = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .command = command }, .{});
+    defer std.testing.allocator.free(input);
+    const start = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .tool_start = .{ .id = id, .name = "Bash", .input = input } }, .{});
+    defer std.testing.allocator.free(start);
+    try std.testing.expect(fixture.emitInputEvent(core, @ptrCast(core), run_id, start));
+    if (result) |content| {
+        const answered = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .tool_result = .{ .id = id, .name = "Bash", .input = input, .content = content, .is_error = false, .elapsed_ms = 1 } }, .{});
+        defer std.testing.allocator.free(answered);
+        try std.testing.expect(fixture.emitInputEvent(core, @ptrCast(core), run_id, answered));
+    }
+    var wait = beginControlWait(&scenario.control);
+    while (true) : (try wait.next()) {
+        try scenario.control.drainAgentEvents();
+        if (!scenario.runtime.hasPendingEvents()) return;
+    }
+}
+
+/// The account the last Run carried, as Core was given it.
+fn deliveredAccount() ![]const u8 {
+    fake_core.lock();
+    defer fake_core.unlock();
+    return std.testing.allocator.dupe(u8, fake_core.recovery_block orelse return error.TestExpectedRecoveryBlock);
+}
+
+test "Core is told each step of a turn its process took with it, the one in progress as unknown" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try ReviewScenario.initPermission(checkpoints.configuration(), 2, .controlled_poisoned, true, .manual, "\"currentRunPhase\":\"running\"", .{ .input = "Enter the expenses" });
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const lost = scenario.control.testTask(scenario.task_id).?.runtime.active_run_id;
+    try reportStep(scenario, "one", "python3 ledger.py EX01-9923", "receipt R-1001\n");
+    try reportStep(scenario, "two", "python3 ledger.py EX02-9924", null);
+    fake_core.releaseControlled();
+    const source = try settleRecoverySource(scenario, lost);
+    try std.testing.expectEqual(task_state.ConversationCoverage.excluded, source.coverage);
+    fake_core.setNextPlan(.immediate);
+    try std.testing.expectEqual(.accepted, (try scenario.control.recoverTaskRun(scenario.task_id, lost, "continue-lost", .{ .@"continue" = "Continue" })).outcome);
+    try settleInputScenario(scenario);
+    const account = try deliveredAccount();
+    defer std.testing.allocator.free(account);
+    try std.testing.expect(std.mem.indexOf(u8, account, "- The user's request: Enter the expenses\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, account, "1. Bash \u{2014} completed\n   call: {\"command\":\"python3 ledger.py EX01-9923\"}\n   result: \"receipt R-1001\\n\"\n" ++
+        "2. Bash \u{2014} result unknown\n   call: {\"command\":\"python3 ledger.py EX02-9924\"}\n") != null);
+}
+
+/// The application as it starts again from what it had saved: the same Task,
+/// with a Core that knows nothing of its Conversation.
+fn startAgain(checkpoints: *RecoveryStore, saved: []const u8, task_id: u64, plan: fixture.Plan) !*ReviewScenario {
+    fake_core.reset();
+    fake_core.input_enabled = true;
+    fake_core.setNextPlan(plan);
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    errdefer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var configuration = checkpoints.configuration();
+    configuration.task_persistence = checkpoints.persistence.capabilityRestored(saved);
+    const scenario = try std.testing.allocator.create(ReviewScenario);
+    errdefer std.testing.allocator.destroy(scenario);
+    scenario.* = .{
+        .runtime = runtime,
+        .control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 4 }, configuration),
+        .task_id = task_id,
+    };
+    errdefer scenario.control.deinit();
+    try installControlExecutionGeneration(&scenario.control, 2);
+    try settleWorkspaceSkillQueries(&scenario.control, try scenario.control.openWorkspace(productControlTaskInput()));
+    return scenario;
+}
+
+test "a step in progress when the application went is still told after it starts again, through turns lost one after another" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    var task_id: u64 = 0;
+    // Each time the application goes, what is left is what it had saved
+    // while the step ran.
+    var saved = first: {
+        const scenario = try ReviewScenario.initPermission(checkpoints.configuration(), 4, .controlled, true, .manual, null, .{ .input = "Enter the expenses" });
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        task_id = scenario.task_id;
+        try reportStep(scenario, "one", "python3 ledger.py EX01-9923", "receipt R-1001\n");
+        try reportStep(scenario, "two", "python3 ledger.py EX02-9924", null);
+        break :first try std.testing.allocator.dupe(u8, checkpoints.history[0..checkpoints.persistence.len]);
+    };
+    defer std.testing.allocator.free(saved);
+    const first_steps =
+        "1. Bash \u{2014} completed\n   call: {\"command\":\"python3 ledger.py EX01-9923\"}\n   result: \"receipt R-1001\\n\"\n" ++
+        "2. Bash \u{2014} result unknown\n   call: {\"command\":\"python3 ledger.py EX02-9924\"}\n";
+    const second_steps =
+        "3. Bash \u{2014} completed\n   call: {\"command\":\"python3 ledger.py --list\"}\n   result: \"EX01-9923\"\n" ++
+        "4. Bash \u{2014} result unknown\n   call: {\"command\":\"python3 ledger.py EX03-9925\"}\n";
+    for ([_][]const u8{ first_steps ++ "\n", first_steps ++ second_steps ++ "\n" }, 0..) |expected, round| {
+        const scenario = try startAgain(&checkpoints, saved, task_id, .controlled);
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        const task = scenario.control.testTask(task_id).?;
+        const lost = task.durable.runs[round].?.id;
+        // The page still shows only the steps that reported.
+        for (task.durable.runs[round].?.tools) |tool| try std.testing.expect(tool.?.state != .running);
+        var operation: [16]u8 = undefined;
+        try std.testing.expectEqual(.accepted, (try scenario.control.recoverTaskRun(task_id, lost, try std.fmt.bufPrint(&operation, "continue-{d}", .{round}), .{ .@"continue" = "Continue" })).outcome);
+        try waitControlSnapshot(&scenario.control, "\"currentRunPhase\":\"running\"");
+        const account = try deliveredAccount();
+        defer std.testing.allocator.free(account);
+        try std.testing.expect(std.mem.indexOf(u8, account, expected) != null);
+        try reportStep(scenario, "three", "python3 ledger.py --list", "EX01-9923");
+        try reportStep(scenario, "four", "python3 ledger.py EX03-9925", null);
+        const next = try std.testing.allocator.dupe(u8, checkpoints.history[0..checkpoints.persistence.len]);
+        std.testing.allocator.free(saved);
+        saved = next;
+    }
 }
 
 /// A Task whose one turn the model service failed, settled and covered. The

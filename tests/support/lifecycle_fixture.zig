@@ -181,6 +181,8 @@ pub const Plan = enum {
     ask_question,
     callback_failed,
     controlled_callback_failed,
+    /// A held Run that, once released, loses its Session with its turn.
+    controlled_poisoned,
     event_callback,
     file_changes_callback,
     unknown_event_callback,
@@ -3072,7 +3074,7 @@ pub fn sessionRunInput(
         if (!emitInputEvent(session, handle, run_id, tool_json)) return wire.STATUS_CALLBACK_FAILED;
     }
     session.lock();
-    while ((plan == .controlled or plan == .controlled_executing_tools or plan == .controlled_callback_failed or plan == .ui_wait or plan == .ui_wait_twice or plan == .ui_wait_repeated or plan == .model_error_controlled) and
+    while ((plan == .controlled or plan == .controlled_executing_tools or plan == .controlled_callback_failed or plan == .controlled_poisoned or plan == .ui_wait or plan == .ui_wait_twice or plan == .ui_wait_repeated or plan == .model_error_controlled) and
         !session.allow_finish and !session.abort_requested)
         session.wait();
     const aborted = session.abort_requested;
@@ -3194,7 +3196,7 @@ pub fn sessionRunInput(
     }
     if (plan == .fatal_returned_ok) _ = emitInputEvent(session, handle, run_id, "{}");
     if (plan != .terminal_missing) {
-        const phase = if (plan == .terminal_poisoned) "poisoned" else if (aborted and plan != .terminal_abort_mismatch) "aborted" else if (model_failure and plan != .model_error_wrong_stop or plan == .tool_loop) "failed" else "completed";
+        const phase = if (plan == .terminal_poisoned or plan == .controlled_poisoned) "poisoned" else if (aborted and plan != .terminal_abort_mismatch) "aborted" else if (model_failure and plan != .model_error_wrong_stop or plan == .tool_loop) "failed" else "completed";
         if (!emitModelRunState(session, handle, run_id, phase, 3)) return wire.STATUS_CALLBACK_FAILED;
         if (plan == .terminal_duplicate) _ = emitModelRunState(session, handle, run_id, phase, 4);
     }

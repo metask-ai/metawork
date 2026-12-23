@@ -888,8 +888,8 @@ pub const SubmittedRecovery = struct {
 /// link judged it when it noticed the loss (#701 P3).
 pub const ExecutionLoss = enum { resource_exhaustion, unexpected };
 
-/// At most this many names of tools that never reported a result are kept
-/// for a restored Run's recovery note.
+/// The most tools that never reported a result one Run's history names
+/// (`RunRecord.unfinished_tool_names`).
 pub const max_unfinished_tool_names = 32;
 
 /// Where a waiting message goes: a Run of its own, or the Run in flight the
@@ -1570,11 +1570,13 @@ pub const RunRecord = struct {
     /// The route id of the Session this Run was prepared on, which a lost
     /// execution process names in its range. Runtime-only.
     route_id: ?u64 = null,
-    /// Restored history only: the names of this Run's tools that never
-    /// reported a result. Restore drops their records, and a recovery note
-    /// still names them as unknown. Projected copies, at most
-    /// `max_unfinished_tool_names`.
-    unfinished_tools: [][]u8 = &.{},
+    /// Restored history only: this Run's tools that never reported a result,
+    /// in the order they started. Nothing shows them; a recovery note tells
+    /// each with what it was called to do and calls its result unknown (#720),
+    /// and every save writes them back as they were read.
+    unfinished_tools: []ToolView = &.{},
+    /// The same, from history that kept only their names. Nothing adds to it.
+    unfinished_tool_names: [][]u8 = &.{},
     generation: u64,
     execution_generation: u64,
     execution_protocol: Protocol,
@@ -3144,6 +3146,9 @@ pub fn applyEvent(
             tool.state = .running;
             run.tool_revision +%= 1;
             checkCoreToolCount(run);
+            // Saved from its start: should the application go while the tool
+            // runs, its record is what says it may have taken effect (#720).
+            durable_boundary = true;
         },
         .tool_progress => |progress| {
             const tool = findTool(run.tools, progress.id) orelse

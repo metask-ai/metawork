@@ -6564,6 +6564,24 @@ test "late model error credential redaction covers every free text field without
     try std.testing.expect(std.mem.indexOf(u8, value.message, "authentication") == null);
 }
 
+fn redactTool(tool: *task_state.ToolView, credential: []const u8, effects: RedactionEffects) void {
+    var redacted = effects.redact(tool.id, credential);
+    redacted = effects.redact(tool.name, credential) or redacted;
+    if (tool.mcp_tool_name) |name| redacted = effects.redact(name, credential) or redacted;
+    redacted = effects.redact(tool.input, credential) or redacted;
+    redacted = effects.redact(tool.progress, credential) or redacted;
+    redacted = effects.redact(tool.content, credential) or redacted;
+    if (tool.file_refs) |references| for (references) |*reference_entry| {
+        const reference = &(reference_entry.* orelse continue);
+        redacted = effects.redact(reference.id, credential) or redacted;
+        redacted = effects.redact(reference.title, credential) or redacted;
+        redacted = effects.redact(reference.display_path, credential) or redacted;
+        redacted = effects.redact(reference.kind, credential) or redacted;
+        redacted = effects.redact(reference.locator, credential) or redacted;
+    };
+    tool.redacted = redacted or tool.redacted;
+}
+
 fn redactTaskProjection(
     task: *task_state.Task,
     credential: []const u8,
@@ -6603,24 +6621,9 @@ fn redactTaskProjection(
             run.output_continued.list.items,
             credential,
         ) or run.output_continued_redacted;
-        for (run.tools) |*tool_entry| {
-            const tool = &(tool_entry.* orelse continue);
-            var redacted = effects.redact(tool.id, credential);
-            redacted = effects.redact(tool.name, credential) or redacted;
-            if (tool.mcp_tool_name) |name| redacted = effects.redact(name, credential) or redacted;
-            redacted = effects.redact(tool.input, credential) or redacted;
-            redacted = effects.redact(tool.progress, credential) or redacted;
-            redacted = effects.redact(tool.content, credential) or redacted;
-            if (tool.file_refs) |references| for (references) |*reference_entry| {
-                const reference = &(reference_entry.* orelse continue);
-                redacted = effects.redact(reference.id, credential) or redacted;
-                redacted = effects.redact(reference.title, credential) or redacted;
-                redacted = effects.redact(reference.display_path, credential) or redacted;
-                redacted = effects.redact(reference.kind, credential) or redacted;
-                redacted = effects.redact(reference.locator, credential) or redacted;
-            };
-            tool.redacted = redacted or tool.redacted;
-        }
+        for (run.tools) |*slot| if (slot.*) |*tool| redactTool(tool, credential, effects);
+        for (run.unfinished_tools) |*tool| redactTool(tool, credential, effects);
+        for (run.unfinished_tool_names) |name| _ = effects.redact(name, credential);
         for (run.pending_mcp_tool_names.items) |*pending|
             pending.redacted = effects.redact(pending.value(), credential) or pending.redacted;
         if (run.permission_provenance) |*permission|
@@ -7967,8 +7970,10 @@ pub fn deinitRun(
     for (run.tools) |*entry| if (entry.*) |*tool|
         deinitTool(self, effects, tool);
     self.allocator.free(run.tools);
-    for (run.unfinished_tools) |name| releaseProjectedSlice(self, effects, name);
+    for (run.unfinished_tools) |*tool| deinitTool(self, effects, tool);
     self.allocator.free(run.unfinished_tools);
+    for (run.unfinished_tool_names) |name| releaseProjectedSlice(self, effects, name);
+    self.allocator.free(run.unfinished_tool_names);
     for (run.file_changes) |*entry| if (entry.*) |*change|
         deinitFileChange(self, effects, change);
     if (run.file_changes.len != 0) self.allocator.free(run.file_changes);
@@ -12762,6 +12767,13 @@ fn historyTool(id: []const u8, name: []const u8, order: u64, state: task_state.T
     return .{ .route_digest = @splat(0), .id = @constCast(id), .order = order, .name = @constCast(name), .input = @constCast(""), .progress = @constCast(""), .content = @constCast(""), .state = state };
 }
 
+fn calledTool(id: []const u8, name: []const u8, order: u64, state: task_state.ToolState, call: []const u8, result: []const u8) task_state.ToolView {
+    var tool = historyTool(id, name, order, state);
+    tool.input = @constCast(call);
+    tool.content = @constCast(result);
+    return tool;
+}
+
 const open_recovery: task_policy.RecoveryFacts = .{ .accepts_input = true };
 
 test "whether Core had a turn's input is read back after each restart, and decides its continue the same way" {
@@ -12915,33 +12927,48 @@ test "the first pass that sees the Agent begin a Run saves that Core has its inp
     try std.testing.expect(!runtime.syncOperationRecords(drain).durable_changed);
 }
 
-test "the names of tools that never reported last through every later save, across lost turns" {
+test "a tool that never reported keeps what it called through every later save, across lost turns" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var restore: ArenaRestore = .{ .arena = arena.allocator() };
     var task = testModelIntentTask();
-    var tools = [_]?task_state.ToolView{ historyTool("read", "Read", 1, .completed), historyTool("bash", "Bash", 2, .running) };
+    // The second of three calls was still running when the process went.
+    var tools = [_]?task_state.ToolView{
+        calledTool("read", "Read", 1, .completed, "{\"file_path\":\"a.md\"}", "text"),
+        calledTool("bash", "Bash", 2, .running, "{\"command\":\"deploy.sh staging\"}", ""),
+        calledTool("glob", "Glob", 3, .completed, "{\"pattern\":\"*\"}", "a.md"),
+    };
     var runs = [_]?task_state.RunRecord{endedHistoryRun(1, "deploy it", .interrupted, .session_close, .handed)};
     runs[0].?.tools = &tools;
+    runs[0].?.next_activity_order = 4;
     task.durable.runs = &runs;
-    var storage: [2048]u8 = undefined;
-    // The first restart drops the record of the tool that never reported
-    // and keeps its name; the second has only the name to keep, and does.
+    const steps =
+        "1. Read \u{2014} completed\n   call: {\"file_path\":\"a.md\"}\n   result: \"text\"\n" ++
+        "2. Bash \u{2014} result unknown\n   call: {\"command\":\"deploy.sh staging\"}\n" ++
+        "3. Glob \u{2014} completed\n   call: {\"pattern\":\"*\"}\n   result: \"a.md\"\n";
+    var storage: [4096]u8 = undefined;
+    var before: task_policy.RecoveryNoteBuffer = .{ .bytes = &storage };
+    try task_policy.writeRecoveryNote(&task, &runs[0].?, &before);
+    try std.testing.expect(std.mem.indexOf(u8, before.written(), steps) != null);
+    const saved = try std.json.Stringify.valueAlloc(restore.arena, (try task_persistence.projectTask(restore.arena, &task, null)).runs[0].tools, .{});
+    // No restart shows the tool among the Run's own, and each keeps its
+    // record: what is saved afterwards is what was read, in its place.
     var first = try restore.restart(&task);
-    try std.testing.expectEqual(@as(usize, 1), first.durable.runs[0].?.tools.len);
     var second = try restore.restart(&first);
     var third = try restore.restart(&second);
     for ([_]*task_state.Task{ &first, &second, &third }) |restored| {
         const run = &restored.durable.runs[0].?;
-        try std.testing.expectEqual(@as(usize, 1), run.unfinished_tools.len);
-        try std.testing.expectEqualStrings("Bash", run.unfinished_tools[0]);
+        try std.testing.expectEqual(@as(usize, 2), run.tools.len);
+        for (run.tools) |tool| try std.testing.expect(tool.?.state != .running);
         var note: task_policy.RecoveryNoteBuffer = .{ .bytes = &storage };
         try task_policy.writeRecoveryNote(restored, run, &note);
-        try std.testing.expect(std.mem.indexOf(u8, note.written(), "- Tools that ran: Read \u{2014} completed; Bash \u{2014} result unknown\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, note.written(), steps) != null);
+        const again = try task_persistence.projectTask(restore.arena, restored, null);
+        try std.testing.expectEqualStrings(saved, try std.json.Stringify.valueAlloc(restore.arena, again.runs[0].tools, .{}));
     }
     // Its continuation is lost too, with a tool of its own running: both
-    // turns' unknown tools are told, through two more restarts.
-    var later_tools = [_]?task_state.ToolView{historyTool("write", "Write", 1, .running)};
+    // turns' steps are told in order, through two more restarts.
+    var later_tools = [_]?task_state.ToolView{calledTool("write", "Write", 1, .running, "{\"file_path\":\"out.md\"}", "")};
     var chain = [_]?task_state.RunRecord{ third.durable.runs[0].?, endedHistoryRun(2, "Continue", .interrupted, .session_close, .handed) };
     chain[1].?.tools = &later_tools;
     chain[1].?.recovery_source_run_id = 1;
@@ -12953,7 +12980,26 @@ test "the names of tools that never reported last through every later save, acro
     var note: task_policy.RecoveryNoteBuffer = .{ .bytes = &storage };
     try task_policy.writeRecoveryNote(&fifth, latest, &note);
     try std.testing.expect(std.mem.indexOf(u8, note.written(), "- The user's request: deploy it\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, note.written(), "- Tools that ran: Read \u{2014} completed; Bash \u{2014} result unknown; Write \u{2014} result unknown\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, note.written(), steps ++ "4. Write \u{2014} result unknown\n   call: {\"file_path\":\"out.md\"}\n") != null);
+}
+
+test "a tool earlier history kept only by name is still told as unknown, and stays named" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var restore: ArenaRestore = .{ .arena = arena.allocator() };
+    var task = testModelIntentTask();
+    var runs = [_]?task_state.RunRecord{endedHistoryRun(1, "deploy it", .interrupted, .session_close, .handed)};
+    task.durable.runs = &runs;
+    var wire = try task_persistence.projectTask(restore.arena, &task, null);
+    const named = try restore.arena.dupe(task_persistence.RunWire, wire.runs);
+    named[0].unfinished_tools = &.{.{ .value = "Bash" }};
+    wire.runs = named;
+    var restored = try task_persistence.restoreTask(restore.projection(), wire);
+    var again = try restore.restart(&restored);
+    var storage: [2048]u8 = undefined;
+    var note: task_policy.RecoveryNoteBuffer = .{ .bytes = &storage };
+    try task_policy.writeRecoveryNote(&again, &again.durable.runs[0].?, &note);
+    try std.testing.expect(std.mem.indexOf(u8, note.written(), "1. Bash \u{2014} result unknown\n   call: [not recorded]\n") != null);
 }
 
 test "what a retry may do next is the same after a restart" {
