@@ -59,6 +59,7 @@ pub fn modelsManagement(self: *Runtime) control_ports.ModelsManagement {
         .join_metask_catalog_request_fn = controlJoinMetaskCatalogRequest,
         .complete_metask_catalog_request_fn = controlCompleteMetaskCatalogRequest,
         .fail_metask_catalog_request_fn = controlFailMetaskCatalogRequest,
+        .record_model_load_failure_fn = controlRecordModelLoadFailure,
     };
 }
 
@@ -199,6 +200,9 @@ fn controlCompleteMetaskCatalogRequest(context: *anyopaque, id: u64, completion:
 }
 fn controlFailMetaskCatalogRequest(context: *anyopaque, id: u64, failure: models_contract.CatalogFailure, now_ms: u64) bool {
     return controlOwner(context).failMetaskCatalogRequest(id, failure, now_ms);
+}
+fn controlRecordModelLoadFailure(context: *anyopaque, failure: models_contract.CatalogFailure) void {
+    controlOwner(context).custom_providers.recordModelLoadFailure(failure);
 }
 fn controlDrainAgentEvents(context: *anyopaque) anyerror!void {
     return controlOwner(context).drainAgentEvents();

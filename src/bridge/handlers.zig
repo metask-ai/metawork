@@ -399,6 +399,11 @@ pub const InboxPeopleRead = struct {
     requestId: []const u8,
 };
 
+pub const ModelsLoadRead = struct {
+    generation: []const u8,
+    requestId: []const u8,
+};
+
 pub const InboxFileOpen = struct {
     generation: []const u8,
     binding: []const u8,

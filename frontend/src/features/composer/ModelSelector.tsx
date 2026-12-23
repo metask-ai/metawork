@@ -96,6 +96,7 @@ export function ModelSelector({
   pending,
   contextTitle,
   onSelect,
+  onMenuShownChange,
   modelMenuActions,
   reasoningEffortPending = false,
   onSelectReasoningEffort,
@@ -109,6 +110,8 @@ export function ModelSelector({
   pending: boolean;
   contextTitle?: string;
   onSelect: (id: string) => void;
+  /** The menu opens (true), or has left the screen after closing (false). */
+  onMenuShownChange?: (shown: boolean) => void;
   modelMenuActions?: ModelMenuActions;
   reasoningEffortPending?: boolean;
   onSelectReasoningEffort?: (effort: ReasoningEffort) => void;
@@ -168,7 +171,11 @@ export function ModelSelector({
         if (open) {
           setPreviewId(selectedId);
           setDetailsActive(false);
+          onMenuShownChange?.(true);
         }
+      }}
+      onOpenChangeComplete={(open) => {
+        if (!open) onMenuShownChange?.(false);
       }}
       onValueChange={(id) => {
         if (id !== null) onSelect(id);
@@ -219,7 +226,7 @@ export function ModelSelector({
             className="composer-model-menu model-picker-popup"
             style={pickerStyle}
             data-detail-placement={placement}
-            data-metrics={hasLoad || hasMultiplier || undefined}
+            data-metrics={hasMultiplier || undefined}
             data-details-active={showDetails || undefined}
             onKeyDownCapture={(event) => {
               if (

@@ -196,6 +196,7 @@ export function ComposerFooter({
   onConfirmAccess,
   onSelectWorkspace,
   onSelectModel,
+  onModelMenuShownChange,
   reasoningEffortPending = false,
   onSelectReasoningEffort,
 }: {
@@ -293,6 +294,7 @@ export function ComposerFooter({
   onConfirmAccess: () => void;
   onSelectWorkspace: (workspaceId: string) => void;
   onSelectModel: (id: string) => void;
+  onModelMenuShownChange?: (shown: boolean) => void;
   reasoningEffortPending?: boolean;
   onSelectReasoningEffort?: (effort: ReasoningEffort) => void;
 }) {
@@ -1172,6 +1174,7 @@ export function ComposerFooter({
                     pending={modelSelectionPending}
                     contextTitle={modelContextTitle}
                     onSelect={onSelectModel}
+                    onMenuShownChange={onModelMenuShownChange}
                     reasoningEffortPending={reasoningEffortPending}
                     onSelectReasoningEffort={onSelectReasoningEffort}
                   />
