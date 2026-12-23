@@ -32,6 +32,7 @@ const mcp_bridge_adapter = @import("app/mcp_bridge_adapter.zig");
 const mcp_oauth_coordinator = @import("app/mcp_oauth_coordinator.zig");
 const mcp_management_coordinator = @import("app/mcp_management_coordinator.zig");
 const app_paths = @import("app/paths.zig");
+const data_directories = @import("app/data_directories.zig");
 const sensitive_places = @import("app/sensitive_places.zig");
 const office_skill_root = @import("app/office_skill_root.zig");
 const app_platform = @import("app/platform.zig");
@@ -90,7 +91,6 @@ const fs_contract = @import("metawork_fs_contract");
 const fs_engine = @import("metawork_fs_engine");
 const product_feedback = @import("metawork_product_feedback");
 const product_drafts = @import("metawork_product_drafts");
-const product_memory = @import("metawork_product_memory");
 const product_inbox = @import("metawork_product_inbox");
 const inbox_coordinator = @import("app/inbox_coordinator.zig");
 const inbox_http = @import("app/inbox_http_transport.zig");
@@ -304,22 +304,24 @@ const App = struct {
     office_component: ?office_component.Coordinator = null,
     component_downloads: ?office_component_download.Http = null,
     inbox_transport: ?inbox_http.Adapter = null,
-    /// Where the inbox keeps its mirror of MetaTeam messages.
-    inbox_directory: ?[]const u8 = null,
-    /// The data directory, where product components are kept.
-    component_data_root: []const u8 = "",
+    /// The file the inbox keeps its mirror of MetaTeam messages in.
+    inbox_mirror_path: ?[]const u8 = null,
+    /// Where product components are kept.
+    components_directory: ?[]const u8 = null,
+    /// Where fault records are kept.
+    faults_directory: ?[]const u8 = null,
     inbox_source: ?inbox_coordinator.McpSource = null,
     inbox: ?inbox_coordinator.Coordinator = null,
     feedback_transport: ?feedback_http.Adapter = null,
     feedback: ?feedback_coordinator.Coordinator = null,
     /// The settings the user decides; null only before run() opens them.
     settings: ?*app_settings.Store = null,
-    /// The fs port and data root the drafts store opens with once Product
+    /// The fs port and directory the drafts store opens with once Product
     /// Control has read the history; set by run().
     drafts_files: ?fs_contract.Files = null,
-    drafts_data_root: ?[]const u8 = null,
+    drafts_directory: ?[]const u8 = null,
     memory_files: ?fs_contract.Files = null,
-    memory_data_root: ?[]const u8 = null,
+    memory_directory: ?[]const u8 = null,
     drafts: ?drafts_coordinator.Coordinator = null,
     /// The previous launch's crash summary, handed to feedback at start.
     crash_summary: []const u8 = "",
@@ -621,12 +623,12 @@ const App = struct {
             // The Native SDK updater does every update step, at the
             // Renderer's request; the Host only logs what it reports.
             if (app_identity.sdk_updates) if (self.control_configuration.log_sink) |sink| update_log.attach(sink);
-            if (self.component_data_root.len != 0) {
+            if (self.components_directory) |components| {
                 // Product Control holds the component's state; this
                 // coordinator runs its jobs.
                 self.component_downloads = .{ .engine = self.completion_transport.http };
                 const component_management = control_storage.officeComponentManagement();
-                self.office_component = office_component.Coordinator.init(std.heap.c_allocator, self.io, self.component_data_root, @embedFile("office_input_lock"), self.component_downloads.?.fetcher(), .{ .context = host.context, .wake_fn = host.wake_fn }, component_management, self.control_configuration.log_sink) catch |err| unavailable: {
+                self.office_component = office_component.Coordinator.init(std.heap.c_allocator, self.io, components, @embedFile("office_input_lock"), self.component_downloads.?.fetcher(), .{ .context = host.context, .wake_fn = host.wake_fn }, component_management, self.control_configuration.log_sink) catch |err| unavailable: {
                     if (self.control_configuration.log_sink) |sink| sink.record(.warn, .@"component.unavailable", .{ .component = log.literal("office-python"), .reason = @as(anyerror, err), .origin = log.Origin.environment });
                     office_component.reportUnavailable(std.heap.c_allocator, component_management, @embedFile("office_input_lock"), @intCast(@max(0, std.Io.Timestamp.now(self.io, .awake).toMilliseconds())));
                     break :unavailable null;
@@ -681,7 +683,7 @@ const App = struct {
     /// unavailable and the Renderer keeps them in memory only.
     fn startDrafts(self: *App, control: *product_control.Runtime) void {
         const files = self.drafts_files orelse return;
-        const data_root_path = self.drafts_data_root orelse return;
+        const directory = self.drafts_directory orelse return;
         const host = self.platform.dispatcherPlatform();
         self.drafts = .{
             .allocator = std.heap.c_allocator,
@@ -693,12 +695,7 @@ const App = struct {
         const coordinator = &self.drafts.?;
         const live = control.draftsLive(std.heap.c_allocator) catch null;
         defer if (live) |value| value.deinit(std.heap.c_allocator);
-        const data_root = std.Io.Dir.openDirAbsolute(self.io, data_root_path, .{ .follow_symlinks = false }) catch |err| {
-            log.storageOpenFailed(self.control_configuration.log_sink, .drafts, err);
-            return;
-        };
-        defer data_root.close(self.io);
-        coordinator.start(files, data_root, if (live) |value| .{ .tasks = value.task_ids, .workspaces = value.workspace_ids } else null);
+        coordinator.start(files, directory, if (live) |value| .{ .tasks = value.task_ids, .workspaces = value.workspace_ids } else null);
         control.setDraftsPort(.{ .context = coordinator, .remove_task_fn = removeTaskDraft });
         self.dispatcher.?.setDraftsHost(.{
             .context = coordinator,
@@ -709,18 +706,14 @@ const App = struct {
         });
     }
 
-    /// Hands Product Control the memory store's place in the data
-    /// directory, before Bridge ingress opens. Control reads it on the main
-    /// thread; an unusable directory leaves memory unavailable.
+    /// Hands Product Control the memory store's directory, before Bridge
+    /// ingress opens. Control reads it on the main thread; an unusable
+    /// directory leaves memory unavailable.
     fn startMemory(self: *App, control: *product_control.Runtime) void {
         const files = self.memory_files orelse return;
-        const data_root_path = self.memory_data_root orelse return;
-        const data_root = std.Io.Dir.openDirAbsolute(self.io, data_root_path, .{ .follow_symlinks = false }) catch |err| {
-            log.storageOpenFailed(self.control_configuration.log_sink, .memory, err);
-            return;
-        };
-        defer data_root.close(self.io);
-        control.openMemory(files, data_root);
+        const directory = self.memory_directory orelse return;
+        // The store keeps this handle, so it may not list (store.zig).
+        control.openMemory(files, data_directories.open(self.io, files, directory, .{ .iterate = false }));
     }
 
     fn draftsIdentity(context: *anyopaque) ?[32]u8 {
@@ -767,7 +760,7 @@ const App = struct {
             .allocator = std.heap.c_allocator,
             .io = self.io,
             .management = control_storage.inboxManagement(),
-            .mirror_place = if (self.inbox_directory) |directory| .{ .directory = directory } else .memory,
+            .mirror_place = if (self.inbox_mirror_path) |path| .{ .file = path } else .memory,
             .transport = self.inbox_transport.?.transport(),
             .retire_fn = inbox_http.Adapter.retire,
             .retire_context = &self.inbox_transport.?,
@@ -1394,11 +1387,11 @@ const App = struct {
         // its Sessions are given up.
         if (self.execution) |owner| {
             if (owner.takeLoss()) |range| {
-                if (owner.options.data_root) |data_root| {
+                if (self.faults_directory) |faults| {
                     var summary_storage: [8 * 1024]u8 = undefined;
                     const summary = fault.reportExecutionLoss(
                         self.io,
-                        data_root,
+                        faults,
                         range.process_id,
                         range.spawned_unix_ms,
                         &summary_storage,
@@ -1460,6 +1453,7 @@ fn createAgentRuntime(
     protected_write_patterns: []const []const u8,
     session_id_floor: u64,
 ) !*agent.Runtime {
+    comptime agent.checkPermissionRules(data_directories.deny_pattern_count, sensitiveCommandWords());
     return agent.Runtime.init(io, std.heap.c_allocator, .{
         .log_sink = logging.sink(),
         .max_sessions = 50,
@@ -1542,16 +1536,17 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
     // so a fault here never overwrites the window's evidence.
     const data_root = execution_host.dataRoot(init.minimal.args, init.gpa) orelse
         execution_server.hardExit(@intFromEnum(execution_mode.Exit.resource_unavailable));
-    const state: execution_host.CoreState = .{ .data_root = data_root };
-    const state_dir = state.directory(init.gpa) catch
+    const state_dir = data_directories.path(init.gpa, data_root, .agentcore) catch
+        execution_server.hardExit(@intFromEnum(execution_mode.Exit.resource_unavailable));
+    const faults_directory = data_directories.path(init.gpa, data_root, .faults) catch
         execution_server.hardExit(@intFromEnum(execution_mode.Exit.resource_unavailable));
     // MetaWork's own data, closed to built-in Write and Edit in every mode.
-    const protected_write_patterns = app_paths.protectedWritePatterns(init.gpa, data_root) catch
+    const protected_write_patterns = data_directories.agentDenyPatterns(init.gpa, data_root) catch
         execution_server.hardExit(@intFromEnum(execution_mode.Exit.resource_unavailable));
     const capturing = installed: {
         fault.install(init.io, .{
             .role = .execution,
-            .data_root = data_root,
+            .directory = faults_directory,
             .identity = fault_identity,
         }) catch |failure| {
             logging.warn(.@"execution.fault_capture_unavailable", .{ .origin = .environment, .reason = failure });
@@ -1609,8 +1604,8 @@ const max_link_request_bytes: usize = 16 * 1024 * 1024;
 const max_link_response_bytes: usize = 8 * 1024 * 1024;
 const max_link_ui_response_bytes: usize = 64 * 1024;
 
-fn reportPreviousExit(io: std.Io, root: []const u8, previous: fault.PreviousRun, buffer: []u8, sink: ?log.Sink) []const u8 {
-    const summary = fault.reportPreviousRun(io, root, previous, buffer);
+fn reportPreviousExit(io: std.Io, faults: []const u8, previous: fault.PreviousRun, buffer: []u8, sink: ?log.Sink) []const u8 {
+    const summary = fault.reportPreviousRun(io, faults, previous, buffer);
     if (summary.len != 0) if (sink) |observer| observer.record(.warn, .@"app.previous_exit_unclean", .{
         .fault = previous.faultOfLastExit() != null,
         .report_bytes = summary.len,
@@ -1816,13 +1811,13 @@ pub fn run(init: std.process.Init) !void {
     // Read its record before installing capture: a new fault overwrites it.
     const fault_options: fault.Options = .{
         .role = .ui,
-        .data_root = paths_state.dataDir(),
+        .directory = paths_state.directory(.faults),
         .identity = fault_identity,
     };
     var previous_record_storage: [fault.record_bytes]u8 = undefined;
     const previous_record = fault.readRecord(
         init.io,
-        paths_state.dataDir(),
+        fault_options.directory,
         &previous_record_storage,
     );
     fault.install(init.io, fault_options) catch |failure|
@@ -1835,15 +1830,16 @@ pub fn run(init: std.process.Init) !void {
     // so a clean exit always clears it with the lease still open.
     defer fault.clearInstanceMarker(lease.file);
     var summary_storage: [8 * 1024]u8 = undefined;
-    app.crash_summary = reportPreviousExit(init.io, paths_state.dataDir(), previous_run, &summary_storage, logging.sink());
+    app.crash_summary = reportPreviousExit(init.io, fault_options.directory, previous_run, &summary_storage, logging.sink());
     app.crash_fault = previous_run.faultOfLastExit() != null;
+    app.faults_directory = fault_options.directory;
 
     // AgentCore runs in a process of its own. Nothing is started here: the
     // first call that needs the execution process starts it.
     const execution_owner = try std.heap.c_allocator.create(execution_client.Owner);
     defer std.heap.c_allocator.destroy(execution_owner);
     try execution_owner.init(init.io, std.heap.c_allocator, .{
-        .spawn = .{ .self = .{ .data_root = paths_state.dataDir() } },
+        .spawn = .{ .self = .{ .directory = paths_state.directory(.agentcore) } },
         .identity = link_identity,
         .message_limits = link_message_limits,
         .queue_limits = link_queue_limits,
@@ -1904,13 +1900,7 @@ pub fn run(init: std.process.Init) !void {
     app.migration_data_dir = paths_state.dataDir();
     app.migration_mcp_dir = paths_state.mcpDir();
     const settings_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.settings));
-    var settings_state = if (std.Io.Dir.openDirAbsolute(init.io, paths_state.dataDir(), .{ .follow_symlinks = false })) |data_root| opened: {
-        defer data_root.close(init.io);
-        break :opened app_settings.Store.open(std.heap.c_allocator, init.io, settings_files, data_root, log_sink);
-    } else |err| unavailable: {
-        log.storageOpenFailed(log_sink, .settings, err);
-        break :unavailable app_settings.Store{ .allocator = std.heap.c_allocator, .io = init.io, .files = settings_files, .log_sink = log_sink };
-    };
+    var settings_state = app_settings.Store.open(std.heap.c_allocator, init.io, settings_files, paths_state.directory(.settings), log_sink);
     defer settings_state.deinit();
     app.settings = &settings_state;
     // HTML outputs in a folder of their Workspace open as local web sites.
@@ -1918,18 +1908,21 @@ pub fn run(init: std.process.Init) !void {
     var web_sites_state: web_site.Sites = undefined;
     web_sites_state.init(std.heap.c_allocator, .{
         .files = fs_engine_state.files(@intFromEnum(fs_clients.Client.web_sites)),
-        .data_root = paths_state.dataDir(),
+        .directory = paths_state.directory(.@"web-sites"),
         .ports = web_site.portsFor(app_identity.artifact_kind),
         .log_sink = log_sink,
     });
     defer web_sites_state.deinit();
     app.platform.web_sites = &web_sites_state;
     app.drafts_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.drafts));
-    app.drafts_data_root = paths_state.dataDir();
+    app.drafts_directory = paths_state.directory(.drafts);
     app.memory_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.memory));
-    app.memory_data_root = paths_state.dataDir();
-    app.inbox_directory = paths_state.dataDir();
-    app.component_data_root = paths_state.dataDir();
+    app.memory_directory = paths_state.directory(.memory);
+    // The one file of a module still kept in the data directory itself.
+    const inbox_mirror_path = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.dataDir(), product_inbox.cache_database_name });
+    defer std.heap.c_allocator.free(inbox_mirror_path);
+    app.inbox_mirror_path = inbox_mirror_path;
+    app.components_directory = paths_state.directory(.components);
     app.mcp_configuration_store = if (stores_state.mcp_configuration) |*store| store else null;
 
     // The Application Account coordinator and Dispatcher need stable Product Control addresses before
@@ -2478,15 +2471,12 @@ test "quitting closes Product Control before releasing the Account it reads" {
     try std.testing.expect(!composition.closeAfterRunner(account_runtime));
 }
 
-test "every Host store kept in the data directory is closed to built-in Write and Edit" {
-    // The SDK keeps its single-instance lock for a data-root scope in this
-    // folder of the root (macOS and Linux).
-    const sdk_instance_lock = native_sdk.app_dirs.app_data.layout.data;
-    for ([_][]const u8{ app_settings.directory_name, fault.directory_name, product_drafts.store.directory_name, product_memory.store.directory_name, office_component.directory_name, sdk_instance_lock }) |name| {
-        var found = false;
-        for (app_paths.protected_data_directories) |directory| found = found or std.mem.eql(u8, directory, name);
-        try std.testing.expect(found);
-    }
+test "the Native SDK's own folders in the data directory are registered directories" {
+    // Its single-instance lock for a data-root scope (macOS and Linux), and
+    // its logs. MetaWork cannot name these; the SDK does.
+    const layout = native_sdk.app_dirs.app_data.layout;
+    for ([_][]const u8{ layout.data, layout.logs }) |name|
+        try std.testing.expect(std.meta.stringToEnum(data_directories.Directory, name) != null);
 }
 
 test "MCP Application composition imports the startup owner" {
@@ -2850,10 +2840,12 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
     defer tmp.cleanup();
     const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(path);
-    try tmp.dir.createDir(io, fault.directory_name, .default_dir);
+    const faults = try data_directories.path(std.testing.allocator, path, .faults);
+    defer std.testing.allocator.free(faults);
+    try tmp.dir.createDir(io, data_directories.Directory.faults.name(), .default_dir);
     var lease = (try instance_lease.tryAcquire(io, path)) orelse return error.UnexpectedOccupiedLease;
     defer lease.deinit();
-    const options: fault.Options = .{ .role = .ui, .data_root = path, .identity = fault_identity };
+    const options: fault.Options = .{ .role = .ui, .directory = faults, .identity = fault_identity };
     try std.testing.expect(fault.adoptInstanceMarker(lease.file, options) == null);
     const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
     defer harness.destroy(std.testing.allocator);
@@ -2907,10 +2899,10 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
     const marker = fault.adoptInstanceMarker(lease.file, options) orelse return error.MissingMarkerAfterStop;
     var summary_storage: [4096]u8 = undefined;
     var records: log.testing.Records = .{};
-    const summary = reportPreviousExit(io, path, .{ .marker = marker, .record = null }, &summary_storage, records.sink());
+    const summary = reportPreviousExit(io, faults, .{ .marker = marker, .record = null }, &summary_storage, records.sink());
     try std.testing.expectEqual(0, records.count);
     try std.testing.expectEqualStrings("", summary);
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, fault.directory_name ++ "/" ++ fault.report_file_name, .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, comptime data_directories.Directory.faults.name() ++ "/" ++ fault.report_file_name, .{}));
 }
 
 /// The built-in Skill ships with the application, so a missing or damaged

@@ -50,6 +50,8 @@ pub const plan = struct {
     pub const nonce_variable = "METAWORK_FAULT_FIXTURE_NONCE";
     pub const class_variable = "METAWORK_FAULT_FIXTURE_CLASS";
     pub const lock_file_name = ".metawork-instance.lock";
+    /// Where the records go under the root; the child makes it.
+    pub const fault_directory = "faults";
 
     /// What the child does once the Runs are in place.
     pub const Class = enum {
@@ -87,9 +89,10 @@ pub fn main(init: std.process.Init) !void {
     const class = std.meta.stringToEnum(plan.Class, class_name) orelse return error.UnknownClass;
     var version_storage: [64]u8 = undefined;
 
+    const faults = try std.fs.path.join(init.arena.allocator(), &.{ root, plan.fault_directory });
     try fault.install(init.io, .{
         .role = .ui,
-        .data_root = root,
+        .directory = faults,
         .identity = .{
             .version = plan.version(&version_storage, nonce),
             .artifact_kind = plan.artifact_kind,
@@ -127,10 +130,10 @@ pub fn main(init: std.process.Init) !void {
 
     var record_storage: [fault.record_bytes]u8 = undefined;
     const previous: fault.PreviousRun = .{
-        .record = fault.readRecord(init.io, root, &record_storage),
+        .record = fault.readRecord(init.io, faults, &record_storage),
         .marker = fault.adoptInstanceMarker(lease, .{
             .role = .ui,
-            .data_root = root,
+            .directory = faults,
             .identity = .{
                 .version = plan.version(&version_storage, nonce),
                 .artifact_kind = plan.artifact_kind,
@@ -140,7 +143,7 @@ pub fn main(init: std.process.Init) !void {
         }),
     };
     var summary_storage: [8 * 1024]u8 = undefined;
-    _ = fault.reportPreviousRun(init.io, root, previous, &summary_storage);
+    _ = fault.reportPreviousRun(init.io, faults, previous, &summary_storage);
 
     const retired = fault.beginRun(plan.retired_task, plan.retired_run);
     fault.finishRun(retired, plan.retired_task, plan.retired_run);

@@ -77,6 +77,7 @@ const product_control = @import("metawork_product_control");
 const startup = @import("../startup_migration.zig");
 const app_paths = @import("../paths.zig");
 const app_settings = @import("../settings.zig");
+const data_directories = @import("../data_directories.zig");
 const mcp_startup = @import("../mcp_startup.zig");
 const legacy = @import("legacy.zig");
 const record_api = @import("record.zig");
@@ -252,7 +253,9 @@ pub const lost_settings: app_settings.Values = .{
 /// decision the user makes in between is never replaced.
 fn fillLostSettings(context: startup.AfterLease, dir: std.Io.Dir, record: *record_api.Record, faults: ?*faults_api.Faults) !void {
     {
-        var store = app_settings.Store.open(context.allocator, context.io, context.files, dir, context.sink);
+        const directory = try data_directories.path(context.allocator, context.data_dir, .settings);
+        defer context.allocator.free(directory);
+        var store = app_settings.Store.open(context.allocator, context.io, context.files, directory, context.sink);
         defer store.deinit();
         try faults_api.step(faults);
         try store.fillUndecided(lost_settings);

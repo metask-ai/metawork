@@ -4474,6 +4474,64 @@ test("AgentCore owns Run dates without a Host clock or timezone seam", () => {
   );
 });
 
+// docs/data-storage.md, "放哪里": a module is handed its own registered
+// directory (src/app/data_directories.zig), never the data directory.
+const wholeDataDirectoryUses = (source) =>
+  source
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => !line.startsWith("//") && /\bdataDir\(\)/u.test(line))
+    .sort();
+
+test("only the owners of the whole data directory are handed it", () => {
+  const uses = Object.fromEntries(
+    zigFiles("src/")
+      // The accessor's own file, and tests whose fixture has one of its own.
+      .filter(
+        (file) =>
+          file !== "src/app/paths.zig" &&
+          file !== "src/app/identity_migration/tests.zig",
+      )
+      .map((file) => [file, wholeDataDirectoryUses(read(file))])
+      .filter(([, lines]) => lines.length !== 0),
+  );
+  const lease =
+    "var lease = (try instance_lease.tryAcquire(init.io, paths.dataDir())) orelse";
+  assert.deepEqual(uses, {
+    "src/app.zig": [
+      // The sensitive places, and Product's check over the whole directory.
+      ".data = paths_state.dataDir(),",
+      ".product_data_root = paths_state.dataDir(),",
+      // Ownership of the directory itself.
+      "const claim = instance.claim(init.io, init.gpa, init.minimal.args, paths_state.dataDir());",
+      "var lease = (instance_lease.acquireWithin(init.io, paths_state.dataDir(), instance_lease.wait_ms) catch |err| {",
+      // The execution process, which closes it to the Agent.
+      ".data_root = paths_state.dataDir(),",
+      // The identity migration, before and after history, and on request.
+      ".data_dir = paths_state.dataDir(),",
+      ".data_dir = paths_state.dataDir(),",
+      "app.migration_data_dir = paths_state.dataDir();",
+      // The message cache, which has no directory of its own yet.
+      "const inbox_mirror_path = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.dataDir(), product_inbox.cache_database_name });",
+    ].sort(),
+    // The evaluations take the lease; memory's also protects the directory.
+    "src/app/memory_account_eval.zig": [
+      ".data = paths.dataDir(),",
+      `${lease} {`,
+    ],
+    "src/app/permission_review_account_eval.zig": [
+      `${lease} return error.DataRootLeaseHeld;`,
+    ],
+    "src/app/title_account_eval.zig": [`${lease} {`],
+  });
+  // A module given the root under a name already listed still shows.
+  const app = read("src/app.zig");
+  assert.notDeepEqual(
+    wholeDataDirectoryUses(`${app}\n    .data_root = paths_state.dataDir(),`),
+    uses["src/app.zig"],
+  );
+});
+
 test("Application arbitrates single-instance ownership before business owners", () => {
   const app = read("src/app.zig");
   const platform = read("src/app/platform.zig");
@@ -5106,6 +5164,7 @@ test("execution logging owners only emit classified failures, identifiers and me
       "diagnostic_bytes",
     ],
     "agent.runtime_shutdown_failed": ["origin", "reason"],
+    "agent.write_rules_not_carried": ["origin", "patterns", "not_carried"],
     "app.timer_gap": ["observer", "gap_ms"],
     "host_tool.failed": [
       "task_id",

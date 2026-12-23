@@ -127,12 +127,11 @@ pub const Identity = struct {
 
 pub const Options = struct {
     role: Role,
-    /// Canonical data root. Artifacts land in `<data_root>/faults/`.
-    data_root: []const u8,
+    /// Where records and reports are kept, absolute; made when missing.
+    directory: []const u8,
     identity: Identity,
 };
 
-pub const directory_name = "faults";
 pub const record_file_name = "last-fault.bin";
 pub const report_file_name = "last-fault.txt";
 pub const execution_record_file_name = "last-execution-fault.bin";
@@ -273,24 +272,17 @@ var frame_scratch: [frame_capacity]usize align(16) = @splat(0);
 
 pub const InstallError = error{
     AlreadyInstalled,
-    DataRootTooLong,
     DirectoryUnavailable,
     RecordFileUnavailable,
     /// A handle the handler cannot write synchronously is no use to it.
     RecordFileAsynchronous,
 };
 
-/// Installs process-wide fault capture. Call once, as early as a canonical
-/// data root is known. Failure is never fatal: the caller logs it and starts.
+/// Installs process-wide fault capture. Call once, as early as its directory
+/// is known. Failure is never fatal: the caller logs it and starts.
 pub fn install(io: std.Io, options: Options) InstallError!void {
     if (installed) return error.AlreadyInstalled;
-    var path_storage: [4096]u8 = undefined;
-    const directory = std.fmt.bufPrint(
-        &path_storage,
-        "{s}" ++ std.fs.path.sep_str ++ directory_name,
-        .{options.data_root},
-    ) catch return error.DataRootTooLong;
-    const dir = std.Io.Dir.cwd().createDirPathOpen(io, directory, .{
+    const dir = std.Io.Dir.cwd().createDirPathOpen(io, options.directory, .{
         .open_options = .{ .follow_symlinks = false },
         .permissions = directoryPermissions(),
     }) catch return error.DirectoryUnavailable;
@@ -1170,17 +1162,17 @@ pub fn decodeRecord(bytes: []const u8) DecodeError!Record {
 /// Reads the record the previous process left, if any. Call before `install`:
 /// install keeps the file's contents, but a fault in this process overwrites
 /// them.
-pub fn readRecord(io: std.Io, data_root: []const u8, storage: *[record_bytes]u8) ?Record {
-    return readRoleRecord(io, data_root, .ui, storage);
+pub fn readRecord(io: std.Io, directory: []const u8, storage: *[record_bytes]u8) ?Record {
+    return readRoleRecord(io, directory, .ui, storage);
 }
 
 /// The record a process of `role` left, if any.
-pub fn readRoleRecord(io: std.Io, data_root: []const u8, role: Role, storage: *[record_bytes]u8) ?Record {
+pub fn readRoleRecord(io: std.Io, directory: []const u8, role: Role, storage: *[record_bytes]u8) ?Record {
     var path_storage: [4096]u8 = undefined;
     const path = std.fmt.bufPrint(
         &path_storage,
-        "{s}" ++ std.fs.path.sep_str ++ directory_name ++ std.fs.path.sep_str ++ "{s}",
-        .{ data_root, role.recordFileName() },
+        "{s}" ++ std.fs.path.sep_str ++ "{s}",
+        .{ directory, role.recordFileName() },
     ) catch return null;
     const file = std.Io.Dir.openFileAbsolute(io, path, .{ .follow_symlinks = false }) catch
         return null;
@@ -1218,13 +1210,13 @@ pub const PreviousRun = struct {
 /// grow a reporting channel of its own.
 pub fn reportPreviousRun(
     io: std.Io,
-    data_root: []const u8,
+    directory: []const u8,
     previous: PreviousRun,
     storage: []u8,
 ) []const u8 {
     if (!previous.isUnclean()) return "";
     const summary = describePreviousRun(previous, storage);
-    writeReport(io, data_root, .ui, summary);
+    writeReport(io, directory, .ui, summary);
     return summary;
 }
 
@@ -1234,9 +1226,9 @@ pub fn reportPreviousRun(
 /// `spawned_unix_ms`, so an older record left by a process whose id has since
 /// been reused is not mistaken for it. A process ended from outside, or one
 /// that died without dispatching anything, leaves none, and this returns "".
-pub fn reportExecutionLoss(io: std.Io, data_root: []const u8, pid: u32, spawned_unix_ms: i64, storage: []u8) []const u8 {
+pub fn reportExecutionLoss(io: std.Io, directory: []const u8, pid: u32, spawned_unix_ms: i64, storage: []u8) []const u8 {
     var stored: [record_bytes]u8 = undefined;
-    const record = readRoleRecord(io, data_root, .execution, &stored) orelse return "";
+    const record = readRoleRecord(io, directory, .execution, &stored) orelse return "";
     if (record.role != .execution or record.pid != pid or record.fault == null) return "";
     if (record.process_started_at_unix_ms < spawned_unix_ms) return "";
     var writer = std.Io.Writer.fixed(storage);
@@ -1247,16 +1239,16 @@ pub fn reportExecutionLoss(io: std.Io, data_root: []const u8, pid: u32, spawned_
     ) catch {};
     describeFault(&writer, record);
     const summary = writer.buffered();
-    writeReport(io, data_root, .execution, summary);
+    writeReport(io, directory, .execution, summary);
     return summary;
 }
 
-fn writeReport(io: std.Io, data_root: []const u8, role: Role, summary: []const u8) void {
+fn writeReport(io: std.Io, directory: []const u8, role: Role, summary: []const u8) void {
     var path_storage: [4096]u8 = undefined;
     const path = std.fmt.bufPrint(
         &path_storage,
-        "{s}" ++ std.fs.path.sep_str ++ directory_name ++ std.fs.path.sep_str ++ "{s}",
-        .{ data_root, role.reportFileName() },
+        "{s}" ++ std.fs.path.sep_str ++ "{s}",
+        .{ directory, role.reportFileName() },
     ) catch return;
     const file = std.Io.Dir.createFileAbsolute(io, path, .{
         .read = false,
@@ -1556,7 +1548,7 @@ test "the record layout is exactly the reviewed byte layout" {
 test "an installed identity block decodes with no fault and no breadcrumbs" {
     resetBreadcrumbs();
     capture_attempts.store(0, .monotonic);
-    fillIdentity(.{ .role = .ui, .data_root = "", .identity = test_identity });
+    fillIdentity(.{ .role = .ui, .directory = "", .identity = test_identity });
     const decoded = try decodeRecord(&record_storage);
     try std.testing.expectEqual(Role.ui, decoded.role);
     try std.testing.expectEqual(ArtifactKind.development, decoded.artifact_kind);
@@ -1580,7 +1572,7 @@ test "an installed identity block decodes with no fault and no breadcrumbs" {
 test "a captured fault carries the live Runs and leaves finished ones behind" {
     resetBreadcrumbs();
     capture_attempts.store(0, .monotonic);
-    fillIdentity(.{ .role = .ui, .data_root = "", .identity = test_identity });
+    fillIdentity(.{ .role = .ui, .directory = "", .identity = test_identity });
     const finished = beginRun(7, 1);
     finishRun(finished, 7, 1);
     const live = beginRun(7, 2);
@@ -1623,7 +1615,7 @@ test "a Run that is still executing survives every later claim" {
     resetBreadcrumbs();
     capture_attempts.store(0, .monotonic);
     record_handle = null;
-    fillIdentity(.{ .role = .ui, .data_root = "", .identity = test_identity });
+    fillIdentity(.{ .role = .ui, .directory = "", .identity = test_identity });
     const live = beginRun(1, 1);
     try std.testing.expect(live != no_breadcrumb);
     for (0..breadcrumb_capacity * 3) |index| {
@@ -1728,7 +1720,7 @@ test "the ring holds every Run the host pool can execute at once" {
 }
 
 test "record decoding refuses foreign and short records" {
-    fillIdentity(.{ .role = .ui, .data_root = "", .identity = test_identity });
+    fillIdentity(.{ .role = .ui, .directory = "", .identity = test_identity });
     var bytes = record_storage;
     try std.testing.expectError(error.Malformed, decodeRecord(bytes[0 .. record_bytes - 1]));
     bytes[0] = 'X';
@@ -1751,8 +1743,7 @@ test "a running marker with no fault still writes an unclean exit report" {
     defer std.testing.allocator.free(root);
     const lease = try tmp.dir.createFile(std.testing.io, "lease", .{ .read = true, .truncate = false });
     defer lease.close(std.testing.io);
-    const options: Options = .{ .role = .ui, .data_root = root, .identity = test_identity };
-    try tmp.dir.createDir(std.testing.io, directory_name, .default_dir);
+    const options: Options = .{ .role = .ui, .directory = root, .identity = test_identity };
 
     fillIdentity(options);
     try std.testing.expect(adoptInstanceMarker(lease, options) == null);
@@ -1765,7 +1756,7 @@ test "a running marker with no fault still writes an unclean exit report" {
     const summary = reportPreviousRun(std.testing.io, root, .{ .marker = leftover, .record = null }, &report_storage);
     try std.testing.expect(std.mem.indexOf(u8, summary, "no fault record for this exit") != null);
     var written: [4096]u8 = undefined;
-    try std.testing.expectEqualStrings(summary, try tmp.dir.readFile(std.testing.io, directory_name ++ "/" ++ report_file_name, &written));
+    try std.testing.expectEqualStrings(summary, try tmp.dir.readFile(std.testing.io, report_file_name, &written));
 }
 
 test "format 1 markers with zero reserved bytes still mean running" {
@@ -1802,7 +1793,7 @@ test "normal runner teardown clears the completed marker on the asynchronous lea
         .resolve_beneath = true,
     });
     defer lease.close(std.testing.io);
-    const options: Options = .{ .role = .ui, .data_root = root, .identity = test_identity };
+    const options: Options = .{ .role = .ui, .directory = root, .identity = test_identity };
     fillIdentity(options);
     try std.testing.expect(adoptInstanceMarker(lease, options) == null);
     markShutdownComplete(lease);
@@ -1818,7 +1809,7 @@ test "a fault record is only attributed to the exit that wrote it" {
     resetBreadcrumbs();
     capture_attempts.store(0, .monotonic);
     record_handle = null;
-    fillIdentity(.{ .role = .ui, .data_root = "", .identity = test_identity });
+    fillIdentity(.{ .role = .ui, .directory = "", .identity = test_identity });
     _ = beginRun(4, 9);
     capture(.{ .kind = .windows_vectored_exception, .code = 0xc000001d });
     const record = try decodeRecord(&record_storage);
@@ -1862,7 +1853,7 @@ test "a teardown fault after shutdown completes is attributed and reported on th
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
-    const options: Options = .{ .role = .ui, .data_root = root, .identity = test_identity };
+    const options: Options = .{ .role = .ui, .directory = root, .identity = test_identity };
 
     // No record yet.
     var storage: [record_bytes]u8 = undefined;
@@ -1877,14 +1868,7 @@ test "a teardown fault after shutdown completes is attributed and reported on th
     defer lease.close(std.testing.io);
     try std.testing.expect(adoptInstanceMarker(lease, options) == null);
     markShutdownComplete(lease);
-    var directory_storage: [4096]u8 = undefined;
-    const dir = try std.Io.Dir.cwd().createDirPathOpen(std.testing.io, try std.fmt.bufPrint(
-        &directory_storage,
-        "{s}" ++ std.fs.path.sep_str ++ directory_name,
-        .{root},
-    ), .{ .permissions = directoryPermissions() });
-    defer dir.close(std.testing.io);
-    const file = try dir.createFile(std.testing.io, record_file_name, .{ .truncate = false });
+    const file = try tmp.dir.createFile(std.testing.io, record_file_name, .{ .truncate = false });
     record_handle = file.handle;
     _ = beginRun(11, 3);
     capture(.{ .kind = .windows_unhandled_exception, .code = 0xc0000005, .address = 8 });
@@ -1899,17 +1883,7 @@ test "a teardown fault after shutdown completes is attributed and reported on th
         .record = previous,
     }, &report_storage);
     try std.testing.expect(std.mem.indexOf(u8, summary, "Task 11 Run 3") != null);
-    var report_path: [4096]u8 = undefined;
-    const written = try std.Io.Dir.cwd().readFileAlloc(
-        std.testing.io,
-        try std.fmt.bufPrint(
-            &report_path,
-            "{s}" ++ std.fs.path.sep_str ++ directory_name ++ std.fs.path.sep_str ++ report_file_name,
-            .{root},
-        ),
-        std.testing.allocator,
-        .limited(8 * 1024),
-    );
+    const written = try tmp.dir.readFileAlloc(std.testing.io, report_file_name, std.testing.allocator, .limited(8 * 1024));
     defer std.testing.allocator.free(written);
     try std.testing.expectEqualStrings(summary, written);
 }

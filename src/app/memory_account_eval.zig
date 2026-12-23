@@ -38,6 +38,7 @@ const fs_clients = @import("fs_clients.zig");
 const Paths = @import("paths.zig").Paths;
 const instance_lease = @import("instance_lease.zig");
 const sensitive_places = @import("sensitive_places.zig");
+const data_directories = @import("data_directories.zig");
 const account_contract = @import("metawork_account_contract");
 
 const poll_timer = 0x4d57_4d45_4d4f_0001;
@@ -214,9 +215,9 @@ const Host = struct {
         self.models.start(self.run_root.models, self.models_vault.port());
         self.models_started = true;
         {
-            const data = try std.Io.Dir.openDirAbsolute(self.init.io, self.run_root.data, .{ .follow_symlinks = false });
-            defer data.close(self.init.io);
-            control.openMemory(self.files, data);
+            const directory = try data_directories.path(self.init.gpa, self.run_root.data, .memory);
+            defer self.init.gpa.free(directory);
+            control.openMemory(self.files, data_directories.open(self.init.io, self.files, directory, .{}));
         }
         try runtime.startTimer(poll_timer, 250 * std.time.ns_per_ms, true);
         self.coordinator.start(self.platform.?.ports());
@@ -503,7 +504,7 @@ pub fn run(init: std.process.Init, link: Link) !void {
     var models_vault: ModelsVault = .{};
     defer models_vault.deinit();
     // Released after Product Control, which reads it until it is gone.
-    const automatic_store_dir = try std.fs.path.join(init.gpa, &.{ run_root.data, "workbench" });
+    const automatic_store_dir = try data_directories.path(init.gpa, run_root.data, .workbench);
     defer init.gpa.free(automatic_store_dir);
     var automatic_store = try product_control.AutomaticWorkspaceRootConfigurationFileStore.init(init.io, automatic_store_dir);
     defer automatic_store.deinit();
@@ -530,10 +531,12 @@ pub fn run(init: std.process.Init, link: Link) !void {
         .view = view,
         .phase_start_ms = control_side.nowMs(init.io),
     };
+    const state_directory = try data_directories.path(init.gpa, run_root.data, .agentcore);
+    defer init.gpa.free(state_directory);
     // The execution process is this executable again, with the run's data
     // folder: Core's state and its fault record go there.
     try execution.init(init.io, init.gpa, .{
-        .spawn = .{ .self = .{ .data_root = run_root.data } },
+        .spawn = .{ .self = .{ .directory = state_directory } },
         .identity = link.identity,
         .message_limits = link.message_limits,
         .queue_limits = link.queue_limits,

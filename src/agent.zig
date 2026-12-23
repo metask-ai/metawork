@@ -236,6 +236,7 @@ pub const PendingUiRequest = session_impl.PendingUiRequest;
 pub const permission_facts = session_impl.permission_facts;
 pub const Error = session_impl.Error;
 pub const Runtime = session_impl.Runtime;
+pub const checkPermissionRules = session_impl.checkPermissionRules;
 pub const ImageGenerationTestOptions = session_impl.ImageGenerationTestOptions;
 pub const ImageGenerationTestBinding = session_impl.ImageGenerationTestBinding;
 pub const ImageGenerationOutput = session_impl.ImageGenerationOutput;

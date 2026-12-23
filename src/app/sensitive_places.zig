@@ -16,7 +16,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const product_control = @import("metawork_product_control");
 const agent = @import("metawork_agent");
-const app_paths = @import("paths.zig");
+const data_directories = @import("data_directories.zig");
 
 const table = product_control.sensitive_places;
 pub const Place = product_control.SensitivePlace;
@@ -125,7 +125,9 @@ pub fn resolve(allocator: std.mem.Allocator, bases: Bases) std.mem.Allocator.Err
         }
     }
     if (bases.data) |data| {
-        for (app_paths.sensitive_data_directories) |directory| try builder.place(.metawork_data, data, directory);
+        // Every protected one. A Task's own attachments, kept under
+        // `workbench`, stay readable to it (Product).
+        for (data_directories.protected) |directory| try builder.place(.metawork_data, data, directory.name());
     }
     const places = try builder.places.toOwnedSlice(allocator);
     errdefer allocator.free(places);
@@ -159,23 +161,20 @@ fn samePath(a: []const u8, b: []const u8) bool {
     return true;
 }
 
-test "places resolve under each base on this platform, and MetaWork's state directories are places" {
+test "places resolve under each base on this platform, and every protected data directory is one" {
     const allocator = std.testing.allocator;
     var resolved = try resolve(allocator, .{ .home = "/nonexistent-home", .data = "/nonexistent-data", .roaming_app_data = "/nonexistent-roaming" });
     defer resolved.deinit(allocator);
     var ssh = false;
-    var data = false;
-    var builtin_office = false;
+    var closed: std.EnumSet(data_directories.Directory) = .initEmpty();
     for (resolved.places) |place| {
         if (place.id == .ssh and std.mem.eql(u8, place.path, "/nonexistent-home/.ssh")) ssh = true;
-        if (place.id == .metawork_data and std.mem.eql(u8, place.path, "/nonexistent-data/workbench")) data = true;
-        if (std.mem.endsWith(u8, place.path, "builtin-office")) builtin_office = true;
+        if (place.id == .metawork_data and std.mem.startsWith(u8, place.path, "/nonexistent-data/"))
+            closed.insert(std.meta.stringToEnum(data_directories.Directory, place.path["/nonexistent-data/".len..]).?);
     }
     if (table.currentPlatform() != null) try std.testing.expect(ssh);
-    try std.testing.expect(data);
-    // What earlier releases published there is MetaWork's data like the rest;
-    // the built-in Office Skill now ships outside the data directory.
-    try std.testing.expect(builtin_office);
+    for (std.enums.values(data_directories.Directory)) |directory|
+        try std.testing.expectEqual(directory != .workspaces, closed.contains(directory));
     if (builtin.os.tag == .windows) {
         var roaming = false;
         var default_roaming = false;

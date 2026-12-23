@@ -230,7 +230,7 @@
 ### 旧更新器的下载目录
 
 - **做什么**：数据目录下的 `updates` 仍在受保护目录里：Agent 的内置 Write、Edit 写不进去，Task 读它要经用户同意。0.3.9 起没有程序写这个目录，也没有程序清理它，保护只为 0.3.x 留在里面的安装包。
-- **代码**：`src/app/paths.zig` 的 `protected_data_directories` 里的 `"updates"`（`sensitive_data_directories` 与它相同）。没有 guard 和专门的测试；`paths.zig`、`src/app.zig` 的测试只核对现行 store 的目录都在列表里。
+- **代码**：目录登记表 `src/app/data_directories.zig` 里的 `updates`。没有专门的 guard 和测试；登记表的测试核对每个登记的目录都受保护。
 - **owner**：Application。
 - **为什么需要**：0.3.3–0.3.8 的 Windows 版在应用内下载并核验更新安装包，放在 `<数据目录>/updates`；macOS 版只转到浏览器下载，不写这个目录。0.3.9 起应用内更新交给 Native SDK，不再用它。Windows 的数据目录在正式版身份切换时不搬，旧安装包一直留在新版本的数据目录里。
 - **删除条件**：待定。建议和[正式版身份迁移](#正式版身份迁移)在同一个变更里删除：那以后 0.3.x 用户要先装一个中间版本，这些安装包早已没有程序会运行，去掉保护只是让 Agent 能改动这些废弃文件。
@@ -311,7 +311,7 @@
 - **Inno 安装迁移**：`migration.nsh` 同时承载长期钩子（安装日志、`close-running.nsh` 的 include）和迁移，没有独立模块；Inno 卸载键与 `InnoMigration` 字面量没有 guard；`scripts/ci/windows-migration.ps1` 把 NSIS 安装、修复、卸载测试和迁移场景混在一起；Inno 时代的身份借用安装器退役旧安装的 `MW_LEGACY_ID`，那一项删除时，如果这项还在，要把这个值写回 `migration.nsh`。
 - **历史库一次性导入**：`Store.legacy` 的 `wire.FileStore` 同时持有数据根写锁和所有 SQL 文件操作的目录句柄；framed 编解码还被大量测试当作序列化工具。删除时要先把这两项移出。现有 guard 只管旧 store 的 commit 和 recover，不限制 `workbench-history.store` 字面量。
 - **其余过渡项**：都写在各自 store 的现行模块里，没有独立模块和 guard。
-- **旧更新器的下载目录**：只是受保护目录列表里的一项，没有独立模块和 guard。**为旧版发布浏览器清单**是发布步骤，不是代码。
+- **旧更新器的下载目录**：只是数据目录登记表里的一项，没有独立模块和 guard。**为旧版发布浏览器清单**是发布步骤，不是代码。
 - **所有登记项**：模块注释都没有写删除条件。
 
 ## 删除时评估的残留

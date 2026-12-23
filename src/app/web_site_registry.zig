@@ -12,8 +12,9 @@
 //! written over.
 const std = @import("std");
 const fs = @import("metawork_fs_contract");
+const data_directories = @import("data_directories.zig");
 
-pub const directory_name = "web-sites";
+pub const directory_name = data_directories.Directory.@"web-sites".name();
 pub const file_name = "web-sites.json";
 pub const schema: u32 = 1;
 /// Sites remembered; the one opened longest ago goes first, its port stays used.
@@ -203,11 +204,11 @@ pub const Loaded = struct {
     quarantined: ?anyerror = null,
 };
 
-/// Reads the registry under `data_root`. A missing file is an empty
+/// Reads the registry in its own `directory`. A missing file is an empty
 /// registry; one that cannot be read leaves the store unavailable and the
 /// file as it is; one that cannot be understood is set aside.
-pub fn load(allocator: std.mem.Allocator, io: std.Io, files: fs.Files, data_root: []const u8, ports: PortRange) LoadError!Loaded {
-    var dir = openDirectory(io, files, data_root) catch return error.Unavailable;
+pub fn load(allocator: std.mem.Allocator, io: std.Io, files: fs.Files, directory: []const u8, ports: PortRange) LoadError!Loaded {
+    var dir = openDirectory(io, files, directory) catch return error.Unavailable;
     defer dir.close(io);
     _ = files.sweep(io, dir, prefix);
     const file = files.openFile(io, dir, file_name, .{}, null) catch |err| switch (err) {
@@ -242,23 +243,19 @@ pub fn load(allocator: std.mem.Allocator, io: std.Io, files: fs.Files, data_root
 }
 
 /// Writes `registry` durably. The caller adopts it only after this returns.
-pub fn commit(allocator: std.mem.Allocator, io: std.Io, files: fs.Files, data_root: []const u8, registry: *const Registry, diagnostic: *fs.Diagnostic) !void {
+pub fn commit(allocator: std.mem.Allocator, io: std.Io, files: fs.Files, directory: []const u8, registry: *const Registry, diagnostic: *fs.Diagnostic) !void {
     const bytes = try registry.encode(allocator);
     defer allocator.free(bytes);
     if (bytes.len > max_file_bytes) return error.RegistryTooLarge;
-    var dir = try openDirectory(io, files, data_root);
+    var dir = try openDirectory(io, files, directory);
     defer dir.close(io);
     try files.replace(io, dir, file_name, prefix, bytes, diagnostic);
 }
 
 /// Opened for each use and closed after it: a directory handle held open
 /// on Windows would stand in the way of whoever moves the data directory.
-fn openDirectory(io: std.Io, files: fs.Files, data_root: []const u8) !std.Io.Dir {
-    var root = try std.Io.Dir.openDirAbsolute(io, data_root, .{ .follow_symlinks = false });
-    defer root.close(io);
-    const created = try files.ensureDir(io, root, directory_name, null);
-    created.close(io);
-    return files.openDir(io, root, directory_name, .{ .iterate = true }, null);
+fn openDirectory(io: std.Io, files: fs.Files, directory: []const u8) !std.Io.Dir {
+    return data_directories.open(io, files, directory, .{ .iterate = true });
 }
 
 const testing = std.testing;
@@ -351,16 +348,18 @@ test "web site registry: what it writes it reads back, and nothing else" {
 const Fixture = struct {
     tmp: testing.TmpDir,
     engine: fs_engine.Engine,
-    root: [:0]u8,
+    directory: []u8,
 
     fn init(self: *Fixture) !void {
         self.tmp = testing.tmpDir(.{});
         self.engine.init(testing.io);
-        self.root = try self.tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+        const root = try self.tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+        defer testing.allocator.free(root);
+        self.directory = try data_directories.path(testing.allocator, root, .@"web-sites");
     }
 
     fn deinit(self: *Fixture) void {
-        testing.allocator.free(self.root);
+        testing.allocator.free(self.directory);
         self.engine.deinit();
         self.tmp.cleanup();
     }
@@ -385,13 +384,13 @@ test "web site registry: a committed registry survives a reload" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    var loaded = try load(testing.allocator, testing.io, fixture.files(), fixture.root, test_ports);
+    var loaded = try load(testing.allocator, testing.io, fixture.files(), fixture.directory, test_ports);
     try testing.expectEqual(@as(?anyerror, null), loaded.quarantined);
     defer loaded.registry.deinit();
     try loaded.registry.put(testPath("a"), 40002, 5, no_live);
     var diagnostic: fs.Diagnostic = undefined;
-    try commit(testing.allocator, testing.io, fixture.files(), fixture.root, &loaded.registry, &diagnostic);
-    var again = try load(testing.allocator, testing.io, fixture.files(), fixture.root, test_ports);
+    try commit(testing.allocator, testing.io, fixture.files(), fixture.directory, &loaded.registry, &diagnostic);
+    var again = try load(testing.allocator, testing.io, fixture.files(), fixture.directory, test_ports);
     defer again.registry.deinit();
     try testing.expectEqual(@as(u16, 40002), again.registry.records.items[again.registry.find(testPath("a")).?].port);
 }
@@ -402,7 +401,7 @@ test "web site registry: an undecodable file is set aside and the registry start
     defer fixture.deinit();
     try fixture.tmp.dir.createDirPath(testing.io, directory_name);
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = directory_name ++ "/" ++ file_name, .data = "{\"schema\":1}" });
-    var loaded = try load(testing.allocator, testing.io, fixture.files(), fixture.root, test_ports);
+    var loaded = try load(testing.allocator, testing.io, fixture.files(), fixture.directory, test_ports);
     defer loaded.registry.deinit();
     try testing.expect(loaded.quarantined != null);
     try testing.expectEqual(@as(usize, 0), loaded.registry.records.items.len);
@@ -416,11 +415,11 @@ test "web site registry: a store that cannot be read is unavailable and left as 
     defer fixture.deinit();
     // A file where the directory belongs.
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = directory_name, .data = "keep" });
-    try testing.expectError(error.Unavailable, load(testing.allocator, testing.io, fixture.files(), fixture.root, test_ports));
+    try testing.expectError(error.Unavailable, load(testing.allocator, testing.io, fixture.files(), fixture.directory, test_ports));
     var registry = try Registry.initEmpty(testing.allocator, test_ports);
     defer registry.deinit();
     var diagnostic: fs.Diagnostic = undefined;
-    if (commit(testing.allocator, testing.io, fixture.files(), fixture.root, &registry, &diagnostic)) |_| return error.TestUnexpectedResult else |_| {}
+    if (commit(testing.allocator, testing.io, fixture.files(), fixture.directory, &registry, &diagnostic)) |_| return error.TestUnexpectedResult else |_| {}
     const kept = try fixture.tmp.dir.readFileAlloc(testing.io, directory_name, testing.allocator, .limited(16));
     defer testing.allocator.free(kept);
     try testing.expectEqualStrings("keep", kept);

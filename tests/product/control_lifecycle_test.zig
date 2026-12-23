@@ -19312,7 +19312,7 @@ const MemoryData = struct {
         try files.tmp.dir.createDirPath(std.testing.io, "data");
         const data = try files.tmp.dir.openDir(std.testing.io, "data", .{});
         defer data.close(std.testing.io);
-        control.openMemory(self.engine.files(0), data);
+        control.openMemory(self.engine.files(0), self.engine.files(0).ensureDir(std.testing.io, data, "memory", null));
         try std.testing.expect(control.memory_store.?.available());
     }
 

@@ -27,6 +27,7 @@ const select_start = @import("metawork_select_start");
 const loopback_listen = @import("metawork_loopback_listen");
 const rules = @import("web_site_request.zig");
 const registry = @import("web_site_registry.zig");
+const data_directories = @import("data_directories.zig");
 
 pub const PortRange = registry.PortRange;
 
@@ -57,8 +58,8 @@ pub const max_url_bytes = "http://".len + rules.loopback_host.len + ":65535/".le
 
 pub const Options = struct {
     files: fs.Files,
-    /// The data directory, absolute. Borrowed for the owner's lifetime.
-    data_root: []const u8,
+    /// The registry's directory, absolute. Borrowed for the owner's lifetime.
+    directory: []const u8,
     ports: PortRange,
     log_sink: ?log.Sink = null,
     /// From accepting a connection to its whole request head.
@@ -204,7 +205,7 @@ pub const Sites = struct {
         defer if (listener_owned) loopback_listen.close(&bound.listener, io_value);
         candidate.put(path, bound.port, now_ms, LiveView{ .sites = self }) catch |err| return self.startFailed(.registry, err);
         var diagnostic: fs.Diagnostic = undefined;
-        registry.commit(self.allocator, io_value, self.options.files, self.options.data_root, &candidate, &diagnostic) catch |err| return self.startFailed(.commit, err);
+        registry.commit(self.allocator, io_value, self.options.files, self.options.directory, &candidate, &diagnostic) catch |err| return self.startFailed(.commit, err);
         current.deinit();
         self.registry = candidate;
         adopted = true;
@@ -365,7 +366,7 @@ pub const Sites = struct {
 
     fn loadedRegistry(self: *Sites) !*registry.Registry {
         if (self.registry) |*value| return value;
-        const loaded = registry.load(self.allocator, self.io(), self.options.files, self.options.data_root, self.options.ports) catch |err|
+        const loaded = registry.load(self.allocator, self.io(), self.options.files, self.options.directory, self.options.ports) catch |err|
             return self.startFailed(.registry, err);
         if (loaded.quarantined) |reason| self.record(.warn, .@"web_site.registry_quarantined", .{ .reason = reason, .origin = log.Origin.unknown });
         self.registry = loaded.registry;
@@ -762,7 +763,7 @@ const FixtureOptions = struct {
 const Fixture = struct {
     tmp: testing.TmpDir,
     engine: fs_engine.Engine,
-    data_root: [:0]u8,
+    directory: []u8,
     workspace: [:0]u8,
     events: Events = .{},
     options: FixtureOptions,
@@ -771,11 +772,13 @@ const Fixture = struct {
 
     fn create(options: FixtureOptions) !*Fixture {
         const self = try testing.allocator.create(Fixture);
-        self.* = .{ .tmp = testing.tmpDir(.{}), .engine = undefined, .data_root = undefined, .workspace = undefined, .options = options, .sites = undefined };
+        self.* = .{ .tmp = testing.tmpDir(.{}), .engine = undefined, .directory = undefined, .workspace = undefined, .options = options, .sites = undefined };
         self.engine.init(testing.io);
         try self.tmp.dir.createDirPath(testing.io, "data");
         try self.tmp.dir.createDirPath(testing.io, "workspace/site");
-        self.data_root = try self.tmp.dir.realPathFileAlloc(testing.io, "data", testing.allocator);
+        const data = try self.tmp.dir.realPathFileAlloc(testing.io, "data", testing.allocator);
+        defer testing.allocator.free(data);
+        self.directory = try data_directories.path(testing.allocator, data, .@"web-sites");
         self.workspace = try self.tmp.dir.realPathFileAlloc(testing.io, "workspace", testing.allocator);
         self.start();
         return self;
@@ -784,7 +787,7 @@ const Fixture = struct {
     fn start(self: *Fixture) void {
         self.sites.init(testing.allocator, .{
             .files = self.engine.files(0),
-            .data_root = self.data_root,
+            .directory = self.directory,
             .ports = self.options.ports,
             .log_sink = self.events.sink(),
             .head_timeout_ms = self.options.head_timeout_ms,
@@ -800,7 +803,7 @@ const Fixture = struct {
 
     fn destroy(self: *Fixture) void {
         self.sites.deinit();
-        testing.allocator.free(self.data_root);
+        testing.allocator.free(self.directory);
         testing.allocator.free(self.workspace);
         self.engine.deinit();
         self.tmp.cleanup();

@@ -215,6 +215,7 @@ pub const RunControl = session_binding.RunControl;
 pub const RunControlLease = session_binding.RunControlLease;
 const SessionControlBlock = session_binding.SessionControlBlock;
 pub const Runtime = session_runtime.Runtime;
+pub const checkPermissionRules = session_runtime.checkPermissionRules;
 
 pub const McpConfigurationApplyOutcome = surface.McpConfigurationApplyOutcome;
 

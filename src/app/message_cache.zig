@@ -74,12 +74,7 @@ pub const Opened = struct {
 /// could be set aside; otherwise a memory database for this run. A file a
 /// newer client wrote, or one that could not be opened for a passing reason,
 /// is never touched. Null only when not even memory works.
-pub fn open(io: std.Io, allocator: std.mem.Allocator, directory: []const u8, sink: ?log.Sink) ?Opened {
-    const path = std.fs.path.join(allocator, &.{ directory, inbox.cache_database_name }) catch |err| {
-        log.storageOpenFailed(sink, .inbox, err);
-        return openMemory(io, allocator, sink);
-    };
-    defer allocator.free(path);
+pub fn open(io: std.Io, allocator: std.mem.Allocator, path: []const u8, sink: ?log.Sink) ?Opened {
     const database = sqlite.Database.create(io, allocator, .{ .file = path }, &migrations) catch |err| db: {
         log.storageOpenFailed(sink, .inbox, err);
         switch (err) {
@@ -1438,7 +1433,7 @@ test "inbox cache: upgrading v1 rebuilds each scope and preserves the connection
         }, .expected_changes = .{ .exactly = scopes.len } }}) == .committed);
     }
 
-    const opened = open(testing.io, testing.allocator, dir, null).?;
+    const opened = open(testing.io, testing.allocator, path, null).?;
     defer opened.database.destroy() catch unreachable;
     try testing.expectEqual(Storage.persistent, opened.storage);
     try testing.expectEqual(migrations.len, opened.database.schemaVersion());
@@ -1474,7 +1469,7 @@ test "inbox cache: a damaged file is set aside with its write-ahead files; a new
     }
     {
         var records: log.testing.Records = .{ .only = .@"storage.open_failed" };
-        const opened = open(testing.io, testing.allocator, dir, records.sink()).?;
+        const opened = open(testing.io, testing.allocator, path, records.sink()).?;
         defer opened.database.destroy() catch unreachable;
         try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "inbox", .@"error" = "Corrupt", .origin = "unknown" });
         try testing.expectEqual(1, records.count);
@@ -1511,7 +1506,7 @@ test "inbox cache: a damaged file is set aside with its write-ahead files; a new
     const before = try temp.dir.statFile(testing.io, inbox.cache_database_name, .{});
     {
         var records: log.testing.Records = .{ .only = .@"storage.open_failed" };
-        const opened = open(testing.io, testing.allocator, dir, records.sink()).?;
+        const opened = open(testing.io, testing.allocator, path, records.sink()).?;
         defer opened.database.destroy() catch unreachable;
         try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "inbox", .@"error" = "VersionUnknown", .origin = "user" });
         try testing.expectEqual(1, records.count);

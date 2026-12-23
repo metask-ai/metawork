@@ -36,7 +36,15 @@ const Fixture = struct {
     }
 
     fn openLogged(self: *Fixture, sink: ?log.Sink) Store {
-        return Store.open(testing.allocator, testing.io, self.engine.files(0), self.tmp.dir, .{ .context = self, .contains_fn = containsKnown }, sink);
+        return Store.open(testing.allocator, testing.io, self.engine.files(0), self.directory(), .{ .context = self, .contains_fn = containsKnown }, sink);
+    }
+
+    /// The store's directory, as Application hands it over.
+    fn directory(self: *Fixture) anyerror!std.Io.Dir {
+        const files = self.engine.files(0);
+        const created = try files.ensureDir(testing.io, self.tmp.dir, "memory", null);
+        created.close(testing.io);
+        return files.openDir(testing.io, self.tmp.dir, "memory", .{}, null);
     }
 
     fn containsKnown(context: *anyopaque, text: []const u8) bool {

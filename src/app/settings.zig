@@ -13,8 +13,9 @@
 const std = @import("std");
 const fs = @import("metawork_fs_contract");
 const log = @import("metawork_log_contract");
+const data_directories = @import("data_directories.zig");
 
-pub const directory_name = "settings";
+pub const directory_name = data_directories.Directory.settings.name();
 pub const file_name = "settings.json";
 pub const schema: u32 = 1;
 pub const max_file_bytes = 4096;
@@ -74,17 +75,18 @@ pub const Store = struct {
     /// Where the last failed write stopped, for the caller's log record.
     last_failure: ?fs.Diagnostic = null,
 
-    /// Opens or creates `settings/` under `data_root` and reads the file.
-    /// Never fails: an unusable store is reported and stays unavailable.
+    /// Opens or creates the settings directory at the absolute `directory`
+    /// and reads the file. Never fails: an unusable store is reported and
+    /// stays unavailable.
     pub fn open(
         allocator: std.mem.Allocator,
         io: std.Io,
         files: fs.Files,
-        data_root: std.Io.Dir,
+        directory: []const u8,
         log_sink: ?log.Sink,
     ) Store {
         var store: Store = .{ .allocator = allocator, .io = io, .files = files, .log_sink = log_sink };
-        store.load(data_root) catch |err| {
+        store.load(directory) catch |err| {
             if (store.dir) |dir| dir.close(io);
             store.dir = null;
             store.values = .{};
@@ -158,10 +160,8 @@ pub const Store = struct {
         if (changed) try self.commit(candidate);
     }
 
-    fn load(self: *Store, data_root: std.Io.Dir) !void {
-        const created = try self.files.ensureDir(self.io, data_root, directory_name, null);
-        created.close(self.io);
-        self.dir = try self.files.openDir(self.io, data_root, directory_name, .{ .iterate = true }, null);
+    fn load(self: *Store, directory: []const u8) !void {
+        self.dir = try data_directories.open(self.io, self.files, directory, .{ .iterate = true });
         const dir = self.dir.?;
         _ = self.files.sweep(self.io, dir, prefix);
         const file = self.files.openFile(self.io, dir, file_name, .{}, null) catch |err| switch (err) {
@@ -241,6 +241,15 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !Values {
 const testing = std.testing;
 const fs_engine = @import("metawork_fs_engine");
 
+/// The store of a test whose data directory is `data_root`.
+pub fn openForTest(files: fs.Files, data_root: std.Io.Dir, log_sink: ?log.Sink) Store {
+    const root = data_root.realPathFileAlloc(testing.io, ".", testing.allocator) catch unreachable;
+    defer testing.allocator.free(root);
+    const directory = data_directories.path(testing.allocator, root, .settings) catch unreachable;
+    defer testing.allocator.free(directory);
+    return Store.open(testing.allocator, testing.io, files, directory, log_sink);
+}
+
 const Fixture = struct {
     tmp: testing.TmpDir,
     engine: fs_engine.Engine,
@@ -256,7 +265,7 @@ const Fixture = struct {
     }
 
     fn open(self: *Fixture) Store {
-        return Store.open(testing.allocator, testing.io, self.engine.files(0), self.tmp.dir, null);
+        return openForTest(self.engine.files(0), self.tmp.dir, null);
     }
 
     fn writeSettings(self: *Fixture, bytes: []const u8) !void {
@@ -379,7 +388,7 @@ test "settings: a change that cannot be written is recorded once with where it s
     fixture.init();
     defer fixture.deinit();
     var records: log.testing.Records = .{ .only = .@"settings.operation_failed" };
-    var store = Store.open(testing.allocator, testing.io, fixture.engine.files(0), fixture.tmp.dir, records.sink());
+    var store = openForTest(fixture.engine.files(0), fixture.tmp.dir, records.sink());
     defer store.deinit();
     {
         fs_engine.testing.arm(.{ .step = .write, .action = .{ .fail = error.NoSpace } });
@@ -400,7 +409,7 @@ test "settings: a change that cannot be written is recorded once with where it s
     blocked.init();
     defer blocked.deinit();
     try blocked.tmp.dir.writeFile(testing.io, .{ .sub_path = directory_name, .data = "" });
-    var unavailable = Store.open(testing.allocator, testing.io, blocked.engine.files(0), blocked.tmp.dir, records.sink());
+    var unavailable = openForTest(blocked.engine.files(0), blocked.tmp.dir, records.sink());
     defer unavailable.deinit();
     unavailable.recordCommitFailure(.update, error.Unavailable);
     try testing.expectEqual(@as(usize, 1), records.count);

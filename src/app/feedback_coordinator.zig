@@ -1392,7 +1392,7 @@ test "feedback refuses automatic reports once an undecodable settings file was s
         }
     };
     for (0..2) |_| {
-        var store = settings.Store.open(std.testing.allocator, std.testing.io, engine.files(0), tmp.dir, null);
+        var store = settings.openForTest(engine.files(0), tmp.dir, null);
         defer store.deinit();
         var records: log.testing.Records = .{};
         var harness: TestHarness = .{};

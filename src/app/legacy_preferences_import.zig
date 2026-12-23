@@ -37,7 +37,7 @@ test "legacy preferences import fills only undecided settings" {
     var engine: fs_engine.Engine = undefined;
     engine.init(testing.io);
     defer engine.deinit();
-    var store = settings.Store.open(testing.allocator, testing.io, engine.files(0), tmp.dir, null);
+    var store = settings.openForTest(engine.files(0), tmp.dir, null);
     defer store.deinit();
     try store.commit(.{ .display_language = .@"en-US" });
     try import(&store, .{ .display_language = .@"zh-CN", .automatic_error_reports = false, .model_setup_introduced = true });
@@ -57,7 +57,7 @@ test "legacy preferences import is refused while nothing can be recorded" {
     var engine: fs_engine.Engine = undefined;
     engine.init(testing.io);
     defer engine.deinit();
-    var store = settings.Store.open(testing.allocator, testing.io, engine.files(0), tmp.dir, null);
+    var store = settings.openForTest(engine.files(0), tmp.dir, null);
     defer store.deinit();
     try testing.expectError(error.Unavailable, import(&store, .{ .automatic_error_reports = false }));
 }
