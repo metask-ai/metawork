@@ -15803,11 +15803,27 @@ function previewImageFixture(data) {
 const generatedPng =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8k8AAAAASUVORK5CYII=";
 
+function mockVideoCanvas(ctx) {
+  const canvas = window.HTMLCanvasElement.prototype;
+  // The logo can draw its displacement map on the first render in this test.
+  ctx.mock.method(canvas, "getContext", function () {
+    return {
+      createImageData: (width, height) => ({
+        data: new Uint8ClampedArray(width * height * 4),
+      }),
+      putImageData() {},
+      drawImage: (source) => {
+        this.of = source.tagName === "VIDEO" ? source.src : source.of;
+      },
+    };
+  });
+  // No encoded map to decode in jsdom, just as when getContext returns null.
+  ctx.mock.method(canvas, "toDataURL", () => "");
+}
+
 function mockVideoPlayback(ctx) {
   const media = window.HTMLMediaElement.prototype;
-  ctx.mock.method(window.HTMLCanvasElement.prototype, "getContext", () => ({
-    drawImage() {},
-  }));
+  mockVideoCanvas(ctx);
   return {
     pause: ctx.mock.method(media, "pause", () => {}),
     play: ctx.mock.method(media, "play", async () => {}),
@@ -17267,17 +17283,7 @@ for (const [name, surface, others] of [
   test(`${name} shows a video's new cover in place of the old, with nothing blank between`, async (ctx) => {
     ctx.mock.method(window.HTMLMediaElement.prototype, "pause", () => {});
     // A canvas knows the video whose frame it holds.
-    ctx.mock.method(
-      window.HTMLCanvasElement.prototype,
-      "getContext",
-      function () {
-        return {
-          drawImage: (source) => {
-            this.of = source.tagName === "VIDEO" ? source.src : source.of;
-          },
-        };
-      },
-    );
+    mockVideoCanvas(ctx);
     const reads = [];
     const load = async (target) => {
       const id = videoOutputId("wave") === target.outputId ? "wave" : "other";
