@@ -1,6 +1,7 @@
 export const enUS = {
   "model_picker.close": "Close model menu",
   "model_picker.back": "Back to models",
+  "model_picker.check_failed": "Couldn't check",
   "model_picker.unknown": "Not provided",
   "model_picker.details": "Model details",
   "model_picker.current_load": "Current load",
@@ -9,7 +10,6 @@ export const enUS = {
   "model_picker.load.congested": "Congested",
   "model_picker.load.recovering": "Recovering",
   "model_picker.load.unavailable": "Unavailable",
-  "model_picker.load.failed": "Couldn't check",
   "model_picker.score": "AA score",
   "model_picker.multiplier": "Usage multiplier",
   "model_picker.inputs": "Capabilities",

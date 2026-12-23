@@ -7,8 +7,9 @@ const models_metask = @import("product_models_metask");
 
 /// Foundation HTTP execution shared by Account's narrow transport port
 /// and the Models Metask provider transport leaf. Account owns OAuth and
-/// identity request policy; Models owns catalog and model load request policy. This adapter
-/// only maps their request kinds to network effects.
+/// identity request policy; Models owns the request policy of its
+/// catalog and of what the model menu reads. This adapter only maps their
+/// request kinds to network effects.
 pub const Adapter = struct {
     http: *http.Engine,
 
@@ -178,6 +179,7 @@ pub const Adapter = struct {
             },
             .models => .{ models_metask.models_url, .GET },
             .model_load => .{ models_metask.model_load_url, .GET },
+            .model_ratios => .{ models_metask.model_ratios_url, .GET },
         };
         var headers: [4]std.http.Header = undefined;
         var header_count: usize = 0;
@@ -455,7 +457,7 @@ test "Account renewal goes out over a connection of its own, bounded in phases" 
         }
     };
     // Only a renewal is bounded in phases.
-    for ([_]metask_transport.RequestKind{ .exchange_code, .userinfo, .avatar, .usage_stats, .models, .model_load }) |kind|
+    for ([_]metask_transport.RequestKind{ .exchange_code, .userinfo, .avatar, .usage_stats, .models, .model_load, .model_ratios }) |kind|
         try std.testing.expect(Adapter.budgetFor(std.testing.io, .{ .kind = kind, .principal = null }) == .deadline);
     const budget = Adapter.budgetFor(std.testing.io, .{ .kind = .refresh_token, .principal = null });
     try std.testing.expect(budget == .phased);

@@ -1089,7 +1089,7 @@ test("Models recovery keeps exact CAS while retired default setters have no clie
   assert.equal(client.configureMetaskSelection, undefined);
 });
 
-test("a model load read names its connection and accepts only its own answer", async () => {
+test("a model menu read names its connection and accepts only its own answer", async () => {
   const calls = [];
   const models = [{ modelId: "glm-5.3", level: "busy" }];
   let requestId = "1";
@@ -1107,6 +1107,10 @@ test("a model load read names its connection and accepts only its own answer", a
   await assert.rejects(client.models.readLoad("4"));
   requestId = "3";
   assert.equal((await client.models.readLoad("5")).state, "ready");
+  requestId = "4";
+  models.splice(0, 1, { modelId: "glm-5.3", ratio: 0.059 });
+  assert.deepEqual((await client.models.readRatios("5")).models, models);
+  await assert.rejects(client.models.readRatios("5"));
   assert.deepEqual(calls, [
     {
       command: "metawork.models.readLoad",
@@ -1119,6 +1123,14 @@ test("a model load read names its connection and accepts only its own answer", a
     {
       command: "metawork.models.readLoad",
       payload: { generation: "5", requestId: "3" },
+    },
+    {
+      command: "metawork.models.readRatios",
+      payload: { generation: "5", requestId: "4" },
+    },
+    {
+      command: "metawork.models.readRatios",
+      payload: { generation: "5", requestId: "5" },
     },
   ]);
 });

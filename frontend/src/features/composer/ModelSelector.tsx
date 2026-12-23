@@ -123,7 +123,7 @@ export function ModelSelector({
   const sideDetails = placement !== "inline";
   const hasLoad = options.some((model) => model.presentation?.load != null);
   const hasMultiplier = options.some(
-    (model) => model.presentation?.multiplier != null,
+    (model) => model.presentation?.multiplier !== undefined,
   );
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [detailsActive, setDetailsActive] = useState(false);
@@ -304,13 +304,13 @@ export function ModelSelector({
                           <span
                             className="model-picker-multiplier"
                             title={
-                              model.presentation?.multiplier != null
+                              typeof model.presentation?.multiplier === "number"
                                 ? t("model_picker.multiplier")
                                 : undefined
                             }
                           >
-                            {model.presentation?.multiplier != null &&
-                              `${model.presentation.multiplier}×`}
+                            {typeof model.presentation?.multiplier ===
+                              "number" && `${model.presentation.multiplier}×`}
                           </span>
                         )}
                       </Select.Item>

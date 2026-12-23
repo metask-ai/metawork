@@ -2,6 +2,7 @@ import type { MessageId } from "./en-US.ts";
 export const zhCN: Record<MessageId, string> = {
   "model_picker.close": "关闭模型菜单",
   "model_picker.back": "返回模型列表",
+  "model_picker.check_failed": "没有查到",
   "model_picker.unknown": "未提供",
   "model_picker.details": "模型详情",
   "model_picker.current_load": "当前负载",
@@ -10,7 +11,6 @@ export const zhCN: Record<MessageId, string> = {
   "model_picker.load.congested": "拥堵",
   "model_picker.load.recovering": "恢复中",
   "model_picker.load.unavailable": "不可用",
-  "model_picker.load.failed": "没有查到",
   "model_picker.score": "AA 评分",
   "model_picker.multiplier": "消耗倍率",
   "model_picker.inputs": "支持能力",

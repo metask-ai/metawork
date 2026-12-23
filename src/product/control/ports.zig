@@ -78,7 +78,7 @@ pub const ModelsManagement = struct {
     join_metask_catalog_request_fn: *const fn (*anyopaque) bool,
     complete_metask_catalog_request_fn: *const fn (*anyopaque, u64, *models_ports.OwnedCatalogCompletion, u64) bool,
     fail_metask_catalog_request_fn: *const fn (*anyopaque, u64, models_contract.CatalogFailure, u64) bool,
-    record_model_load_failure_fn: *const fn (*anyopaque, models_contract.CatalogFailure) void,
+    record_menu_read_failure_fn: *const fn (*anyopaque, models_contract.MenuFact, models_contract.CatalogFailure) void,
     pub fn prepareMediaCandidate(self: ModelsManagement, kind: models_contract.MediaKind) models_contract.MediaPreparation {
         return self.prepare_media_candidate_fn(self.context, kind);
     }
@@ -143,8 +143,8 @@ pub const ModelsManagement = struct {
     pub fn failMetaskCatalogRequest(self: ModelsManagement, id: u64, failure: models_contract.CatalogFailure, now_ms: u64) bool {
         return self.fail_metask_catalog_request_fn(self.context, id, failure, now_ms);
     }
-    pub fn recordModelLoadFailure(self: ModelsManagement, failure: models_contract.CatalogFailure) void {
-        self.record_model_load_failure_fn(self.context, failure);
+    pub fn recordMenuReadFailure(self: ModelsManagement, fact: models_contract.MenuFact, failure: models_contract.CatalogFailure) void {
+        self.record_menu_read_failure_fn(self.context, fact, failure);
     }
 };
 

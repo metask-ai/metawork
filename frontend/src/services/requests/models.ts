@@ -11,7 +11,11 @@ import {
   decodeProviderCreateResult,
   decodeReasoningEffortResult,
 } from "../../contracts/decode-contracts.ts";
-import { decodeModelLoad } from "../../contracts/model-load.ts";
+import {
+  decodeModelLoad,
+  decodeModelRatios,
+  type ModelMenuRead,
+} from "../../contracts/model-menu.ts";
 
 /** Sends one Host command through the client's transport and timeout. */
 type HostInvoke = (command: string, payload: NativeSdkJson) => Promise<unknown>;
@@ -25,7 +29,7 @@ type HostInvoke = (command: string, payload: NativeSdkJson) => Promise<unknown>;
  */
 export class ModelRequests {
   readonly #invoke: HostInvoke;
-  #loadReads = 0;
+  #menuReads = 0;
   constructor(invoke: HostInvoke) {
     this.#invoke = invoke;
   }
@@ -38,13 +42,28 @@ export class ModelRequests {
    * How busy the Metask models are now, asked on the connection of
    * `generation`; the Host keeps no answer.
    */
-  async readLoad(generation: string) {
-    const requestId = String(++this.#loadReads);
-    const result = decodeModelLoad(
-      await this.#invoke(commands.modelsReadLoad, { generation, requestId }),
+  readLoad(generation: string) {
+    return this.#readMenu(commands.modelsReadLoad, generation, decodeModelLoad);
+  }
+  /** How fast the Metask models use up quota now, asked like the load. */
+  readRatios(generation: string) {
+    return this.#readMenu(
+      commands.modelsReadRatios,
+      generation,
+      decodeModelRatios,
+    );
+  }
+  async #readMenu<T>(
+    command: string,
+    generation: string,
+    decode: (value: unknown) => ModelMenuRead<T>,
+  ) {
+    const requestId = String(++this.#menuReads);
+    const result = decode(
+      await this.#invoke(command, { generation, requestId }),
     );
     if (result.requestId !== requestId)
-      throw new Error("Host answered another model load read");
+      throw new Error("Host answered another model menu read");
     return result;
   }
   async setReasoningEffort(

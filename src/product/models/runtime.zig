@@ -279,6 +279,7 @@ pub const Operation = enum {
     set_reasoning_effort,
     reset_store,
     read_load,
+    read_ratios,
 };
 
 /// The step of a change that failed: fresh generations, building the
@@ -1135,17 +1136,19 @@ pub const Runtime = struct {
         };
     }
 
-    /// The models' load could not be learned. The menu says only that; this
-    /// says why. Account records a refused token itself.
-    pub fn recordModelLoadFailure(self: *const Runtime, failure: contract.CatalogFailure) void {
+    /// What the model menu asked could not be learned. The menu says only
+    /// that; this says why. Account records a refused token itself.
+    pub fn recordMenuReadFailure(self: *const Runtime, fact: contract.MenuFact, failure: contract.CatalogFailure) void {
         if (failure.cause) |cause| switch (cause) {
             error.Unauthorized, error.Cancelled => return,
             else => {},
         };
         const sink = self.log_sink orelse return;
         sink.record(.warn, .@"models.operation_failed", .{
-            .operation = Operation.read_load,
-            .reason = failure.code,
+            .operation = @as(Operation, switch (fact) {
+                .load => .read_load,
+                .ratio => .read_ratios,
+            }),
             .@"error" = failure.cause,
             .origin = metaskFailureOrigin(failure),
             .http_request = failure.http.http_request,
@@ -4396,7 +4399,7 @@ const catalog_one = [_]contract.ModelView{.{ .id = "model-1", .display_name = "M
 const catalog_two = [_]contract.ModelView{ .{ .id = "model-1", .display_name = "Model One" }, .{ .id = "model-2", .display_name = "Model Two" } };
 const catalog_two_reordered = [_]contract.ModelView{ .{ .id = "model-2", .display_name = "Model Two" }, .{ .id = "model-1", .display_name = "Model One" } };
 
-test "a models' load that was not learned is recorded once and changes nothing" {
+test "a menu read that learned nothing is recorded once by its own name and changes nothing" {
     var fixture: MetaskCatalogFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -4406,14 +4409,21 @@ test "a models' load that was not learned is recorded once and changes nothing" 
     const before = runtime.view();
     var refused = metask_provider.failure(error.RateLimited);
     refused.http.received(429, log.RequestId.init("gw-load"));
-    runtime.recordModelLoadFailure(refused);
-    runtime.recordModelLoadFailure(metask_provider.failure(error.DeadlineExceeded));
+    runtime.recordMenuReadFailure(.load, refused);
+    runtime.recordMenuReadFailure(.ratio, metask_provider.failure(error.DeadlineExceeded));
     // Account records a refused token, and a cancelled read is no failure.
-    runtime.recordModelLoadFailure(metask_provider.failure(error.Unauthorized));
-    runtime.recordModelLoadFailure(metask_provider.failure(error.Cancelled));
-    try std.testing.expectEqual(@as(usize, 2), records.count);
-    try records.expect(0, .@"models.operation_failed", .warn, .{ .operation = "read_load", .reason = "catalog_unavailable", .@"error" = "RateLimited", .origin = "external_service", .http_status = 429, .request_id = "gw-load" });
-    try records.expect(1, .@"models.operation_failed", .warn, .{ .operation = "read_load", .reason = "catalog_unavailable", .@"error" = "DeadlineExceeded", .origin = "environment" });
+    for (std.enums.values(contract.MenuFact)) |fact| {
+        runtime.recordMenuReadFailure(fact, metask_provider.failure(error.Unauthorized));
+        runtime.recordMenuReadFailure(fact, metask_provider.failure(error.Cancelled));
+    }
+    // A 403 may be the account or the token's scope; the status is what is known.
+    var forbidden = metask_provider.failure(error.Forbidden);
+    forbidden.http.received(403, null);
+    runtime.recordMenuReadFailure(.ratio, forbidden);
+    try std.testing.expectEqual(@as(usize, 3), records.count);
+    try records.expect(0, .@"models.operation_failed", .warn, .{ .operation = "read_load", .@"error" = "RateLimited", .origin = "external_service", .http_status = 429, .request_id = "gw-load" });
+    try records.expect(1, .@"models.operation_failed", .warn, .{ .operation = "read_ratios", .@"error" = "DeadlineExceeded", .origin = "environment" });
+    try records.expect(2, .@"models.operation_failed", .warn, .{ .operation = "read_ratios", .@"error" = "Forbidden", .origin = "external_service", .http_status = 403 });
     try std.testing.expectEqualDeep(before, runtime.view());
 }
 

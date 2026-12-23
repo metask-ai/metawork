@@ -421,9 +421,23 @@ pub const CatalogFailure = struct {
     retryable: bool,
 };
 
-/// How busy the gateway says one Metask model is now. The model menu shows
-/// it as advice: nothing is chosen, refused or sent by it, and it is kept in
-/// no file and no snapshot.
+/// What the model menu asks the gateway of the Metask models each time it
+/// opens, each by itself. The menu shows it as advice: nothing is chosen,
+/// refused, charged or sent by it, and it is kept in no file and no snapshot.
+pub const MenuFact = enum {
+    load,
+    ratio,
+
+    /// What an answer says of one model.
+    pub fn Model(comptime self: MenuFact) type {
+        return switch (self) {
+            .load => ModelLoad,
+            .ratio => ModelRatio,
+        };
+    }
+};
+
+/// How busy the gateway says one Metask model is now.
 pub const ModelLoadLevel = enum { normal, busy, congested, recovering, unavailable };
 
 pub const ModelLoad = struct {
@@ -431,16 +445,25 @@ pub const ModelLoad = struct {
     level: ModelLoadLevel,
 };
 
-/// Where one read of the models' load is answered, on the main thread. The
-/// models are lent for the call; null when the load could not be learned.
-pub const ModelLoadSink = struct {
-    context: *anyopaque,
-    answer_fn: *const fn (*anyopaque, ?[]const ModelLoad) void,
-
-    pub fn answer(self: ModelLoadSink, models: ?[]const ModelLoad) void {
-        self.answer_fn(self.context, models);
-    }
+/// How fast one Metask model uses up quota at this hour, a finite positive
+/// number. It is shown, never calculated with.
+pub const ModelRatio = struct {
+    model_id: []const u8,
+    ratio: f64,
 };
+
+/// Where one read of a menu fact is answered, on the main thread. The models
+/// are lent for the call; null when the fact could not be learned.
+pub fn MenuSink(comptime fact: MenuFact) type {
+    return struct {
+        context: *anyopaque,
+        answer_fn: *const fn (*anyopaque, ?[]const fact.Model()) void,
+
+        pub fn answer(self: @This(), models: ?[]const fact.Model()) void {
+            self.answer_fn(self.context, models);
+        }
+    };
+}
 
 /// Whether the Metask source can resolve now, for the account it follows.
 pub const MetaskCatalogAvailability = enum { ready, loading, failed, absent };

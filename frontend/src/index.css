@@ -13980,8 +13980,12 @@ button.run-output-file,
   color: var(--ui-content-muted);
 }
 .model-picker-multiplier {
-  min-width: 44px;
-  text-align: right;
+  /* A long number reaches left into the gap; it never moves the load. */
+  display: flex;
+  justify-content: flex-end;
+  flex: 0 0 44px;
+  min-width: 0;
+  white-space: nowrap;
   font-size: var(--text-label);
   font-variant-numeric: tabular-nums;
   color: var(--ui-content-muted);
@@ -13998,6 +14002,11 @@ button.run-output-file,
   color: var(--ui-content-primary);
   font-size: var(--text-lead);
   font-weight: 500;
+}
+.model-picker-fact-note {
+  color: var(--ui-content-muted);
+  font-size: var(--text-micro);
+  font-weight: 400;
 }
 .model-picker-fact .model-picker-score {
   color: var(--ui-action-primary);

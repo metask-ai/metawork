@@ -112,6 +112,7 @@ export const commands = {
   modelsRefreshCatalog: "metawork.models.refreshCatalog",
   modelsResetStore: "metawork.models.resetStore",
   modelsReadLoad: "metawork.models.readLoad",
+  modelsReadRatios: "metawork.models.readRatios",
   modelsSetReasoningEffort: "metawork.models.setReasoningEffort",
   customProviderCreate: "metawork.models.customProviders.create",
   builtinProviderCreate: "metawork.models.builtinProviders.create",
