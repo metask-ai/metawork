@@ -393,6 +393,7 @@ summary::-webkit-details-marker {
   overflow: hidden;
   border-top: 1px solid var(--ui-border);
   border-right: 1px solid var(--ui-border);
+  background: var(--ui-surface-sidebar-list);
 }
 
 .sidebar-primary {
@@ -4126,7 +4127,6 @@ button.run-process-tool:hover {
   --primary-navigation-width: 0px;
   --docked-navigation-width: 0px;
   --right-panel-width: 0px;
-  --app-content-surface: var(--ui-surface-panel);
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: var(--window-bar-height) minmax(0, 1fr);
@@ -4626,7 +4626,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   min-height: 0;
   flex-direction: column;
   border-top: 1px solid var(--ui-border);
-  background: var(--app-content-surface);
+  background: var(--ui-surface-content);
   transition: none;
 }
 
@@ -4634,10 +4634,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   .app-columns,
   .workspace-sidebar {
     background: var(--ui-surface-panel-2);
-  }
-
-  .workspace-task-list {
-    background: var(--ui-surface-canvas);
   }
 
   /* The adjoining surface draws the divider in the navigation's last pixel. */
@@ -4705,7 +4701,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   min-height: 0;
   flex: 1;
   flex-direction: column;
-  background: var(--app-content-surface);
+  background: var(--ui-surface-content);
 }
 
 .task-load-failure {
@@ -6017,7 +6013,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   min-height: 0;
   flex: 1;
   overflow: hidden auto;
-  background: var(--app-content-surface);
+  background: var(--ui-surface-content);
 }
 
 .skills-page-inner,
@@ -8718,7 +8714,14 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 
 .composer-bar {
   padding-top: 10px;
-  background: var(--app-content-surface);
+}
+
+.composer-bar,
+.task-approval-menu,
+.composer-workspace-menu,
+.model-picker-catalog,
+.model-picker-detail {
+  background: var(--ui-surface-content);
 }
 
 .composer-bar,
@@ -9118,7 +9121,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   gap: 6px;
   border: 1px solid color-mix(in srgb, var(--ui-border) 65%, transparent);
   border-radius: 18px;
-  background: var(--ui-surface-panel);
+  background: var(--ui-surface-content);
   box-shadow:
     0 2px 12px color-mix(in srgb, var(--ui-content-primary) 5%, transparent),
     0 1px 3px color-mix(in srgb, var(--ui-content-primary) 3%, transparent);
@@ -13899,7 +13902,6 @@ button.run-output-file,
   min-width: 0;
   border: 1px solid var(--ui-border);
   border-radius: 12px;
-  background: var(--ui-surface-panel);
   box-shadow: 0 6px 24px
     color-mix(in srgb, var(--ui-content-primary) 8%, transparent);
 }

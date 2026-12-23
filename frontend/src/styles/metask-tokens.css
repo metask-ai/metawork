@@ -50,10 +50,11 @@
   --metask-text-display-lg: 24px;
 
   --ui-surface-canvas: var(--metask-light-canvas);
+  --ui-surface-sidebar-list: var(--metask-light-panel);
+  --ui-surface-content: var(--metask-light-raised);
   --ui-surface-panel: var(--metask-light-panel);
   --ui-surface-panel-2: var(--metask-light-panel-2);
-  /* A card that must stand out from the conversation it sits in: the
-   * approval card only. */
+  /* Approval cards also have a lighter surface in the dark theme. */
   --ui-surface-raised: var(--metask-light-raised);
   --ui-content-primary: var(--metask-light-text);
   --ui-content-muted: var(--metask-light-text-muted);
@@ -137,6 +138,8 @@
   color-scheme: dark;
 
   --ui-surface-canvas: var(--metask-dark-canvas);
+  --ui-surface-sidebar-list: var(--metask-dark-canvas);
+  --ui-surface-content: var(--metask-dark-panel);
   --ui-surface-panel: var(--metask-dark-panel);
   --ui-surface-panel-2: var(--metask-dark-panel-2);
   --ui-surface-raised: var(--metask-dark-raised);
