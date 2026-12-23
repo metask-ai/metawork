@@ -11427,6 +11427,58 @@ test "a turn the Conversation lost is continued with MetaWork's account of it" {
     try std.testing.expect(std.mem.endsWith(u8, block, "Then continue the user's request."));
 }
 
+/// Reports a tool call of the active Run as Core does, and lets Product take
+/// it in: its start and, when it has answered, its result.
+fn reportStep(scenario: *ReviewScenario, id: []const u8, command: []const u8, result: ?[]const u8) !void {
+    const run_id = scenario.control.testTask(scenario.task_id).?.runtime.active_run_id;
+    const core = &fake_core.sessions[0];
+    const input = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .command = command }, .{});
+    defer std.testing.allocator.free(input);
+    const start = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .tool_start = .{ .id = id, .name = "Bash", .input = input } }, .{});
+    defer std.testing.allocator.free(start);
+    try std.testing.expect(fixture.emitInputEvent(core, @ptrCast(core), run_id, start));
+    if (result) |content| {
+        const answered = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .tool_result = .{ .id = id, .name = "Bash", .input = input, .content = content, .is_error = false, .elapsed_ms = 1 } }, .{});
+        defer std.testing.allocator.free(answered);
+        try std.testing.expect(fixture.emitInputEvent(core, @ptrCast(core), run_id, answered));
+    }
+    var wait = beginControlWait(&scenario.control);
+    while (true) : (try wait.next()) {
+        try scenario.control.drainAgentEvents();
+        if (!scenario.runtime.hasPendingEvents()) return;
+    }
+}
+
+/// The account the last Run carried, as Core was given it.
+fn deliveredAccount() ![]const u8 {
+    fake_core.lock();
+    defer fake_core.unlock();
+    return std.testing.allocator.dupe(u8, fake_core.recovery_block orelse return error.TestExpectedRecoveryBlock);
+}
+
+test "Core is told each step of a turn its process took with it, the one in progress as unknown" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try ReviewScenario.initPermission(checkpoints.configuration(), 2, .controlled_poisoned, true, .manual, "\"currentRunPhase\":\"running\"", .{ .input = "Enter the expenses" });
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const lost = scenario.control.testTask(scenario.task_id).?.runtime.active_run_id;
+    try reportStep(scenario, "one", "python3 ledger.py EX01-9923", "receipt R-1001\n");
+    try reportStep(scenario, "two", "python3 ledger.py EX02-9924", null);
+    fake_core.releaseControlled();
+    const source = try settleRecoverySource(scenario, lost);
+    try std.testing.expectEqual(task_state.ConversationCoverage.excluded, source.coverage);
+    fake_core.setNextPlan(.immediate);
+    try std.testing.expectEqual(.accepted, (try scenario.control.recoverTaskRun(scenario.task_id, lost, "continue-lost", .{ .@"continue" = "Continue" })).outcome);
+    try settleInputScenario(scenario);
+    const account = try deliveredAccount();
+    defer std.testing.allocator.free(account);
+    try std.testing.expect(std.mem.indexOf(u8, account, "- The user's request: Enter the expenses\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, account, "1. Bash \u{2014} completed\n   call: {\"command\":\"python3 ledger.py EX01-9923\"}\n   result: \"receipt R-1001\\n\"\n" ++
+        "2. Bash \u{2014} result unknown\n   call: {\"command\":\"python3 ledger.py EX02-9924\"}\n") != null);
+}
+
 /// A Task whose one turn the model service failed, settled and covered. The
 /// fake Core reports every failure as a rejected credential; what is under
 /// test here is what Product does with one the same request may get past.

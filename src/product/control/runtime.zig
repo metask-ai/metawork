@@ -13410,6 +13410,9 @@ test "Task state round trip restores product history without fabricating a Sessi
         try std.testing.expect(restored_tool.state != .running);
         try std.testing.expect(!std.mem.eql(u8, restored_tool.id, "tool-running"));
     }
+    try std.testing.expectEqual(@as(usize, 1), run.unfinished_tools.len);
+    try std.testing.expectEqualStrings("Bash", run.unfinished_tools[0].name);
+    try std.testing.expectEqualStrings("{}", run.unfinished_tools[0].input);
 
     const snapshot_storage = try std.testing.allocator.alloc(u8, 96 * 1024);
     defer std.testing.allocator.free(snapshot_storage);
@@ -17378,6 +17381,18 @@ test "released Task credential is permanently scrubbed from every product projec
         .locator = try control.copyBounded("src/SECRET-KEY.zig", control.limits.max_tool_field_bytes),
     };
     run.tools[0].?.file_refs = file_refs;
+    // One a restart found still running, kept apart for a recovery note.
+    run.unfinished_tools = try control.allocator.alloc(task_test_state.ToolView, 1);
+    run.unfinished_tools[0] = .{
+        .route_digest = toolRouteDigest("unfinished"),
+        .id = try control.copyBounded("tool-3", control.limits.max_tool_field_bytes),
+        .order = 3,
+        .name = try control.copyBounded("Bash", control.limits.max_tool_field_bytes),
+        .input = try control.copyBounded("curl SECRET-KEY", control.limits.max_tool_field_bytes),
+        .progress = try control.copyBounded("", control.limits.max_tool_field_bytes),
+        .content = try control.copyBounded("", control.limits.max_tool_field_bytes),
+        .state = .running,
+    };
     run.file_changes[0] = .{
         .route_digest = [_]u8{0x7a} ** task_test_state.file_change_route_digest_bytes,
         .id = try control.copyBounded("change SECRET-KEY", control.limits.max_tool_field_bytes),
@@ -17473,6 +17488,8 @@ test "released Task credential is permanently scrubbed from every product projec
     const scrubbed_ref = run.tools[0].?.file_refs.?[0].?;
     try std.testing.expect(std.mem.indexOf(u8, scrubbed_ref.locator, "SECRET-KEY") == null);
     try std.testing.expect(run.tools[0].?.redacted);
+    try std.testing.expectEqualStrings("curl **********", run.unfinished_tools[0].input);
+    try std.testing.expect(run.unfinished_tools[0].redacted);
     try std.testing.expect(std.mem.indexOf(u8, run.file_changes[0].?.display_path, "SECRET-KEY") == null);
     try std.testing.expect(run.file_changes[0].?.redacted);
     try std.testing.expect(terminalPayload(run).?.diagnostic_redacted);

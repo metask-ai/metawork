@@ -177,6 +177,7 @@ pub const recovery_note_label = surface.recovery_note_label;
 pub const max_recovery_note_bytes = surface.max_recovery_note_bytes;
 pub const validateRecoveryNote = surface.validateRecoveryNote;
 pub const containsReservedTag = surface.containsReservedTag;
+pub const reservedTagLen = surface.reservedTagLen;
 pub const SelectedSkill = surface.SelectedSkill;
 pub const RunStatePhase = sdk.protocol.RunStatePhase;
 pub const SessionDisposition = control.SessionDisposition;
