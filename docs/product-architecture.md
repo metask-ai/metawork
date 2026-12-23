@@ -79,6 +79,8 @@ explicit Task/Schedule target
 → Agent Session consumption
 ```
 
+Metask 模型的当前负载来自 `/v1/model-load`，同样由 Models coordinator 用当时的一份 credential 读取，解析和大小限制与目录相同。它只在 Renderer 请求时读取，同一时间只有一个请求，期间再来的读取等同一个结果；登录身份变化时在途的读取立即作废。结果直接回答请求，不进入 Models 状态、`ModelsView`、`models.json` 或历史，也不参与解析和准入。
+
 Models 可以独立于全局默认值，按精确 `ModelRef` 与预期 source/catalog generation 解析完整 owned execution candidate。protocol 与 endpoint 只取目标来源的声明，Custom Provider 还必须有当前 source generation 的 readiness proof；来源、目录、模型或 credential 不可用时明确失败，不回退到默认值。解析不修改起始偏好或 Task 意图，已交付 candidate 不受后续目录或 credential 状态变更改写。Task 等消费者的操作资格与安装事务仍由 Product Control 所有。
 
 Custom Provider execution 的数据流为：

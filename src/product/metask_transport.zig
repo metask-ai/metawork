@@ -13,6 +13,8 @@ pub const RequestKind = enum {
     avatar,
     usage_stats,
     models,
+    /// How busy each model is now.
+    model_load,
     revoke,
 };
 

@@ -110,6 +110,7 @@ export const commands = {
   accountOpenAccountPage: "metawork.account.openAccountPage",
   modelsRefreshCatalog: "metawork.models.refreshCatalog",
   modelsResetStore: "metawork.models.resetStore",
+  modelsReadLoad: "metawork.models.readLoad",
   modelsSetReasoningEffort: "metawork.models.setReasoningEffort",
   customProviderCreate: "metawork.models.customProviders.create",
   builtinProviderCreate: "metawork.models.builtinProviders.create",

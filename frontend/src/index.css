@@ -13893,14 +13893,19 @@ button.run-output-file,
   font-size: var(--text-micro);
   font-weight: 400;
 }
-.model-picker-load[data-load="normal"] {
+.model-picker-load[data-load="busy"],
+.model-picker-load[data-load="recovering"] {
   color: color-mix(in srgb, var(--ui-content-warning) 68%, #eab308);
 }
-.model-picker-load[data-load="busy"] {
+.model-picker-load[data-load="congested"] {
   color: color-mix(in srgb, var(--ui-content-warning) 60%, #f97316);
 }
-.model-picker-load[data-load="queued"] {
+.model-picker-load[data-load="unavailable"] {
   color: var(--ui-content-error);
+}
+.model-picker-load[data-load="unknown"],
+.model-picker-load[data-load="failed"] {
+  color: var(--ui-content-muted);
 }
 .model-picker-multiplier {
   min-width: 44px;

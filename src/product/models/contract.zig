@@ -421,6 +421,27 @@ pub const CatalogFailure = struct {
     retryable: bool,
 };
 
+/// How busy the gateway says one Metask model is now. The model menu shows
+/// it as advice: nothing is chosen, refused or sent by it, and it is kept in
+/// no file and no snapshot.
+pub const ModelLoadLevel = enum { normal, busy, congested, recovering, unavailable };
+
+pub const ModelLoad = struct {
+    model_id: []const u8,
+    level: ModelLoadLevel,
+};
+
+/// Where one read of the models' load is answered, on the main thread. The
+/// models are lent for the call; null when the load could not be learned.
+pub const ModelLoadSink = struct {
+    context: *anyopaque,
+    answer_fn: *const fn (*anyopaque, ?[]const ModelLoad) void,
+
+    pub fn answer(self: ModelLoadSink, models: ?[]const ModelLoad) void {
+        self.answer_fn(self.context, models);
+    }
+};
+
 /// Whether the Metask source can resolve now, for the account it follows.
 pub const MetaskCatalogAvailability = enum { ready, loading, failed, absent };
 

@@ -11,6 +11,7 @@ import {
   decodeProviderCreateResult,
   decodeReasoningEffortResult,
 } from "../../contracts/decode-contracts.ts";
+import { decodeModelLoad } from "../../contracts/model-load.ts";
 
 /** Sends one Host command through the client's transport and timeout. */
 type HostInvoke = (command: string, payload: NativeSdkJson) => Promise<unknown>;
@@ -24,6 +25,7 @@ type HostInvoke = (command: string, payload: NativeSdkJson) => Promise<unknown>;
  */
 export class ModelRequests {
   readonly #invoke: HostInvoke;
+  #loadReads = 0;
   constructor(invoke: HostInvoke) {
     this.#invoke = invoke;
   }
@@ -31,6 +33,19 @@ export class ModelRequests {
     return decodeExecutionCommandResult(
       await this.#invoke(commands.modelsRefreshCatalog, {}),
     );
+  }
+  /**
+   * How busy the Metask models are now, asked on the connection of
+   * `generation`; the Host keeps no answer.
+   */
+  async readLoad(generation: string) {
+    const requestId = String(++this.#loadReads);
+    const result = decodeModelLoad(
+      await this.#invoke(commands.modelsReadLoad, { generation, requestId }),
+    );
+    if (result.requestId !== requestId)
+      throw new Error("Host answered another model load read");
+    return result;
   }
   async setReasoningEffort(
     modelRef: { sourceId: string; modelId: string },

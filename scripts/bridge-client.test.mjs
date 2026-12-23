@@ -1089,6 +1089,40 @@ test("Models recovery keeps exact CAS while retired default setters have no clie
   assert.equal(client.configureMetaskSelection, undefined);
 });
 
+test("a model load read names its connection and accepts only its own answer", async () => {
+  const calls = [];
+  const models = [{ modelId: "glm-5.3", level: "busy" }];
+  let requestId = "1";
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return { requestId, state: "ready", models };
+    }),
+  });
+  assert.deepEqual(await client.models.readLoad("4"), {
+    requestId: "1",
+    state: "ready",
+    models,
+  });
+  await assert.rejects(client.models.readLoad("4"));
+  requestId = "3";
+  assert.equal((await client.models.readLoad("5")).state, "ready");
+  assert.deepEqual(calls, [
+    {
+      command: "metawork.models.readLoad",
+      payload: { generation: "4", requestId: "1" },
+    },
+    {
+      command: "metawork.models.readLoad",
+      payload: { generation: "4", requestId: "2" },
+    },
+    {
+      command: "metawork.models.readLoad",
+      payload: { generation: "5", requestId: "3" },
+    },
+  ]);
+});
+
 test("a model's reasoning effort is set through Models and its two refusals stay distinct", async () => {
   const calls = [];
   const results = [

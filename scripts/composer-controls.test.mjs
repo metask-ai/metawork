@@ -5956,7 +5956,7 @@ test("Model picker details show only the name and Host-declared inputs without s
 });
 
 test("model rows and details show only their supplied brand and per-option presentation", async () => {
-  const loads = ["idle", "normal", "busy", "queued"];
+  const loads = ["normal", "busy", "congested", "unavailable"];
   const options = loads.map((load, index) => ({
     selectionId: `source-${index}`,
     displayName: "Shared name",
@@ -5994,13 +5994,19 @@ test("model rows and details show only their supplied brand and per-option prese
     rows.map((row) => row.querySelector(".model-vendor-icon").dataset.vendor),
     ["doubao", "kimi", "kimi", "kimi", "custom"],
   );
-  for (const [i, label] of ["Idle", "Normal", "Busy", "Queued"].entries()) {
-    const status = within(rows[i]).getByRole("img", { name: label });
+  // The list marks only what is not normal.
+  assert.equal(rows[0].querySelector(".model-picker-load"), null);
+  for (const [label, row, bars] of [
+    ["Busy", 1, 2],
+    ["Congested", 2, 3],
+    ["Unavailable", 3, 0],
+  ]) {
+    const status = within(rows[row]).getByRole("img", { name: label });
     assert.equal(
       status.querySelectorAll('rect[fill="currentColor"]').length,
-      i === 3 ? 0 : i + 1,
+      bars,
     );
-    assert.equal(!!status.querySelector("circle"), i === 3);
+    assert.equal(!!status.querySelector("circle"), bars === 0);
   }
   assert.equal(rows[4].textContent, "Other");
   assert.equal(rows[4].querySelector(".model-picker-load"), null);
@@ -6016,7 +6022,7 @@ test("model rows and details show only their supplied brand and per-option prese
   for (const label of [
     "Editors’ choice",
     "A supplied description",
-    "Idle",
+    "Normal",
     "32",
     "0×",
   ]) {
@@ -6027,12 +6033,12 @@ test("model rows and details show only their supplied brand and per-option prese
   );
   act(() => rows[3].focus());
   await user.click(screen.getByRole("button", { name: "Model details" }));
-  const queued = await screen.findByRole("complementary", {
+  const unavailable = await screen.findByRole("complementary", {
     name: "Model details",
   });
-  assert.ok(within(queued).getByText("Queued"));
-  assert.equal(within(queued).queryByText("AA score"), null);
-  assert.equal(within(queued).queryByText("Usage multiplier"), null);
-  assert.equal(queued.querySelector(".model-picker-tag"), null);
+  assert.ok(within(unavailable).getByText("Unavailable"));
+  assert.equal(within(unavailable).queryByText("AA score"), null);
+  assert.equal(within(unavailable).queryByText("Usage multiplier"), null);
+  assert.equal(unavailable.querySelector(".model-picker-tag"), null);
   assert.deepEqual(selected, []);
 });
