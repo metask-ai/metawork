@@ -2,7 +2,6 @@ import type { ReactNode } from "react";
 import type {
   AppSnapshot,
   ReasoningEffort,
-  TaskModelSelectionAvailability,
   TaskView,
   modelInputBlockers,
 } from "../../contracts/contracts.ts";
@@ -29,22 +28,6 @@ import {
   firstInsertableQueuedMessage,
   queuedMessages,
 } from "./message-queue.ts";
-
-function taskModelSelectionMessageId(
-  availability: TaskModelSelectionAvailability | undefined,
-): MessageId {
-  switch (availability) {
-    case "available":
-      return "settings.task_model_help";
-    case "catalog_loading":
-      return "settings.task_model_catalog_loading";
-    case "catalog_unavailable":
-      return "settings.task_model_catalog_unavailable";
-    case "task_unavailable":
-    default:
-      return "settings.task_model_task_unavailable";
-  }
-}
 
 function modelInputBlockerMessageId(
   blocker: (typeof modelInputBlockers)[number],
@@ -185,6 +168,34 @@ export function TaskComposer({
     handoff: handoffState,
   } = state;
   const modelMenu = useModelMenu(modelOptions, snapshot.account.accountId);
+
+  function modelContextTitle(): string | undefined {
+    if (modelSetup.title !== undefined) return modelSetup.title;
+    if (
+      newTaskDraftActive &&
+      newTaskRequestedModel !== null &&
+      !newTaskModelState.valid
+    )
+      return t("settings.new_task_model_invalid");
+    if (activeTask?.modelIntent?.state === "outcome_unknown")
+      return t("mutation.reason.persistence_outcome_unknown");
+    if (newTaskDraftActive) return undefined;
+    switch (activeTask?.modelSelectionAvailability) {
+      case "available":
+        if (modelOptions.length === 0)
+          return t("settings.task_model_catalog_unavailable");
+        return composerModelOption?.vipLock
+          ? t("settings.task_model_locked")
+          : undefined;
+      case "catalog_loading":
+        return t("settings.task_model_catalog_loading");
+      case "catalog_unavailable":
+        return t("settings.task_model_catalog_unavailable");
+      default:
+        return t("settings.task_model_task_unavailable");
+    }
+  }
+
   const handoff = handoffState.current;
   const originalMessage = handoffState.originalMessage;
   const currentStopFeedback = submission.stopFeedback;
@@ -482,28 +493,7 @@ export function TaskComposer({
               snapshot.models.operation === "refreshing_catalog"
             : taskModelState.pending
         }
-        modelContextTitle={
-          modelSetup.title !== undefined
-            ? modelSetup.title
-            : newTaskDraftActive &&
-                newTaskRequestedModel !== null &&
-                !newTaskModelState.valid
-              ? t("settings.new_task_model_invalid")
-              : activeTask?.modelIntent?.state === "outcome_unknown"
-                ? t("mutation.reason.persistence_outcome_unknown")
-                : newTaskDraftActive
-                  ? undefined
-                  : t(
-                      taskModelState.selectable && modelOptions.length === 0
-                        ? "settings.task_model_catalog_unavailable"
-                        : taskModelState.selectable &&
-                            composerModelOption?.vipLock
-                          ? "settings.task_model_locked"
-                          : taskModelSelectionMessageId(
-                              activeTask?.modelSelectionAvailability,
-                            ),
-                    )
-        }
+        modelContextTitle={modelContextTitle()}
         modelNotice={modelNotice}
         connectionNotice={connectionNotice}
         actionDisabled={appMutationDisabled || workspaceChoosing}

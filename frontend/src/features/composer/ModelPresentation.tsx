@@ -22,7 +22,7 @@ export type ModelPresentation = {
   multiplier?: ModelMultiplier;
 };
 
-const bars = { normal: 1, busy: 2, congested: 3, recovering: 2 } as const;
+const bars = { busy: 2, congested: 3, recovering: 2 } as const;
 
 /** The details always name the load; the list shows only what is not normal. */
 export function ModelLoad({
@@ -46,15 +46,22 @@ export function ModelLoad({
             )}
       </span>
     );
-  if (compact && load === "normal") return null;
   const label = t(`model_picker.load.${load}`);
+  if (!compact)
+    return (
+      <span className="model-picker-load" data-load={load}>
+        <span className="model-picker-load-dot" aria-hidden="true" />
+        <span className="model-picker-load-label">{label}</span>
+      </span>
+    );
+  if (load === "normal") return null;
   return (
     <span
       className="model-picker-load"
       data-load={load}
       title={label}
-      role={compact ? "img" : undefined}
-      aria-label={compact ? label : undefined}
+      role="img"
+      aria-label={label}
     >
       <svg width="8" height="14" viewBox="0 0 8 14" aria-hidden="true">
         {load === "unavailable" ? (
@@ -83,7 +90,6 @@ export function ModelLoad({
           ))
         )}
       </svg>
-      {!compact && label}
     </span>
   );
 }

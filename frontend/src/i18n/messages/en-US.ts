@@ -1,5 +1,4 @@
 export const enUS = {
-  "model_picker.close": "Close model menu",
   "model_picker.back": "Back to models",
   "model_picker.check_failed": "Couldn't check",
   "model_picker.unknown": "Not provided",
@@ -12,7 +11,7 @@ export const enUS = {
   "model_picker.load.unavailable": "Unavailable",
   "model_picker.score": "AA score",
   "model_picker.multiplier": "Usage multiplier",
-  "model_picker.inputs": "Capabilities",
+  "model_picker.inputs": "Input types",
   "model_picker.text": "Text",
   "model_picker.image": "Images",
   "model_picker.audio": "Audio",
@@ -1457,7 +1456,6 @@ export const enUS = {
   "queue.label": "Queued messages",
   "queue.insert_now": "Insert now",
   "queue.insert_now_shortcut": "Insert now ({shortcut})",
-  "queue.insert_hint": "Queued · {shortcut} to insert now",
   "queue.inserting": "Inserting…",
   "queue.starting": "Starting…",
   "queue.sending": "Sending…",
@@ -2641,8 +2639,6 @@ export const enUS = {
   "settings.change_selection": "Change",
   "settings.view_selection": "View options",
   "settings.task_model_locked": "The current model needs a higher VIP level.",
-  "settings.task_model_help":
-    "Choose the model for messages sent in this task.",
   "settings.task_model_catalog_loading":
     "The model catalog is updating. You can choose a model when it finishes.",
   "settings.task_model_catalog_unavailable":

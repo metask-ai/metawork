@@ -216,6 +216,9 @@ test("official catalog icons identify model families without changing model auth
     "Gemini-example",
     "mimo-example",
     "MiMo-example",
+    "MetaDlm-35B-A3B",
+    "metadlm",
+    "metadlmother-model",
     "my-claude-model",
     "gptx-model",
     "qwen4other-model",
@@ -253,6 +256,9 @@ test("official catalog icons identify model families without changing model auth
       "gemini",
       "mimo",
       "mimo",
+      "metask",
+      "metask",
+      "custom",
       "custom",
       "custom",
       "custom",
@@ -285,6 +291,7 @@ test("custom endpoints never infer brands from model ids and builtin presets kee
       "minimax-m3",
       "hy4",
       "Qwen4-Max",
+      "MetaDlm-35B-A3B",
     ].map((id) => ({ id, displayName: id, metadata, ready: true })),
   };
   models.customProviders = [
