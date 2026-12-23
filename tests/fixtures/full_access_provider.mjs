@@ -12,7 +12,8 @@
 import { createServer } from "node:http";
 import { protocolTextSse, protocolToolSse } from "./provider_protocol.mjs";
 
-const [sshFile, sshDir, protectedFile, envFile] = process.argv.slice(2);
+const [sshFile, sshDir, protectedFile, envFile, otherFile] =
+  process.argv.slice(2);
 
 function text(content) {
   return typeof content === "string"
@@ -75,6 +76,20 @@ const server = createServer((request, response) => {
           return;
         }
         response.end(protocolTextSse("anthropic", "Protected write done."));
+        return;
+      }
+
+      if (prompt.includes("Other write.")) {
+        if (done === 0) {
+          response.end(
+            protocolToolSse("anthropic", messages.length, "Write", {
+              file_path: otherFile,
+              content: "beside",
+            }),
+          );
+          return;
+        }
+        response.end(protocolTextSse("anthropic", "Other write done."));
         return;
       }
 

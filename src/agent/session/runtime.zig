@@ -186,14 +186,13 @@ const PermissionRules = struct {
     /// `//` and the pattern from its root, with `/` separators. On Windows
     /// AgentCore's `//` is the root of the target's own drive, written
     /// without the drive letter, so the letter is dropped (the rule then holds
-    /// for that path on every drive). `*` is the syntax's only wildcard; every
-    /// other character is carried as written. Null for a path the syntax
-    /// cannot name: one with a `*` of its own (it would close other
-    /// directories too), a UNC path (AgentCore does not support rules on
-    /// one), and one without a root.
+    /// for that path on every drive). `*` is the syntax's only wildcard and
+    /// has no escape; every other character is carried as written. A `*` of
+    /// the path's own is carried too: it still matches itself, and the rule
+    /// also closes the paths its wildcard reaches. Null for a path the syntax
+    /// cannot name: a UNC path (AgentCore does not support rules on one), and
+    /// one without a root.
     fn anchoredPattern(arena: std.mem.Allocator, pattern: []const u8) std.mem.Allocator.Error!?[]const u8 {
-        const path = std.mem.trimEnd(u8, pattern, "*");
-        if (std.mem.indexOfScalar(u8, path, '*') != null) return null;
         var rest = pattern;
         if (std.mem.startsWith(u8, rest, "\\\\?\\")) rest = rest[4..];
         if (rest.len >= 3 and std.ascii.isAlphabetic(rest[0]) and rest[1] == ':' and isSeparator(rest[2]))
@@ -2136,6 +2135,11 @@ test "protected write patterns anchor at the filesystem root, drive letter dropp
         .{ "/Users/me/Library/Application Support/MetaWork/*", "//Users/me/Library/Application Support/MetaWork/*" },
         .{ "C:\\Users\\Me (Work) [1] {a}\\Data/*", "//Users/Me (Work) [1] {a}/Data/*" },
         .{ "/home/what?/Data/**", "//home/what?/Data/**" },
+        .{ "/home/a*b/Data/**", "//home/a*b/Data/**" },
+        .{ "/home/a**b/Data/*", "//home/a**b/Data/*" },
+        .{ "/home/*lead/Data/*", "//home/*lead/Data/*" },
+        .{ "/home/trail*/Data/**", "//home/trail*/Data/**" },
+        .{ "/home/data*/*", "//home/data*/*" },
     }) |case| try std.testing.expectEqualStrings(case[1], (try PermissionRules.anchoredPattern(arena, case[0])).?);
     for ([_][]const u8{
         "",
@@ -2145,7 +2149,6 @@ test "protected write patterns anchor at the filesystem root, drive letter dropp
         "//double/*",
         "\\\\server\\share\\Data/*",
         "\\\\?\\UNC\\server\\share\\Data/*",
-        "/home/a*b/Data/**",
     }) |pattern| try std.testing.expect(try PermissionRules.anchoredPattern(arena, pattern) == null);
 
     // One path that cannot be named leaves the others closed.

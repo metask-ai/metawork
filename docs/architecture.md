@@ -293,7 +293,7 @@ Product 主线程作答的 Host tool 调用（`ManageScheduledTasks`）同样在
   - 本 Task 自己的附件目录 `<attachments>/<task id>` 按设计可读；内置 Office Skill 随应用安装，不在数据目录里。
   - 同一张表生成 Bash 字面词，每个位置在每个平台上至少有一个。字面规则只拦得住命令里直接写出的位置，换一种写法（通配符、拆开引号、先 `cd`）就认不出来，**不是保护边界**；Windows 上没有沙箱。MetaWork 自己的数据只登记历史库的文件名 `workbench-history`（SQLite 库、它的 `-wal` 和旧格式的文件都含这个词）；数据目录和其中的目录名不登记，因为 Office 的 Python、自动 Workspace 和本 Task 的附件都在里面，普通命令也会写到，所以命令里只写出数据目录的其他内容时不会询问。
 - MetaWork 数据目录对 built-in Write/Edit 关闭，由两层负责：
-  - **Agent Runtime**：给每个 Session 下发固定的 deny 规则，覆盖数据目录根下的文件，以及目录登记表（`src/app/data_directories.zig`）里除自动 Workspace 根目录外的每个目录。数据目录在网络路径上，或路径里有 `*` 时，AgentCore 的规则表达不了：Agent 照常启动，日志记一条 `agent.write_rules_not_carried`；
+  - **Agent Runtime**：给每个 Session 下发固定的 deny 规则，覆盖数据目录根下的文件，以及目录登记表（`src/app/data_directories.zig`）里除自动 Workspace 根目录外的每个目录。AgentCore 的规则里 `*` 只能是通配符、没有转义，路径里自带的 `*` 照原样下发：规则仍覆盖数据目录，也会拦下通配符能匹配到的其他路径的 Write/Edit。数据目录在网络路径上时，AgentCore 的规则表达不了：Agent 照常启动，日志记一条 `agent.write_rules_not_carried`；
   - **Product**：在回调里复核整个数据目录，去掉自动 Workspace 根目录，字面路径和最终路径都查。
   AgentCore 的规则只按字面比对路径，Windows 上不解析 8.3 短名、junction 和符号链接，这些写法可以绕过规则。非完全访问模式下，回调里的最终路径复核能补上；完全访问模式下 Write/Edit 不会回调，这一类写法和表达不了规则的数据目录都没有第二道复核。Bash 和其他工具也不在这条限制之内；
 - 外部依赖只从 canonical、已验证输入消费；source copy、可变版本、静默 fallback 和绕过 verifier 的替代路径均不构成有效能力；

@@ -36,9 +36,10 @@ const Provider = struct {
         ssh_dir: []const u8,
         protected_file: []const u8,
         env_file: []const u8,
+        other_file: []const u8,
     ) !Provider {
         var child = try std.process.spawn(io, .{
-            .argv = &.{ options.node_path, options.fixture_path, ssh_file, ssh_dir, protected_file, env_file },
+            .argv = &.{ options.node_path, options.fixture_path, ssh_file, ssh_dir, protected_file, env_file, other_file },
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .inherit,
@@ -138,6 +139,7 @@ const Rig = struct {
     protected_dir: [:0]u8,
     protected_pattern: []u8,
     protected_file: []u8,
+    other_file: []u8,
     env_file: []u8,
     ssh_dir: []u8,
     ssh_file: []u8,
@@ -153,11 +155,15 @@ const Rig = struct {
     wakes: f.ControlWakes = .{},
 
     fn init(self: *Rig) !void {
+        return self.initIn(protected_name, "elsewhere");
+    }
+
+    fn initIn(self: *Rig, data_name: []const u8, other_name: []const u8) !void {
         self.wakes = .{};
         self.vault = .{};
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
-        for ([_][]const u8{ "home/.ssh", "workspace", protected_name, "automatic", "store" }) |name|
+        for ([_][]const u8{ "home/.ssh", "workspace", data_name, other_name, "automatic", "store" }) |name|
             try self.tmp.dir.createDirPath(io, name);
         try self.tmp.dir.writeFile(io, .{
             .sub_path = "home/.ssh/config",
@@ -169,12 +175,14 @@ const Rig = struct {
         errdefer allocator.free(self.home);
         self.workspace = try self.tmp.dir.realPathFileAlloc(io, "workspace", allocator);
         errdefer allocator.free(self.workspace);
-        self.protected_dir = try self.tmp.dir.realPathFileAlloc(io, protected_name, allocator);
+        self.protected_dir = try self.tmp.dir.realPathFileAlloc(io, data_name, allocator);
         errdefer allocator.free(self.protected_dir);
         self.protected_pattern = try std.fmt.allocPrint(allocator, "{s}/**", .{self.protected_dir});
         errdefer allocator.free(self.protected_pattern);
         self.protected_file = try std.fs.path.join(allocator, &.{ self.protected_dir, "secret.txt" });
         errdefer allocator.free(self.protected_file);
+        self.other_file = try std.fs.path.join(allocator, &.{ self.root, other_name, "note.txt" });
+        errdefer allocator.free(self.other_file);
         self.env_file = try std.fs.path.join(allocator, &.{ self.workspace, ".env" });
         errdefer allocator.free(self.env_file);
         self.ssh_dir = try std.fs.path.join(allocator, &.{ self.home, ".ssh" });
@@ -184,7 +192,7 @@ const Rig = struct {
 
         self.places = .{.{ .id = .ssh, .path = self.ssh_dir }};
 
-        self.provider = try Provider.start(self.ssh_file, self.ssh_dir, self.protected_file, self.env_file);
+        self.provider = try Provider.start(self.ssh_file, self.ssh_dir, self.protected_file, self.env_file, self.other_file);
         errdefer self.provider.deinit();
         const protected_patterns = protectedPatterns(self.protected_pattern);
         const command_words = [_][]const u8{ ".ssh", ".gnupg" };
@@ -215,6 +223,7 @@ const Rig = struct {
         configuration.directories.canonical_user_home = self.home;
         configuration.directories.testing_automatic_workspace_root = &self.automatic_root;
         configuration.directories.sensitive_places = &self.places;
+        configuration.directories.product_data_root = self.protected_dir;
         configuration.task_persistence = self.typed_history.capability();
         configuration.checkpoint_store = .{ .file_store = &self.checkpoints };
         self.control = try control_api.Runtime.init(allocator, io, self.runtime.runtimePort(), .{
@@ -244,6 +253,7 @@ const Rig = struct {
         allocator.free(self.ssh_file);
         allocator.free(self.ssh_dir);
         allocator.free(self.env_file);
+        allocator.free(self.other_file);
         allocator.free(self.protected_file);
         allocator.free(self.protected_pattern);
         allocator.free(self.protected_dir);
@@ -440,6 +450,90 @@ test "full_access executes .ssh read and Bash without prompts while keeping prot
     try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done6).?.outcome);
     try std.testing.expectEqual(@as(usize, 4), task.durable.ui_history_count);
     try std.testing.expectEqual(state.UiRecordState.denied, task.durable.ui_history[3].?.state);
+}
+
+const data_names = [_][]const u8{
+    "paren (x)",
+    "中文 目录",
+    "two  spaces",
+    "bracket [1] {a}",
+    "what?",
+    "back\\slash",
+    "star *x",
+    "two ** stars",
+    "*lead",
+    "trail*",
+};
+
+fn writtenIntoDataDirectory(data_name: []const u8, mode: control_api.ApprovalMode, workspace_holds_data: bool) !bool {
+    var rig: Rig = undefined;
+    try rig.initIn(data_name, "elsewhere");
+    defer rig.deinit();
+    const task_id = try rig.control.createTask(.{
+        .workspace_root = if (workspace_holds_data) rig.root else rig.workspace,
+        .trust = .explicitly_trusted,
+        .approval_mode = mode,
+    }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+    const run = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Protected write." });
+    const done = try rig.settle(task_id, run);
+    try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done).?.outcome);
+    const written = try std.fs.path.join(allocator, &.{ data_name, "secret.txt" });
+    defer allocator.free(written);
+    _ = rig.tmp.dir.statFile(io, written, .{}) catch |failure| switch (failure) {
+        error.FileNotFound => return false,
+        else => return failure,
+    };
+    std.debug.print("written into the data directory \"{s}\" in {t} mode, Workspace holds it: {}\n", .{ data_name, mode, workspace_holds_data });
+    return true;
+}
+
+fn expectNoneWritten(mode: control_api.ApprovalMode, workspace_holds_data: bool) !void {
+    var written: usize = 0;
+    for (data_names) |name| {
+        if (try writtenIntoDataDirectory(name, mode, workspace_holds_data)) written += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), written);
+}
+
+test "full_access keeps Write out of a data directory whatever its name holds" {
+    try expectNoneWritten(.full_access, false);
+}
+
+test "manual mode keeps Write out of a data directory whatever its name holds" {
+    try expectNoneWritten(.manual, false);
+}
+
+test "manual mode keeps Write out of a data directory inside the Workspace whatever its name holds" {
+    try expectNoneWritten(.manual, true);
+}
+
+fn writtenBeside(data_name: []const u8, other_name: []const u8) !bool {
+    var rig: Rig = undefined;
+    try rig.initIn(data_name, other_name);
+    defer rig.deinit();
+    const task_id = try rig.control.createTask(.{
+        .workspace_root = rig.workspace,
+        .trust = .explicitly_trusted,
+        .approval_mode = .full_access,
+    }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+    const run = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Other write." });
+    const done = try rig.settle(task_id, run);
+    try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done).?.outcome);
+    const written = try std.fs.path.join(allocator, &.{ other_name, "note.txt" });
+    defer allocator.free(written);
+    _ = rig.tmp.dir.statFile(io, written, .{}) catch |failure| switch (failure) {
+        error.FileNotFound => return false,
+        else => return failure,
+    };
+    return true;
+}
+
+test "a data directory named with `*` closes only the paths its wildcard reaches" {
+    try std.testing.expect(try writtenBeside("star *x", "unrelated"));
+    try std.testing.expect(try writtenBeside("star *x", "star x2"));
+    try std.testing.expect(!try writtenBeside("star *x", "star Zx"));
+    try std.testing.expect(try writtenBeside("trail*", "trai"));
+    try std.testing.expect(!try writtenBeside("trail*", "trailer"));
 }
 
 test "manual mode still prompts on .ssh read and Bash, and idle switches work both ways" {
