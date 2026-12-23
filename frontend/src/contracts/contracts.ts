@@ -461,6 +461,8 @@ export type FileTarget =
       fileReferenceId: string;
     }
   | { kind: "output"; taskId: string; runId: string; outputId: string }
+  /// What that output held when the Run ended, from the copy the Host kept.
+  | { kind: "outputVersion"; taskId: string; runId: string; outputId: string }
   | {
       kind: "workspace";
       taskId: string;
@@ -468,6 +470,13 @@ export type FileTarget =
       workspaceEpoch: string;
       path: string;
     };
+export const versionGaps = ["too_large", "cleared", "not_kept"] as const;
+/// Which version of an output a Run left, from 1, and why the Host has no copy
+/// of it when it has none.
+export type FileVersion = {
+  number: number;
+  unavailable: (typeof versionGaps)[number] | null;
+};
 /// What one file is right now, by its content. `previewable` is whether the
 /// Workspace preview of it shows anything; an image always does, and a video is
 /// played where it is.
@@ -475,12 +484,14 @@ export type FileDescription =
   | { kind: "image"; sizeBytes: string; width: number; height: number }
   | { kind: "video"; sizeBytes: string }
   | { kind: "file"; sizeBytes: string; previewable: boolean };
-export type FileDescriptionResult =
+/// Only an answer about an `outputVersion` names its version.
+export type FileDescriptionResult = { version?: FileVersion } & (
   | { state: "ready"; file: FileDescription }
   | {
       state: "missing" | "restricted" | "changing" | "error";
       file: null;
-    };
+    }
+);
 /// The one identity a sent message has from acceptance through its Run: the
 /// submission it was accepted with, or its Run when it had none.
 export type MessageIdentity =

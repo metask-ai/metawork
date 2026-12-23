@@ -9,6 +9,7 @@ import {
   createTaskPanelPreviewTab,
   taskPanelFileTarget,
   type TaskPanelOutputTab,
+  type TaskPanelOutputVersionTab,
   type TaskPanelWorkspaceTab,
 } from "./task-panel-state.ts";
 type FilePreviewIdentity = {
@@ -219,11 +220,13 @@ export function useFilePreviewTabs(
       reference,
     );
   }
-  function openFile(tab: TaskPanelWorkspaceTab | TaskPanelOutputTab) {
+  function openFile(
+    tab: TaskPanelWorkspaceTab | TaskPanelOutputTab | TaskPanelOutputVersionTab,
+  ) {
     const target = taskPanelFileTarget(tab);
     if (!target) return;
     void read(tab.tabId, target, {
-      id: tab.kind === "output" ? tab.outputId : tab.path,
+      id: tab.kind === "workspace" ? tab.path : tab.outputId,
       title: tab.title,
       displayPath: tab.displayPath,
     });

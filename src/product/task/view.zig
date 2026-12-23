@@ -1401,8 +1401,9 @@ pub fn writeRun(
 }
 
 /// A Run's outputs, each under the identity the conversation knows its path
-/// by, with this Run's own kind, place and content. An earlier output the Run
-/// updated follows, at the end of the reply.
+/// by, in the place the Run first showed it, with the kind and content the Run
+/// left there. An earlier output the Run updated follows, at the end of the
+/// reply.
 fn writeRunOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const task_state.Task, run: *const task_state.RunRecord, file_open: ?FileOpen) Error!void {
     writer.writeByte('[') catch return error.SnapshotTooLarge;
     var output_count: usize = 0;
@@ -1415,26 +1416,27 @@ fn writeRunOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const ta
         if (repeated) continue;
         if (output_count != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
         const hex = std.fmt.bytesToHex(canonical.id, .lower);
-        const updated = for (run.updated_output_ids) |id| {
-            if (std.mem.eql(u8, &id, &hex)) break true;
+        const updated = for (run.updated_outputs) |*value| {
+            if (std.mem.eql(u8, &value.id, &hex)) break true;
         } else false;
-        try writeOutputRecord(writer, text, canonical.id, output, output, .{ .updated = updated }, file_open);
+        const left = task_policy.leftContent(run, output).?;
+        try writeOutputRecord(writer, text, canonical.id, output, .{ .kind = left.kind, .digest = left.digest }, .{ .updated = updated }, file_open);
         output_count += 1;
     }
     var first_observation = output_count == 0;
-    for (run.updated_output_ids, 0..) |hex, index| {
+    for (run.updated_outputs, 0..) |*updated, index| {
         var id: [16]u8 = undefined;
-        _ = std.fmt.hexToBytes(&id, &hex) catch continue;
+        _ = std.fmt.hexToBytes(&id, &updated.id) catch continue;
         const shown_here = for (run.outputs.items) |*output| {
             if (std.mem.eql(u8, &task_policy.conversationOutput(task, output).id, &id)) break true;
         } else false;
         if (shown_here) continue;
-        for (run.updated_output_ids[0..index]) |previous| {
-            if (std.mem.eql(u8, &previous, &hex)) break;
+        for (run.updated_outputs[0..index]) |*previous| {
+            if (std.mem.eql(u8, &previous.id, &updated.id)) break;
         } else {
             const output = task_policy.outputByIdentity(task, id) orelse continue;
             if (!first_observation) writer.writeByte(',') catch return error.SnapshotTooLarge;
-            try writeOutputRecord(writer, text, output.id, output, output, .{ .updated = true, .elsewhere = true }, file_open);
+            try writeOutputRecord(writer, text, output.id, output, .{ .kind = output.kind, .digest = task_policy.latestOutputContent(task, output, run.id) }, .{ .updated = true, .elsewhere = true }, file_open);
             first_observation = false;
         }
     }
@@ -1442,8 +1444,9 @@ fn writeRunOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const ta
 }
 
 /// Every visible Run's outputs, loaded page or not, once per path: under the
-/// first visible showing of the path, in Run order, with the kind and content
-/// of its latest, which "check file" compares against too.
+/// first visible showing of the path, in Run order, with the kind of its latest
+/// showing and the content the last Run to touch it left. A Run whose own
+/// content differs from that one holds an earlier version of the file.
 fn writeConversationOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const task_state.Task, file_open: ?FileOpen) Error!void {
     var started = false;
     for (task.durable.runs) |*entry| if (entry.*) |*run| {
@@ -1452,11 +1455,16 @@ fn writeConversationOutputs(writer: *std.Io.Writer, text: TextProjection, task: 
             if (task_policy.conversationOutput(task, output) != output) continue;
             writer.writeAll(if (started) "," else ",\"conversationOutputs\":[") catch return error.SnapshotTooLarge;
             started = true;
-            try writeOutputRecord(writer, text, output.id, output, task_policy.latestOutput(task, output), .{ .run_id = run.id }, file_open);
+            try writeOutputRecord(writer, text, output.id, output, .{
+                .kind = task_policy.latestOutput(task, output).kind,
+                .digest = task_policy.latestOutputContent(task, output, null),
+            }, .{ .run_id = run.id }, file_open);
         }
     };
     if (started) writer.writeByte(']') catch return error.SnapshotTooLarge;
 }
+
+const OutputContent = struct { kind: ?task_state.OutputKind, digest: ?task_state.OutputRecord.Digest };
 
 const OutputPlacement = struct {
     /// Present in the conversation's list, where outputs of every Run meet.
@@ -1468,10 +1476,9 @@ const OutputPlacement = struct {
 
 /// One output, whatever made it: its kind and place say how it shows. The
 /// Renderer never learns how a file became an output. `output` gives the path
-/// and the place in its Run's reply; `shown`, a showing of the same path, what
-/// the file held then. `contentVersion` is the first 8 bytes of that content's
+/// and the place in its Run's reply; `content` what the file held then. `contentVersion` is the first 8 bytes of that content's
 /// SHA-256: it tells one content from another, and proves nothing about a file.
-fn writeOutputRecord(writer: *std.Io.Writer, text: TextProjection, id: [16]u8, output: *const task_state.OutputRecord, shown: *const task_state.OutputRecord, placement: OutputPlacement, file_open: ?FileOpen) Error!void {
+fn writeOutputRecord(writer: *std.Io.Writer, text: TextProjection, id: [16]u8, output: *const task_state.OutputRecord, content: OutputContent, placement: OutputPlacement, file_open: ?FileOpen) Error!void {
     const hidden = output.redacted or output.locator.len == 0 or text.containsSensitive(output.locator);
     writer.print("{{\"id\":\"{s}\"", .{std.fmt.bytesToHex(id, .lower)}) catch return error.SnapshotTooLarge;
     if (placement.run_id) |run_id| writer.print(",\"runId\":\"{d}\"", .{run_id}) catch return error.SnapshotTooLarge;
@@ -1480,7 +1487,7 @@ fn writeOutputRecord(writer: *std.Io.Writer, text: TextProjection, id: [16]u8, o
         writer.print(",\"open\":\"{s}\"", .{@tagName(kind)}) catch return error.SnapshotTooLarge;
     writer.writeAll(",\"displayPath\":") catch return error.SnapshotTooLarge;
     try text.writeJson(writer, if (hidden) "" else output.locator);
-    if (shown.kind) |kind|
+    if (content.kind) |kind|
         writer.print(",\"kind\":\"{s}\"", .{@tagName(kind)}) catch return error.SnapshotTooLarge
     else
         writer.writeAll(",\"kind\":null") catch return error.SnapshotTooLarge;
@@ -1489,12 +1496,12 @@ fn writeOutputRecord(writer: *std.Io.Writer, text: TextProjection, id: [16]u8, o
         const anchor = output.anchor.?;
         writer.print("{{\"afterOutputCount\":{d},\"presentationOrder\":\"{d}\"}}", .{ anchor.after_output_count, anchor.presentation_order }) catch return error.SnapshotTooLarge;
     } else writer.writeAll("null") catch return error.SnapshotTooLarge;
-    if (shown.digest) |digest|
+    if (content.digest) |digest|
         writer.print(",\"sizeBytes\":\"{d}\"", .{digest.size_bytes}) catch return error.SnapshotTooLarge
     else
         writer.writeAll(",\"sizeBytes\":null") catch return error.SnapshotTooLarge;
-    if (shown.digest != null and !hidden)
-        writer.print(",\"contentVersion\":\"{s}\"", .{std.fmt.bytesToHex(shown.digest.?.sha256[0..8], .lower)}) catch return error.SnapshotTooLarge
+    if (content.digest != null and !hidden)
+        writer.print(",\"contentVersion\":\"{s}\"", .{std.fmt.bytesToHex(content.digest.?.sha256[0..8], .lower)}) catch return error.SnapshotTooLarge
     else
         writer.writeAll(",\"contentVersion\":null") catch return error.SnapshotTooLarge;
     writer.print(",\"redacted\":{}}}", .{hidden}) catch return error.SnapshotTooLarge;
@@ -3255,6 +3262,34 @@ test "an output's content version follows its bytes, not their number" {
     writer = std.Io.Writer.fixed(&storage);
     try writeConversationOutputs(&writer, text.projection(), &task, null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"contentVersion\":\"0101010101010101\"") != null);
+}
+
+test "a reply gives each path what its Run left there, so the latest is never taken for an earlier version" {
+    const text: ExcerptTestText = .{ .secret = "sk-known-secret" };
+    // Up to 0.3.9 a Run kept a record for each time it showed a path.
+    var first = [_]task_state.OutputRecord{
+        .{ .id = @splat(1), .locator = @constCast("chart"), .kind = .file, .anchor = .{ .after_output_count = 1, .presentation_order = 7 }, .digest = .{ .size_bytes = 1, .sha256 = @splat(1) } },
+        .{ .id = @splat(2), .locator = @constCast("chart"), .kind = .image, .anchor = .{ .after_output_count = 2, .presentation_order = 9 }, .digest = .{ .size_bytes = 2, .sha256 = @splat(2) } },
+    };
+    var runs = [_]?task_state.RunRecord{ testOutputRun(1, &first), testOutputRun(2, &.{}) };
+    var task: task_state.Task = undefined;
+    task.durable.runs = &runs;
+    task.deletion = .idle;
+    var storage: [2048]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    try writeRunOutputs(&writer, text.projection(), &task, &runs[0].?, null);
+    const shown_last = "\"kind\":\"image\",\"anchor\":{\"afterOutputCount\":1,\"presentationOrder\":\"7\"},\"sizeBytes\":\"2\",\"contentVersion\":\"0202020202020202\"";
+    try std.testing.expectEqualStrings("[{\"id\":\"" ++ "01" ** 16 ++ "\",\"displayPath\":\"chart\"," ++ shown_last ++ ",\"redacted\":false}]", writer.buffered());
+    writer = std.Io.Writer.fixed(&storage);
+    try writeConversationOutputs(&writer, text.projection(), &task, null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), shown_last) != null);
+
+    // Before contents were recorded, a Run said only that it changed a file.
+    // Nothing later is known of it, so its card is of the latest too.
+    runs[1].?.updated_outputs = &.{.{ .id = std.fmt.bytesToHex(@as([16]u8, @splat(1)), .lower), .content = null }};
+    writer = std.Io.Writer.fixed(&storage);
+    try writeRunOutputs(&writer, text.projection(), &task, &runs[1].?, null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"contentVersion\":\"0202020202020202\"") != null);
 }
 
 fn testOutputRun(id: u64, outputs: []task_state.OutputRecord) ?task_state.RunRecord {

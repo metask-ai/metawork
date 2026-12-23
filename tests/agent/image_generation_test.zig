@@ -4021,17 +4021,24 @@ test "PresentFiles canonical Core approval gates file reads and refuses Session 
     }
 }
 
+const output_store = image_product.task_api.output_store;
+
 const ProductDeliveryEffect = struct {
     reader: DeliveryReader,
     released: usize = 0,
     fn prepare(context: *anyopaque, authority: image_product.fixture_api.product_workspace.TaskAuthority) ?image_product.task_api.OwnedFileDelivery {
         const self: *@This() = @ptrCast(@alignCast(context));
         if (!std.mem.eql(u8, self.reader.root, authority.canonical_root)) return null;
-        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release };
+        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .copy_fn = copy };
     }
     fn inspect(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) agent.FileDeliveryInspection {
         const self: *@This() = @ptrCast(@alignCast(context));
         return DeliveryReader.inspect(&self.reader, path, cancelled);
+    }
+    fn copy(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool), file: std.Io.File) anyerror!output_store.Content {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        const value = try @import("app_output_file").copyInto(std.testing.io, .{ .workspace_root = self.reader.root, .relative_path = path, .main_thread_id = self.reader.main_thread_id }, cancelled, file);
+        return .{ .size_bytes = value.size_bytes, .sha256 = value.sha256 };
     }
     fn release(context: *anyopaque) void {
         const self: *@This() = @ptrCast(@alignCast(context));
@@ -4480,6 +4487,13 @@ fn canonicalProductDelivery(content: []const u8, checked: ?CheckedXlsxReport, st
     configuration.task_persistence = typed_history.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoints };
     configuration.directories.canonical_user_home = h.root;
+    var engine: @import("metawork_fs_engine").Engine = undefined;
+    engine.init(std.testing.io);
+    defer engine.deinit();
+    try h.tmp.dir.createDirPath(std.testing.io, "outputs");
+    var outputs: output_store.Store = .init(std.testing.io, engine.files(0), "outputs", try h.tmp.dir.openDir(std.testing.io, "outputs", .{ .iterate = true }));
+    defer outputs.deinit();
+    configuration.output_store = &outputs;
     const limits: image_product.control_api.Limits = .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 1, .max_runs_per_task = 4 };
     var control = try image_product.control_api.Runtime.init(std.testing.allocator, std.testing.io, h.runtime.runtimePort(), limits, configuration);
     var control_live = true;
@@ -4529,6 +4543,7 @@ fn canonicalProductDelivery(content: []const u8, checked: ?CheckedXlsxReport, st
     try std.testing.expect(run.file_delivery == null);
     try std.testing.expectEqual(@as(usize, 1), delivery.released);
     try std.testing.expect(task.durable.checkpoint != null);
+    try std.testing.expectEqual(.kept, outputs.find(task_id, run.outputs.items[0].digest.?));
     control.setFileDeliveryPreparation(null);
     control.stopCustomProviders();
     control.shutdownExecutor();
@@ -4548,6 +4563,8 @@ fn canonicalProductDelivery(content: []const u8, checked: ?CheckedXlsxReport, st
     try std.testing.expectEqualStrings(locator, recovered.outputs.items[0].locator);
     try std.testing.expectEqualSlices(u8, &receipt_id, &recovered.outputs.items[0].id);
     try std.testing.expectEqualSlices(u8, &digest, &recovered.outputs.items[0].digest.?.sha256);
+    // Restored history names it, so the start-up cleanup left it.
+    try std.testing.expectEqual(.kept, outputs.find(task_id, recovered.outputs.items[0].digest.?));
     try std.testing.expectEqual(@as(usize, 0), h.runtime.delivery_results_outstanding.load(.acquire));
 }
 

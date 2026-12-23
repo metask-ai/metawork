@@ -999,6 +999,7 @@ pub const Configuration = struct {
     task_persistence: TaskPersistence = .{},
     checkpoint_store: CheckpointStoreConfiguration = .{},
     file_change_store: FileChangeStoreConfiguration = .{},
+    output_store: ?*product_task.output_store.Store = null,
     attachment_store: ?*product_attachment.FileStore = null,
     /// The platform image decoder. Attachment staging and File Preview's
     /// derived previews both decode with it, on their own workers.
@@ -1690,6 +1691,7 @@ pub const FilePreviewMedia = struct {
     original: ?@import("metawork_image_pixels").Size = null,
 };
 pub const FileDescription = file_preview.Description;
+pub const FileVersion = control_files.FileVersion;
 
 comptime {
     // A generated video and a delivered one are played by the same element
@@ -1999,6 +2001,7 @@ pub const Runtime = struct {
         touched_at: std.Io.Timestamp,
     } = @splat(null),
     file_change_store: ?*file_change_store.FileStore,
+    output_store: ?*product_task.output_store.Store,
     file_change_executor: ?*executor_impl.Executor,
     file_change_lane: ?*file_change_io.Lane,
     shutting_down: bool = false,
@@ -2323,6 +2326,8 @@ pub const Runtime = struct {
             .preview_executor = preview_executor,
             .preview_lane = preview_lane,
             .file_change_store = configuration.file_change_store.file_store,
+            .output_store = configuration.output_store,
+            .file_actions = .{ .outputs = configuration.output_store },
             .file_change_executor = file_change_executor_value,
             .file_change_lane = file_change_lane_value,
             .account_projection = account_projection_state,
@@ -2368,6 +2373,7 @@ pub const Runtime = struct {
         control.reserveTaskNumbersNoFail(history_next_task_id);
         control.reconcileCheckpointStoreNoFail();
         control.cleanupFileChangeStoreNoFail();
+        if (control.history_writer.health == .ready) if (control.output_store) |store| control.task_runtime.cleanupOutputStoreNoFail(store);
         control.cleanupAttachmentStoreNoFail();
         // Skill records name Workspace ids; the allocator must never hand out
         // an id they still claim, whatever history survived.
@@ -2444,6 +2450,7 @@ pub const Runtime = struct {
     pub const drainAttachmentStagingCompletions = control_files.drainAttachmentStagingCompletions;
     pub const beginFilePreview = control_files.beginFilePreview;
     pub const beginFileDescription = control_files.beginFileDescription;
+    pub const fileVersion = control_files.fileVersion;
     pub const beginFileThumbnail = control_files.beginFileThumbnail;
     pub const beginDirectory = control_files.beginDirectory;
     const queueFilePreview = control_files.queueFilePreview;
@@ -5307,6 +5314,8 @@ pub const Runtime = struct {
         self.scheduled_task_requests.close(self.io);
         self.memory_requests.close(self.io);
         self.inbox.stop();
+        // The exit waits for the worker that copies, maybe a large file.
+        if (self.output_store) |store| store.stop();
         self.file_actions.stopAdmission();
         self.cancelSnapshot();
         self.shutting_down = true;
@@ -7880,6 +7889,7 @@ pub const Runtime = struct {
         };
         reservation.claim(if (self.checkpoint_store) |store| store.highestTaskNumber() catch null else null);
         reservation.claim(if (self.file_change_store) |store| store.highestTaskNumber() catch null else null);
+        reservation.claim(if (self.output_store) |store| store.highestTaskNumber() catch null else null);
         reservation.claim(self.attachments.highestTaskNumber());
         // Occurrence records name Tasks but hold no directory, so records
         // that cannot be read hide none: the reservation stays complete.
@@ -8117,6 +8127,7 @@ pub const Runtime = struct {
     pub fn deleteRemovedTaskStorage(self: *Runtime, task_id: u64) void {
         if (self.checkpoint_store) |store| store.deleteTask(task_id);
         if (self.file_change_store) |store| store.deleteTask(task_id);
+        if (self.output_store) |store| store.deleteTask(task_id);
         self.attachments.deleteTaskFiles(task_id);
     }
 
@@ -8315,6 +8326,7 @@ pub const Runtime = struct {
                     .store_health = &self.checkpoint_store_health,
                     .limits = checkpoint_export_limits,
                 },
+                .outputs = self.output_store,
             },
             .limits = .{
                 .max_user_message_bytes = self.limits.max_user_message_bytes,
@@ -8352,6 +8364,7 @@ pub const Runtime = struct {
             .retire_outside_task_fn = retireTaskRuntimeCredentialOutside,
             .release_projection_bytes_fn = releaseTaskRuntimeProjectionBytes,
             .discard_retry_attachment_fn = discardRetryAttachment,
+            .outputs = self.output_store,
             .redaction = self.taskRedactionEffects(),
         };
     }
@@ -13078,6 +13091,9 @@ test "Task state round trip restores product history without fabricating a Sessi
         );
         defer running_tool.deinit();
         try source.applyEvent(&running_tool);
+        // A tool is in the history from its start: what was in progress is
+        // what matters most should the application go now.
+        try std.testing.expectEqual(@as(usize, 2), persistence.commits);
         var tool_result = try testEnvelope(
             3,
             7,
@@ -13086,7 +13102,7 @@ test "Task state round trip restores product history without fabricating a Sessi
         defer tool_result.deinit();
         try applyMcpPermission(source, "tool-1", .mcp, "qa__stamp");
         try source.applyEvent(&tool_result);
-        try std.testing.expectEqual(@as(usize, 2), persistence.commits);
+        try std.testing.expectEqual(@as(usize, 3), persistence.commits);
         var file_changes = try testEnvelope(
             3,
             7,
@@ -13094,12 +13110,12 @@ test "Task state round trip restores product history without fabricating a Sessi
         );
         defer file_changes.deinit();
         try source.applyEvent(&file_changes);
-        try std.testing.expectEqual(@as(usize, 3), persistence.commits);
+        try std.testing.expectEqual(@as(usize, 4), persistence.commits);
         const persisted_run = &source.testTaskSlots()[0].?.durable.runs[0].?;
         persisted_run.assistant_output_kind = .final;
         persisted_run.assistant_output_start = 0;
         try source.history_writer.commit(null, .projection, null);
-        try std.testing.expectEqual(@as(usize, 4), persistence.commits);
+        try std.testing.expectEqual(@as(usize, 5), persistence.commits);
         try std.testing.expect(persistence.len != 0);
         var verified = try task_persistence.decode(
             std.testing.allocator,
@@ -13382,6 +13398,9 @@ test "Task state round trip restores product history without fabricating a Sessi
         try std.testing.expect(restored_tool.state != .running);
         try std.testing.expect(!std.mem.eql(u8, restored_tool.id, "tool-running"));
     }
+    try std.testing.expectEqual(@as(usize, 1), run.unfinished_tools.len);
+    try std.testing.expectEqualStrings("Bash", run.unfinished_tools[0].name);
+    try std.testing.expectEqualStrings("{}", run.unfinished_tools[0].input);
 
     const snapshot_storage = try std.testing.allocator.alloc(u8, 96 * 1024);
     defer std.testing.allocator.free(snapshot_storage);
@@ -17291,6 +17310,18 @@ test "released Task credential is permanently scrubbed from every product projec
         .locator = try control.copyBounded("src/SECRET-KEY.zig", control.limits.max_tool_field_bytes),
     };
     run.tools[0].?.file_refs = file_refs;
+    // One a restart found still running, kept apart for a recovery note.
+    run.unfinished_tools = try control.allocator.alloc(task_test_state.ToolView, 1);
+    run.unfinished_tools[0] = .{
+        .route_digest = toolRouteDigest("unfinished"),
+        .id = try control.copyBounded("tool-3", control.limits.max_tool_field_bytes),
+        .order = 3,
+        .name = try control.copyBounded("Bash", control.limits.max_tool_field_bytes),
+        .input = try control.copyBounded("curl SECRET-KEY", control.limits.max_tool_field_bytes),
+        .progress = try control.copyBounded("", control.limits.max_tool_field_bytes),
+        .content = try control.copyBounded("", control.limits.max_tool_field_bytes),
+        .state = .running,
+    };
     run.file_changes[0] = .{
         .route_digest = [_]u8{0x7a} ** task_test_state.file_change_route_digest_bytes,
         .id = try control.copyBounded("change SECRET-KEY", control.limits.max_tool_field_bytes),
@@ -17386,6 +17417,8 @@ test "released Task credential is permanently scrubbed from every product projec
     const scrubbed_ref = run.tools[0].?.file_refs.?[0].?;
     try std.testing.expect(std.mem.indexOf(u8, scrubbed_ref.locator, "SECRET-KEY") == null);
     try std.testing.expect(run.tools[0].?.redacted);
+    try std.testing.expectEqualStrings("curl **********", run.unfinished_tools[0].input);
+    try std.testing.expect(run.unfinished_tools[0].redacted);
     try std.testing.expect(std.mem.indexOf(u8, run.file_changes[0].?.display_path, "SECRET-KEY") == null);
     try std.testing.expect(run.file_changes[0].?.redacted);
     try std.testing.expect(terminalPayload(run).?.diagnostic_redacted);
@@ -19462,17 +19495,20 @@ test "terminal disposition folds exactly once without reopening a closing Task" 
     );
 }
 
+// Publish the simulated worker's result without taking the join away
+// from the lifecycle code under test.
+fn completeCloseForTest(
+    binding: *task_test_agent_session.Binding,
+    completion: *std.atomic.Value(CloseCompletion),
+    result: CloseCompletion,
+    done: *std.Io.Event,
+) void {
+    if (result == .closed) binding.markReleasedForTest();
+    completion.store(result, .release);
+    done.set(std.testing.io);
+}
+
 test "poisoned Session close preserves ownership until successful release" {
-    const Harness = struct {
-        fn complete(
-            binding: *task_test_agent_session.Binding,
-            completion: *std.atomic.Value(CloseCompletion),
-            result: CloseCompletion,
-        ) void {
-            if (result == .closed) binding.markReleasedForTest();
-            completion.store(result, .release);
-        }
-    };
     const cases = [_]struct {
         completion: CloseCompletion,
         expected_health: ?task_test_attachment.AttachedHealth,
@@ -19504,15 +19540,14 @@ test "poisoned Session close preserves ownership until successful release" {
         task.runtime.close_requested = false;
         try std.testing.expect(task.runtime.beginClosing());
         task.runtime.close_completion.store(.running, .release);
-        task.runtime.close_thread = try std.Thread.spawn(.{}, Harness.complete, .{
+        var done: std.Io.Event = .unset;
+        task.runtime.close_thread = try std.Thread.spawn(.{}, completeCloseForTest, .{
             task.runtime.closingWorkerBinding().?,
             &task.runtime.close_completion,
             case.completion,
+            &done,
         });
-        for (0..10_000) |_| {
-            if (task.runtime.close_completion.load(.acquire) == case.completion) break;
-            std.Thread.yield() catch {};
-        }
+        done.waitUncancelable(std.testing.io);
         try std.testing.expectEqual(
             case.completion,
             task.runtime.close_completion.load(.acquire),
@@ -20028,7 +20063,7 @@ test "the longest entry of a Run's output fits its snapshot allowance beside its
     output.kind = .image;
     output.anchor = .{ .after_output_count = std.math.maxInt(u32), .presentation_order = std.math.maxInt(u64) };
     output.digest = .{ .size_bytes = std.math.maxInt(u64), .sha256 = @splat(0xff) };
-    run.updated_output_ids = try control.allocator.dupe([32]u8, &.{std.fmt.bytesToHex(output.id, .lower)});
+    run.updated_outputs = try control.allocator.dupe(product_task.testing.state_module.UpdatedOutput, &.{.{ .id = std.fmt.bytesToHex(output.id, .lower), .content = null }});
 
     const storage = try std.testing.allocator.alloc(u8, 256 * 1024);
     defer std.testing.allocator.free(storage);
@@ -24383,16 +24418,6 @@ test "event drain barrier atomically publishes terminal product state" {
 }
 
 test "close and delete wait for terminal event drain" {
-    const Harness = struct {
-        fn complete(
-            binding: *task_test_agent_session.Binding,
-            completion: *std.atomic.Value(CloseCompletion),
-        ) void {
-            binding.markReleasedForTest();
-            completion.store(.closed, .release);
-        }
-    };
-
     var control = try testRuntime();
     defer control.deinit();
     const task = control.testTaskSlots()[0].?;
@@ -24401,9 +24426,12 @@ test "close and delete wait for terminal event drain" {
     try std.testing.expect(task.runtime.beginClosing());
     task.durable.archived = true;
     task.runtime.close_completion.store(.running, .release);
-    task.runtime.close_thread = try std.Thread.spawn(.{}, Harness.complete, .{
+    var done: std.Io.Event = .unset;
+    task.runtime.close_thread = try std.Thread.spawn(.{}, completeCloseForTest, .{
         task.runtime.closingWorkerBinding().?,
         &task.runtime.close_completion,
+        .closed,
+        &done,
     });
     try std.testing.expect(commitTerminal(
         run,
@@ -24415,10 +24443,7 @@ test "close and delete wait for terminal event drain" {
         false,
     ));
 
-    for (0..10_000) |_| {
-        if (task.runtime.close_completion.load(.acquire) == .closed) break;
-        std.Thread.yield() catch {};
-    }
+    done.waitUncancelable(std.testing.io);
     try std.testing.expectEqual(
         CloseCompletion.closed,
         task.runtime.close_completion.load(.acquire),
@@ -27559,9 +27584,10 @@ test "Output check deadline and shutdown cancel then join before releasing froze
 }
 
 test "File actions accept each identity exactly as declared" {
-    const targets = [_]FileTarget{ testReference(7, "file-3-1-1-1"), testOutput(@splat(3)), .{ .workspace = testWorkspacePath(3, 1, "image.jpg") } };
+    // An earlier version is only looked at: no action reaches its kept copy.
+    const targets = [_]FileTarget{ testReference(7, "file-3-1-1-1"), testOutput(@splat(3)), .{ .workspace = testWorkspacePath(3, 1, "image.jpg") }, .{ .output_version = testOutput(@splat(3)).output } };
     for (targets) |target| for (std.enums.values(FileAction)) |action| {
-        try std.testing.expectEqual(action != .check or target == .output, action.accepts(target));
+        try std.testing.expectEqual(target != .output_version and (action != .check or target == .output), action.accepts(target));
     };
     var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
     var control = try testRuntime();

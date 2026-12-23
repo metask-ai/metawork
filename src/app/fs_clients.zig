@@ -13,7 +13,8 @@ pub const Client = enum(fs_engine.Client) {
     // 4 set MCP's damaged files aside; that is config_recovery's now.
     memory = 5,
     web_sites = 6,
-    config_recovery = 7,
+    outputs = 7,
+    config_recovery = 8,
 };
 
 comptime {

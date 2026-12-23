@@ -28,6 +28,7 @@ const product_attachment = @import("metawork_product_attachment");
 const product_task = @import("metawork_product_task");
 const task_runtime = product_task;
 const file_change_store = product_task.file_change_store;
+const output_store = product_task.output_store;
 const control_ports = @import("metawork_product_control_ports");
 const AttachmentStagingSink = runtime_module.AttachmentStagingSink;
 const DirectoryEntry = runtime_module.DirectoryEntry;
@@ -62,11 +63,41 @@ pub fn resolveFileTarget(self: *const Runtime, target: FileTarget, scratch: *[fi
     try requireFileAuthority(self);
     const location = switch (target) {
         .reference => |value| try referenceLocation(self, value, scratch),
-        .output => |value| try outputLocation(self, value),
+        .output, .output_version => |value| try outputLocation(self, value),
         .workspace => |value| try workspaceLocation(self, value, false),
     };
     try requireFileLocation(self, location);
-    return location;
+    return if (target == .output_version) outputVersionLocation(self, target.output_version, location, scratch) else location;
+}
+
+/// Who may see the file now may see what it held: its location has just been
+/// authorized, and the copy stands in for it.
+fn outputVersionLocation(self: *const Runtime, target: FileTarget.Output, file: file_target.Location, scratch: *[file_target.max_path_bytes]u8) file_target.Error!file_target.Location {
+    const store = self.output_store orelse return error.UnknownFile;
+    const version = self.task_runtime.outputVersion(target.task_id, target.run_id, target.id) orelse return error.UnknownFile;
+    if (store.find(target.task_id, version.content) != .kept) return error.UnknownFile;
+    return .{
+        .workspace_id = file.workspace_id,
+        .workspace_epoch = file.workspace_epoch,
+        .root = store.directory,
+        .relative = output_store.relativePath(scratch[0..output_store.max_relative_path_bytes], target.task_id, version.content.?),
+    };
+}
+
+pub const FileVersion = struct {
+    number: u32,
+    /// Why there is no copy to show, when there is none.
+    copy: output_store.Found,
+};
+
+/// Which version a target names; null for a target that names a file as it is.
+pub fn fileVersion(self: *const Runtime, target: FileTarget) ?FileVersion {
+    const value = switch (target) {
+        .output_version => |value| value,
+        .reference, .output, .workspace => return null,
+    };
+    const version = self.task_runtime.outputVersion(value.task_id, value.run_id, value.id) orelse return null;
+    return .{ .number = version.number, .copy = if (self.output_store) |store| store.find(value.task_id, version.content) else .not_kept };
 }
 
 /// The directory listing's half of the same rule. The root itself is a
@@ -154,7 +185,7 @@ const FileOperationIds = struct {
 fn targetIds(completion_id: u64, target: FileTarget) FileOperationIds {
     return switch (target) {
         .reference => |value| .{ .completion_id = completion_id, .task_id = value.task_id, .run_id = value.run_id },
-        .output => |value| .{ .completion_id = completion_id, .task_id = value.task_id, .run_id = value.run_id },
+        .output, .output_version => |value| .{ .completion_id = completion_id, .task_id = value.task_id, .run_id = value.run_id },
         .workspace => |value| .{ .completion_id = completion_id, .task_id = value.task_id, .workspace_id = value.workspace_id },
     };
 }
@@ -756,6 +787,8 @@ pub fn beginAttachmentReference(self: *Runtime, completion: u64, id: u64, target
     input.* = .{ .control = self, .task_id = undefined, .source = undefined };
     switch (target) {
         .file => |file| {
+            // The model is pointed at the file itself, never at a kept copy.
+            if (file == .output_version) return error.RestrictedFile;
             const location = try resolveFileTarget(self, file, &scratch);
             input.task_id = switch (file) {
                 inline else => |v| v.task_id,

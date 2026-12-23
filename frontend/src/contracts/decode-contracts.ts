@@ -1,5 +1,6 @@
 import type {
   ConversationOutputView,
+  FileVersion,
   ProjectPinResult,
   SearchCursor,
   TaskPinnedResult,
@@ -12,6 +13,7 @@ import {
   fileActionStates,
   fileOpenKinds,
   outputKinds,
+  versionGaps,
   maxPreviewVideoBytes,
   maxPreviewImageBytes,
   maxDerivedSourceSide,
@@ -2175,7 +2177,15 @@ export function decodeWorkspaceDirectory(
 export function decodeFileDescription(
   value: unknown,
 ): FileDescriptionResult | { state: "busy"; file: null } {
-  const item = object(value, "$", ["state", "file"]);
+  const versioned = Object.hasOwn(record(value, "$"), "version");
+  const item = object(
+    value,
+    "$",
+    versioned ? ["state", "file", "version"] : ["state", "file"],
+  );
+  const version = versioned
+    ? { version: decodeFileVersion(item.version) }
+    : undefined;
   const state = enumValue(item.state, "$.state", [
     "ready",
     "busy",
@@ -2186,7 +2196,7 @@ export function decodeFileDescription(
   ] as const);
   if (state !== "ready") {
     if (item.file !== null) fail("$.file", "only a ready answer has a file");
-    return { state, file: null };
+    return { state, file: null, ...version };
   }
   const kind = enumValue(record(item.file, "$.file").kind, "$.file.kind", [
     "image",
@@ -2202,6 +2212,7 @@ export function decodeFileDescription(
   const sizeBytes = u64WireInteger(file.sizeBytes, "$.file.sizeBytes");
   if (kind === "image")
     return {
+      ...version,
       state,
       file: {
         kind,
@@ -2210,14 +2221,27 @@ export function decodeFileDescription(
         height: sourceSide(file.height, "$.file.height"),
       },
     };
-  if (kind === "video") return { state, file: { kind, sizeBytes } };
+  if (kind === "video") return { ...version, state, file: { kind, sizeBytes } };
   return {
+    ...version,
     state,
     file: {
       kind,
       sizeBytes,
       previewable: booleanValue(file.previewable, "$.file.previewable"),
     },
+  };
+}
+function decodeFileVersion(value: unknown): FileVersion {
+  const item = object(value, "$.version", ["number", "unavailable"]);
+  if (!Number.isSafeInteger(item.number) || Number(item.number) < 1)
+    fail("$.version.number", "expected a version number");
+  return {
+    number: Number(item.number),
+    unavailable:
+      item.unavailable === null
+        ? null
+        : enumValue(item.unavailable, "$.version.unavailable", versionGaps),
   };
 }
 /// One side of an image the Host derives from: past this it is a file.

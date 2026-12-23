@@ -50,6 +50,8 @@ export function TaskConversation({
   | "onPreviewFile"
   | "onReviewFileChanges"
   | "onPreviewWorkspaceFile"
+  | "onPreviewOutputVersion"
+  | "onPreviewLatestOutput"
   | "workspaceRoot"
   | "workspaceIdentity"
   | "onRespond"
@@ -109,6 +111,8 @@ export function TaskConversation({
         workspaceRoot={given.workspaceRoot}
         workspaceIdentity={given.workspaceIdentity}
         onPreviewWorkspaceFile={given.onPreviewWorkspaceFile}
+        onPreviewOutputVersion={given.onPreviewOutputVersion}
+        onPreviewLatestOutput={given.onPreviewLatestOutput}
         loadFilePreview={run.loadFilePreview}
         loadFileThumbnail={run.loadFileThumbnail}
         describeFile={run.describeFile}

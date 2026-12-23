@@ -12,6 +12,8 @@ pub const max_path_bytes: usize = 4096;
 pub const Target = union(enum) {
     reference: Reference,
     output: Output,
+    /// What the output held when that Run ended, from the copy kept of it.
+    output_version: Output,
     workspace: Workspace,
 
     pub const Reference = struct { task_id: u64, run_id: u64, id: []const u8 };
@@ -40,7 +42,7 @@ pub const Target = union(enum) {
                 copy.id = try allocator.dupe(u8, value.id);
                 return .{ .reference = copy };
             },
-            .output => return self,
+            .output, .output_version => return self,
             .workspace => |value| return .{ .workspace = try value.clone(allocator) },
         }
     }
@@ -48,7 +50,7 @@ pub const Target = union(enum) {
     pub fn free(self: Target, allocator: std.mem.Allocator) void {
         switch (self) {
             .reference => |value| freeText(allocator, value.id),
-            .output => {},
+            .output, .output_version => {},
             .workspace => |value| value.free(allocator),
         }
     }
@@ -111,6 +113,7 @@ test "a file target and its location are copied whole and released on every fail
             for ([_]Target{
                 .{ .reference = .{ .task_id = 3, .run_id = 7, .id = "file-3-1-1-1" } },
                 .{ .output = .{ .task_id = 3, .run_id = 7, .id = @splat(3) } },
+                .{ .output_version = .{ .task_id = 3, .run_id = 7, .id = @splat(3) } },
                 .{ .workspace = .{ .task_id = 3, .workspace_id = 2, .workspace_epoch = 1, .path = "docs/中文.md" } },
             }) |target| {
                 const copy = try target.clone(allocator);

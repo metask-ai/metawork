@@ -822,7 +822,8 @@ fn writeRun(batch: *Batch, v: wire.RunWire, task_id: u64, position: usize) !void
         .outcome = ot(v.outcome),
         .cause = ot(v.cause),
         .outputs_json = try batch.json(v.outputs),
-        .updated_output_ids_json = try batch.json(v.updated_output_ids),
+        .updated_output_ids_json = try batch.json(try updatedOutputIds(batch.allocator, v.updated_outputs)),
+        .updated_output_contents_json = try batch.ojson(try updatedOutputContents(batch.allocator, v.updated_outputs)),
         .input_json = try batch.json(v.input),
         .submission_json = try batch.ojson(v.submission),
         .commentary_ends_json = try batch.json(v.commentary_ends),
@@ -839,6 +840,28 @@ fn writeRun(batch: *Batch, v: wire.RunWire, task_id: u64, position: usize) !void
         .cache_read_input_tokens = try batch.u(v.usage.cache_read_input_tokens),
         .cache_creation_input_tokens = try batch.u(v.usage.cache_creation_input_tokens),
     });
+}
+
+fn updatedOutputIds(allocator: std.mem.Allocator, outputs: []const wire.UpdatedOutput) ![]const [32]u8 {
+    const ids = try allocator.alloc([32]u8, outputs.len);
+    for (ids, outputs) |*id, output| id.* = output.id;
+    return ids;
+}
+
+/// Null when nothing was updated or the contents were not recorded: a Run
+/// recorded before they were is written back as it was read.
+fn updatedOutputContents(allocator: std.mem.Allocator, outputs: []const wire.UpdatedOutput) !?[]const wire.UpdatedOutput.Content {
+    if (outputs.len == 0 or outputs[0].content == null) return null;
+    const contents = try allocator.alloc(wire.UpdatedOutput.Content, outputs.len);
+    for (contents, outputs) |*content, output| content.* = output.content orelse return error.Invalid;
+    return contents;
+}
+
+fn joinUpdatedOutputs(allocator: std.mem.Allocator, ids: []const [32]u8, contents: ?[]const wire.UpdatedOutput.Content) ![]const wire.UpdatedOutput {
+    if (contents) |values| if (values.len != ids.len) return error.Invalid;
+    const outputs = try allocator.alloc(wire.UpdatedOutput, ids.len);
+    for (outputs, ids, 0..) |*output, id, index| output.* = .{ .id = id, .content = if (contents) |values| values[index] else null };
+    return outputs;
 }
 
 fn readRun(row: Record) !wire.RunWire {
@@ -888,7 +911,11 @@ fn readRun(row: Record) !wire.RunWire {
     v.thinking = &.{};
     v.file_changes = if (v.file_change_observation == null) null else &.{};
     v.outputs = try row.json([]wire.OutputWire, "outputs_json");
-    v.updated_output_ids = try row.json([]const [32]u8, "updated_output_ids_json");
+    v.updated_outputs = try joinUpdatedOutputs(
+        row.allocator,
+        try row.json([]const [32]u8, "updated_output_ids_json"),
+        try row.ojson([]const wire.UpdatedOutput.Content, "updated_output_contents_json"),
+    );
     return v;
 }
 
