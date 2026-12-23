@@ -2795,7 +2795,8 @@ summary::-webkit-details-marker {
 
 .ai-conversation-content {
   position: relative;
-  width: min(100%, 840px);
+  box-sizing: content-box;
+  max-width: var(--content-measure);
   margin: 0 auto;
   padding: 32px 32px 52px;
 }
@@ -9269,7 +9270,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 /* A content column that fills the conversation keeps only its 32px inset. */
-@container conversation (max-width: 871px) {
+@container conversation (max-width: 855px) {
   .conversation-rail {
     left: 6px;
     width: 24px;
@@ -10245,7 +10246,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 .composer-draft-note {
-  width: min(100%, 760px);
+  width: min(100%, var(--content-measure));
   margin: 7px auto 0;
   color: var(--ui-content-muted);
   font-size: var(--text-micro);
@@ -11804,7 +11805,7 @@ button.reply-image-open {
 /* A reply’s images and videos: square tiles of one size that wrap, one
    alone too. A tile shrinks only when the reply is narrower than one. */
 .reply-media-grid {
-  --media-tile: 200px;
+  --media-tile: 180px;
   --media-gap: 10px;
   --media-radius: 12px;
   display: flex;
