@@ -1327,29 +1327,35 @@ pub fn latestOutput(task: *const task_state.Task, output: *const task_state.Outp
 
 /// What a Run left at an output's path: what it showed there, or what it
 /// changed the file into without showing it again.
-const LeftContent = struct { digest: ?task_state.OutputRecord.Digest, updated: bool };
+pub const LeftContent = struct { kind: ?task_state.OutputKind, digest: ?task_state.OutputRecord.Digest, updated: bool };
 
-fn leftContent(run: *const task_state.RunRecord, output: *const task_state.OutputRecord) ?LeftContent {
+/// History from before one record per path can hold a path twice: the Run left
+/// what it showed last.
+pub fn leftContent(run: *const task_state.RunRecord, output: *const task_state.OutputRecord) ?LeftContent {
     var index = run.outputs.items.len;
     while (index > 0) {
         index -= 1;
         const shown = &run.outputs.items[index];
         if (shown == output or (!shown.redacted and shown.locator.len != 0 and std.mem.eql(u8, shown.locator, output.locator)))
-            return .{ .digest = shown.digest, .updated = false };
+            return .{ .kind = shown.kind, .digest = shown.digest, .updated = false };
     }
     const hex = std.fmt.bytesToHex(output.id, .lower);
     for (run.updated_outputs) |*updated| if (std.mem.eql(u8, &updated.id, &hex))
-        return .{ .digest = updated.digest(), .updated = true };
+        return .{ .kind = output.kind, .digest = updated.digest(), .updated = true };
     return null;
 }
 
 /// What the last visible Run to touch a conversation's output left in it, as
 /// far as it was recorded: an update recorded without a content is passed over.
-pub fn latestOutputContent(task: *const task_state.Task, output: *const task_state.OutputRecord) ?task_state.OutputRecord.Digest {
+/// With `last_run`, no Run after that one counts.
+pub fn latestOutputContent(task: *const task_state.Task, output: *const task_state.OutputRecord, last_run: ?u64) ?task_state.OutputRecord.Digest {
+    var counts = last_run == null;
     var index = task.durable.runs.len;
     while (index > 0) {
         index -= 1;
         const run = &(task.durable.runs[index] orelse continue);
+        counts = counts or run.id == last_run.?;
+        if (!counts) continue;
         if (!runProjected(task, run)) continue;
         const left = leftContent(run, output) orelse continue;
         if (left.digest != null or !left.updated) return left.digest;
@@ -1390,7 +1396,7 @@ pub fn earlierOutputContents(allocator: std.mem.Allocator, task: *const task_sta
         if (!runProjected(task, run)) continue;
         for (run.outputs.items) |*output| {
             if (conversationOutput(task, output) != output) continue;
-            if (latestOutputContent(task, output)) |content| try seen.put(allocator, content.sha256, {});
+            if (latestOutputContent(task, output, null)) |content| try seen.put(allocator, content.sha256, {});
         }
     };
     const latest_count = seen.count();
@@ -3194,7 +3200,7 @@ test "a version is what a Run left in a delivered file, shown again or not, and 
     try std.testing.expect(outputVersion(&task, output, 5) == null);
     try std.testing.expect(outputVersion(&task, output, 7) == null);
     try std.testing.expectEqual(OutputVersion{ .number = 4, .content = content(6) }, outputVersion(&task, output, 6).?);
-    try std.testing.expectEqual(content(6), latestOutputContent(&task, output).?);
+    try std.testing.expectEqual(content(6), latestOutputContent(&task, output, null).?);
 
     // What may go: neither file's latest, by when a Run last left it.
     const earlier = try earlierOutputContents(std.testing.allocator, &task);
@@ -3202,7 +3208,7 @@ test "a version is what a Run left in a delivered file, shown again or not, and 
     try std.testing.expectEqualDeep(@as([]const [32]u8, &.{ @splat(1), @splat(3), @splat(5) }), earlier);
     runs[5].?.superseded_by_run_id = 7;
     // The update without a content is passed over for the one before it.
-    try std.testing.expectEqual(content(3), latestOutputContent(&task, output).?);
+    try std.testing.expectEqual(content(3), latestOutputContent(&task, output, null).?);
 }
 
 test "approval checkpoint survives a later Task model change but keeps revision and frontier exact" {
