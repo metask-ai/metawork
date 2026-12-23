@@ -2,7 +2,7 @@
 
 const log = @import("metawork_log_contract");
 const std = @import("std");
-const no_follow_file = @import("no_follow_file");
+const config_file = @import("config_file");
 const builtin = @import("builtin");
 const automatic_root = @import("product_workspace_automatic_root");
 
@@ -11,10 +11,6 @@ pub const file_name = "automatic-workspace-root.store";
 pub const max_root_bytes: usize = std.Io.Dir.max_path_bytes - automatic_root.key_hex_bytes - 1;
 // A legal POSIX path may require six JSON bytes for one source byte.
 pub const max_store_bytes: usize = max_root_bytes * 6 + 256;
-
-const recovery_prefix = ".automatic-workspace-root.recovery.";
-const recovery_id_hex_bytes = 16;
-const max_recovery_artifacts = 1024;
 
 pub const Mode = enum {
     system_default,
@@ -39,18 +35,15 @@ pub const Error = std.mem.Allocator.Error || error{
 };
 
 pub const PersistenceError = FileStoreError;
-const LoadError = std.mem.Allocator.Error || error{ReadFailed} ||
-    std.Io.Dir.OpenError || std.Io.Dir.Iterator.Error ||
-    std.Io.File.OpenError || std.Io.File.LengthError || std.Io.File.ReadPositionalError;
-
 pub const Persistence = struct {
     log_sink: ?log.Sink = null,
     context: *anyopaque,
-    load_fn: *const fn (*anyopaque, std.mem.Allocator) LoadError!?[]u8,
+    load_fn: *const fn (*anyopaque, std.mem.Allocator) anyerror!?[]u8,
     commit_fn: *const fn (*anyopaque, []const u8) PersistenceError!void,
-    recover_fn: *const fn (*anyopaque, []const u8) PersistenceError!void,
+    /// Sets a file aside whose bytes could not be decoded.
+    set_aside_fn: *const fn (*anyopaque, anyerror) anyerror!void,
 
-    fn loadAlloc(self: Persistence, allocator: std.mem.Allocator) LoadError!?[]u8 {
+    fn loadAlloc(self: Persistence, allocator: std.mem.Allocator) anyerror!?[]u8 {
         return self.load_fn(self.context, allocator);
     }
 
@@ -58,8 +51,8 @@ pub const Persistence = struct {
         return self.commit_fn(self.context, bytes);
     }
 
-    pub fn recover(self: Persistence, bytes: []const u8) PersistenceError!void {
-        return self.recover_fn(self.context, bytes);
+    pub fn setAside(self: Persistence, reason: anyerror) anyerror!void {
+        return self.set_aside_fn(self.context, reason);
     }
 };
 
@@ -118,7 +111,6 @@ pub const Runtime = struct {
     configuration: ?Configuration,
     generation: u64 = 1,
     health: Health,
-    recovery_required: bool = false,
 
     pub fn bootstrap(
         allocator: std.mem.Allocator,
@@ -138,30 +130,31 @@ pub const Runtime = struct {
                     .allocator = allocator,
                     .configuration = null,
                     .health = .read_failed,
-                    .recovery_required = true,
                 };
             },
         };
         if (loaded) |bytes| {
             defer allocator.free(bytes);
-            const configuration = decode(allocator, bytes) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    log.storageOpenFailed(persistence.log_sink, .workbench_config, err);
+            if (decode(allocator, bytes)) |configuration| {
+                log.storageOpened(persistence.log_sink, .workbench_config, schema_version, 0);
+                return .{
+                    .allocator = allocator,
+                    .configuration = configuration,
+                    .health = .ready,
+                };
+            } else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                // New Workspaces go to the system default, with the old file
+                // kept. While it cannot be set aside it is never written over.
+                persistence.setAside(err) catch |failure| {
+                    log.storageOpenFailed(persistence.log_sink, .workbench_config, failure);
                     return .{
                         .allocator = allocator,
                         .configuration = null,
                         .health = .corrupt,
-                        .recovery_required = true,
                     };
-                },
-            };
-            log.storageOpened(persistence.log_sink, .workbench_config, schema_version, 0);
-            return .{
-                .allocator = allocator,
-                .configuration = configuration,
-                .health = .ready,
-            };
+                };
+            }
         }
 
         var configuration = Configuration.systemDefault(allocator);
@@ -177,7 +170,6 @@ pub const Runtime = struct {
                     error.PersistenceOutcomeUnknown => .outcome_unknown,
                     else => .write_failed,
                 },
-                .recovery_required = err == error.PersistenceOutcomeUnknown,
             };
         };
         log.storageOpened(persistence.log_sink, .workbench_config, schema_version, 0);
@@ -308,25 +300,17 @@ pub const CommitFault = enum {
     outcome_unknown_after_install,
 };
 
-pub const RecoveryFault = enum {
-    none,
-    install_failed,
-    install_and_restore_failed,
-    interrupted_after_quarantine,
-    interrupted_after_install,
-};
-
 pub const FileStore = struct {
     io: std.Io,
     dir: std.Io.Dir,
     commit_fault: CommitFault = .none,
-    recovery_fault: RecoveryFault = .none,
+    recovery: ?config_file.Recovery = null,
 
     pub fn persistence(self: *FileStore) Persistence {
-        return .{ .context = self, .load_fn = loadEffect, .commit_fn = commitEffect, .recover_fn = recoverEffect };
+        return .{ .context = self, .load_fn = loadEffect, .commit_fn = commitEffect, .set_aside_fn = setAsideEffect };
     }
 
-    fn loadEffect(context: *anyopaque, allocator: std.mem.Allocator) LoadError!?[]u8 {
+    fn loadEffect(context: *anyopaque, allocator: std.mem.Allocator) anyerror!?[]u8 {
         const self: *FileStore = @ptrCast(@alignCast(context));
         return self.loadAllocWithCause(allocator);
     }
@@ -336,9 +320,9 @@ pub const FileStore = struct {
         return self.commit(bytes);
     }
 
-    fn recoverEffect(context: *anyopaque, bytes: []const u8) PersistenceError!void {
+    fn setAsideEffect(context: *anyopaque, reason: anyerror) anyerror!void {
         const self: *FileStore = @ptrCast(@alignCast(context));
-        return self.recover(bytes);
+        return self.setAside(reason);
     }
 
     pub fn init(
@@ -373,25 +357,24 @@ pub const FileStore = struct {
         };
     }
 
-    fn loadAllocWithCause(self: *FileStore, allocator: std.mem.Allocator) LoadError!?[]u8 {
-        if (try self.hasIncompleteRecoveryArtifact()) return error.ReadFailed;
-        const file = no_follow_file.open(
-            self.dir,
-            self.io,
-            file_name,
-            .{ .follow_symlinks = false, .resolve_beneath = true },
-        ) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return err,
-        };
-        defer file.close(self.io);
-        const length = try file.length(self.io);
-        if (length == 0 or length > max_store_bytes) return error.ReadFailed;
-        const bytes = try allocator.alloc(u8, @intCast(length));
-        errdefer allocator.free(bytes);
-        const read = try file.readPositionalAll(self.io, bytes, 0);
-        if (read != length) return error.ReadFailed;
-        return bytes;
+    pub fn loadAllocWithCause(self: *FileStore, allocator: std.mem.Allocator) anyerror!?[]u8 {
+        return self.configFile().load(allocator);
+    }
+
+    /// Sets the file aside when its bytes could not be decoded.
+    pub fn setAside(self: *FileStore, reason: anyerror) !void {
+        return self.configFile().setAside(reason);
+    }
+
+    /// Before the first read: how to set the file aside, and nothing left of
+    /// a write that was interrupted.
+    pub fn adopt(self: *FileStore, recovery: config_file.Recovery) void {
+        self.recovery = recovery;
+        self.configFile().sweep();
+    }
+
+    fn configFile(self: *FileStore) config_file.File {
+        return .{ .config = .automatic_workspaces, .io = self.io, .dir = self.dir, .name = file_name, .max_bytes = max_store_bytes, .recovery = self.recovery };
     }
 
     pub fn commit(self: *FileStore, bytes: []const u8) FileStoreError!void {
@@ -403,10 +386,7 @@ pub const FileStore = struct {
         const random_hex = std.fmt.bytesToHex(random, .lower);
         var temp_name_storage: [72]u8 = undefined;
         var name_writer = std.Io.Writer.fixed(&temp_name_storage);
-        name_writer.print(
-            ".automatic-workspace-root.{s}.tmp",
-            .{random_hex},
-        ) catch return error.WriteFailed;
+        name_writer.print(".{s}.{s}.tmp", .{ self.configFile().config.stem(), random_hex }) catch return error.WriteFailed;
         const temp_name = name_writer.buffered();
         const file = self.dir.createFile(
             self.io,
@@ -433,232 +413,6 @@ pub const FileStore = struct {
         if (self.commit_fault == .outcome_unknown_after_install)
             return error.PersistenceOutcomeUnknown;
         if (!self.syncPath(file_name)) return error.PersistenceOutcomeUnknown;
-    }
-
-    /// Explicit recovery preserves the previous canonical bytes as a unique
-    /// quarantine before installing the caller-provided current schema.
-    pub fn recover(self: *FileStore, bytes: []const u8) FileStoreError!void {
-        if (bytes.len == 0 or bytes.len > max_store_bytes)
-            return error.WriteFailed;
-        try self.settleIncompleteRecoveries();
-        var random: [8]u8 = undefined;
-        std.Io.randomSecure(self.io, &random) catch return error.WriteFailed;
-        const random_hex = std.fmt.bytesToHex(random, .lower);
-        var temp_storage: [96]u8 = undefined;
-        var temp_writer = std.Io.Writer.fixed(&temp_storage);
-        temp_writer.print(recovery_prefix ++ "{s}.tmp", .{random_hex}) catch
-            return error.WriteFailed;
-        const temp_name = temp_writer.buffered();
-        var backup_storage: [96]u8 = undefined;
-        var backup_writer = std.Io.Writer.fixed(&backup_storage);
-        backup_writer.print(recovery_prefix ++ "{s}.bak", .{random_hex}) catch
-            return error.WriteFailed;
-        const backup_name = backup_writer.buffered();
-        var quarantine_storage: [104]u8 = undefined;
-        var quarantine_writer = std.Io.Writer.fixed(&quarantine_storage);
-        quarantine_writer.print(
-            recovery_prefix ++ "{s}.quarantine",
-            .{random_hex},
-        ) catch return error.WriteFailed;
-        const quarantine_name = quarantine_writer.buffered();
-        var pending_storage: [100]u8 = undefined;
-        var pending_writer = std.Io.Writer.fixed(&pending_storage);
-        pending_writer.print(recovery_prefix ++ "{s}.pending", .{random_hex}) catch
-            return error.WriteFailed;
-        const pending_name = pending_writer.buffered();
-
-        const replacement = self.dir.createFile(
-            self.io,
-            temp_name,
-            .{
-                .exclusive = true,
-                .permissions = privateFilePermissions(),
-                .resolve_beneath = true,
-            },
-        ) catch return error.WriteFailed;
-        var replacement_open = true;
-        var temp_exists = true;
-        defer {
-            if (replacement_open) replacement.close(self.io);
-            if (temp_exists) self.dir.deleteFile(self.io, temp_name) catch {};
-        }
-        replacement.writeStreamingAll(self.io, bytes) catch
-            return error.WriteFailed;
-        replacement.sync(self.io) catch return error.WriteFailed;
-        replacement.close(self.io);
-        replacement_open = false;
-        if (!self.syncPath(temp_name)) return error.WriteFailed;
-
-        const pending = self.dir.createFile(
-            self.io,
-            pending_name,
-            .{
-                .exclusive = true,
-                .permissions = privateFilePermissions(),
-                .resolve_beneath = true,
-            },
-        ) catch return error.WriteFailed;
-        var pending_open = true;
-        var clean_pending = true;
-        defer {
-            if (pending_open) pending.close(self.io);
-            if (clean_pending) self.dir.deleteFile(self.io, pending_name) catch {};
-        }
-        pending.sync(self.io) catch return error.WriteFailed;
-        pending.close(self.io);
-        pending_open = false;
-        if (!self.syncPath(pending_name)) return error.WriteFailed;
-
-        var quarantined = true;
-        self.dir.rename(file_name, self.dir, backup_name, self.io) catch |err| switch (err) {
-            error.FileNotFound => quarantined = false,
-            else => return error.WriteFailed,
-        };
-        if (quarantined and !self.syncPath(backup_name)) {
-            if (!self.restoreCanonical(backup_name)) {
-                clean_pending = false;
-                return error.PersistenceOutcomeUnknown;
-            }
-            return error.WriteFailed;
-        }
-        if (self.recovery_fault == .interrupted_after_quarantine) {
-            temp_exists = false;
-            clean_pending = false;
-            return error.PersistenceOutcomeUnknown;
-        }
-        if (self.recovery_fault == .install_failed or
-            self.recovery_fault == .install_and_restore_failed)
-        {
-            if (quarantined and !self.restoreCanonical(backup_name)) {
-                clean_pending = false;
-                return error.PersistenceOutcomeUnknown;
-            }
-            return error.WriteFailed;
-        }
-        self.dir.rename(temp_name, self.dir, file_name, self.io) catch {
-            if (quarantined and !self.restoreCanonical(backup_name)) {
-                clean_pending = false;
-                return error.PersistenceOutcomeUnknown;
-            }
-            return error.WriteFailed;
-        };
-        temp_exists = false;
-        if (!self.syncPath(file_name)) {
-            clean_pending = false;
-            return error.PersistenceOutcomeUnknown;
-        }
-        if (self.recovery_fault == .interrupted_after_install) {
-            clean_pending = false;
-            return error.PersistenceOutcomeUnknown;
-        }
-        if (quarantined) {
-            self.dir.rename(backup_name, self.dir, quarantine_name, self.io) catch {
-                clean_pending = false;
-                return error.PersistenceOutcomeUnknown;
-            };
-            if (!self.syncPath(quarantine_name)) {
-                clean_pending = false;
-                return error.PersistenceOutcomeUnknown;
-            }
-        }
-        self.dir.deleteFile(self.io, pending_name) catch {
-            clean_pending = false;
-            return error.PersistenceOutcomeUnknown;
-        };
-        clean_pending = false;
-        if (!self.syncDirectory()) return error.PersistenceOutcomeUnknown;
-    }
-
-    fn restoreCanonical(self: *FileStore, backup_name: []const u8) bool {
-        if (self.recovery_fault == .install_and_restore_failed) return false;
-        self.dir.rename(backup_name, self.dir, file_name, self.io) catch
-            return false;
-        return self.syncPath(file_name);
-    }
-
-    fn settleIncompleteRecoveries(self: *FileStore) FileStoreError!void {
-        var operations: usize = 0;
-        var name_storage: [120]u8 = undefined;
-        while (try self.findRecoveryArtifact(".bak", &name_storage)) |name| {
-            operations += 1;
-            if (operations > max_recovery_artifacts)
-                return error.PersistenceOutcomeUnknown;
-            const transaction_id = recoveryTransactionId(name, ".bak") orelse
-                return error.PersistenceOutcomeUnknown;
-            var quarantine_storage: [120]u8 = undefined;
-            var writer = std.Io.Writer.fixed(&quarantine_storage);
-            writer.print(
-                recovery_prefix ++ "{s}.quarantine",
-                .{transaction_id},
-            ) catch return error.PersistenceOutcomeUnknown;
-            const quarantine_name = writer.buffered();
-            self.dir.rename(name, self.dir, quarantine_name, self.io) catch
-                return error.PersistenceOutcomeUnknown;
-            if (!self.syncPath(quarantine_name))
-                return error.PersistenceOutcomeUnknown;
-        }
-        var removed_temp = false;
-        while (try self.findRecoveryArtifact(".tmp", &name_storage)) |name| {
-            operations += 1;
-            if (operations > max_recovery_artifacts)
-                return error.PersistenceOutcomeUnknown;
-            self.dir.deleteFile(self.io, name) catch
-                return error.PersistenceOutcomeUnknown;
-            removed_temp = true;
-        }
-        if (removed_temp and !self.syncDirectory())
-            return error.PersistenceOutcomeUnknown;
-        var removed_pending = false;
-        while (try self.findRecoveryArtifact(".pending", &name_storage)) |name| {
-            operations += 1;
-            if (operations > max_recovery_artifacts)
-                return error.PersistenceOutcomeUnknown;
-            self.dir.deleteFile(self.io, name) catch
-                return error.PersistenceOutcomeUnknown;
-            removed_pending = true;
-        }
-        if (removed_pending and !self.syncDirectory())
-            return error.PersistenceOutcomeUnknown;
-    }
-
-    fn findRecoveryArtifact(
-        self: *FileStore,
-        suffix: []const u8,
-        output: []u8,
-    ) FileStoreError!?[]const u8 {
-        var iterable = self.dir.openDir(
-            self.io,
-            ".",
-            .{ .iterate = true, .follow_symlinks = false },
-        ) catch return error.ReadFailed;
-        defer iterable.close(self.io);
-        var iterator = iterable.iterate();
-        while (iterator.next(self.io) catch return error.ReadFailed) |entry| {
-            if (entry.kind != .file or
-                recoveryTransactionId(entry.name, suffix) == null) continue;
-            if (entry.name.len > output.len)
-                return error.PersistenceOutcomeUnknown;
-            @memcpy(output[0..entry.name.len], entry.name);
-            return output[0..entry.name.len];
-        }
-        return null;
-    }
-
-    fn hasIncompleteRecoveryArtifact(self: *FileStore) !bool {
-        var iterable = try self.dir.openDir(
-            self.io,
-            ".",
-            .{ .iterate = true, .follow_symlinks = false },
-        );
-        defer iterable.close(self.io);
-        var iterator = iterable.iterate();
-        while (try iterator.next(self.io)) |entry| {
-            if (entry.kind == .file and
-                (recoveryTransactionId(entry.name, ".pending") != null or
-                    recoveryTransactionId(entry.name, ".bak") != null))
-                return true;
-        }
-        return false;
     }
 
     fn syncPath(self: *FileStore, name: []const u8) bool {
@@ -691,18 +445,6 @@ pub const FileStore = struct {
     }
 };
 
-fn recoveryTransactionId(name: []const u8, suffix: []const u8) ?[]const u8 {
-    const expected_len = recovery_prefix.len + recovery_id_hex_bytes + suffix.len;
-    if (name.len != expected_len or
-        !std.mem.startsWith(u8, name, recovery_prefix) or
-        !std.mem.endsWith(u8, name, suffix)) return null;
-    const transaction_id = name[recovery_prefix.len .. recovery_prefix.len + recovery_id_hex_bytes];
-    for (transaction_id) |byte| {
-        if (!std.ascii.isHex(byte)) return null;
-    }
-    return transaction_id;
-}
-
 fn directoryPermissions() std.Io.File.Permissions {
     return if (builtin.os.tag == .windows)
         .default_dir
@@ -720,10 +462,6 @@ fn privateFilePermissions() std.Io.File.Permissions {
 pub const testing = if (builtin.is_test) struct {
     pub fn setCommitFault(store: *FileStore, fault: CommitFault) void {
         store.commit_fault = fault;
-    }
-
-    pub fn setRecoveryFault(store: *FileStore, fault: RecoveryFault) void {
-        store.recovery_fault = fault;
     }
 } else struct {};
 
@@ -803,25 +541,11 @@ test "automatic root bootstrap initializes only a missing canonical store" {
     );
 }
 
-test "automatic root bootstrap fails closed for unavailable corrupt and uncertain stores" {
+test "automatic root bootstrap fails closed for unavailable and uncertain stores" {
     var unavailable = try Runtime.bootstrap(std.testing.allocator, null);
     defer unavailable.deinit();
     try std.testing.expectEqual(Health.persistence_unavailable, unavailable.health);
     try std.testing.expect(unavailable.effectiveRoot("/default") == null);
-
-    var corrupt_tmp = std.testing.tmpDir(.{});
-    defer corrupt_tmp.cleanup();
-    var corrupt_store: FileStore = .{ .io = std.testing.io, .dir = corrupt_tmp.dir };
-    try corrupt_store.commit("{");
-    var records: log.testing.Records = .{};
-    var capability = corrupt_store.persistence();
-    capability.log_sink = records.sink();
-    var corrupt = try Runtime.bootstrap(std.testing.allocator, capability);
-    try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "workbench_config", .@"error" = "StoreCorrupt", .origin = "unknown" });
-    try std.testing.expectEqual(1, records.count);
-    defer corrupt.deinit();
-    try std.testing.expectEqual(Health.corrupt, corrupt.health);
-    try std.testing.expect(corrupt.configuration == null);
 
     var uncertain_tmp = std.testing.tmpDir(.{});
     defer uncertain_tmp.cleanup();
@@ -833,20 +557,39 @@ test "automatic root bootstrap fails closed for unavailable corrupt and uncertai
     try std.testing.expect(uncertain.configuration == null);
 }
 
-test "automatic root bootstrap distinguishes read and definite write failures" {
-    var read_tmp = std.testing.tmpDir(.{});
-    defer read_tmp.cleanup();
-    var empty = try read_tmp.dir.createFile(
-        std.testing.io,
-        file_name,
-        .{ .exclusive = true },
-    );
-    empty.close(std.testing.io);
-    var read_store: FileStore = .{ .io = std.testing.io, .dir = read_tmp.dir };
-    var read_failed = try Runtime.bootstrap(std.testing.allocator, read_store.persistence());
-    defer read_failed.deinit();
-    try std.testing.expectEqual(Health.read_failed, read_failed.health);
+test "a damaged automatic root setting is set aside for the system default" {
+    for ([_][]const u8{ "{", "{\"schema_version\":7}" }) |damaged| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir };
+        try store.commit(damaged);
 
+        // While it cannot be set aside, it stays and nothing is chosen.
+        var records: log.testing.Records = .{};
+        var capability = store.persistence();
+        capability.log_sink = records.sink();
+        var blocked = try Runtime.bootstrap(std.testing.allocator, capability);
+        defer blocked.deinit();
+        try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "workbench_config", .@"error" = "Unsupported", .origin = "unknown" });
+        try std.testing.expectEqual(1, records.count);
+        try std.testing.expectEqual(Health.corrupt, blocked.health);
+        try std.testing.expect(blocked.configuration == null);
+        const kept = (try store.loadAlloc(std.testing.allocator)).?;
+        defer std.testing.allocator.free(kept);
+        try std.testing.expectEqualStrings(damaged, kept);
+
+        store.recovery = config_file.testing.recovery(null);
+        var runtime = try Runtime.bootstrap(std.testing.allocator, store.persistence());
+        defer runtime.deinit();
+        try std.testing.expectEqual(Health.ready, runtime.health);
+        try std.testing.expectEqual(Mode.system_default, runtime.configuration.?.mode);
+        const restored = (try store.loadAlloc(std.testing.allocator)).?;
+        defer std.testing.allocator.free(restored);
+        try std.testing.expectEqualStrings("{\"schema_version\":1,\"mode\":\"system_default\",\"custom_root\":null}", restored);
+    }
+}
+
+test "automatic root bootstrap reports a definite write failure" {
     var write_tmp = std.testing.tmpDir(.{});
     defer write_tmp.cleanup();
     var write_store: FileStore = .{ .io = std.testing.io, .dir = write_tmp.dir };
@@ -857,7 +600,7 @@ test "automatic root bootstrap distinguishes read and definite write failures" {
     try std.testing.expect(write_failed.configuration == null);
 }
 
-test "automatic root bootstrap reports the denied read once and keeps recovery available" {
+test "automatic root bootstrap reports the denied read once" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -878,160 +621,8 @@ test "automatic root bootstrap reports the denied read once and keeps recovery a
     var reopened = try Runtime.bootstrap(std.testing.allocator, capability);
     defer reopened.deinit();
     try std.testing.expectEqual(Health.read_failed, reopened.health);
-    try std.testing.expect(reopened.recovery_required);
     try std.testing.expectEqual(1, records.count);
     try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "workbench_config", .@"error" = "AccessDenied", .origin = "environment" });
-}
-
-test "automatic root file recovery quarantines exact prior canonical bytes" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir };
-    const previous = "{\"schema_version\":7}";
-    const replacement = "{\"schema_version\":1,\"mode\":\"system_default\",\"custom_root\":null}";
-    try store.commit(previous);
-    try store.recover(replacement);
-
-    const restored = (try store.loadAlloc(std.testing.allocator)).?;
-    defer std.testing.allocator.free(restored);
-    try std.testing.expectEqualStrings(replacement, restored);
-
-    var iterable = try tmp.dir.openDir(
-        std.testing.io,
-        ".",
-        .{ .iterate = true, .follow_symlinks = false },
-    );
-    defer iterable.close(std.testing.io);
-    var iterator = iterable.iterate();
-    var quarantine_name: ?[]u8 = null;
-    defer if (quarantine_name) |name| std.testing.allocator.free(name);
-    while (try iterator.next(std.testing.io)) |entry| {
-        if (entry.kind == .file and
-            std.mem.startsWith(u8, entry.name, recovery_prefix) and
-            std.mem.endsWith(u8, entry.name, ".quarantine"))
-        {
-            try std.testing.expect(quarantine_name == null);
-            quarantine_name = try std.testing.allocator.dupe(u8, entry.name);
-        }
-    }
-    const name = quarantine_name orelse return error.TestExpectedEqual;
-    const quarantine = try no_follow_file.open(
-        tmp.dir,
-        std.testing.io,
-        name,
-        .{ .follow_symlinks = false },
-    );
-    defer quarantine.close(std.testing.io);
-    var bytes: [previous.len]u8 = undefined;
-    try std.testing.expectEqual(
-        @as(usize, previous.len),
-        try quarantine.readPositionalAll(std.testing.io, &bytes, 0),
-    );
-    try std.testing.expectEqualStrings(previous, &bytes);
-}
-
-test "interrupted automatic root recovery remains fail closed until explicit retry" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir };
-    const replacement = "{\"schema_version\":1,\"mode\":\"system_default\",\"custom_root\":null}";
-    try store.commit("{\"schema_version\":2}");
-    testing.setRecoveryFault(&store, .interrupted_after_quarantine);
-    try std.testing.expectError(
-        error.PersistenceOutcomeUnknown,
-        store.recover(replacement),
-    );
-    try std.testing.expectError(
-        error.ReadFailed,
-        store.loadAlloc(std.testing.allocator),
-    );
-    testing.setRecoveryFault(&store, .none);
-    try store.recover(replacement);
-    const restored = (try store.loadAlloc(std.testing.allocator)).?;
-    defer std.testing.allocator.free(restored);
-    try std.testing.expectEqualStrings(replacement, restored);
-}
-
-test "definite automatic root recovery failure restores the prior canonical" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir };
-    const previous = "{\"schema_version\":2}";
-    const replacement = "{\"schema_version\":1,\"mode\":\"system_default\",\"custom_root\":null}";
-    try store.commit(previous);
-    testing.setRecoveryFault(&store, .install_failed);
-    try std.testing.expectError(error.WriteFailed, store.recover(replacement));
-    const restored = (try store.loadAlloc(std.testing.allocator)).?;
-    defer std.testing.allocator.free(restored);
-    try std.testing.expectEqualStrings(previous, restored);
-}
-
-test "failed automatic root restore remains fail closed without a pending marker" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir };
-    const previous = "{\"schema_version\":2}";
-    const replacement = "{\"schema_version\":1,\"mode\":\"system_default\",\"custom_root\":null}";
-    try store.commit(previous);
-    testing.setRecoveryFault(&store, .install_and_restore_failed);
-    try std.testing.expectError(
-        error.PersistenceOutcomeUnknown,
-        store.recover(replacement),
-    );
-    try std.testing.expectError(
-        error.ReadFailed,
-        store.loadAlloc(std.testing.allocator),
-    );
-
-    var pending_storage: [120]u8 = undefined;
-    const pending_name = (try store.findRecoveryArtifact(
-        ".pending",
-        &pending_storage,
-    )).?;
-    try tmp.dir.deleteFile(std.testing.io, pending_name);
-    try std.testing.expectError(
-        error.ReadFailed,
-        store.loadAlloc(std.testing.allocator),
-    );
-
-    testing.setRecoveryFault(&store, .none);
-    try store.recover(replacement);
-    const restored = (try store.loadAlloc(std.testing.allocator)).?;
-    defer std.testing.allocator.free(restored);
-    try std.testing.expectEqualStrings(replacement, restored);
-
-    var iterable = try tmp.dir.openDir(
-        std.testing.io,
-        ".",
-        .{ .iterate = true, .follow_symlinks = false },
-    );
-    defer iterable.close(std.testing.io);
-    var iterator = iterable.iterate();
-    var quarantine_name: ?[]u8 = null;
-    defer if (quarantine_name) |name| std.testing.allocator.free(name);
-    while (try iterator.next(std.testing.io)) |entry| {
-        if (entry.kind == .file and
-            std.mem.startsWith(u8, entry.name, recovery_prefix) and
-            std.mem.endsWith(u8, entry.name, ".quarantine"))
-        {
-            try std.testing.expect(quarantine_name == null);
-            quarantine_name = try std.testing.allocator.dupe(u8, entry.name);
-        }
-    }
-    const name = quarantine_name orelse return error.TestExpectedEqual;
-    const quarantine = try no_follow_file.open(
-        tmp.dir,
-        std.testing.io,
-        name,
-        .{ .follow_symlinks = false },
-    );
-    defer quarantine.close(std.testing.io);
-    var bytes: [previous.len]u8 = undefined;
-    try std.testing.expectEqual(
-        @as(usize, previous.len),
-        try quarantine.readPositionalAll(std.testing.io, &bytes, 0),
-    );
-    try std.testing.expectEqualStrings(previous, &bytes);
 }
 
 test "automatic root process generation never publishes zero" {

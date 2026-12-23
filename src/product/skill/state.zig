@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const agent = @import("metawork_agent_contract");
 const catalog = @import("product_skill_catalog");
 const enablement = @import("product_skill_enablement");
+const config_file = @import("config_file");
 const management = @import("product_skill_management");
 const sources = @import("product_skill_sources");
 
@@ -513,26 +514,14 @@ pub const State = struct {
                 .{ .max_assets = limits.max_assets },
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
+                // The user starts again from nothing, with the old file kept.
+                // While it cannot be set aside it is never written over.
                 else => abandoned: {
-                    if (configuration.log_sink) |sink| sink.record(.warn, .@"storage.quarantined", .{ .store = log.Store.skills, .kind = .management, .stage = .decode, .reason = err, .origin = log.Origin.unknown });
-                    var empty = management.Inventory.init(
-                        allocator,
-                        .{ .max_assets = limits.max_assets },
-                    );
-                    const output = allocator.alloc(u8, management.max_store_bytes) catch {
-                        empty.deinit();
-                        return error.OutOfMemory;
-                    };
-                    defer allocator.free(output);
-                    const bytes = management.encode(output, &empty) catch |encode_err| {
-                        empty.deinit();
-                        return encode_err;
-                    };
-                    configuration.management.file_store.?.commit(bytes) catch |commit_err| {
+                    configuration.management.file_store.?.setAside(err) catch |failure| {
                         management_health = .corrupt;
-                        if (configuration.log_sink) |sink| sink.record(.warn, .@"storage.quarantined", .{ .store = log.Store.skills, .kind = .management, .stage = .replace, .reason = commit_err, .origin = log.Origin.unknown });
+                        log.storageOpenFailed(configuration.log_sink, .skills, failure);
                     };
-                    break :abandoned empty;
+                    break :abandoned management.Inventory.init(allocator, .{ .max_assets = limits.max_assets });
                 },
             }
         else
@@ -597,26 +586,14 @@ pub const State = struct {
                 enablement_limits,
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
+                // The user starts again from nothing, with the old file kept.
+                // While it cannot be set aside it is never written over.
                 else => abandoned: {
-                    if (configuration.log_sink) |sink| sink.record(.warn, .@"storage.quarantined", .{ .store = log.Store.skills, .kind = .enablement, .stage = .decode, .reason = err, .origin = log.Origin.unknown });
-                    var empty = try enablement.Store.init(
-                        allocator,
-                        enablement_limits,
-                    );
-                    const output = allocator.alloc(u8, enablement.max_store_bytes) catch {
-                        empty.deinit();
-                        return error.OutOfMemory;
-                    };
-                    defer allocator.free(output);
-                    const bytes = enablement.encode(output, &empty) catch |encode_err| {
-                        empty.deinit();
-                        return encode_err;
-                    };
-                    configuration.enablement.file_store.?.commit(bytes) catch |commit_err| {
+                    configuration.enablement.file_store.?.setAside(err) catch |failure| {
                         enablement_health = .corrupt;
-                        if (configuration.log_sink) |sink| sink.record(.warn, .@"storage.quarantined", .{ .store = log.Store.skills, .kind = .enablement, .stage = .replace, .reason = commit_err, .origin = log.Origin.unknown });
+                        log.storageOpenFailed(configuration.log_sink, .skills, failure);
                     };
-                    break :abandoned empty;
+                    break :abandoned try enablement.Store.init(allocator, enablement_limits);
                 },
             }
         else
@@ -648,65 +625,51 @@ pub const State = struct {
     }
 };
 
-test "undecodable persisted Skill records are abandoned without recovery" {
+test "Skill records nobody can decode are set aside, and stay while that fails" {
     const Fixture = struct {
         fn release(_: ?*anyopaque, _: *agent.CatalogLease) void {}
     };
-    var storage = std.testing.tmpDir(.{});
-    defer storage.cleanup();
-    var root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const root = root_storage[0..try storage.dir.realPath(std.testing.io, &root_storage)];
-    var management_store: management.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
-    var enablement_store: enablement.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
-    const invalid_management = "{\"schema_version\":1,\"assets\":[],\"retired\":true}";
-    const invalid_enablement = "{\"schema\":1,\"retired\":true}";
-    try management_store.commit(invalid_management);
-    try enablement_store.commit(invalid_enablement);
-    var records: log.testing.Records = .{ .only = .@"storage.quarantined" };
-    var value = try State.init(std.testing.io, std.testing.allocator, .{
-        .log_sink = records.sink(),
-        .management = .{
-            .file_store = &management_store,
-            .staging_root = root,
-            .restored_bytes = invalid_management,
-        },
-        .enablement = .{
-            .file_store = &enablement_store,
-            .restored_bytes = invalid_enablement,
-        },
-    }, .{
-        .max_assets = 4,
-        .max_policy_key_bytes = 64,
-    });
-    defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
-    try std.testing.expectEqual(2, records.count);
-    for ([_][]const u8{ "management", "enablement" }, 0..) |kind, i| {
-        try records.expect(i, .@"storage.quarantined", .warn, .{ .store = "skills", .reason = "StoreCorrupt", .stage = "decode", .kind = kind, .origin = "unknown" });
-    }
-    try std.testing.expectEqual(ManagementHealth.ready, value.management_health);
-    try std.testing.expectEqual(EnablementHealth.ready, value.enablement_health);
-    try std.testing.expectEqual(@as(usize, 0), value.inventoryConst().items().len);
-    try std.testing.expectEqual(@as(usize, 0), value.enablement_store.items().len);
-    const management_bytes = (try management_store.loadAlloc(std.testing.allocator)).?;
-    defer std.testing.allocator.free(management_bytes);
-    var restored_management = try management.decode(
-        std.testing.allocator,
-        management_bytes,
-        .{ .max_assets = 4 },
-    );
-    defer restored_management.deinit();
-    try std.testing.expectEqual(@as(usize, 0), restored_management.items().len);
-    const enablement_bytes = (try enablement_store.loadAlloc(std.testing.allocator)).?;
-    defer std.testing.allocator.free(enablement_bytes);
-    var restored_enablement = try enablement.decode(
-        std.testing.allocator,
-        enablement_bytes,
-        .{
-            .max_policy_key_bytes = 64,
-        },
-    );
-    defer restored_enablement.deinit();
-    try std.testing.expectEqual(@as(usize, 0), restored_enablement.items().len);
+    for ([_]bool{ false, true }) |refused| for ([_]struct { []const u8, []const u8 }{
+        .{ "{\"schema_version\":1,\"assets\":[],\"retired\":true}", "{\"schema\":1,\"retired\":true}" },
+        // Development builds of main wrote enablement schema 2 for a day.
+        .{ "not-json", "{\"schema\":2,\"last_revision\":2,\"user\":{\"policy_revision\":2,\"disabled_skill_policy_keys\":[\"office\",\"review\"]},\"workspaces\":[]}" },
+    }) |damaged| {
+        var storage = std.testing.tmpDir(.{});
+        defer storage.cleanup();
+        var root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const root = root_storage[0..try storage.dir.realPath(std.testing.io, &root_storage)];
+        var management_store: management.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
+        var enablement_store: enablement.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
+        try management_store.commit(damaged[0]);
+        try enablement_store.commit(damaged[1]);
+        var records: log.testing.Records = .{};
+        if (!refused) {
+            management_store.recovery = config_file.testing.recovery(records.sink());
+            enablement_store.recovery = config_file.testing.recovery(records.sink());
+        }
+        var value = try State.init(std.testing.io, std.testing.allocator, .{
+            .log_sink = records.sink(),
+            .management = .{ .file_store = &management_store, .staging_root = root, .restored_bytes = damaged[0] },
+            .enablement = .{ .file_store = &enablement_store, .restored_bytes = damaged[1] },
+        }, .{ .max_assets = 4, .max_policy_key_bytes = 64 });
+        defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
+        try std.testing.expectEqual(2, records.count);
+        try std.testing.expectEqual(if (refused) ManagementHealth.corrupt else .ready, value.management_health);
+        try std.testing.expectEqual(if (refused) EnablementHealth.corrupt else .ready, value.enablement_health);
+        try std.testing.expectEqual(0, value.inventoryConst().items().len);
+        try std.testing.expect(value.enablement_store.isUserEnabled("review"));
+        for ([_][]const u8{ "skill_installations", "skill_enablement" }, 0..) |kind, index| {
+            if (refused)
+                try records.expect(index, .@"storage.open_failed", .@"error", .{ .store = "skills", .@"error" = "Unsupported", .origin = "unknown" })
+            else
+                try records.expect(index, .@"storage.quarantined", .warn, .{ .store = "skills", .reason = "StoreCorrupt", .stage = "decode", .kind = kind, .origin = "unknown" });
+        }
+        for ([_]?[]u8{ try management_store.loadAlloc(std.testing.allocator), try enablement_store.loadAlloc(std.testing.allocator) }, [_][]const u8{ damaged[0], damaged[1] }) |left, before| {
+            defer if (left) |bytes| std.testing.allocator.free(bytes);
+            try std.testing.expectEqual(refused, left != null);
+            if (left) |bytes| try std.testing.expectEqualStrings(before, bytes);
+        }
+    };
 }
 
 test "a built-in root left out of a query is logged once until the root changes" {
@@ -763,61 +726,6 @@ test "an enablement store 0.3.8 wrote is read as it is, with office enabled by d
     const bytes = (try file_store.loadAlloc(std.testing.allocator)).?;
     defer std.testing.allocator.free(bytes);
     try std.testing.expectEqualStrings(written, bytes);
-}
-
-test "an enablement store in schema 2 is abandoned without blocking startup" {
-    const Fixture = struct {
-        fn release(_: ?*anyopaque, _: *agent.CatalogLease) void {}
-    };
-    var storage = std.testing.tmpDir(.{});
-    defer storage.cleanup();
-    var file_store: enablement.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
-    // Development builds of main wrote schema 2 for a day.
-    const development = "{\"schema\":2,\"last_revision\":2,\"user\":{\"policy_revision\":2,\"disabled_skill_policy_keys\":[\"office\",\"review\"]},\"workspaces\":[]}";
-    try file_store.commit(development);
-    var records: log.testing.Records = .{ .only = .@"storage.quarantined" };
-    var value = try State.init(std.testing.io, std.testing.allocator, .{
-        .log_sink = records.sink(),
-        .enablement = .{ .file_store = &file_store, .restored_bytes = development },
-    }, .{ .max_assets = 4, .max_policy_key_bytes = 64 });
-    defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
-    try std.testing.expectEqual(1, records.count);
-    try records.expect(0, .@"storage.quarantined", .warn, .{ .store = "skills", .reason = "StoreCorrupt", .stage = "decode", .kind = "enablement", .origin = "unknown" });
-    try std.testing.expectEqual(EnablementHealth.ready, value.enablement_health);
-    try std.testing.expect(value.enablement_store.isUserEnabled("office"));
-    try std.testing.expect(value.enablement_store.isUserEnabled("review"));
-    const bytes = (try file_store.loadAlloc(std.testing.allocator)).?;
-    defer std.testing.allocator.free(bytes);
-    try std.testing.expectEqualStrings(
-        "{\"schema\":1,\"last_revision\":1,\"user\":{\"policy_revision\":1,\"disabled_skill_policy_keys\":[]},\"workspaces\":[]}",
-        bytes,
-    );
-}
-
-test "failed abandoned management replacement remains corrupt" {
-    const Fixture = struct {
-        fn release(_: ?*anyopaque, _: *agent.CatalogLease) void {}
-    };
-    var storage = std.testing.tmpDir(.{});
-    defer storage.cleanup();
-    var root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const root = root_storage[0..try storage.dir.realPath(std.testing.io, &root_storage)];
-    var file_store: management.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
-    const invalid = "{\"schema_version\":1,\"assets\":[],\"retired\":true}";
-    try file_store.commit(invalid);
-    management.TestSupport.setFileStoreCommitFault(&file_store, .outcome_unknown);
-    var value = try State.init(std.testing.io, std.testing.allocator, .{
-        .management = .{
-            .file_store = &file_store,
-            .staging_root = root,
-            .restored_bytes = invalid,
-        },
-    }, .{
-        .max_assets = 4,
-        .max_policy_key_bytes = 64,
-    });
-    defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
-    try std.testing.expectEqual(ManagementHealth.corrupt, value.management_health);
 }
 
 test "catalog slot keeps product availability separate from release effect" {

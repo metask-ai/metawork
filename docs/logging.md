@@ -302,7 +302,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 - Product MCP 在满一小时后的首次刷新完成时汇总本周期，退出时补报，有实际启动的刷新才写入。用各原因的启动数除以 `period_s` 可比较不同时段的频率。用户请求、TTL 到期、准入因目录过期被拦、配置应用后刷新和失败重试各自计数。合并保留首个请求的原因。汇总同时给出合并数、推迟数、成功数、保留旧目录数、失败数，以及当前服务器数、最小非零 TTL 和零 TTL 服务器数。运行时清单中的已加载服务器从配置生效起计入 `server_count`，即使首次目录刷新失败也计入。TTL 取自当前目录，没有非零 TTL 时 `min_ttl_ms` 为 null。
 - Product MCP 记录刷新或配置应用引起的服务器健康变化。变为 ready 记 info，变为 degraded 或 unavailable 记 warn。整次刷新失败后恢复时仍可按服务器 ID 关联。每个周期每台服务器最多单记十次，余下次数写入汇总的 `state_changes_suppressed`。单台服务器的失败归属为 unknown，整次失败按目录或调用错误归类。连续失败五次或配置应用结果未知导致自动刷新暂停时，记录一次 error 和当时的连续失败数。
 - MCP 每次配置应用记录提交结果。配置提交后，记录服务器增删和启停。进程观察记录已确认的启动失败及其原因。授权结束时记录步骤、结果、类型化原因和可用的 HTTP 状态码。连接测试区分已保存服务器、草稿检测和添加前验证，记录探测结果、失败原因与可用的 HTTP 错误状态码。服务器标识遵循 §5.2。
-- MCP 启动时，完成隔离或接续未完成的隔离会记录 registry 或 journal。后续启动发现已保留的隔离目录时记录凭据保留诊断。高版本 registry 和 journal 的打开失败归为 `VersionUnknown`、`origin=user`。OAuth 恢复提交导致管理存储不可用时记录健康状态变化。
+- 用户配置坏了、被另存时记 `storage.quarantined`（warn）：`store`、`kind`（哪一份配置）、`reason`，`origin=unknown`，不记文件名和内容；另存失败或读不出来按打开失败记录。MCP 的 OAuth 恢复提交导致管理存储不可用时记录健康状态变化。
 - Account 在提交实际状态变化时记录原因。用户操作和自动续期的结束事件记录耗时、结果、错误归属及续期决定。已安排重试的失败记 warn，最终失败记 error，取消记 info。Metask 凭据被拒时记录消费者和拒绝类型，撤销失败时记录原因。
 - Models 记录每次目录请求的结果，以及来源切换或目录替换时移除的模型数。加载的短间隔重试与下一次独立的周期刷新分别结算。Account 和 Models 使用同一 HTTP 引擎编号与经校验的网关响应头 `X-Metask-Request-Id` 关联请求。日志字段不含账户标识或凭据。
 - 定时任务记录自动触发和手动运行的结果、与最近计划时间点的时差，以及补跑时跳过的时间点数。准入延后按计划记录首次观察和原因变化。若到点前已观察到账号限制，且限制持续至到点后，延后时长从应触发时间算起。首次观察到延后超过一小时就记 warn，同一原因持续期间只记一次 warn。一次性计划提交后记录完成，计划停用时记录原因，持久化故障阻止自动执行时沿用存储事件的归属。
@@ -330,7 +330,6 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 站点开始服务（第一次交给浏览器）记 `web_site.serving`（info，`port`）。
   - 站点停止记 `web_site.stopped`（info）：`port`、`reason`（`workspace_revoked`、`evicted`、`shutdown`），以及它按规则拒绝过的请求数 `refused`（只算 400、403、405）。从没交给浏览器就停掉的站点不记。
   - 原来的端口被别人占着、换了新端口，记 `web_site.address_changed`（warn，`from_port`、`port`）。
-  - 端口登记解不开而被隔离，记 `web_site.registry_quarantined`（warn，`reason`，`origin=unknown`）。
   - 打开时站点起不来记 `web_site.start_failed`（error）：`stage`（`folder`、`registry`、`bind`、`ports`、`commit`、`capacity`、`start`）、`error`、`origin`。界面得到的打开失败另由 `file.operation_failed` 记一次。
 - 设置的保存和旧设置导入写入失败时记 `settings.operation_failed`，阶段取文件层的步骤。设置存储在启动时就不可用的，已在打开时记过，不再记。
 - 自动工作区根目录在启动时打不开、或恢复后与已有工作区冲突时，记一次 `workspace.operation_failed`（warn）。选择、重置、重试根目录的命令失败仍由 `bridge.command_failed` 记录。

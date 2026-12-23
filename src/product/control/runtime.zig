@@ -1,5 +1,6 @@
 const std = @import("std");
 const product_log = @import("metawork_log_contract");
+const config_file = @import("config_file");
 const no_follow_file = @import("no_follow_file");
 const credential_match = @import("product_credential_match");
 const builtin = @import("builtin");
@@ -979,6 +980,7 @@ pub const CloseWork = task_runtime.CloseWork;
 
 pub const Configuration = struct {
     log_sink: ?product_log.Sink = null,
+    config_recovery: ?config_file.Recovery = null,
     process_number_for_session: ?*const fn (u64) ?u32 = null,
     run_clock: task_runtime.RunClock = .{},
     run_trace: task_runtime.RunTrace = .{},
@@ -2098,6 +2100,7 @@ pub const Runtime = struct {
             std.Thread.getCurrentId(),
         );
         custom_providers.log_sink = configuration.log_sink;
+        custom_providers.config_recovery = configuration.config_recovery;
         errdefer custom_providers.deinit();
         const canonical_user_home = if (configuration.directories.canonical_user_home) |home| home_copy: {
             if (home.len == 0 or !std.fs.path.isAbsolute(home) or
@@ -11267,7 +11270,7 @@ test "MCP refresh timer rearm preserves the absolute deadline" {
 
 const TestSchedulePersistence = struct {
     commits: usize = 0,
-    recoveries: usize = 0,
+    set_asides: usize = 0,
     result: SchedulePersistenceCommit = .committed,
     storage: ?[]u8 = null,
     len: usize = 0,
@@ -11294,17 +11297,13 @@ const TestSchedulePersistence = struct {
             .context = self,
             .enabled = true,
             .commit_fn = commit,
-            .recover_fn = recover,
+            .set_aside_fn = setAside,
         };
     }
 
-    fn recover(
-        context: ?*anyopaque,
-        bytes: []const u8,
-    ) SchedulePersistenceCommit {
+    fn setAside(context: ?*anyopaque, _: anyerror) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(context.?));
-        self.recoveries += 1;
-        return commit(context, bytes);
+        self.set_asides += 1;
     }
 };
 
@@ -12175,11 +12174,7 @@ test "automatic Workspace root configuration swaps only future allocations and f
 
     product_workspace.automatic_root_configuration.testing.setCommitFault(
         &store,
-        .none,
-    );
-    product_workspace.automatic_root_configuration.testing.setRecoveryFault(
-        &store,
-        .install_failed,
+        .write_failed,
     );
     try std.testing.expectError(
         error.AutomaticWorkspaceRootPersistenceFailed,
@@ -12191,7 +12186,7 @@ test "automatic Workspace root configuration swaps only future allocations and f
     );
     try std.testing.expect(control.automaticWorkspaceRootConfiguration().mode == null);
     try std.testing.expect(control.automaticWorkspaceRootConfiguration().canonical_root == null);
-    product_workspace.automatic_root_configuration.testing.setRecoveryFault(
+    product_workspace.automatic_root_configuration.testing.setCommitFault(
         &store,
         .none,
     );
@@ -14601,13 +14596,14 @@ test "explicit Schedule recovery is revision bound and reopens only its Product 
         PersistenceRecoveryOutcome.stale_revision,
         control.recoverScheduledTaskStore(revision + 1),
     );
-    try std.testing.expectEqual(@as(usize, 0), persistence.recoveries);
+    try std.testing.expectEqual(0, persistence.set_asides + persistence.commits);
     try std.testing.expectEqual(
         PersistenceRecoveryOutcome.recovered,
         control.recoverScheduledTaskStore(revision),
     );
     try std.testing.expectEqual(SchedulePersistenceHealth.ready, control.schedule.persistenceHealth());
-    try std.testing.expectEqual(@as(usize, 1), persistence.recoveries);
+    try std.testing.expectEqual(1, persistence.set_asides);
+    try std.testing.expectEqual(1, persistence.commits);
     try std.testing.expectEqual(TaskPersistenceHealth.unavailable, control.history_writer.health);
 }
 
@@ -15437,7 +15433,7 @@ test "replacing a Custom Provider key stops its schedules at once and no others"
     try fixture.expectProjected(metask, "runnable");
 }
 
-test "resetting the Models store stops the plans on the Custom Providers it removed" {
+test "a damaged models.json stops the plans on the Custom Providers it held" {
     var fixture: MetaskScheduleFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -15446,37 +15442,35 @@ test "resetting the Models store stops the plans on the Custom Providers it remo
     const selection = try createReadyTestCustomProvider(&fixture.control);
     try std.testing.expect(fixture.control.custom_providers.rememberPreference(.{ .source_id = selection.source_id, .model_id = "gpt-5" }).accepted);
     const custom = try fixture.schedule();
-    // An unreadable store is reset to empty, without the Custom Provider.
-    try fixture.models_tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data = "unreadable" });
+    try fixture.models_tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data = "damaged" });
     fixture.control.custom_providers.store_healthy = false;
+    fixture.control.custom_providers.store.?.recovery = config_file.testing.recovery(null);
     try std.testing.expect(fixture.control.resetModelsStore(fixture.control.currentRevision()).accepted);
     try std.testing.expectEqual(product_schedule.Health.needs_attention, fixture.stored(custom).health);
     try std.testing.expectEqual(product_schedule.Health.ready, fixture.stored(metask).health);
-    // The file set aside may name the key Models knew: the key stays, and
-    // the reset says so.
+    // Nobody removed the provider, so its key stays.
     try std.testing.expect(fixture.vault.present);
-    try std.testing.expectEqual(models_contract.ModelsError.credentials_retained, fixture.control.modelsView().error_code);
 }
 
-test "a Custom plan waits, unspent, while another version's models.json is in place" {
+test "a Custom plan waits, unspent, while models.json cannot be read" {
     var fixture: MetaskScheduleFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     const selection = try createReadyTestCustomProvider(&fixture.control);
     try std.testing.expect(fixture.control.custom_providers.rememberPreference(.{ .source_id = selection.source_id, .model_id = "gpt-5" }).accepted);
     const id = try fixture.schedule();
-    const original = try fixture.models_tmp.dir.readFileAlloc(std.testing.io, "models.json", std.testing.allocator, .limited(64 * 1024));
-    defer std.testing.allocator.free(original);
-    // A newer version wrote models.json: this one lists no provider at all.
-    try fixture.models_tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data = "{\"schema\":4}" });
-    try fixture.restartModels();
-    fixture.clock.now = 2_000;
-    fixture.control.onScheduledTaskTimer();
-    const waiting = fixture.stored(id);
-    try std.testing.expect(waiting.enabled and waiting.health == .ready);
-    try std.testing.expect(waiting.last_occurrence == null);
-    // Back on the version that wrote it, everything is there again.
-    try fixture.models_tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data = original });
+    {
+        fixture.control.stopCustomProviders();
+        var unreadable = try config_file.testing.Unreadable.hold(fixture.models_tmp.dir, "models.json");
+        defer unreadable.release();
+        try fixture.restartModels();
+        fixture.clock.now = 2_000;
+        fixture.control.onScheduledTaskTimer();
+        const waiting = fixture.stored(id);
+        try std.testing.expect(waiting.enabled and waiting.health == .ready);
+        try std.testing.expect(waiting.last_occurrence == null);
+    }
+    // Once it can be read, everything is there again.
     try fixture.restartModels();
     try std.testing.expect(fixture.control.scheduleAdmission(null, fixture.stored(id).binding) == .run);
 }

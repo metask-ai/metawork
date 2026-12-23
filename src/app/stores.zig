@@ -3,7 +3,7 @@ const log = @import("metawork_log_contract");
 const product_control = @import("metawork_product_control");
 const schedule_persistence = @import("product_schedule_persistence");
 const mcp_configuration = @import("metawork_product_mcp").contract;
-const mcp_platform = @import("metawork_mcp_platform");
+const config_file = @import("config_file");
 const fs = @import("metawork_fs_contract");
 const fs_engine = @import("metawork_fs_engine");
 const skill_enablement = @import("metawork_product_skill").enablement;
@@ -40,9 +40,6 @@ pub const Stores = struct {
     skill_enablement_restore_failed: bool = true,
     skill_enablement_restored_bytes: ?[]u8 = null,
     history_relocation: history_store.Store.RelocationOutcome = .none,
-    /// MCP quarantine's Files port. The MCP store points at it, so Stores
-    /// stays where it was initialized.
-    mcp_quarantine_files: fs.Files = undefined,
 
     pub fn init(
         self: *Stores,
@@ -50,35 +47,38 @@ pub const Stores = struct {
         allocator: std.mem.Allocator,
         paths: *const app_paths.Paths,
         sink: ?log.Sink,
-        mcp_quarantine_files: fs.Files,
+        recovery_files: fs.Files,
     ) void {
-        self.initRelocating(io, allocator, paths, sink, mcp_quarantine_files, null);
+        self.initRelocating(io, allocator, paths, sink, recovery_files, null);
     }
 
     /// `relocation` is a move of the whole data root that the paths history
     /// recorded have not followed yet; history applies it while it loads.
-    /// `history_relocation` says how that went.
+    /// `history_relocation` says how that went. A damaged configuration file
+    /// is set aside through `recovery_files`.
     pub fn initRelocating(
         self: *Stores,
         io: std.Io,
         allocator: std.mem.Allocator,
         paths: *const app_paths.Paths,
         sink: ?log.Sink,
-        mcp_quarantine_files: fs.Files,
+        recovery_files: fs.Files,
         relocation: ?product_control.HistoryRelocation,
     ) void {
-        self.* = .{ .allocator = allocator, .mcp_quarantine_files = mcp_quarantine_files };
+        self.* = .{ .allocator = allocator };
+        const recovery: config_file.Recovery = .{ .files = recovery_files, .log_sink = sink };
 
         self.automatic_workspace_configuration =
             openedOrNull(sink, .workbench_config, product_control.AutomaticWorkspaceRootConfigurationFileStore.init(
                 io,
                 paths.workbenchDir(),
             ));
+        if (self.automatic_workspace_configuration) |*store| store.adopt(recovery);
         self.mcp_configuration = openedOrNull(sink, .mcp_configuration, mcp_configuration.FileStore.init(
             io,
             paths.mcpDir(),
         ));
-        if (self.mcp_configuration) |*store| store.quarantine_move = mcp_platform.quarantineMove(&self.mcp_quarantine_files);
+        if (self.mcp_configuration) |*store| store.adopt(recovery);
 
         // Lock order: Task history, checkpoints, attachments, then file changes.
         self.task = openedOrNull(sink, .history, history_store.Store.init(io, allocator, paths.workbenchDir()));
@@ -122,6 +122,7 @@ pub const Stores = struct {
             log.storageOpenFailed(sink, .schedules, err);
             break :failed null;
         };
+        if (self.scheduled_task) |*store| store.adopt(recovery);
         self.scheduled_task_restored_bytes = if (self.scheduled_task) |*store|
             store.loadAllocWithCause(allocator) catch |err| failed: {
                 self.scheduled_task_restore_error = err;
@@ -135,6 +136,7 @@ pub const Stores = struct {
             io,
             paths.workbenchDir(),
         ));
+        if (self.skill_management) |*store| store.adopt(recovery);
         self.skill_management_restore_failed = self.skill_management == null;
         self.skill_management_restored_bytes = if (self.skill_management) |*store|
             store.loadAllocWithCause(allocator) catch |err| failed: {
@@ -149,6 +151,7 @@ pub const Stores = struct {
             io,
             paths.workbenchDir(),
         ));
+        if (self.skill_enablement) |*store| store.adopt(recovery);
         self.skill_enablement_restore_failed = self.skill_enablement == null;
         self.skill_enablement_restored_bytes = if (self.skill_enablement) |*store|
             store.loadAllocWithCause(allocator) catch |err| failed: {
@@ -216,18 +219,9 @@ pub fn commitScheduledTaskStore(
     return .committed;
 }
 
-pub fn recoverScheduledTaskStore(
-    context: ?*anyopaque,
-    bytes: []const u8,
-) product_control.SchedulePersistenceCommit {
-    const store: *schedule_persistence.FileStore = @ptrCast(
-        @alignCast(context orelse return .failed),
-    );
-    store.recoverWithCause(bytes) catch |err| return switch (err) {
-        error.PersistenceOutcomeUnknown => .outcome_unknown,
-        else => if (log.storageFailureOrigin(err) == .environment) .environment_failed else .failed,
-    };
-    return .committed;
+pub fn setAsideScheduledTaskStore(context: ?*anyopaque, reason: anyerror) anyerror!void {
+    const store: *schedule_persistence.FileStore = @ptrCast(@alignCast(context.?));
+    return store.setAside(reason);
 }
 
 pub fn takeTaskRestore(context: ?*anyopaque) anyerror!?product_task.history.RecoveredState {

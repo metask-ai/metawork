@@ -1,7 +1,7 @@
 //! Product Skill enablement policy and durable user/Workspace overrides.
 
 const std = @import("std");
-const no_follow_file = @import("no_follow_file");
+const config_file = @import("config_file");
 const builtin = @import("builtin");
 
 pub const schema_version: u8 = 1;
@@ -287,6 +287,7 @@ pub const Store = struct {
 pub const FileStore = struct {
     io: std.Io,
     dir: std.Io.Dir,
+    recovery: ?config_file.Recovery = null,
 
     pub fn init(io: std.Io, absolute_directory: []const u8) FileStoreError!FileStore {
         if (!std.fs.path.isAbsolute(absolute_directory)) return error.DirectoryUnavailable;
@@ -310,21 +311,23 @@ pub const FileStore = struct {
     }
 
     pub fn loadAllocWithCause(self: *FileStore, allocator: std.mem.Allocator) !?[]u8 {
-        const file = no_follow_file.open(self.dir, self.io, file_name, .{
-            .follow_symlinks = false,
-            .resolve_beneath = true,
-        }) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return err,
-        };
-        defer file.close(self.io);
-        const length = try file.length(self.io);
-        if (length == 0 or length > max_store_bytes) return error.ReadFailed;
-        const bytes = try allocator.alloc(u8, @intCast(length));
-        errdefer allocator.free(bytes);
-        const read = try file.readPositionalAll(self.io, bytes, 0);
-        if (read != length) return error.ReadFailed;
-        return bytes;
+        return self.configFile().load(allocator);
+    }
+
+    /// Sets the file aside when its bytes could not be decoded.
+    pub fn setAside(self: *FileStore, reason: anyerror) !void {
+        return self.configFile().setAside(reason);
+    }
+
+    /// Before the first read: how to set the file aside, and nothing left of
+    /// a write that was interrupted.
+    pub fn adopt(self: *FileStore, recovery: config_file.Recovery) void {
+        self.recovery = recovery;
+        self.configFile().sweep();
+    }
+
+    fn configFile(self: *FileStore) config_file.File {
+        return .{ .config = .skill_enablement, .io = self.io, .dir = self.dir, .name = file_name, .max_bytes = max_store_bytes, .recovery = self.recovery };
     }
 
     pub fn commit(self: *FileStore, bytes: []const u8) FileStoreError!void {
@@ -341,7 +344,7 @@ pub const FileStore = struct {
         const random_hex = std.fmt.bytesToHex(random, .lower);
         var temp_name_storage: [64]u8 = undefined;
         var writer = std.Io.Writer.fixed(&temp_name_storage);
-        try writer.print(".skill-enablement.{s}.tmp", .{random_hex});
+        try writer.print(".{s}.{s}.tmp", .{ self.configFile().config.stem(), random_hex });
         const temp_name = writer.buffered();
         const file = try self.dir.createFile(self.io, temp_name, .{
             .exclusive = true,

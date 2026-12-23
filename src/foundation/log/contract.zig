@@ -3,7 +3,7 @@ const http = @import("metawork_http_contract");
 
 pub const Level = enum { @"error", warn, info, debug };
 pub const Origin = enum { internal, external_service, environment, user, unknown };
-pub const Store = enum { history, checkpoints, attachments, file_changes, schedules, skills, models, mcp_configuration, workbench_config, inbox, settings, drafts, memory };
+pub const Store = enum { history, checkpoints, attachments, file_changes, schedules, skills, models, mcp_configuration, workbench_config, inbox, settings, drafts, memory, web_sites };
 pub const Process = enum { ui, execution, renderer, launch };
 pub const Session = [16]u8;
 pub const max_line = 4096;
@@ -67,7 +67,6 @@ pub const Event = enum {
     @"web_site.serving",
     @"web_site.stopped",
     @"web_site.address_changed",
-    @"web_site.registry_quarantined",
     @"web_site.start_failed",
     @"skill.builtin_unavailable",
     @"skill.operation_failed",
@@ -88,7 +87,6 @@ pub const Event = enum {
     @"mcp.server_removed",
     @"mcp.server_disabled",
     @"mcp.server_enabled",
-    @"mcp.startup_recovery",
     @"run.started",
     @"run.context_compacted",
     @"run.stop_requested",

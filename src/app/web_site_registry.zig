@@ -11,7 +11,9 @@
 //! origin another folder used. A store that cannot be read is never
 //! written over.
 const std = @import("std");
+const config_file = @import("config_file");
 const fs = @import("metawork_fs_contract");
+const log = @import("metawork_log_contract");
 const data_directories = @import("data_directories.zig");
 
 pub const directory_name = data_directories.Directory.@"web-sites".name();
@@ -25,8 +27,6 @@ pub const max_path_bytes = 4096;
 pub const max_file_bytes = 4 * 1024 * 1024;
 
 const prefix = fs.Prefix.init("web-sites");
-const quarantine_stem = ".web-sites.";
-const quarantine_suffix = ".quarantine";
 
 /// The ports one identity hands out, inclusive.
 pub const PortRange = struct {
@@ -150,7 +150,6 @@ pub const Registry = struct {
 
     /// Strict: anything not understood is an error, and nothing in it is trusted.
     pub fn decode(allocator: std.mem.Allocator, ports: PortRange, bytes: []const u8) !Registry {
-        if (bytes.len > max_file_bytes) return error.RegistryTooLarge;
         const parsed = try std.json.parseFromSlice(Wire, allocator, bytes, .{ .ignore_unknown_fields = false });
         defer parsed.deinit();
         const wire = parsed.value;
@@ -198,48 +197,31 @@ pub fn validPath(path: []const u8) bool {
 
 pub const LoadError = error{ OutOfMemory, Unavailable };
 
-pub const Loaded = struct {
-    registry: Registry,
-    /// Why an undecodable file was set aside, when one was.
-    quarantined: ?anyerror = null,
-};
-
 /// Reads the registry in its own `directory`. A missing file is an empty
 /// registry; one that cannot be read leaves the store unavailable and the
-/// file as it is; one that cannot be understood is set aside.
-pub fn load(allocator: std.mem.Allocator, io: std.Io, files: fs.Files, directory: []const u8, ports: PortRange) LoadError!Loaded {
+/// file as it is; a damaged one is set aside.
+pub fn load(allocator: std.mem.Allocator, io: std.Io, files: fs.Files, directory: []const u8, ports: PortRange, log_sink: ?log.Sink) LoadError!Registry {
     var dir = openDirectory(io, files, directory) catch return error.Unavailable;
     defer dir.close(io);
     _ = files.sweep(io, dir, prefix);
-    const file = files.openFile(io, dir, file_name, .{}, null) catch |err| switch (err) {
-        error.NotFound => return .{ .registry = try Registry.initEmpty(allocator, ports) },
-        else => return error.Unavailable,
+    const file: config_file.File = .{
+        .config = .web_sites,
+        .io = io,
+        .dir = dir,
+        .name = file_name,
+        .max_bytes = max_file_bytes,
+        .recovery = .{ .files = files, .log_sink = log_sink },
     };
-    const bytes = blk: {
-        defer file.close(io);
-        const stat = file.stat(io) catch return error.Unavailable;
-        // Larger than anything this schema writes: not understood.
-        if (stat.size > max_file_bytes) break :blk null;
-        const buffer = try allocator.alloc(u8, @intCast(stat.size));
-        errdefer allocator.free(buffer);
-        const count = file.readPositionalAll(io, buffer, 0) catch return error.Unavailable;
-        if (count != buffer.len) return error.Unavailable;
-        break :blk buffer;
-    };
+    const bytes = file.load(allocator) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.Unavailable;
     defer if (bytes) |value| allocator.free(value);
-    const reason: anyerror = if (bytes) |value| reason: {
-        const registry = Registry.decode(allocator, ports, value) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => break :reason err,
-        };
-        return .{ .registry = registry };
-    } else error.RegistryTooLarge;
-    var random: [16]u8 = undefined;
-    io.random(&random);
-    var name_storage: [quarantine_stem.len + 32 + quarantine_suffix.len]u8 = undefined;
-    const name = std.fmt.bufPrint(&name_storage, quarantine_stem ++ "{s}" ++ quarantine_suffix, .{std.fmt.bytesToHex(random, .lower)}) catch unreachable;
-    files.move(io, dir, file_name, dir, name, .exclusive, null) catch return error.Unavailable;
-    return .{ .registry = try Registry.initEmpty(allocator, ports), .quarantined = reason };
+    if (bytes) |value| {
+        if (Registry.decode(allocator, ports, value)) |registry| return registry else |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            file.setAside(err) catch return error.Unavailable;
+        }
+    }
+    return Registry.initEmpty(allocator, ports);
 }
 
 /// Writes `registry` durably. The caller adopts it only after this returns.
@@ -374,7 +356,7 @@ const Fixture = struct {
         var it = dir.iterate();
         var count: usize = 0;
         while (try it.next(testing.io)) |entry| {
-            if (std.mem.startsWith(u8, entry.name, quarantine_stem) and std.mem.endsWith(u8, entry.name, quarantine_suffix)) count += 1;
+            if (std.mem.endsWith(u8, entry.name, ".unseen.quarantine")) count += 1;
         }
         return count;
     }
@@ -384,29 +366,44 @@ test "web site registry: a committed registry survives a reload" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    var loaded = try load(testing.allocator, testing.io, fixture.files(), fixture.directory, test_ports);
-    try testing.expectEqual(@as(?anyerror, null), loaded.quarantined);
-    defer loaded.registry.deinit();
-    try loaded.registry.put(testPath("a"), 40002, 5, no_live);
+    var loaded = try load(testing.allocator, testing.io, fixture.files(), fixture.directory, test_ports, null);
+    defer loaded.deinit();
+    try loaded.put(testPath("a"), 40002, 5, no_live);
     var diagnostic: fs.Diagnostic = undefined;
-    try commit(testing.allocator, testing.io, fixture.files(), fixture.directory, &loaded.registry, &diagnostic);
-    var again = try load(testing.allocator, testing.io, fixture.files(), fixture.directory, test_ports);
-    defer again.registry.deinit();
-    try testing.expectEqual(@as(u16, 40002), again.registry.records.items[again.registry.find(testPath("a")).?].port);
+    try commit(testing.allocator, testing.io, fixture.files(), fixture.directory, &loaded, &diagnostic);
+    var again = try load(testing.allocator, testing.io, fixture.files(), fixture.directory, test_ports, null);
+    defer again.deinit();
+    try testing.expectEqual(@as(u16, 40002), again.records.items[again.find(testPath("a")).?].port);
 }
 
-test "web site registry: an undecodable file is set aside and the registry starts empty" {
+test "web site registry: a damaged file is set aside and the registry starts empty" {
+    for ([_][]const u8{ "{\"schema\":1}", "" }) |damaged| {
+        var fixture: Fixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        try fixture.tmp.dir.createDirPath(testing.io, directory_name);
+        try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = directory_name ++ "/" ++ file_name, .data = damaged });
+        var loaded = try load(testing.allocator, testing.io, fixture.files(), fixture.directory, test_ports, null);
+        defer loaded.deinit();
+        try testing.expectEqual(@as(usize, 0), loaded.records.items.len);
+        try testing.expectEqual(@as(usize, 1), try fixture.quarantineCount());
+        try testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(testing.io, directory_name ++ "/" ++ file_name, .{}));
+    }
+}
+
+test "web site registry: a file that cannot be read is unavailable, not damaged" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     try fixture.tmp.dir.createDirPath(testing.io, directory_name);
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = directory_name ++ "/" ++ file_name, .data = "{\"schema\":1}" });
-    var loaded = try load(testing.allocator, testing.io, fixture.files(), fixture.directory, test_ports);
-    defer loaded.registry.deinit();
-    try testing.expect(loaded.quarantined != null);
-    try testing.expectEqual(@as(usize, 0), loaded.registry.records.items.len);
-    try testing.expectEqual(@as(usize, 1), try fixture.quarantineCount());
-    try testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(testing.io, directory_name ++ "/" ++ file_name, .{}));
+    var dir = try fixture.tmp.dir.openDir(testing.io, directory_name, .{});
+    defer dir.close(testing.io);
+    try dir.writeFile(testing.io, .{ .sub_path = file_name, .data = "{\"schema\":1}" });
+    var unreadable = try config_file.testing.Unreadable.hold(dir, file_name);
+    defer unreadable.release();
+    try testing.expectError(error.Unavailable, load(testing.allocator, testing.io, fixture.files(), fixture.directory, test_ports, null));
+    try testing.expectEqual(@as(usize, 0), try fixture.quarantineCount());
+    _ = try dir.statFile(testing.io, file_name, .{});
 }
 
 test "web site registry: a store that cannot be read is unavailable and left as it is" {
@@ -415,7 +412,7 @@ test "web site registry: a store that cannot be read is unavailable and left as 
     defer fixture.deinit();
     // A file where the directory belongs.
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = directory_name, .data = "keep" });
-    try testing.expectError(error.Unavailable, load(testing.allocator, testing.io, fixture.files(), fixture.directory, test_ports));
+    try testing.expectError(error.Unavailable, load(testing.allocator, testing.io, fixture.files(), fixture.directory, test_ports, null));
     var registry = try Registry.initEmpty(testing.allocator, test_ports);
     defer registry.deinit();
     var diagnostic: fs.Diagnostic = undefined;

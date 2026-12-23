@@ -13,6 +13,7 @@
 //! it stays on disk untouched, out of the index, and can only be deleted.
 
 const std = @import("std");
+const config_file = @import("config_file");
 const fs = @import("metawork_fs_contract");
 const log = @import("metawork_log_contract");
 const format = @import("format.zig");
@@ -71,7 +72,7 @@ pub const SettingsState = enum {
     /// No choice was made: the product default applies.
     default,
     /// The file is there but cannot be read; the product default applies
-    /// and the file is kept until the user chooses again.
+    /// and no choice is saved until the next start reads it again.
     unreadable,
 };
 
@@ -297,23 +298,32 @@ pub const Store = struct {
     }
 
     fn loadSettings(self: *Store) void {
+        self.settings = self.readSettings() catch |err| unreadable: {
+            log.storageOpenFailed(self.log_sink, .memory, err);
+            break :unreadable .unreadable;
+        };
+    }
+
+    fn readSettings(self: *Store) !SettingsState {
+        const file: config_file.File = .{
+            .config = .memory,
+            .io = self.io,
+            .dir = self.root.?,
+            .name = format.settings_name,
+            .max_bytes = format.max_settings_file_bytes,
+            .recovery = .{ .files = self.files, .log_sink = self.log_sink },
+        };
+        const bytes = try file.load(self.allocator) orelse return .default;
+        defer self.allocator.free(bytes);
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
-        const bytes = self.readSmall(arena_state.allocator(), self.root.?, format.settings_name, format.max_settings_file_bytes) catch |err| {
-            self.settings = switch (err) {
-                error.NotFound => .default,
-                else => .unreadable,
-            };
-            self.enabled = default_enabled;
-            return;
+        const settings = format.decodeSettings(arena_state.allocator(), bytes) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            try file.setAside(err);
+            return .default;
         };
-        const settings = format.decodeSettings(arena_state.allocator(), bytes) catch {
-            self.settings = .unreadable;
-            self.enabled = default_enabled;
-            return;
-        };
-        self.settings = .saved;
         self.enabled = settings.enabled;
+        return .saved;
     }
 
     fn readInfo(self: *Store, dir: std.Io.Dir) ?Info {
@@ -562,6 +572,7 @@ pub const Store = struct {
     /// until the next start, where the file decides again.
     pub fn setEnabled(self: *Store, enabled: bool) std.mem.Allocator.Error!SettingsOutcome {
         const root = self.root orelse return .unavailable;
+        if (self.settings == .unreadable) return .unavailable;
         const bytes = try format.encodeSettings(self.allocator, enabled);
         defer self.allocator.free(bytes);
         var diagnostic: fs.Diagnostic = undefined;

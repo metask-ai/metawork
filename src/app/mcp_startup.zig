@@ -4,8 +4,7 @@ const native_sdk = @import("native_sdk");
 const agent = @import("metawork_agent");
 const mcp_configuration = @import("metawork_product_mcp").contract;
 const mcp_platform = @import("metawork_mcp_platform");
-const fs = @import("metawork_fs_contract");
-const fs_engine = @import("metawork_fs_engine");
+const config_file = @import("config_file");
 
 const runtime_limits: agent.McpRuntimeLimits = .{};
 
@@ -64,87 +63,28 @@ pub fn prepare(
             ),
             .management_health = .recovery_required,
         };
-    var empty_storage: [256]u8 = undefined;
-    const empty_registry = mcp_configuration.encode(&empty_storage, .{
-        .schema_version = mcp_configuration.schema_version,
-        .generation = 1,
-        .oauth_operation = null,
-        .servers = &.{},
-    }, configuration_limits) catch unreachable;
-    const resumed = configuration_store.resumeQuarantineScope(std.heap.c_allocator, empty_registry) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
+    var restored_bytes = configuration_store.loadAllocWithCause(std.heap.c_allocator) catch |err| damaged: {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (!config_file.isDamage(err)) {
             log.storageOpenFailed(sink, .mcp_configuration, err);
-            return quarantineFailure(err);
-        },
-    };
-    if (resumed) |scope| recordQuarantine(sink, scope);
-    var diagnostic: mcp_configuration.RecoveryDiagnostic = if (configuration_store.hasQuarantine() catch |err| {
-        log.storageOpenFailed(sink, .mcp_configuration, err);
-        return unavailable(.read_failed, .recovery_required, .read_failed);
-    })
-        .quarantined_credentials_retained
-    else
-        .none;
-    // A pre-existing directory proves retention, but does not identify a new move.
-    if (diagnostic == .quarantined_credentials_retained and resumed == null) {
-        if (sink) |observer| observer.record(.warn, .@"mcp.startup_recovery", .{ .diagnostic = diagnostic, .origin = log.Origin.unknown });
-    }
-    var restored_bytes = configuration_store.loadAllocWithCause(std.heap.c_allocator) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            log.storageOpenFailed(sink, .mcp_configuration, err);
-            return unavailable(.read_failed, .recovery_required, .read_failed);
-        },
+            return unavailable(.read_failed);
+        }
+        configuration_store.setAside(err) catch |failure| return setAsideFailed(sink, failure);
+        break :damaged null;
     };
     defer if (restored_bytes) |bytes| std.heap.c_allocator.free(bytes);
-    var registry_corrupt = false;
     var source_schema_version: ?u8 = null;
-    var restored_registry: ?std.json.Parsed(mcp_configuration.RegistryWire) = if (restored_bytes) |bytes| registry: {
-        source_schema_version = mcp_configuration.registrySourceSchemaVersion(
-            std.heap.c_allocator,
-            bytes,
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                logSchemaFailure(sink, bytes, null, mcp_configuration.schema_version, err);
-                registry_corrupt = true;
-                break :registry null;
-            },
-        };
-        const decoded = mcp_configuration.decode(
-            std.heap.c_allocator,
-            bytes,
-            configuration_limits,
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                logSchemaFailure(sink, bytes, source_schema_version, mcp_configuration.schema_version, err);
-                registry_corrupt = true;
-                break :registry null;
-            },
-        };
-        break :registry decoded;
-    } else null;
-    defer if (restored_registry) |*registry| registry.deinit();
-    if (registry_corrupt) {
-        if (source_schema_version) |version| {
-            if (version != 1 and version != 2 and version != 3 and version != mcp_configuration.schema_version)
-                return unavailable(.corrupt, .recovery_required, .unrecognized_format);
+    var restored_registry: ?std.json.Parsed(mcp_configuration.RegistryWire) = if (restored_bytes) |bytes|
+        decodeRegistry(bytes, &source_schema_version) catch |err| damaged: {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            configuration_store.setAside(err) catch |failure| return setAsideFailed(sink, failure);
+            std.heap.c_allocator.free(bytes);
+            restored_bytes = null;
+            break :damaged null;
         }
-        configuration_store.quarantine(std.heap.c_allocator, .registry, empty_registry) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                log.storageOpenFailed(sink, .mcp_configuration, err);
-                return quarantineFailure(err);
-            },
-        };
-        recordQuarantine(sink, .registry);
-        try replaceRestoredBytes(&restored_bytes, empty_registry);
-        restored_registry = try mcp_configuration.decode(std.heap.c_allocator, restored_bytes.?, configuration_limits);
-        source_schema_version = mcp_configuration.schema_version;
-        diagnostic = .quarantined_credentials_retained;
-    }
+    else
+        null;
+    defer if (restored_registry) |*registry| registry.deinit();
     const credential_store = if (credential_store_optional) |value| value else return error.RuntimeUnavailable;
     var recovery_failed = false;
     var management_health: mcp_configuration.StoreHealth = .ready;
@@ -159,30 +99,14 @@ pub fn prepare(
             log.storageOpenFailed(sink, .mcp_configuration, err);
             recovery_failed = true;
             management_health = .outcome_unknown;
-            diagnostic = .journal_recovery_failed;
         },
         error.TransactionCorrupt, error.TransactionGenerationMismatch, error.TransactionRegistryMismatch => {
-            const isolated = quarantineJournal(configuration_store, empty_registry, sink, err) catch |quarantine_err| switch (quarantine_err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    log.storageOpenFailed(sink, .mcp_configuration, quarantine_err);
-                    return quarantineFailure(quarantine_err);
-                },
-            };
-            if (isolated) {
-                recordQuarantine(sink, .journal);
-                diagnostic = .quarantined_credentials_retained;
-            } else {
-                recovery_failed = true;
-                management_health = .recovery_required;
-                diagnostic = .unrecognized_format;
-            }
+            configuration_store.setAsideTransaction(err) catch |failure| return setAsideFailed(sink, failure);
         },
         else => {
             log.storageOpenFailed(sink, .mcp_configuration, err);
             recovery_failed = true;
             management_health = .recovery_required;
-            diagnostic = .journal_recovery_failed;
         },
     };
     var migrations_applied: u32 = 0;
@@ -315,7 +239,7 @@ pub fn prepare(
             }
         }
     }
-    var preparation = try mcp_configuration.prepare(
+    const preparation = try mcp_configuration.prepare(
         std.heap.c_allocator,
         restored_bytes,
         true,
@@ -324,7 +248,6 @@ pub fn prepare(
         configuration_limits,
     );
     if (management_health == .ready and !recovery_failed) log.storageOpened(sink, .mcp_configuration, mcp_configuration.schema_version, migrations_applied);
-    preparation.recovery_diagnostic = diagnostic;
     return .{
         .preparation = preparation,
         .management_health = managementHealthAfterPreparation(
@@ -334,57 +257,21 @@ pub fn prepare(
     };
 }
 
-fn recordQuarantine(sink: ?log.Sink, scope: mcp_configuration.QuarantineScope) void {
-    if (sink) |observer| observer.record(.warn, .@"storage.quarantined", .{ .store = log.Store.mcp_configuration, .kind = scope, .origin = log.Origin.unknown });
+fn decodeRegistry(bytes: []const u8, source_schema_version: *?u8) !std.json.Parsed(mcp_configuration.RegistryWire) {
+    source_schema_version.* = try mcp_configuration.registrySourceSchemaVersion(std.heap.c_allocator, bytes);
+    return mcp_configuration.decode(std.heap.c_allocator, bytes, configuration_limits);
 }
 
-fn diagnosticSchemaVersion(comptime T: type, bytes: []const u8) !T {
-    const parsed = try std.json.parseFromSlice(struct { schema_version: T }, std.heap.c_allocator, bytes, .{ .ignore_unknown_fields = true });
-    defer parsed.deinit();
-    return parsed.value.schema_version;
+fn setAsideFailed(sink: ?log.Sink, failure: anyerror) Preparation {
+    log.storageOpenFailed(sink, .mcp_configuration, failure);
+    return unavailable(.corrupt);
 }
 
-fn logSchemaFailure(sink: ?log.Sink, bytes: []const u8, version: ?u8, supported: u8, failure: anyerror) void {
-    const observer = sink orelse return;
-    const future = if (version) |v| v > supported else probe: {
-        // Use the wire decoder's integer coercion, including decimals and exponents.
-        const decoded = diagnosticSchemaVersion(i64, bytes) catch |err| {
-            if (err != error.Overflow) break :probe false;
-            // The integer decoder checked integrality before reporting overflow.
-            // Only the sign of an out-of-range version matters here.
-            const wide = diagnosticSchemaVersion(f128, bytes) catch break :probe false;
-            break :probe wide > 0;
-        };
-        break :probe decoded > supported;
-    };
-    log.storageOpenFailed(observer, .mcp_configuration, if (future) error.VersionUnknown else failure);
-}
-
-fn quarantineJournal(store: *mcp_configuration.FileStore, empty_registry: []const u8, sink: ?log.Sink, recovery_error: anyerror) !bool {
-    const bytes = (try store.loadTransactionAlloc(std.heap.c_allocator)) orelse {
-        log.storageOpenFailed(sink, .mcp_configuration, recovery_error);
-        return false;
-    };
-    defer std.heap.c_allocator.free(bytes);
-    const version = mcp_configuration.registrySourceSchemaVersion(std.heap.c_allocator, bytes) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => null,
-    };
-    logSchemaFailure(sink, bytes, version, mcp_configuration.transaction_schema_version, recovery_error);
-    if (version) |value| if (value != mcp_configuration.transaction_schema_version) return false;
-    try store.quarantine(std.heap.c_allocator, .journal, empty_registry);
-    return true;
-}
-
-fn unavailable(reason: mcp_configuration.UnavailableReason, health: mcp_configuration.StoreHealth, diagnostic: mcp_configuration.RecoveryDiagnostic) Preparation {
+fn unavailable(reason: mcp_configuration.UnavailableReason) Preparation {
     return .{
-        .preparation = .{ .allocator = std.heap.c_allocator, .state = .{ .unavailable = reason }, .recovery_diagnostic = diagnostic },
-        .management_health = health,
+        .preparation = .{ .allocator = std.heap.c_allocator, .state = .{ .unavailable = reason } },
+        .management_health = .recovery_required,
     };
-}
-
-fn quarantineFailure(err: mcp_configuration.FileStoreError) Preparation {
-    return unavailable(if (err == error.ReadFailed) .read_failed else .corrupt, if (err == error.PersistenceOutcomeUnknown) .outcome_unknown else .recovery_required, if (err == error.PersistenceOutcomeUnknown) .quarantine_outcome_unknown else .quarantine_failed);
 }
 
 fn replaceRestoredBytes(slot: *?[]u8, bytes: []const u8) std.mem.Allocator.Error!void {
@@ -404,19 +291,6 @@ fn managementHealthAfterPreparation(
         else
             .recovery_required,
     };
-}
-
-/// The real quarantine move over one engine shared by the tests here; it
-/// takes no lock and holds nothing to release.
-var test_engine: fs_engine.Engine = undefined;
-var test_files: ?fs.Files = null;
-
-fn testQuarantineMove() mcp_configuration.QuarantineMove {
-    if (test_files == null) {
-        test_engine.init(std.testing.io);
-        test_files = test_engine.files(0);
-    }
-    return mcp_platform.quarantineMove(&test_files.?);
 }
 
 test "MCP startup keeps registry limits within AgentCore authority bounds" {
@@ -443,7 +317,7 @@ test "MCP startup keeps registry limits within AgentCore authority bounds" {
     try std.testing.expectEqual(@as(usize, 0), manifest.entries.len);
 }
 
-test "MCP startup classifies registry and journal together without deleting quarantined credentials" {
+test "MCP startup sets a damaged registry or journal aside and deletes no credential" {
     const Probe = struct {
         var deletions: usize = 0;
         fn remove(_: ?*anyopaque, _: native_sdk.platform.CredentialKey) anyerror!void {
@@ -456,37 +330,30 @@ test "MCP startup classifies registry and journal together without deleting quar
     const Case = struct {
         registry: ?[]const u8,
         transaction: ?[]const u8,
-        generation: ?u64,
-        ready: bool = true,
-        isolated: bool = true,
-        future_version: bool = false,
-        diagnostic: mcp_configuration.RecoveryDiagnostic = .quarantined_credentials_retained,
+        /// What starts once the damaged part is gone.
+        generation: ?u64 = null,
+        aside: usize,
     };
     for ([_]Case{
-        .{ .registry = "{broken\r\n", .transaction = journal, .generation = 1 },
-        .{ .registry = "", .transaction = journal, .generation = 1 },
-        .{ .registry = current, .transaction = "{broken-journal\r\n", .generation = 4 },
-        .{ .registry = current, .transaction = journal, .generation = 4 },
-        .{ .registry = null, .transaction = "{\"schema_version\":1,\"base_generation\":5,\"target_generation\":6,\"candidate_locators\":[\"orphan\"],\"retired_locators\":[]}", .generation = null },
-        .{ .registry = "{\"schema_version\":256,\"generation\":4,\"servers\":[]}", .transaction = journal, .generation = 1, .future_version = true },
-        .{ .registry = current, .transaction = "{\"schema_version\":256}", .generation = 4, .future_version = true },
-        .{ .registry = "{\"schema_version\":256.0,\"generation\":4,\"servers\":[]}", .transaction = null, .generation = 1, .future_version = true },
-        .{ .registry = current, .transaction = "{\"schema_version\":256.0,\"base_generation\":4,\"target_generation\":5,\"candidate_locators\":[],\"retired_locators\":[]}", .generation = 4, .future_version = true },
-        .{ .registry = "{\"schema_version\":5,\"generation\":4,\"servers\":[]}", .transaction = journal, .generation = null, .ready = false, .isolated = false, .future_version = true, .diagnostic = .unrecognized_format },
-        .{ .registry = current, .transaction = "{\"schema_version\":2}", .generation = null, .ready = false, .isolated = false, .future_version = true, .diagnostic = .unrecognized_format },
+        .{ .registry = "{broken\r\n", .transaction = journal, .aside = 2 },
+        .{ .registry = "", .transaction = journal, .aside = 2 },
+        .{ .registry = &(.{' '} ** (mcp_configuration.max_store_bytes + 1)), .transaction = journal, .aside = 2 },
+        .{ .registry = "{broken", .transaction = null, .aside = 1 },
+        .{ .registry = "{\"schema_version\":5,\"generation\":4,\"servers\":[]}", .transaction = journal, .aside = 2 },
+        .{ .registry = "{\"schema_version\":256,\"generation\":4,\"servers\":[]}", .transaction = journal, .aside = 2 },
+        .{ .registry = current, .transaction = "{broken-journal\r\n", .generation = 4, .aside = 1 },
+        .{ .registry = current, .transaction = "", .generation = 4, .aside = 1 },
+        .{ .registry = current, .transaction = "{\"schema_version\":2}", .generation = 4, .aside = 1 },
+        .{ .registry = current, .transaction = journal, .generation = 4, .aside = 1 },
+        .{ .registry = null, .transaction = "{\"schema_version\":1,\"base_generation\":5,\"target_generation\":6,\"candidate_locators\":[\"orphan\"],\"retired_locators\":[]}", .aside = 1 },
     }) |case| {
-        var tmp = std.testing.tmpDir(.{});
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
         const lock = try tmp.dir.createFile(std.testing.io, "fixture.lock", .{ .read = true, .truncate = false });
         defer lock.close(std.testing.io);
-        var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = testQuarantineMove() };
-        if (case.registry) |bytes| {
-            if (bytes.len == 0) {
-                const file = try tmp.dir.createFile(std.testing.io, mcp_configuration.file_name, .{});
-                file.close(std.testing.io);
-            } else try store.commit(bytes);
-        }
-        if (case.transaction) |bytes| try store.commitTransaction(bytes);
+        var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock };
+        if (case.registry) |bytes| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = mcp_configuration.file_name, .data = bytes });
+        if (case.transaction) |bytes| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = mcp_configuration.transaction_file_name, .data = bytes });
         const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
         defer harness.destroy(std.testing.allocator);
         var credentials: mcp_platform.CredentialStore = .{ .io = std.testing.io, .runtime = &harness.runtime, .main_thread_id = std.Thread.getCurrentId() };
@@ -494,36 +361,32 @@ test "MCP startup classifies registry and journal together without deleting quar
         try std.testing.expect(effects.create_fn(effects.context, "orphan", "preserved-secret-fixture"));
         Probe.deletions = 0;
         harness.runtime.options.platform.services.delete_credential_fn = Probe.remove;
-        for (0..2) |boot| {
-            var records: log.testing.Records = .{};
-            var restored = try prepare(&store, &credentials, records.sink());
+
+        // Nothing can be set aside: MCP stays off and both files stay.
+        var stuck = try prepare(&store, &credentials, null);
+        defer stuck.preparation.deinit();
+        try std.testing.expectEqual(mcp_configuration.PreparationState{ .unavailable = .corrupt }, stuck.preparation.state);
+        try std.testing.expectEqual(mcp_configuration.StoreHealth.recovery_required, stuck.management_health);
+        try expectFile(tmp.dir, mcp_configuration.file_name, case.registry);
+        try expectFile(tmp.dir, mcp_configuration.transaction_file_name, case.transaction);
+
+        store.recovery = config_file.testing.recovery(null);
+        for (0..2) |_| {
+            var restored = try prepare(&store, &credentials, null);
             defer restored.preparation.deinit();
-            if (case.future_version and (!case.isolated or boot == 0))
-                try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "mcp_configuration", .@"error" = "VersionUnknown", .origin = "user" });
-            if (!case.isolated) {
-                try std.testing.expectEqual(1, records.count);
-            } else if (boot == 0) {
-                try records.expect(1, .@"storage.quarantined", .warn, .{ .store = "mcp_configuration", .kind = if (case.generation == 1) "registry" else "journal", .origin = "unknown" });
-            } else {
-                try records.expect(0, .@"mcp.startup_recovery", .warn, .{ .diagnostic = "quarantined_credentials_retained", .origin = "unknown" });
-            }
-            try std.testing.expectEqual(case.diagnostic, restored.preparation.recovery_diagnostic);
+            try std.testing.expectEqual(mcp_configuration.StoreHealth.ready, restored.management_health);
             try std.testing.expectEqual(case.generation, restored.preparation.generation());
-            try std.testing.expectEqual(if (case.ready) mcp_configuration.StoreHealth.ready else .recovery_required, restored.management_health);
-            try std.testing.expectEqual(!case.ready, restored.preparation.state == .unavailable);
-            try std.testing.expectEqual(@as(usize, 0), Probe.deletions);
-            try std.testing.expectEqual(case.isolated, try store.hasQuarantine());
-        }
-        if (case.registry) |original| {
-            if (std.mem.eql(u8, original, current) or !case.isolated) {
-                const bytes = (try store.loadAlloc(std.testing.allocator)).?;
-                defer std.testing.allocator.free(bytes);
-                try std.testing.expectEqualStrings(original, bytes);
+            try std.testing.expect(restored.preparation.state != .unavailable);
+            try std.testing.expectEqual(0, Probe.deletions);
+            try expectFile(tmp.dir, mcp_configuration.file_name, if (case.generation != null) case.registry else null);
+            try expectFile(tmp.dir, mcp_configuration.transaction_file_name, null);
+            var aside: usize = 0;
+            var entries = tmp.dir.iterate();
+            while (try entries.next(std.testing.io)) |entry| {
+                if (std.mem.endsWith(u8, entry.name, ".quarantine")) aside += 1;
             }
+            try std.testing.expectEqual(case.aside, aside);
         }
-        const remaining = try store.loadTransactionAlloc(std.testing.allocator);
-        defer if (remaining) |bytes| std.testing.allocator.free(bytes);
-        if (case.isolated) try std.testing.expect(remaining == null) else try std.testing.expectEqualStrings(case.transaction.?, remaining.?);
         const secret = credentials.resolveSecret(std.testing.allocator, "orphan");
         try std.testing.expect(secret == .value);
         defer {
@@ -534,12 +397,21 @@ test "MCP startup classifies registry and journal together without deleting quar
     }
 }
 
+fn expectFile(dir: std.Io.Dir, name: []const u8, expected: ?[]const u8) !void {
+    const bytes = dir.readFileAlloc(std.testing.io, name, std.testing.allocator, .limited(1024 * 1024)) catch |err| {
+        if (err != error.FileNotFound) return err;
+        return std.testing.expect(expected == null);
+    };
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqualStrings(expected orelse return error.TestUnexpectedResult, bytes);
+}
+
 test "MCP startup migrates schema 3 and retires only the credentials its installation records held" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const lock = try tmp.dir.createFile(std.testing.io, "fixture.lock", .{ .read = true, .truncate = false });
     defer lock.close(std.testing.io);
-    var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = testQuarantineMove() };
+    var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .recovery = config_file.testing.recovery(null) };
     var slots = [_]mcp_configuration.SecretSlotWire{.{ .name = "TOKEN", .credential_ref = "v1/kept-slot" }};
     var servers = [_]mcp_configuration.ServerWire{.{
         .id = "mcp-00000000000000000001",
@@ -651,13 +523,12 @@ test "MCP startup does not turn read failure into empty configuration" {
     const lock = try tmp.dir.createFile(std.testing.io, "fixture.lock", .{ .read = true, .truncate = false });
     defer lock.close(std.testing.io);
     try tmp.dir.createDir(std.testing.io, mcp_configuration.file_name, .default_dir);
-    var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = testQuarantineMove() };
+    var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .recovery = config_file.testing.recovery(null) };
     var restored = try prepare(&store, null, null);
     defer restored.preparation.deinit();
     try std.testing.expectEqual(mcp_configuration.PreparationState{ .unavailable = .read_failed }, restored.preparation.state);
-    try std.testing.expectEqual(mcp_configuration.RecoveryDiagnostic.read_failed, restored.preparation.recovery_diagnostic);
     try std.testing.expectEqual(mcp_configuration.StoreHealth.recovery_required, restored.management_health);
-    try std.testing.expect(!(try store.hasQuarantine()));
+    try std.testing.expectEqual(.directory, (try tmp.dir.statFile(std.testing.io, mcp_configuration.file_name, .{})).kind);
 }
 
 test "MCP startup keeps the supported schema one migration policy" {
@@ -665,7 +536,7 @@ test "MCP startup keeps the supported schema one migration policy" {
     defer tmp.cleanup();
     const lock = try tmp.dir.createFile(std.testing.io, "fixture.lock", .{ .read = true, .truncate = false });
     defer lock.close(std.testing.io);
-    var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = testQuarantineMove() };
+    var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .recovery = config_file.testing.recovery(null) };
     try store.commit("{\"schema_version\":1,\"generation\":7,\"servers\":[]}");
     const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
     defer harness.destroy(std.testing.allocator);
@@ -674,64 +545,9 @@ test "MCP startup keeps the supported schema one migration policy" {
     defer restored.preparation.deinit();
     try std.testing.expectEqual(@as(?u64, 7), restored.preparation.generation());
     try std.testing.expectEqual(mcp_configuration.StoreHealth.ready, restored.management_health);
-    try std.testing.expectEqual(mcp_configuration.RecoveryDiagnostic.none, restored.preparation.recovery_diagnostic);
     const bytes = (try store.loadAlloc(std.testing.allocator)).?;
     defer std.testing.allocator.free(bytes);
     try std.testing.expectEqual(mcp_configuration.schema_version, try mcp_configuration.registrySourceSchemaVersion(std.testing.allocator, bytes));
-    try std.testing.expect(!(try store.hasQuarantine()));
-}
-
-test "MCP startup keeps quarantine write failure and unknown outcome unavailable until restart recovery" {
-    const Probe = struct {
-        var base: std.Io = undefined;
-        var unknown: bool = false;
-        var fail_sync: bool = false;
-        fn move(_: ?*anyopaque, io: std.Io, old: std.Io.Dir, new: std.Io.Dir, request: mcp_configuration.QuarantineMove.Request) mcp_configuration.FileStoreError!void {
-            if (request == .journal and !unknown) return error.WriteFailed;
-            try testQuarantineMove().move(io, old, new, request);
-            if (request == .journal) fail_sync = true;
-        }
-        fn sync(raw: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
-            if (fail_sync) {
-                fail_sync = false;
-                return error.InputOutput;
-            }
-            return base.vtable.fileSync(raw, file);
-        }
-    };
-    for ([_]bool{ false, true }) |unknown| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        const lock = try tmp.dir.createFile(std.testing.io, "fixture.lock", .{ .read = true, .truncate = false });
-        defer lock.close(std.testing.io);
-        var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .quarantine_move = testQuarantineMove() };
-        try store.commit("broken registry");
-        try store.commitTransaction("broken journal");
-        const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
-        defer harness.destroy(std.testing.allocator);
-        var credentials: mcp_platform.CredentialStore = .{ .io = std.testing.io, .runtime = &harness.runtime, .main_thread_id = std.Thread.getCurrentId() };
-        Probe.base = std.testing.io;
-        Probe.unknown = unknown;
-        Probe.fail_sync = false;
-        var vtable = std.testing.io.vtable.*;
-        store.quarantine_move = .{ .move_fn = Probe.move };
-        vtable.fileSync = Probe.sync;
-        store.io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
-        var failed = try prepare(&store, &credentials, null);
-        defer failed.preparation.deinit();
-        try std.testing.expect(failed.preparation.state == .unavailable);
-        try std.testing.expectEqual(if (unknown) mcp_configuration.StoreHealth.outcome_unknown else .recovery_required, failed.management_health);
-        try std.testing.expectEqual(if (unknown) mcp_configuration.RecoveryDiagnostic.quarantine_outcome_unknown else .quarantine_failed, failed.preparation.recovery_diagnostic);
-        store.io = std.testing.io;
-        store.quarantine_move = testQuarantineMove();
-        var records: log.testing.Records = .{};
-        var recovered = try prepare(&store, &credentials, records.sink());
-        defer recovered.preparation.deinit();
-        try records.expect(0, .@"storage.quarantined", .warn, .{ .store = "mcp_configuration", .kind = "registry", .origin = "unknown" });
-        try std.testing.expectEqual(mcp_configuration.StoreHealth.ready, recovered.management_health);
-        try std.testing.expectEqual(@as(?u64, 1), recovered.preparation.generation());
-        try std.testing.expectEqual(mcp_configuration.RecoveryDiagnostic.quarantined_credentials_retained, recovered.preparation.recovery_diagnostic);
-    }
 }
 
 test "MCP wire decoders accept integral decimal schema versions" {
@@ -751,22 +567,4 @@ test "MCP wire decoders accept integral decimal schema versions" {
     );
     defer supported_journal.deinit();
     try std.testing.expectEqual(1, supported_journal.value.schema_version);
-}
-
-test "MCP startup schema diagnostics use the integer decoder's numeric precision" {
-    const Case = struct { version: []const u8, future: bool };
-    inline for ([_]Case{
-        .{ .version = "2.56e2", .future = true },
-        .{ .version = "9223372036854775808", .future = true },
-        .{ .version = "-9223372036854775809", .future = false },
-        .{ .version = "256.000000000000000001", .future = false },
-    }) |case| {
-        var records: log.testing.Records = .{};
-        logSchemaFailure(records.sink(), "{\"schema_version\":" ++ case.version ++ "}", null, mcp_configuration.schema_version, error.RegistryCorrupt);
-        try records.expect(0, .@"storage.open_failed", .@"error", .{
-            .store = "mcp_configuration",
-            .@"error" = if (case.future) "VersionUnknown" else "RegistryCorrupt",
-            .origin = if (case.future) "user" else "unknown",
-        });
-    }
 }

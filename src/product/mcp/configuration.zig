@@ -4,6 +4,7 @@
 
 const log = @import("metawork_log_contract");
 const std = @import("std");
+const config_file = @import("config_file");
 const no_follow_file = @import("no_follow_file");
 const http_contract = @import("metawork_http_contract");
 const builtin = @import("builtin");
@@ -3540,7 +3541,6 @@ pub const ResolvedCredential = struct {
 pub const Preparation = struct {
     allocator: std.mem.Allocator,
     state: PreparationState,
-    recovery_diagnostic: RecoveryDiagnostic = .none,
     registry: ?std.json.Parsed(RegistryWire) = null,
     server_states: []ServerPreparationState = &.{},
     credentials: []ResolvedCredential = &.{},
@@ -4720,13 +4720,13 @@ pub fn encode(output: []u8, registry: RegistryWire, limits: Limits) Error![]cons
     return encoded;
 }
 
-/// Reads the MCP files in `dir` without taking the registry lock,
-/// quarantining or changing anything, for a move of every MCP credential to
+/// Reads the MCP files in `dir` without taking the registry lock, setting
+/// anything aside or changing it, for a move of every MCP credential to
 /// another service: every locator the registry refers to and every locator
-/// an unfinished transaction names. Files set aside under `.quarantine/` are
-/// not read, so what only they refer to stays where it is, as evidence. Null
-/// when neither file exists; an error when this version cannot read one of
-/// them, which MCP startup then handles by its own recovery rules.
+/// an unfinished transaction names. Files set aside earlier are not read, so
+/// what only they refer to stays where it is. Null when neither file exists;
+/// an error when this version cannot read one of them, which MCP startup
+/// then handles by its own recovery rules.
 /// Everything returned is allocated in `arena`.
 pub fn readCredentialLocators(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, limits: Limits) !?[]const []const u8 {
     const registry_bytes = try readBounded(arena, io, dir, file_name, max_store_bytes);
@@ -6127,71 +6127,7 @@ fn oneOf(value: []const u8, choices: []const []const u8) bool {
     return false;
 }
 
-pub const RecoveryDiagnostic = enum {
-    none,
-    quarantined_credentials_retained,
-    read_failed,
-    unrecognized_format,
-    quarantine_failed,
-    quarantine_outcome_unknown,
-    journal_recovery_failed,
-};
-
-pub const QuarantineScope = enum {
-    registry,
-    journal,
-
-    fn pendingName(scope: QuarantineScope) []const u8 {
-        return switch (scope) {
-            .registry => "pending-registry",
-            .journal => "pending-journal",
-        };
-    }
-};
-
-const quarantine_directory = ".quarantine";
-const QuarantineIntent = struct {
-    journal_present: bool,
-    registry_hash: [32]u8,
-    journal_hash: [32]u8,
-};
-
-/// Product chooses the move; Application owns the atomic, non-replacing effect.
-/// Directory handles are borrowed only for the synchronous call.
-pub const QuarantineMove = struct {
-    pub const Request = union(enum) {
-        registry,
-        journal,
-        finish: struct { scope: QuarantineScope, nonce: [8]u8 },
-
-        pub fn sourceName(self: Request) []const u8 {
-            return switch (self) {
-                .registry => file_name,
-                .journal => transaction_file_name,
-                .finish => |value| value.scope.pendingName(),
-            };
-        }
-
-        pub fn targetName(self: Request, storage: *[25]u8) []const u8 {
-            return switch (self) {
-                .registry => file_name,
-                .journal => transaction_file_name,
-                .finish => |value| std.fmt.bufPrint(storage, "finished-{s}", .{std.fmt.bytesToHex(value.nonce, .lower)}) catch unreachable,
-            };
-        }
-    };
-
-    context: ?*anyopaque = null,
-    move_fn: ?*const fn (?*anyopaque, std.Io, std.Io.Dir, std.Io.Dir, Request) FileStoreError!void = null,
-
-    pub fn move(self: QuarantineMove, io: std.Io, source: std.Io.Dir, target: std.Io.Dir, request: Request) FileStoreError!void {
-        const effect = self.move_fn orelse return error.WriteFailed;
-        try effect(self.context, io, source, target, request);
-    }
-};
-
 pub const testing = if (builtin.is_test) struct {
-    pub const quarantine_directory_name = quarantine_directory;
     pub const limits = test_limits;
 } else struct {};
 
@@ -6199,7 +6135,7 @@ pub const FileStore = struct {
     io: std.Io,
     dir: std.Io.Dir,
     lock_file: std.Io.File,
-    quarantine_move: QuarantineMove = .{},
+    recovery: ?config_file.Recovery = null,
 
     pub fn init(io: std.Io, absolute_directory: []const u8) FileStoreError!FileStore {
         if (!std.fs.path.isAbsolute(absolute_directory))
@@ -6222,40 +6158,55 @@ pub const FileStore = struct {
         self.* = undefined;
     }
 
-    pub fn loadAlloc(self: *FileStore, allocator: std.mem.Allocator) FileStoreError!?[]u8 {
-        return self.loadNamedAlloc(allocator, file_name, max_store_bytes);
+    /// Before the first read: how to set a file aside, and nothing left of a
+    /// write that was interrupted.
+    pub fn adopt(self: *FileStore, recovery: config_file.Recovery) void {
+        self.recovery = recovery;
+        self.registryFile().sweep();
+        self.transactionFile().sweep();
     }
 
+    pub fn loadAlloc(self: *FileStore, allocator: std.mem.Allocator) FileStoreError!?[]u8 {
+        return self.loadAllocWithCause(allocator) catch |err| return narrowReadFailure(err);
+    }
+
+    /// `config_file.isDamage` tells a registry to set aside from one that
+    /// could not be read.
     pub fn loadAllocWithCause(self: *FileStore, allocator: std.mem.Allocator) !?[]u8 {
-        return self.readNamed(allocator, file_name, max_store_bytes);
+        return self.registryFile().read(allocator);
     }
 
     pub fn loadTransactionAlloc(
         self: *FileStore,
         allocator: std.mem.Allocator,
     ) FileStoreError!?[]u8 {
-        return self.loadNamedAlloc(allocator, transaction_file_name, max_transaction_bytes);
+        return self.transactionFile().read(allocator) catch |err| return narrowReadFailure(err);
     }
 
-    fn loadNamedAlloc(
-        self: *FileStore,
-        allocator: std.mem.Allocator,
-        name: []const u8,
-        max_bytes: usize,
-    ) FileStoreError!?[]u8 {
-        return self.readNamed(allocator, name, max_bytes) catch |err| switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => error.ReadFailed,
-        };
+    /// Sets a damaged registry aside. The journal goes first: against a
+    /// registry that is gone it could still name keys to delete, and nothing
+    /// says any more that nobody uses them.
+    pub fn setAside(self: *FileStore, reason: anyerror) !void {
+        try self.setAsideTransaction(reason);
+        try self.registryFile().setAside(reason);
     }
 
-    fn readNamed(
-        self: *FileStore,
-        allocator: std.mem.Allocator,
-        name: []const u8,
-        max_bytes: usize,
-    ) !?[]u8 {
-        return readBounded(allocator, self.io, self.dir, name, max_bytes);
+    /// Sets aside a journal that is damaged or belongs to another registry.
+    /// The keys it names stay in the credential store.
+    pub fn setAsideTransaction(self: *FileStore, reason: anyerror) !void {
+        try self.transactionFile().setAside(reason);
+    }
+
+    fn registryFile(self: *FileStore) config_file.File {
+        return .{ .config = .connectors, .io = self.io, .dir = self.dir, .name = file_name, .max_bytes = max_store_bytes, .recovery = self.recovery };
+    }
+
+    fn transactionFile(self: *FileStore) config_file.File {
+        return .{ .config = .connector_change, .io = self.io, .dir = self.dir, .name = transaction_file_name, .max_bytes = max_transaction_bytes, .recovery = self.recovery };
+    }
+
+    fn narrowReadFailure(err: anyerror) FileStoreError {
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.ReadFailed;
     }
 
     pub fn commit(self: *FileStore, bytes: []const u8) FileStoreError!void {
@@ -6264,7 +6215,7 @@ pub const FileStore = struct {
 
     pub fn commitWithCause(self: *FileStore, bytes: []const u8) !void {
         if (bytes.len == 0 or bytes.len > max_store_bytes) return error.WriteFailed;
-        try self.writeNamed(self.dir, bytes, file_name, ".registry");
+        try self.writeNamed(bytes, file_name, .connectors);
     }
 
     pub fn commitTransaction(self: *FileStore, bytes: []const u8) FileStoreError!void {
@@ -6273,7 +6224,7 @@ pub const FileStore = struct {
 
     fn commitTransactionWithCause(self: *FileStore, bytes: []const u8) !void {
         if (bytes.len == 0 or bytes.len > max_transaction_bytes) return error.WriteFailed;
-        try self.writeNamed(self.dir, bytes, transaction_file_name, ".transaction");
+        try self.writeNamed(bytes, transaction_file_name, .connector_change);
     }
 
     pub fn mutationPersistence(self: *FileStore) MutationPersistence {
@@ -6301,186 +6252,6 @@ pub const FileStore = struct {
         if (!self.syncCommit(null)) return error.PersistenceOutcomeUnknown;
     }
 
-    pub fn hasQuarantine(self: *FileStore) FileStoreError!bool {
-        const dir = (try self.openQuarantine()) orelse return false;
-        dir.close(self.io);
-        return true;
-    }
-
-    fn openQuarantine(self: *FileStore) FileStoreError!?std.Io.Dir {
-        return self.dir.openDir(self.io, quarantine_directory, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => error.ReadFailed,
-        };
-    }
-
-    /// Only pending intent is active recovery input. Finished records are
-    /// diagnostic evidence and never grant credential use or deletion.
-    pub fn resumeQuarantine(self: *FileStore, allocator: std.mem.Allocator, empty_registry: []const u8) FileStoreError!bool {
-        return try self.resumeQuarantineScope(allocator, empty_registry) != null;
-    }
-
-    pub fn resumeQuarantineScope(self: *FileStore, allocator: std.mem.Allocator, empty_registry: []const u8) FileStoreError!?QuarantineScope {
-        const root = (try self.openQuarantine()) orelse return null;
-        defer root.close(self.io);
-        var selected: ?QuarantineScope = null;
-        inline for (std.meta.tags(QuarantineScope)) |scope| {
-            const pending = root.openDir(self.io, scope.pendingName(), .{ .follow_symlinks = false }) catch |err| switch (err) {
-                error.FileNotFound => null,
-                else => return error.ReadFailed,
-            };
-            if (pending) |dir| {
-                defer dir.close(self.io);
-                // Creating the directory alone is not durable authorization to
-                // move files. With no intent, canonical classification resumes.
-                if (try self.quarantineIntent(dir)) |_| {
-                    if (selected != null) return error.ReadFailed;
-                    selected = scope;
-                }
-            }
-        }
-        const scope = selected orelse return null;
-        try self.finishQuarantine(allocator, root, scope, empty_registry);
-        return scope;
-    }
-
-    pub fn quarantine(self: *FileStore, allocator: std.mem.Allocator, scope: QuarantineScope, empty_registry: []const u8) FileStoreError!void {
-        if (self.quarantine_move.move_fn == null) return error.WriteFailed;
-        // A read/size failure is not corrupt data. Do not start isolation if
-        // the companion journal cannot be read within its own bound.
-        const journal = try self.loadTransactionAlloc(allocator);
-        defer if (journal) |bytes| allocator.free(bytes);
-        if (scope == .journal and journal == null) return error.ReadFailed;
-        const registry = if (scope == .registry) (try self.loadAlloc(allocator)) orelse return error.ReadFailed else null;
-        defer if (registry) |bytes| allocator.free(bytes);
-        self.dir.createDir(self.io, quarantine_directory, directoryPermissions()) catch |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => return error.WriteFailed,
-        };
-        const root = (try self.openQuarantine()) orelse return error.ReadFailed;
-        defer root.close(self.io);
-        root.createDir(self.io, scope.pendingName(), directoryPermissions()) catch |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => return error.WriteFailed,
-        };
-        const pending = root.openDir(self.io, scope.pendingName(), .{ .follow_symlinks = false }) catch return error.ReadFailed;
-        defer pending.close(self.io);
-        if (try self.quarantineIntent(pending) != null) return error.WriteFailed;
-        var intent_bytes: [65]u8 = @splat(0);
-        intent_bytes[0] = if (journal != null) '1' else '0';
-        if (registry) |bytes| Sha256.hash(bytes, intent_bytes[1..33], .{});
-        if (journal) |bytes| Sha256.hash(bytes, intent_bytes[33..65], .{});
-        try self.commitNamedIn(pending, &intent_bytes, "intent", ".intent");
-        if (!self.syncCommitDir(root, null) or !self.syncCommit(null)) return error.PersistenceOutcomeUnknown;
-        try self.finishQuarantine(allocator, root, scope, empty_registry);
-    }
-
-    fn quarantineIntent(self: *FileStore, dir: std.Io.Dir) FileStoreError!?QuarantineIntent {
-        const file = no_follow_file.open(dir, self.io, "intent", .{ .follow_symlinks = false, .resolve_beneath = true }) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return error.ReadFailed,
-        };
-        defer file.close(self.io);
-        var bytes: [65]u8 = undefined;
-        if ((file.length(self.io) catch return error.ReadFailed) != bytes.len) return error.ReadFailed;
-        if ((file.readPositionalAll(self.io, &bytes, 0) catch return error.ReadFailed) != bytes.len) return error.ReadFailed;
-        return .{
-            .journal_present = switch (bytes[0]) {
-                '0' => false,
-                '1' => true,
-                else => return error.ReadFailed,
-            },
-            .registry_hash = bytes[1..33].*,
-            .journal_hash = bytes[33..65].*,
-        };
-    }
-
-    fn finishQuarantine(self: *FileStore, allocator: std.mem.Allocator, root: std.Io.Dir, scope: QuarantineScope, empty_registry: []const u8) FileStoreError!void {
-        if (self.quarantine_move.move_fn == null) return error.WriteFailed;
-        const pending = root.openDir(self.io, scope.pendingName(), .{ .follow_symlinks = false }) catch return error.ReadFailed;
-        defer pending.close(self.io);
-        const intent = (try self.quarantineIntent(pending)) orelse return error.ReadFailed;
-        if (scope == .journal and !intent.journal_present) return error.ReadFailed;
-        if (!self.syncCommitDir(pending, "intent") or !self.syncCommitDir(root, null) or !self.syncCommit(null)) return error.PersistenceOutcomeUnknown;
-        // The untrusted journal is removed from the active path before a new
-        // empty registry can become canonical. Every move preserves bytes.
-        const journal_hash: ?[32]u8 = if (intent.journal_present) intent.journal_hash else null;
-        const journal_state = try self.inspectQuarantineFile(pending, transaction_file_name, journal_hash, false);
-        const registry_state = if (scope == .registry) try self.inspectQuarantineFile(pending, file_name, intent.registry_hash, true) else .absent;
-        const current = if (scope == .registry and registry_state == .isolated) try self.loadAlloc(allocator) else null;
-        defer if (current) |bytes| allocator.free(bytes);
-        if (current) |bytes| if (!std.mem.eql(u8, bytes, empty_registry)) return error.WriteFailed;
-        try self.isolateFile(pending, transaction_file_name, journal_hash, journal_state);
-        if (scope == .registry) {
-            try self.isolateFile(pending, file_name, intent.registry_hash, registry_state);
-            if (current == null) try self.commit(empty_registry);
-        }
-        var random: [8]u8 = undefined;
-        std.Io.randomSecure(self.io, &random) catch return error.WriteFailed;
-        const request: QuarantineMove.Request = .{ .finish = .{ .scope = scope, .nonce = random } };
-        var storage: [25]u8 = undefined;
-        const finished = request.targetName(&storage);
-        try self.quarantine_move.move(self.io, root, root, request);
-        var path_storage: [80]u8 = undefined;
-        const intent_path = std.fmt.bufPrint(&path_storage, "{s}/intent", .{finished}) catch unreachable;
-        if (!self.syncCommitDir(root, intent_path)) return error.PersistenceOutcomeUnknown;
-    }
-
-    const IsolationFile = enum { absent, active, isolated };
-
-    fn inspectQuarantineFile(self: *FileStore, pending: std.Io.Dir, name: []const u8, expected_hash: ?[32]u8, allow_empty_registry: bool) FileStoreError!IsolationFile {
-        const target = pending.statFile(self.io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => return error.ReadFailed,
-        };
-        const source = self.dir.statFile(self.io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => return error.ReadFailed,
-        };
-        const expected = expected_hash orelse return if (source == null and target == null) .absent else error.WriteFailed;
-        if (target) |stat| {
-            if (stat.kind != .file or (source != null and !allow_empty_registry)) return error.WriteFailed;
-            if (!std.mem.eql(u8, &(try self.hashFile(pending, name)), &expected)) return error.WriteFailed;
-            return .isolated;
-        } else {
-            if (source) |stat| {
-                if (stat.kind != .file) return error.ReadFailed;
-            } else return error.WriteFailed;
-            if (!std.mem.eql(u8, &(try self.hashFile(self.dir, name)), &expected)) return error.WriteFailed;
-            return .active;
-        }
-    }
-
-    fn isolateFile(self: *FileStore, pending: std.Io.Dir, name: []const u8, expected_hash: ?[32]u8, state: IsolationFile) FileStoreError!void {
-        if (state == .absent) return;
-        if (state == .active) try self.quarantine_move.move(self.io, self.dir, pending, if (std.mem.eql(u8, name, file_name)) .registry else .journal);
-        if (!std.mem.eql(u8, &(try self.hashFile(pending, name)), &expected_hash.?)) return error.WriteFailed;
-        const moved = pending.openFile(self.io, name, .{ .mode = .read_write, .follow_symlinks = false, .resolve_beneath = true }) catch return error.PersistenceOutcomeUnknown;
-        defer moved.close(self.io);
-        moved.sync(self.io) catch return error.PersistenceOutcomeUnknown;
-        if (!self.syncCommitDir(pending, null) or !self.syncCommit(null)) return error.PersistenceOutcomeUnknown;
-    }
-
-    fn hashFile(self: *FileStore, dir: std.Io.Dir, name: []const u8) FileStoreError![32]u8 {
-        const file = no_follow_file.open(dir, self.io, name, .{ .follow_symlinks = false, .resolve_beneath = true }) catch return error.ReadFailed;
-        defer file.close(self.io);
-        const length = file.length(self.io) catch return error.ReadFailed;
-        if (length > (if (std.mem.eql(u8, name, transaction_file_name)) max_transaction_bytes else max_store_bytes)) return error.ReadFailed;
-        var hash: Sha256 = .init(.{});
-        var offset: u64 = 0;
-        var buffer: [4096]u8 = undefined;
-        while (offset < length) {
-            const wanted: usize = @intCast(@min(length - offset, buffer.len));
-            const count = file.readPositionalAll(self.io, buffer[0..wanted], offset) catch return error.ReadFailed;
-            if (count != wanted) return error.ReadFailed;
-            hash.update(buffer[0..count]);
-            offset += count;
-        }
-        var result: [32]u8 = undefined;
-        hash.final(&result);
-        return result;
-    }
-
     pub fn recoverPendingCredentialTransaction(
         self: *FileStore,
         allocator: std.mem.Allocator,
@@ -6488,7 +6259,9 @@ pub const FileStore = struct {
         cleanup: CredentialCleanup,
         limits: Limits,
     ) (FileStoreError || Error)!bool {
-        const bytes = (try self.loadTransactionAlloc(allocator)) orelse return false;
+        const read = self.transactionFile().read(allocator) catch |err|
+            return if (config_file.isDamage(err)) error.TransactionCorrupt else narrowReadFailure(err);
+        const bytes = read orelse return false;
         defer allocator.free(bytes);
         var transaction = try decodeTransaction(allocator, bytes, limits);
         defer transaction.deinit();
@@ -6502,35 +6275,24 @@ pub const FileStore = struct {
         return true;
     }
 
-    fn commitNamedIn(
-        self: *FileStore,
-        dir: std.Io.Dir,
-        bytes: []const u8,
-        target_name: []const u8,
-        temp_prefix: []const u8,
-    ) FileStoreError!void {
-        self.writeNamed(dir, bytes, target_name, temp_prefix) catch |err| return narrowWriteFailure(err);
-    }
-
     fn narrowWriteFailure(err: anyerror) FileStoreError {
         return if (err == error.PersistenceOutcomeUnknown) error.PersistenceOutcomeUnknown else error.WriteFailed;
     }
 
     fn writeNamed(
         self: *FileStore,
-        dir: std.Io.Dir,
         bytes: []const u8,
         target_name: []const u8,
-        temp_prefix: []const u8,
+        config: config_file.Config,
     ) !void {
         var random: [8]u8 = undefined;
         try std.Io.randomSecure(self.io, &random);
         const random_hex = std.fmt.bytesToHex(random, .lower);
         var name_storage: [64]u8 = undefined;
         var writer = std.Io.Writer.fixed(&name_storage);
-        try writer.print("{s}.{s}.tmp", .{ temp_prefix, random_hex });
+        try writer.print(".{s}.{s}.tmp", .{ config.stem(), random_hex });
         const temp_name = writer.buffered();
-        const file = try dir.createFile(self.io, temp_name, .{
+        const file = try self.dir.createFile(self.io, temp_name, .{
             .exclusive = true,
             .permissions = privateFilePermissions(),
             .resolve_beneath = true,
@@ -6539,15 +6301,15 @@ pub const FileStore = struct {
         var temp_exists = true;
         defer {
             if (file_open) file.close(self.io);
-            if (temp_exists) dir.deleteFile(self.io, temp_name) catch {};
+            if (temp_exists) self.dir.deleteFile(self.io, temp_name) catch {};
         }
         try file.writeStreamingAll(self.io, bytes);
         try file.sync(self.io);
         file.close(self.io);
         file_open = false;
-        try dir.rename(temp_name, dir, target_name, self.io);
+        try self.dir.rename(temp_name, self.dir, target_name, self.io);
         temp_exists = false;
-        if (!self.syncCommitDir(dir, target_name)) return error.PersistenceOutcomeUnknown;
+        if (!self.syncCommit(target_name)) return error.PersistenceOutcomeUnknown;
     }
 
     fn persistenceFailure(err: anyerror) PersistenceEffect {
@@ -6574,13 +6336,9 @@ pub const FileStore = struct {
     }
 
     fn syncCommit(self: *FileStore, target_name: ?[]const u8) bool {
-        return self.syncCommitDir(self.dir, target_name);
-    }
-
-    fn syncCommitDir(self: *FileStore, dir: std.Io.Dir, target_name: ?[]const u8) bool {
         if (builtin.os.tag == .windows) {
             const name = target_name orelse return true;
-            const file = dir.openFile(self.io, name, .{
+            const file = self.dir.openFile(self.io, name, .{
                 .mode = .read_write,
                 .allow_directory = false,
                 .follow_symlinks = false,
@@ -6591,7 +6349,7 @@ pub const FileStore = struct {
             return true;
         }
         const directory_file: std.Io.File = .{
-            .handle = dir.handle,
+            .handle = self.dir.handle,
             .flags = .{ .nonblocking = false },
         };
         directory_file.sync(self.io) catch return false;

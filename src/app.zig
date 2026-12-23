@@ -1886,7 +1886,8 @@ pub fn run(init: std.process.Init) !void {
             relocating = migration;
         }
     };
-    stores_state.initRelocating(init.io, std.heap.c_allocator, &paths_state, log_sink, fs_engine_state.files(@intFromEnum(fs_clients.Client.mcp_quarantine)), history_relocation);
+    const recovery_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.config_recovery));
+    stores_state.initRelocating(init.io, std.heap.c_allocator, &paths_state, log_sink, recovery_files, history_relocation);
     defer stores_state.deinit();
     if (relocating) |migration| if (migration.after_history) |step| step(.{
         .io = init.io,
@@ -1934,6 +1935,7 @@ pub fn run(init: std.process.Init) !void {
     app.history_restore_owner = &stores_state;
     app.control_configuration = .{
         .log_sink = log_sink,
+        .config_recovery = .{ .files = recovery_files, .log_sink = log_sink },
         .process_number_for_session = execution_client.processNumberForSession,
         .change_notifier = .{
             .context = &app.platform,
@@ -2000,7 +2002,7 @@ pub fn run(init: std.process.Init) !void {
             .restored_bytes = stores_state.scheduled_task_restored_bytes,
             .restore_error = stores_state.scheduled_task_restore_error,
             .commit_fn = app_stores.commitScheduledTaskStore,
-            .recover_fn = app_stores.recoverScheduledTaskStore,
+            .set_aside_fn = app_stores.setAsideScheduledTaskStore,
         },
         .task_persistence = .{
             .context = &stores_state,

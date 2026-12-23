@@ -366,10 +366,8 @@ pub const Sites = struct {
 
     fn loadedRegistry(self: *Sites) !*registry.Registry {
         if (self.registry) |*value| return value;
-        const loaded = registry.load(self.allocator, self.io(), self.options.files, self.options.directory, self.options.ports) catch |err|
+        self.registry = registry.load(self.allocator, self.io(), self.options.files, self.options.directory, self.options.ports, self.options.log_sink) catch |err|
             return self.startFailed(.registry, err);
-        if (loaded.quarantined) |reason| self.record(.warn, .@"web_site.registry_quarantined", .{ .reason = reason, .origin = log.Origin.unknown });
-        self.registry = loaded.registry;
         return &self.registry.?;
     }
 

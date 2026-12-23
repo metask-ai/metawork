@@ -10,9 +10,10 @@ pub const Client = enum(fs_engine.Client) {
     drafts = 1,
     identity_migration = 2,
     // 3 published the archived Office Skills; retired with them, not reused.
-    mcp_quarantine = 4,
+    // 4 set MCP's damaged files aside; that is config_recovery's now.
     memory = 5,
     web_sites = 6,
+    config_recovery = 7,
 };
 
 comptime {

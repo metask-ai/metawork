@@ -165,6 +165,7 @@ pub fn build(b: *std.Build) void {
     });
     const product_memory_module = existingImport(test_modules.app, "metawork_product_memory");
     memory_store_module.addImport("metawork_product_memory", product_memory_module);
+    memory_store_module.addImport("config_file", existingImport(product_memory_module, "config_file"));
     memory_store_module.addImport("metawork_fs_engine", existingImport(test_modules.app, "metawork_fs_engine"));
     // The log contract the store records through, so its test sink fits.
     memory_store_module.addImport("metawork_log_contract", existingImport(product_memory_module, "metawork_log_contract"));
@@ -552,7 +553,7 @@ pub fn build(b: *std.Build) void {
     b.step("test-mcp-tool-observation", "Run the tests of what MCP listings declare of their tools").dependOn(&tool_observation_tests.step);
     addMcpRuntimeTests(b, test_modules, bundle.link_libc);
     addMcpCatalogTests(b, test_modules, bundle.link_libc);
-    artifacts.tests.step.dependOn(addMcpConfigurationTests(b, test_modules, bundle.link_libc));
+    addMcpConfigurationTests(b, test_modules, bundle.link_libc);
     addProductMcpStateTests(b, test_modules, bundle.link_libc);
     addProductMcpPolicyTests(b, test_modules, bundle.link_libc);
     addProductMcpViewTests(b, test_modules, bundle.link_libc);
@@ -632,6 +633,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-product-control-media-source", .root_module = test_modules.product_control_media_source },
         .{ .name = "metawork-product-attachment-staging", .root_module = test_modules.product_attachment_staging },
         .{ .name = "metawork-product-workspace-automatic-root", .root_module = test_modules.product_workspace_automatic_root },
+        .{ .name = "metawork-product-config-file", .root_module = existingImport(test_modules.product_workspace_configuration, "config_file") },
         .{ .name = "metawork-product-workspace-configuration", .root_module = test_modules.product_workspace_configuration },
         .{ .name = "metawork-product-workspace", .root_module = test_modules.product_workspace_runtime },
         .{ .name = "metawork-app-image-output", .root_module = test_modules.image_output },
@@ -1380,7 +1382,7 @@ pub fn build(b: *std.Build) void {
         .target = test_modules.app.resolved_target,
         .optimize = test_modules.app.optimize,
     });
-    for ([_][]const u8{ "metawork_fs_contract", "metawork_log_contract" }) |name|
+    for ([_][]const u8{ "metawork_fs_contract", "metawork_log_contract", "config_file" }) |name|
         app_settings_module.addImport(name, existingImport(test_modules.app, name));
     const stored_formats_module = b.createModule(.{
         .root_source_file = b.path("tests/product/stored_formats_test.zig"),
@@ -1399,6 +1401,22 @@ pub fn build(b: *std.Build) void {
     const stored_formats_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-stored-formats", .root_module = stored_formats_module }));
     artifacts.tests.step.dependOn(&stored_formats_run.step);
     b.step("test-stored-formats", "Read, save and reopen a sample of every configuration format a release wrote").dependOn(&stored_formats_run.step);
+    const config_recovery_module = b.createModule(.{
+        .root_source_file = b.path("tests/product/config_recovery_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    for ([_][]const u8{ "config_file", "metawork_fs_contract", "metawork_fs_engine" }) |name|
+        config_recovery_module.addImport(name, existingImport(test_modules.app, name));
+    config_recovery_module.addImport("product_mcp_configuration", test_modules.product_mcp_configuration);
+    config_recovery_module.addImport("product_models_registry", test_modules.models_providers);
+    config_recovery_module.addImport("product_schedule_persistence", test_modules.product_schedule_persistence);
+    config_recovery_module.addImport("product_skill_enablement", test_modules.product_skill_enablement);
+    config_recovery_module.addImport("product_skill_management", test_modules.product_skill_management);
+    config_recovery_module.addImport("product_workspace_configuration", test_modules.product_workspace_configuration);
+    const config_recovery_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-config-recovery", .root_module = config_recovery_module }));
+    artifacts.tests.step.dependOn(&config_recovery_run.step);
+    b.step("test-config-recovery", "Damage every configuration file and see its owner start again without losing it").dependOn(&config_recovery_run.step);
     const single_instance_step = b.step(
         "test-single-instance",
         "Run Application single-instance, data-root lease and real second-launch tests",
@@ -1820,7 +1838,7 @@ fn addMcpConfigurationTests(
     b: *std.Build,
     modules: WiredModules,
     link_libc: bool,
-) *std.Build.Step {
+) void {
     const step = b.step(
         "test-mcp-configuration",
         "Run Product MCP registry and preparation tests",
@@ -1831,20 +1849,6 @@ fn addMcpConfigurationTests(
         .root_module = modules.product_mcp_configuration,
     });
     step.dependOn(&b.addRunArtifact(tests).step);
-    const quarantine_cases = b.createModule(.{
-        .root_source_file = b.path("tests/integration/mcp_quarantine_test.zig"),
-        .target = modules.app.resolved_target,
-        .optimize = modules.app.optimize,
-        .link_libc = link_libc,
-    });
-    quarantine_cases.addImport("no_follow_file", existingImport(modules.product_mcp_configuration, "no_follow_file"));
-    quarantine_cases.addImport("mcp_configuration", modules.product_mcp_configuration);
-    quarantine_cases.addImport("mcp_platform", modules.mcp_platform);
-    quarantine_cases.addImport("metawork_fs_contract", existingImport(modules.app, "metawork_fs_contract"));
-    quarantine_cases.addImport("metawork_fs_engine", existingImport(modules.app, "metawork_fs_engine"));
-    const quarantine_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-quarantine", .root_module = quarantine_cases }));
-    step.dependOn(&quarantine_run.step);
-    return &quarantine_run.step;
 }
 
 fn addProductMcpStateTests(
@@ -2921,12 +2925,27 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    const app_fs_contract = b.createModule(.{
+        .root_source_file = b.path("src/foundation/fs/contract.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    // What happens to a user configuration file that cannot be used, for every
+    // owner of one.
+    const config_file = b.createModule(.{
+        .root_source_file = b.path("src/product/config_file.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    config_file.addImport("metawork_fs_contract", app_fs_contract);
+    config_file.addImport("metawork_log_contract", metawork_log_contract);
+    config_file.addImport("no_follow_file", no_follow_file);
     const models_providers = b.createModule(.{
         .root_source_file = b.path("src/product/models/providers.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
-    models_providers.addImport("no_follow_file", no_follow_file);
+    models_providers.addImport("config_file", config_file);
     models_providers.addImport("product_models_ports", models_ports);
     models_providers.addImport(
         "metawork_product_models_contract",
@@ -2938,7 +2957,7 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     models_runtime.addImport("metawork_log_contract", metawork_log_contract);
-    models_runtime.addImport("no_follow_file", no_follow_file);
+    models_runtime.addImport("config_file", config_file);
     models_runtime.addImport("metawork_http_contract", metawork_http_contract);
     models_runtime.addImport("metawork_product_models_contract", models_contract);
     models_runtime.addImport("product_models_ports", models_ports);
@@ -3077,7 +3096,7 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     product_workspace_configuration.addImport("metawork_log_contract", metawork_log_contract);
-    product_workspace_configuration.addImport("no_follow_file", no_follow_file);
+    product_workspace_configuration.addImport("config_file", config_file);
     product_workspace_configuration.addImport(
         "product_workspace_automatic_root",
         product_workspace_automatic_root,
@@ -3118,7 +3137,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
-    product_schedule_persistence.addImport("no_follow_file", no_follow_file);
+    product_schedule_persistence.addImport("config_file", config_file);
     product_schedule_persistence.addImport(
         "product_schedule_state",
         product_schedule_state,
@@ -3135,7 +3154,6 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     product_schedule_runtime.addImport("metawork_log_contract", metawork_log_contract);
-    product_schedule_runtime.addImport("no_follow_file", no_follow_file);
     product_schedule_runtime.addImport("product_schedule_state", product_schedule_state);
     product_schedule_runtime.addImport("product_schedule_persistence", product_schedule_persistence);
     product_schedule_runtime.addImport("product_schedule_view", product_schedule_view);
@@ -3158,13 +3176,14 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     skill_management.addImport("no_follow_file", no_follow_file);
+    skill_management.addImport("config_file", config_file);
     skill_management.addImport("product_skill_package", skill_package);
     const skill_enablement = b.createModule(.{
         .root_source_file = b.path("src/product/skill/enablement.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
-    skill_enablement.addImport("no_follow_file", no_follow_file);
+    skill_enablement.addImport("config_file", config_file);
     const task_persistence = b.createModule(.{
         .root_source_file = b.path("src/product/task/persistence.zig"),
         .target = target,
@@ -3214,6 +3233,7 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     product_skill_state.addImport("metawork_log_contract", metawork_log_contract);
+    product_skill_state.addImport("config_file", config_file);
     product_skill_state.addImport("metawork_agent_contract", agent_contract);
     product_skill_state.addImport("product_skill_catalog", catalog_snapshot);
     product_skill_state.addImport("product_skill_enablement", skill_enablement);
@@ -3507,6 +3527,7 @@ fn wireAgentCore(
     });
     mcp_configuration.addImport("metawork_log_contract", metawork_log_contract);
     mcp_configuration.addImport("no_follow_file", no_follow_file);
+    mcp_configuration.addImport("config_file", config_file);
     mcp_configuration.addImport("metawork_http_contract", metawork_http_contract);
     mcp_configuration.addImport("agent_mcp_http_protocol", agent_mcp_http_protocol);
     const product_mcp = b.createModule(.{
@@ -3689,6 +3710,7 @@ fn wireAgentCore(
     });
     product_control_runtime.addImport("metawork_image_pixels", metawork_image_pixels);
     product_control_runtime.addImport("no_follow_file", no_follow_file);
+    product_control_runtime.addImport("config_file", config_file);
     product_control_runtime.addImport("product_credential_match", credential_match);
     product_control_runtime.addImport("metawork_agent_contract", agent_contract);
     product_control_runtime.addImport("metawork_log_contract", metawork_log_contract);
@@ -3900,11 +3922,6 @@ fn wireAgentCore(
     // The fs engine Application composes and injects (docs/filesystem.md).
     // It never has step-boundary fault points; only the family's own tests
     // and fixture link an engine that does.
-    const app_fs_contract = b.createModule(.{
-        .root_source_file = b.path("src/foundation/fs/contract.zig"),
-        .target = target,
-        .optimize = root_module.optimize,
-    });
     const app_fs_engine = b.createModule(.{
         .root_source_file = b.path("src/foundation/fs/engine.zig"),
         .target = target,
@@ -3917,9 +3934,8 @@ fn wireAgentCore(
     app_fs_options.addOption(bool, "fault_points", false);
     app_fs_engine.addOptions("metawork_fs_options", app_fs_options);
     app.addImport("metawork_fs_contract", app_fs_contract);
+    app.addImport("config_file", config_file);
     app.addImport("metawork_fs_engine", app_fs_engine);
-    // MCP quarantine moves go through the Files port Application injects.
-    mcp_platform.addImport("metawork_fs_contract", app_fs_contract);
     // Product Control's drafts store (docs/product-architecture.md). It
     // reaches the disk only through the Files port Application injects.
     const product_drafts = b.createModule(.{
@@ -3940,6 +3956,7 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     product_memory.addImport("metawork_fs_contract", app_fs_contract);
+    product_memory.addImport("config_file", config_file);
     product_memory.addImport("metawork_log_contract", metawork_log_contract);
     product_control_runtime.addImport("metawork_product_memory", product_memory);
     app.addImport("metawork_product_memory", product_memory);
