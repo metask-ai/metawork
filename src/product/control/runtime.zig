@@ -13106,6 +13106,9 @@ test "Task state round trip restores product history without fabricating a Sessi
         );
         defer running_tool.deinit();
         try source.applyEvent(&running_tool);
+        // A tool is in the history from its start: what was in progress is
+        // what matters most should the application go now.
+        try std.testing.expectEqual(@as(usize, 2), persistence.commits);
         var tool_result = try testEnvelope(
             3,
             7,
@@ -13114,7 +13117,7 @@ test "Task state round trip restores product history without fabricating a Sessi
         defer tool_result.deinit();
         try applyMcpPermission(source, "tool-1", .mcp, "qa__stamp");
         try source.applyEvent(&tool_result);
-        try std.testing.expectEqual(@as(usize, 2), persistence.commits);
+        try std.testing.expectEqual(@as(usize, 3), persistence.commits);
         var file_changes = try testEnvelope(
             3,
             7,
@@ -13122,12 +13125,12 @@ test "Task state round trip restores product history without fabricating a Sessi
         );
         defer file_changes.deinit();
         try source.applyEvent(&file_changes);
-        try std.testing.expectEqual(@as(usize, 3), persistence.commits);
+        try std.testing.expectEqual(@as(usize, 4), persistence.commits);
         const persisted_run = &source.testTaskSlots()[0].?.durable.runs[0].?;
         persisted_run.assistant_output_kind = .final;
         persisted_run.assistant_output_start = 0;
         try source.history_writer.commit(null, .projection, null);
-        try std.testing.expectEqual(@as(usize, 4), persistence.commits);
+        try std.testing.expectEqual(@as(usize, 5), persistence.commits);
         try std.testing.expect(persistence.len != 0);
         var verified = try task_persistence.decode(
             std.testing.allocator,

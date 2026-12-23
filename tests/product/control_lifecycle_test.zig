@@ -11479,6 +11479,77 @@ test "Core is told each step of a turn its process took with it, the one in prog
         "2. Bash \u{2014} result unknown\n   call: {\"command\":\"python3 ledger.py EX02-9924\"}\n") != null);
 }
 
+/// The application as it starts again from what it had saved: the same Task,
+/// with a Core that knows nothing of its Conversation.
+fn startAgain(checkpoints: *RecoveryStore, saved: []const u8, task_id: u64, plan: fixture.Plan) !*ReviewScenario {
+    fake_core.reset();
+    fake_core.input_enabled = true;
+    fake_core.setNextPlan(plan);
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    errdefer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var configuration = checkpoints.configuration();
+    configuration.task_persistence = checkpoints.persistence.capabilityRestored(saved);
+    const scenario = try std.testing.allocator.create(ReviewScenario);
+    errdefer std.testing.allocator.destroy(scenario);
+    scenario.* = .{
+        .runtime = runtime,
+        .control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 4 }, configuration),
+        .task_id = task_id,
+    };
+    errdefer scenario.control.deinit();
+    try installControlExecutionGeneration(&scenario.control, 2);
+    try settleWorkspaceSkillQueries(&scenario.control, try scenario.control.openWorkspace(productControlTaskInput()));
+    return scenario;
+}
+
+test "a step in progress when the application went is still told after it starts again, through turns lost one after another" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    var task_id: u64 = 0;
+    // Each time the application goes, what is left is what it had saved
+    // while the step ran.
+    var saved = first: {
+        const scenario = try ReviewScenario.initPermission(checkpoints.configuration(), 4, .controlled, true, .manual, null, .{ .input = "Enter the expenses" });
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        task_id = scenario.task_id;
+        try reportStep(scenario, "one", "python3 ledger.py EX01-9923", "receipt R-1001\n");
+        try reportStep(scenario, "two", "python3 ledger.py EX02-9924", null);
+        break :first try std.testing.allocator.dupe(u8, checkpoints.history[0..checkpoints.persistence.len]);
+    };
+    defer std.testing.allocator.free(saved);
+    const first_steps =
+        "1. Bash \u{2014} completed\n   call: {\"command\":\"python3 ledger.py EX01-9923\"}\n   result: \"receipt R-1001\\n\"\n" ++
+        "2. Bash \u{2014} result unknown\n   call: {\"command\":\"python3 ledger.py EX02-9924\"}\n";
+    const second_steps =
+        "3. Bash \u{2014} completed\n   call: {\"command\":\"python3 ledger.py --list\"}\n   result: \"EX01-9923\"\n" ++
+        "4. Bash \u{2014} result unknown\n   call: {\"command\":\"python3 ledger.py EX03-9925\"}\n";
+    for ([_][]const u8{ first_steps ++ "\n", first_steps ++ second_steps ++ "\n" }, 0..) |expected, round| {
+        const scenario = try startAgain(&checkpoints, saved, task_id, .controlled);
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        const task = scenario.control.testTask(task_id).?;
+        const lost = task.durable.runs[round].?.id;
+        // The page still shows only the steps that reported.
+        for (task.durable.runs[round].?.tools) |tool| try std.testing.expect(tool.?.state != .running);
+        var operation: [16]u8 = undefined;
+        try std.testing.expectEqual(.accepted, (try scenario.control.recoverTaskRun(task_id, lost, try std.fmt.bufPrint(&operation, "continue-{d}", .{round}), .{ .@"continue" = "Continue" })).outcome);
+        try waitControlSnapshot(&scenario.control, "\"currentRunPhase\":\"running\"");
+        const account = try deliveredAccount();
+        defer std.testing.allocator.free(account);
+        try std.testing.expect(std.mem.indexOf(u8, account, expected) != null);
+        try reportStep(scenario, "three", "python3 ledger.py --list", "EX01-9923");
+        try reportStep(scenario, "four", "python3 ledger.py EX03-9925", null);
+        const next = try std.testing.allocator.dupe(u8, checkpoints.history[0..checkpoints.persistence.len]);
+        std.testing.allocator.free(saved);
+        saved = next;
+    }
+}
+
 /// A Task whose one turn the model service failed, settled and covered. The
 /// fake Core reports every failure as a rejected credential; what is under
 /// test here is what Product does with one the same request may get past.

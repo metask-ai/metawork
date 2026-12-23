@@ -3146,6 +3146,9 @@ pub fn applyEvent(
             tool.state = .running;
             run.tool_revision +%= 1;
             checkCoreToolCount(run);
+            // Saved from its start: should the application go while the tool
+            // runs, its record is what says it may have taken effect (#720).
+            durable_boundary = true;
         },
         .tool_progress => |progress| {
             const tool = findTool(run.tools, progress.id) orelse
