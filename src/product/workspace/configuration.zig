@@ -261,7 +261,7 @@ pub fn decode(allocator: std.mem.Allocator, input: []const u8) Error!Configurati
         allocator,
         input,
         .{ .ignore_unknown_fields = false },
-    ) catch return error.StoreCorrupt;
+    ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.StoreCorrupt;
     defer parsed.deinit();
     if (parsed.value.schema_version != schema_version)
         return error.StoreCorrupt;
@@ -587,6 +587,34 @@ test "a damaged automatic root setting is set aside for the system default" {
         defer std.testing.allocator.free(restored);
         try std.testing.expectEqualStrings("{\"schema_version\":1,\"mode\":\"system_default\",\"custom_root\":null}", restored);
     }
+}
+
+test "running out of memory is not damage to the automatic root setting" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .recovery = config_file.testing.recovery(null) };
+    const saved = "{\"schema_version\":1,\"mode\":\"system_default\",\"custom_root\":null}";
+    try store.commit(saved);
+    // Every allocation a start makes fails once: reading, then decoding.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        if (Runtime.bootstrap(failing.allocator(), store.persistence())) |started| {
+            var runtime = started;
+            defer runtime.deinit();
+            try std.testing.expect(!failing.has_induced_failure);
+            try std.testing.expectEqual(Health.ready, runtime.health);
+            break;
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        const kept = (try store.loadAlloc(std.testing.allocator)).?;
+        defer std.testing.allocator.free(kept);
+        try std.testing.expectEqualStrings(saved, kept);
+    }
+    try std.testing.expect(fail_index > 1);
+    var entries = tmp.dir.iterate();
+    var count: usize = 0;
+    while (try entries.next(std.testing.io)) |_| count += 1;
+    try std.testing.expectEqual(1, count);
 }
 
 test "automatic root bootstrap reports a definite write failure" {
