@@ -1922,6 +1922,28 @@ pub const DraftsLive = struct {
     }
 };
 
+/// Application's cleaner (src/app/storage_cleanup.zig), told what a deleted
+/// Task left behind. Best effort: neither call waits or fails.
+pub const CleanupPort = struct {
+    context: *anyopaque,
+    /// Deletes what AgentCore kept for a deleted Task's Session.
+    remove_session_fn: *const fn (*anyopaque, product_task.SessionId) void,
+    /// Deletes a deleted Task's automatic Workspace directory if it is empty.
+    remove_workspace_fn: *const fn (*anyopaque, []const u8) void,
+};
+
+/// What the cleaner leaves alone when it goes through the directories at start.
+pub const CleanupKeeps = struct {
+    session_ids: []product_task.SessionId,
+    /// Null when any automatic Workspace directory may be in use.
+    workspace_keys: ?[]product_workspace.AutomaticKey,
+
+    pub fn deinit(self: CleanupKeeps, allocator: std.mem.Allocator) void {
+        allocator.free(self.session_ids);
+        if (self.workspace_keys) |keys| allocator.free(keys);
+    }
+};
+
 pub const Runtime = struct {
     pub const testTask = if (builtin.is_test) TestSupport.findTask else struct {};
     pub const testTaskConst = if (builtin.is_test) TestSupport.findTaskConst else struct {};
@@ -1956,6 +1978,8 @@ pub const Runtime = struct {
     task_persistence: TaskPersistence,
     /// Set by Application once its drafts store runs.
     drafts_port: ?DraftsPort = null,
+    /// Set by Application while its cleaner runs.
+    cleanup_port: ?CleanupPort = null,
     /// Set by Application when an execution link supervises the process
     /// Runs execute in; null means nothing holds starts back (#701 P3).
     execution_status: ?ExecutionStatusPort = null,
@@ -4204,6 +4228,19 @@ pub const Runtime = struct {
     /// Where a deleted Task's draft goes (src/app/drafts_coordinator.zig).
     pub fn setDraftsPort(self: *Runtime, port: ?DraftsPort) void {
         self.drafts_port = port;
+    }
+
+    pub fn setCleanupPort(self: *Runtime, port: ?CleanupPort) void {
+        self.cleanup_port = port;
+    }
+
+    /// Asked at start, before any Session opens. Null while the history was
+    /// not read completely: then nothing on disk is known to be unused.
+    pub fn cleanupKeeps(self: *const Runtime, allocator: std.mem.Allocator) std.mem.Allocator.Error!?CleanupKeeps {
+        if (!self.task_persistence.enabled or self.history_writer.health != .ready) return null;
+        const session_ids = try self.task_runtime.sessionIdsInUse(allocator) orelse return null;
+        errdefer allocator.free(session_ids);
+        return .{ .session_ids = session_ids, .workspace_keys = try self.workspace.automaticKeysInUse(allocator) };
     }
 
     pub fn setExecutionStatusPort(self: *Runtime, port: ?ExecutionStatusPort) void {
@@ -8106,6 +8143,7 @@ pub const Runtime = struct {
         };
         switch (outcome) {
             .committed => if (removed_workspace) |*removed| {
+                if (self.cleanup_port) |port| port.remove_workspace_fn(port.context, removed.record.canonical_root);
                 std.debug.assert(self.skill.unregisterWorkspace(
                     workspace_id,
                     self.skillProjectionBudget(),
@@ -8125,10 +8163,11 @@ pub const Runtime = struct {
     }
 
     /// Leaf effect `task_removed`: what other owners held for a deleted Task.
-    pub fn releaseRemovedTask(self: *Runtime, task_id: u64) void {
+    pub fn releaseRemovedTask(self: *Runtime, task_id: u64, removed: task_runtime.protocol.RemovedTask) void {
         if (self.mcp) |*mcp| mcp.releaseTaskReference(task_id);
         // The history no longer has the Task, so nothing reaches its draft.
         if (self.drafts_port) |port| port.remove_task_fn(port.context, task_id);
+        if (removed.session_id) |id| if (self.cleanup_port) |port| port.remove_session_fn(port.context, id);
     }
 
     /// Leaf effect `delete_task_storage`: the deleted Task's blobs.

@@ -16,7 +16,7 @@ pub const Directory = enum {
     /// (earlier_places.zig).
     account,
     agentcore,
-    /// The Office Skills earlier releases published; left on disk.
+    /// The Office Skills earlier releases published; deleted at start.
     @"builtin-office",
     /// What MetaWork can fetch again: the message cache.
     cache,
@@ -35,8 +35,8 @@ pub const Directory = enum {
     outputs,
     /// Every user configuration file (config_files.zig).
     settings,
-    /// The installers Windows releases 0.3.3 to 0.3.8 downloaded; left on
-    /// disk (docs/transition-compatibility.md, "旧更新器的下载目录").
+    /// The installers Windows releases 0.3.3 to 0.3.8 downloaded; deleted at
+    /// start (docs/transition-compatibility.md, "旧版本留下的程序目录").
     updates,
     workbench,
     workspaces,

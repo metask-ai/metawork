@@ -5,6 +5,21 @@
 const std = @import("std");
 const checkpoint_store = @import("product_task_checkpoint_store");
 
+/// AgentCore's id of a Session, which names the directory it keeps the
+/// Session's long tool results in: always 24 lowercase hexadecimal digits.
+pub const SessionId = [24]u8;
+
+/// `text` as a Session id; null when it is not one, and so names no
+/// directory that may be deleted.
+pub fn parseSessionId(text: []const u8) ?SessionId {
+    if (text.len != @typeInfo(SessionId).array.len) return null;
+    for (text) |c| switch (c) {
+        '0'...'9', 'a'...'f' => {},
+        else => return null,
+    };
+    return text[0..@typeInfo(SessionId).array.len].*;
+}
+
 pub const SessionBinding = struct {
     logical_session_id: []u8,
     last_run_id: u64,
@@ -148,6 +163,16 @@ pub fn installedBindingEpoch(
     if (!advances_binding) return current;
     if (current == std.math.maxInt(u64)) return error.BindingEpochExhausted;
     return current + 1;
+}
+
+test "only 24 lowercase hexadecimal digits are a Session id" {
+    try std.testing.expectEqualStrings("0123456789abcdef01234567", &parseSessionId("0123456789abcdef01234567").?);
+    for ([_][]const u8{
+        "",                          "0123456789abcdef0123456",
+        "0123456789abcdef012345678", "0123456789ABCDEF01234567",
+        "0123456789abcdef0123456g",  "../0123456789abcdef01234",
+        "0123456789abcdef/1234567",
+    }) |text| try std.testing.expectEqual(null, parseSessionId(text));
 }
 
 test "record owns exactly blob, session binding, commit anchor, and context facts" {

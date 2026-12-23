@@ -264,7 +264,7 @@ Product Control 在 Core 受理运行中切换后原子提交 Task profile、委
 
 权限诊断是 Product Task history 的有界审计投影，不是第二个 policy engine。Pending request 与 resolved occurrence 可以投影 AgentCore 已提供的 canonical arguments digest、policy generation 和 candidate/rule identity，并与既有 tool identity、decision source、Session rule 命中和 restore 结果共同用于解释重复请求。Product 不记录原始参数、credential 或可重放 response，不从 digest/tool text 推断 effect，也不自行匹配或生成 grant。
 
-Automatic Workspace record 只有在 owning Task 已物理删除且相关 Run event、worker、Session 和 catalog lease 全部 quiescent 后才能释放。真实目录不因 Task 删除、shutdown 或重启被递归删除，也不能通过扫描遗留目录猜测或恢复 Product record。
+Automatic Workspace record 只有在 owning Task 已物理删除且相关 Run event、worker、Session 和 catalog lease 全部 quiescent 后才能释放。真实目录不因 Task 删除、shutdown 或重启被递归删除，也不能通过扫描遗留目录猜测或恢复 Product record。Task 删除提交后，Application 对它的目录执行一次系统的「删空目录」：里面有任何东西，包括隐藏文件，系统就拒绝，目录保留。启动时同样只删空目录，而且只看默认位置：名字是 Product 生成的编号，没有 Workspace 用它，也不是当前设置的 automatic root。对照只比编号，因为数据目录可能搬过；automatic root 的设置读不出来时这次不清。
 
 automatic-root 配置不进入 `workbench-history.store`、checkpoint 或 file-change blob，也不改变其 schema。A→B 切换后，既有 Task/Workspace 继续使用已记录的 A child，只有后续新 Task 从 B 分配；A 不可用时历史仍可读，但需要该路径的 restore/run 明确不可用。Scheduled occurrence 每次触发都通过同一当前 allocator admission，不在 definition 中固化 automatic root。
 
@@ -385,7 +385,7 @@ Automatic 的交互式 Task 在 Workspace 授权有效、epoch 匹配且 Task �
 
 `office` Skill 只有一份说明，不带脚本、格式参考或私有环境：读取文字交给 `ReadOffice`；`ReadOffice` 不返回的版式、样式、形状位置、图表等的分析，以及创作和整表计算，都用 `LoadPythonRuntime` 返回的 [Office Python 组件](#office-python-组件)解释器运行脚本；保存后用同一个库重开、用 `ReadOffice` 回读核对再交付，并说明仍需视觉确认或公式重算的部分。
 
-旧版本把 docx、pptx、xlsx 三个 Skill 发布在数据目录的 `builtin-office` 下，并让模型经 Shell 在用户级 `OfficeDependencies` 目录准备私有 Python 与 Node。两者都不再使用，也不自动删除；`builtin-office` 仍按 MetaWork 数据目录保护和判定敏感读取。旧版本对 `docx`、`pptx`、`xlsx` 的启用偏好不转给 `office`：这些记录原样留在 `skill-enablement.json` 里，没有 Skill 用到它们，`office` 按默认启用。以后装了同名的个人 Skill，会沿用这条旧记录。
+旧版本把 docx、pptx、xlsx 三个 Skill 发布在数据目录的 `builtin-office` 下，并让模型经 Shell 在用户级 `OfficeDependencies` 目录准备私有 Python 与 Node。两者都不再使用。`builtin-office` 每次启动在后台删除（见[过渡兼容](transition-compatibility.md#旧版本留下的程序目录)），删掉之前仍按 MetaWork 数据目录保护和判定敏感读取；`OfficeDependencies` 在数据目录外面，不自动删除。旧版本对 `docx`、`pptx`、`xlsx` 的启用偏好不转给 `office`：这些记录原样留在 `skill-enablement.json` 里，没有 Skill 用到它们，`office` 按默认启用。以后装了同名的个人 Skill，会沿用这条旧记录。
 
 ### 2.5 MCP authority
 
@@ -807,7 +807,7 @@ framed 恢复分类必须包含实际 Task 恢复约束：仅解码或局部校�
 
 非健康 history store 的显式 recovery 必须校验全局 revision，并由 Product 编码当前内存 Workspace/Task snapshot。损坏的历史随时可以恢复；没读出来的，只有上一次启动也没读出来才可以：Application 用历史目录里一个空的标记文件记下这件事，采用了历史就删掉，写不了标记不影响启动。启动时没能采用的历史，替换前按路径重新打开再读一次，不新建、不导入：现在能读出来就不替换，结果是 `readable`，请用户重启；重读时变成读不出来，而上次启动没有同样失败，也不替换。Application 只能把当前 canonical 文件改名为唯一 quarantine artifact，再通过既有 durable atomic replace 安装该 candidate。读取/codec 失败时当前内存为空，因此形成 canonical empty history；write failure 或 outcome unknown 时保存当前进程仍持有的有效历史。失败不得清空内存或删除原文件，outcome unknown 继续发布 typed health；只有 committed 才恢复 ready。Renderer 不接触文件名、路径或 bytes，quarantine artifact 不进入 snapshot、日志或自动清理。
 
-Task 编号也是 checkpoint、File Changes 与附件 store 里 Task 目录的十进制名字，这些目录可以比写下它们的 history 活得久：history 被 recovery 移开、或文件丢失后，目录仍在。因此 Task 编号不复用磁盘上仍被占着的编号：启动时在任何分配之前，Product 把下一编号提高到 history 记录的下一编号、三个 blob store 中规范十进制名字的最大编号加一（任何类型的条目都算）与 Schedule 可读 occurrence 记录中最大 Task 编号加一三者之上；Schedule 记录读不出时只少这一个来源，occurrence 不占目录。每个 history 记录一个 owned Task floor：floor 以下的 blob 目录属于同一数据目录里更早的 history，孤儿清理与 Task 删除都不碰。数据目录首次发布的 history，以及本进程没能恢复磁盘 history 时由显式 recovery 发布的 history，floor 高于开始时磁盘上全部 blob 目录的编号；计算时任一 blob store 读不了就证明不了任何编号空闲，新 history 不拥有任何 Task 目录。从旧 framed store 导入的 history 与 floor 出现之前写下的 history 拥有全部编号，但导入时若有记录连 Task 编号都读不出，导入的 history 不拥有导入时磁盘上已有的任何目录；recovery 发布的是本进程已恢复的 history 时沿用它的 floor。history 持有但没能恢复的 Task（原样保留的记录与失败记录）只知道编号、不知道引用了哪些 blob，它们的整个目录视为有引用，三类孤儿清理都跳过。被 recovery 移开的 history 所引用的 blob 因此留在原处，把 quarantine 改回去仍能从 checkpoint 继续，代价是这些 blob 一直占着磁盘，直到用户删除隔离物。已知限制：手工把 quarantine 改回 canonical 时，换回来的 history 不知道之后那份 history 存在过；它的 floor 若低于后者用过的编号（floor 出现之前写下的 history 为 1），会把后者 Task 的目录当成自己的，孤儿清理可能删掉其中的 blob。
+Task 编号也是 checkpoint、File Changes 与附件 store 里 Task 目录的十进制名字，这些目录可以比写下它们的 history 活得久：history 被 recovery 移开、或文件丢失后，目录仍在。因此 Task 编号不复用磁盘上仍被占着的编号：启动时在任何分配之前，Product 把下一编号提高到 history 记录的下一编号、三个 blob store 中规范十进制名字的最大编号加一（任何类型的条目都算）与 Schedule 可读 occurrence 记录中最大 Task 编号加一三者之上；Schedule 记录读不出时只少这一个来源，occurrence 不占目录。每个 history 记录一个 owned Task floor：floor 以下的 blob 目录属于同一数据目录里更早的 history，孤儿清理与 Task 删除都不碰。数据目录首次发布的 history，以及本进程没能恢复磁盘 history 时由显式 recovery 发布的 history，floor 高于开始时磁盘上全部 blob 目录的编号；计算时任一 blob store 读不了就证明不了任何编号空闲，新 history 不拥有任何 Task 目录。从旧 framed store 导入的 history 与 floor 出现之前写下的 history 拥有全部编号，但导入时若有记录连 Task 编号都读不出，导入的 history 不拥有导入时磁盘上已有的任何目录；recovery 发布的是本进程已恢复的 history 时沿用它的 floor。history 持有但没能恢复的 Task（原样保留的记录与失败记录）只知道编号、不知道引用了哪些 blob，它们的整个目录视为有引用，三类孤儿清理都跳过。被 recovery 移开的 history 所引用的 blob 因此留在原处，把 quarantine 改回去仍能从 checkpoint 继续，代价是这些 blob 一直占着磁盘，直到用户删除隔离物。已知限制：手工把 quarantine 改回 canonical 时，换回来的 history 不知道之后那份 history 存在过；它的 floor 若低于后者用过的编号（floor 出现之前写下的 history 为 1），会把后者 Task 的目录当成自己的，孤儿清理可能删掉其中的 blob；它的 floor 为 1 时，启动补删也会把后者 Task 的长输出和空的自动工作目录当成没人用的。
 
 交互式 Product Task mutation 以内存 Runtime 为当前进程真源，持久化是 best-effort projection；保存失败不得回滚已经接纳的新建、Run、模型选择、权限响应、重命名、置顶、归档、取消或 Workspace 导航 mutation。Schedule occurrence 是独立的无人值守边界：Product Control 必须为其 Task create、命名与 Run intent 注入 required durable effect，任一步未可靠提交都拒绝本次 occurrence，Schedule 按既有 transaction 进入可诊断状态，但不得冻结其他 Product Task。若 required commit 明确失败，Control 回滚候选并删除仍可证明未发布的 Automatic Workspace 空目录；若结果不确定，Control 同样回滚内存 Task/Run/Workspace 候选但必须保留物理目录，因为 canonical store 可能已经引用它。两种拒绝都保持 occurrence `task_id = 0`，不得伪造 interrupted Run 或 terminal cause。Task 物理删除仍遵守 §4.2 的 commit-before-release 边界。
 
@@ -933,6 +933,8 @@ checkpoint record 只保存：
 它不保存 credential、catalog handle、permission rule、raw Conversation、临时 export metrics 或 live Session identity。
 
 新 blob 明确成功但 history record 明确失败时，blob 可以暂时成为孤儿；record commit outcome unknown 时必须把相关 blob 当作可能的 orphan 保留，但不能冻结 Product Task，后续完整 history commit 可以建立新的 canonical snapshot。可信启动先逐个校验 record 引用的 blob，再反向删除无 record 的 orphan。校验的结果只属于那一个 Task：blob 不在或内容不符时把 `checkpoint_anchor` 记为 `blob_missing` 或 `blob_mismatch`，record 和 blob 都保留，直到 Task 删除，以后校验通过就恢复为 `available`；读不出来不算失效，Task 继续对话时再读；只有 record 没有覆盖任何一轮时才清除它，让 Task 从空的 Conversation 开始。清理按文件名对照引用，不打开 blob，一个目录清不了就留到下次，不影响其他目录，也不改变 checkpoint store 的健康状态。orphan 只在编号不低于 owned Task floor 的 Task 目录中认定（见 §4.3），Task 删除同样不删 floor 以下的目录。Product history degraded 或 checkpoint store 不可信时不得执行孤儿清理，以免删除未知 Task 的有效数据。
+
+AgentCore 把一个 Session 的长输出放在以 Session 编号命名的目录里（位置见 [AgentCore ABI v1 合同](agentcore-abi-v1.md)），恢复对话不换编号。Product 只从 checkpoint record 知道这个编号：Task 删除提交后，把 record 里的编号交给 Application 删除那个目录；编号必须正好是 24 位小写十六进制，否则不删。没来得及删的，以及第一次保存 checkpoint 之前就中断、后来换了编号的，由启动补删：在任何 Session 打开之前列出目录，减去所有 record 里的编号，剩下的删除。目录名里没有 Task 编号，所以只有 history 完整读出、没有恢复不了的 Task、floor 为 1 时才补删。删除都在 Application 自己的线程上进行，失败只记日志（`src/app/storage_cleanup.zig`）。
 
 ### 4.6 Conversation attachment recovery
 

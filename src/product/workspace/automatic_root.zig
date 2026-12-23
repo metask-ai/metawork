@@ -5,6 +5,19 @@ pub const key_bytes: usize = 8;
 pub const key_hex_bytes: usize = key_bytes * 2;
 pub const allocation_attempts: usize = 8;
 
+/// The name of a directory made here for one automatic Workspace.
+pub const Key = [key_hex_bytes]u8;
+
+/// `name` as such a name; null when it is not one made here.
+pub fn parseKey(name: []const u8) ?Key {
+    if (name.len != key_hex_bytes) return null;
+    for (name) |c| switch (c) {
+        '0'...'9', 'a'...'f' => {},
+        else => return null,
+    };
+    return name[0..key_hex_bytes].*;
+}
+
 pub const PathSemantics = enum { posix, windows };
 
 pub fn nativePathSemantics() PathSemantics {
@@ -163,7 +176,7 @@ pub const Root = struct {
 
 pub const Allocation = struct {
     allocator: std.mem.Allocator,
-    key: [key_hex_bytes]u8,
+    key: Key,
     canonical_path: [:0]u8,
     owned: bool = true,
 
@@ -183,7 +196,8 @@ pub const Allocation = struct {
 };
 
 /// Product Control-owned allocator for one-directory-per-automatic-Task roots.
-/// It intentionally has no recovery scan or recursive deletion operation.
+/// It never deletes a directory with anything in it. The empty ones no
+/// Workspace has any more go at the next start (src/app/storage_cleanup.zig).
 pub const Allocator = struct {
     root: Root,
 
@@ -337,6 +351,12 @@ test "automatic Workspace allocator allocates private independent child roots" {
             stat.permissions.toMode() & 0o777,
         );
     }
+}
+
+test "only a name made here is an automatic Workspace's" {
+    try std.testing.expectEqualStrings("0123456789abcdef", &parseKey("0123456789abcdef").?);
+    for ([_][]const u8{ "", "0123456789abcde", "0123456789abcdef0", "0123456789ABCDEF", "0123456789abcdeg" }) |name|
+        try std.testing.expectEqual(null, parseKey(name));
 }
 
 test "automatic Workspace rollback removes only an empty allocation" {

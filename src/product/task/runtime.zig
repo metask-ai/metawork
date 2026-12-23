@@ -64,6 +64,8 @@ pub const TerminalSummary = struct {
 };
 
 pub const PlanDue = struct { task_id: u64, due_unix_ms: u64 };
+pub const SessionId = checkpoint_record.SessionId;
+pub const parseSessionId = checkpoint_record.parseSessionId;
 
 /// How long an unattended Run's approval request waits on a person before
 /// it ends unanswered, by the wall clock. The plan being due again ends it
@@ -3994,6 +3996,19 @@ pub const Runtime = struct {
         var owned = record;
         owned.payload = payload;
         try self.retained.append(self.allocator, owned);
+    }
+
+    /// The Sessions the Tasks' checkpoints name. Null while this history does
+    /// not say everything that is on disk: a record could not be read, or an
+    /// earlier history of the same directory was set aside.
+    pub fn sessionIdsInUse(self: *const Runtime, allocator: std.mem.Allocator) std.mem.Allocator.Error!?[]checkpoint_record.SessionId {
+        if (self.owned_task_floor != 1 or self.retained.items.len != 0 or self.failures.items.len != 0) return null;
+        var ids: std.ArrayList(checkpoint_record.SessionId) = .empty;
+        errdefer ids.deinit(allocator);
+        for (self.tasks) |entry| if (entry) |task| if (task.durable.checkpoint) |record| {
+            if (checkpoint_record.parseSessionId(record.session.logical_session_id)) |id| try ids.append(allocator, id);
+        };
+        return try ids.toOwnedSlice(allocator);
     }
 
     pub fn retainedTaskCount(self: *const Runtime) usize {
