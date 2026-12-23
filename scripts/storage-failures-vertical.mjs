@@ -92,11 +92,8 @@ export async function verifyStorageFailures({
   await restart(
     "invalid Workbench and schedule JSON",
     async () => {
-      for (const name of [
-        "automatic-workspace-root.store",
-        "scheduled-tasks.json",
-      ])
-        await writeFile(join(dataRoot, "workbench", name), "{");
+      for (const name of ["workspace-location.json", "scheduled-tasks.json"])
+        await writeFile(join(dataRoot, "settings", name), "{");
     },
     (state, _, expectSetAside) => {
       assert.equal(state.automaticWorkspaceRoot.health, "ready");
@@ -106,7 +103,7 @@ export async function verifyStorageFailures({
     },
   );
 
-  const models = join(dataRoot, "account", "models.json");
+  const models = join(dataRoot, "settings", "models.json");
   await restart(
     "newer Models schema",
     async () => {
@@ -120,8 +117,8 @@ export async function verifyStorageFailures({
   if (process.platform === "darwin") {
     const workspaceRootStore = join(
       dataRoot,
-      "workbench",
-      "automatic-workspace-root.store",
+      "settings",
+      "workspace-location.json",
     );
     await restart(
       "Workbench configuration read denied",
@@ -135,7 +132,7 @@ export async function verifyStorageFailures({
       },
     );
 
-    const registry = join(dataRoot, "mcp", "registry.json");
+    const registry = join(dataRoot, "settings", "connectors.json");
     await restart(
       "MCP registry read denied",
       async () => {

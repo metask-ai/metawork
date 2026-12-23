@@ -122,6 +122,7 @@ const Rig = struct {
     runtime: *f.lifecycle.Runtime,
     vault: Vault = .{},
     history: task_api.history.FileStore,
+    configuration: f.config_file.testing.Directory,
     typed_history: f.TypedHistory,
     checkpoints: task_api.checkpoint_store.FileStore,
     automatic_root: control_api.AutomaticWorkspaceRoot,
@@ -175,7 +176,8 @@ const Rig = struct {
             .max_runs_per_task = 4,
         }, configuration);
         errdefer self.control.deinit();
-        try self.control.startCustomProviders(store, self.vault.capability());
+        self.configuration = .at(store);
+        try self.control.startCustomProviders(f.models_ports.testing.files(self.configuration.path()), self.vault.capability());
         errdefer self.control.stopCustomProviders();
         try configureProvider(&self.control, self.provider.endpoint);
     }

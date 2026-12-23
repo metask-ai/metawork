@@ -12,7 +12,6 @@ const contract = @import("metawork_product_models_contract");
 const ports = @import("product_models_ports");
 
 pub const max_store_bytes: usize = 64 * 1024;
-pub const store_file_name = "models.json";
 pub const max_pending_credential_deletions: usize =
     contract.Limits.custom_provider_entries * 4;
 
@@ -40,7 +39,6 @@ pub const Error = error{
 };
 
 pub const FileStoreError = error{
-    OpenFailed,
     ReadFailed,
     WriteFailed,
     PersistenceOutcomeUnknown,
@@ -954,14 +952,13 @@ pub const CredentialAccounts = struct {
     pending_deletion: []const []const u8,
 };
 
-/// Reads the Models file in `dir` without creating, quarantining or changing
-/// anything, for a move of every Models credential to another service. Null
-/// when there is no file; `error.InvalidData` when this version cannot decode
-/// it, which the Models runtime then handles by its own recovery rules.
+/// Reads the Models file without creating, quarantining or changing anything,
+/// for a move of every Models credential to another service. Null when there
+/// is no file; `error.InvalidData` when this version cannot decode it, which
+/// the Models runtime then handles by its own recovery rules.
 /// Everything returned is allocated in `arena`.
-pub fn readCredentialAccounts(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !?CredentialAccounts {
-    var store: FileStore = .{ .io = io, .dir = dir };
-    const bytes = (try store.loadAllocWithCause(arena)) orelse return null;
+pub fn readCredentialAccounts(arena: std.mem.Allocator, file: config_file.File) !?CredentialAccounts {
+    const bytes = (try file.read(arena, max_store_bytes)) orelse return null;
     var registry = try decode(arena, bytes);
     defer registry.deinit();
     var live: std.ArrayList([]const u8) = .empty;
@@ -1177,33 +1174,9 @@ pub const CommitFault = enum {
 };
 
 pub const FileStore = struct {
-    io: std.Io,
-    dir: std.Io.Dir,
-    /// The one file this store reads and replaces in `dir`.
-    file_name: []const u8 = store_file_name,
-    config: config_file.Config = .custom_models,
-    recovery: ?config_file.Recovery = null,
+    file: config_file.File,
     commit_fault: if (builtin.is_test) CommitFault else void =
         if (builtin.is_test) .none else {},
-
-    pub fn init(io: std.Io, absolute_directory: []const u8) FileStoreError!FileStore {
-        return initNamed(io, absolute_directory, store_file_name, .custom_models);
-    }
-
-    /// Another Models file beside models.json, read and replaced the same way.
-    pub fn initNamed(io: std.Io, absolute_directory: []const u8, file_name: []const u8, config: config_file.Config) FileStoreError!FileStore {
-        if (!std.fs.path.isAbsolute(absolute_directory)) return error.OpenFailed;
-        const dir = std.Io.Dir.cwd().createDirPathOpen(io, absolute_directory, .{
-            .open_options = .{ .follow_symlinks = false },
-            .permissions = directoryPermissions(),
-        }) catch return error.OpenFailed;
-        return .{ .io = io, .dir = dir, .file_name = file_name, .config = config };
-    }
-
-    pub fn deinit(self: *FileStore) void {
-        self.dir.close(self.io);
-        self.* = undefined;
-    }
 
     pub fn loadAlloc(
         self: *FileStore,
@@ -1215,27 +1188,13 @@ pub const FileStore = struct {
         };
     }
 
-    pub fn loadAllocWithCause(
-        self: *FileStore,
-        allocator: std.mem.Allocator,
-    ) !?[]u8 {
-        return self.configFile().load(allocator);
+    pub fn loadAllocWithCause(self: *FileStore, allocator: std.mem.Allocator) !?[]u8 {
+        return self.file.load(allocator, max_store_bytes);
     }
 
     /// Sets the file aside when its bytes could not be decoded.
     pub fn setAside(self: *FileStore, reason: anyerror) !void {
-        return self.configFile().setAside(reason);
-    }
-
-    /// Before the first read: how to set the file aside, and nothing left of
-    /// a write that was interrupted.
-    pub fn adopt(self: *FileStore, recovery: config_file.Recovery) void {
-        self.recovery = recovery;
-        self.configFile().sweep();
-    }
-
-    fn configFile(self: *FileStore) config_file.File {
-        return .{ .config = self.config, .io = self.io, .dir = self.dir, .name = self.file_name, .max_bytes = max_store_bytes, .recovery = self.recovery };
+        return self.file.setAside(reason);
     }
 
     pub fn commit(self: *FileStore, bytes: []const u8) FileStoreError!void {
@@ -1250,66 +1209,9 @@ pub const FileStore = struct {
             .outcome_unknown => return error.PersistenceOutcomeUnknown,
         };
         if (bytes.len == 0 or bytes.len > max_store_bytes) return error.WriteFailed;
-        var random: [8]u8 = undefined;
-        try std.Io.randomSecure(self.io, &random);
-        const random_hex = std.fmt.bytesToHex(random, .lower);
-        var temp_storage: [64]u8 = undefined;
-        var name_writer = std.Io.Writer.fixed(&temp_storage);
-        try name_writer.print(".{s}.{s}.tmp", .{ self.config.stem(), random_hex });
-        const temp_name = name_writer.buffered();
-        const file = try self.dir.createFile(self.io, temp_name, .{
-            .exclusive = true,
-            .permissions = privateFilePermissions(),
-            .resolve_beneath = true,
-        });
-        var file_open = true;
-        var temp_exists = true;
-        defer {
-            if (file_open) file.close(self.io);
-            if (temp_exists) self.dir.deleteFile(self.io, temp_name) catch {};
-        }
-        try file.writeStreamingAll(self.io, bytes);
-        try file.sync(self.io);
-        file.close(self.io);
-        file_open = false;
-        try self.dir.rename(temp_name, self.dir, self.file_name, self.io);
-        temp_exists = false;
-        if (!self.syncCommit()) return error.PersistenceOutcomeUnknown;
-    }
-
-    fn syncCommit(self: *FileStore) bool {
-        if (builtin.os.tag == .windows) {
-            const file = self.dir.openFile(self.io, self.file_name, .{
-                .mode = .read_write,
-                .follow_symlinks = false,
-                .resolve_beneath = true,
-            }) catch return false;
-            defer file.close(self.io);
-            file.sync(self.io) catch return false;
-            return true;
-        }
-        const directory_file: std.Io.File = .{
-            .handle = self.dir.handle,
-            .flags = .{ .nonblocking = false },
-        };
-        directory_file.sync(self.io) catch return false;
-        return true;
+        try self.file.commit(bytes);
     }
 };
-
-fn directoryPermissions() std.Io.File.Permissions {
-    return if (builtin.os.tag == .windows)
-        .default_dir
-    else
-        .fromMode(0o700);
-}
-
-fn privateFilePermissions() std.Io.File.Permissions {
-    return if (builtin.os.tag == .windows)
-        .default_file
-    else
-        .fromMode(0o600);
-}
 
 test "registry creates and selects a native custom provider" {
     var registry = Registry.init(std.testing.allocator);
@@ -1970,8 +1872,7 @@ test "custom provider file store atomically restores registry bytes" {
         std.testing.allocator,
     );
     defer std.testing.allocator.free(absolute);
-    var file_store = try FileStore.init(std.testing.io, absolute);
-    defer file_store.deinit();
+    var file_store: FileStore = .{ .file = config_file.testing.file(.custom_models, absolute) };
     const canonical = "{\"schema\":1,\"metask\":null,\"default_selection\":null,\"selection_revision\":0,\"pending_credential_deletions\":[],\"custom_providers\":[]}";
     try file_store.commit(canonical);
     const restored = (try file_store.loadAlloc(std.testing.allocator)) orelse
@@ -2118,19 +2019,21 @@ test "credential accounts are read from the Models file without changing it" {
     defer temporary.cleanup();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    try std.testing.expect(try readCredentialAccounts(arena.allocator(), std.testing.io, temporary.dir) == null);
+    const directory: config_file.testing.Directory = try .of(temporary.dir);
+    const file = directory.file(.custom_models);
+    try std.testing.expect(try readCredentialAccounts(arena.allocator(), file) == null);
 
-    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = store_file_name, .data = bytes });
-    const accounts = (try readCredentialAccounts(arena.allocator(), std.testing.io, temporary.dir)).?;
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = file.name, .data = bytes });
+    const accounts = (try readCredentialAccounts(arena.allocator(), file)).?;
     try std.testing.expectEqual(@as(usize, 1), accounts.live.len);
     try std.testing.expectEqualStrings(live_slot, accounts.live[0]);
     try std.testing.expectEqual(@as(usize, 1), accounts.pending_deletion.len);
     try std.testing.expectEqualStrings(pending_slot, accounts.pending_deletion[0]);
 
-    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = store_file_name, .data = "{\"schema\":2}" });
-    try std.testing.expectError(error.InvalidData, readCredentialAccounts(arena.allocator(), std.testing.io, temporary.dir));
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = file.name, .data = "{\"schema\":2}" });
+    try std.testing.expectError(error.InvalidData, readCredentialAccounts(arena.allocator(), file));
     // Nothing was set aside or replaced: the Models runtime decides that.
-    const kept = try temporary.dir.readFileAlloc(std.testing.io, store_file_name, std.testing.allocator, .limited(64));
+    const kept = try temporary.dir.readFileAlloc(std.testing.io, file.name, std.testing.allocator, .limited(64));
     defer std.testing.allocator.free(kept);
     try std.testing.expectEqualStrings("{\"schema\":2}", kept);
     var entries = temporary.dir.iterate();

@@ -636,20 +636,18 @@ test "Skill records nobody can decode are set aside, and stay while that fails" 
     }) |damaged| {
         var storage = std.testing.tmpDir(.{});
         defer storage.cleanup();
-        var root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const root = root_storage[0..try storage.dir.realPath(std.testing.io, &root_storage)];
-        var management_store: management.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
-        var enablement_store: enablement.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
+        const directory: config_file.testing.Directory = try .of(storage.dir);
+        var management_store: management.FileStore = .{ .file = directory.file(.skill_installations) };
+        var enablement_store: enablement.FileStore = .{ .file = directory.file(.skill_enablement) };
         try management_store.commit(damaged[0]);
         try enablement_store.commit(damaged[1]);
         var records: log.testing.Records = .{};
-        if (!refused) {
-            management_store.recovery = config_file.testing.recovery(records.sink());
-            enablement_store.recovery = config_file.testing.recovery(records.sink());
+        for ([_]*config_file.File{ &management_store.file, &enablement_store.file }) |file| {
+            if (refused) file.* = config_file.testing.stuck(file.*) else file.log_sink = records.sink();
         }
         var value = try State.init(std.testing.io, std.testing.allocator, .{
             .log_sink = records.sink(),
-            .management = .{ .file_store = &management_store, .staging_root = root, .restored_bytes = damaged[0] },
+            .management = .{ .file_store = &management_store, .staging_root = directory.path(), .restored_bytes = damaged[0] },
             .enablement = .{ .file_store = &enablement_store, .restored_bytes = damaged[1] },
         }, .{ .max_assets = 4, .max_policy_key_bytes = 64 });
         defer value.deinit(std.testing.allocator, .{ .context = null, .release_fn = Fixture.release });
@@ -660,7 +658,7 @@ test "Skill records nobody can decode are set aside, and stay while that fails" 
         try std.testing.expect(value.enablement_store.isUserEnabled("review"));
         for ([_][]const u8{ "skill_installations", "skill_enablement" }, 0..) |kind, index| {
             if (refused)
-                try records.expect(index, .@"storage.open_failed", .@"error", .{ .store = "skills", .@"error" = "Unsupported", .origin = "unknown" })
+                try records.expect(index, .@"storage.open_failed", .@"error", .{ .store = "skills", .@"error" = "AccessDenied", .origin = "environment" })
             else
                 try records.expect(index, .@"storage.quarantined", .warn, .{ .store = "skills", .reason = "StoreCorrupt", .stage = "decode", .kind = kind, .origin = "unknown" });
         }
@@ -701,7 +699,8 @@ test "an enablement store 0.3.8 wrote is read as it is, with office enabled by d
     };
     var storage = std.testing.tmpDir(.{});
     defer storage.cleanup();
-    var file_store: enablement.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
+    const file_store_path: config_file.testing.Directory = try .of(storage.dir);
+    var file_store: enablement.FileStore = .{ .file = file_store_path.file(.skill_enablement) };
     // The user turned off docx and review; one Workspace turned review back
     // on and pptx off.
     const written = "{\"schema\":1,\"last_revision\":5,\"user\":{\"policy_revision\":3,\"disabled_skill_policy_keys\":[\"docx\",\"review\"]},\"workspaces\":[{\"workspace_id\":7,\"policy_revision\":5,\"enabled_override_skill_policy_keys\":[\"review\"],\"disabled_override_skill_policy_keys\":[\"pptx\"]}]}";

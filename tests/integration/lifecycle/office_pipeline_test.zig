@@ -342,7 +342,7 @@ fn qualify(mode: []const u8) !void {
         .max_runs_per_task = 3,
     }, configuration);
     defer control.deinit();
-    try control.startCustomProviders(root, vault.capability());
+    try control.startCustomProviders(f.models_ports.testing.files(root), vault.capability());
     defer control.stopCustomProviders();
     try configureProvider(&control, provider.endpoint);
     // Keep provider traces and Product persistence outside the observed root.
@@ -545,7 +545,8 @@ test "Skill catalog keeps personal Skills when the built-in root disappears afte
         runtime.shutdown() catch unreachable;
         runtime.deinit();
     }
-    var enablement: f.product_skill.enablement.FileStore = .{ .io = std.testing.io, .dir = temporary.dir };
+    const enablement_path: config_file.testing.Directory = try .of(temporary.dir);
+    var enablement: f.product_skill.enablement.FileStore = .{ .file = enablement_path.file(.skill_enablement) };
     var configuration = f.productControlConfiguration();
     configuration.directories.canonical_user_home = home;
     configuration.builtin_skill_root = builtin_root;
@@ -659,11 +660,13 @@ test "Skill resource context reads a managed import through tool and typed input
         }
         var vault: Vault = .{};
         defer std.crypto.secureZero(u8, &vault.key);
-        var store: f.product_skill.management.FileStore = .{ .io = std.testing.io, .dir = temporary.dir };
-        var enablement: f.product_skill.enablement.FileStore = .{ .io = std.testing.io, .dir = temporary.dir };
+        const store_path: config_file.testing.Directory = try .of(temporary.dir);
+        var store: f.product_skill.management.FileStore = .{ .file = store_path.file(.skill_installations) };
+        const enablement_path: config_file.testing.Directory = try .of(temporary.dir);
+        var enablement: f.product_skill.enablement.FileStore = .{ .file = enablement_path.file(.skill_enablement) };
         var control = try skillControl(runtime, root, .{ .file_store = &store, .staging_root = stage }, &enablement);
         defer control.deinit();
-        try control.startCustomProviders(root, vault.capability());
+        try control.startCustomProviders(f.models_ports.testing.files(root), vault.capability());
         defer control.stopCustomProviders();
         try configureProvider(&control, provider.endpoint);
         try awaitPersonalCatalog(&control);
@@ -731,8 +734,10 @@ test "Skill resource context survives a damaged installation record" {
     }
     var vault: Vault = .{};
     defer std.crypto.secureZero(u8, &vault.key);
-    var store: f.product_skill.management.FileStore = .{ .io = std.testing.io, .dir = temporary.dir };
-    var enablement: f.product_skill.enablement.FileStore = .{ .io = std.testing.io, .dir = temporary.dir };
+    const store_path: config_file.testing.Directory = try .of(temporary.dir);
+    var store: f.product_skill.management.FileStore = .{ .file = store_path.file(.skill_installations) };
+    const enablement_path: config_file.testing.Directory = try .of(temporary.dir);
+    var enablement: f.product_skill.enablement.FileStore = .{ .file = enablement_path.file(.skill_enablement) };
     {
         var control = try skillControl(runtime, root, .{ .file_store = &store, .staging_root = stage }, &enablement);
         defer control.deinit();
@@ -747,15 +752,14 @@ test "Skill resource context survives a damaged installation record" {
     }
 
     const damaged = "{ not a record";
-    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = f.product_skill.management.file_name, .data = damaged });
-    store.adopt(config_file.testing.recovery(null));
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = config_file.Config.skill_installations.fileName(), .data = damaged });
     var control = try skillControl(runtime, root, .{ .file_store = &store, .staging_root = stage, .restored_bytes = damaged }, &enablement);
     defer control.deinit();
-    try control.startCustomProviders(root, vault.capability());
+    try control.startCustomProviders(f.models_ports.testing.files(root), vault.capability());
     defer control.stopCustomProviders();
     try configureProvider(&control, provider.endpoint);
     try awaitPersonalCatalog(&control);
-    try std.testing.expectError(error.FileNotFound, temporary.dir.statFile(std.testing.io, f.product_skill.management.file_name, .{}));
+    try std.testing.expectError(error.FileNotFound, temporary.dir.statFile(std.testing.io, config_file.Config.skill_installations.fileName(), .{}));
 
     var storage: [8192]u8 = undefined;
     const view = try control.readSkillScope(.management, .personal, &storage);

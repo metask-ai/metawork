@@ -487,7 +487,9 @@ test "storage cleanup leaves everything while the history does not say what is i
 
 test "storage cleanup keeps the automatic location a person chose, and every empty directory while it is unknown" {
     const configuration = product_workspace.automatic_root_configuration;
-    for ([_]bool{ true, false }) |readable| {
+    const config_file = @import("config_file");
+    // The place is read where the start found the file, moved by it or not.
+    for ([_]enum { settings, earlier, unreadable }{ .settings, .earlier, .unreadable }) |state| {
         var site: Site = undefined;
         try site.init();
         defer site.deinit();
@@ -497,20 +499,22 @@ test "storage cleanup keeps the automatic location a person chose, and every emp
         const chosen = try std.fs.path.join(testing.allocator, &.{ site.fixture.paths.automaticWorkspaceSystemRoot().?, key_1 });
         defer testing.allocator.free(chosen);
         {
-            var store = try configuration.FileStore.init(io, site.fixture.paths.workbenchDir());
-            defer store.deinit();
+            const directory = if (state == .earlier) site.fixture.paths.workbenchDir() else site.fixture.paths.directory(.settings);
+            try std.Io.Dir.cwd().createDirPath(io, directory);
+            var store: configuration.FileStore = .{ .file = config_file.testing.file(.automatic_workspaces, directory) };
+            if (state == .earlier) store.file.name = "automatic-workspace-root.store";
             var custom = try configuration.Configuration.custom(testing.allocator, chosen);
             defer custom.deinit();
             var buffer: [configuration.max_store_bytes]u8 = undefined;
             try store.commit(try configuration.encode(&buffer, &custom));
         }
-        var workbench = try std.Io.Dir.openDirAbsolute(io, site.fixture.paths.workbenchDir(), .{});
-        defer workbench.close(io);
-        var held: ?@import("config_file").testing.Unreadable = if (readable) null else try .hold(workbench, configuration.file_name);
+        var settings: ?std.Io.Dir = if (state == .unreadable) try std.Io.Dir.openDirAbsolute(io, site.fixture.paths.directory(.settings), .{}) else null;
+        defer if (settings) |*directory| directory.close(io);
+        var held: ?config_file.testing.Unreadable = if (settings) |directory| try .hold(directory, config_file.Config.automatic_workspaces.fileName()) else null;
         defer if (held) |*value| value.release();
         try site.cleanOnce();
         try testing.expect(try site.hasWorkspace(key_1));
-        try testing.expectEqual(!readable, try site.hasWorkspace(orphan_key));
+        try testing.expectEqual(state == .unreadable, try site.hasWorkspace(orphan_key));
         // The long results do not depend on it.
         try testing.expect(!try site.hasSession(orphan_session));
     }

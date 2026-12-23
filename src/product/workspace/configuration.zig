@@ -7,7 +7,6 @@ const builtin = @import("builtin");
 const automatic_root = @import("product_workspace_automatic_root");
 
 pub const schema_version: u8 = 1;
-pub const file_name = "automatic-workspace-root.store";
 pub const max_root_bytes: usize = std.Io.Dir.max_path_bytes - automatic_root.key_hex_bytes - 1;
 // A legal POSIX path may require six JSON bytes for one source byte.
 pub const max_store_bytes: usize = max_root_bytes * 6 + 256;
@@ -288,7 +287,6 @@ fn validCustomRoot(root: []const u8) bool {
 }
 
 pub const FileStoreError = std.mem.Allocator.Error || error{
-    DirectoryUnavailable,
     ReadFailed,
     WriteFailed,
     PersistenceOutcomeUnknown,
@@ -301,10 +299,8 @@ pub const CommitFault = enum {
 };
 
 pub const FileStore = struct {
-    io: std.Io,
-    dir: std.Io.Dir,
+    file: config_file.File,
     commit_fault: CommitFault = .none,
-    recovery: ?config_file.Recovery = null,
 
     pub fn persistence(self: *FileStore) Persistence {
         return .{ .context = self, .load_fn = loadEffect, .commit_fn = commitEffect, .set_aside_fn = setAsideEffect };
@@ -325,28 +321,6 @@ pub const FileStore = struct {
         return self.setAside(reason);
     }
 
-    pub fn init(
-        io: std.Io,
-        absolute_directory: []const u8,
-    ) FileStoreError!FileStore {
-        if (!std.fs.path.isAbsolute(absolute_directory))
-            return error.DirectoryUnavailable;
-        const dir = std.Io.Dir.cwd().createDirPathOpen(
-            io,
-            absolute_directory,
-            .{
-                .open_options = .{ .follow_symlinks = false },
-                .permissions = directoryPermissions(),
-            },
-        ) catch return error.DirectoryUnavailable;
-        return .{ .io = io, .dir = dir };
-    }
-
-    pub fn deinit(self: *FileStore) void {
-        self.dir.close(self.io);
-        self.* = undefined;
-    }
-
     pub fn loadAlloc(
         self: *FileStore,
         allocator: std.mem.Allocator,
@@ -358,106 +332,22 @@ pub const FileStore = struct {
     }
 
     pub fn loadAllocWithCause(self: *FileStore, allocator: std.mem.Allocator) anyerror!?[]u8 {
-        return self.configFile().load(allocator);
+        return self.file.load(allocator, max_store_bytes);
     }
 
     /// Sets the file aside when its bytes could not be decoded.
     pub fn setAside(self: *FileStore, reason: anyerror) !void {
-        return self.configFile().setAside(reason);
-    }
-
-    /// Before the first read: how to set the file aside, and nothing left of
-    /// a write that was interrupted.
-    pub fn adopt(self: *FileStore, recovery: config_file.Recovery) void {
-        self.recovery = recovery;
-        self.configFile().sweep();
-    }
-
-    fn configFile(self: *FileStore) config_file.File {
-        return .{ .config = .automatic_workspaces, .io = self.io, .dir = self.dir, .name = file_name, .max_bytes = max_store_bytes, .recovery = self.recovery };
+        return self.file.setAside(reason);
     }
 
     pub fn commit(self: *FileStore, bytes: []const u8) FileStoreError!void {
         if (bytes.len == 0 or bytes.len > max_store_bytes)
             return error.WriteFailed;
         if (self.commit_fault == .write_failed) return error.WriteFailed;
-        var random: [8]u8 = undefined;
-        std.Io.randomSecure(self.io, &random) catch return error.WriteFailed;
-        const random_hex = std.fmt.bytesToHex(random, .lower);
-        var temp_name_storage: [72]u8 = undefined;
-        var name_writer = std.Io.Writer.fixed(&temp_name_storage);
-        name_writer.print(".{s}.{s}.tmp", .{ self.configFile().config.stem(), random_hex }) catch return error.WriteFailed;
-        const temp_name = name_writer.buffered();
-        const file = self.dir.createFile(
-            self.io,
-            temp_name,
-            .{
-                .exclusive = true,
-                .permissions = privateFilePermissions(),
-                .resolve_beneath = true,
-            },
-        ) catch return error.WriteFailed;
-        var file_open = true;
-        var temp_exists = true;
-        defer {
-            if (file_open) file.close(self.io);
-            if (temp_exists) self.dir.deleteFile(self.io, temp_name) catch {};
-        }
-        file.writeStreamingAll(self.io, bytes) catch return error.WriteFailed;
-        file.sync(self.io) catch return error.WriteFailed;
-        file.close(self.io);
-        file_open = false;
-        self.dir.rename(temp_name, self.dir, file_name, self.io) catch
-            return error.WriteFailed;
-        temp_exists = false;
-        if (self.commit_fault == .outcome_unknown_after_install)
-            return error.PersistenceOutcomeUnknown;
-        if (!self.syncPath(file_name)) return error.PersistenceOutcomeUnknown;
-    }
-
-    fn syncPath(self: *FileStore, name: []const u8) bool {
-        if (builtin.os.tag == .windows) {
-            const file = self.dir.openFile(
-                self.io,
-                name,
-                .{
-                    .mode = .read_write,
-                    .allow_directory = false,
-                    .follow_symlinks = false,
-                    .resolve_beneath = true,
-                },
-            ) catch return false;
-            defer file.close(self.io);
-            file.sync(self.io) catch return false;
-            return true;
-        }
-        return self.syncDirectory();
-    }
-
-    fn syncDirectory(self: *FileStore) bool {
-        if (builtin.os.tag == .windows) return true;
-        const directory_file: std.Io.File = .{
-            .handle = self.dir.handle,
-            .flags = .{ .nonblocking = false },
-        };
-        directory_file.sync(self.io) catch return false;
-        return true;
+        self.file.commit(bytes) catch |err| return if (err == error.PersistenceOutcomeUnknown) error.PersistenceOutcomeUnknown else error.WriteFailed;
+        if (self.commit_fault == .outcome_unknown_after_install) return error.PersistenceOutcomeUnknown;
     }
 };
-
-fn directoryPermissions() std.Io.File.Permissions {
-    return if (builtin.os.tag == .windows)
-        .default_dir
-    else
-        .fromMode(0o700);
-}
-
-fn privateFilePermissions() std.Io.File.Permissions {
-    return if (builtin.os.tag == .windows)
-        .default_file
-    else
-        .fromMode(0o600);
-}
 
 pub const testing = if (builtin.is_test) struct {
     pub fn setCommitFault(store: *FileStore, fault: CommitFault) void {
@@ -527,7 +417,8 @@ test "automatic root configuration rejects legacy ambiguous and oversized values
 test "automatic root bootstrap initializes only a missing canonical store" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir };
+    const store_path: config_file.testing.Directory = try .of(tmp.dir);
+    var store: FileStore = .{ .file = store_path.file(.automatic_workspaces) };
     var runtime = try Runtime.bootstrap(std.testing.allocator, store.persistence());
     defer runtime.deinit();
     try std.testing.expectEqual(Health.ready, runtime.health);
@@ -549,7 +440,8 @@ test "automatic root bootstrap fails closed for unavailable and uncertain stores
 
     var uncertain_tmp = std.testing.tmpDir(.{});
     defer uncertain_tmp.cleanup();
-    var uncertain_store: FileStore = .{ .io = std.testing.io, .dir = uncertain_tmp.dir };
+    const uncertain_store_path: config_file.testing.Directory = try .of(uncertain_tmp.dir);
+    var uncertain_store: FileStore = .{ .file = uncertain_store_path.file(.automatic_workspaces) };
     testing.setCommitFault(&uncertain_store, .outcome_unknown_after_install);
     var uncertain = try Runtime.bootstrap(std.testing.allocator, uncertain_store.persistence());
     defer uncertain.deinit();
@@ -561,16 +453,19 @@ test "a damaged automatic root setting is set aside for the system default" {
     for ([_][]const u8{ "{", "{\"schema_version\":7}" }) |damaged| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir };
+        const store_path: config_file.testing.Directory = try .of(tmp.dir);
+        var store: FileStore = .{ .file = store_path.file(.automatic_workspaces) };
         try store.commit(damaged);
 
         // While it cannot be set aside, it stays and nothing is chosen.
         var records: log.testing.Records = .{};
+        const file = store.file;
+        store.file = config_file.testing.stuck(file);
         var capability = store.persistence();
         capability.log_sink = records.sink();
         var blocked = try Runtime.bootstrap(std.testing.allocator, capability);
         defer blocked.deinit();
-        try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "workbench_config", .@"error" = "Unsupported", .origin = "unknown" });
+        try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "workbench_config", .@"error" = "AccessDenied", .origin = "environment" });
         try std.testing.expectEqual(1, records.count);
         try std.testing.expectEqual(Health.corrupt, blocked.health);
         try std.testing.expect(blocked.configuration == null);
@@ -578,7 +473,7 @@ test "a damaged automatic root setting is set aside for the system default" {
         defer std.testing.allocator.free(kept);
         try std.testing.expectEqualStrings(damaged, kept);
 
-        store.recovery = config_file.testing.recovery(null);
+        store.file = file;
         var runtime = try Runtime.bootstrap(std.testing.allocator, store.persistence());
         defer runtime.deinit();
         try std.testing.expectEqual(Health.ready, runtime.health);
@@ -592,7 +487,8 @@ test "a damaged automatic root setting is set aside for the system default" {
 test "running out of memory is not damage to the automatic root setting" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .recovery = config_file.testing.recovery(null) };
+    const store_path: config_file.testing.Directory = try .of(tmp.dir);
+    var store: FileStore = .{ .file = store_path.file(.automatic_workspaces) };
     const saved = "{\"schema_version\":1,\"mode\":\"system_default\",\"custom_root\":null}";
     try store.commit(saved);
     // Every allocation a start makes fails once: reading, then decoding.
@@ -620,7 +516,8 @@ test "running out of memory is not damage to the automatic root setting" {
 test "automatic root bootstrap reports a definite write failure" {
     var write_tmp = std.testing.tmpDir(.{});
     defer write_tmp.cleanup();
-    var write_store: FileStore = .{ .io = std.testing.io, .dir = write_tmp.dir };
+    const write_store_path: config_file.testing.Directory = try .of(write_tmp.dir);
+    var write_store: FileStore = .{ .file = write_store_path.file(.automatic_workspaces) };
     testing.setCommitFault(&write_store, .write_failed);
     var write_failed = try Runtime.bootstrap(std.testing.allocator, write_store.persistence());
     defer write_failed.deinit();
@@ -632,13 +529,14 @@ test "automatic root bootstrap reports the denied read once" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir };
+    const store_path: config_file.testing.Directory = try .of(tmp.dir);
+    var store: FileStore = .{ .file = store_path.file(.automatic_workspaces) };
     var initial = try Runtime.bootstrap(std.testing.allocator, store.persistence());
     defer initial.deinit();
     try std.testing.expectEqual(Health.ready, initial.health);
-    try tmp.dir.setFilePermissions(std.testing.io, file_name, .fromMode(0), .{});
-    defer tmp.dir.setFilePermissions(std.testing.io, file_name, .fromMode(0o600), .{}) catch unreachable;
-    if (tmp.dir.openFile(std.testing.io, file_name, .{})) |readable| {
+    try tmp.dir.setFilePermissions(std.testing.io, store.file.name, .fromMode(0), .{});
+    defer tmp.dir.setFilePermissions(std.testing.io, store.file.name, .fromMode(0o600), .{}) catch unreachable;
+    if (tmp.dir.openFile(std.testing.io, store.file.name, .{})) |readable| {
         readable.close(std.testing.io);
         return error.SkipZigTest; // A privileged process can bypass the mode bits.
     } else |err| try std.testing.expectEqual(error.AccessDenied, err);

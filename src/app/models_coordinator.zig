@@ -641,11 +641,11 @@ pub const Coordinator = struct {
 
     pub fn start(
         self: *Coordinator,
-        directory: []const u8,
+        files: models_ports.Files,
         vault: models_ports.CredentialVault,
     ) void {
         self.assertMainThread();
-        self.management.startCustomProviders(directory, vault) catch
+        self.management.startCustomProviders(files, vault) catch
             self.management.startCustomProvidersUnavailable();
     }
 

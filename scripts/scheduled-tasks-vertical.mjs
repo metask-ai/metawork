@@ -338,7 +338,7 @@ export async function runScheduledTasksVertical({
   );
   await verifyCustomSource();
   const bytes = await readFile(
-    join(dataRoot, "workbench", "scheduled-tasks.json"),
+    join(dataRoot, "settings", "scheduled-tasks.json"),
     "utf8",
   );
   assert.equal(JSON.parse(bytes).schema_version, 1);

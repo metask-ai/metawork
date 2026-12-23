@@ -59,7 +59,7 @@ pub const AccountCommitSink = struct {
 pub const ModelsManagement = struct {
     context: *anyopaque,
     prepare_media_candidate_fn: *const fn (*anyopaque, models_contract.MediaKind) models_contract.MediaPreparation,
-    start_custom_providers_fn: *const fn (*anyopaque, []const u8, models_ports.CredentialVault) anyerror!void,
+    start_custom_providers_fn: *const fn (*anyopaque, models_ports.Files, models_ports.CredentialVault) anyerror!void,
     start_custom_providers_unavailable_fn: *const fn (*anyopaque) void,
     stop_custom_providers_fn: *const fn (*anyopaque) void,
     create_custom_provider_fn: *const fn (*anyopaque, []const u8, models_contract.CustomProviderSpec) models_contract.CommandResult,
@@ -81,8 +81,8 @@ pub const ModelsManagement = struct {
     pub fn prepareMediaCandidate(self: ModelsManagement, kind: models_contract.MediaKind) models_contract.MediaPreparation {
         return self.prepare_media_candidate_fn(self.context, kind);
     }
-    pub fn startCustomProviders(self: ModelsManagement, directory: []const u8, vault: models_ports.CredentialVault) anyerror!void {
-        try self.start_custom_providers_fn(self.context, directory, vault);
+    pub fn startCustomProviders(self: ModelsManagement, files: models_ports.Files, vault: models_ports.CredentialVault) anyerror!void {
+        try self.start_custom_providers_fn(self.context, files, vault);
     }
     pub fn startCustomProvidersUnavailable(self: ModelsManagement) void {
         self.start_custom_providers_unavailable_fn(self.context);

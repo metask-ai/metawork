@@ -162,6 +162,7 @@ const Rig = struct {
         wakes: f.ControlWakes,
         runtime: *f.lifecycle.Runtime,
         history: task_api.history.FileStore,
+        configuration: f.config_file.testing.Directory,
         typed_history: f.TypedHistory,
         checkpoints: task_api.checkpoint_store.FileStore,
         automatic_root: control_api.AutomaticWorkspaceRoot,
@@ -205,7 +206,8 @@ const Rig = struct {
             }, configuration);
             errdefer self.control.deinit();
             self.typed_history.fixture_restore = null;
-            try self.control.startCustomProviders(store, rig.vault.capability());
+            self.configuration = .at(store);
+            try self.control.startCustomProviders(f.models_ports.testing.files(self.configuration.path()), rig.vault.capability());
         }
 
         fn close(self: *Host) void {

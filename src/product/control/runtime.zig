@@ -980,7 +980,6 @@ pub const CloseWork = task_runtime.CloseWork;
 
 pub const Configuration = struct {
     log_sink: ?product_log.Sink = null,
-    config_recovery: ?config_file.Recovery = null,
     process_number_for_session: ?*const fn (u64) ?u32 = null,
     run_clock: task_runtime.RunClock = .{},
     run_trace: task_runtime.RunTrace = .{},
@@ -2131,7 +2130,6 @@ pub const Runtime = struct {
             std.Thread.getCurrentId(),
         );
         custom_providers.log_sink = configuration.log_sink;
-        custom_providers.config_recovery = configuration.config_recovery;
         errdefer custom_providers.deinit();
         const canonical_user_home = if (configuration.directories.canonical_user_home) |home| home_copy: {
             if (home.len == 0 or !std.fs.path.isAbsolute(home) or
@@ -2879,10 +2877,10 @@ pub const Runtime = struct {
 
     pub fn startCustomProviders(
         self: *Runtime,
-        absolute_directory: []const u8,
+        files: models_ports.Files,
         vault: models_ports.CredentialVault,
     ) models_aggregate.StartError!void {
-        try self.custom_providers.start(absolute_directory, vault);
+        try self.custom_providers.start(files, vault);
 
         self.adoptMetaskSourceNoFail();
         self.finishModelsCommitNoFail();
@@ -3862,9 +3860,10 @@ pub const Runtime = struct {
     /// Opens the memory store in `directory`, its own, which it takes over;
     /// or an error where that directory could not be opened. The store
     /// reports an unusable directory itself and stays unavailable.
-    pub fn openMemory(self: *Runtime, files: memory.store.Files, directory: anyerror!std.Io.Dir) void {
+    /// `settings` is the switch's file.
+    pub fn openMemory(self: *Runtime, files: memory.store.Files, directory: anyerror!std.Io.Dir, settings: anyerror!config_file.File) void {
         std.debug.assert(self.memory_store == null);
-        self.memory_store = memory.Store.open(self.allocator, self.io, files, directory, .{
+        self.memory_store = memory.Store.open(self.allocator, self.io, files, directory, settings, .{
             .context = self,
             .contains_fn = containsKnownCredentialText,
         }, self.log_sink);
@@ -12111,10 +12110,8 @@ test "automatic Workspace root configuration swaps only future allocations and f
     const configured_default = try std.fs.path.join(std.testing.allocator, &.{ std.fs.path.dirname(default_root).?, ".", "default" });
     defer std.testing.allocator.free(configured_default);
     const custom_root = custom_storage[0..custom_len];
-    var store: product_workspace.AutomaticRootConfigurationFileStore = .{
-        .io = std.testing.io,
-        .dir = tmp.dir,
-    };
+    const store_path: config_file.testing.Directory = try .of(tmp.dir);
+    var store: product_workspace.AutomaticRootConfigurationFileStore = .{ .file = store_path.file(.automatic_workspaces) };
     var control = try Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -12278,10 +12275,8 @@ test "automatic Workspace root bootstrap restores a committed custom root" {
     var custom_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const default_len = try tmp.dir.realPathFile(std.testing.io, "default", &default_storage);
     const custom_len = try tmp.dir.realPathFile(std.testing.io, "custom", &custom_storage);
-    var store: product_workspace.AutomaticRootConfigurationFileStore = .{
-        .io = std.testing.io,
-        .dir = tmp.dir,
-    };
+    const store_path: config_file.testing.Directory = try .of(tmp.dir);
+    var store: product_workspace.AutomaticRootConfigurationFileStore = .{ .file = store_path.file(.automatic_workspaces) };
     var configuration = try product_workspace.AutomaticRootConfiguration.custom(
         std.testing.allocator,
         custom_storage[0..custom_len],
@@ -12322,10 +12317,8 @@ test "automatic Workspace root that cannot be opened at start is recorded once w
     const default_len = try tmp.dir.realPathFile(std.testing.io, "default", &default_storage);
     const custom_len = try tmp.dir.realPathFile(std.testing.io, "custom", &custom_storage);
     const custom = custom_storage[0..custom_len];
-    var store: product_workspace.AutomaticRootConfigurationFileStore = .{
-        .io = std.testing.io,
-        .dir = tmp.dir,
-    };
+    const store_path: config_file.testing.Directory = try .of(tmp.dir);
+    var store: product_workspace.AutomaticRootConfigurationFileStore = .{ .file = store_path.file(.automatic_workspaces) };
     var configuration = try product_workspace.AutomaticRootConfiguration.custom(std.testing.allocator, custom);
     defer configuration.deinit();
     var encoded_storage: [product_workspace.automatic_root_configuration.max_store_bytes]u8 = undefined;
@@ -14704,7 +14697,7 @@ test "Scheduled Task custom binding validates source identity and rejects stale 
     var directory_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const directory_len = try tmp.dir.realPath(std.testing.io, &directory_storage);
     var vault: TestCustomProviderVault = .{};
-    try control.startCustomProviders(directory_storage[0..directory_len], vault.port());
+    try control.startCustomProviders(models_ports.testing.files(directory_storage[0..directory_len]), vault.port());
     defer control.stopCustomProviders();
     const selection = try createReadyTestCustomProvider(&control);
     try std.testing.expect(control.custom_providers.rememberPreference(.{ .source_id = selection.source_id, .model_id = "gpt-5" }).accepted);
@@ -15274,6 +15267,7 @@ test "Scheduled Task ignores Product binding generation drift for stable source 
 const MetaskScheduleFixture = struct {
     control: Runtime = undefined,
     models_tmp: std.testing.TmpDir,
+    models_directory: config_file.testing.Directory = undefined,
     automatic_tmp: std.testing.TmpDir,
     automatic_root: product_workspace.AutomaticRoot = undefined,
     vault: TestCustomProviderVault = .{},
@@ -15300,9 +15294,9 @@ const MetaskScheduleFixture = struct {
     }
 
     fn restartModels(self: *@This()) !void {
-        var storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        self.models_directory = try .of(self.models_tmp.dir);
         self.control.stopCustomProviders();
-        try self.control.startCustomProviders(storage[0..try self.models_tmp.dir.realPath(std.testing.io, &storage)], self.vault.port());
+        try self.control.startCustomProviders(models_ports.testing.files(self.models_directory.path()), self.vault.port());
     }
 
     fn loadCatalog(self: *@This(), credential: []const u8) !void {
@@ -15480,7 +15474,6 @@ test "a damaged models.json stops the plans on the Custom Providers it held" {
     try std.testing.expect(fixture.control.custom_providers.rememberPreference(.{ .source_id = selection.source_id, .model_id = "gpt-5" }).accepted);
     const custom = try fixture.schedule();
     try fixture.models_tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data = "damaged" });
-    fixture.control.custom_providers.config_recovery = config_file.testing.recovery(null);
     try fixture.restartModels();
     // The page says so at once; the plan itself stops at its due point.
     try fixture.expectProjected(custom, "source_changed");
@@ -15594,7 +15587,8 @@ test "unreadable Skill stores forbid every Workspace allocation until a strict r
         .installed_at_unix_seconds = 1,
     });
     var asset_buffer: [8192]u8 = undefined;
-    var asset_file: skill_runtime.testing.ManagementFileStore = .{ .io = std.testing.io, .dir = directory_store.dir };
+    const asset_file_path: config_file.testing.Directory = try .of(directory_store.dir);
+    var asset_file: skill_runtime.testing.ManagementFileStore = .{ .file = asset_file_path.file(.skill_installations) };
     try asset_file.commit(try skill_runtime.testing.encodeManagement(&asset_buffer, &inventory));
     {
         // Lost history plus an unreadable Skill store: no id can be proven free,
@@ -15816,8 +15810,7 @@ test "Skill enablement retries a definite file write failure without discarding 
     defer tmp.cleanup();
     var directory_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const directory_len = try tmp.dir.realPath(std.testing.io, &directory_storage);
-    var file_store = try skill_runtime.EnablementFileStore.init(std.testing.io, directory_storage[0..directory_len]);
-    defer file_store.deinit();
+    var file_store: skill_runtime.EnablementFileStore = .{ .file = config_file.testing.file(.skill_enablement, directory_storage[0..directory_len]) };
     var control = try testRuntime();
     defer control.deinit();
     control.skill.testSetEnablementPersistence(&file_store);
@@ -15862,11 +15855,7 @@ test "Workspace Skill enablement uses double revision CAS and leaves pinned cata
     defer tmp.cleanup();
     var directory_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const directory_len = try tmp.dir.realPath(std.testing.io, &directory_storage);
-    var file_store = try skill_runtime.EnablementFileStore.init(
-        std.testing.io,
-        directory_storage[0..directory_len],
-    );
-    defer file_store.deinit();
+    var file_store: skill_runtime.EnablementFileStore = .{ .file = config_file.testing.file(.skill_enablement, directory_storage[0..directory_len]) };
 
     var control = try testRuntime();
     defer control.deinit();
@@ -15954,11 +15943,7 @@ test "User Skill defaults stamp Personal and Workspace catalogs while project ov
     defer tmp.cleanup();
     var directory_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const directory_len = try tmp.dir.realPath(std.testing.io, &directory_storage);
-    var file_store = try skill_runtime.EnablementFileStore.init(
-        std.testing.io,
-        directory_storage[0..directory_len],
-    );
-    defer file_store.deinit();
+    var file_store: skill_runtime.EnablementFileStore = .{ .file = config_file.testing.file(.skill_enablement, directory_storage[0..directory_len]) };
 
     var control = try testRuntime();
     defer control.deinit();
@@ -16072,11 +16057,7 @@ test "User Skill mutation does not require every Workspace to have committed aut
     defer tmp.cleanup();
     var directory_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const directory_len = try tmp.dir.realPath(std.testing.io, &directory_storage);
-    var file_store = try skill_runtime.EnablementFileStore.init(
-        std.testing.io,
-        directory_storage[0..directory_len],
-    );
-    defer file_store.deinit();
+    var file_store: skill_runtime.EnablementFileStore = .{ .file = config_file.testing.file(.skill_enablement, directory_storage[0..directory_len]) };
 
     var control = try testRuntime();
     defer control.deinit();
@@ -16512,7 +16493,7 @@ test "automation installs one ordinary Custom Provider without publishing its cr
     const directory_len = try tmp.dir.realPath(std.testing.io, &directory_storage);
     var vault: TestCustomProviderVault = .{};
     try control.startCustomProviders(
-        directory_storage[0..directory_len],
+        models_ports.testing.files(directory_storage[0..directory_len]),
         vault.port(),
     );
     defer control.stopCustomProviders();
@@ -16609,7 +16590,7 @@ test "automation cold restore rehydrates the persisted connection through creden
         );
         defer first.deinit();
         var first_vault: TestCustomProviderVault = .{};
-        try first.startCustomProviders(directory, first_vault.port());
+        try first.startCustomProviders(models_ports.testing.files(directory), first_vault.port());
         defer first.stopCustomProviders();
         try first.installAutomationExecution(fixture);
     }
@@ -16627,7 +16608,7 @@ test "automation cold restore rehydrates the persisted connection through creden
         );
         defer restored.deinit();
         var restored_vault: TestCustomProviderVault = .{};
-        try restored.startCustomProviders(directory, restored_vault.port());
+        try restored.startCustomProviders(models_ports.testing.files(directory), restored_vault.port());
         defer restored.stopCustomProviders();
         try std.testing.expectEqual(
             models_contract.CustomProviderCredentialStatus.ready,
@@ -16739,10 +16720,9 @@ const configured_provider_spec: models_contract.CustomProviderSpec = .{
     .normalized_base_url = "http://127.0.0.1:11434/v1/chat/completions",
 };
 
-fn startTwoSlotModels(control: *Runtime, tmp: *std.testing.TmpDir, vault: *TwoSlotTestVault) !void {
-    var storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+fn startTwoSlotModels(control: *Runtime, directory: *const config_file.testing.Directory, vault: *TwoSlotTestVault) !void {
     control.stopCustomProviders();
-    try control.startCustomProviders(storage[0..try tmp.dir.realPath(std.testing.io, &storage)], vault.port());
+    try control.startCustomProviders(models_ports.testing.files(directory.path()), vault.port());
 }
 
 test "a configured Custom Provider key is known from the moment it is stored" {
@@ -16750,8 +16730,9 @@ test "a configured Custom Provider key is known from the moment it is stored" {
     defer control.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const directory: config_file.testing.Directory = try .of(tmp.dir);
     var vault: TwoSlotTestVault = .{};
-    try startTwoSlotModels(&control, &tmp, &vault);
+    try startTwoSlotModels(&control, &directory, &vault);
     defer control.stopCustomProviders();
     const shown = "KEY=first-configured-key-0001 and KEY=second-configured-key-02";
     // Saving a key nothing knew: what was shown may hold it.
@@ -16777,7 +16758,7 @@ test "a configured Custom Provider key is known from the moment it is stored" {
     try std.testing.expect(!control.containsKnownCredential(shown));
     epoch = control.projection_security_epoch;
     const reads = vault.reads;
-    try startTwoSlotModels(&control, &tmp, &vault);
+    try startTwoSlotModels(&control, &directory, &vault);
     try std.testing.expectEqual(epoch + 1, control.projection_security_epoch);
     try std.testing.expectEqual(reads + 2, vault.reads);
     try std.testing.expect(control.containsKnownCredential("first-configured-key-0001"));
@@ -16861,14 +16842,15 @@ test "a configured key that cannot be read is not read again until it changes" {
     defer control.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const directory: config_file.testing.Directory = try .of(tmp.dir);
     var vault: TwoSlotTestVault = .{};
-    try startTwoSlotModels(&control, &tmp, &vault);
+    try startTwoSlotModels(&control, &directory, &vault);
     defer control.stopCustomProviders();
     try std.testing.expect(control.createCustomProviderWithCredential("unreadable-configured-key", configured_provider_spec).accepted);
     control.stopCustomProviders();
     vault.read_fails = true;
     const epoch = control.projection_security_epoch;
-    try startTwoSlotModels(&control, &tmp, &vault);
+    try startTwoSlotModels(&control, &directory, &vault);
     const reads = vault.reads;
     control.finishModelsCommitNoFail();
     control.finishModelsCommitNoFail();
@@ -17004,7 +16986,7 @@ test "Product Control publishes Task model selection availability from cross-own
     const directory_len = try tmp.dir.realPath(std.testing.io, &directory_storage);
     var vault: TestCustomProviderVault = .{};
     control.stopCustomProviders();
-    try control.startCustomProviders(directory_storage[0..directory_len], vault.port());
+    try control.startCustomProviders(models_ports.testing.files(directory_storage[0..directory_len]), vault.port());
     defer control.stopCustomProviders();
     try TestSupport.configureMetaskSource(&control, 17);
 

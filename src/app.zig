@@ -43,8 +43,8 @@ const instance_lease = @import("app/instance_lease.zig");
 const startup_migration = @import("app/startup_migration.zig");
 
 /// One-time startup migrations, in the order they run at each point of
-/// startup (app/startup_migration.zig). The storage layout migration joins
-/// this list.
+/// startup (app/startup_migration.zig). The configuration files move between
+/// the first two points, in every build (app/config_files.zig).
 const startup_migrations = startupMigrationsFor(app_identity.artifact_kind);
 
 fn startupMigrationsFor(comptime kind: app_identity.ArtifactKind) []const startup_migration.Migration {
@@ -79,7 +79,8 @@ pub fn testDecodeAttachmentImage(io: std.Io, services: native_sdk.platform.Platf
 const feedback_coordinator = @import("app/feedback_coordinator.zig");
 const feedback_http = @import("app/feedback_http_transport.zig");
 const app_settings = @import("app/settings.zig");
-const config_notices = @import("app/config_notices.zig");
+const config_files = @import("app/config_files.zig");
+const ConfigFiles = config_files.ConfigFiles;
 const legacy_preferences_import = @import("app/legacy_preferences_import.zig");
 const fs_clients = @import("app/fs_clients.zig");
 /// Transition T4 (src/app/identity_migration/legacy_import.zig): the old
@@ -271,11 +272,11 @@ const App = struct {
     automation: app_automation.Adapter,
     platform: app_platform.Adapter,
     completion_transport: completion_http_transport.Backend,
-    account_path: []const u8 = "",
+    /// Where every configuration file is in this launch; set by run().
+    configs: ?*const ConfigFiles = null,
     /// What `startup_migrations` use once the credential store answers.
     migration_engine: ?*fs_engine.Engine = null,
     migration_data_dir: []const u8 = "",
-    migration_mcp_dir: []const u8 = "",
     account_platform_binding: ?account_platform_binding.Adapter = null,
     models_platform_binding: ?models_platform_binding.Adapter = null,
     dispatcher: ?*bridge_api.Dispatcher = null,
@@ -328,8 +329,6 @@ const App = struct {
     feedback: ?feedback_coordinator.Coordinator = null,
     /// The settings the user decides; null only before run() opens them.
     settings: ?*app_settings.Store = null,
-    /// Null only before run() gives the data directories.
-    config_notices: ?config_notices.Notices = null,
     /// The fs port and directory the drafts store opens with once Product
     /// Control has read the history; set by run().
     drafts_files: ?fs_contract.Files = null,
@@ -394,6 +393,11 @@ const App = struct {
         return frontend.source(self.env_map, self.frontend_asset_root);
     }
 
+    fn modelsFiles(self: *const App) models_ports.Files {
+        const configs = self.configs.?;
+        return .{ .custom_models = configs.file(.custom_models), .reasoning_efforts = configs.file(.reasoning_efforts) };
+    }
+
     /// Before any owner reads a credential.
     fn runCredentialMigrations(self: *@This(), native_runtime: *native_sdk.Runtime) void {
         const engine = self.migration_engine orelse return;
@@ -402,8 +406,7 @@ const App = struct {
             .allocator = std.heap.c_allocator,
             .files = engine.files(@intFromEnum(migration.fs_client)),
             .data_dir = self.migration_data_dir,
-            .models_dir = self.account_path,
-            .mcp_dir = self.migration_mcp_dir,
+            .configs = self.configs.?,
             .runtime = native_runtime,
             .sink = self.control_configuration.log_sink,
         });
@@ -577,7 +580,7 @@ const App = struct {
         if (self.automation.active()) {
             const vault = self.automation_models_vault orelse
                 @panic("automation Models vault is not composed");
-            models_management.start(self.account_path, vault.port());
+            models_management.start(self.modelsFiles(), vault.port());
             self.models_started = true;
             account.startAutomation();
             if (self.automation.executionFixture()) |execution| {
@@ -604,7 +607,7 @@ const App = struct {
                 self.main_thread_id,
             ) catch null;
             models_management.start(
-                self.account_path,
+                self.modelsFiles(),
                 self.models_platform_binding.?.ports(),
             );
             self.models_started = true;
@@ -631,7 +634,7 @@ const App = struct {
             .update_fn = updateSettings,
             .import_legacy_fn = importLegacySettings,
         });
-        if (self.config_notices != null) self.dispatcher.?.setConfigRecoveryHost(.{
+        if (self.configs != null) self.dispatcher.?.setConfigRecoveryHost(.{
             .context = self,
             .pending_fn = pendingConfigNotices,
             .acknowledge_fn = acknowledgeConfigNotices,
@@ -753,7 +756,7 @@ const App = struct {
         const files = self.memory_files orelse return;
         const directory = self.memory_directory orelse return;
         // The store keeps this handle, so it may not list (store.zig).
-        control.openMemory(files, data_directories.open(self.io, files, directory, .{ .iterate = false }));
+        control.openMemory(files, data_directories.open(self.io, files, directory, .{ .iterate = false }), self.configs.?.file(.memory));
     }
 
     fn draftsIdentity(context: *anyopaque) ?[32]u8 {
@@ -896,13 +899,13 @@ const App = struct {
             .available = view.available,
         };
     }
-    fn pendingConfigNotices(context: *anyopaque) config_notices.Configs {
+    fn pendingConfigNotices(context: *anyopaque) config_files.Configs {
         const self: *App = @ptrCast(@alignCast(context));
-        return self.config_notices.?.pending();
+        return self.configs.?.notices();
     }
-    fn acknowledgeConfigNotices(context: *anyopaque, seen: config_notices.Configs) void {
+    fn acknowledgeConfigNotices(context: *anyopaque, seen: config_files.Configs) void {
         const self: *App = @ptrCast(@alignCast(context));
-        self.config_notices.?.acknowledge(seen);
+        self.configs.?.acknowledge(seen);
     }
     fn updateSettings(context: *anyopaque, change: bridge_api.SettingsChange) bool {
         const self: *App = @ptrCast(@alignCast(context));
@@ -927,8 +930,7 @@ const App = struct {
             .allocator = std.heap.c_allocator,
             .files = engine.files(@intFromEnum(fs_clients.Client.identity_migration)),
             .data_dir = self.migration_data_dir,
-            .models_dir = self.account_path,
-            .mcp_dir = self.migration_mcp_dir,
+            .configs = self.configs.?,
             .runtime = runtime,
             .sink = self.control_configuration.log_sink,
         }, switch (action) {
@@ -1788,7 +1790,6 @@ pub fn run(init: std.process.Init) !void {
         .local_app_data = init.environ_map.get("LOCALAPPDATA"),
     });
     defer sensitive_state.deinit(std.heap.c_allocator);
-    app.account_path = paths_state.accountDir();
     // Ownership of the data root's launches comes first: a launch that hands
     // itself over exits here, before it opens anything in the data root.
     launch_report.stage = .claim;
@@ -1923,6 +1924,8 @@ pub fn run(init: std.process.Init) !void {
 
     var stores_state: app_stores.Stores = undefined;
     const log_sink = logging.sink();
+    const configs: ConfigFiles = .init(init.io, fs_engine_state.files(@intFromEnum(fs_clients.Client.config_files)), log_sink, &paths_state.directories);
+    app.configs = &configs;
     var history_relocation: ?product_control.HistoryRelocation = null;
     var relocating: ?startup_migration.Migration = null;
     for (startup_migrations) |migration| if (migration.after_lease) |step| {
@@ -1931,15 +1934,15 @@ pub fn run(init: std.process.Init) !void {
             .allocator = std.heap.c_allocator,
             .files = fs_engine_state.files(@intFromEnum(migration.fs_client)),
             .data_dir = paths_state.dataDir(),
+            .configs = &configs,
             .sink = log_sink,
         })) |relocation| {
             history_relocation = relocation;
             relocating = migration;
         }
     };
-    const recovery_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.config_recovery));
     stores_state.initRelocating(init.io, std.heap.c_allocator, &paths_state, log_sink, .{
-        .config_recovery = recovery_files,
+        .configs = &configs,
         .outputs = fs_engine_state.files(@intFromEnum(fs_clients.Client.outputs)),
     }, history_relocation);
     defer stores_state.deinit();
@@ -1953,18 +1956,13 @@ pub fn run(init: std.process.Init) !void {
     });
     app.migration_engine = &fs_engine_state;
     app.migration_data_dir = paths_state.dataDir();
-    app.migration_mcp_dir = paths_state.mcpDir();
-    const settings_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.settings));
-    var settings_state = app_settings.Store.open(std.heap.c_allocator, init.io, settings_files, paths_state.directory(.settings), log_sink);
-    defer settings_state.deinit();
+    var settings_state = app_settings.Store.open(std.heap.c_allocator, configs.file(.settings), log_sink);
     app.settings = &settings_state;
-    app.config_notices = .{ .io = init.io, .files = recovery_files, .directories = &paths_state.directories };
     // HTML outputs in a folder of their Workspace open as local web sites.
     // Nothing is read or bound until the first one opens.
     var web_sites_state: web_site.Sites = undefined;
     web_sites_state.init(std.heap.c_allocator, .{
-        .files = fs_engine_state.files(@intFromEnum(fs_clients.Client.web_sites)),
-        .directory = paths_state.directory(.@"web-sites"),
+        .registry = configs.file(.web_sites),
         .ports = web_site.portsFor(app_identity.artifact_kind),
         .log_sink = log_sink,
     });
@@ -1980,8 +1978,11 @@ pub fn run(init: std.process.Init) !void {
     };
     app.memory_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.memory));
     app.memory_directory = paths_state.directory(.memory);
-    // The one file of a module still kept in the data directory itself.
-    const inbox_mirror_path = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.dataDir(), product_inbox.cache_database_name });
+    const cache_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.message_cache));
+    config_files.earlier_places.removeMessageCache(init.io, cache_files, paths_state.dataDir());
+    // Where it cannot be made, the cache is in memory for this launch.
+    if (data_directories.open(init.io, cache_files, paths_state.directory(.cache), .{})) |cache| cache.close(init.io) else |_| {}
+    const inbox_mirror_path = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.directory(.cache), product_inbox.cache_database_name });
     defer std.heap.c_allocator.free(inbox_mirror_path);
     app.inbox_mirror_path = inbox_mirror_path;
     app.components_directory = paths_state.directory(.components);
@@ -1996,7 +1997,6 @@ pub fn run(init: std.process.Init) !void {
     app.history_restore_owner = &stores_state;
     app.control_configuration = .{
         .log_sink = log_sink,
-        .config_recovery = .{ .files = recovery_files, .log_sink = log_sink },
         .process_number_for_session = execution_client.processNumberForSession,
         .change_notifier = .{
             .context = &app.platform,
@@ -2560,7 +2560,7 @@ test "MCP Application composition imports the startup owner" {
 
 test {
     std.testing.refAllDecls(app_settings);
-    std.testing.refAllDecls(config_notices);
+    std.testing.refAllDecls(config_files);
     std.testing.refAllDecls(legacy_preferences_import);
     std.testing.refAllDecls(fs_clients);
     std.testing.refAllDecls(drafts_coordinator);

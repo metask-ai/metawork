@@ -1372,16 +1372,13 @@ test "feedback sends no automatic report the user's settings do not allow, crash
 
 test "feedback refuses automatic reports once an undecodable settings file was set aside, on this launch and the next" {
     const settings = @import("settings.zig");
+    const config_file = @import("config_file");
     const fs_engine = @import("metawork_fs_engine");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    {
-        try tmp.dir.createDirPath(std.testing.io, settings.directory_name);
-        var dir = try tmp.dir.openDir(std.testing.io, settings.directory_name, .{});
-        defer dir.close(std.testing.io);
-        // A user who had turned automatic reports off, in a damaged file.
-        try dir.writeFile(std.testing.io, .{ .sub_path = settings.file_name, .data = "{\"schema\":1,\"automatic_error_reports\":fal" });
-    }
+    // A user who had turned automatic reports off, in a damaged file.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = config_file.Config.settings.fileName(), .data = "{\"schema\":1,\"automatic_error_reports\":fal" });
+    const directory: config_file.testing.Directory = try .of(tmp.dir);
     var engine: fs_engine.Engine = undefined;
     engine.init(std.testing.io);
     defer engine.deinit();
@@ -1392,8 +1389,7 @@ test "feedback refuses automatic reports once an undecodable settings file was s
         }
     };
     for (0..2) |_| {
-        var store = settings.openForTest(engine.files(0), tmp.dir, null);
-        defer store.deinit();
+        var store = settings.openForTest(engine.files(0), directory.path(), null);
         var records: log.testing.Records = .{};
         var harness: TestHarness = .{};
         var coordinator = harness.coordinator();

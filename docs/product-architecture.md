@@ -163,7 +163,7 @@ Models 每次 resolve 只产生精确 `ModelRef + source_generation + protocol` 
 
 `models.json` 是 Models aggregate 的 canonical store，按模型记住的推理强度除外；当前 schema 3 保存 Metask 来源身份的无 secret 记录（principal 与 source generation；身份以 Models 内存为准：装入哪个账号的目录，来源就是那个账号、代次由 principal 派生；记录写不进时只是欠着，每次目录请求成功落地后补写，从不影响 Metask 的回答）、source-qualified 起始偏好及其 revision、Metask 起始偏好的可选 `default_selection.display_name`、Custom Provider 的 id/display name/protocol/normalized endpoint、有界 model metadata、credential/test status、provider/source/catalog revision 和待完成 credential deletion tombstone。旧版写入的随机 Metask source generation 以本文件的记录为准（不看内存里跟随的是哪个账号），在 Models 启动时改写为派生值：先改 Schedule 中等于它的绑定，未写成则两边都保持原值；再写本文件，未写成则文件留着原值；下次启动时重做。改写完成前，记录里的旧值只由这次改写来改：换号后目录落地也不覆盖它，内存里账号的记录先欠着，改写成功时一并写入。它不保存 Provider-local 模型选择、OAuth token、API credential、credential locator 或 Product binding generation；Custom Provider credential 只进入系统安全存储。Metask source id 固定为 `metask`。确认交互选择时，Models 从当时的有效 Metask 目录保存非空显示名。Metask 偏好缺少显示名时，新任务要求用户明确重选。读取偏好和目录刷新均不改写已保存偏好。生图不形成用户选择、独立 revision 或持久化 intent。
 
-按模型记住的推理强度单独存在 Models 目录下的 `reasoning-efforts.json`，格式为 `{"schema":1,"entries":[{"source_id","model_id","effort"}]}`，键是完整 `ModelRef`，本版只接受 Metask。它与 `models.json` 的读取和 persistence health 互不影响，其他版本不读它。文件缺失时当作空表；坏了时按[数据存储规范](data-storage.md#5-读不了怎么办)另存后从空表开始；读不出来时本次没有记忆，也不写这个文件，下次启动再读。写入是原子替换（写临时文件后改名），每次只保留当前目录里还有的模型；写入失败时命令报告没有保存，内存里的记忆不变。
+按模型记住的推理强度单独存在 `reasoning-efforts.json`，格式为 `{"schema":1,"entries":[{"source_id","model_id","effort"}]}`，键是完整 `ModelRef`，本版只接受 Metask。它与 `models.json` 的读取和 persistence health 互不影响，其他版本不读它。文件缺失时当作空表；坏了时按[数据存储规范](data-storage.md#5-读不了怎么办)另存后从空表开始；读不出来时本次没有记忆，也不写这个文件，下次启动再读。写入是原子替换，每次只保留当前目录里还有的模型；写入失败时命令报告没有保存，内存里的记忆不变。
 
 `models.json` 坏了（包括退役格式和不认识的 schema）时按[数据存储规范](data-storage.md#5-读不了怎么办)另存原文件并从空状态开始，不恢复旧 Provider、模型、偏好或执行 authority。没有用户的删除动作就不删 Key：被另存的文件所指的 Key、内存里随它一起丢弃的 Provider 的 Key 都保留在系统凭据库，修好另存的副本时仍可用。没有文件时，不论是刚另存还是本来就没有，启动都不写文件。之后写出的清单不含另存副本里的 Provider，所以只要另存的副本还在，旧凭据的清理（[正式版身份迁移](transition-compatibility.md#正式版身份迁移)）就不按当前清单删 Key。只有当前 registry 已排队的 tombstone 照常删除：canonical 提交确认后才删除系统凭据，删除失败保留 tombstone 并跨重启重试。
 
@@ -201,7 +201,7 @@ Product 的每 Run owned 图片 candidate 与输出 effect 在准备失败、回
 
 已提交文件保留，后续取消不能撤销 saved 事实；未提交失败仅尝试删除本次创建且当前身份仍一致的文件。文件移动、替换或清理 I/O 失败时保留现场，以本次返回值报告 `cleanup_incomplete` 和 Host 生成的 attempted path；它不是文件仍位于该路径或已被删除的证明。不建立共享 last-error、持久 cleanup debt、启动扫描或自动重生成。取消通过现有可取消 I/O 会合，返回前必须等待文件操作及清理静止；不能把受控会合的关闭证据扩展为任意阻塞系统调用均有严格时限。Manual 文件属于用户 Workspace，Automatic 目录继续遵循既有移除合同。
 
-Workspace owner 以 `<MetaWork data dir>/workbench/automatic-workspace-root.store` 作为唯一 canonical 配置。文件只接受 schema 1 的 `{ mode: system_default, custom_root: null } | { mode: custom, custom_root: canonical absolute path }`，不持久 revision、effective root、Workspace identity 或 Task 引用，也不读取旧格式、不迁移、不静默 fallback。进程内非零 `generation` 只服务于 command CAS；Host 重启后由新 connection/snapshot 建立新的 freshness 边界，没有 durable object 引用该 generation。Application 只提供 Native SDK 解析的 system-default path、该文件 capability 和 Host 原生 picker；路径模式、健康、交易和是否可分配均由 Workspace owner 决定。
+Workspace owner 以 `<MetaWork data dir>/settings/workspace-location.json` 作为唯一 canonical 配置。文件只接受 schema 1 的 `{ mode: system_default, custom_root: null } | { mode: custom, custom_root: canonical absolute path }`，不持久 revision、effective root、Workspace identity 或 Task 引用，也不读取旧格式、不迁移、不静默 fallback。进程内非零 `generation` 只服务于 command CAS；Host 重启后由新 connection/snapshot 建立新的 freshness 边界，没有 durable object 引用该 generation。Application 只提供 Native SDK 解析的 system-default path、该文件 capability 和 Host 原生 picker；路径模式、健康、交易和是否可分配均由 Workspace owner 决定。
 
 启动时文件缺失则原子初始化 system default；文件坏了时按[数据存储规范](data-storage.md#5-读不了怎么办)另存后同样从 system default 开始，另存失败发布 `corrupt`；读失败保留 canonical、发布 `read_failed`，choose/reset 都不开放，下次启动再读。提交结果不确定时禁止新 Automatic admission。普通 choose/reset 交易按 `expectedGeneration`校验，由 Host 取得候选路径并 canonicalize/stat，Workspace 再校验路径长度和 registry 冲突、打开候选 Root、原子提交配置，最后以不失败的内存交换安装新 allocator 并推进 generation/Product revision。明确写失败保留旧设置与 allocator；outcome unknown 禁止后续 automatic allocation；picker cancel 无副作用。
 
@@ -409,7 +409,7 @@ Renderer 可以提交公开配置，并通过普通 password input 临时采集�
 
 未知 URL path/query 凭据没有可靠通用识别，不建立站点或名称猜测规则来决定哪些部分是凭据。
 
-Host 从 `<MetaWork data dir>/mcp/registry.json` schema 4 恢复稳定 identity/namespace、transport、auth mode、connection approval、OAuth consent/registration/grant 的非 secret 事实、credential locator、启停、timeout、协商策略、显式 tool allowlist，以及 nullable 顶层 `oauth_operation` marker；marker kind 只允许 `dynamic_registration | code_exchange | refresh`。
+Host 从 `<MetaWork data dir>/settings/connectors.json` schema 4 恢复稳定 identity/namespace、transport、auth mode、connection approval、OAuth consent/registration/grant 的非 secret 事实、credential locator、启停、timeout、协商策略、显式 tool allowlist，以及 nullable 顶层 `oauth_operation` marker；marker kind 只允许 `dynamic_registration | code_exchange | refresh`。
 
 Host 分别生成外部稳定 server identity 与 AgentCore namespace：identity 使用 `mcp-<20 位小写 hex>`，namespace 使用 `mcp_<20 位小写 hex>`，namespace 必须以 ASCII 字母开头且其余字符只允许 ASCII 字母、数字或 `_`，不能把 identity 直接复用为 namespace。
 
@@ -590,7 +590,7 @@ Product 的用户指令模块（`src/product/instructions`）拥有两份用户�
 
 ### 2.10 消息收件箱
 
-Inbox aggregate（`src/product/inbox.zig`）独占 MetaTeam 连接的识别规则、连接状态、身份、未读事实、同步工作及其排期、会话列表与 Renderer 请求的接纳；设备 key 只在 Application 使用。消息模块拥有应用数据目录下独立的本机镜像 `message.sqlite` 及其表结构（`src/product/message/cache.sql`）；Application 的镜像适配器（`src/app/message_cache.zig`）负责打开、失败分类、提交规则和查询。Application 的 inbox coordinator 执行注入的连接查找、timer、长连接、按通道划分的有界 worker 与 HTTP（Foundation 引擎，consumer `inbox`，isolation 按 MCP server 与连接 fingerprint 区分）。worker 持有 owned 请求、key 副本、窄 transport 与镜像的 SQL capability，从不持有 Product 状态。主线程按 binding 与身份代次校验结果，再交给 Product；代次不一致的结果整个丢弃。
+Inbox aggregate（`src/product/inbox.zig`）独占 MetaTeam 连接的识别规则、连接状态、身份、未读事实、同步工作及其排期、会话列表与 Renderer 请求的接纳；设备 key 只在 Application 使用。消息模块拥有数据目录 `cache` 下独立的本机镜像 `message.sqlite` 及其表结构（`src/product/message/cache.sql`）；Application 的镜像适配器（`src/app/message_cache.zig`）负责打开、失败分类、提交规则和查询。Application 的 inbox coordinator 执行注入的连接查找、timer、长连接、按通道划分的有界 worker 与 HTTP（Foundation 引擎，consumer `inbox`，isolation 按 MCP server 与连接 fingerprint 区分）。worker 持有 owned 请求、key 副本、窄 transport 与镜像的 SQL capability，从不持有 Product 状态。主线程按 binding 与身份代次校验结果，再交给 Product；代次不一致的结果整个丢弃。
 
 - **识别**：候选是 MCP 运行时按自身准备规则会连接的服务器（`prepare` 判为 eligible），且为 streamable_http、无 OAuth、无静态 header。Application 在主线程解析 endpoint（敏感 endpoint 只经 credential storage 组装），交给 Inbox 的纯函数按 MetaTeam 公布的格式 `<服务地址>/agent/v1/mcp/k/<key>` 精确匹配；服务地址可带 base path，开放接口为 `<base>/open/v1/...`，主机名与显示名不参与。多个匹配取 registry 中最后一个，即最新创建的。停用、删除、不再匹配都是未接入；fingerprint 变化即新 binding，旧 key 清零、旧连接按 isolation retire。凭据库读不到时进入 unreachable，60 秒后或用户重试时再找。只在 MCP desired generation 变化、到期重试或用户重试时查找，不在每次 wake 读凭据库。
 - **key**：只存在于 coordinator 的自有缓冲与 worker 副本中，用完 `secureZero`；只以 `Authorization: Bearer` 发往匹配出的服务 base，不进 URL、日志、projection、Bridge 或持久化；引擎不跟随重定向。消息逐条检查：每个解码后的字符串（含被截掉的正文尾部）跨块滚动匹配 key，命中的消息整条记为 `credential` 占位、不留正文；`/me`、`/people`、`/unread` 整份检查，命中按不可用答复处理。日志只记 consumer、状态码、正文字节数、各类条目计数与 phase/cause。
@@ -789,7 +789,7 @@ Run worker 还对开始前已登记的可见成果复用冻结的 Workspace 文�
 子文件夹里的 HTML 成果由 Application 的本机网页服务提供，`fetch`、ES 模块和 Service Worker 因此能用。
 
 - **发布的是 HTML 所在的整个文件夹**，它就是网站根目录，`/sw.js`、`"scope": "/"` 这类以 `/` 开头的写法也能用；文件夹里白名单类型的文件（包括 `json`、`csv` 这类数据文件），这个网页和它引入的脚本都读得到。白名单、MIME、路径规则和响应头由 `src/app/web_site_request.zig` 唯一定义：只提供 GET 和 HEAD，名字按 Foundation 的 `validateName` 检查，另外拒绝以 `.` 开头的名字，打开文件时逐级不跟随链接、最终必须是普通文件。Workspace 根目录从不发布，根目录下的 HTML 照旧按文件打开。
-- **站点与来源**：站点用文件夹的规范路径认，每个站点一个端口、一个来源，同一文件夹的页面共用浏览器存储，不同文件夹之间互相看不到。端口按应用身份分段，都在系统动态端口之下（`src/app/web_site.zig`）；分出去的端口记在 `<data>/web-sites/web-sites.json`（schema 1，严格解码）的位图里，永不分给别的文件夹，所以重启后来源不变。网页自己的缓存怎么更新、浏览器会不会清掉这些数据，MetaWork 不作保证。站点的端口是独占的：别人占着的端口记为已用、换下一个，站点在监听时别的程序也绑不上它。系统拒绝的端口（Windows 把 Hyper-V、WSL、Docker 保留的端口段拒绝绑定，这些段每次开机都可能变）不记为已用，从另一个随机位置重试，一次打开最多跳过 64 个，仍找不到就这次打开失败；其他绑定失败（资源不足、网络不可用等）这次打开失败，什么都不记。原来的端口被占或被系统保留时直接换新端口，原端口仍记为已用，只记日志 `web_site.address_changed`，原来源的数据留在浏览器里，MetaWork 不再能打开它。登记最多记 256 个站点，超出时去掉最久没打开、当前没在服务的那条，它的端口仍记为已用。登记存储读不了时这次打开失败，不覆盖原文件；坏了时按[数据存储规范](data-storage.md#5-读不了怎么办)另存，从空记录开始，这时旧端口可能被重新分给别的文件夹，这是剩余风险。启动时不逐个访问历史目录。
+- **站点与来源**：站点用文件夹的规范路径认，每个站点一个端口、一个来源，同一文件夹的页面共用浏览器存储，不同文件夹之间互相看不到。端口按应用身份分段，都在系统动态端口之下（`src/app/web_site.zig`）；分出去的端口记在 `<data>/settings/web-sites.json`（schema 1，严格解码）的位图里，永不分给别的文件夹，所以重启后来源不变。网页自己的缓存怎么更新、浏览器会不会清掉这些数据，MetaWork 不作保证。站点的端口是独占的：别人占着的端口记为已用、换下一个，站点在监听时别的程序也绑不上它。系统拒绝的端口（Windows 把 Hyper-V、WSL、Docker 保留的端口段拒绝绑定，这些段每次开机都可能变）不记为已用，从另一个随机位置重试，一次打开最多跳过 64 个，仍找不到就这次打开失败；其他绑定失败（资源不足、网络不可用等）这次打开失败，什么都不记。原来的端口被占或被系统保留时直接换新端口，原端口仍记为已用，只记日志 `web_site.address_changed`，原来源的数据留在浏览器里，MetaWork 不再能打开它。登记最多记 256 个站点，超出时去掉最久没打开、当前没在服务的那条，它的端口仍记为已用。登记存储读不了时这次打开失败，不覆盖原文件；坏了时按[数据存储规范](data-storage.md#5-读不了怎么办)另存，从空记录开始，这时旧端口可能被重新分给别的文件夹，这是剩余风险。启动时不逐个访问历史目录。
 - **威胁模型**：要防的是外部网页。站点只监听 `127.0.0.1`；`Host` 必须恰好一个且精确等于 `127.0.0.1:<本端口>`，挡住 DNS rebinding；按 Fetch Metadata 拒绝其他站点（同一台机器上的其他端口都算 same-site）发起的请求，只放行顶层导航，因为导航不把内容交给发起方；所有响应带 `X-Content-Type-Options: nosniff` 与 `Cross-Origin-Resource-Policy: same-origin`，HTML 只允许同源框住；不发 CORS 头。不设访问凭据，参照 VS Code Live Preview 的做法。不防的：MetaWork 运行期间，本机其他程序（包括其他系统用户的程序）能读到已发布文件夹里白名单类型的文件，多出来的暴露只在多人共用一台电脑时存在；有相应权限的浏览器扩展；MetaWork 退出期间，其他程序占用某个旧端口，用户这时访问旧地址，那个程序能读到这个来源在浏览器里存的数据。
 - **撤权**：Product Control 在 `removeWorkspaceAtEpoch` 提交撤权后调用 Application 注入的叶子 effect `WorkspaceRevocation`，Application 停掉文件夹在这个 Workspace 下的所有站点，返回时它们已不再服务；它不回答也不回调 Product。移除项目入口不算撤权。站点停掉后端口仍是它的，再打开时回到原端口。
 
@@ -1021,18 +1021,18 @@ Renderer 一侧的写入节流、发送时序和 Bridge 命令见 [UI 设计规�
 
 ### 4.8 记忆存储
 
-跨任务的记忆由 Product 的记忆存储（`src/product/memory.zig`）保存，Product Control 持有它，并且是它唯一的调用方：Settings 的开关命令和 Task 的记忆工具都在 Control 线程上调用，写入因此一条一条按到达顺序执行，存储是唯一的写入方。Application 只在启动时交给 Control 数据目录和 Foundation fs 端口（客户端编号 `memory`），由 Control 打开存储；目录不可用时记 `storage.open_failed`，记忆不可用。记忆与历史库无关，不进历史，不加迁移；记忆属于这个数据目录，不跟 Metask 账号走。
+跨任务的记忆由 Product 的记忆存储（`src/product/memory.zig`）保存，Product Control 持有它，并且是它唯一的调用方：Settings 的开关命令和 Task 的记忆工具都在 Control 线程上调用，写入因此一条一条按到达顺序执行，存储是唯一的写入方。Application 只在启动时交给 Control 记忆目录、总开关的文件和 Foundation fs 端口（客户端编号 `memory`），由 Control 打开存储；目录不可用时记 `storage.open_failed`，记忆不可用。记忆与历史库无关，不进历史，不加迁移；记忆属于这个数据目录，不跟 Metask 账号走。
 
-存储在 `<data>/memory/` 下：`settings.json` 存总开关，`global/` 是全局范围，`projects/<项目键>/` 是一个项目的范围并带 `scope.json`（项目的 canonical root 与名称，供项目入口移除后仍能显示）。项目键是项目所在 Manual Workspace canonical identity 的 SHA-256 前 16 字节，写成 32 位小写十六进制；范围按 Task 的项目归属，不按工作目录。每个范围是一个扁平目录：一条记忆一个 `<id>.md`，旁边是 MetaWork 生成的 `MEMORY.md` 索引。
+总开关存在 `<data>/settings/memory.json`。记忆本身在 `<data>/memory/` 下：`global/` 是全局范围，`projects/<项目键>/` 是一个项目的范围并带 `scope.json`（项目的 canonical root 与名称，供项目入口移除后仍能显示）。项目键是项目所在 Manual Workspace canonical identity 的 SHA-256 前 16 字节，写成 32 位小写十六进制；范围按 Task 的项目归属，不按工作目录。每个范围是一个扁平目录：一条记忆一个 `<id>.md`，旁边是 MetaWork 生成的 `MEMORY.md` 索引。
 
 | 文件 | 格式 |
 | --- | --- |
 | `<id>.md` | frontmatter `name`、`description`、`metadata.type`（`user`、`feedback`、`project` 或 `reference`）、`metadata.updated`（UTC，`YYYY-MM-DDTHH:MM:SSZ`）、`metadata.metawork: 1`，空一行后是正文。值都写成 JSON 转义的双引号字符串 |
 | `MEMORY.md` | 每条记忆一行 `- [<id>](<id>.md) — <description>`，新的在前；不含读不出或含凭据的文件 |
-| `settings.json` | `{ schema: 1, enabled }` |
+| `memory.json` | `{ schema: 1, enabled }` |
 | `scope.json` | `{ schema: 1, root, name }` |
 
-格式沿用 MetaCodes 的 memdir（frontmatter 前三项与索引行），多出更新时间与格式版本，范围目录按项目键而不是工作目录哈希。解码是严格的：一份文件只有在按解出的内容重新编码得到同样的字节时才是记忆，否则就是「读不出」。读不出的文件、含 Host 已知凭据或常见密钥形状（常见 token 前缀、PEM 私钥）的文件都不进索引、不能查看、不会用到，文件留在磁盘上不动；凭据在加载、生成索引、查看与列出时都按当前已知的凭据重新判断。`settings.json` 读不出或没有时用产品默认（开），原文件保留，用户重新选择时才写。
+格式沿用 MetaCodes 的 memdir（frontmatter 前三项与索引行），多出更新时间与格式版本，范围目录按项目键而不是工作目录哈希。解码是严格的：一份文件只有在按解出的内容重新编码得到同样的字节时才是记忆，否则就是「读不出」。读不出的文件、含 Host 已知凭据或常见密钥形状（常见 token 前缀、PEM 私钥）的文件都不进索引、不能查看、不会用到，文件留在磁盘上不动；凭据在加载、生成索引、查看与列出时都按当前已知的凭据重新判断。`memory.json` 读不出或没有时用产品默认（开），原文件保留，用户重新选择时才写。
 
 一条记忆的 id 是 1–64 个小写字母、数字或连字符，不以连字符开头；`memory` 不论大小写都是保留 id，因为在不区分大小写的文件系统上 `memory.md` 就是索引。上限是硬性的字节数：描述一行、至多 300 字节，正文至多 8 KiB，每个范围至多 100 条。
 

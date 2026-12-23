@@ -140,8 +140,8 @@ fn controlCommitAccountChange(
 fn controlSettleAccountChange(context: *anyopaque) void {
     controlOwner(context).publishAdmissionChangesNoFail();
 }
-fn controlStartCustomProviders(context: *anyopaque, directory: []const u8, vault: models_ports.CredentialVault) anyerror!void {
-    try controlOwner(context).startCustomProviders(directory, vault);
+fn controlStartCustomProviders(context: *anyopaque, files: models_ports.Files, vault: models_ports.CredentialVault) anyerror!void {
+    try controlOwner(context).startCustomProviders(files, vault);
 }
 fn controlStartCustomProvidersUnavailable(context: *anyopaque) void {
     controlOwner(context).startCustomProvidersUnavailable();

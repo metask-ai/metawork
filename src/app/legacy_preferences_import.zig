@@ -30,6 +30,7 @@ pub fn import(store: *settings.Store, legacy: settings.Values) settings.CommitEr
 
 const testing = std.testing;
 const fs_engine = @import("metawork_fs_engine");
+const config_file = @import("config_file");
 
 test "legacy preferences import fills only undecided settings" {
     var tmp = testing.tmpDir(.{});
@@ -37,8 +38,8 @@ test "legacy preferences import fills only undecided settings" {
     var engine: fs_engine.Engine = undefined;
     engine.init(testing.io);
     defer engine.deinit();
-    var store = settings.openForTest(engine.files(0), tmp.dir, null);
-    defer store.deinit();
+    const directory: config_file.testing.Directory = try .of(tmp.dir);
+    var store = settings.openForTest(engine.files(0), directory.path(), null);
     try store.commit(.{ .display_language = .@"en-US" });
     try import(&store, .{ .display_language = .@"zh-CN", .automatic_error_reports = false, .model_setup_introduced = true });
     try testing.expectEqual(settings.Language.@"en-US", store.values.display_language.?);
@@ -53,11 +54,12 @@ test "legacy preferences import fills only undecided settings" {
 test "legacy preferences import is refused while nothing can be recorded" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = settings.directory_name, .data = "" });
+    // Something is in the file's place that no store can read.
+    try tmp.dir.createDir(testing.io, config_file.Config.settings.fileName(), .default_dir);
     var engine: fs_engine.Engine = undefined;
     engine.init(testing.io);
     defer engine.deinit();
-    var store = settings.openForTest(engine.files(0), tmp.dir, null);
-    defer store.deinit();
+    const directory: config_file.testing.Directory = try .of(tmp.dir);
+    var store = settings.openForTest(engine.files(0), directory.path(), null);
     try testing.expectError(error.Unavailable, import(&store, .{ .automatic_error_reports = false }));
 }

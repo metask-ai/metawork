@@ -39,6 +39,7 @@ const Paths = @import("paths.zig").Paths;
 const instance_lease = @import("instance_lease.zig");
 const sensitive_places = @import("sensitive_places.zig");
 const data_directories = @import("data_directories.zig");
+const ConfigFiles = @import("config_files.zig").ConfigFiles;
 const account_contract = @import("metawork_account_contract");
 
 const poll_timer = 0x4d57_4d45_4d4f_0001;
@@ -68,7 +69,6 @@ const RunRoot = struct {
     data: []u8,
     automatic: []u8,
     attachments: []u8,
-    models: []u8,
     project_p: []u8,
     project_q: []u8,
 
@@ -82,7 +82,7 @@ const RunRoot = struct {
         const name = std.mem.sliceTo(&self.name, 0);
         const temp = try std.Io.Dir.openDirAbsolute(io, parent, .{});
         defer temp.close(io);
-        for ([_][]const u8{ "home", "data", "automatic", "attachments", "models", evaluation.Place.project_p.folder().?, evaluation.Place.project_q.folder().? }) |sub| {
+        for ([_][]const u8{ "home", "data", "automatic", "attachments", evaluation.Place.project_p.folder().?, evaluation.Place.project_q.folder().? }) |sub| {
             const path = try std.fs.path.join(gpa, &.{ name, sub });
             defer gpa.free(path);
             try temp.createDirPath(io, path);
@@ -92,7 +92,6 @@ const RunRoot = struct {
         self.data = try std.fs.path.join(gpa, &.{ self.root, "data" });
         self.automatic = try std.fs.path.join(gpa, &.{ self.root, "automatic" });
         self.attachments = try std.fs.path.join(gpa, &.{ self.root, "attachments" });
-        self.models = try std.fs.path.join(gpa, &.{ self.root, "models" });
         self.project_p = try std.fs.path.join(gpa, &.{ self.root, evaluation.Place.project_p.folder().? });
         self.project_q = try std.fs.path.join(gpa, &.{ self.root, evaluation.Place.project_q.folder().? });
         // The project files are written at the start of each scenario
@@ -107,7 +106,7 @@ const RunRoot = struct {
             temp.deleteTree(io, std.mem.sliceTo(&self.name, 0)) catch break :removed false;
             break :removed true;
         };
-        for ([_][]u8{ self.home, self.data, self.automatic, self.attachments, self.models, self.project_p, self.project_q }) |path| gpa.free(path);
+        for ([_][]u8{ self.home, self.data, self.automatic, self.attachments, self.project_p, self.project_q }) |path| gpa.free(path);
         gpa.free(self.root);
         return removed;
     }
@@ -126,6 +125,7 @@ const Host = struct {
     /// Where the automatic workspaces' root is configured, as the desktop
     /// keeps it: without it, a Task with no project has nowhere to run.
     automatic_store: *product_control.AutomaticWorkspaceRootConfigurationFileStore,
+    configs: *const ConfigFiles,
     execution: *execution_client.Owner,
     files: product_control.memory.store.Files,
     platform: ?Platform = null,
@@ -212,12 +212,12 @@ const Host = struct {
         // The catalog request wakes this loop when it ends; without a way to
         // wake, Models refuses to start it.
         self.models.setProbeNotifier(.{ .context = self, .notify_fn = wake });
-        self.models.start(self.run_root.models, self.models_vault.port());
+        self.models.start(.{ .custom_models = self.configs.file(.custom_models), .reasoning_efforts = self.configs.file(.reasoning_efforts) }, self.models_vault.port());
         self.models_started = true;
         {
             const directory = try data_directories.path(self.init.gpa, self.run_root.data, .memory);
             defer self.init.gpa.free(directory);
-            control.openMemory(self.files, data_directories.open(self.init.io, self.files, directory, .{}));
+            control.openMemory(self.files, data_directories.open(self.init.io, self.files, directory, .{}), self.configs.file(.memory));
         }
         try runtime.startTimer(poll_timer, 250 * std.time.ns_per_ms, true);
         self.coordinator.start(self.platform.?.ports());
@@ -504,10 +504,10 @@ pub fn run(init: std.process.Init, link: Link) !void {
     var models_vault: ModelsVault = .{};
     defer models_vault.deinit();
     // Released after Product Control, which reads it until it is gone.
-    const automatic_store_dir = try data_directories.path(init.gpa, run_root.data, .workbench);
-    defer init.gpa.free(automatic_store_dir);
-    var automatic_store = try product_control.AutomaticWorkspaceRootConfigurationFileStore.init(init.io, automatic_store_dir);
-    defer automatic_store.deinit();
+    var directories = try data_directories.paths(init.gpa, run_root.data);
+    defer data_directories.freePaths(init.gpa, &directories);
+    const configs: ConfigFiles = .init(init.io, files.files(@intFromEnum(fs_clients.Client.config_files)), null, &directories);
+    var automatic_store: product_control.AutomaticWorkspaceRootConfigurationFileStore = .{ .file = try configs.file(.automatic_workspaces) };
     var control: product_control.Runtime = undefined;
     const execution = try init.gpa.create(execution_client.Owner);
     defer init.gpa.destroy(execution);
@@ -519,6 +519,7 @@ pub fn run(init: std.process.Init, link: Link) !void {
         .models_vault = &models_vault,
         .control = &control,
         .automatic_store = &automatic_store,
+        .configs = &configs,
         .execution = execution,
         .files = files.files(@intFromEnum(fs_clients.Client.memory)),
         .run_root = &run_root,

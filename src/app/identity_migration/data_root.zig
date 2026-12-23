@@ -14,7 +14,7 @@ const fs = @import("metawork_fs_contract");
 const instance_lease = @import("../instance_lease.zig");
 const record_api = @import("record.zig");
 const faults_api = @import("faults.zig");
-const settings_directory_name = @import("../settings.zig").directory_name;
+const settings_directory_name = @import("../data_directories.zig").Directory.settings.name();
 
 pub const Layout = struct {
     /// The absolute directory both roots live in:

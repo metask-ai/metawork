@@ -24,7 +24,6 @@ pub const max_scope_file_bytes = 16 * 1024;
 pub const max_settings_file_bytes = 256;
 
 pub const index_name = "MEMORY.md";
-pub const settings_name = "settings.json";
 pub const scope_name = "scope.json";
 pub const note_suffix = ".md";
 /// A note named this would share its file with the index on a filesystem
