@@ -3290,6 +3290,32 @@ test "GenerateVideo reports a filesystem output failure when its destination dir
     try std.testing.expectEqual(.environment, failure.origin());
 }
 
+test "GenerateVideo saves without opening the folders above the Workspace" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "chosen/workspace");
+    const root = try tmp.dir.realPathFileAlloc(io, "chosen/workspace", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    try tmp.dir.setFilePermissions(io, "chosen", .fromMode(0o111), .{});
+    defer tmp.dir.setFilePermissions(io, "chosen", .fromMode(0o700), .{}) catch {};
+    var output = try @import("video_output").Output.init(std.testing.allocator, io, 0, .{
+        .id = 1,
+        .epoch = 1,
+        .kind = .manual,
+        .canonical_root = root,
+        .trust = .explicitly_trusted,
+    });
+    defer output.deinit();
+    const video = "sixteen bytes or more";
+    var bytes = std.Io.Reader.fixed(video);
+    var cancel: agent.CompletionCancellation = .{};
+    const port = output.port();
+    const outcome = port.commit_fn(port.context, &bytes, video.len, &cancel);
+    try std.testing.expect(outcome == .saved);
+}
+
 test "GenerateVideo canonical Core approves a saved MP4 and rejects denied or absent execution" {
     var h: Harness = undefined;
     try h.init("video", .{});
