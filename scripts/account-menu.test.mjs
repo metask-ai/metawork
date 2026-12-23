@@ -285,7 +285,7 @@ test("the account menu shows the VIP level the Host learned, and nothing while i
     );
     const menu = await screen.findByRole("menu");
     const heading = menu.querySelector(".account-menu-heading");
-    // The full name stays readable however it is cut.
+    // The whole name, and the level after it.
     assert.equal(heading.querySelector("strong").title, name);
     assert.equal(heading.textContent, name + (label ?? ""));
     assert.doesNotMatch(menu.textContent, /membership|Recharge/i);

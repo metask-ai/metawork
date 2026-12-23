@@ -1,7 +1,7 @@
 /**
  * The signed-in account's name, and beside it the VIP level the Host has
- * learned. A level that is not known shows nothing: it is not level 0. A long
- * name gives way; the level never does.
+ * learned. A level that is not known shows nothing: it is not level 0.
+ * Whether a long name wraps or is cut is each view's; the level stays whole.
  */
 export function AccountName({
   name,
