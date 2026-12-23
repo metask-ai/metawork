@@ -767,7 +767,7 @@ Models snapshot 中的 `builtinProviderPresets[]` 精确发布 `id + displayName
 
 用户配置坏了时 Host 自动另存原文件、从空状态继续（[数据存储规范](data-storage.md#5-读不了怎么办)），是否已经告诉用户由另存的副本自己记着，Renderer 不保存。两条命令都是同步命令，要求当前连接的窗口并在主线程处理，payload 未知字段拒绝，结果都是 `{ configs }`：还没告诉用户的配置，取值为 `scheduled_tasks`、`custom_models`、`reasoning_efforts`、`connectors`、`skill_enablement`、`skill_installations`、`settings`、`automatic_workspaces`、`web_sites`、`memory`。
 
-- `metawork.configRecovery.describe`：payload 为 `{}`。Renderer 在每次建立连接后读取一次；连接以后才发现坏了的配置，下次连接时显示。
+- `metawork.configRecovery.describe`：payload 为 `{}`。Renderer 在每次建立连接后读取一次；连接以后才发现坏了的配置，下次连接时显示，例如第一次打开网页时才读取的本机网页登记。
 - `metawork.configRecovery.acknowledge`：payload 为 `{ configs }`，是用户看过的那几份，未知取值拒绝。没能记下的留在结果里，下次启动再提示。
 
 ## 旧版留下的凭据

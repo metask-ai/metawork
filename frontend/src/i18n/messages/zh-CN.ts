@@ -2554,7 +2554,7 @@ export const zhCN: Record<MessageId, string> = {
   "config_recovery.skill_installations":
     "技能安装记录：已清空，技能文件没有改动。",
   "config_recovery.settings":
-    "界面语言等设置：已恢复默认，自动发送错误报告已关闭。",
+    "界面语言等设置：已恢复默认，自动发送诊断报告已关闭。",
   "config_recovery.automatic_workspaces": "自动工作区位置：已改为 {path}。",
   "config_recovery.web_sites":
     "本地网页：地址会改变，网页以前在浏览器里保存的内容可能看不到。",

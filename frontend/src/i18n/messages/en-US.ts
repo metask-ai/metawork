@@ -2884,7 +2884,7 @@ export const enUS = {
   "config_recovery.skill_installations":
     "Skill installation records: cleared. The skill files were not changed.",
   "config_recovery.settings":
-    "Display language and other settings: back to the default. Automatic error reports are off.",
+    "Display language and other settings: back to the default. Automatic diagnostic reports are off.",
   "config_recovery.automatic_workspaces":
     "Automatic workspace location: now {path}.",
   "config_recovery.web_sites":
