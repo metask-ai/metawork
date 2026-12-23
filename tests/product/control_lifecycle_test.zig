@@ -410,6 +410,7 @@ test "deleting a Task created while history was unreadable leaves the directorie
     configuration.directories.canonical_user_home = home;
     configuration.task_persistence = history.capability();
     configuration.task_persistence.restore_failed = true;
+    configuration.task_persistence.restore_damaged = true;
     configuration.checkpoint_store = .{ .file_store = &checkpoints };
     configuration.file_change_store = .{ .file_store = &changes };
     configuration.attachment_store = &attachments;
@@ -421,7 +422,7 @@ test "deleting a Task created while history was unreadable leaves the directorie
     }
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 1 }, configuration);
     defer control.deinit();
-    try std.testing.expectEqualStrings("read_failed", @tagName(control.history_writer.health));
+    try std.testing.expectEqualStrings("corrupt", @tagName(control.history_writer.health));
     try installControlExecution(&control);
     var input = productControlTaskInput();
     input.workspace_root = home;
@@ -1982,7 +1983,7 @@ test "the reviewer never denies: a step it would refuse goes to a person with it
         // checked where a clock times the review).
         var scratch = try scenario.control.buildTaskStateWire();
         defer scratch.deinit();
-        try std.testing.expect(product_task.history.validateCandidate(&scratch.state, scenario.control.taskPersistenceLimits()) == null);
+        try std.testing.expect(try product_task.history.validateCandidate(std.testing.allocator, &scratch.state, scenario.control.taskPersistenceLimits()) == null);
         try std.testing.expectEqual(1, records.count);
         try records.expect(0, .@"permission.review_finished", .info, .{ .outcome = "deny", .cause = "reviewer_concern", .origin = null, .sub_reason = null, .tool_namespace = "builtin" });
         // Core takes the answer on its own thread, after `respondUi` has
@@ -2256,7 +2257,7 @@ fn lastUiRecord(task: *const task_state.Task) *const task_state.UiRecord {
 fn expectAuditAccepted(control: *product_control.Runtime, shape: AuditShape) !void {
     var scratch = try control.buildTaskStateWire();
     defer scratch.deinit();
-    try std.testing.expect(product_task.history.validateCandidate(&scratch.state, control.taskPersistenceLimits()) == null);
+    try std.testing.expect(try product_task.history.validateCandidate(std.testing.allocator, &scratch.state, control.taskPersistenceLimits()) == null);
     const expected = try std.json.parseFromSlice([]const AuditShape, std.testing.allocator, @import("review_audit_fixture").permission_review_audits, .{});
     defer expected.deinit();
     for (expected.value) |entry| {

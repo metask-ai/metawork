@@ -6,7 +6,7 @@ pub const wire = @import("product_task_persistence");
 fn validateState(allocator: std.mem.Allocator, state: wire.StateWire, limits: wire.Limits) !void {
     // validateCandidate alone omits failure-record bounds and checkpoint
     // restoration rules. Reuse both real Product paths rather than copy them.
-    if (wire.validateCandidate(&state, limits) != null) return error.Invalid;
+    if (try wire.validateCandidate(allocator, &state, limits) != null) return error.Invalid;
     if (state.failures.len > wire.max_failure_records) return error.Invalid;
     for (state.failures) |failure| {
         if (failure.task_id == 0 or failure.recent_order == 0 or failure.reason.len == 0 or failure.reason.len > wire.max_failure_reason_bytes or !std.unicode.utf8ValidateSlice(failure.reason)) return error.Invalid;
@@ -328,7 +328,8 @@ const Record = struct {
         };
     }
     fn json(self: @This(), comptime T: type, name: []const u8) !T {
-        return std.json.parseFromSliceLeaky(T, self.allocator, try self.t(name), .{ .allocate = .alloc_always });
+        return std.json.parseFromSliceLeaky(T, self.allocator, try self.t(name), .{ .allocate = .alloc_always }) catch |err|
+            if (err == error.OutOfMemory) error.OutOfMemory else error.Invalid;
     }
     fn ojson(self: @This(), comptime T: type, name: []const u8) !?T {
         return if (try self.isNull(name)) null else try self.json(T, name);
@@ -345,8 +346,18 @@ fn query(allocator: std.mem.Allocator, database: sql.Database, statement: []cons
     var records = Records{ .allocator = allocator };
     const outcome = database.query(statement, params, .{ .context = &records, .receive_fn = Records.receive });
     if (records.failed) return error.OutOfMemory;
-    if (outcome != .ok) return error.QueryFailed;
+    if (outcome != .ok) return queryFailure(outcome);
     return records;
+}
+
+/// Damage is the only failure that says anything about what the file holds.
+fn queryFailure(outcome: sql.QueryOutcome) error{ Corrupt, Busy, IoFailed, QueryFailed } {
+    return switch (outcome) {
+        .corrupt => error.Corrupt,
+        .busy => error.Busy,
+        .definite_io_failure => error.IoFailed,
+        .ok, .cancelled, .rejected, .resource_exhausted, .unavailable => error.QueryFailed,
+    };
 }
 
 // The sink may have received rows before Storage reports its byte limit.
@@ -364,7 +375,7 @@ fn pageQuery(allocator: std.mem.Allocator, temporary: std.mem.Allocator, databas
             page_limit.* = @max(1, page_limit.* / 2);
             continue;
         }
-        if (outcome != .ok) return error.QueryFailed;
+        if (outcome != .ok) return queryFailure(outcome);
         var result: Records = .{ .allocator = allocator };
         try result.adopt(&page);
         return result;
@@ -426,7 +437,8 @@ fn validatePreserved(allocator: std.mem.Allocator, state: wire.StateWire, preser
         if (v.id == 0 or (v.kind == .task and v.id >= state.next_task_id) or (v.kind == .workspace and v.id >= state.next_workspace_id)) return error.Invalid;
     }
     for (preserved.read_only_tasks) |v| {
-        const original = try std.json.parseFromSliceLeaky(struct { id: u64, recent_order: u64, workspace_id: u64 }, allocator, v.payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        const original = std.json.parseFromSliceLeaky(struct { id: u64, recent_order: u64, workspace_id: u64 }, allocator, v.payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.Invalid;
         if (original.id != v.task_id or original.recent_order != v.recent_order) return error.Invalid;
         var found = false;
         for (state.tasks) |task| {

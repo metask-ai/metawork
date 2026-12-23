@@ -27,7 +27,7 @@ pub const digest_key: schema.codec.DigestKey = "history-test-key".*;
 
 pub fn fixture(allocator: std.mem.Allocator) !wire.StateWire {
     const state = try std.json.parseFromSliceLeaky(wire.StateWire, allocator, @embedFile("history_schema_full.json"), .{ .allocate = .alloc_always });
-    if (wire.validateCandidate(&state, limits) != null) return error.InvalidFixture;
+    if (try wire.validateCandidate(allocator, &state, limits) != null) return error.InvalidFixture;
     return state;
 }
 

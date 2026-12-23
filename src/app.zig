@@ -2040,6 +2040,8 @@ pub fn run(init: std.process.Init) !void {
             .enabled = stores_state.task != null,
             .restore_fn = app_stores.takeTaskRestore,
             .restore_failed = stores_state.task_restore_failed,
+            .restore_damaged = if (stores_state.task) |store| store.damaged else false,
+            .restore_unread_before = if (stores_state.task) |store| store.unread_before else false,
             .restore_degraded = if (stores_state.task) |store| store.import_degraded else false,
             .restore_incompatible = if (stores_state.task) |store| store.incompatible else false,
             .credentials_fn = app_stores.taskStoreCredentials,

@@ -81,6 +81,9 @@ pub const Candidate = struct {
     preserved: PreservedFrames = .{},
     token: ?CommitToken = null,
     failure: ?ValidationFailure = null,
+    /// Output of a recovery that failed: the history on disk can be read
+    /// now, so it was not replaced. The next start takes it.
+    readable: bool = false,
     /// Output: the rows the store holds once this candidate is written. For
     /// diagnostics only.
     rows: usize = 0,
@@ -158,7 +161,7 @@ test "owned history job input does not alias its source" {
 /// What a credential sync found. `ready` is null when a write or readback
 /// holds the store: whether it is ready is not known now; the holder scrubs
 /// before it releases, and the next sync reads what it found.
-pub const CredentialStatus = struct { epoch: u64, ready: ?bool, restore_failed: bool = false };
+pub const CredentialStatus = struct { epoch: u64, ready: ?bool };
 pub const CredentialScrub = struct {
     context: ?*anyopaque = null,
     apply_fn: ?*const fn (?*anyopaque, []const u8) bool = null,
@@ -198,6 +201,12 @@ pub const Capability = struct {
     restore_fn: ?*const fn (?*anyopaque) anyerror!?RecoveredState = null,
     instance_fn: ?*const fn (?*anyopaque) ?[32]u8 = null,
     restore_failed: bool = false,
+    /// With `restore_failed`: the history was read and cannot be used.
+    /// Otherwise it could not be read.
+    restore_damaged: bool = false,
+    /// With `restore_failed`: the start before this one could not read the
+    /// history either.
+    restore_unread_before: bool = false,
     restore_degraded: bool = false,
     restore_incompatible: bool = false,
     // Callback-scoped acquisition/retirement notice. Concrete history storage
@@ -2328,7 +2337,8 @@ pub fn restoreTask(
     projection: RestoreProjection,
     wire: TaskWire,
 ) RestoreError!task_state.Task {
-    validatePresentation(wire, projection.limits) catch return error.TaskStoreCorrupt;
+    validatePresentation(projection.allocator, wire, projection.limits) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.TaskStoreCorrupt;
     const checkpoint_anchor = parseEnum(task_state.CheckpointAnchor, wire.checkpoint_anchor) orelse
         return error.TaskStoreCorrupt;
     const checkpoint_attempt = parseEnum(task_state.CheckpointAttempt, wire.checkpoint_attempt) orelse
@@ -3631,15 +3641,17 @@ test "approval mode metadata only accepts JSON strings" {
     try std.testing.expectEqualStrings("auto_review", valid.value.value);
 }
 
-pub fn validateCandidate(state: *const StateWire, limits: Limits) ?ValidationFailure {
+/// What is wrong with `state`, or null. Running out of memory while checking
+/// says nothing about it.
+pub fn validateCandidate(allocator: std.mem.Allocator, state: *const StateWire, limits: Limits) std.mem.Allocator.Error!?ValidationFailure {
     for (state.tasks) |task| {
-        validateTask(task, limits) catch return .{
+        validateTask(allocator, task, limits) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .{
             .scope = .task,
             .entity_id = task.id,
             .code = .invalid_task_record,
         };
     }
-    validate(state, limits) catch return .{
+    validate(allocator, state, limits) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .{
         .scope = .state,
         .entity_id = 0,
         .code = .invalid_workbench_state,
@@ -3649,7 +3661,7 @@ pub fn validateCandidate(state: *const StateWire, limits: Limits) ?ValidationFai
 
 /// Diagnostic work is only needed after a rejected prepare, not twice on saves.
 pub fn diagnoseCandidate(allocator: std.mem.Allocator, state: *const StateWire, limits: Limits) ?ValidationFailure {
-    if (validateCandidate(state, limits)) |failure| return failure;
+    if (validateCandidate(allocator, state, limits) catch return null) |failure| return failure;
     for (state.tasks) |task| validateRestorableTask(allocator, task, limits) catch |err| {
         if (err == error.OutOfMemory) return null;
         return .{ .scope = .task, .entity_id = task.id, .code = .invalid_task_record };
@@ -3658,7 +3670,7 @@ pub fn diagnoseCandidate(allocator: std.mem.Allocator, state: *const StateWire, 
 }
 
 pub fn encodeAlloc(allocator: std.mem.Allocator, state: StateWire, preserved: PreservedFrames, limits: Limits) (Error || std.mem.Allocator.Error)![]u8 {
-    if (validateCandidate(&state, limits) != null) return error.TaskStoreEncodeFailed;
+    if (try validateCandidate(allocator, &state, limits) != null) return error.TaskStoreEncodeFailed;
     for (state.tasks) |task| validateActivityIdentities(allocator, task) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.TaskStoreEncodeFailed,
@@ -3692,7 +3704,7 @@ pub fn encodePreserving(
     preserved: PreservedFrames,
     limits: Limits,
 ) Error![]const u8 {
-    if (validateCandidate(&state, limits) != null)
+    if ((validateCandidate(std.heap.page_allocator, &state, limits) catch return error.TaskStoreEncodeFailed) != null)
         return error.TaskStoreEncodeFailed;
     return encodeUncheckedImpl(output, state, preserved);
 }
@@ -3756,10 +3768,8 @@ pub fn decode(
         recovered.deinit();
         return error.TaskStoreCorrupt;
     }
-    if (validateCandidate(&recovered.value, limits) != null) {
-        recovered.deinit();
-        return error.TaskStoreCorrupt;
-    }
+    errdefer recovered.deinit();
+    if (try validateCandidate(allocator, &recovered.value, limits) != null) return error.TaskStoreCorrupt;
     return recovered;
 }
 
@@ -4129,7 +4139,7 @@ pub fn decodeRecovering(
             try retained_values.append(arena_allocator, frame);
             continue;
         }
-        validateRecoveredTask(task, limits, workspace_storage[0..workspace_len], task_storage[0..task_len]) catch |err| switch (err) {
+        validateRecoveredTask(arena_allocator, task, limits, workspace_storage[0..workspace_len], task_storage[0..task_len]) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 degraded = true;
@@ -4340,6 +4350,7 @@ fn validateRecoveredWorkspace(
 }
 
 fn validateRecoveredTask(
+    allocator: std.mem.Allocator,
     task: TaskWire,
     limits: Limits,
     workspaces: []const WorkspaceWire,
@@ -4362,7 +4373,7 @@ fn validateRecoveredTask(
         !std.mem.eql(u8, workspace.canonical_root, task.workspace_root))
         return error.Invalid;
     for (previous) |value| if (value.id == task.id) return error.Invalid;
-    try validateTask(task, limits);
+    try validateTask(allocator, task, limits);
 }
 
 fn findRecoveredWorkspace(workspaces: []const WorkspaceWire, id: u64) ?WorkspaceWire {
@@ -4388,7 +4399,7 @@ fn nextAfterTask(current: u64, tasks: []const TaskWire, ids: bool) u64 {
     return if (result == 0) 1 else result;
 }
 
-fn validate(state: *const StateWire, limits: Limits) !void {
+fn validate(allocator: std.mem.Allocator, state: *const StateWire, limits: Limits) !void {
     if (state.default_approval_mode) |mode| {
         const parsed = parseEnum(task_state.ApprovalMode, mode) orelse return error.Invalid;
         if (!std.mem.eql(u8, @tagName(parsed.profile()), state.default_permission_profile)) return error.Invalid;
@@ -4446,7 +4457,7 @@ fn validate(state: *const StateWire, limits: Limits) !void {
             return error.Invalid;
         for (state.tasks[0..index]) |previous|
             if (previous.id == task.id) return error.Invalid;
-        try validateTask(task, limits);
+        try validateTask(allocator, task, limits);
         max_task_id = @max(max_task_id, task.id);
         max_task_order = @max(max_task_order, task.recent_order);
     }
@@ -4465,11 +4476,11 @@ fn validate(state: *const StateWire, limits: Limits) !void {
     }
 }
 
-fn validatePresentation(task: TaskWire, limits: Limits) !void {
+fn validatePresentation(allocator: std.mem.Allocator, task: TaskWire, limits: Limits) !void {
     if (task.presentation_format) |format| {
         if (format != 1 or task.next_presentation_order == null or task.next_presentation_order.? == 0) return error.Invalid;
     } else if (task.next_presentation_order != null) return error.Invalid;
-    var seen: std.AutoHashMap(u64, void) = .init(std.heap.page_allocator);
+    var seen: std.AutoHashMap(u64, void) = .init(allocator);
     defer seen.deinit();
     for (task.input_submissions) |record| try validatePresentationItem(task, record.submission.presentation_state, record.submission.presentation_order, record.submission.after_output_count, limits, &seen);
     for (task.runs) |run| {
@@ -4518,9 +4529,9 @@ fn validatePresentationItem(task: TaskWire, state: ?[]const u8, order: ?u64, cou
     if (entry.found_existing) return error.Invalid;
 }
 
-fn validateTask(task: TaskWire, limits: Limits) !void {
+fn validateTask(allocator: std.mem.Allocator, task: TaskWire, limits: Limits) !void {
     if (task.handoff) |link| if (!link.valid()) return error.Invalid;
-    try validatePresentation(task, limits);
+    try validatePresentation(allocator, task, limits);
     if (task.input_submissions.len > limits.max_pending_inputs_per_task) return error.Invalid;
     for (task.input_submissions, 0..) |record, index| {
         _ = restoreSubmission(record.submission) catch return error.Invalid;
@@ -5326,11 +5337,11 @@ test "framed imports arrive unpinned and a project pin needs its entry" {
 
     tasks[0].pinned = true;
     workspaces[0].project_pinned = true;
-    try std.testing.expect(validateCandidate(&state, testLimits()) == null);
+    try std.testing.expect(try validateCandidate(std.testing.allocator, &state, testLimits()) == null);
     workspaces[0].project_entry = false;
-    try std.testing.expect(validateCandidate(&state, testLimits()) != null);
+    try std.testing.expect(try validateCandidate(std.testing.allocator, &state, testLimits()) != null);
     state.workspaces[0].project_pinned = false;
-    try std.testing.expect(validateCandidate(&state, testLimits()) == null);
+    try std.testing.expect(try validateCandidate(std.testing.allocator, &state, testLimits()) == null);
 }
 
 test "damaged metadata does not block valid Task recovery" {
@@ -6230,66 +6241,66 @@ test "task store rejects states that would violate the product contract" {
         .workspaces = &workspaces,
         .tasks = &tasks,
     };
-    try validate(&state, testLimits());
+    try validate(std.testing.allocator, &state, testLimits());
 
     runs[0].coverage = "unknown";
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     runs[0].coverage = "covered";
     compacts[0].coverage = "unknown";
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     compacts[0].coverage = "covered";
-    try validate(&state, testLimits());
+    try validate(std.testing.allocator, &state, testLimits());
 
     tasks[0].completion_seen_run_id = 1;
-    try validate(&state, testLimits());
+    try validate(std.testing.allocator, &state, testLimits());
     tasks[0].completion_seen_run_id = 2;
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     tasks[0].completion_seen_run_id = 0;
-    try validate(&state, testLimits());
+    try validate(std.testing.allocator, &state, testLimits());
 
     runs[0].assistant = "note done";
     runs[0].assistant_output_start = 5;
     runs[0].commentary_ends = &.{5};
-    try validate(&state, testLimits());
+    try validate(std.testing.allocator, &state, testLimits());
     runs[0].commentary_ends = &.{ 3, 3, 5 };
-    try validate(&state, testLimits());
+    try validate(std.testing.allocator, &state, testLimits());
     runs[0].commentary_ends = &.{ 4, 3, 5 };
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     runs[0].commentary_ends = &.{4};
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     runs[0].assistant = "done";
     runs[0].assistant_output_start = 0;
     runs[0].commentary_ends = &.{};
 
     runs[0].assistant_output_start = 5;
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     runs[0].assistant_output_start = 0;
 
     runs[0].assistant_output_kind = null;
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     runs[0].assistant_output_kind = "final";
 
     runs[0].assistant = "好";
     runs[0].assistant_output_start = 1;
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     runs[0].assistant = "done";
     runs[0].assistant_output_start = 0;
 
     runs[0].assistant_output_kind = "commentary";
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     runs[0].assistant_output_kind = "final";
 
     runs[0].event_projection_failure = "unknown";
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     runs[0].event_projection_failure = null;
 
     tasks[0].completion_seen_run_id = 1;
     runs[0].event_projection_failure = "consumer_rejected";
-    try validate(&state, testLimits());
+    try validate(std.testing.allocator, &state, testLimits());
     runs[0].event_projection_failure = "dependency_contract_failure";
     runs[0].phase = "failed";
     runs[0].outcome = "dependency_contract_failure";
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     runs[0].phase = "completed";
     runs[0].outcome = "completed";
     tasks[0].completion_seen_run_id = 0;
@@ -6315,41 +6326,41 @@ test "task store rejects states that would violate the product contract" {
     state.tasks = &tasks;
 
     workspaces[0].recent_order = 0;
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     workspaces[0].recent_order = 1;
 
     tasks[0].recent_order = 0;
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     tasks[0].recent_order = 1;
 
     runs[0].outcome = "failed";
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     runs[0].outcome = "completed";
 
     tools[0].state = "failed";
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     tools[0].state = "completed";
 
     compacts[0].after_run_id = 99;
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     compacts[0].after_run_id = 1;
 
     compacts[0].cause = "user_cancel";
-    try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+    try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     compacts[0].cause = null;
 
     // A connector's tool keeps a name of 1 to 256 bytes that can be shown.
     tools[0].mcp_tool_name = "x" ** task_state.max_mcp_tool_name_bytes;
-    try validate(&state, testLimits());
+    try validate(std.testing.allocator, &state, testLimits());
     for ([_][]const u8{ "", " ", "a\nb", "\xff", "x" ** (task_state.max_mcp_tool_name_bytes + 1) }) |name| {
         tools[0].mcp_tool_name = name;
-        try std.testing.expectError(error.Invalid, validate(&state, testLimits()));
+        try std.testing.expectError(error.Invalid, validate(std.testing.allocator, &state, testLimits()));
     }
     tools[0].mcp_tool_name = null;
 
     // An approval reusing a Tool order is an activity identity collision.
     ui_history[0].order = 1;
-    try validate(&state, testLimits());
+    try validate(std.testing.allocator, &state, testLimits());
     try std.testing.expectError(error.TaskStoreCorrupt, validateActivityIdentities(std.testing.allocator, tasks[0]));
     try std.testing.expectError(error.TaskStoreCorrupt, validateRestorableTask(std.testing.allocator, tasks[0], testLimits()));
     ui_history[0].order = 2;
@@ -6691,11 +6702,11 @@ test "permission review delegation persists only for approval-required Tasks, sc
     defer parsed.deinit();
     try std.testing.expect(parsed.value.tasks[0].permission_review_delegated);
     tasks[0].permission_profile = "full_access";
-    try std.testing.expectError(error.Invalid, validateTask(tasks[0], testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, tasks[0], testLimits()));
     // A schedule's auto-review mode.
     tasks[0].permission_profile = "approval_required";
     tasks[0].permission_interaction = "noninteractive";
-    try validateTask(tasks[0], testLimits());
+    try validateTask(std.testing.allocator, tasks[0], testLimits());
 }
 
 test "only a scheduled Task holds an unattended Run, and only an unattended Run holds an unanswered request" {
@@ -6707,14 +6718,14 @@ test "only a scheduled Task holds an unattended Run, and only an unattended Run 
     task.runs = &runs;
     // An attended Task's Runs are all attended.
     runs[0].permission_interaction = "noninteractive";
-    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
     // A scheduled Task: its occurrence's Run is unattended, a Run the user
     // started is not, and history written before Runs said so has every
     // Run unattended.
     task.permission_interaction = "noninteractive";
-    try validateTask(task, testLimits());
+    try validateTask(std.testing.allocator, task, testLimits());
     runs[1].permission_interaction = "noninteractive";
-    try validateTask(task, testLimits());
+    try validateTask(std.testing.allocator, task, testLimits());
     runs[1].permission_interaction = "interactive";
 
     var records = [_]UiRecordWire{.{
@@ -6729,7 +6740,7 @@ test "only a scheduled Task holds an unattended Run, and only an unattended Run 
         .redacted = false,
     }};
     task.ui_history = &records;
-    try validateTask(task, testLimits());
+    try validateTask(std.testing.allocator, task, testLimits());
     // A restart keeps nobody as its source, so the next commit of this
     // history writes it back as it was read.
     {
@@ -6739,20 +6750,20 @@ test "only a scheduled Task holds an unattended Run, and only an unattended Run 
         try std.testing.expect(restored.durable.ui_history[0].?.answered_by == null);
         const projected = try projectTask(arena.allocator(), &restored, null);
         try std.testing.expect(projected.ui_history[0].answered_by == null);
-        try validateTask(projected, testLimits());
+        try validateTask(std.testing.allocator, projected, testLimits());
     }
     // The reviewer handed it to a person, who did not answer.
     records[0].review = .{ .outcome = "needs_user", .cause = "reviewer_concern", .reason = "Sends data out." };
-    try validateTask(task, testLimits());
+    try validateTask(std.testing.allocator, task, testLimits());
     records[0].review = null;
     // Nobody answers in an attended Run: it waits until somebody does.
     records[0].run_id = 2;
-    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
     records[0].run_id = 1;
     // Nobody answered, so nobody is named as the answer's source.
     for ([_][]const u8{ "user", "reviewer", "policy" }) |source| {
         records[0].answered_by = source;
-        try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+        try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
     }
 
     // In an unattended Run the reviewer allows; it never denies, because a
@@ -6771,13 +6782,13 @@ test "only a scheduled Task holds an unattended Run, and only an unattended Run 
         .review_reason = "Bounded.",
         .review = .{ .outcome = "allow_once", .cause = null, .reason = "Bounded." },
     };
-    try validateTask(task, testLimits());
+    try validateTask(std.testing.allocator, task, testLimits());
     records[0].state = "denied";
     records[0].review = .{ .outcome = "deny", .cause = null, .reason = "Bounded." };
-    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
     // In an attended Run of the same Task it may.
     records[0].run_id = 2;
-    try validateTask(task, testLimits());
+    try validateTask(std.testing.allocator, task, testLimits());
 }
 
 test "permission review audit restores bounded reviewer reasons and rejects invalid attribution" {
@@ -6998,9 +7009,9 @@ test "input anchors require explicit history fields but may outlive discarded ou
     task.runs = &runs;
     task.next_run_generation = 1;
     // Only one final output survives; the second provisional slot was lost.
-    try validateTask(task, testLimits());
+    try validateTask(std.testing.allocator, task, testLimits());
     inputs[0].after_output_count = @intCast(testLimits().max_commentary_segments_per_run + 2);
-    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
 
     runs[0] = reviewTestRun();
     const old_json = try std.json.Stringify.valueAlloc(std.testing.allocator, runs[0], .{});
@@ -7035,14 +7046,14 @@ test "input transfers require an actual later Run and old inputs have no transfe
     var task = reviewTestTask();
     task.runs = &runs;
     task.next_run_generation = 2;
-    try validateTask(task, testLimits());
+    try validateTask(std.testing.allocator, task, testLimits());
     for ([_]?u64{ null, 0, 1, 3 }) |target| {
         inputs[0].transferred_to_run_id = target;
-        try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+        try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
     }
     inputs[0].transferred_to_run_id = 2;
     inputs[0].state = "unadopted";
-    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
     const old = "{\"id\":1,\"after_output_count\":1,\"operation_id\":\"old\",\"text\":\"follow up\",\"redacted\":false,\"sequence\":1,\"adopted_turn\":null,\"order\":null,\"state\":\"unadopted\"}";
     var parsed = try std.json.parseFromSlice(AdditionalInputWire, std.testing.allocator, old, .{});
     defer parsed.deinit();
@@ -7340,9 +7351,9 @@ test "failed input history round trips its reason and validates Session blockers
     try std.testing.expectEqual(.session_close_failed, parsed.value.tasks[0].input_submissions[0].failure_reason.?);
     try std.testing.expectEqual(@as(?u64, 1), parsed.value.tasks[0].input_submissions[0].blocking_task_id);
     submissions[0].blocking_task_id = null;
-    try std.testing.expectError(error.Invalid, validateTask(tasks[0], testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, tasks[0], testLimits()));
     submissions[0].failure_reason = null;
-    try validateTask(tasks[0], testLimits());
+    try validateTask(std.testing.allocator, tasks[0], testLimits());
 }
 
 test "legacy Task missing model intent preserves unknown source" {
@@ -7355,7 +7366,7 @@ test "legacy Task missing model intent preserves unknown source" {
     var parsed = try std.json.parseFromSlice(TaskWire, allocator, legacy, .{});
     defer parsed.deinit();
     try std.testing.expect(parsed.value.model_intent == null);
-    try validateTask(parsed.value, testLimits());
+    try validateTask(std.testing.allocator, parsed.value, testLimits());
     try std.testing.expectEqualStrings("m", parsed.value.binding.model);
 }
 
@@ -7371,7 +7382,7 @@ test "Task model intent rejects malformed identity and zero revision" {
     var task = reviewTestTask();
     for (invalid) |intent| {
         task.model_intent = intent;
-        try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+        try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
     }
     const extra = "{\"source_id\":\"source\",\"model_id\":\"model\",\"revision\":1,\"credential\":\"forbidden\"}";
     try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(ModelIntentWire, std.testing.allocator, extra, .{}));
@@ -7433,9 +7444,9 @@ test "legacy Task without approval revision restores the initial CAS revision" {
     var parsed = try std.json.parseFromSlice(TaskWire, allocator, legacy, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(u64, 1), parsed.value.approval_revision);
-    try validateTask(parsed.value, testLimits());
+    try validateTask(std.testing.allocator, parsed.value, testLimits());
     parsed.value.approval_revision = 0;
-    try std.testing.expectError(error.Invalid, validateTask(parsed.value, testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, parsed.value, testLimits()));
 }
 
 test "indeterminate approval history retains its witness and resolves without another write" {
@@ -7644,7 +7655,7 @@ test "Run history without Outputs retains its original fields and restores an em
     var task = reviewTestTask();
     task.next_run_generation = 1;
     task.runs = @constCast(&[_]RunWire{parsed.value});
-    try validateTask(task, testLimits());
+    try validateTask(std.testing.allocator, task, testLimits());
 }
 
 test "presentation format distinguishes legacy from missing anchors and preserves high water" {
@@ -7652,29 +7663,29 @@ test "presentation format distinguishes legacy from missing anchors and preserve
     var run = reviewTestRun();
     var runs = [_]RunWire{run};
     task.runs = &runs;
-    try validatePresentation(task, testLimits());
+    try validatePresentation(std.testing.allocator, task, testLimits());
     task.presentation_format = 1;
-    try std.testing.expectError(error.Invalid, validatePresentation(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validatePresentation(std.testing.allocator, task, testLimits()));
     task.next_presentation_order = 4;
     run.submission = .{ .operation_id = "message", .presentation_state = "anchored", .presentation_order = 3, .after_output_count = @intCast(testLimits().max_commentary_segments_per_run + 1) };
     runs[0] = run;
-    try validatePresentation(task, testLimits());
+    try validatePresentation(std.testing.allocator, task, testLimits());
     const restored = try restoreSubmission(run.submission.?);
     try std.testing.expectEqual(@as(?u64, 3), restored.presentation_order);
     const projected = submissionWire(&restored);
     try std.testing.expectEqualStrings("anchored", projected.presentation_state.?);
     task.next_presentation_order = 3;
-    try std.testing.expectError(error.Invalid, validatePresentation(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validatePresentation(std.testing.allocator, task, testLimits()));
     task.next_presentation_order = 4;
     run.submission.?.presentation_order = null;
     runs[0] = run;
-    try std.testing.expectError(error.Invalid, validatePresentation(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validatePresentation(std.testing.allocator, task, testLimits()));
     run.submission.?.presentation_state = "legacy";
     runs[0] = run;
-    try validatePresentation(task, testLimits());
+    try validatePresentation(std.testing.allocator, task, testLimits());
     run.submission.?.presentation_state = null;
     runs[0] = run;
-    try std.testing.expectError(error.Invalid, validatePresentation(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validatePresentation(std.testing.allocator, task, testLimits()));
 }
 
 test "a Run's generated images and videos read up to their one bound together, as history written under the old bounds does" {
@@ -7703,13 +7714,13 @@ test "a Run's generated images and videos read up to their one bound together, a
     var old_bounds = [_]ToolWire{ tools[1], tools[2], tools[4], tools[5], tools[0] };
     run.tools = &old_bounds;
     runs[0] = run;
-    try validatePresentation(task, testLimits());
+    try validatePresentation(std.testing.allocator, task, testLimits());
     run.tools = tools[0..bound];
     runs[0] = run;
-    try validatePresentation(task, testLimits());
+    try validatePresentation(std.testing.allocator, task, testLimits());
     run.tools = &tools;
     runs[0] = run;
-    try std.testing.expectError(error.Invalid, validatePresentation(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validatePresentation(std.testing.allocator, task, testLimits()));
 }
 
 // Exercises the real restoration owner with allocation failure injection.
@@ -7807,7 +7818,7 @@ test "a Run carries an execution loss only where every layer allows one" {
         task.completion_seen_run_id = null;
         task.runs = &runs;
         if (case.legal) {
-            try validateTask(task, testLimits());
+            try validateTask(std.testing.allocator, task, testLimits());
             var restored = try restoreRun(projection, 1, runs[0]);
             defer deinitRestoredRun(projection, &restored);
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -7815,7 +7826,7 @@ test "a Run carries an execution loss only where every layer allows one" {
             const projected = try projectRun(arena.allocator(), &restored);
             try std.testing.expectEqual(case.executionLoss == null, projected.execution_loss == null);
         } else {
-            try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+            try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
             try std.testing.expectError(error.TaskStoreCorrupt, restoreRun(projection, 1, runs[0]));
         }
     }
@@ -7829,20 +7840,20 @@ test "a continuation names an earlier Run of its own Task" {
     var task = reviewTestTask();
     task.next_run_generation = 2;
     task.runs = &runs;
-    try validateTask(task, testLimits());
+    try validateTask(std.testing.allocator, task, testLimits());
     for ([_]u64{ 0, 2, 3, 9 }) |source| {
         runs[1].recovery_source_run_id = source;
-        try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+        try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
     }
     // The unreported tools earlier history kept are a bounded list of names.
     runs[1].recovery_source_run_id = 1;
     runs[1].unfinished_tools = &.{.{ .value = "" }};
-    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
     const many: [task_state.max_unfinished_tool_names + 1]UnfinishedToolName = @splat(.{ .value = "Bash" });
     runs[1].unfinished_tools = &many;
-    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
     runs[1].unfinished_tools = many[0..task_state.max_unfinished_tool_names];
-    try validateTask(task, testLimits());
+    try validateTask(std.testing.allocator, task, testLimits());
     // Each name is a JSON string, wherever the wire is read from: the bytes
     // of an array are refused, as an identity's are.
     const names = try std.json.parseFromSlice([]const UnfinishedToolName, std.testing.allocator, "[\"Bash\",\"Write\"]", .{});
@@ -7864,7 +7875,7 @@ test "a retry is kept as a Run with a source and nothing written, and never as a
     var task = reviewTestTask();
     task.next_run_generation = 2;
     task.runs = &runs;
-    try validateTask(task, testLimits());
+    try validateTask(std.testing.allocator, task, testLimits());
     // Restored and saved again as it was.
     var memory: RestoreTestMemory = .{ .allocator = std.testing.allocator };
     const projection = memory.projection();
@@ -7877,17 +7888,17 @@ test "a retry is kept as a Run with a source and nothing written, and never as a
     // Without a source nothing says what it retried; with any content it is
     // not a retry.
     runs[1].recovery_source_run_id = null;
-    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
     runs[1].recovery_source_run_id = 1;
     runs[1].input.text = "";
-    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
     runs[1].input = retry;
     runs[1].input.redacted = true;
-    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
     runs[1].input = retry;
     var submissions = [_]InputSubmissionWire{.{ .submission = .{ .operation_id = "retry-1", .received_at_unix_ms = null, .anchor_run_id = null, .after_output_count = 0 }, .input = retry, .state = "waiting" }};
     task.input_submissions = &submissions;
-    try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
 }
 
 test "a Run ended by the environment-fault breaker keeps the fault AgentCore named" {
@@ -7936,15 +7947,15 @@ test "a Run ended by the environment-fault breaker keeps the fault AgentCore nam
     // A fault belongs only to the breaker's cause, and stays within the
     // Agent's bounds.
     runs[0].cause = "tool_failure";
-    try std.testing.expectError(error.Invalid, validateTask(tasks[0], testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, tasks[0], testLimits()));
     runs[0].cause = "environment_unavailable";
     runs[0].environment_fault = .{ .tool = "", .code = "working_dir_unavailable" };
-    try std.testing.expectError(error.Invalid, validateTask(tasks[0], testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, tasks[0], testLimits()));
     runs[0].environment_fault = .{ .tool = "x" ** 65, .code = "working_dir_unavailable" };
-    try std.testing.expectError(error.Invalid, validateTask(tasks[0], testLimits()));
+    try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, tasks[0], testLimits()));
     // The breaker's cause without a fault is a valid record.
     runs[0].environment_fault = null;
-    try validateTask(tasks[0], testLimits());
+    try validateTask(std.testing.allocator, tasks[0], testLimits());
 }
 
 // Which terminal values of a Run history accepts. Task's acceptance must only
@@ -7989,7 +8000,7 @@ test "terminal values history accepts are pinned (S2 table)" {
         tasks[0].runs = &runs;
         tasks[0].completion_seen_run_id = null;
         tasks[0].next_run_generation = runs[0].generation;
-        if (row.valid) try validateTask(tasks[0], limits) else try std.testing.expectError(error.Invalid, validateTask(tasks[0], limits));
+        if (row.valid) try validateTask(std.testing.allocator, tasks[0], limits) else try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, tasks[0], limits));
     }
 }
 

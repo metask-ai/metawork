@@ -164,6 +164,12 @@ pub const Writer = struct {
         return @alignCast(@fieldParentPtr("history_writer", self));
     }
 
+    /// Whether the start could not take the history on disk. That stays so
+    /// until a recovery replaces it: nothing is written before.
+    pub fn untaken(self: *const Writer) bool {
+        return self.health == .read_failed or self.health == .corrupt;
+    }
+
     /// Whether no write may start: an unknown outcome is outstanding, or a
     /// transaction on the approval lane owns the store.
     pub fn blocked(self: *const Writer) bool {
@@ -513,7 +519,10 @@ pub const Writer = struct {
         if (!c.task_persistence.enabled) return false;
         if (c.task_runtime.approvalHistoryWorkerActive()) return false;
         return switch (self.health) {
-            .read_failed, .corrupt, .write_failed, .outcome_unknown => true,
+            // Usually over by the next start, so only a start that follows
+            // another one like it lets the user give the history up.
+            .read_failed => c.task_persistence.restore_unread_before,
+            .corrupt, .write_failed, .outcome_unknown => true,
             .unavailable, .ready, .degraded => false,
         };
     }
@@ -580,6 +589,7 @@ pub const Writer = struct {
                 break :recovered .recovered;
             },
             .failed => failed: {
+                if (candidate.readable) break :failed .readable;
                 recordRecoveryFailed(c, .store, null, candidate.failure_origin);
                 break :failed .failed;
             },
@@ -710,17 +720,19 @@ pub const Writer = struct {
         };
     }
 
-    pub fn setHealth(self: *Writer, health: TaskPersistenceHealth, origin: ?product_log.Origin) void {
+    pub fn setHealth(self: *Writer, health: TaskPersistenceHealth, origin: product_log.Origin) void {
         const c = self.control();
         const previous = self.health;
         if (previous == health) return;
         self.health = health;
-        if (origin) |cause| product_log.storageHealthChanged(c.log_sink, .history, previous, health, cause);
+        product_log.storageHealthChanged(c.log_sink, .history, previous, health, origin);
     }
 
-    pub fn markWriteFailed(self: *Writer, origin: ?product_log.Origin) void {
+    /// A write that failed. A history that was not taken gets none, so it
+    /// keeps saying why.
+    pub fn markWriteFailed(self: *Writer, origin: product_log.Origin) void {
         const c = self.control();
-        if (self.health == .write_failed) return;
+        if (self.health == .write_failed or self.untaken()) return;
         self.setHealth(.write_failed, origin);
         c.bumpRevision();
     }
@@ -810,7 +822,11 @@ pub const Writer = struct {
         defer scratch.deinit();
         if (transaction) |tx| tx.plan.project(scratch.state.tasks);
         const persistence_limits = c.taskPersistenceLimits();
-        if (task_persistence.validateCandidate(&scratch.state, persistence_limits)) |failure| {
+        const invalid = task_persistence.validateCandidate(c.allocator, &scratch.state, persistence_limits) catch |err| {
+            self.markWriteFailed(.internal);
+            return err;
+        };
+        if (invalid) |failure| {
             self.recordInvariantRejected(failure);
             self.markWriteFailed(.internal);
             return error.TaskStoreEncodeFailed;

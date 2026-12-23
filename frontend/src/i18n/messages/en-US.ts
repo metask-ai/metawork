@@ -2874,9 +2874,11 @@ export const enUS = {
   "scheduled.persistence.outcome_unknown":
     "MetaWork cannot confirm whether the latest change was saved. Automatic runs are stopped to prevent duplicates.",
   "task.persistence.read_failed":
-    "Saved task history could not be read. You can continue, but new work will not be saved in this session.",
+    "Task history can't be read right now. The file was not changed. Restart MetaWork to try again. Until then, new work is not saved and scheduled tasks do not run.",
+  "task.persistence.read_failed_again":
+    "Task history still can't be read after a restart. The file was not changed. Check that the disk has space and that no other program is using the file. You can also start a new task history; until then, new work is not saved and scheduled tasks do not run.",
   "task.persistence.corrupt":
-    "Saved task history is invalid. MetaWork kept the original file; you can continue, but new work will not be saved in this session.",
+    "Saved task history is invalid. The original file was kept. You can keep working, but until you recover, new work is not saved and scheduled tasks do not run.",
   "task.persistence.write_failed":
     "The latest task change could not be saved. You can keep working while MetaWork retries later changes.",
   "task.persistence.outcome_unknown":
@@ -2906,6 +2908,8 @@ export const enUS = {
   "persistence.recovery.task.title": "Replace saved task history?",
   "persistence.recovery.task.body":
     "MetaWork will retain the current history file, then save the tasks and workspaces currently available in this session as the new history.",
+  "persistence.recovery.task.body_unread":
+    "MetaWork will retain the current history file, then save the tasks and workspaces currently available in this session as the new history. Your earlier tasks will no longer appear in the list.",
   "persistence.recovery.scheduled.title": "Replace saved schedules?",
   "persistence.recovery.scheduled.hard_cut":
     "The current scheduled task file will be retained as a recovery copy.",
@@ -2921,6 +2925,8 @@ export const enUS = {
     "MetaWork could not confirm the replacement. Review the current state before trying again.",
   "persistence.recovery.shutting_down":
     "MetaWork is closing and cannot start recovery.",
+  "persistence.recovery.readable":
+    "Task history can be read again, so it was not replaced. Restart MetaWork.",
   "persistence.recovery.failed": "The store could not be replaced.",
   "mcp.mutation.busy":
     "This server has an authorization operation in progress.",
