@@ -129,15 +129,15 @@ npm run package:macos -- all
 npm run package:macos -- arm64 --signing none
 ```
 
-该入口向 SDK 传 `--signing adhoc`，在没有分发凭据的 CI 上验证应用、rg 的签名、架构、主程序 section、最低系统、图标、Renderer 和声明的资源字节。输出只供验证。正式路径才使用钥匙串、归档、公证及 Gatekeeper。
+该入口向 SDK 传 `--signing adhoc`，在没有分发凭据的 CI 上验证应用、rg 的签名、架构、主程序 section、最低系统、托盘图标、Renderer 和声明的资源字节。输出只供验证。正式路径才使用钥匙串、归档、公证及 Gatekeeper。
 
 ### 正式产物的验证与恢复
 
-打包前检查全部所选 target 的锁定 AgentCore 包，按架构逐字节暂存并核验 rg 和许可证。检查 Icon Composer 结构、源 PNG 和 Xcode actool build 允许清单（`scripts/macos-icon-preflight.mjs`，这是 MetaWork 自己的打包检查，不是 Native SDK 兼容能力）。SDK 用 actool 编译图标；更新允许清单前须复核多尺寸渲染。主程序按正式版 ReleaseSafe 构建，正式版本身就开启更新检查，打包器记录原始 Mach-O 的所有 file-backed section。macOS 最低系统由 `app.zon` 声明，开发版和正式版均要求 macOS 13.0。打包时核验 Info.plist 的 `LSMinimumSystemVersion` 和主程序的 Mach-O minos 均为 13.0。
+打包前检查全部所选 target 的锁定 AgentCore 包，按架构逐字节暂存并核验 rg 和许可证。主程序按正式版 ReleaseSafe 构建，正式版本身就开启更新检查，打包器记录原始 Mach-O 的所有 file-backed section。macOS 最低系统由 `app.zon` 声明，开发版和正式版均要求 macOS 13.0。打包时核验 Info.plist 的 `LSMinimumSystemVersion` 和主程序的 Mach-O minos 均为 13.0。
 
-SDK 从 `app.zon` 读取 Icon Composer 源和仅供 macOS 打包的 rg、许可证与托盘 PNG；`app.zon` 声明了 `.updates`，SDK 据此编译并签署 `Contents/Helpers/native-update`（标识 `<Bundle ID>.native-update`），并把 `.updates` 信任的公钥写入 `Contents/Resources/native-update.keys`。每个架构只调用一次 SDK packager，以唯一 Developer ID Application 证书的 SHA-1 指纹签名。SDK 依次签署内嵌 rg 和 app，将 app 提交公证并 staple，再制作、签署、公证和 staple DMG，最后从同一份已 staple 的 app 生成更新 ZIP（`--update-archive`）。每架构一轮最多两次提交。签名后的应用内容只读。脚本立即将 SDK 的 DMG 和 ZIP 改为含架构的文件名。
+SDK 从 `app.zon` 读取 Icon Composer 源和仅供 macOS 打包的 rg、许可证与托盘 PNG。应用图标由 SDK 编译和确认，需要 Xcode 26 或更高版本。`app.zon` 声明了 `.updates`，SDK 据此编译并签署 `Contents/Helpers/native-update`（标识 `<Bundle ID>.native-update`），并把 `.updates` 信任的公钥写入 `Contents/Resources/native-update.keys`。每个架构只调用一次 SDK packager，以唯一 Developer ID Application 证书的 SHA-1 指纹签名。SDK 依次签署内嵌 rg 和 app，将 app 提交公证并 staple，再制作、签署、公证和 staple DMG，最后从同一份已 staple 的 app 生成更新 ZIP（`--update-archive`）。每架构一轮最多两次提交。签名后的应用内容只读。脚本立即将 SDK 的 DMG 和 ZIP 改为含架构的文件名。
 
-打包后核验 Developer ID leaf、Team ID、Apple anchor、hardened runtime、可信时间戳、主程序和 rg 的标识及单一目标架构。主程序所有 file-backed section 的地址、文件偏移、长度和字节必须与构建输出相同，load command 不得与 section 重叠。在本地 app 及最终 DMG 内复核这些条件、最低系统和 plist 身份字段，核对 Renderer 集合与摘要、AppIcon 产物、托盘、许可证，`native-update.keys` 与 `app.zon` 信任的公钥一致，更新 helper 的架构与签名标识正确。应用通过 Renderer 携带仓库根目录的 [MIT 许可证](../LICENSE)。
+打包后核验 Developer ID leaf、Team ID、Apple anchor、hardened runtime、可信时间戳、主程序和 rg 的标识及单一目标架构。主程序所有 file-backed section 的地址、文件偏移、长度和字节必须与构建输出相同，load command 不得与 section 重叠。在本地 app 及最终 DMG 内复核这些条件、最低系统和 plist 身份字段，核对 Renderer 集合与摘要、托盘图标、许可证，`native-update.keys` 与 `app.zon` 信任的公钥一致，更新 helper 的架构与签名标识正确。应用通过 Renderer 携带仓库根目录的 [MIT 许可证](../LICENSE)。
 
 验证最终 DMG 的签名、票据、Gatekeeper 与 hdiutil 校验和，然后只读挂载。根目录条目必须恰好为 `.DS_Store`、`.background`、`MetaWork.app` 和精确指向 `/Applications` 的符号链接。读取卷中持久化的 Finder 窗口、图标视图、背景和两项坐标。解开 ZIP，与 DMG 内应用逐项比较文件类型、模式、链接目标、普通文件及资源叉字节；两份 app 都须通过 staple 与 Gatekeeper 校验。
 

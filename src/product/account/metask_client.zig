@@ -9,6 +9,7 @@ const transport_api = @import("metask_transport");
 
 pub const userinfo_url = oauth.userinfo_url;
 pub const usage_stats_url = "https://www.metask-ai.com/v1/usage/stats";
+pub const vip_level_url = "https://www.metask-ai.com/api/me/vip";
 
 pub const RequestKind = enum {
     exchange_code,
@@ -16,6 +17,7 @@ pub const RequestKind = enum {
     userinfo,
     avatar,
     usage_stats,
+    vip_level,
     revoke,
 };
 
@@ -288,6 +290,28 @@ pub fn fetchUsageHistory(
     ) catch |err| return transportFailure(err);
     if (response.status != 200) return classifyStatus(response.status, false);
     return summary.parseUsageStats(response.body, range) catch
+        return error.ProtocolInvalid;
+}
+
+pub fn fetchVipLevel(
+    transport: Transport,
+    bearer: []const u8,
+    principal: []const u8,
+    control: ?RequestControl,
+) ClientError!u8 {
+    var storage: [16 * 1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &storage);
+    const response = transport.perform(
+        .{
+            .kind = .vip_level,
+            .principal = principal,
+            .bearer = bearer,
+            .control = control,
+        },
+        &storage,
+    ) catch |err| return transportFailure(err);
+    if (response.status != 200) return classifyStatus(response.status, false);
+    return summary.parseVipLevel(response.body) catch
         return error.ProtocolInvalid;
 }
 

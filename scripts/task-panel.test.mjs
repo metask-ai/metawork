@@ -6875,7 +6875,7 @@ test("busy, balance and Custom 401 errors show recovery inline and report the se
       taskContentElement(value, "1", {
         onOpenSettings() {},
         onContinueRun() {},
-        recharge: { available: true, busy: false, onOpen() {} },
+        metaskPages: { available: true, busy: false, onOpen() {} },
         onReport: (request) => reports.push(request),
       }),
     );
@@ -6933,10 +6933,10 @@ test("Metask balance failures name the first-party reason and recharge only with
               {
                 synchronized: true,
                 onOpenSettings: (target) => opened.push(target),
-                recharge: {
+                metaskPages: {
                   available,
                   busy: false,
-                  onOpen: () => recharged.push(true),
+                  onOpen: (page) => recharged.push(page),
                 },
               },
               locale,
@@ -6971,7 +6971,7 @@ test("Metask balance failures name the first-party reason and recharge only with
               translate(locale, "settings.account_recharge_browser_hint"),
             );
             fireEvent.click(action);
-            assert.deepEqual(recharged, [true]);
+            assert.deepEqual(recharged, ["recharge"]);
             assert.deepEqual(opened, []);
           } else {
             assert.equal(
@@ -7133,7 +7133,7 @@ test("a suspended Metask account is named on the card, which sends the user to n
         {
           onOpenSettings() {},
           onContinueRun() {},
-          recharge: { available: true, busy: false, onOpen() {} },
+          metaskPages: { available: true, busy: false, onOpen() {} },
         },
         locale,
       ),
@@ -7157,12 +7157,115 @@ test("a suspended Metask account is named on the card, which sends the user to n
   }
 });
 
+test("a level too low for the model leads to the membership page, and too many requests at once only to a retry", async () => {
+  const { modelError } = await metaskBalanceSample();
+  const level = {
+    ...modelError,
+    category: "permission",
+    httpStatus: 403,
+    code: "vip_level_required",
+    type: "permission_error",
+    message: "This model requires VIP 3 or above.",
+  };
+  const busy = {
+    ...modelError,
+    category: "rate_limited",
+    httpStatus: 429,
+    code: "concurrency_limited",
+    type: "rate_limit_error",
+    message: "Concurrency limit reached.",
+    retry: "retryable",
+  };
+  const cards = [
+    {
+      error: level,
+      feedback: {
+        guidance: "membership",
+        reason: "metask_vip_level_required",
+      },
+      recovery: { action: "continue", blocker: null },
+      signedIn: ["account.view_membership"],
+      signedOut: ["run.model_error.open_account"],
+    },
+    {
+      error: busy,
+      feedback: { guidance: "none", reason: "metask_concurrency_limited" },
+      recovery: { action: "retry", blocker: null },
+      // No page can help; what the turn itself may do is the Host's to say.
+      signedIn: ["run.retry"],
+      signedOut: ["run.retry"],
+    },
+  ];
+  for (const locale of ["en-US", "zh-CN"])
+    for (const { error, feedback, recovery, signedIn, signedOut } of cards)
+      for (const available of [true, false])
+        for (const failed of [false, true]) {
+          const opened = [];
+          const failedRun = {
+            ...failedRunWithError("9", error, feedback),
+            recovery,
+          };
+          const view = render(
+            taskContentElement(
+              task({ runs: [failedRun] }),
+              "1",
+              {
+                synchronized: true,
+                onOpenSettings: (target) => opened.push(target),
+                onContinueRun() {},
+                onRetryRun() {},
+                metaskPages: {
+                  available,
+                  busy: false,
+                  onOpen: (page, runId) => opened.push([page, runId]),
+                  failedRunId: failed ? "9" : null,
+                },
+              },
+              locale,
+            ),
+          );
+          const card = view.container.querySelector(".run-terminal-activity");
+          const shown = card.textContent;
+          assert.ok(
+            shown.includes(
+              translate(locale, `run.model_error.reason.${feedback.reason}`),
+            ),
+          );
+          assert.ok(shown.includes(error.message));
+          for (const other of [
+            `run.model_error.category.${error.category}`,
+            "run.guidance.wait",
+          ])
+            assert.ok(!shown.includes(translate(locale, other)));
+          const buttons = [...card.querySelectorAll("button")];
+          assert.deepEqual(
+            buttons.map((button) => button.textContent),
+            (available ? signedIn : signedOut).map((id) =>
+              translate(locale, id),
+            ),
+          );
+          const membership = feedback.guidance === "membership";
+          assert.equal(
+            shown.includes(translate(locale, "account.membership_open_failed")),
+            membership && available && failed,
+          );
+          if (membership) {
+            fireEvent.click(buttons[0]);
+            assert.deepEqual(
+              opened,
+              available ? [["membership", "9"]] : ["account"],
+            );
+          }
+          view.unmount();
+        }
+});
+
 test("recharge stays unavailable while disconnected or an Account command is in flight", async () => {
   const sample = await metaskBalanceSample();
   for (const props of [
     { synchronized: false },
     { responseDisabled: true },
-    { recharge: { available: true, busy: true, onOpen() {} } },
+    { metaskPages: { available: true, busy: true, onOpen() {} } },
   ]) {
     const recharged = [];
     const view = render(
@@ -7173,10 +7276,10 @@ test("recharge stays unavailable while disconnected or an Account command is in 
         "1",
         {
           synchronized: true,
-          recharge: {
+          metaskPages: {
             available: true,
             busy: false,
-            onOpen: () => recharged.push(true),
+            onOpen: (page) => recharged.push(page),
           },
           ...props,
         },
@@ -7216,10 +7319,10 @@ test("other sources show service text and open model settings only for a Custom 
           {
             synchronized: true,
             onOpenSettings: (target) => opened.push(target),
-            recharge: {
+            metaskPages: {
               available: true,
               busy: false,
-              onOpen: () => recharged.push(true),
+              onOpen: (page) => recharged.push(page),
             },
           },
         ),

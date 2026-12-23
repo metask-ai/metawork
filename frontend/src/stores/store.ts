@@ -163,6 +163,7 @@ export const initialAppState: AppState = {
           errorCode: "none",
           safeDiagnostic: "",
         },
+        vipLevel: null,
       },
       avatarRevision: null,
     },

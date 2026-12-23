@@ -325,7 +325,7 @@ pub const Account = struct {
             // Summary effects are coordinated by Account Runtime and never
             // enter the identity transaction state machine.
             .refresh_summary => .{ .rejected = .invalid_state },
-            .open_recharge, .open_account_page => .{ .rejected = .invalid_state },
+            .open_recharge, .open_account_page, .open_membership => .{ .rejected = .invalid_state },
             // Account Runtime deletes what is stored before this state ends.
             .logout => .{ .rejected = .invalid_state },
         };

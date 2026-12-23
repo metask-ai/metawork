@@ -248,14 +248,16 @@ test "SDK consumption Account URLs keep their Host intent with navigation denied
     try std.testing.expectEqualStrings(@import("metawork_account_contract").recharge_page_url, Spy.last);
     try port.metask_page.open(.account);
     try std.testing.expectEqualStrings("https://www.metask-ai.com/app/account", Spy.last);
-    try std.testing.expectEqual(@as(usize, 3), Spy.calls);
+    try port.metask_page.open(.membership);
+    try std.testing.expectEqualStrings("https://www.metask-ai.com/app/subscription", Spy.last);
+    try std.testing.expectEqual(@as(usize, 4), Spy.calls);
     Spy.fail = true;
     try std.testing.expectError(error.InjectedHandlerFailure, port.metask_page.open(.recharge));
-    try std.testing.expectEqual(@as(usize, 4), Spy.calls);
+    try std.testing.expectEqual(@as(usize, 5), Spy.calls);
     binding.main_thread_id +%= 1;
     try std.testing.expectError(error.WrongThread, port.authorization_url.open(url));
     try std.testing.expectError(error.WrongThread, port.metask_page.open(.account));
-    try std.testing.expectEqual(@as(usize, 4), Spy.calls);
+    try std.testing.expectEqual(@as(usize, 5), Spy.calls);
     binding.main_thread_id -%= 1;
 }
 

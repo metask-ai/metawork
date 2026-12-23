@@ -411,6 +411,7 @@ const emptyAccountSummary = {
     errorCode: "none",
     safeDiagnostic: "",
   },
+  vipLevel: null,
 };
 
 test("Automatic Workspace root projection and mutation results are strict", () => {
@@ -1181,6 +1182,21 @@ test("each first-party reason decodes only with the guidance the Host gives it, 
     type: "account_suspended",
     httpStatus: 403,
   };
+  const level = {
+    ...suspended,
+    message: "VIP 3 or above",
+    code: "vip_level_required",
+    type: "permission_error",
+  };
+  const busy = {
+    ...sample.modelError,
+    category: "rate_limited",
+    message: "too many requests at once",
+    code: "concurrency_limited",
+    type: "rate_limit_error",
+    httpStatus: 429,
+    retry: "retryable",
+  };
   const ended = (modelError, guidance, reason) => ({
     ...terminal("failed", "provider_failure"),
     modelError,
@@ -1205,6 +1221,8 @@ test("each first-party reason decodes only with the guidance the Host gives it, 
   for (const facts of [
     ended(suspended, "none", "metask_account_suspended"),
     ended(sample.modelError, "recharge", "metask_insufficient_balance"),
+    ended(level, "membership", "metask_vip_level_required"),
+    ended(busy, "none", "metask_concurrency_limited"),
     plain,
   ]) {
     const decoded = decodeScopedSnapshot(view(facts, facts));
@@ -1225,6 +1243,11 @@ test("each first-party reason decodes only with the guidance the Host gives it, 
     [suspended, "recharge", "metask_account_suspended"],
     [suspended, "wait", "metask_account_suspended"],
     [suspended, "review_context", "metask_account_suspended"],
+    [level, "membership", null],
+    [level, "none", "metask_vip_level_required"],
+    [level, "recharge", "metask_vip_level_required"],
+    [busy, "wait", "metask_concurrency_limited"],
+    [busy, "membership", "metask_concurrency_limited"],
   ]) {
     const facts = ended(modelError, guidance, reason);
     for (const wire of [view(facts, plain), view(plain, facts)])
@@ -1726,6 +1749,62 @@ test("Account publishes no concurrency allowance, wallet or usage totals", () =>
     const invalid = clone(fixture);
     mutate(invalid);
     assert.throws(() => decodeAppSnapshot(invalid), /expected keys/);
+  }
+});
+
+test("the VIP level is a whole number the Host learned, or not known, and only a signed-in account's", () => {
+  for (const vipLevel of [null, 0, 1, 5, 99]) {
+    const candidate = clone(fixture);
+    candidate.account.summary.vipLevel = vipLevel;
+    assert.deepEqual(decodeAppSnapshot(candidate), candidate);
+  }
+  for (const vipLevel of [undefined, -1, 1.5, 100, "1", true, {}]) {
+    const candidate = clone(fixture);
+    if (vipLevel === undefined) delete candidate.account.summary.vipLevel;
+    else candidate.account.summary.vipLevel = vipLevel;
+    assert.throws(() => decodeAppSnapshot(candidate), /summary/);
+  }
+  const checking = clone(fixture);
+  Object.assign(checking.account, {
+    state: "checking",
+    accountId: "",
+    displayName: "",
+    emailHint: "",
+    phoneHint: "",
+  });
+  assert.doesNotThrow(() => decodeAppSnapshot(checking));
+  checking.account.summary.vipLevel = 0;
+  assert.throws(
+    () => decodeAppSnapshot(checking),
+    /a non-authenticated Account must hide its summary/,
+  );
+});
+
+test("a catalog model's VIP lock names the level that opens it, or none", () => {
+  for (const vipLock of [
+    null,
+    { minLevel: null },
+    { minLevel: 1 },
+    { minLevel: 5 },
+  ]) {
+    const candidate = clone(fixture);
+    candidate.models.providers[0].models[0].vipLock = vipLock;
+    assert.deepEqual(decodeAppSnapshot(candidate), candidate);
+  }
+  for (const vipLock of [
+    undefined,
+    true,
+    {},
+    { minLevel: 0 },
+    { minLevel: 100 },
+    { minLevel: "3" },
+    { minLevel: 3, locked: true },
+  ]) {
+    const candidate = clone(fixture);
+    const model = candidate.models.providers[0].models[0];
+    if (vipLock === undefined) delete model.vipLock;
+    else model.vipLock = vipLock;
+    assert.throws(() => decodeAppSnapshot(candidate));
   }
 });
 
@@ -4412,6 +4491,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
       errorCode: "none",
       safeDiagnostic: "",
     },
+    vipLevel: 1,
   };
   assert.deepEqual(decodeAppSnapshot(readySummary), readySummary);
   for (const mutate of [

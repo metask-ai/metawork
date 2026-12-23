@@ -40,6 +40,8 @@ test("only the Host's balance reason with the recharge guidance asks", () => {
     ended("1", { reason: null }),
     ended("1", { guidance: "account_settings" }),
     ended("1", { reason: "metask_account_suspended", guidance: "none" }),
+    ended("1", { reason: "metask_vip_level_required", guidance: "membership" }),
+    ended("1", { reason: "metask_concurrency_limited", guidance: "none" }),
     ended("1", {}, "stopped"),
     ended("1", {}, "completed"),
   ])

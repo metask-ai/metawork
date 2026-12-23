@@ -39,6 +39,7 @@ const reasonMessages: Record<ModelSetupReason, MessageId> = {
   account_suspended: "model_setup.account_suspended",
   catalog_failed: "model_setup.catalog_failed",
   model_unavailable: "model_setup.model_unavailable",
+  model_locked: "model_setup.model_locked",
   choose: "model_setup.choose",
   provider_unavailable: "model_setup.provider_unavailable",
   required: "model_setup.required",

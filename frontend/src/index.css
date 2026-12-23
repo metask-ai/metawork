@@ -636,6 +636,13 @@ summary::-webkit-details-marker {
   overflow-wrap: anywhere;
 }
 
+.account-name {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+
 .about-dialog {
   width: min(400px, calc(100vw - 32px));
   gap: 0;
@@ -1241,7 +1248,7 @@ summary::-webkit-details-marker {
 .settings-identity-meta span + span::before {
   margin-right: 8px;
   color: var(--settings-line-strong);
-  content: "路";
+  content: "·";
 }
 
 .settings-identity-wallet {
@@ -8335,7 +8342,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 
 .tool-summary-state > span::before {
   margin-right: 6px;
-  content: "路";
+  content: "·";
 }
 
 .ai-conversation-empty {
@@ -13909,6 +13916,15 @@ button.run-output-file,
 .model-picker-row[data-selected] .model-picker-name {
   font-weight: 500;
 }
+/* A locked model cannot be chosen, but its details can be read. */
+.model-picker-row[data-disabled] {
+  pointer-events: auto;
+  opacity: 1;
+  color: var(--ui-content-muted);
+}
+.model-picker-row[data-disabled] :is(.model-vendor-icon, .model-picker-name) {
+  opacity: 0.6;
+}
 .model-picker-row-copy {
   display: flex;
   align-items: center;
@@ -13925,6 +13941,7 @@ button.run-output-file,
   flex: 0 0 14px;
   font-size: 14px;
 }
+.account-vip-level,
 .model-picker-tag {
   display: inline-block;
   padding: 0 5px;
@@ -13936,6 +13953,14 @@ button.run-output-file,
   line-height: 1.6;
   overflow-wrap: anywhere;
 }
+.account-vip-level {
+  flex: none;
+}
+.model-picker-tag[data-muted] {
+  border-color: var(--ui-border);
+  background: transparent;
+  color: inherit;
+}
 .model-picker-row-copy .model-picker-tag {
   max-width: 40%;
   flex: none;
@@ -13945,6 +13970,32 @@ button.run-output-file,
 }
 .model-picker-detail > .model-picker-tag {
   margin-top: 7px;
+}
+.model-picker-lock {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 10px;
+  margin-top: 10px;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+}
+.model-picker-lock button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ui-action-primary);
+  font: inherit;
+  cursor: pointer;
+}
+.model-picker-lock button:disabled {
+  cursor: default;
+  opacity: 0.6;
 }
 .model-picker-description {
   margin: 10px 0 0;
@@ -14054,6 +14105,15 @@ button.run-output-file,
 }
 [data-detail-placement="left"] .model-picker-detail {
   right: calc(100% + var(--model-picker-detail-gap));
+}
+/* The gap belongs to the menu: crossing it keeps the model in view. */
+.model-picker-popup[data-details-active]:not([data-detail-placement="inline"])
+  .model-picker-layout::before {
+  position: absolute;
+  inset-block: 0;
+  inset-inline: calc(-1 * var(--model-picker-detail-gap));
+  z-index: -1;
+  content: "";
 }
 .model-picker-popup[data-side="bottom"] .model-picker-detail {
   top: 0;

@@ -10,6 +10,7 @@ import type {
 import {
   modelOptionId,
   readyModelOptions,
+  vipLockText,
 } from "../../stores/new-task-model-selection.ts";
 import { metaskAdmission } from "../../stores/model-setup.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
@@ -209,7 +210,9 @@ function toMutation(
   );
   if (
     draft.modelChanged &&
-    (!option || metaskAdmission(snapshot.newTaskAdmission, option.modelRef))
+    (!option ||
+      option.vipLock ||
+      metaskAdmission(snapshot.newTaskAdmission, option.modelRef))
   )
     return null;
   return {
@@ -395,13 +398,14 @@ export function ScheduledTasksPage({
   const mutation = expiredOnce
     ? null
     : toMutation(snapshot, draft, draftStart, availableModels);
-  const modelHeldBack = draft.modelChanged
-    ? metaskAdmission(
-        snapshot.newTaskAdmission,
-        availableModels.find((option) => option.selectionId === draft.modelId)
-          ?.modelRef,
-      )
-    : null;
+  const draftModel = availableModels.find(
+    (option) => option.selectionId === draft.modelId,
+  );
+  const modelHeldBack = !draft.modelChanged
+    ? null
+    : draftModel?.vipLock
+      ? "model_locked"
+      : metaskAdmission(snapshot.newTaskAdmission, draftModel?.modelRef);
   const absolute = isOnce || draft.recurrenceKind === "interval";
   const invalidStart = absolute && draftStart === null;
   const timeError = invalidStart
@@ -1209,16 +1213,7 @@ export function ScheduledTasksPage({
                           ariaLabel={t("account.model")}
                           placeholder={t("account.choose_model")}
                           disabled={false}
-                          leading={
-                            <BrandIcon
-                              brand={
-                                availableModels.find(
-                                  (option) =>
-                                    option.selectionId === draft.modelId,
-                                )?.vendor
-                              }
-                            />
-                          }
+                          leading={<BrandIcon brand={draftModel?.vendor} />}
                           triggerClassName="composer-model-trigger w-auto"
                           compact
                           contentClassName="scheduled-editor-neutral composer-model-menu"
@@ -1239,6 +1234,10 @@ export function ScheduledTasksPage({
                               value: option.selectionId,
                               label: option.displayName,
                               leading: <BrandIcon brand={option.vendor} />,
+                              disabled: Boolean(option.vipLock),
+                              trailing:
+                                option.vipLock &&
+                                vipLockText(option.vipLock, t),
                             })),
                           ]}
                           onValueChange={(modelId) =>

@@ -780,6 +780,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.account_refresh_summary, .function = accountRefreshSummary },
             .{ .name = commands.account_open_recharge, .function = accountOpenRecharge },
             .{ .name = commands.account_open_account_page, .function = accountOpenAccountPage },
+            .{ .name = commands.account_open_membership, .function = accountOpenMembership },
             .{ .name = commands.models_refresh_catalog, .function = modelsRefreshCatalog },
             .{ .name = commands.models_set_reasoning_effort, .function = modelsSetReasoningEffort },
             .{ .name = commands.custom_provider_create, .function = customProviderCreate },
@@ -3864,6 +3865,19 @@ pub const Dispatcher = struct {
             invocation,
             output,
             .open_account_page,
+        );
+    }
+
+    fn accountOpenMembership(
+        context: *anyopaque,
+        invocation: native_sdk.bridge.Invocation,
+        output: []u8,
+    ) anyerror![]const u8 {
+        return submitEmptyAccountCommand(
+            context,
+            invocation,
+            output,
+            .open_membership,
         );
     }
 
@@ -9882,6 +9896,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
                 .refresh_summary,
                 .open_recharge,
                 .open_account_page,
+                .open_membership,
                 .logout,
                 => {},
             }

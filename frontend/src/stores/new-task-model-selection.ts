@@ -5,7 +5,9 @@ import type {
   ModelsView,
   NewTaskModelSelectionIntent,
   ReasoningEffortChoice,
+  VipLock,
 } from "../contracts/contracts.ts";
+import type { I18nValue } from "../i18n/context.ts";
 
 /**
  * The vendor mark of a model option: an official model's catalog family, or
@@ -39,6 +41,8 @@ export type NewTaskModelOption = {
   metadata: ModelMetadata | null;
   /** Host's effort choice for a Metask model; null for any other. */
   reasoningEffort: ReasoningEffortChoice | null;
+  /** Why the account may not use a Metask model yet; null for any other. */
+  vipLock: VipLock | null;
 };
 
 export type NewTaskModelSelectionState = {
@@ -47,6 +51,8 @@ export type NewTaskModelSelectionState = {
   options: NewTaskModelOption[];
   selectedModelId: string;
   selectedModelLabel: string;
+  /** Why the selected model, still in the catalog, is not valid. */
+  vipLock: VipLock | null;
   intent: NewTaskModelSelectionIntent | null;
 };
 
@@ -110,14 +116,16 @@ export function newTaskModelSelectionState(
       option.modelRef.sourceId === target?.sourceId &&
       option.modelRef.modelId === target?.modelId,
   );
-  const valid = selectedOption != null;
-  const intent = selectedOption
-    ? {
-        targetModelRef: selectedOption.modelRef,
-        expectedSourceGeneration: selectedOption.sourceGeneration,
-        expectedCatalogGeneration: selectedOption.catalogGeneration,
-      }
-    : null;
+  const vipLock = selectedOption?.vipLock ?? null;
+  const valid = selectedOption != null && vipLock === null;
+  const intent =
+    selectedOption && valid
+      ? {
+          targetModelRef: selectedOption.modelRef,
+          expectedSourceGeneration: selectedOption.sourceGeneration,
+          expectedCatalogGeneration: selectedOption.catalogGeneration,
+        }
+      : null;
   return {
     editable: options.length !== 0,
     valid,
@@ -128,8 +136,16 @@ export function newTaskModelSelectionState(
       : selected
         ? modelDisplayLabel(models, selected)
         : "",
+    vipLock,
     intent,
   };
+}
+
+/** Why a model above the account's VIP level cannot be chosen, as the menus say it. */
+export function vipLockText(lock: VipLock, t: I18nValue["t"]): string {
+  return lock.minLevel === null
+    ? t("model_picker.vip_locked")
+    : t("model_picker.vip_from", { level: String(lock.minLevel) });
 }
 
 export function modelOptionId(model: ModelRef): string {
@@ -199,6 +215,7 @@ function resolveAuthority(models: ModelsView, sourceId: string) {
         displayName: model.displayName || model.id,
         metadata: model.metadata,
         reasoningEffort: model.reasoningEffort,
+        vipLock: model.vipLock,
         vendor: catalogModelVendor(model.id),
       })),
     };
@@ -227,6 +244,7 @@ function resolveAuthority(models: ModelsView, sourceId: string) {
         displayName: model.displayName || model.id,
         metadata: model.metadata,
         reasoningEffort: null,
+        vipLock: null,
         vendor: provider.builtinProviderId ?? ("custom" as const),
       })),
   };

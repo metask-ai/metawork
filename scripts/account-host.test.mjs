@@ -131,6 +131,7 @@ async function renderAccount(ctx) {
       "cancelOperation",
       "openRecharge",
       "openAccountPage",
+      "openMembership",
     ],
   })) {
     client[namespace] = {};
@@ -514,7 +515,7 @@ test("the recharge page reports only a failure to open, where it was asked for, 
     }),
   );
   await act(async () => app.sent[2].reply.reject(new Error("not opened")));
-  const card = result("account:recharge:run:run-2");
+  const card = result("account:page:run:run-2");
   assert.equal(card?.id, "account.recharge_open_failed");
   assert.deepEqual(card?.audience, { scope: "task", taskId: "task-1" });
   assert.equal(recharge(), undefined);
@@ -547,5 +548,47 @@ test("the account page opens through the Host and reports only a failure to open
   );
   assert.equal(accountPage(), undefined);
   // Opening a page changes nothing in the account: no view is awaited.
+  assert.equal(app.refreshes.length, 0);
+});
+
+test("the membership page opens through the Host and answers where it was asked for", async (ctx) => {
+  const app = await renderAccount(ctx);
+  await app.accept(snapshotWith());
+  const refused = {
+    accepted: false,
+    errorCode: "account_operation_failed",
+    attemptId: null,
+  };
+  // From the model menu, the result shows with the Composer.
+  await act(async () => app.view.result.current.account.openMembership());
+  assert.equal(app.sent[0].name, "account.openMembership");
+  assert.deepEqual(app.sent[0].values, []);
+  assert.equal(app.view.result.current.busy, true);
+  await act(async () => app.sent[0].reply.resolve(refused));
+  const menu = result("account:membership:model-menu");
+  assert.equal(menu?.id, "account.membership_open_failed");
+  assert.deepEqual(menu?.audience, { scope: "execution" });
+  assert.equal(app.view.result.current.busy, false);
+  await act(async () => app.view.result.current.account.openMembership());
+  await act(async () =>
+    app.sent[1].reply.resolve({
+      accepted: true,
+      errorCode: "none",
+      attemptId: null,
+    }),
+  );
+  assert.equal(result("account:membership:model-menu"), undefined);
+  // From a Run's card, the result is that card's.
+  await act(async () =>
+    app.view.result.current.account.openMembership({
+      taskId: "task-1",
+      runId: "run-2",
+    }),
+  );
+  await act(async () => app.sent[2].reply.resolve(refused));
+  const card = result("account:page:run:run-2");
+  assert.equal(card?.id, "account.membership_open_failed");
+  assert.deepEqual(card?.audience, { scope: "task", taskId: "task-1" });
+  assert.equal(result("account:membership:model-menu"), undefined);
   assert.equal(app.refreshes.length, 0);
 });

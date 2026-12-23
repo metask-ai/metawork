@@ -262,6 +262,8 @@ export type AccountView = {
       errorCode: AccountErrorCode;
       safeDiagnostic: string;
     };
+    /** The account's VIP level; null while the Host does not know it. */
+    vipLevel: number | null;
   };
   /**
    * Names the picture the Host holds for the signed-in account, asked of the
@@ -299,12 +301,19 @@ export type ReasoningEffortResult = {
   accepted: boolean;
   errorCode: "none" | "unavailable" | "read_failed" | "persistence_failed";
 };
+/**
+ * Why the account may not use a Metask model yet: its VIP level is too low.
+ * `minLevel` is the level that opens it, null when Metask names none.
+ */
+export type VipLock = { minLevel: number | null };
 export type CatalogModelView = {
   id: string;
   displayName: string;
   metadata: ModelMetadata;
   metadataProvenance: ModelMetadataProvenance;
   reasoningEffort: ReasoningEffortChoice | null;
+  /** Null when the account may use the model. */
+  vipLock: VipLock | null;
 };
 export type ModelsView = {
   availability: ModelsCatalogState;
@@ -1096,6 +1105,7 @@ export const runGuidances = [
   "account_settings",
   "model_settings",
   "recharge",
+  "membership",
   "review_context",
   "revise_instruction",
   "wait",
@@ -1110,6 +1120,8 @@ export const runGuidances = [
 export const runProviderReasons = [
   "metask_insufficient_balance",
   "metask_account_suspended",
+  "metask_vip_level_required",
+  "metask_concurrency_limited",
 ] as const;
 /** Why a Run ended and the one place that can fix it, if any. */
 export type RunFeedback = {

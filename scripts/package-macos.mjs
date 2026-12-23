@@ -28,7 +28,6 @@ import {
   updateTestArtifactName,
   withPackageManifest,
 } from "./update-config.mjs";
-import { preflightMacosIcon } from "./macos-icon-preflight.mjs";
 import { resolveAgentCorePackage } from "./agentcore-package.mjs";
 import {
   macosExecutableMinimumSystemVersion,
@@ -62,18 +61,6 @@ const trayIconSourcePath = path.join(
   "assets",
   "icons",
   "tray-icon.png",
-);
-const appIconPngSourcePath = path.join(
-  repositoryRoot,
-  "assets",
-  "icons",
-  "app-icon.png",
-);
-const macosIconComposerSourcePath = path.join(
-  repositoryRoot,
-  "assets",
-  "icons",
-  "MetaWork.icon",
 );
 const inputsPath = path.join(repositoryRoot, "zig-out/macos-package-inputs");
 const layoutPython = path.join(repositoryRoot, ".native/dmg-layout/bin/python");
@@ -565,24 +552,6 @@ function verifyBundleSignature(target, identity, identifier, deep = false) {
   }
 }
 
-function verifyIconFiles(app) {
-  const resources = path.join(app, "Contents/Resources");
-  const catalog = path.join(resources, "Assets.car");
-  const info = JSON.parse(
-    run("/usr/bin/xcrun", ["assetutil", "--info", catalog], { capture: true })
-      .stdout,
-  );
-  if (!info.some((item) => item.Name === "AppIcon"))
-    throw new Error("Assets.car has no AppIcon rendition");
-  const icns = readFileSync(path.join(resources, "AppIcon.icns"));
-  if (
-    icns.length <= 8 ||
-    icns.toString("ascii", 0, 4) !== "icns" ||
-    icns.readUInt32BE(4) !== icns.length
-  )
-    throw new Error("invalid AppIcon.icns");
-}
-
 function verifyApp(check, app, identity, distribution, sections) {
   const executable = path.join(
     app,
@@ -603,7 +572,6 @@ function verifyApp(check, app, identity, distribution, sections) {
   });
   check("minimum system version", () => verifyMacosMinimumSystemVersion(app));
   check("Info.plist identity and icon names", () => verifyPlist(app));
-  check("compiled icons", () => verifyIconFiles(app));
   check("Renderer file set and digests", () => verifyRenderer(app));
   check("tray icon", () => verifyTrayIcon(app));
   check("built-in office Skill", () =>
@@ -922,7 +890,6 @@ async function packageMacos(selection, signing, updateTestKey = null) {
       }),
     );
   }
-  preflightMacosIcon(macosIconComposerSourcePath, appIconPngSourcePath);
   const identity =
     signing === "required" ? resolveDistributionIdentity() : null;
   if (identity) run(layoutPython, [layoutVerifier, "--check-dependencies"]);

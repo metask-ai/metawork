@@ -753,14 +753,14 @@ type TaskContentProps = {
   /** The connectors' display names, by MCP namespace. */
   connectorNames?: ConnectorNames;
   /**
-   * Current Account recharge eligibility; never inherited from Run history.
-   * The page opens for the Run whose card asked; one that did not open says
-   * so on that card.
+   * The Metask pages a failed Run's card may open, by the current Account's
+   * eligibility, never one inherited from Run history. A page opens for the
+   * Run whose card asked; one that did not open says so on that card.
    */
-  recharge?: {
+  metaskPages?: {
     available: boolean;
     busy: boolean;
-    onOpen: (runId: string) => void;
+    onOpen: (page: MetaskPage, runId: string) => void;
     failedRunId: string | null;
   };
   loadFilePreview?: FilePreviewLoader;
@@ -847,7 +847,7 @@ export function TaskContent({
   onOpenSettings: onOpenSettingsProp,
   onOpenConnectors: onOpenConnectorsProp,
   connectorNames = noConnectorNames,
-  recharge,
+  metaskPages,
   onPreviewFile: onPreviewFileProp,
   loadRunTools,
   securityEpoch,
@@ -893,7 +893,7 @@ export function TaskContent({
           onReport({ ...request, sessions: [task.id], taskId: task.id })
       : undefined,
   );
-  const onRecharge = useEventCallback(recharge?.onOpen);
+  const onOpenMetaskPage = useEventCallback(metaskPages?.onOpen);
   const workspaceIdentity = useMemo(
     () =>
       workspace && {
@@ -2074,9 +2074,9 @@ export function TaskContent({
               snapshotReceivedAt={
                 runPlan.presentation.active ? snapshotReceivedAt : null
               }
-              rechargeAvailable={recharge?.available}
-              rechargeBusy={recharge?.busy}
-              rechargeFailed={recharge?.failedRunId === run.id}
+              metaskPageAvailable={metaskPages?.available}
+              metaskPageBusy={metaskPages?.busy}
+              metaskPageFailed={metaskPages?.failedRunId === run.id}
               onReport={report}
               localNodes={runPlan.local.length ? localNodes : undefined}
               synchronized={synchronized}
@@ -2115,7 +2115,7 @@ export function TaskContent({
               securityEpoch={securityEpoch}
               renderRunSupplement={renderRunSupplement}
               retryDisabled={retryDisabled}
-              onRecharge={onRecharge}
+              onOpenMetaskPage={onOpenMetaskPage}
               renderRunInput={renderRunInput}
               renderSubmission={renderSubmission}
               toolsCache={toolsCache}
@@ -2202,11 +2202,11 @@ type RunExchangeProps = Pick<
   retryDisabled: boolean;
   /** No operation, approval change or queued message holds the Task. */
   taskIdle: boolean;
-  rechargeAvailable?: boolean;
-  rechargeBusy?: boolean;
-  /** The recharge page this card asked for did not open. */
-  rechargeFailed?: boolean;
-  onRecharge?: (runId: string) => void;
+  metaskPageAvailable?: boolean;
+  metaskPageBusy?: boolean;
+  /** The Metask page this card asked for did not open. */
+  metaskPageFailed?: boolean;
+  onOpenMetaskPage?: (page: MetaskPage, runId: string) => void;
   renderRunInput: (run: ReturnType<typeof readingInputRun>) => ReactNode;
   renderSubmission: (record: ReadingSubmission) => ReactNode;
   localNodes?: ReadonlyMap<string, ReactNode>;
@@ -2235,6 +2235,21 @@ function earlierOutputs(task: TaskView, run: RunView): string {
     .map((output) => output.id)
     .join(" ");
 }
+
+/** The Metask pages a failed Run's guidance may name, and their words. */
+type MetaskPage = "recharge" | "membership";
+const metaskPageMessages = {
+  recharge: {
+    label: "settings.account_recharge",
+    hint: "settings.account_recharge_browser_hint",
+    failed: "account.recharge_open_failed",
+  },
+  membership: {
+    label: "account.view_membership",
+    hint: "account.membership_browser_hint",
+    failed: "account.membership_open_failed",
+  },
+} as const satisfies Record<MetaskPage, Record<string, MessageId>>;
 
 const RunExchange = memo(function RunExchange({
   synchronized,
@@ -2278,10 +2293,10 @@ const RunExchange = memo(function RunExchange({
   pendingUi,
   reviewingPermission,
   retryDisabled,
-  rechargeAvailable,
-  rechargeBusy,
-  rechargeFailed,
-  onRecharge,
+  metaskPageAvailable,
+  metaskPageBusy,
+  metaskPageFailed,
+  onOpenMetaskPage,
   onReport,
   snapshotReceivedAt,
   renderRunInput,
@@ -2316,11 +2331,17 @@ const RunExchange = memo(function RunExchange({
   const guidance = terminal?.feedback.guidance;
   const compact = isCurrent && guidance === "compact_conversation" && onCompact;
   const unsent = terminal?.feedback.retryUnsent && run.submission;
-  const rechargeAction =
-    guidance === "recharge" && rechargeAvailable && onRecharge;
+  const metaskPage =
+    guidance === "recharge" || guidance === "membership" ? guidance : null;
+  const metaskPageAction =
+    metaskPage && metaskPageAvailable && onOpenMetaskPage
+      ? {
+          ...metaskPageMessages[metaskPage],
+          open: () => onOpenMetaskPage(metaskPage, run.id),
+        }
+      : null;
   const settingsTarget =
-    guidance === "account_settings" ||
-    (guidance === "recharge" && !rechargeAction)
+    guidance === "account_settings" || (metaskPage && !metaskPageAction)
       ? "account"
       : guidance === "model_settings"
         ? "models"
@@ -2328,7 +2349,7 @@ const RunExchange = memo(function RunExchange({
   const connectorAction =
     guidance === "review_connector" && onOpenConnectors !== undefined;
   const primarySettingsAction =
-    Boolean(rechargeAction) ||
+    metaskPageAction !== null ||
     (settingsTarget !== null && onOpenSettings !== undefined) ||
     connectorAction;
   // The Host decided, on the whole Task, whether this ended turn may be
@@ -2382,7 +2403,8 @@ const RunExchange = memo(function RunExchange({
     guidance !== "none" &&
     guidance !== "account_settings" &&
     guidance !== "model_settings" &&
-    guidance !== "recharge"
+    guidance !== "recharge" &&
+    guidance !== "membership"
       ? guidance === "review_connector" && terminal?.environmentFault
         ? t("run.guidance.review_connector", {
             name: faultConnectorName(terminal.environmentFault, connectorNames),
@@ -2656,18 +2678,18 @@ const RunExchange = memo(function RunExchange({
                       {t("input.discard_retry")}
                     </button>
                   )}
-                  {rechargeAction ? (
+                  {metaskPageAction ? (
                     <button
                       className="ai-activity-retry ai-activity-external focus-ring"
                       data-primary="true"
                       disabled={
-                        responseDisabled || !synchronized || rechargeBusy
+                        responseDisabled || !synchronized || metaskPageBusy
                       }
-                      title={t("settings.account_recharge_browser_hint")}
-                      onClick={() => onRecharge(run.id)}
+                      title={t(metaskPageAction.hint)}
+                      onClick={metaskPageAction.open}
                     >
                       <Icon name="external-link" />
-                      {t("settings.account_recharge")}
+                      {t(metaskPageAction.label)}
                     </button>
                   ) : connectorAction ? (
                     <button
@@ -2712,9 +2734,9 @@ const RunExchange = memo(function RunExchange({
                       {t("run.restart_execution")}
                     </button>
                   )}
-                  {rechargeAction && rechargeFailed && (
+                  {metaskPageAction && metaskPageFailed && (
                     <span className="run-terminal-action-result">
-                      {t("account.recharge_open_failed")}
+                      {t(metaskPageAction.failed)}
                     </span>
                   )}
                 </div>
