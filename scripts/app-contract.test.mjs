@@ -411,6 +411,7 @@ const emptyAccountSummary = {
     errorCode: "none",
     safeDiagnostic: "",
   },
+  vipLevel: null,
 };
 
 test("Automatic Workspace root projection and mutation results are strict", () => {
@@ -1727,6 +1728,34 @@ test("Account publishes no concurrency allowance, wallet or usage totals", () =>
     mutate(invalid);
     assert.throws(() => decodeAppSnapshot(invalid), /expected keys/);
   }
+});
+
+test("the VIP level is a whole number the Host learned, or not known, and only a signed-in account's", () => {
+  for (const vipLevel of [null, 0, 1, 5, 99]) {
+    const candidate = clone(fixture);
+    candidate.account.summary.vipLevel = vipLevel;
+    assert.deepEqual(decodeAppSnapshot(candidate), candidate);
+  }
+  for (const vipLevel of [undefined, -1, 1.5, 100, "1", true, {}]) {
+    const candidate = clone(fixture);
+    if (vipLevel === undefined) delete candidate.account.summary.vipLevel;
+    else candidate.account.summary.vipLevel = vipLevel;
+    assert.throws(() => decodeAppSnapshot(candidate), /summary/);
+  }
+  const checking = clone(fixture);
+  Object.assign(checking.account, {
+    state: "checking",
+    accountId: "",
+    displayName: "",
+    emailHint: "",
+    phoneHint: "",
+  });
+  assert.doesNotThrow(() => decodeAppSnapshot(checking));
+  checking.account.summary.vipLevel = 0;
+  assert.throws(
+    () => decodeAppSnapshot(checking),
+    /a non-authenticated Account must hide its summary/,
+  );
 });
 
 test("Models recovery-required health crosses the strict snapshot decoder", () => {
@@ -4418,6 +4447,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
       errorCode: "none",
       safeDiagnostic: "",
     },
+    vipLevel: 1,
   };
   assert.deepEqual(decodeAppSnapshot(readySummary), readySummary);
   for (const mutate of [

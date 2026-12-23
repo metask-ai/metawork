@@ -40,6 +40,9 @@ pub const Limits = struct {
     /// Metask's avatar versions are 32 hexadecimal digits; the bound leaves
     /// room for a longer one without keeping an address of any length.
     pub const avatar_version_bytes: usize = 128;
+    /// The highest VIP level taken for one: two digits, far above any level
+    /// Metask has.
+    pub const vip_level: u8 = 99;
 };
 
 pub const recharge_page_url = "https://www.metask-ai.com/app/billing";
@@ -140,6 +143,9 @@ pub const AccountSummaryView = struct {
     operation: SummaryOperation = .idle,
     usage_eligibility: UsageEligibility = .unknown,
     history: UsageHistoryView = .{},
+    /// The account's VIP level; null while it is not known, which is never
+    /// level 0.
+    vip_level: ?u8 = null,
 };
 
 /// One bounded Account-owned authorization transfer. Application may move it
@@ -236,7 +242,7 @@ pub const Unauthorized = enum {
     }
 };
 
-pub const CredentialConsumer = enum { run, catalog, model_load, model_ratios, media, summary, avatar };
+pub const CredentialConsumer = enum { run, catalog, model_load, model_ratios, media, summary, vip_level, avatar };
 
 /// Any thread: a Metask request made with the Account token of
 /// `generation` was answered 401. Account acts on it later, on its own
@@ -455,6 +461,7 @@ fn validateSummary(summary: AccountSummaryView) ValidationError!void {
         (summary.history.availability != .unavailable or
             summary.history.error_code != .none))
         return error.InconsistentState;
+    if (summary.vip_level) |level| if (level > Limits.vip_level) return error.InconsistentState;
 }
 
 fn validateHistory(history: UsageHistoryView) ValidationError!void {
@@ -539,7 +546,8 @@ fn isEmptySummary(summary: AccountSummaryView) bool {
         summary.history.days.len == 0 and
         summary.history.synced_at_unix_ms.len == 0 and
         summary.history.error_code == .none and
-        summary.history.safe_diagnostic.len == 0;
+        summary.history.safe_diagnostic.len == 0 and
+        summary.vip_level == null;
 }
 
 fn validateUnsignedDecimal(value: []const u8) ValidationError!void {
@@ -645,6 +653,16 @@ test "Account view validates identity and nested summary independently" {
     try std.testing.expectError(error.InconsistentState, validateView(.{
         .state = .signed_out,
         .summary = .{ .operation = .refreshing },
+    }));
+    // Only a signed-in account has a VIP level, and only a level Metask could give.
+    for ([_]u8{ 0, 1, 5, Limits.vip_level }) |level| {
+        try validateView(.{ .state = .authenticated, .account_id = "account-1", .summary = .{ .vip_level = level } });
+        try std.testing.expectError(error.InconsistentState, validateView(.{ .state = .signed_out, .summary = .{ .vip_level = level } }));
+    }
+    try std.testing.expectError(error.InconsistentState, validateView(.{
+        .state = .authenticated,
+        .account_id = "account-1",
+        .summary = .{ .vip_level = Limits.vip_level + 1 },
     }));
     try std.testing.expectError(error.InconsistentState, validateView(.{
         .state = .authenticated,

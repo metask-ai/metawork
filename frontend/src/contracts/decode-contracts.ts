@@ -1488,6 +1488,12 @@ function decodeAccountAttempt(value: unknown, path: string) {
     safeDiagnostic,
   };
 }
+/** A VIP level as the Host takes one: two digits at most. */
+function vipLevelValue(value: unknown, path: string, min: 0 | 1) {
+  const level = numberValue(value, path);
+  if (level < min || level > 99) fail(path, "expected VIP level");
+  return level;
+}
 function decodeAccount(value: unknown, path: string): AccountView {
   const item = object(value, path, [
     "state",
@@ -1539,6 +1545,7 @@ function decodeAccount(value: unknown, path: string): AccountView {
     "operation",
     "usageEligibility",
     "history",
+    "vipLevel",
   ]);
   const operation = enumValue(
     summaryItem.operation,
@@ -1689,12 +1696,17 @@ function decodeAccount(value: unknown, path: string): AccountView {
     (history.availability !== "unavailable" || history.errorCode !== "none")
   )
     fail(historyPath, "disabled usage must remain unavailable");
+  const vipLevel =
+    summaryItem.vipLevel === null
+      ? null
+      : vipLevelValue(summaryItem.vipLevel, `${summaryPath}.vipLevel`, 0);
   if (
     state !== "authenticated" &&
     (operation !== "idle" ||
       usageEligibility !== "unknown" ||
       history.availability !== "unavailable" ||
-      history.errorCode !== "none")
+      history.errorCode !== "none" ||
+      vipLevel !== null)
   )
     fail(summaryPath, "a non-authenticated Account must hide its summary");
   const avatarRevision =
@@ -1714,7 +1726,7 @@ function decodeAccount(value: unknown, path: string): AccountView {
     phoneHint,
     errorCode,
     safeDiagnostic,
-    summary: { operation, usageEligibility, history },
+    summary: { operation, usageEligibility, history, vipLevel },
     avatarRevision,
   };
 }

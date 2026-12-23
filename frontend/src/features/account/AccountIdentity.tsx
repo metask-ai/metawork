@@ -14,6 +14,7 @@ import {
   accountUnconfirmed,
 } from "../../stores/account-identity.ts";
 import { AboutMetaWorkDialog } from "./AboutMetaWorkDialog.tsx";
+import { AccountName } from "./AccountName.tsx";
 import { CheckForUpdatesDialog } from "./CheckForUpdatesDialog.tsx";
 import {
   presentUpdate,
@@ -125,9 +126,16 @@ export function AccountIdentity({
                           <AccountAvatarIcon />
                         </span>
                       )}
-                      <strong title={identityName}>
-                        {identityStatus ?? identityName}
-                      </strong>
+                      {authenticated ? (
+                        <AccountName
+                          name={identityName}
+                          vipLevel={account.summary.vipLevel}
+                        />
+                      ) : (
+                        <strong title={identityName}>
+                          {identityStatus ?? identityName}
+                        </strong>
+                      )}
                     </div>
                     <Menu.Separator />
                   </>

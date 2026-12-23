@@ -635,6 +635,20 @@ summary::-webkit-details-marker {
   overflow-wrap: anywhere;
 }
 
+.account-name {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.account-name strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .about-dialog {
   width: min(400px, calc(100vw - 32px));
   gap: 0;
@@ -13924,6 +13938,7 @@ button.run-output-file,
   flex: 0 0 14px;
   font-size: 14px;
 }
+.account-vip-level,
 .model-picker-tag {
   display: inline-block;
   padding: 0 5px;
@@ -13934,6 +13949,9 @@ button.run-output-file,
   font-size: var(--text-micro);
   line-height: 1.6;
   overflow-wrap: anywhere;
+}
+.account-vip-level {
+  flex: none;
 }
 .model-picker-row-copy .model-picker-tag {
   max-width: 40%;

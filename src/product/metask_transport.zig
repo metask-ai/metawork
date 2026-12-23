@@ -12,6 +12,8 @@ pub const RequestKind = enum {
     /// The signed-in account's picture, by the version Userinfo named.
     avatar,
     usage_stats,
+    /// The signed-in account's VIP level.
+    vip_level,
     models,
     /// How busy each model is now.
     model_load,

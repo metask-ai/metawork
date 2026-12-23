@@ -72,6 +72,7 @@ const emptyAccountSummary = {
     errorCode: "none",
     safeDiagnostic: "",
   },
+  vipLevel: null,
 };
 
 const signedOut = {
@@ -531,12 +532,14 @@ test("Account settings render gateway usage history without legacy summaries", (
           errorCode: "none",
           safeDiagnostic: "",
         },
+        vipLevel: null,
       },
     },
     readyModels,
     { initialSection: "account" },
   );
   assert.match(markup, /Account usage/);
+  assert.doesNotMatch(markup, /VIP/);
   assert.doesNotMatch(markup, /Metask connected/);
   assert.match(markup, /whole Metask account, not only activity in MetaWork/);
   assert.match(markup, /m\*\*\*@example\.com/);
@@ -555,6 +558,27 @@ test("Account settings render gateway usage history without legacy summaries", (
   assert.doesNotMatch(markup, />Today</);
   assert.match(markup, />Refresh account usage</);
   assert.doesNotMatch(markup, /RPM|TPM|response time|API keys|standard cost/i);
+});
+
+test("Account settings show the VIP level beside the name and nothing more of it", () => {
+  for (const vipLevel of [0, 1, 5]) {
+    const markup = renderSettings(
+      {
+        ...readyAccount,
+        summary: { ...readyAccount.summary, vipLevel },
+      },
+      readyModels,
+      { initialSection: "account" },
+    );
+    assert.match(
+      markup,
+      new RegExp(
+        `</strong><span class="account-vip-level">VIP${vipLevel}</span>`,
+      ),
+    );
+    assert.equal(markup.match(/VIP/g).length, 1);
+    assert.doesNotMatch(markup, /membership/i);
+  }
 });
 
 test("Account summary failure stays local and legacy disabled projection hides usage", () => {

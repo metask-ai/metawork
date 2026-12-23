@@ -262,6 +262,8 @@ export type AccountView = {
       errorCode: AccountErrorCode;
       safeDiagnostic: string;
     };
+    /** The account's VIP level; null while the Host does not know it. */
+    vipLevel: number | null;
   };
   /**
    * Names the picture the Host holds for the signed-in account, asked of the

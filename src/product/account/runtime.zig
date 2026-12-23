@@ -107,21 +107,35 @@ fn reached(moment: Moment, platform: ports_impl.Platform) bool {
     return moment.reached(platform.wall_clock.nowUnixSeconds(), platform.boot_clock.nowSeconds());
 }
 
+/// One request for a part of the summary: the usage history or the VIP
+/// level. Each has its own job, so neither waits for the other or fails with
+/// it.
 const SummaryJob = struct {
+    const Part = union(enum) {
+        history: struct {
+            attempt_id: u64,
+            synced_at_unix_ms: summary_impl.Decimal,
+            range: ?summary_impl.HistoryRange,
+        },
+        vip_level,
+    };
+    const Answer = union(enum) {
+        history: summary_impl.Completion,
+        vip_level: summary_impl.VipLevelOutcome,
+    };
+
     allocator: std.mem.Allocator,
     io: std.Io,
     transport: metask_client.Transport,
     wake: WakeSink,
-    attempt_id: u64,
-    synced_at_unix_ms: summary_impl.Decimal,
-    history_range: ?summary_impl.HistoryRange,
+    part: Part,
     lease: contract.OwnedAuthorizationLease,
     lease_active: bool = true,
     http: metask_client.Observation = .{},
     /// The credential generation it asked with.
     generation: u64,
     cancellation: metask_client.Cancellation,
-    completion: ?summary_impl.Completion = null,
+    answer: ?Answer = null,
     finished: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
     next: ?*SummaryJob = null,
@@ -131,9 +145,7 @@ const SummaryJob = struct {
         io: std.Io,
         transport: metask_client.Transport,
         wake: WakeSink,
-        attempt_id: u64,
-        synced_at_unix_ms: summary_impl.Decimal,
-        history_range: ?summary_impl.HistoryRange,
+        part: Part,
         lease: *contract.OwnedAuthorizationLease,
     ) std.mem.Allocator.Error!*SummaryJob {
         const self = try allocator.create(SummaryJob);
@@ -142,9 +154,7 @@ const SummaryJob = struct {
             .io = io,
             .transport = transport,
             .wake = wake,
-            .attempt_id = attempt_id,
-            .synced_at_unix_ms = synced_at_unix_ms,
-            .history_range = history_range,
+            .part = part,
             .generation = lease.authorization_generation,
             .lease = lease.take(),
             .cancellation = metask_client.Cancellation.init(io),
@@ -163,16 +173,6 @@ const SummaryJob = struct {
             self.finished.store(true, .release);
             self.wake.notify();
         }
-        var completion: summary_impl.Completion = .{
-            .attempt_id = self.attempt_id,
-            .principal_ref_len = self.lease.principal_ref.len,
-            .synced_at_unix_ms = self.synced_at_unix_ms,
-            .history = .not_requested,
-        };
-        @memcpy(
-            completion.principal_ref[0..self.lease.principal_ref.len],
-            self.lease.principal_ref,
-        );
         const deadline = std.Io.Clock.Timestamp.fromNow(self.io, .{
             .raw = .fromSeconds(30),
             .clock = .boot,
@@ -182,20 +182,42 @@ const SummaryJob = struct {
             .deadline = deadline,
             .observation = &self.http,
         };
-        completion.history = if (self.history_range) |range|
+        const history = switch (self.part) {
+            .history => |history| history,
+            .vip_level => {
+                self.answer = .{ .vip_level = if (metask_client.fetchVipLevel(
+                    self.transport,
+                    self.lease.access_token,
+                    self.lease.principal_ref,
+                    control,
+                )) |level| .{ .succeeded = level } else |err| .{ .failed = metask_client.errorCode(err) } };
+                return;
+            },
+        };
+        var completion: summary_impl.Completion = .{
+            .attempt_id = history.attempt_id,
+            .principal_ref_len = self.lease.principal_ref.len,
+            .synced_at_unix_ms = history.synced_at_unix_ms,
+            .history = .not_requested,
+        };
+        @memcpy(
+            completion.principal_ref[0..self.lease.principal_ref.len],
+            self.lease.principal_ref,
+        );
+        completion.history = if (history.range) |range|
             if (metask_client.fetchUsageHistory(
                 self.transport,
                 self.lease.access_token,
                 self.lease.principal_ref,
                 range,
                 control,
-            )) |history|
-                .{ .succeeded = history }
+            )) |data|
+                .{ .succeeded = data }
             else |err|
                 .{ .failed = metask_client.errorCode(err) }
         else
             .{ .failed = .account_operation_failed };
-        self.completion = completion;
+        self.answer = .{ .history = completion };
     }
 
     fn cancel(self: *SummaryJob) void {
@@ -903,6 +925,8 @@ pub const Runtime = struct {
     credentials: credentials_impl.Credentials = .{},
     summary: summary_impl.State = .{},
     summary_job: ?*SummaryJob = null,
+    /// The VIP level's own request, begun with the history's.
+    vip_level_job: ?*SummaryJob = null,
     /// Summary jobs told to cancel and not waited for; each is joined once it
     /// has finished.
     retired_summaries: ?*SummaryJob = null,
@@ -1069,8 +1093,8 @@ pub const Runtime = struct {
         self.recordBackgroundFailure(.refresh_summary, code, http);
     }
 
-    /// Background work no one asked for that failed: the summary's refresh
-    /// and the picture's download. Nothing on screen says why.
+    /// Background work no one asked for that failed: the summary's refresh,
+    /// the VIP level and the picture's download. Nothing on screen says why.
     fn recordBackgroundFailure(self: *const Runtime, operation: Operation, code: contract.ErrorCode, http: metask_client.Observation) void {
         switch (attemptOutcome(code)) {
             .succeeded, .cancelled => return,
@@ -1088,7 +1112,7 @@ pub const Runtime = struct {
     }
 
     /// What Account names in a failure record that has no attempt of its own.
-    const Operation = enum { open_recharge, open_account_page, refresh_summary, load_avatar };
+    const Operation = enum { open_recharge, open_account_page, refresh_summary, load_vip_level, load_avatar };
 
     fn attemptOutcome(error_code: contract.ErrorCode) contract.AccountAttempt.Outcome {
         return switch (error_code) {
@@ -1530,10 +1554,12 @@ pub const Runtime = struct {
     pub fn drainSummary(self: *Runtime) bool {
         self.assertMainThread();
         self.reapRetiredSummaries();
-        const job = self.summary_job orelse return false;
-        if (!job.finished.load(.acquire)) return false;
+        const level_ended = self.drainVipLevel();
+        const job = self.summary_job orelse return level_ended;
+        if (!job.finished.load(.acquire)) return level_ended;
         job.join();
-        if (job.completion) |*completion| {
+        if (job.answer) |*answer| {
+            const completion = &answer.history;
             // Its 401 is Account's to judge, not the summary's alone.
             if (completion.history == .failed and completion.history.failed == .metask_unauthorized) {
                 self.recordCredentialRejection(.other, .summary);
@@ -1555,9 +1581,30 @@ pub const Runtime = struct {
             // 401 was recorded as the credential's rejection.
             if (!traced and completion.history == .failed) self.recordBackgroundRefreshFailure(completion.history.failed, job.http);
             _ = self.summary.complete(completion);
-        } else _ = self.summary.fail(job.attempt_id, .account_operation_failed);
+        } else _ = self.summary.fail(job.part.history.attempt_id, .account_operation_failed);
         self.summary_job = null;
         job.deinit();
+        return true;
+    }
+
+    /// A level that could not be learned leaves what was known of this
+    /// account, and only the log says so.
+    fn drainVipLevel(self: *Runtime) bool {
+        const job = self.vip_level_job orelse return false;
+        if (!job.finished.load(.acquire)) return false;
+        job.join();
+        self.vip_level_job = null;
+        defer job.deinit();
+        switch (job.answer.?.vip_level) {
+            .succeeded => |level| self.summary.learnVipLevel(level),
+            .failed => |code| {
+                if (code == .metask_unauthorized) {
+                    self.recordCredentialRejection(.other, .vip_level);
+                    self.reportUnauthorized(job.generation, .other);
+                }
+                self.recordBackgroundFailure(.load_vip_level, code, job.http);
+            },
+        }
         return true;
     }
 
@@ -1767,16 +1814,17 @@ pub const Runtime = struct {
         const synced_at = summary_impl.Decimal.fromInteger(now_ms, false) catch
             return .{ .result = .rejected(.account_operation_failed), .changed = false };
         const history_range = summary_impl.HistoryRange.fromUnixSeconds(now_seconds) catch null;
-        // The job takes the lease.
+        // Nothing asked for another account outlives it.
+        if (!self.summary.belongsTo(lease.principal_ref)) _ = self.clearSummary();
         const preparation = self.summary.begin(lease.principal_ref) catch return .{ .result = .rejected(.operation_in_progress), .changed = false };
+        self.startVipLevelJob();
+        // The job takes the lease.
         const job = SummaryJob.create(
             self.allocator,
             self.io,
             self.effects.transport,
             self.effects.workerWake(),
-            preparation.attempt_id,
-            synced_at,
-            history_range,
+            .{ .history = .{ .attempt_id = preparation.attempt_id, .synced_at_unix_ms = synced_at, .range = history_range } },
             lease,
         ) catch {
             _ = self.summary.fail(preparation.attempt_id, .local_resource_exhausted);
@@ -1794,9 +1842,24 @@ pub const Runtime = struct {
         };
     }
 
-    /// Tells the job to cancel without waiting for it: a request may wait on
-    /// DNS that no cancel reaches. It is joined once it has finished.
+    /// Asks for the account's VIP level, unless that is underway already.
+    /// One that cannot start is a level not known now.
+    fn startVipLevelJob(self: *Runtime) void {
+        if (self.vip_level_job != null) return;
+        var lease = (self.credential() catch return) orelse return;
+        defer lease.deinit();
+        const job = SummaryJob.create(self.allocator, self.io, self.effects.transport, self.effects.workerWake(), .vip_level, &lease) catch return;
+        job.start() catch return job.deinit();
+        self.vip_level_job = job;
+    }
+
+    /// Tells the jobs to cancel without waiting for them: a request may wait
+    /// on DNS that no cancel reaches. Each is joined once it has finished.
     fn cancelSummaryJob(self: *Runtime) void {
+        if (self.vip_level_job) |job| {
+            self.vip_level_job = null;
+            self.retireSummaryJob(job);
+        }
         const job = self.summary_job orelse return;
         self.summary_job = null;
         // A refresh the person asked for that is taken away ends cancelled,
@@ -1806,6 +1869,10 @@ pub const Runtime = struct {
             attempt.outcome = attemptOutcome(.user_cancelled);
             attempt.trace.finish(self, .user_cancelled, .keep, .{});
         };
+        self.retireSummaryJob(job);
+    }
+
+    fn retireSummaryJob(self: *Runtime, job: *SummaryJob) void {
         job.cancel();
         job.next = self.retired_summaries;
         self.retired_summaries = job;
@@ -2877,6 +2944,7 @@ pub const TestSupport = if (builtin.is_test) struct {
         const job = runtime.summary_job orelse
             @panic("test Account has no summary job");
         job.join();
+        if (runtime.vip_level_job) |level| level.join();
     }
 
     pub fn prepareBeginLoginWithoutEffect(runtime: *Runtime) Prepared {
@@ -6009,4 +6077,191 @@ test "the window coming to the front asks who the login is once a minute, at onc
     platform.now_unix_seconds = 400;
     runtime.refreshProfileOnActivation();
     try std.testing.expect(!runtime.profile_refresh);
+}
+
+/// Metask as the summary sees it, each request on its own worker: the usage
+/// history always fails, and the VIP level answers as `level` says.
+const SummaryPartsTransport = struct {
+    level: enum { body, unavailable, refused, unauthorized, network } = .body,
+    level_body: []const u8 = "{\"level\":1}",
+    histories: std.atomic.Value(usize) = .init(0),
+    levels: std.atomic.Value(usize) = .init(0),
+    /// Keeps the next request of one part underway.
+    held: ?metask_client.RequestKind = null,
+    release: std.Io.Event = .unset,
+
+    fn runtimeFor(self: *@This()) Runtime {
+        return Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId(), .{ .context = self, .perform_fn = perform, .retire_fn = metask_client.retireNothing }, TestSupport.loopbackEndpoint(), .{ .context = self, .notify_fn = runtimeTestWake });
+    }
+
+    fn perform(context: *anyopaque, request: metask_client.Request, output: []u8) metask_client.TransportError!metask_client.Response {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        if (self.held == request.kind) self.release.wait(std.testing.io) catch return error.NetworkFailed;
+        const status: u16, const body: []const u8 = switch (request.kind) {
+            .usage_stats => blk: {
+                _ = self.histories.fetchAdd(1, .acq_rel);
+                break :blk .{ 503, "{}" };
+            },
+            .vip_level => blk: {
+                _ = self.levels.fetchAdd(1, .acq_rel);
+                if (!std.mem.eql(u8, request.bearer orelse "", "access-token") or request.principal == null) return error.ProtocolFailed;
+                break :blk switch (self.level) {
+                    .body => .{ 200, self.level_body },
+                    .unavailable => .{ 502, "" },
+                    .refused => .{ 403, "{}" },
+                    .unauthorized => .{ 401, "{}" },
+                    .network => return error.NetworkFailed,
+                };
+            },
+            .revoke => .{ 200, "" },
+            else => return error.ProtocolFailed,
+        };
+        @memcpy(output[0..body.len], body);
+        return .{ .status = status, .body = output[0..body.len] };
+    }
+};
+
+fn signInForSummary(runtime: *Runtime, account_id: []const u8) !void {
+    var authenticated = try TestSupport.prepareAuthenticated(runtime, account_id, "Metask", "access-token", "refresh-token", 1_789_441_000);
+    defer authenticated.deinit();
+    runtime.commit(&authenticated);
+    _ = runtime.reconcileSummary();
+}
+
+fn finishSummary(runtime: *Runtime) void {
+    TestSupport.joinSummary(runtime);
+    _ = runtime.drainSummary();
+}
+
+fn refreshSummaryAgain(runtime: *Runtime) !void {
+    try std.testing.expect(runtime.refreshSummary().result.accepted);
+    finishSummary(runtime);
+}
+
+test "the VIP level is asked for with the usage history, and one that cannot be learned keeps the last" {
+    var transport: SummaryPartsTransport = .{};
+    var runtime = transport.runtimeFor();
+    var platform: TestSupport.Platform = .{ .now_unix_seconds = 1_789_440_000 };
+    TestSupport.attachPlatform(&runtime, &platform);
+    defer {
+        TestSupport.detachPlatform(&runtime);
+        runtime.deinit();
+    }
+    var records: log.testing.Records = .{ .only = .@"account.operation_failed" };
+    runtime.log_sink = records.sink();
+    defer runtime.log_sink = null;
+    // An answer without a usable level is a level not known, not level 0.
+    transport.level_body = "{\"level\":-1}";
+    try signInForSummary(&runtime, "account-1");
+    try std.testing.expectEqual(@as(?u8, null), runtime.view().summary.vip_level);
+    finishSummary(&runtime);
+    try std.testing.expectEqual(@as(?u8, null), runtime.view().summary.vip_level);
+    // The history failing says nothing of the level.
+    for ([_]u8{ 0, 1, 5 }) |level| {
+        var body: [32]u8 = undefined;
+        transport.level_body = try std.fmt.bufPrint(&body, "{{\"level\":{d}}}", .{level});
+        try refreshSummaryAgain(&runtime);
+        try std.testing.expectEqual(@as(?u8, level), runtime.view().summary.vip_level);
+        try std.testing.expectEqual(contract.SummaryAvailability.unavailable, runtime.view().summary.history.availability);
+    }
+    // Nor does any way of not learning it take away what was known.
+    records.count = 0;
+    for ([_]@FieldType(SummaryPartsTransport, "level"){ .unavailable, .refused, .network }) |level| {
+        transport.level = level;
+        try refreshSummaryAgain(&runtime);
+        try std.testing.expectEqual(@as(?u8, 5), runtime.view().summary.vip_level);
+    }
+    transport.level = .body;
+    transport.level_body = "{\"level\":\"6\"}";
+    try refreshSummaryAgain(&runtime);
+    try std.testing.expectEqual(@as(?u8, 5), runtime.view().summary.vip_level);
+    // Both parts of all four refreshes are on record, each under its own name.
+    try std.testing.expectEqual(@as(usize, 8), records.count);
+    try records.expect(0, .@"account.operation_failed", .warn, .{ .operation = "load_vip_level", .reason = "metask_service_unavailable", .origin = "external_service" });
+    // Each refresh asked each once.
+    try std.testing.expectEqual(transport.histories.load(.acquire), transport.levels.load(.acquire));
+}
+
+test "the usage history and the VIP level never wait for each other" {
+    for ([_]metask_client.RequestKind{ .usage_stats, .vip_level }) |held| {
+        var transport: SummaryPartsTransport = .{ .held = held };
+        var runtime = transport.runtimeFor();
+        var platform: TestSupport.Platform = .{ .now_unix_seconds = 1_789_440_000 };
+        TestSupport.attachPlatform(&runtime, &platform);
+        defer {
+            TestSupport.detachPlatform(&runtime);
+            runtime.deinit();
+        }
+        defer transport.release.set(std.testing.io);
+        try signInForSummary(&runtime, "account-1");
+        const answered = if (held == .usage_stats) runtime.vip_level_job.? else runtime.summary_job.?;
+        answered.join();
+        try std.testing.expect(runtime.drainSummary());
+        const summary = runtime.view().summary;
+        try std.testing.expectEqual(@as(?u8, if (held == .usage_stats) 1 else null), summary.vip_level);
+        try std.testing.expectEqual(if (held == .usage_stats) contract.SummaryOperation.refreshing else contract.SummaryOperation.idle, summary.operation);
+        if (held == .vip_level) {
+            // A refresh meanwhile asks for the history alone: the level is
+            // underway already.
+            try std.testing.expect(runtime.refreshSummary().result.accepted);
+            runtime.summary_job.?.join();
+            try std.testing.expect(runtime.drainSummary());
+            try std.testing.expectEqual(@as(usize, 2), transport.histories.load(.acquire));
+        }
+        // Signing out takes both away at once, without waiting for the one
+        // still underway, and its late answer shows nothing.
+        try logOut(&runtime);
+        _ = runtime.reconcileSummary();
+        try std.testing.expect(runtime.summary_job == null and runtime.vip_level_job == null);
+        try std.testing.expect(runtime.retired_summaries != null);
+        try std.testing.expectEqual(@as(?u8, null), runtime.view().summary.vip_level);
+        transport.release.set(std.testing.io);
+        runtime.retired_summaries.?.join();
+        try std.testing.expect(!runtime.drainSummary());
+        try std.testing.expect(runtime.retired_summaries == null);
+        try std.testing.expectEqual(@as(?u8, null), runtime.summary.view().vip_level);
+    }
+}
+
+test "another account never shows the last one's VIP level" {
+    var transport: SummaryPartsTransport = .{ .level = .unavailable };
+    var runtime = transport.runtimeFor();
+    var platform: TestSupport.Platform = .{ .now_unix_seconds = 1_789_440_000 };
+    TestSupport.attachPlatform(&runtime, &platform);
+    defer {
+        TestSupport.detachPlatform(&runtime);
+        runtime.deinit();
+    }
+    // What the account signed in before this one was shown.
+    const before = try runtime.summary.begin("account-0");
+    runtime.summary.learnVipLevel(4);
+    try std.testing.expect(runtime.summary.fail(before.attempt_id, .metask_service_unavailable));
+    try signInForSummary(&runtime, "account-1");
+    try std.testing.expectEqualStrings("account-1", runtime.view().account_id);
+    try std.testing.expectEqual(@as(?u8, null), runtime.view().summary.vip_level);
+    finishSummary(&runtime);
+    try std.testing.expectEqual(@as(?u8, null), runtime.view().summary.vip_level);
+}
+
+test "a 401 on the VIP level is Account's to judge like any other" {
+    var transport: SummaryPartsTransport = .{ .level = .unauthorized };
+    var runtime = transport.runtimeFor();
+    var platform: TestSupport.Platform = .{ .now_unix_seconds = 1_789_440_000 };
+    TestSupport.attachPlatform(&runtime, &platform);
+    defer {
+        TestSupport.detachPlatform(&runtime);
+        runtime.deinit();
+    }
+    var records: log.testing.Records = .{ .only = .@"account.credential_rejected" };
+    runtime.log_sink = records.sink();
+    defer runtime.log_sink = null;
+    try signInForSummary(&runtime, "account-1");
+    finishSummary(&runtime);
+    const reported = runtime.unauthorized.?;
+    try std.testing.expectEqual(runtime.credentials.current.?.generation, reported.generation);
+    try std.testing.expectEqual(contract.Unauthorized.other, reported.kind);
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"account.credential_rejected", .warn, .{ .kind = "other", .consumer = "vip_level", .origin = "external_service" });
+    try std.testing.expectEqual(contract.AccountState.authenticated, runtime.view().state);
+    try std.testing.expectEqual(@as(?u8, null), runtime.view().summary.vip_level);
 }

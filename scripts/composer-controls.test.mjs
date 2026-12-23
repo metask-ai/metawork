@@ -486,6 +486,7 @@ const readySettingsAccount = {
       errorCode: "none",
       safeDiagnostic: "",
     },
+    vipLevel: null,
   },
   avatarRevision: null,
 };

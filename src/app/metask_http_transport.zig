@@ -61,6 +61,7 @@ pub const Adapter = struct {
                     .userinfo => .userinfo,
                     .avatar => .avatar,
                     .usage_stats => .usage_stats,
+                    .vip_level => .vip_level,
                     .revoke => .revoke,
                 },
                 .principal = request.principal,
@@ -177,6 +178,7 @@ pub const Adapter = struct {
                 ) catch return operation.fail(error.InvalidRequest);
                 break :blk .{ endpoint, .GET };
             },
+            .vip_level => .{ account_metask.vip_level_url, .GET },
             .models => .{ models_metask.models_url, .GET },
             .model_load => .{ models_metask.model_load_url, .GET },
             .model_ratios => .{ models_metask.model_ratios_url, .GET },
@@ -457,7 +459,7 @@ test "Account renewal goes out over a connection of its own, bounded in phases" 
         }
     };
     // Only a renewal is bounded in phases.
-    for ([_]metask_transport.RequestKind{ .exchange_code, .userinfo, .avatar, .usage_stats, .models, .model_load, .model_ratios }) |kind|
+    for ([_]metask_transport.RequestKind{ .exchange_code, .userinfo, .avatar, .usage_stats, .vip_level, .models, .model_load, .model_ratios }) |kind|
         try std.testing.expect(Adapter.budgetFor(std.testing.io, .{ .kind = kind, .principal = null }) == .deadline);
     const budget = Adapter.budgetFor(std.testing.io, .{ .kind = .refresh_token, .principal = null });
     try std.testing.expect(budget == .phased);
