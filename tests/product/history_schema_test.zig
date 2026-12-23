@@ -2172,7 +2172,24 @@ test "running out of memory anywhere while a history loads never looks like dama
     defer arena.deinit();
     const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .memory, schema.migrations);
     defer database.destroy() catch unreachable;
-    _ = try save(arena.allocator(), database.capability(), try history.fixture(arena.allocator()));
+    const state = try history.fixture(arena.allocator());
+    // With a place in the conversation, the check that each is taken once
+    // needs memory too.
+    const task = &state.tasks[0];
+    task.presentation_format = 1;
+    task.next_presentation_order = 2;
+    for (task.input_submissions, 0..) |*input, i| {
+        input.submission.presentation_state = if (i == 0) "anchored" else "legacy";
+        input.submission.presentation_order = if (i == 0) 1 else null;
+    }
+    for (task.runs) |*run| {
+        if (run.submission) |*submission| submission.presentation_state = "legacy";
+        for (run.additional_inputs) |*input| {
+            if (input.submission) |*submission| submission.presentation_state = "legacy";
+        }
+    }
+    try std.testing.expect(task.input_submissions.len != 0);
+    _ = try save(arena.allocator(), database.capability(), state);
     var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer scratch.deinit();
     var index: usize = 0;
