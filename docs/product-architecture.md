@@ -161,7 +161,7 @@ Models 每次 resolve 只产生精确 `ModelRef + source_generation + protocol` 
 
 按模型记住的推理强度单独存在 Models 目录下的 `reasoning-efforts.json`，格式为 `{"schema":1,"entries":[{"source_id","model_id","effort"}]}`，键是完整 `ModelRef`，本版只接受 Metask。它与 `models.json` 的读取和 persistence health 互不影响，其他版本不读它。文件缺失时当作空表；坏了时按[数据存储规范](data-storage.md#5-读不了怎么办)另存后从空表开始；读不出来时本次没有记忆，也不写这个文件，下次启动再读。写入是原子替换（写临时文件后改名），每次只保留当前目录里还有的模型；写入失败时命令报告没有保存，内存里的记忆不变。
 
-`models.json` 坏了（包括退役格式和不认识的 schema）时按[数据存储规范](data-storage.md#5-读不了怎么办)另存原文件并装上空的当前格式，不恢复旧 Provider、模型、偏好或执行 authority。没有用户的删除动作就不删 Key：被另存的文件所指的 Key、内存里随它一起丢弃的 Provider 的 Key 都保留在系统凭据库，修好另存的副本时仍可用。只有当前 registry 已排队的 tombstone 照常删除：canonical 提交确认后才删除系统凭据，删除失败保留 tombstone 并跨重启重试。
+`models.json` 坏了（包括退役格式和不认识的 schema）时按[数据存储规范](data-storage.md#5-读不了怎么办)另存原文件并从空状态开始，不恢复旧 Provider、模型、偏好或执行 authority。没有用户的删除动作就不删 Key：被另存的文件所指的 Key、内存里随它一起丢弃的 Provider 的 Key 都保留在系统凭据库，修好另存的副本时仍可用。没有文件时，不论是刚另存还是本来就没有，启动都不写一份空的：合法的空清单等于说这些 Key 已经没人用，旧凭据的清理会据此删掉它们。只有当前 registry 已排队的 tombstone 照常删除：canonical 提交确认后才删除系统凭据，删除失败保留 tombstone 并跨重启重试。
 
 看图在 Run 准备时按主模型来源冻结。Metask 首选支持图片输入的对话模型 `DeepSeek-V4.1-Flash-1017`，其次取目录顺序中首个明确支持图片的对话模型。自定义服务取同一实例中用户标为支持图片的首个模型。无合格模型时返回不可用，每次调用只发送一次请求。
 
@@ -171,7 +171,7 @@ Models 每次 resolve 只产生精确 `ModelRef + source_generation + protocol` 
 
 Bootstrap 只严格读取当前 canonical 格式，不迁移、不双读、不重放旧记录，另存的副本不进入任何 decoder。另存或安装失败必须发布真实 persistence health，原文件不丢失。canonical 缺失时初始化空 store；`preferences.json` 与 `custom-providers.json` 不参与读取、恢复或 fallback。[Metask 来源代次改写](transition-compatibility.md#metask-来源代次改写)登记在过渡兼容，删除条件见该文。
 
-Models persistence health 精确区分：当前 canonical 可用为 `ready`；启动时读不出来，或坏文件没能另存，为 `read_failed`，原文件不动；启动时没能写成，或最近一次提交的结果不确定，为 `outcome_unknown`；file capability 不存在为 `unavailable`。这四态只约束 Custom Provider 与起始偏好：Metask 的目录加载与完成、解析、生图生视频与来源身份都不读它。不是 `ready` 时不写 `models.json`；每个 Custom 来源都答"现在答不了"，绑定它的 Task 不改持久状态（意图、已装绑定、生命周期、历史），下次启动读回后照常可用，期间消息在准入时以 `binding_unavailable` 被拒，定时任务只等待、不停止。只差偏好、Metask 来源记录或凭据删除 tombstone 的提交结果不确定时不降级：两种可能的文件授予的执行资格相同。这些状态没有恢复命令，也不需要用户处理：它们都只在下次启动时解决。启动时重新读取 canonical：当前格式照原样装入，中断的 `testing` 状态收敛为 `failed` 后提交；坏文件另存后装空 store；读取失败不写盘。commit outcome unknown 先通过 exact readback 决议，仍不能确定才进入 `outcome_unknown`。这些过程不改写 Account、Workspace、Task、Run 或 checkpoint。
+Models persistence health 精确区分：当前 canonical 可用为 `ready`；启动时读不出来，或坏文件没能另存，为 `read_failed`，原文件不动；启动时没能写成，或最近一次提交的结果不确定，为 `outcome_unknown`；file capability 不存在为 `unavailable`。这四态只约束 Custom Provider 与起始偏好：Metask 的目录加载与完成、解析、生图生视频与来源身份都不读它。不是 `ready` 时不写 `models.json`；每个 Custom 来源都答"现在答不了"，绑定它的 Task 不改持久状态（意图、已装绑定、生命周期、历史），下次启动读回后照常可用，期间消息在准入时以 `binding_unavailable` 被拒，定时任务只等待、不停止。只差偏好、Metask 来源记录或凭据删除 tombstone 的提交结果不确定时不降级：两种可能的文件授予的执行资格相同。这些状态没有恢复命令，也不需要用户处理：它们都只在下次启动时解决。启动时重新读取 canonical：当前格式照原样装入，中断的 `testing` 状态收敛为 `failed` 后提交；没有文件或坏文件已另存时从空状态开始，不写盘；读取失败也不写盘。commit outcome unknown 先通过 exact readback 决议，仍不能确定才进入 `outcome_unknown`。这些过程不改写 Account、Workspace、Task、Run 或 checkpoint。
 
 Provider 删除先提交 credential cleanup tombstone，再删除系统 credential，最后原子清除 tombstone；创建先提交目标 id tombstone，再写 credential，最后一次 registry commit 替换为完整 Provider。credential 替换先持久撤销 readiness，再覆盖同一稳定 credential locator，最后以新的 provider/source generation 恢复为待测试状态；写入或最终提交失败保持 `missing/configuring`。确认 credential 缺失时持久化 `credential_status = missing`，安全存储暂时不可读不能误写为已确认缺失。上述操作不改写起始偏好；失效身份继续可见，执行消费者独立校验来源与具体模型。启动和后续 mutation 排空 tombstone，单个 vault 失败不阻塞其他 ID。
 

@@ -1582,15 +1582,6 @@ pub const Runtime = struct {
         });
     }
 
-    /// Starts the Custom part from nothing: there is no file, or the one there
-    /// was is set aside. Nobody removed a provider here, so every key stays in
-    /// the credential store: whoever repairs the copy finds it.
-    fn startEmpty(self: *Runtime, store: *registry_impl.FileStore) !void {
-        const encoded = try registry_impl.encodeAlloc(self.allocator, &self.registry);
-        defer self.allocator.free(encoded);
-        self.commitAtStart(store, encoded);
-    }
-
     /// What a start itself writes. A file it cannot write is not trusted
     /// with the changes that follow either.
     fn commitAtStart(self: *Runtime, store: *registry_impl.FileStore, encoded: []const u8) void {
@@ -1995,13 +1986,15 @@ pub const Runtime = struct {
         };
     }
 
+    /// Without a file, or with a damaged one set aside, the Custom part starts
+    /// empty and nothing is written: an empty list would say that nobody needs
+    /// the keys earlier providers left in the credential store.
     fn readStore(self: *Runtime, store: *registry_impl.FileStore) !void {
-        const bytes = try store.loadAllocWithCause(self.allocator) orelse return self.startEmpty(store);
+        const bytes = try store.loadAllocWithCause(self.allocator) orelse return;
         defer self.allocator.free(bytes);
         var restored = registry_impl.decode(self.allocator, bytes) catch |err| {
             if (err == error.OutOfMemory) return err;
-            try store.setAside(err);
-            return self.startEmpty(store);
+            return store.setAside(err);
         };
         defer restored.deinit();
         if (restored.reconcileInterruptedTests()) {
@@ -3189,7 +3182,7 @@ test "Metask catalog drift keeps a tracked global default durable" {
     }
 }
 
-test "Models bootstrap initializes canonical store and ignores retired files" {
+test "Models without a models.json starts empty, writes none and ignores retired files" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var directory_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -3214,13 +3207,7 @@ test "Models bootstrap initializes canonical store and ignores retired files" {
     const view = runtime.view();
     try std.testing.expect(view.default_selection == null);
     try std.testing.expectEqual(@as(usize, 0), view.custom_providers.len);
-    const bytes = (try runtime.store.?.loadAlloc(std.testing.allocator)) orelse
-        return error.TestExpectedEqual;
-    defer std.testing.allocator.free(bytes);
-    try std.testing.expectEqualStrings(
-        "{\"schema\":3,\"metask\":null,\"default_selection\":null,\"selection_revision\":0,\"pending_credential_deletions\":[],\"custom_providers\":[]}",
-        bytes,
-    );
+    try std.testing.expect(try runtime.store.?.loadAlloc(std.testing.allocator) == null);
 }
 
 /// A models.json of every kind that cannot be used, but one that cannot be read.
@@ -3236,8 +3223,6 @@ const damaged_stores = [_][]const u8{
     &(.{' '} ** (70 * 1024)),
 };
 
-const empty_store = "{\"schema\":3,\"metask\":null,\"default_selection\":null,\"selection_revision\":0,\"pending_credential_deletions\":[],\"custom_providers\":[]}";
-
 fn expectStoreFile(dir: std.Io.Dir, expected: []const u8) !void {
     const bytes = try dir.readFileAlloc(std.testing.io, registry_impl.store_file_name, std.testing.allocator, .limited(1024 * 1024));
     defer std.testing.allocator.free(bytes);
@@ -3252,7 +3237,7 @@ test "a damaged models.json is set aside at start, with every key it names kept"
         defer std.testing.allocator.free(root);
         try writeTestFile(&tmp.dir, registry_impl.store_file_name, damaged);
         var vault: CleanupTestVault = .{};
-        // The second start finds an ordinary empty store.
+        // Nothing takes the file's place, so the second start finds none.
         for (0..2) |_| {
             var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
             runtime.config_recovery = config_file.testing.recovery(null);
@@ -3266,7 +3251,7 @@ test "a damaged models.json is set aside at start, with every key it names kept"
             try std.testing.expect(view.default_selection == null);
             try std.testing.expectEqual(0, view.custom_providers.len);
             try std.testing.expectEqual(0, view.providers[0].source_generation);
-            try expectStoreFile(tmp.dir, empty_store);
+            try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, registry_impl.store_file_name, .{}));
             const aside = (try quarantinedFile(&tmp.dir)) orelse return error.TestExpectedEqual;
             defer std.testing.allocator.free(aside);
             try std.testing.expectEqualStrings(damaged, aside);
@@ -3303,7 +3288,7 @@ test "a damaged models.json that cannot be set aside stays as it is until a star
         try runtime.start(root, vault.port());
         defer runtime.stop();
         try std.testing.expectEqual(contract.PersistenceHealth.ready, runtime.view().persistence_health);
-        try expectStoreFile(tmp.dir, empty_store);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, registry_impl.store_file_name, .{}));
         const aside = (try quarantinedFile(&tmp.dir)) orelse return error.TestExpectedEqual;
         defer std.testing.allocator.free(aside);
         try std.testing.expectEqualStrings(damaged, aside);

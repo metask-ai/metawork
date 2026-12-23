@@ -7,6 +7,7 @@ const log = @import("metawork_log_contract");
 const fs_engine = @import("metawork_fs_engine");
 const models_providers = @import("product_models_providers");
 const models_ports = @import("product_models_ports");
+const product_control = @import("metawork_product_control");
 const app_identity = @import("metawork_app_identity");
 const fs_clients = @import("../fs_clients.zig");
 const startup = @import("../startup_migration.zig");
@@ -18,6 +19,7 @@ const credentials = @import("credentials.zig");
 const legacy_import = @import("legacy_import.zig");
 const faults_api = @import("faults.zig");
 const app_settings = @import("../settings.zig");
+const config_file = @import("config_file");
 
 const testing = std.testing;
 const io = testing.io;
@@ -1222,6 +1224,64 @@ test "identity migration settles what no longer waits at every launch, reading n
     const settled = (try left.env.record(arena.allocator())).?;
     try testing.expectEqual(record_api.Credentials.done, settled.models);
     try testing.expectEqual(@as(usize, 0), settled.waiting.models.len);
+}
+
+/// The credentials of a Models start that has no reason to touch any.
+const UntouchedVault = struct {
+    calls: usize = 0,
+
+    fn port(self: *UntouchedVault) models_ports.CredentialVault {
+        return .{ .context = self, .generate_slot_fn = generateSlot, .store_fn = store, .get_fn = get, .delete_fn = delete };
+    }
+
+    fn touched(context: *anyopaque) error{Untouched} {
+        const self: *UntouchedVault = @ptrCast(@alignCast(context));
+        self.calls += 1;
+        return error.Untouched;
+    }
+
+    fn generateSlot(context: *anyopaque, _: *[models_ports.credential_slot_bytes]u8) anyerror!void {
+        return touched(context);
+    }
+
+    fn store(context: *anyopaque, _: []const u8, _: []const u8) anyerror!void {
+        return touched(context);
+    }
+
+    fn get(context: *anyopaque, _: []const u8, _: []u8) anyerror!?[]const u8 {
+        return touched(context);
+    }
+
+    fn delete(context: *anyopaque, _: []const u8) anyerror!void {
+        return touched(context);
+    }
+};
+
+test "identity migration keeps the old key of a provider whose models.json was damaged" {
+    var left: LeftForUser = undefined;
+    try left.init();
+    defer left.deinit();
+    var data = try std.Io.Dir.cwd().openDir(io, left.models_dir, .{});
+    defer data.close(io);
+    try data.writeFile(io, .{ .sub_path = models_providers.store_file_name, .data = "damaged" });
+    var vault: UntouchedVault = .{};
+    // The first launch sets the file aside; the later ones find none.
+    for (0..3) |_| {
+        try left.settle();
+        try testing.expectEqualStrings("live-key", left.env.store.value(test_services.models.old, live_slot).?);
+        // Product Control owns the Models runtime a launch starts.
+        var models = @FieldType(product_control.Runtime, "custom_providers").init(testing.allocator, io, std.Thread.getCurrentId());
+        defer models.deinit();
+        models.config_recovery = config_file.testing.recovery(null);
+        try models.start(left.models_dir, vault.port());
+        defer models.stop();
+        try testing.expectEqual(.ready, models.view().persistence_health);
+        try testing.expectEqual(0, models.views().len);
+        try testing.expectError(error.FileNotFound, data.statFile(io, models_providers.store_file_name, .{}));
+    }
+    try testing.expectEqual(0, vault.calls);
+    // It can still be imported once the user asks.
+    try testing.expectEqual(@as(u32, 2), (try left.run(.describe)).items);
 }
 
 test "identity migration counts and imports only old entries that are there" {
