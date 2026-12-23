@@ -358,16 +358,11 @@ fn observeOutputs(run: *state.RunRecord, phase: enum { before, after }, shown: [
 /// Without a store of copies there is no exit to hear of.
 const never_exiting: std.atomic.Value(bool) = .init(false);
 
-/// Whether the check of a Run's files as it ends goes no further. A Run the
-/// user stopped is checked like one that finished: what it left half done is
-/// what the user goes back from. One ended for any other reason is let go. The
-/// exit is asked about on its own, since a Run already stopped keeps the reason
-/// it was stopped for.
+/// Whether the check of a Run's files as it ends goes no further: only when
+/// the application exits. A Run stopped before that keeps the reason it was
+/// stopped for, so the exit is asked about on its own too.
 fn endCheckCut(run: *const state.RunRecord, exiting: *const std.atomic.Value(bool)) bool {
-    return exiting.load(.acquire) or switch (run.pending_termination.load(.acquire)) {
-        .none, .user_cancel => false,
-        .timeout, .session_close, .app_shutdown, .approval_mode_change, .account_logout => true,
-    };
+    return exiting.load(.acquire) or run.pending_termination.load(.acquire) == .app_shutdown;
 }
 
 /// Whether a file has to be read again to say what it holds. One with the size
@@ -455,7 +450,7 @@ test "the end of a Run reads a shown file again only when its size or modificati
     try std.testing.expectEqual(@as(i96, 11), shown[0].modified_ns);
 }
 
-test "a Run the user stopped is checked as it ends, one that anything else stopped is not, and the exit cuts either short" {
+test "a Run is checked as it ends whatever stopped it, except the exit" {
     const Source = struct {
         modified_ns: i96 = 10,
         reads: usize = 0,
@@ -497,7 +492,7 @@ test "a Run the user stopped is checked as it ends, one that anything else stopp
         source.modified_ns = 11;
         refreshShownOutputs(&run, &shown, &exiting);
         observeOutputs(&run, .after, &shown, &exiting);
-        const checked = !exits and (reason == .none or reason == .user_cancel);
+        const checked = !exits and reason != .app_shutdown;
         try std.testing.expectEqual(@as(usize, if (checked) 3 else 1), source.reads);
         try std.testing.expectEqual(@as(u8, if (checked) 11 else 10), shown[0].sha256[0]);
         try std.testing.expectEqual(checked, tracked[0].after != null);

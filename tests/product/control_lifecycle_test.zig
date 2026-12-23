@@ -19378,6 +19378,9 @@ const DeliveredFile = struct {
     now: []const u8,
     next: ?[]const u8 = null,
     copies: usize = 0,
+    /// Holds a copy that has begun until it is set.
+    copy_gate: ?*std.Io.Event = null,
+    copying: fixture.Reached = .{},
 
     fn contentOf(bytes: []const u8) product_task.output_store.Content {
         var content: product_task.output_store.Content = .{ .size_bytes = bytes.len, .sha256 = undefined };
@@ -19401,6 +19404,10 @@ const DeliveredFile = struct {
         const self: *DeliveredFile = @ptrCast(@alignCast(context));
         try std.testing.expectEqualStrings("report.docx", path);
         self.copies += 1;
+        if (self.copy_gate) |gate| {
+            self.copying.mark();
+            gate.waitUncancelable(std.testing.io);
+        }
         try file.writeStreamingAll(std.testing.io, self.now);
         return contentOf(self.now);
     }
@@ -19533,10 +19540,28 @@ test "what a Run leaves in a delivered file is kept as its version, cleared for 
     try std.testing.expectEqual(product_control.FileVersion{ .number = 2, .copy = .cleared }, version(&control, task_id, second.id).?);
     try std.testing.expectEqual(product_control.FileVersion{ .number = 4, .copy = .kept }, version(&control, task_id, third.id).?);
 
-    try std.testing.expectEqual(task_id, try store.highestTaskNumber());
+    // Deleted while a Run is at work: that Run's copies are made before the
+    // Task's directory goes, so none is left behind.
+    var gate: std.Io.Event = .unset;
+    defer gate.set(std.testing.io);
+    file.copy_gate = &gate;
+    file.next = "last";
+    fake_core.setSessionPlan(.controlled);
+    fake_core.rearmControlled();
+    _ = try runPreparedTask(&control, task_id, .{ .text = "deleted" });
+    fake_core.waitRunEntered();
     try control.deleteTask(task_id);
+    try file.copying.wait();
+    for (0..3) |_| {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+    }
+    try std.testing.expect(control.task_runtime.taskWorkspaceId(task_id) != null);
+    try std.testing.expectEqual(task_id, try store.highestTaskNumber());
+    gate.set(std.testing.io);
     var released = beginControlWait(&control);
     while (true) : (try released.next()) {
+        try control.drainAgentEvents();
         control.syncLifecycle();
         if (control.task_runtime.taskWorkspaceId(task_id) == null) break;
     }
