@@ -564,15 +564,16 @@ pub const Store = struct {
         };
     }
 
-    /// Records the user's choice. A failed write keeps the choice in effect
-    /// until the next start, where the file decides again.
+    /// Records the user's choice. A write that failed, or that nobody can say
+    /// happened, keeps the choice in effect until the next start, where the
+    /// file decides again.
     pub fn setEnabled(self: *Store, enabled: bool) std.mem.Allocator.Error!SettingsOutcome {
         if (self.root == null or self.settings == .unreadable) return .unavailable;
         const file = self.settings_file catch return .unavailable;
         const bytes = try format.encodeSettings(self.allocator, enabled);
         defer self.allocator.free(bytes);
         var diagnostic: fs.Diagnostic = undefined;
-        file.replace(bytes, &diagnostic) catch |err| {
+        file.save(self.allocator, bytes, &diagnostic).check() catch |err| {
             self.recordFailure(.settings, err, diagnostic);
             return .failed;
         };

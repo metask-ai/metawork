@@ -233,7 +233,7 @@
   - 改名是独占的，不覆盖，也不读内容。所以中途退出、旧文件被占用或读不出来，文件都完整地留在两处中的一处。
   - 搬完以后按实际情况决定这次用哪里：新位置有，就用新的；确认新位置没有、旧的有或者看不清，用旧的，下次启动再搬；两边都确认没有，从新位置开始。新位置看不清时，这份配置这次不可用，两处都不写，免得新建的空文件从此挡住真的那份。两边都有只会在又跑过旧版本以后出现，以新的为准，旧的不动。
   - 坏文件另存的副本先搬，主文件后搬；副本没搬完，主文件就留在原处等下次。「还没告诉用户」写在副本的名字里，跟着走。找副本和显示提示时，新旧两处都看。0.3.10 把连接器的坏文件另存在 `mcp/.quarantine/`，那个目录留在原处，仍算作有副本。
-  - 连接器有没做完的变更（`mcp/transaction.json`）时先不搬，在旧位置按现有流程做完，下次启动再搬。变更的记录本身不搬，做完就删；搬完以后新的变更记在 `settings/connector-change.json`。
+  - 连接器有没做完的变更（`mcp/transaction.json`）时先不搬，在旧位置按现有流程做完，下次启动再搬。第一次添加连接器时中断，只留下变更记录、还没有 `mcp/registry.json` 的，也这样做。新位置已经有连接器时以新的为准。变更的记录本身不搬，做完就删；搬完以后新的变更记在 `settings/connector-change.json`。
   - 写到一半的临时文件和不再使用的 `mcp/.registry.lock` 按名字清掉，其他认不出的文件留在旧目录。
   - 旧的消息缓存不搬，`message.sqlite`、它的 `-wal`、`-shm` 和坏了以后另存的那一组按名字删掉，消息从 MetaTeam 重新同步。
 - **代码**：`src/app/earlier_places.zig`。入口是 `resolve`（只由 `src/app/config_files.zig` 调用）和 `removeMessageCache`（只由 `src/app.zig` 调用），`directoryOf` 与 `hasQuarantine` 供 `config_files.zig` 找副本。旧目录 `account`、`mcp` 仍在目录登记表里，因为可能还有没搬走的文件。guard：`scripts/architecture-boundaries.test.mjs` 的 `transition T7 knows the earlier places of configuration files in one module`，用违规样本证明生效。测试：`tests/product/config_upgrade_test.zig`（`zig build test-config-recovery`）用各发布格式的样本升级，在每两步之间中断；`src/app/identity_migration/tests.zig` 和正式版身份迁移连着跑，每两步之间注入崩溃。

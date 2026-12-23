@@ -351,6 +351,34 @@ test "the switch: a file that cannot be read is never written over" {
     try testing.expectEqual(SettingsState.saved, store.settings);
 }
 
+test "the switch: a write nobody could confirm is saved only when the file holds it" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    var records: log.testing.Records = .{ .only = .@"memory.operation_failed" };
+    {
+        var store = f.openLogged(records.sink());
+        defer store.deinit();
+        {
+            // Replaced, and then not confirmed.
+            engine.testing.arm(.{ .step = .sync_parent, .action = .{ .fail = error.InUse } });
+            defer engine.testing.disarm();
+            try testing.expectEqual(SettingsOutcome.saved, try store.setEnabled(false));
+        }
+        try testing.expect(!store.enabled);
+        try testing.expectEqual(@as(usize, 0), records.count);
+        store.settings_file = config_file.testing.unwritten(f.settings());
+        try testing.expectEqual(SettingsOutcome.failed, try store.setEnabled(true));
+        try testing.expect(!store.enabled);
+        try testing.expectEqual(@as(usize, 1), records.count);
+        try records.expect(0, .@"memory.operation_failed", .@"error", .{ .operation = "settings", .stage = "sync_parent", .@"error" = "OutcomeUnknown", .cause = "outcome_unknown", .origin = "unknown" });
+    }
+    var store = f.open();
+    defer store.deinit();
+    try testing.expect(!store.enabled);
+    try testing.expectEqual(SettingsState.saved, store.settings);
+}
+
 test "a write the file layer refuses is recorded with the step it stopped at" {
     var f: Fixture = undefined;
     f.init();

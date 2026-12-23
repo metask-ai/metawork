@@ -40,8 +40,6 @@ pub const Error = error{
 
 pub const FileStoreError = error{
     ReadFailed,
-    WriteFailed,
-    PersistenceOutcomeUnknown,
 };
 
 const OwnedModel = struct {
@@ -1197,19 +1195,15 @@ pub const FileStore = struct {
         return self.file.setAside(reason);
     }
 
-    pub fn commit(self: *FileStore, bytes: []const u8) FileStoreError!void {
-        self.commitWithCause(bytes) catch |err| return if (err == error.PersistenceOutcomeUnknown) error.PersistenceOutcomeUnknown else error.WriteFailed;
-    }
-
-    pub fn commitWithCause(self: *FileStore, bytes: []const u8) !void {
+    pub fn save(self: *FileStore, allocator: std.mem.Allocator, bytes: []const u8) config_file.Saved {
         if (builtin.is_test) switch (self.commit_fault) {
             .none => {},
-            .write_failed => return error.WriteFailed,
+            .write_failed => return .{ .not_committed = error.Failed },
             // Nothing was written, so a readback finds the file as it was.
-            .outcome_unknown => return error.PersistenceOutcomeUnknown,
+            .outcome_unknown => return config_file.testing.unwritten(self.file).save(allocator, bytes, null),
         };
-        if (bytes.len == 0 or bytes.len > max_store_bytes) return error.WriteFailed;
-        try self.file.commit(bytes);
+        if (bytes.len == 0 or bytes.len > max_store_bytes) return .{ .not_committed = error.Failed };
+        return self.file.save(allocator, bytes, null);
     }
 };
 
@@ -1874,7 +1868,7 @@ test "custom provider file store atomically restores registry bytes" {
     defer std.testing.allocator.free(absolute);
     var file_store: FileStore = .{ .file = config_file.testing.file(.custom_models, absolute) };
     const canonical = "{\"schema\":1,\"metask\":null,\"default_selection\":null,\"selection_revision\":0,\"pending_credential_deletions\":[],\"custom_providers\":[]}";
-    try file_store.commit(canonical);
+    try file_store.save(std.testing.allocator, canonical).check();
     const restored = (try file_store.loadAlloc(std.testing.allocator)) orelse
         return error.TestExpectedEqual;
     defer std.testing.allocator.free(restored);

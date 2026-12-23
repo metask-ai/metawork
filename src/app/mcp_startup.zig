@@ -396,6 +396,35 @@ test "MCP startup sets a damaged registry or journal aside and deletes no creden
     }
 }
 
+test "MCP startup finishes the change that was to add the first connector" {
+    const Probe = struct {
+        var deletions: usize = 0;
+        fn remove(_: ?*anyopaque, key: native_sdk.platform.CredentialKey) anyerror!void {
+            deletions += 1;
+            try std.testing.expectEqualStrings("candidate", key.account);
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory: config_file.testing.Directory = try .of(tmp.dir);
+    var store = mcp_configuration.testing.store(directory.path());
+    try store.commitTransaction("{\"schema_version\":1,\"base_generation\":0,\"target_generation\":1,\"candidate_locators\":[\"candidate\"],\"retired_locators\":[]}");
+    const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    var credentials: mcp_platform.CredentialStore = .{ .io = std.testing.io, .runtime = &harness.runtime, .main_thread_id = std.Thread.getCurrentId() };
+    Probe.deletions = 0;
+    harness.runtime.options.platform.services.delete_credential_fn = Probe.remove;
+    for (0..2) |_| {
+        var restored = try prepare(&store, &credentials, null);
+        defer restored.preparation.deinit();
+        try std.testing.expectEqual(mcp_configuration.PreparationState.empty, restored.preparation.state);
+        try std.testing.expectEqual(mcp_configuration.StoreHealth.ready, restored.management_health);
+        try std.testing.expectEqual(1, Probe.deletions);
+        try expectFile(tmp.dir, store.registry.name, null);
+        try expectFile(tmp.dir, store.transaction.name, null);
+    }
+}
+
 fn expectFile(dir: std.Io.Dir, name: []const u8, expected: ?[]const u8) !void {
     const bytes = dir.readFileAlloc(std.testing.io, name, std.testing.allocator, .limited(1024 * 1024)) catch |err| {
         if (err != error.FileNotFound) return err;

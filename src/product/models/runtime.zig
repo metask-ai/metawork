@@ -283,43 +283,6 @@ pub const Operation = enum {
 /// committing.
 const FailureStage = enum { entropy, encode, credential, registry, commit };
 
-const CanonicalCommitOutcome = enum {
-    committed,
-    not_committed,
-    unresolved,
-};
-
-const CanonicalCommit = union(CanonicalCommitOutcome) {
-    committed,
-    not_committed: anyerror,
-    unresolved: anyerror,
-
-    fn failure(self: CanonicalCommit) ?anyerror {
-        return switch (self) {
-            .committed => null,
-            .not_committed, .unresolved => |cause| cause,
-        };
-    }
-};
-
-/// Commits one complete canonical image. A post-rename durability failure is
-/// resolved only by reading the canonical file back and comparing exact bytes;
-/// callers retain ownership of the policy decision for each outcome.
-fn commitCanonical(
-    allocator: std.mem.Allocator,
-    store: anytype,
-    bytes: []const u8,
-) CanonicalCommit {
-    store.commitWithCause(bytes) catch |err| {
-        if (err != error.PersistenceOutcomeUnknown) return .{ .not_committed = err };
-        const loaded = store.loadAllocWithCause(allocator) catch |cause| return .{ .unresolved = cause };
-        const actual = loaded orelse return .{ .unresolved = err };
-        defer allocator.free(actual);
-        return if (std.mem.eql(u8, actual, bytes)) .committed else .{ .unresolved = err };
-    };
-    return .committed;
-}
-
 /// Where the Custom Provider keys Models holds for the projection come and
 /// go. Each value is borrowed for the duration of its callback only.
 pub const ResidentSink = struct {
@@ -1317,10 +1280,10 @@ pub const Runtime = struct {
                 break :saved false;
             };
             defer self.allocator.free(bytes);
-            store.commitWithCause(bytes) catch |err| {
+            if (store.save(self.allocator, bytes).failure()) |err| {
                 self.recordFailure(.set_reasoning_effort, .commit, err, contract.ReasoningEffortResult.persistence_failed);
                 break :saved false;
-            };
+            }
             break :saved true;
         };
         if (!saved) {
@@ -1393,7 +1356,7 @@ pub const Runtime = struct {
         const encoded = registry_impl.encodeAlloc(self.allocator, &candidate) catch |err| return .rejected(mapRegistryError(err));
         defer self.allocator.free(encoded);
         const store = if (self.store) |*value| value else return .rejected(.persistence_unavailable);
-        return self.finishPreferenceCommit(&candidate, std.meta.activeTag(commitCanonical(self.allocator, store, encoded)));
+        return self.finishPreferenceCommit(&candidate, store.save(self.allocator, encoded));
     }
 
     fn preferenceDisplayName(self: *Runtime, target: contract.ModelRef) []const u8 {
@@ -1402,7 +1365,7 @@ pub const Runtime = struct {
         return catalog.preferenceDisplayName(target.model_id);
     }
 
-    fn finishPreferenceCommit(self: *Runtime, candidate: *registry_impl.Registry, outcome: CanonicalCommitOutcome) contract.CommandResult {
+    fn finishPreferenceCommit(self: *Runtime, candidate: *registry_impl.Registry, outcome: config_file.Saved) contract.CommandResult {
         // Both possible canonical images have identical provider authority.
         // Reject an unconfirmed preference without revoking unrelated execution.
         if (outcome != .committed) return .rejected(.persistence_unavailable);
@@ -1592,7 +1555,7 @@ pub const Runtime = struct {
     /// What a start itself writes. A file it cannot write is not trusted
     /// with the changes that follow either.
     fn commitAtStart(self: *Runtime, store: *registry_impl.FileStore, encoded: []const u8) void {
-        const err = commitCanonical(self.allocator, store, encoded).failure() orelse return;
+        const err = store.save(self.allocator, encoded).failure() orelse return;
         log.storageOpenFailed(self.log_sink, .models, err);
         self.store_health = .outcome_unknown;
     }
@@ -1927,7 +1890,7 @@ pub const Runtime = struct {
             return self.refuse(operation, .encode, err, mapRegistryError(err));
         defer self.allocator.free(encoded);
         const store = if (self.store) |*value| value else return .rejected(.persistence_unavailable);
-        switch (commitCanonical(self.allocator, store, encoded)) {
+        switch (store.save(self.allocator, encoded)) {
             .committed => {},
             .not_committed => |err| return self.refuse(operation, .commit, err, .persistence_unavailable),
             .unresolved => |err| {
@@ -2137,76 +2100,11 @@ fn findProviderView(
     return null;
 }
 
-const CanonicalCommitTestStore = struct {
-    const Mode = enum {
-        committed,
-        write_failed,
-        unknown_match,
-        unknown_different,
-        unknown_missing,
-        unknown_read_failed,
-    };
-
-    mode: Mode,
-    target: []const u8 = &.{},
-    read_count: usize = 0,
-
-    fn commitWithCause(self: *@This(), bytes: []const u8) registry_impl.FileStoreError!void {
-        self.target = bytes;
-        return switch (self.mode) {
-            .committed => {},
-            .write_failed => error.WriteFailed,
-            .unknown_match,
-            .unknown_different,
-            .unknown_missing,
-            .unknown_read_failed,
-            => error.PersistenceOutcomeUnknown,
-        };
-    }
-
-    fn loadAllocWithCause(
-        self: *@This(),
-        allocator: std.mem.Allocator,
-    ) (registry_impl.FileStoreError || std.mem.Allocator.Error)!?[]u8 {
-        self.read_count += 1;
-        return switch (self.mode) {
-            .unknown_match => try allocator.dupe(u8, self.target),
-            .unknown_different => try allocator.dupe(u8, "different-canonical"),
-            .unknown_missing => null,
-            .unknown_read_failed => error.ReadFailed,
-            .committed, .write_failed => unreachable,
-        };
-    }
-};
-
-test "canonical commit resolves only an exact outcome-unknown readback" {
-    const cases = [_]struct {
-        mode: CanonicalCommitTestStore.Mode,
-        expected: CanonicalCommitOutcome,
-        expected_reads: usize,
-    }{
-        .{ .mode = .committed, .expected = .committed, .expected_reads = 0 },
-        .{ .mode = .write_failed, .expected = .not_committed, .expected_reads = 0 },
-        .{ .mode = .unknown_match, .expected = .committed, .expected_reads = 1 },
-        .{ .mode = .unknown_different, .expected = .unresolved, .expected_reads = 1 },
-        .{ .mode = .unknown_missing, .expected = .unresolved, .expected_reads = 1 },
-        .{ .mode = .unknown_read_failed, .expected = .unresolved, .expected_reads = 1 },
-    };
-    for (cases) |case| {
-        var store: CanonicalCommitTestStore = .{ .mode = case.mode };
-        try std.testing.expectEqual(
-            case.expected,
-            std.meta.activeTag(commitCanonical(std.testing.allocator, &store, "candidate-canonical")),
-        );
-        try std.testing.expectEqual(case.expected_reads, store.read_count);
-    }
-}
-
 test "unconfirmed preference commits reject memory without revoking unchanged source authority" {
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
     defer runtime.deinit();
     try TestSupport.installMetaskDefault(&runtime, "principal", "synthetic-key", &.{.{ .id = "model-1", .display_name = "One" }}, "model-1", 1, 2, 3, 4);
-    for ([_]CanonicalCommitOutcome{ .not_committed, .unresolved }) |outcome| {
+    for ([_]config_file.Saved{ .{ .not_committed = error.Failed }, .{ .unresolved = error.PersistenceOutcomeUnknown } }) |outcome| {
         var candidate = try runtime.registry.clone();
         defer candidate.deinit();
         try candidate.rememberPreference(.{ .source_id = "metask", .model_id = "model-2" }, "Two", 5);
@@ -2236,10 +2134,10 @@ test "choosing the retained preference after an unknown commit confirms the cano
     try candidate.rememberPreference(.{ .source_id = "metask", .model_id = "model-2" }, "Two", 5);
     const encoded = try registry_impl.encodeAlloc(std.testing.allocator, &candidate);
     defer std.testing.allocator.free(encoded);
-    try runtime.store.?.commit(encoded);
+    try runtime.store.?.save(std.testing.allocator, encoded).check();
     // Model an installed candidate whose durability/readback could not be
     // confirmed, marked as rememberPreference marks it.
-    const unknown = runtime.finishPreferenceCommit(&candidate, .unresolved);
+    const unknown = runtime.finishPreferenceCommit(&candidate, .{ .unresolved = error.PersistenceOutcomeUnknown });
     runtime.preference_unconfirmed = !unknown.accepted;
     try std.testing.expectEqualStrings("model-1", runtime.view().default_selection.?.model_id);
     try std.testing.expectEqual(contract.ModelsError.none, runtime.view().error_code);
@@ -4557,12 +4455,22 @@ test "a model's reasoning effort is remembered for every Task and only where its
         .operation = "set_reasoning_effort",
         .stage = "commit",
         .reason = "persistence_failed",
-        .@"error" = "WriteFailed",
-        .origin = @tagName(log.storageFailureOrigin(error.WriteFailed)),
+        .@"error" = "Failed",
+        .origin = @tagName(log.storageFailureOrigin(error.Failed)),
     });
     try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), runtime.reasoningEffortToApply(kimi));
     try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), testSelectedEffort(runtime, "kimi"));
     fixture.runtime.efforts_store.?.commit_fault = .none;
+    // One nobody could confirm is remembered when the file holds it.
+    {
+        const file = &fixture.runtime.efforts_store.?.file;
+        const files = file.files;
+        defer file.files = files;
+        var interrupted: config_file.testing.Interrupted = .{ .inner = files, .left = 0, .unconfirmed = true };
+        file.files = interrupted.files();
+        try std.testing.expectEqual(contract.ReasoningEffortResult.accepted, runtime.setReasoningEffort(kimi, .high));
+        try std.testing.expectEqual(@as(?contract.ReasoningEffort, .high), runtime.reasoningEffortToApply(kimi));
+    }
 
     // Kimi leaves the catalog: it asks for nothing, and the next write forgets it.
     try std.testing.expect(try fixture.complete(fixture.begin(.user, 17, 1).outcome.started, &reasoning_catalog_without_kimi, 1));

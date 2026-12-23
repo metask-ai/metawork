@@ -208,13 +208,13 @@ pub fn load(allocator: std.mem.Allocator, available: anyerror!config_file.File, 
     return Registry.initEmpty(allocator, ports);
 }
 
-/// Writes `registry` durably. The caller adopts it only after this returns.
+/// Writes `registry`. The caller adopts it only after this returns.
 pub fn commit(allocator: std.mem.Allocator, available: anyerror!config_file.File, registry: *const Registry, diagnostic: *fs.Diagnostic) !void {
     const file = try available;
     const bytes = try registry.encode(allocator);
     defer allocator.free(bytes);
     if (bytes.len > max_file_bytes) return error.RegistryTooLarge;
-    try file.replace(bytes, diagnostic);
+    try file.save(allocator, bytes, diagnostic).check();
 }
 
 const testing = std.testing;
@@ -348,6 +348,28 @@ test "web site registry: a committed registry survives a reload" {
     try commit(testing.allocator, fixture.file(), &loaded, &diagnostic);
     var again = try load(testing.allocator, fixture.file(), test_ports);
     defer again.deinit();
+    try testing.expectEqual(@as(u16, 40002), again.records.items[again.find(testPath("a")).?].port);
+}
+
+test "web site registry: a write nobody could confirm is committed only when the file holds it" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var registry = try Registry.initEmpty(testing.allocator, test_ports);
+    defer registry.deinit();
+    try registry.put(testPath("a"), 40002, 5, no_live);
+    var diagnostic: fs.Diagnostic = undefined;
+    {
+        // Replaced, and then not confirmed.
+        fs_engine.testing.arm(.{ .step = .sync_parent, .action = .{ .fail = error.InUse } });
+        defer fs_engine.testing.disarm();
+        try commit(testing.allocator, fixture.file(), &registry, &diagnostic);
+    }
+    try registry.put(testPath("b"), 40003, 6, no_live);
+    try testing.expectError(error.OutcomeUnknown, commit(testing.allocator, config_file.testing.unwritten(fixture.file()), &registry, &diagnostic));
+    var again = try load(testing.allocator, fixture.file(), test_ports);
+    defer again.deinit();
+    try testing.expectEqual(@as(usize, 1), again.records.items.len);
     try testing.expectEqual(@as(u16, 40002), again.records.items[again.find(testPath("a")).?].port);
 }
 
