@@ -1281,6 +1281,132 @@ test("two generated and two presented images of a reply share one grid, one tile
   assert.ok(mounted.container.querySelector(".reply-image-choice") === null);
 });
 
+test("what a later turn changed shows as this turn left it, read only, with the way to the latest", async () => {
+  const { handler } = handlerFixture();
+  const versionOf = (outputId) => ({
+    ...outputTarget(outputId),
+    kind: "outputVersion",
+  });
+  const answers = {
+    report: { ...described.opaque, version: { number: 2, unavailable: null } },
+    huge: {
+      state: "missing",
+      file: null,
+      version: { number: 1, unavailable: "too_large" },
+    },
+    lost: {
+      state: "missing",
+      file: null,
+      version: { number: 3, unavailable: "not_kept" },
+    },
+    photo: {
+      ...described.image,
+      version: { number: 4, unavailable: null },
+    },
+    latest: described.text,
+  };
+  const asked = [];
+  const opened = [];
+  const latest = [];
+  const original = {
+    state: "ready",
+    content: "",
+    truncated: false,
+    redacted: false,
+    image: imageResource().image,
+    release: () => {},
+  };
+  const mounted = render(
+    outputsView(
+      handler,
+      [
+        output("report", "results/report.docx", { open: "default_app" }),
+        output("huge", "results/huge.zip"),
+        output("latest", "results/notes.md"),
+        output("photo", "pictures/photo.png", { kind: "image" }),
+        output("lost", "pictures/lost.png", { kind: "image" }),
+      ],
+      {
+        earlier: {
+          has: (id) => id !== "latest",
+          open: (target, version, opener) =>
+            opened.push([target, version, opener.textContent]),
+          openLatest: (id, opener) => latest.push([id, opener?.ariaLabel]),
+        },
+        onOpen: (path) => opened.push(path),
+        describe: async (target) => {
+          asked.push(target);
+          return answers[target.outputId];
+        },
+        load: async (target) => {
+          asked.push(target);
+          return target.outputId === "lost" ? { state: "missing" } : original;
+        },
+        loadThumbnail: async (target) =>
+          target.outputId === "lost"
+            ? { state: "missing" }
+            : reducedOf(target.outputId, 1024, 768, null),
+      },
+    ),
+  );
+  const user = userEvent.setup({ document: dom.window.document });
+  // The version and what the copy holds, or why there is none.
+  const report = await screen.findByRole("button", {
+    name: "Preview report.docx, Version 2, 2.3 MB",
+  });
+  const huge = screen.getByRole("button", {
+    name: "Preview huge.zip, Version 1, Too large to keep",
+  });
+  // The Host's copy takes no file action.
+  fireEvent.contextMenu(report);
+  assert.ok(!screen.queryByRole("menu"));
+  assert.equal(report.hasAttribute("aria-keyshortcuts"), false);
+  await user.click(report);
+  await user.click(huge);
+  await user.click(
+    screen.getByRole("button", { name: "Preview notes.md, 1.5 KB" }),
+  );
+  assert.deepEqual(
+    opened.map((call) => (Array.isArray(call) ? call.slice(0, 2) : call)),
+    [
+      [versionOf("report"), answers.report.version],
+      [versionOf("huge"), answers.huge.version],
+      "results/notes.md",
+    ],
+  );
+  // In place of a picture that has no copy, a card that opens nothing.
+  const lost = await screen.findByRole("group", {
+    name: "lost.png, Version 3, Not kept at the time",
+  });
+  assert.ok(lost.closest(".reply-media-tile"));
+  fireEvent.contextMenu(lost);
+  assert.ok(!screen.queryByRole("menu"));
+
+  const photo = screen.getByRole("button", {
+    name: "Preview pictures/photo.png",
+  });
+  await user.click(photo);
+  const dialog = await screen.findByRole("dialog");
+  await within(dialog).findByText("Version 4");
+  // The viewer steps to the picture that has no copy and says why.
+  const choices = within(dialog).getAllByRole("button", { name: /\.png/ });
+  await user.click(choices[1]);
+  await within(dialog).findByText("Version 3");
+  assert.ok(within(dialog).getByText("Not kept at the time"));
+  await user.click(choices[0]);
+  await within(dialog).findByText("Version 4");
+  await user.click(within(dialog).getByRole("button", { name: "View latest" }));
+  await waitFor(() => assert.ok(screen.queryByRole("dialog") === null));
+  assert.deepEqual(latest, [["photo", "Preview pictures/photo.png"]]);
+  // Only the unchanged file was read as it is now.
+  for (const target of asked)
+    assert.equal(
+      target.kind,
+      target.outputId === "latest" ? "output" : "outputVersion",
+    );
+  mounted.unmount();
+});
+
 test("an image the Host will not show in place becomes a card there, and says why", async () => {
   const { handler } = handlerFixture();
   const answers = {

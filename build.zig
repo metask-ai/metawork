@@ -171,6 +171,16 @@ pub fn build(b: *std.Build) void {
     const memory_store_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-product-memory-store", .root_module = memory_store_module }));
     memory_step.dependOn(&memory_store_tests.step);
     artifacts.tests.step.dependOn(&memory_store_tests.step);
+    const output_store_module = b.createModule(.{
+        .root_source_file = b.path("tests/product/output_store_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    output_store_module.addImport("product_task_output_store", existingImport(test_modules.product_task, "product_task_output_store"));
+    output_store_module.addImport("metawork_fs_engine", existingImport(test_modules.app, "metawork_fs_engine"));
+    const output_store_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-product-task-output-store", .root_module = output_store_module }));
+    b.step("test-output-store", "Run the kept copies of delivered files on a real directory").dependOn(&output_store_tests.step);
+    artifacts.tests.step.dependOn(&output_store_tests.step);
     // The Bridge replies Settings reads, and the data-directory protection.
     memory_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-memory-bridge", .root_module = test_modules.bridge, .filters = &.{"memory replies"} })).step);
     memory_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-memory", .root_module = test_modules.app, .filters = &.{"every registered directory is closed"} })).step);
@@ -626,6 +636,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-agent-present-files", .root_module = test_modules.agent_present_files },
         .{ .name = "metawork-product-attachment", .root_module = test_modules.product_attachment },
         .{ .name = "metawork-product-control", .root_module = test_modules.product_control_runtime },
+        .{ .name = "metawork-product-control-account-projection", .root_module = test_modules.product_control_account_projection },
         .{ .name = "metawork-product-control-executor", .root_module = test_modules.product_control_executor },
         .{ .name = "metawork-product-control-file-preview", .root_module = test_modules.product_control_file_preview },
         .{ .name = "metawork-product-control-file-target", .root_module = test_modules.product_control_file_target },
@@ -712,6 +723,8 @@ pub fn build(b: *std.Build) void {
             b.step("test-product-task-terminal", "Run the Run terminal legality rules").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_execution)
             b.step("test-product-task-execution", "Run Product Task executor and terminal publication tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == test_modules.product_control_account_projection)
+            product_control_step.dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_control_runtime) {
             product_control_step.dependOn(&b.addRunArtifact(tests).step);
             const audit = b.addTest(.{
@@ -2025,6 +2038,7 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
     cases.addImport("image_output", modules.image_output);
     cases.addImport("video_output", modules.video_output);
     cases.addImport("app_output_file", modules.output_file);
+    cases.addImport("metawork_fs_engine", existingImport(modules.app, "metawork_fs_engine"));
     cases.addImport("product_control_file_preview", modules.product_control_file_preview);
     cases.addImport("account_coordinator", modules.account_coordinator);
     cases.addImport("models_coordinator", modules.models_coordinator);
@@ -3190,6 +3204,13 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     file_change_io.addImport("product_task_file_change_store", file_change_store);
+    // The kept copies of delivered files. Like the drafts store, it reaches
+    // the disk only through the Files port Application injects.
+    const output_store = b.createModule(.{
+        .root_source_file = b.path("src/product/task/output_store.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
     const checkpoint_record = b.createModule(.{
         .root_source_file = b.path("src/product/task/checkpoint_record.zig"),
         .target = target,
@@ -3363,6 +3384,7 @@ fn wireAgentCore(
     task_state.addImport("metawork_product_instructions", product_instructions);
     task_state.addImport("metawork_product_models_contract", models_contract);
     task_state.addImport("product_task_checkpoint_record", checkpoint_record);
+    task_state.addImport("product_task_output_store", output_store);
     task_state.addImport("product_task_attachment", task_attachment);
     task_state.addImport("product_task_deletion", task_deletion);
     task_state.addImport("product_task_recovery", task_recovery);
@@ -3432,6 +3454,7 @@ fn wireAgentCore(
     task_runtime.addImport("product_task_checkpoint_store", checkpoint_store);
     task_runtime.addImport("product_task_checkpoint_record", checkpoint_record);
     task_runtime.addImport("product_task_file_change_store", file_change_store);
+    task_runtime.addImport("product_task_output_store", output_store);
     task_runtime.addImport("product_task_attachment", task_attachment);
     task_runtime.addImport("product_task_deletion", task_deletion);
     task_runtime.addImport("product_task_recovery", task_recovery);
@@ -3451,6 +3474,7 @@ fn wireAgentCore(
     task_execution.addImport("metawork_agent_contract", agent_contract);
     task_execution.addImport("product_task_checkpoint_record", checkpoint_record);
     task_execution.addImport("product_task_checkpoint_store", checkpoint_store);
+    task_execution.addImport("product_task_output_store", output_store);
     task_execution.addImport("product_task_agent_session", task_agent_session);
     task_execution.addImport("product_task_state", task_state);
     task_execution.addImport("product_task_policy", task_policy);
@@ -3490,6 +3514,7 @@ fn wireAgentCore(
     product_task.addImport("product_task_persistence", task_persistence);
     product_task.addImport("product_task_checkpoint_store", checkpoint_store);
     product_task.addImport("product_task_file_change_store", file_change_store);
+    product_task.addImport("product_task_output_store", output_store);
     product_task.addImport("product_task_execution_binding", owned_task_execution);
     product_task.addImport("product_task_agent_session", task_agent_session);
     product_task.addImport("product_task_attachment", task_attachment);
@@ -3920,6 +3945,8 @@ fn wireAgentCore(
     app.addImport("metawork_fs_engine", app_fs_engine);
     // MCP quarantine moves go through the Files port Application injects.
     mcp_platform.addImport("metawork_fs_contract", app_fs_contract);
+    output_store.addImport("metawork_fs_contract", app_fs_contract);
+    output_store.addImport("metawork_log_contract", metawork_log_contract);
     // Product Control's drafts store (docs/product-architecture.md). It
     // reaches the disk only through the Files port Application injects.
     const product_drafts = b.createModule(.{

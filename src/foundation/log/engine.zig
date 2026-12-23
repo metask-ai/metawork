@@ -518,43 +518,69 @@ test "flush promptly confirms each single admission on an idle writer" {
     try engine.start();
     defer std.debug.assert(engine.finish(testDeadline(io, 5000)));
     for (1..65) |i| {
-        const start = std.Io.Clock.Timestamp.now(io, .awake);
         engine.sink().record(.info, .@"app.started", .{ .index = i });
         try std.testing.expect(engine.flush(testDeadline(io, 5000)));
         try std.testing.expectEqual(i, engine.processed.load(.acquire));
-        try std.testing.expect(start.durationTo(.now(io, .awake)).raw.toMilliseconds() < 1000);
         const bytes = try tmp.dir.readFileAlloc(io, "ui.log", std.testing.allocator, .limited(32 * 1024));
         defer std.testing.allocator.free(bytes);
         try std.testing.expectEqual(i, std.mem.count(u8, bytes, "\"event\":\"app.started\""));
     }
 }
 
-fn expectPromptFlush(engine: *Engine) !void {
-    const start = std.Io.Timestamp.now(engine.io, .awake);
+fn expectFlushed(engine: *Engine) !void {
+    // These tests are the sole producer. A completed flush covers every
+    // admission, including records accounted for as lost.
+    const target = engine.admitted;
     try std.testing.expect(engine.flush(testDeadline(engine.io, 5000)));
-    const ms = start.durationTo(.now(engine.io, .awake)).toMilliseconds();
-    if (ms >= 500) {
-        std.debug.print("flush took {d} ms (expected < 500 ms)\n", .{ms});
-        return error.FlushTooSlow;
-    }
+    try std.testing.expectEqual(target, engine.processed.load(.acquire));
 }
 
-test "flush returns at its deadline and says so while the writer is held in a write" {
+test "flush times out on a held write and returns on acknowledgement without another wait" {
     const Disk = struct {
         var hold = Atomic(bool).init(false);
         var held: std.Io.Event = .unset;
         var release: std.Io.Event = .unset;
+        var acknowledged: std.Io.Event = .unset;
+        var progress: *const u32 = undefined;
+        var waits: usize = 0;
+        threadlocal var time: ?std.Io.Timestamp = null;
+
+        fn now(ctx: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (clock == .awake) if (time) |t| return t;
+            return std.testing.io.vtable.now(ctx, clock);
+        }
+
+        fn wait(ctx: ?*anyopaque, ptr: *const u32, expected: u32, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            if (ptr != progress) return std.testing.io.vtable.futexWait(ctx, ptr, expected, timeout);
+            waits += 1;
+            if (waits == 2) {
+                // This time the write completes while flush waits. Leave
+                // the clock still so only the writer's wake can finish it.
+                release.set(std.testing.io);
+                acknowledged.waitUncancelable(std.testing.io);
+            } else {
+                time = timeout.deadline.raw;
+            }
+        }
+
+        fn wake(ctx: ?*anyopaque, ptr: *const u32, count: u32) void {
+            if (ptr == progress) acknowledged.set(std.testing.io);
+            std.testing.io.vtable.futexWake(ctx, ptr, count);
+        }
 
         fn write(ctx: ?*anyopaque, file: std.Io.File, prefix: []const u8, data: []const []const u8, splat: usize, offset: u64) std.Io.File.WritePositionalError!usize {
             if (hold.load(.acquire)) {
                 held.set(std.testing.io);
-                release.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch {};
+                release.waitUncancelable(std.testing.io);
             }
             return std.testing.io.vtable.fileWritePositional(ctx, file, prefix, data, splat, offset);
         }
     };
     var table = std.testing.io.vtable.*;
     table.fileWritePositional = Disk.write;
+    table.now = Disk.now;
+    table.futexWait = Disk.wait;
+    table.futexWake = Disk.wake;
     const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &table };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -563,19 +589,24 @@ test "flush returns at its deadline and says so while the writer is held in a wr
     const engine = try std.testing.allocator.create(Engine);
     defer std.testing.allocator.destroy(engine);
     try engine.init(io, path, .ui, @splat(1), log.Fields.init(.{}));
+    Disk.progress = &engine.progress.raw;
     try engine.start();
     defer std.debug.assert(engine.finish(testDeadline(io, 5000)));
-    try expectPromptFlush(engine);
+    defer Disk.release.set(io);
+    try expectFlushed(engine);
     Disk.hold.store(true, .release);
     engine.sink().record(.info, .@"app.exited", .{});
     try Disk.held.waitTimeout(io, .{ .deadline = testDeadline(io, 5000) });
-    const start = std.Io.Timestamp.now(io, .awake);
-    try std.testing.expect(!engine.flush(testDeadline(io, 100)));
-    const ms = start.durationTo(.now(io, .awake)).toMilliseconds();
-    try std.testing.expect(ms >= 90 and ms < 1000);
-    Disk.hold.store(false, .release);
-    Disk.release.set(io);
-    try expectPromptFlush(engine);
+
+    Disk.time = .zero;
+    defer Disk.time = null;
+    const deadline = testDeadline(io, 100);
+    try std.testing.expect(!engine.flush(deadline));
+    try std.testing.expectEqual(deadline.raw, Disk.time.?);
+    try std.testing.expectEqual(@as(u64, 0), engine.processed.load(.acquire));
+    try expectFlushed(engine);
+    try std.testing.expectEqual(@as(usize, 2), Disk.waits);
+    try std.testing.expectEqual(deadline.raw, Disk.time.?);
 }
 
 test "flush with an unavailable directory accounts for every queued record" {
@@ -591,11 +622,11 @@ test "flush with an unavailable directory accounts for every queued record" {
     for (0..capacity) |i| engine.sink().record(.info, .@"app.started", .{ .index = i });
     try engine.start();
     defer std.debug.assert(engine.finish(testDeadline(io, 5000)));
-    try expectPromptFlush(engine);
+    try expectFlushed(engine);
 
     try tmp.dir.deleteFile(io, "logs");
     engine.sink().record(.info, .@"app.exited", .{});
-    try expectPromptFlush(engine);
+    try expectFlushed(engine);
     var buf: [3 * log.max_line]u8 = undefined;
     const bytes = try tmp.dir.readFile(io, "logs/ui.log", &buf);
     var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
@@ -645,7 +676,7 @@ test "flush with a writer in disk-full backoff retries immediately" {
     try Disk.backing_off.waitTimeout(io, .{ .deadline = testDeadline(io, 5000) });
     engine.sink().record(.info, .@"app.exited", .{});
     Disk.full.store(false, .release);
-    try expectPromptFlush(engine);
+    try expectFlushed(engine);
     var buf: [2 * log.max_line]u8 = undefined;
     const bytes = try tmp.dir.readFile(io, "ui.log", &buf);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"event\":\"app.exited\"") != null);

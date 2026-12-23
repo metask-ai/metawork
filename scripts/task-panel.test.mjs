@@ -12294,6 +12294,137 @@ test("reply cards open workspace results directly and reuse the same tabs as the
   assert.ok(screen.getByRole("group", { name: "report.docx, 42 B" }));
 });
 
+test("an earlier turn's file opens as that turn left it, in a tab of its own, and the latest from there", async (ctx) => {
+  const outputs = [
+    "results/notes.md",
+    "results/huge.md",
+    "results/plan.docx",
+  ].map((displayPath, index) => ({
+    id: `0${index + 1}`.repeat(16),
+    displayPath,
+    redacted: false,
+    sizeBytes: "42",
+    contentVersion: "00000000000000a1",
+  }));
+  const versions = [
+    { number: 1, unavailable: null },
+    { number: 1, unavailable: "too_large" },
+    { number: 1, unavailable: null },
+  ];
+  const fixture = await renderAppFixture(
+    ctx,
+    1440,
+    { outputs },
+    {
+      "files.describe": async (target) => {
+        const version =
+          versions[outputs.findIndex(({ id }) => id === target.outputId)];
+        if (target.kind !== "outputVersion")
+          return {
+            state: "ready",
+            file: { kind: "file", sizeBytes: "64", previewable: true },
+          };
+        return version.unavailable
+          ? { state: "missing", file: null, version }
+          : {
+              state: "ready",
+              file: { kind: "file", sizeBytes: "42", previewable: true },
+              version,
+            };
+      },
+    },
+  );
+  const task = fixture.snapshot.tasks[0];
+  fixture.snapshot.capabilities.typedOutputs = true;
+  // A later turn left other content in both.
+  task.conversationOutputs = outputs.map((output) => ({
+    ...output,
+    contentVersion: "00000000000000b2",
+    sizeBytes: "64",
+    runId: task.runs[0].id,
+  }));
+  await publishAppFixture(fixture);
+  await selectRecentTask(/First task/);
+  const user = userEvent.setup({ document });
+  const card = await screen.findByRole("button", {
+    name: "Preview notes.md, Version 1, 42 B",
+  });
+  await user.click(card);
+  const panel = within(document.getElementById("task-panel"));
+  assert.ok(
+    panel.getByRole("tab", { name: "notes.md · Version 1", selected: true }),
+  );
+  assert.equal(fixture.previews.length, 1);
+  assert.deepEqual(fixture.previews[0].target, {
+    kind: "outputVersion",
+    taskId: task.id,
+    runId: task.runs[0].id,
+    outputId: outputs[0].id,
+  });
+  await act(async () =>
+    fixture.previews[0].resolve({
+      state: "ready",
+      content: "# As it was",
+      truncated: false,
+      redacted: false,
+    }),
+  );
+  // Rendered by its name, though the copy has none, and only to be read.
+  assert.ok(panel.getByRole("heading", { name: "As it was" }));
+  assert.ok(panel.getByText("Version 1"));
+  assert.ok(!panel.queryByRole("button", { name: "Refresh" }));
+  assert.ok(!panel.queryByRole("button", { name: "More file actions" }));
+
+  await user.click(panel.getByRole("button", { name: "View latest" }));
+  assert.ok(panel.getByRole("tab", { name: "notes.md", selected: true }));
+  assert.ok(panel.getByRole("tab", { name: "notes.md · Version 1" }));
+  assert.deepEqual(
+    fixture.previews[1].target,
+    workspaceTarget("results/notes.md"),
+  );
+  await act(async () =>
+    fixture.previews[1].resolve({
+      state: "ready",
+      content: "# As it is",
+      truncated: false,
+      redacted: false,
+    }),
+  );
+  assert.ok(panel.getByRole("heading", { name: "As it is" }));
+  assert.ok(!panel.queryByRole("button", { name: "View latest" }));
+
+  // Without a copy the tab says why, and reads nothing.
+  await user.click(
+    screen.getByRole("button", {
+      name: "Preview huge.md, Version 1, Too large to keep",
+    }),
+  );
+  assert.ok(
+    panel.getByRole("tab", { name: "huge.md · Version 1", selected: true }),
+  );
+  assert.ok(panel.getByText("Too large to keep"));
+  assert.ok(panel.getByRole("button", { name: "View latest" }));
+  assert.equal(fixture.previews.length, 2);
+
+  // A kind with no preview has its copy all the same. Nothing here may act on
+  // the Workspace's file, which holds other content by now.
+  await user.click(
+    screen.getByRole("button", { name: "Preview plan.docx, Version 1, 42 B" }),
+  );
+  await act(async () => fixture.previews[2].resolve({ state: "unsupported" }));
+  assert.ok(panel.getByText("This version cannot be previewed here"));
+  const tab = panel.getByRole("tab", { name: "plan.docx · Version 1" });
+  assert.equal(tab.hasAttribute("aria-keyshortcuts"), false);
+  fireEvent.contextMenu(tab);
+  assert.ok(!screen.queryByRole("menu"));
+  assert.deepEqual(
+    within(document.getElementById("task-panel-tabpanel"))
+      .getAllByRole("button")
+      .map((button) => button.textContent),
+    ["View latest"],
+  );
+});
+
 function assertOutputsWithoutTabs(panel) {
   assert.ok(panel.getByRole("searchbox", { name: "Search files" }));
   assert.ok(!panel.queryByRole("tablist", { hidden: true }));
@@ -15803,11 +15934,27 @@ function previewImageFixture(data) {
 const generatedPng =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8k8AAAAASUVORK5CYII=";
 
+function mockVideoCanvas(ctx) {
+  const canvas = window.HTMLCanvasElement.prototype;
+  // The logo can draw its displacement map on the first render in this test.
+  ctx.mock.method(canvas, "getContext", function () {
+    return {
+      createImageData: (width, height) => ({
+        data: new Uint8ClampedArray(width * height * 4),
+      }),
+      putImageData() {},
+      drawImage: (source) => {
+        this.of = source.tagName === "VIDEO" ? source.src : source.of;
+      },
+    };
+  });
+  // No encoded map to decode in jsdom, just as when getContext returns null.
+  ctx.mock.method(canvas, "toDataURL", () => "");
+}
+
 function mockVideoPlayback(ctx) {
   const media = window.HTMLMediaElement.prototype;
-  ctx.mock.method(window.HTMLCanvasElement.prototype, "getContext", () => ({
-    drawImage() {},
-  }));
+  mockVideoCanvas(ctx);
   return {
     pause: ctx.mock.method(media, "pause", () => {}),
     play: ctx.mock.method(media, "play", async () => {}),
@@ -17267,17 +17414,7 @@ for (const [name, surface, others] of [
   test(`${name} shows a video's new cover in place of the old, with nothing blank between`, async (ctx) => {
     ctx.mock.method(window.HTMLMediaElement.prototype, "pause", () => {});
     // A canvas knows the video whose frame it holds.
-    ctx.mock.method(
-      window.HTMLCanvasElement.prototype,
-      "getContext",
-      function () {
-        return {
-          drawImage: (source) => {
-            this.of = source.tagName === "VIDEO" ? source.src : source.of;
-          },
-        };
-      },
-    );
+    mockVideoCanvas(ctx);
     const reads = [];
     const load = async (target) => {
       const id = videoOutputId("wave") === target.outputId ? "wave" : "other";

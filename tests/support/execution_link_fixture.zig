@@ -745,7 +745,8 @@ pub fn main(init: std.process.Init) !void {
     if (flags.ignore_eof) while (true) {
         std.Io.sleep(init.io, .fromSeconds(1), .awake) catch {};
     };
-    logging.finish(exit, logging.deadline(init.io, 50));
+    // The failed release case reads the warning from disk after exit.
+    logging.finish(exit, logging.deadline(init.io, if (flags.fail_catalog_release) 5000 else 50));
     if (flags.expect_core_destroy) {
         const destroys = lifecycle_fixture.fake_core.runtime_destroyed;
         if (fake.shutdown_error) |err| {

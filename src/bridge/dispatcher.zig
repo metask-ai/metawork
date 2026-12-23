@@ -474,6 +474,8 @@ pub const Dispatcher = struct {
         responder: native_sdk.bridge.AsyncResponder = undefined,
         request_id_storage: [native_sdk.bridge.max_id_bytes]u8 = undefined,
         request_id_len: usize = 0,
+        /// Of a description of a kept version, as it was when asked.
+        version: ?product_control.FileVersion = null,
     };
     const FileActionInFlight = struct {
         dialog_handle: u64 = 0,
@@ -2158,7 +2160,7 @@ pub const Dispatcher = struct {
         self.beginDescription(invocation, responder) catch |err| {
             // An error here is the Bridge's own; Product records what it refuses.
             self.recordCommandFailure(@field(commands.Name, commands.describe_file), err);
-            respondFileDescription(responder, invocation.request.id, .failed, null);
+            respondFileDescription(responder, invocation.request.id, .failed, null, null);
         };
     }
     fn beginDescription(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
@@ -2172,7 +2174,7 @@ pub const Dispatcher = struct {
         self.preview_high_water = key.preview_id;
         const control = try self.requireProductControl();
         const id = self.reserveFilePreview(responder, invocation.request.id) orelse {
-            respondFileDescription(responder, invocation.request.id, .busy, null);
+            respondFileDescription(responder, invocation.request.id, .busy, null, null);
             return;
         };
         for (&self.preview_in_flight) |*slot| if (slot.active and slot.completion_id == id) {
@@ -2180,6 +2182,7 @@ pub const Dispatcher = struct {
             slot.preview_id = key.preview_id;
             slot.window_id = invocation.source.window_id;
             slot.answer = .description;
+            slot.version = control.fileVersion(parsed.value.target.value);
             break;
         };
         switch (control.beginFileDescription(id, parsed.value.target.value)) {
@@ -2283,7 +2286,7 @@ pub const Dispatcher = struct {
         switch (pending.answer) {
             .preview => respondFilePreview(pending.responder, request_id, state, result.content, result.truncated, result.redacted, media),
             .directory => respondDirectory(pending.responder, request_id, state, result.entries, result.truncated, result.redacted),
-            .description => respondFileDescription(pending.responder, request_id, state, result.description),
+            .description => respondFileDescription(pending.responder, request_id, state, result.description, pending.version),
             .thumbnail => respondThumbnail(pending.responder, request_id, state, result.thumbnail),
         }
     }
@@ -2620,16 +2623,17 @@ pub const Dispatcher = struct {
     }
 
     /// `ready` is the only state with a file, and the file carries no content,
-    /// path or digest.
-    fn respondFileDescription(responder: native_sdk.bridge.AsyncResponder, request_id: []const u8, state: product_control.FilePreviewState, description: ?product_control.FileDescription) void {
+    /// path or digest. A kept version also says which it is, and why it has no
+    /// copy when it has none.
+    fn respondFileDescription(responder: native_sdk.bridge.AsyncResponder, request_id: []const u8, state: product_control.FilePreviewState, description: ?product_control.FileDescription, version: ?product_control.FileVersion) void {
         var buffer: [256]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         const described = if (state == .ready) description else null;
-        writeFileDescription(&writer, if (state == .ready and described == null) .failed else state, described) catch unreachable;
+        writeFileDescription(&writer, if (state == .ready and described == null) .failed else state, described, version) catch unreachable;
         responder.success(request_id, writer.buffered()) catch {};
     }
 
-    fn writeFileDescription(writer: *std.Io.Writer, state: product_control.FilePreviewState, description: ?product_control.FileDescription) !void {
+    fn writeFileDescription(writer: *std.Io.Writer, state: product_control.FilePreviewState, description: ?product_control.FileDescription, version: ?product_control.FileVersion) !void {
         try writer.print("{{\"state\":\"{s}\",\"file\":", .{fileDescriptionStateName(state)});
         if (description) |file| {
             try writer.print("{{\"kind\":\"{s}\",\"sizeBytes\":\"{d}\"", .{ @tagName(file.kind), file.size_bytes });
@@ -2638,8 +2642,13 @@ pub const Dispatcher = struct {
                 .video => {},
                 .file => |value| try writer.print(",\"previewable\":{}", .{value.previewable}),
             }
-            try writer.writeAll("}}");
-        } else try writer.writeAll("null}");
+            try writer.writeByte('}');
+        } else try writer.writeAll("null");
+        if (version) |value| {
+            try writer.print(",\"version\":{{\"number\":{d},\"unavailable\":", .{value.number});
+            if (value.copy == .kept) try writer.writeAll("null}") else try writer.print("\"{s}\"}}", .{@tagName(value.copy)});
+        }
+        try writer.writeByte('}');
     }
 
     /// Every content outcome is a ready description, so the states left are
@@ -8646,7 +8655,7 @@ test "file preview async response preserves the exact bounded wire shape" {
     const described = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, @embedFile("file_description.fixture"), .{});
     defer described.deinit();
     const Description = product_control.FileDescription;
-    const Described = struct { name: []const u8, state: product_control.FilePreviewState, description: ?Description = null };
+    const Described = struct { name: []const u8, state: product_control.FilePreviewState, description: ?Description = null, version: ?product_control.FileVersion = null };
     for ([_]Described{
         .{ .name = "image", .state = .ready, .description = .{ .size_bytes = 10 * 1024 * 1024, .kind = .{ .image = .{ .width = 1600, .height = 1200 } } } },
         .{ .name = "video", .state = .ready, .description = .{ .size_bytes = 1546, .kind = .video } },
@@ -8661,9 +8670,13 @@ test "file preview async response preserves the exact bounded wire shape" {
         .{ .name = "error", .state = .failed },
         .{ .name = "error", .state = .stale_security },
         .{ .name = "error", .state = .ready },
+        .{ .name = "version", .state = .ready, .description = .{ .size_bytes = 9, .kind = .video }, .version = .{ .number = 2, .copy = .kept } },
+        .{ .name = "too_large", .state = .missing, .version = .{ .number = 1, .copy = .too_large } },
+        .{ .name = "cleared", .state = .missing, .version = .{ .number = 1, .copy = .cleared } },
+        .{ .name = "not_kept", .state = .missing, .version = .{ .number = 1, .copy = .not_kept } },
     }) |case| {
         capture.reset();
-        Dispatcher.respondFileDescription(responder, "describe", case.state, case.description);
+        Dispatcher.respondFileDescription(responder, "describe", case.state, case.description, case.version);
         var answer = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
         defer answer.deinit();
         const actual = try std.json.Stringify.valueAlloc(std.testing.allocator, answer.value.object.get("result").?, .{});

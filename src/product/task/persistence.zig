@@ -1012,9 +1012,8 @@ pub const RunWire = struct {
     /// before it began, a failed begin, an executor that did not take it),
     /// null while unknown and in history from before it was kept.
     core_received_input: ?bool = null,
-    /// Tools that never reported a result, by name, kept from the first
-    /// restore that dropped their records through every later save, for a
-    /// recovery note to call unknown (#701).
+    /// Tools that never reported a result, by name, from history that kept
+    /// only their names (#701). `tools` keeps their records now, as running.
     unfinished_tools: []const UnfinishedToolName = &.{},
     generation: u64,
     execution_generation: u64,
@@ -1042,7 +1041,7 @@ pub const RunWire = struct {
     file_change_observation: ?[]const u8 = null,
     file_changes: ?[]FileChangeWire = null,
     outputs: []OutputWire = &.{},
-    updated_output_ids: []const [32]u8 = &.{},
+    updated_outputs: []const UpdatedOutput = &.{},
     diagnostic: []const u8,
     diagnostic_truncated: bool,
     diagnostic_redacted: bool,
@@ -1183,10 +1182,14 @@ fn validateOutputs(outputs: []const OutputWire) error{Invalid}!void {
     }
 }
 
-fn validateUpdatedOutputIds(ids: []const [32]u8) error{Invalid}!void {
-    for (ids) |id| {
-        const bytes = try outputIdentity(16, &id);
+pub const UpdatedOutput = task_state.UpdatedOutput;
+
+fn validateUpdatedOutputs(outputs: []const UpdatedOutput) error{Invalid}!void {
+    for (outputs) |output| {
+        const bytes = try outputIdentity(16, &output.id);
         if (std.mem.allEqual(u8, &bytes, 0)) return error.Invalid;
+        if (output.content) |content| _ = try outputIdentity(32, &content.sha256);
+        if ((output.content == null) != (outputs[0].content == null)) return error.Invalid;
     }
 }
 
@@ -1956,62 +1959,26 @@ fn projectRun(
         .elapsed_ms = block.elapsed_ms,
         .bytes = block.bytes,
     };
-    const tool_count = countPresent(task_state.ToolView, run.tools);
+    const tool_count = countPresent(task_state.ToolView, run.tools) + run.unfinished_tools.len;
     const tools = try allocator.alloc(ToolWire, tool_count);
     errdefer allocator.free(tools);
     var tool_index: usize = 0;
     errdefer for (tools[0..tool_index]) |tool|
         if (tool.file_refs) |references| allocator.free(references);
-    for (run.tools) |entry| {
-        const tool = entry orelse continue;
-        const file_ref_count = if (tool.file_refs) |references|
-            countPresent(task_state.FileReferenceView, references)
-        else
-            0;
-        const file_refs = if (file_ref_count != 0)
-            try allocator.alloc(FileReferenceWire, file_ref_count)
-        else
-            null;
-        errdefer if (file_refs) |references| allocator.free(references);
-        if (file_refs) |references| {
-            var file_ref_index: usize = 0;
-            for (tool.file_refs.?) |reference_entry| {
-                const reference = reference_entry orelse continue;
-                references[file_ref_index] = .{
-                    .id = reference.id,
-                    .title = reference.title,
-                    .display_path = reference.display_path,
-                    .kind = reference.kind,
-                    .locator_kind = @tagName(reference.locator_kind),
-                    .locator = reference.locator,
-                    .range = if (reference.range) |range| .{
-                        .start = .{ .line = range.start.line, .column = range.start.column },
-                        .end = .{ .line = range.end.line, .column = range.end.column },
-                    } else null,
-                };
-                file_ref_index += 1;
-            }
-        }
-        tools[tool_index] = .{
-            .id = tool.id,
-            .order = tool.order,
-            .after_output_count = tool.after_output_count,
-            .name = tool.name,
-            .mcp_tool_name = tool.mcp_tool_name,
-            .input = tool.input,
-            .progress = tool.progress,
-            .content = tool.content,
-            .state = @tagName(tool.state),
-            .is_error = tool.is_error,
-            .elapsed_ms = tool.elapsed_ms,
-            .input_truncated = tool.input_truncated,
-            .progress_truncated = tool.progress_truncated,
-            .content_truncated = tool.content_truncated,
-            .redacted = tool.redacted,
-            .file_refs = file_refs,
-        };
+    for (run.tools) |*entry| if (entry.*) |*tool| {
+        tools[tool_index] = try projectTool(allocator, tool);
+        tool_index += 1;
+    };
+    for (run.unfinished_tools) |*tool| {
+        tools[tool_index] = try projectTool(allocator, tool);
         tool_index += 1;
     }
+    // Back to where each was read from among the others.
+    if (run.unfinished_tools.len != 0) std.mem.sort(ToolWire, tools, {}, struct {
+        fn before(_: void, a: ToolWire, b: ToolWire) bool {
+            return a.order < b.order;
+        }
+    }.before);
 
     const file_changes = if (run.file_change_observation != null) blk: {
         const count = countPresent(task_state.FileChangeView, run.file_changes);
@@ -2071,8 +2038,8 @@ fn projectRun(
     else
         null;
     // Allocated last: nothing after it can fail and leave it behind.
-    const unfinished_tools = try allocator.alloc(UnfinishedToolName, run.unfinished_tools.len);
-    for (unfinished_tools, run.unfinished_tools) |*saved, name| saved.* = .{ .value = name };
+    const unfinished_tools = try allocator.alloc(UnfinishedToolName, run.unfinished_tool_names.len);
+    for (unfinished_tools, run.unfinished_tool_names) |*saved, name| saved.* = .{ .value = name };
     return .{
         .id = run.id,
         .coverage = @tagName(run.coverage),
@@ -2118,7 +2085,7 @@ fn projectRun(
             null,
         .file_changes = file_changes,
         .outputs = outputs,
-        .updated_output_ids = run.updated_output_ids,
+        .updated_outputs = run.updated_outputs,
         .diagnostic = if (terminal_payload) |payload|
             run.terminal_diagnostic[0..payload.diagnostic_len]
         else
@@ -2129,6 +2096,54 @@ fn projectRun(
         .environment_fault = if (terminal_payload) |payload| if (payload.environment_fault) |*value| EnvironmentFaultWire.fromRecord(value) else null else null,
         .event_projection_failure = if (run.event_projection_failure) |failure| @tagName(failure) else null,
         .next_activity_order = run.next_activity_order,
+    };
+}
+
+fn projectTool(allocator: std.mem.Allocator, tool: *const task_state.ToolView) std.mem.Allocator.Error!ToolWire {
+    const file_ref_count = if (tool.file_refs) |references|
+        countPresent(task_state.FileReferenceView, references)
+    else
+        0;
+    const file_refs = if (file_ref_count != 0)
+        try allocator.alloc(FileReferenceWire, file_ref_count)
+    else
+        null;
+    if (file_refs) |references| {
+        var file_ref_index: usize = 0;
+        for (tool.file_refs.?) |reference_entry| {
+            const reference = reference_entry orelse continue;
+            references[file_ref_index] = .{
+                .id = reference.id,
+                .title = reference.title,
+                .display_path = reference.display_path,
+                .kind = reference.kind,
+                .locator_kind = @tagName(reference.locator_kind),
+                .locator = reference.locator,
+                .range = if (reference.range) |range| .{
+                    .start = .{ .line = range.start.line, .column = range.start.column },
+                    .end = .{ .line = range.end.line, .column = range.end.column },
+                } else null,
+            };
+            file_ref_index += 1;
+        }
+    }
+    return .{
+        .id = tool.id,
+        .order = tool.order,
+        .after_output_count = tool.after_output_count,
+        .name = tool.name,
+        .mcp_tool_name = tool.mcp_tool_name,
+        .input = tool.input,
+        .progress = tool.progress,
+        .content = tool.content,
+        .state = @tagName(tool.state),
+        .is_error = tool.is_error,
+        .elapsed_ms = tool.elapsed_ms,
+        .input_truncated = tool.input_truncated,
+        .progress_truncated = tool.progress_truncated,
+        .content_truncated = tool.content_truncated,
+        .redacted = tool.redacted,
+        .file_refs = file_refs,
     };
 }
 
@@ -2652,39 +2667,31 @@ fn restoreRun(projection: RestoreProjection, task_id: u64, wire: RunWire) Restor
     const diagnostic = try projection.alloc(wire.diagnostic.len);
     errdefer projection.free(diagnostic);
     @memcpy(diagnostic[0..wire.diagnostic.len], wire.diagnostic);
-    var completed_tools: usize = 0;
-    var unfinished_count: usize = wire.unfinished_tools.len;
-    for (wire.tools) |tool| {
-        if (!std.mem.eql(u8, tool.state, "running"))
-            completed_tools += 1
-        else
-            unfinished_count += 1;
-    }
-    // A tool that never reported a result leaves no record, but its name
-    // stays for a recovery note, which calls its result unknown (#701): the
-    // names an earlier restore kept, then those of the tools this save left
-    // running. Each later save writes them back, so they last.
     if (wire.unfinished_tools.len > task_state.max_unfinished_tool_names) return error.TaskStoreCorrupt;
-    const unfinished_tools = try projection.allocator.alloc([]u8, @min(unfinished_count, task_state.max_unfinished_tool_names));
-    var restored_unfinished: usize = 0;
+    const unfinished_tool_names = try projection.allocator.alloc([]u8, wire.unfinished_tools.len);
+    var restored_names: usize = 0;
     errdefer {
-        for (unfinished_tools[0..restored_unfinished]) |name| projection.free(name);
-        projection.allocator.free(unfinished_tools);
+        for (unfinished_tool_names[0..restored_names]) |name| projection.free(name);
+        projection.allocator.free(unfinished_tool_names);
     }
     for (wire.unfinished_tools) |name| {
         if (name.value.len == 0) return error.TaskStoreCorrupt;
-        unfinished_tools[restored_unfinished] = try projection.copy(name.value, projection.limits.max_tool_field_bytes);
-        restored_unfinished += 1;
+        unfinished_tool_names[restored_names] = try projection.copy(name.value, projection.limits.max_tool_field_bytes);
+        restored_names += 1;
     }
-    for (wire.tools) |tool| {
-        if (restored_unfinished == unfinished_tools.len) break;
-        if (!std.mem.eql(u8, tool.state, "running")) continue;
-        unfinished_tools[restored_unfinished] = try projection.copy(tool.name, projection.limits.max_tool_field_bytes);
-        restored_unfinished += 1;
+    // A tool that never reported a result is no longer running, and nothing
+    // shows it; its record stays apart for a recovery note (#720).
+    var unfinished_count: usize = 0;
+    for (wire.tools) |tool| unfinished_count += @intFromBool(std.mem.eql(u8, tool.state, "running"));
+    const unfinished_tools = try projection.allocator.alloc(task_state.ToolView, unfinished_count);
+    var restored_unfinished: usize = 0;
+    errdefer {
+        for (unfinished_tools[0..restored_unfinished]) |*tool| deinitRestoredTool(projection, tool);
+        projection.allocator.free(unfinished_tools);
     }
     const tools = try projection.allocator.alloc(
         ?task_state.ToolView,
-        completed_tools,
+        wire.tools.len - unfinished_count,
     );
     errdefer projection.allocator.free(tools);
     @memset(tools, null);
@@ -2694,9 +2701,13 @@ fn restoreRun(projection: RestoreProjection, task_id: u64, wire: RunWire) Restor
         deinitRestoredTool(projection, tool);
     };
     for (wire.tools) |tool| {
-        if (std.mem.eql(u8, tool.state, "running")) continue;
-        tools[restored_tools] = try restoreTool(projection, tool);
-        restored_tools += 1;
+        if (std.mem.eql(u8, tool.state, "running")) {
+            unfinished_tools[restored_unfinished] = try restoreTool(projection, tool);
+            restored_unfinished += 1;
+        } else {
+            tools[restored_tools] = try restoreTool(projection, tool);
+            restored_tools += 1;
+        }
     }
     const file_change_count = if (wire.file_changes) |changes| changes.len else 0;
     if (file_change_count > projection.limits.max_file_changes_per_run) return error.TaskStoreCorrupt;
@@ -2723,9 +2734,9 @@ fn restoreRun(projection: RestoreProjection, task_id: u64, wire: RunWire) Restor
             restored_file_changes += 1;
         }
     }
-    validateUpdatedOutputIds(wire.updated_output_ids) catch return error.TaskStoreCorrupt;
-    const updated_output_ids = try projection.allocator.dupe([32]u8, wire.updated_output_ids);
-    errdefer projection.allocator.free(updated_output_ids);
+    validateUpdatedOutputs(wire.updated_outputs) catch return error.TaskStoreCorrupt;
+    const updated_outputs = try projection.allocator.dupe(UpdatedOutput, wire.updated_outputs);
+    errdefer projection.allocator.free(updated_outputs);
     var outputs = try restoreOutputs(projection, task_id, wire);
     errdefer deinitRestoredOutputs(projection, &outputs);
     const model_error_storage: ?*task_state.RunModelError = if (wire.model_error) |value| saved: {
@@ -2794,6 +2805,7 @@ fn restoreRun(projection: RestoreProjection, task_id: u64, wire: RunWire) Restor
         .core_handoff = .init(core_handoff),
         .core_handoff_saved = true,
         .unfinished_tools = unfinished_tools,
+        .unfinished_tool_names = unfinished_tool_names,
         .generation = wire.generation,
         .execution_generation = wire.execution_generation,
         .execution_protocol = parseEnum(task_state.Protocol, wire.execution_protocol) orelse
@@ -2834,7 +2846,7 @@ fn restoreRun(projection: RestoreProjection, task_id: u64, wire: RunWire) Restor
             null,
         .file_changes = file_changes,
         .outputs = outputs,
-        .updated_output_ids = updated_output_ids,
+        .updated_outputs = updated_outputs,
         .file_changes_known_loss = interrupted or
             (wire.file_change_observation != null and
                 std.mem.eql(u8, wire.file_change_observation.?, "incomplete")),
@@ -3479,8 +3491,10 @@ fn deinitRestoredRunInput(
 
 fn deinitRestoredRun(projection: RestoreProjection, run: *task_state.RunRecord) void {
     std.debug.assert(run.execution == null);
-    for (run.unfinished_tools) |name| projection.free(name);
+    for (run.unfinished_tools) |*tool| deinitRestoredTool(projection, tool);
     projection.allocator.free(run.unfinished_tools);
+    for (run.unfinished_tool_names) |name| projection.free(name);
+    projection.allocator.free(run.unfinished_tool_names);
     for (run.tools) |*entry| {
         const tool = &(entry.* orelse continue);
         deinitRestoredTool(projection, tool);
@@ -3494,7 +3508,7 @@ fn deinitRestoredRun(projection: RestoreProjection, run: *task_state.RunRecord) 
     }
     projection.allocator.free(run.file_changes);
     deinitRestoredOutputs(projection, &run.outputs);
-    projection.allocator.free(run.updated_output_ids);
+    projection.allocator.free(run.updated_outputs);
     projection.allocator.free(run.commentary_ends);
     deinitRestoredRunInput(projection, &run.input);
     for (run.additional_inputs) |entry| if (entry) |record| {
@@ -4689,7 +4703,7 @@ fn validateTask(task: TaskWire, limits: Limits) !void {
             }
         }
         try validateOutputs(run.outputs);
-        try validateUpdatedOutputIds(run.updated_output_ids);
+        try validateUpdatedOutputs(run.updated_outputs);
         if ((run.file_change_observation == null) != (run.file_changes == null))
             return error.Invalid;
         if (run.file_change_observation) |observation| {
@@ -7820,7 +7834,7 @@ test "a continuation names an earlier Run of its own Task" {
         runs[1].recovery_source_run_id = source;
         try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));
     }
-    // The unreported tools a restore kept are a bounded list of names.
+    // The unreported tools earlier history kept are a bounded list of names.
     runs[1].recovery_source_run_id = 1;
     runs[1].unfinished_tools = &.{.{ .value = "" }};
     try std.testing.expectError(error.Invalid, validateTask(task, testLimits()));

@@ -300,15 +300,20 @@ pub fn validateRecoveryNote(note: []const u8) RecoveryNoteError!void {
 /// Whether text holds `<system-reminder` or `</system-reminder`, in any case:
 /// the tag Core wraps context blocks in and refuses inside one.
 pub fn containsReservedTag(text: []const u8) bool {
-    const tag = "system-reminder";
     var index: usize = 0;
     while (std.mem.indexOfScalarPos(u8, text, index, '<')) |open| : (index = open + 1) {
-        var start = open + 1;
-        if (start < text.len and text[start] == '/') start += 1;
-        if (text.len - start < tag.len) continue;
-        if (std.ascii.eqlIgnoreCase(text[start..][0..tag.len], tag)) return true;
+        if (reservedTagLen(text[open..]) != 0) return true;
     }
     return false;
+}
+
+/// The length of the reserved tag `text` begins with, 0 when it does not.
+pub fn reservedTagLen(text: []const u8) usize {
+    const tag = "system-reminder";
+    if (text.len == 0 or text[0] != '<') return 0;
+    const start: usize = if (text.len > 1 and text[1] == '/') 2 else 1;
+    if (text.len - start < tag.len or !std.ascii.eqlIgnoreCase(text[start..][0..tag.len], tag)) return 0;
+    return start + tag.len;
 }
 
 test "a recovery note is refused when Core would refuse its block" {

@@ -1590,6 +1590,16 @@ function AppContent() {
                     ? taskPanel.openWorkspaceFile
                     : undefined
                 }
+                onPreviewOutputVersion={
+                  taskPanel.workspaceFilesAvailable
+                    ? taskPanel.openOutputVersion
+                    : undefined
+                }
+                onPreviewLatestOutput={
+                  taskPanel.workspaceFilesAvailable
+                    ? taskPanel.openLatestOutput
+                    : undefined
+                }
                 onOpenSentAttachment={(target, name, opener) => {
                   attachmentViewerOpener.current = opener;
                   setAttachmentViewer({ media: target, name });

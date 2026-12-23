@@ -77,7 +77,7 @@ pub const Subject = union(enum) {
     /// cannot show.
     fn video(self: Subject, _: file_target.Location) VideoRule {
         return switch (self) {
-            .file => |target| if (target == .output) .recognized else .none,
+            .file => |target| if (target == .output or target == .output_version) .recognized else .none,
             .directory, .draft_attachment, .task_attachment => .none,
         };
     }
