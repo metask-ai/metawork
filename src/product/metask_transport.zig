@@ -15,6 +15,8 @@ pub const RequestKind = enum {
     models,
     /// How busy each model is now.
     model_load,
+    /// How fast each model uses up quota now.
+    model_ratios,
     revoke,
 };
 

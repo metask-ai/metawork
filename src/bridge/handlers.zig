@@ -399,7 +399,8 @@ pub const InboxPeopleRead = struct {
     requestId: []const u8,
 };
 
-pub const ModelsLoadRead = struct {
+/// Either read of the model menu.
+pub const ModelsMenuRead = struct {
     generation: []const u8,
     requestId: []const u8,
 };

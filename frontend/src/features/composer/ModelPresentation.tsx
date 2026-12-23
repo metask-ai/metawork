@@ -1,4 +1,4 @@
-import type { ModelLoadLevel } from "../../contracts/model-load.ts";
+import type { ModelLoadLevel } from "../../contracts/model-menu.ts";
 import { useI18n } from "../../i18n/context.ts";
 
 /**
@@ -7,13 +7,19 @@ import { useI18n } from "../../i18n/context.ts";
  */
 export type ModelLoadState = ModelLoadLevel | "pending" | "unknown" | "failed";
 
+/**
+ * A model's usage multiplier, or why there is none: its answer has not come,
+ * the answer gives this model none, or no answer could be had.
+ */
+export type ModelMultiplier = number | "pending" | "none" | "failed";
+
 /** Optional display data only. The catalog itself supplies none of it. */
 export type ModelPresentation = {
   recommendation?: string;
   description?: string;
   load?: ModelLoadState;
   aaScore?: number;
-  multiplier?: number;
+  multiplier?: ModelMultiplier;
 };
 
 const bars = { normal: 1, busy: 2, congested: 3, recovering: 2 } as const;
@@ -35,7 +41,7 @@ export function ModelLoad({
           ? "\u00a0"
           : t(
               load === "failed"
-                ? "model_picker.load.failed"
+                ? "model_picker.check_failed"
                 : "model_picker.unknown",
             )}
       </span>
@@ -97,10 +103,21 @@ export function ModelMetrics({
           <dd className="model-picker-score">{aaScore}</dd>
         </dl>
       )}
-      {multiplier != null && (
+      {multiplier !== undefined && multiplier !== "none" && (
         <dl className="model-picker-detail-section model-picker-fact">
           <dt>{t("model_picker.multiplier")}</dt>
-          <dd>{multiplier}×</dd>
+          <dd>
+            {/* The line keeps its height while the answer is on its way. */}
+            {multiplier === "pending" ? (
+              "\u00a0"
+            ) : multiplier === "failed" ? (
+              <span className="model-picker-fact-note">
+                {t("model_picker.check_failed")}
+              </span>
+            ) : (
+              `${multiplier}×`
+            )}
+          </dd>
         </dl>
       )}
     </>

@@ -25,7 +25,7 @@ const attachment_grant = @import("attachment_grant.zig");
 const notification_text = @import("notification_text.zig");
 
 const product_handler_count = commands.product.len;
-const async_product_handler_count = 34;
+const async_product_handler_count = 35;
 const file_action_timer_id: u64 = 0x4d574f55;
 const renderer_errors_timer_id: u64 = 0x4d575245;
 const preview_timer_id: u64 = 0x4d574950;
@@ -341,9 +341,10 @@ pub const ModelsHost = struct {
     context: *anyopaque,
     refresh_catalog_fn: *const fn (*anyopaque) models_contract.CommandResult,
     reset_store_fn: *const fn (*anyopaque, u64) models_contract.CommandResult,
-    /// Answers the newest read once, at once or later; one it replaces is
-    /// the caller's to settle.
-    read_load_fn: *const fn (*anyopaque, models_contract.ModelLoadSink) void,
+    /// Each answers its newest read once, at once or later; one it replaces
+    /// is the caller's to settle.
+    read_load_fn: *const fn (*anyopaque, models_contract.MenuSink(.load)) void,
+    read_ratios_fn: *const fn (*anyopaque, models_contract.MenuSink(.ratio)) void,
 
     fn refreshCatalog(self: ModelsHost) models_contract.CommandResult {
         return self.refresh_catalog_fn(self.context);
@@ -407,27 +408,45 @@ const PendingReply = struct {
     }
 };
 
-/// A read of the models' load the Renderer is waiting on.
-const ModelLoadRead = struct {
-    reply: PendingReply,
-    request_id: u64,
+const MenuReadState = enum { ready, superseded, unavailable };
 
-    const State = enum { ready, superseded, unavailable };
+/// A read for the model menu the Renderer is waiting on.
+fn PendingMenuRead(comptime fact: models_contract.MenuFact) type {
+    return struct {
+        reply: PendingReply,
+        request_id: u64,
 
-    fn write(self: *const ModelLoadRead, writer: *std.Io.Writer, state: State, models: []const models_contract.ModelLoad) std.Io.Writer.Error!void {
-        var json: std.json.Stringify = .{ .writer = writer };
-        try json.beginObject();
-        try json.objectField("requestId");
-        try json.print("\"{d}\"", .{self.request_id});
-        try json.objectField("state");
-        try json.write(state);
-        try json.objectField("models");
-        try json.beginArray();
-        for (models) |model| try json.write(.{ .modelId = model.model_id, .level = model.level });
-        try json.endArray();
-        try json.endObject();
-    }
-};
+        const command = switch (fact) {
+            .load => commands.models_read_load,
+            .ratio => commands.models_read_ratios,
+        };
+
+        fn write(self: *const @This(), writer: *std.Io.Writer, state: MenuReadState, models: []const fact.Model()) std.Io.Writer.Error!void {
+            var json: std.json.Stringify = .{ .writer = writer };
+            try json.beginObject();
+            try json.objectField("requestId");
+            try json.print("\"{d}\"", .{self.request_id});
+            try json.objectField("state");
+            try json.write(state);
+            try json.objectField("models");
+            try json.beginArray();
+            for (models) |model| switch (fact) {
+                .load => try json.write(.{ .modelId = model.model_id, .level = model.level }),
+                .ratio => {
+                    try json.beginObject();
+                    try json.objectField("modelId");
+                    try json.write(model.model_id);
+                    // The shortest digits that read back as this number.
+                    try json.objectField("ratio");
+                    try json.print("{d}", .{model.ratio});
+                    try json.endObject();
+                },
+            };
+            try json.endArray();
+            try json.endObject();
+        }
+    };
+}
 
 pub const Dispatcher = struct {
     const PreviewRelease = struct {
@@ -517,7 +536,10 @@ pub const Dispatcher = struct {
     mcp_draft_probe: ?PendingReply = null,
     mcp_draft_add: ?PendingReply = null,
     models_host: ?ModelsHost = null,
-    model_load: ?ModelLoadRead = null,
+    menu_reads: struct {
+        load: ?PendingMenuRead(.load) = null,
+        ratio: ?PendingMenuRead(.ratio) = null,
+    } = .{},
     inbox_host: ?InboxHost = null,
     feedback_host: ?FeedbackHost = null,
     settings_host: ?SettingsHost = null,
@@ -841,7 +863,8 @@ pub const Dispatcher = struct {
         self.registered_async_handlers[30] = self.asyncHandler(commands.drafts_write, beginDraftWrite, "Drafts are unavailable");
         self.registered_async_handlers[31] = self.asyncHandler(commands.drafts_import_legacy, beginDraftImport, "Drafts are unavailable");
         self.registered_async_handlers[32] = self.asyncHandler(commands.media_thumbnail, beginMediaThumbnail, "Thumbnail rejected");
-        self.registered_async_handlers[33] = self.asyncHandler(commands.models_read_load, beginModelLoad, "Model load is unavailable");
+        self.registered_async_handlers[33] = self.asyncHandler(commands.models_read_load, MenuReader(.load).begin, "Model load is unavailable");
+        self.registered_async_handlers[34] = self.asyncHandler(commands.models_read_ratios, MenuReader(.ratio).begin, "Model ratios are unavailable");
         return .{
             .policy = policy,
             .registry = .{ .handlers = &self.registered_handlers },
@@ -857,7 +880,7 @@ pub const Dispatcher = struct {
         }
         self.finishMcpHttpDraft("unavailable");
         self.cancelMcpDraftAdd();
-        self.finishModelLoad(.unavailable, &.{});
+        self.settleMenuReads();
         self.settleDialogs();
     }
 
@@ -870,7 +893,7 @@ pub const Dispatcher = struct {
 
     pub fn assertQuiescent(self: *Dispatcher) void {
         self.callbacks.assertQuiescent();
-        std.debug.assert(self.mcp_draft_probe == null and self.mcp_draft_add == null and self.model_load == null);
+        std.debug.assert(self.mcp_draft_probe == null and self.mcp_draft_add == null and self.menu_reads.load == null and self.menu_reads.ratio == null);
         for (self.dialogs) |entry| std.debug.assert(!entry.active);
     }
 
@@ -908,7 +931,7 @@ pub const Dispatcher = struct {
     pub fn breakConnection(self: *Dispatcher) void {
         self.finishMcpHttpDraft("unavailable");
         self.cancelMcpDraftAdd();
-        self.finishModelLoad(.unavailable, &.{});
+        self.settleMenuReads();
         self.settleDialogs();
         if (self.inbox_host) |host| host.cancel_fn(host.context);
         self.cancelFileActionConnection();
@@ -1154,7 +1177,7 @@ pub const Dispatcher = struct {
         if (self.control) |control| control.cancelSnapshot();
         self.cancelPreviewConnection();
         if (self.inbox_host) |host| host.cancel_fn(host.context);
-        self.finishModelLoad(.unavailable, &.{});
+        self.settleMenuReads();
         self.settleDialogs();
         self.cancelFileActionConnection();
         const previous = self.delivery.connectedGeneration();
@@ -3823,38 +3846,52 @@ pub const Dispatcher = struct {
         );
     }
 
-    fn beginModelLoad(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
-        var callback = try self.callbacks.enter();
-        defer callback.deinit();
-        try self.requireManagementAuthority(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(handlers.ModelsLoadRead, invocation.request.payload);
-        defer parsed.deinit();
-        try self.delivery.validateConnection(try handlers.parseWireId(parsed.value.generation), invocation.source.window_id);
-        const request_id = try handlers.parseWireId(parsed.value.requestId);
-        if (request_id == 0) return error.InvalidBridgePayload;
-        self.finishModelLoad(.superseded, &.{});
-        self.model_load = .{ .reply = .init(responder, invocation.request.id), .request_id = request_id };
-        const host = self.models_host orelse return self.finishModelLoad(.unavailable, &.{});
-        host.read_load_fn(host.context, .{ .context = self, .answer_fn = answerModelLoad });
+    /// The two reads of the model menu, each with its own command and answer.
+    fn MenuReader(comptime fact: models_contract.MenuFact) type {
+        return struct {
+            fn begin(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
+                var callback = try self.callbacks.enter();
+                defer callback.deinit();
+                try self.requireManagementAuthority(invocation.source.window_id);
+                var parsed = try handlers.parsePayload(handlers.ModelsMenuRead, invocation.request.payload);
+                defer parsed.deinit();
+                try self.delivery.validateConnection(try handlers.parseWireId(parsed.value.generation), invocation.source.window_id);
+                const request_id = try handlers.parseWireId(parsed.value.requestId);
+                if (request_id == 0) return error.InvalidBridgePayload;
+                finish(self, .superseded, &.{});
+                @field(self.menu_reads, @tagName(fact)) = .{ .reply = .init(responder, invocation.request.id), .request_id = request_id };
+                const host = self.models_host orelse return finish(self, .unavailable, &.{});
+                const read = switch (fact) {
+                    .load => host.read_load_fn,
+                    .ratio => host.read_ratios_fn,
+                };
+                read(host.context, .{ .context = self, .answer_fn = answer });
+            }
+
+            fn answer(context: *anyopaque, models: ?[]const fact.Model()) void {
+                finish(@ptrCast(@alignCast(context)), if (models == null) .unavailable else .ready, models orelse &.{});
+            }
+
+            fn finish(self: *Dispatcher, state: MenuReadState, models: []const fact.Model()) void {
+                const slot = &@field(self.menu_reads, @tagName(fact));
+                const read = slot.* orelse return;
+                slot.* = null;
+                var response: std.Io.Writer.Allocating = .init(self.allocator);
+                defer response.deinit();
+                if (read.write(&response.writer, state, models)) |_| return read.reply.success(response.written()) else |err| {
+                    self.recordCommandFailure(@field(commands.Name, @TypeOf(read).command), err);
+                }
+                var buffer: [128]u8 = undefined;
+                var fixed: std.Io.Writer = .fixed(&buffer);
+                read.write(&fixed, .unavailable, &.{}) catch unreachable;
+                read.reply.success(fixed.buffered());
+            }
+        };
     }
 
-    fn answerModelLoad(context: *anyopaque, models: ?[]const models_contract.ModelLoad) void {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        self.finishModelLoad(if (models == null) .unavailable else .ready, models orelse &.{});
-    }
-
-    fn finishModelLoad(self: *Dispatcher, state: ModelLoadRead.State, models: []const models_contract.ModelLoad) void {
-        const read = self.model_load orelse return;
-        self.model_load = null;
-        var response: std.Io.Writer.Allocating = .init(self.allocator);
-        defer response.deinit();
-        if (read.write(&response.writer, state, models)) |_| return read.reply.success(response.written()) else |err| {
-            self.recordCommandFailure(@field(commands.Name, commands.models_read_load), err);
-        }
-        var buffer: [128]u8 = undefined;
-        var fixed: std.Io.Writer = .fixed(&buffer);
-        read.write(&fixed, .unavailable, &.{}) catch unreachable;
-        read.reply.success(fixed.buffered());
+    /// Nobody can answer a read of the model menu any more.
+    fn settleMenuReads(self: *Dispatcher) void {
+        inline for (comptime std.enums.values(models_contract.MenuFact)) |fact| MenuReader(fact).finish(self, .unavailable, &.{});
     }
 
     fn modelsSetReasoningEffort(
@@ -9799,7 +9836,10 @@ test "Dispatcher validates authority before domain calls and preserves committed
             return refreshModels(context);
         }
 
-        fn readModelLoad(_: *anyopaque, _: models_contract.ModelLoadSink) void {
+        fn readModelLoad(_: *anyopaque, _: models_contract.MenuSink(.load)) void {
+            unreachable;
+        }
+        fn readModelRatios(_: *anyopaque, _: models_contract.MenuSink(.ratio)) void {
             unreachable;
         }
     };
@@ -9863,6 +9903,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
         .refresh_catalog_fn = Harness.refreshModels,
         .reset_store_fn = Harness.resetModels,
         .read_load_fn = Harness.readModelLoad,
+        .read_ratios_fn = Harness.readModelRatios,
     });
     dispatcher.setFeedbackHost(.{ .context = &harness, .submit_fn = Harness.submitFeedback, .stage_fn = Harness.stageFeedback, .describe_fn = Harness.describeFeedback });
     dispatcher.setInboxHost(.{ .context = &harness, .retry_fn = Harness.retryInbox, .load_earlier_fn = Harness.loadEarlierInbox, .mark_read_fn = Harness.markInboxRead, .read_conversation_fn = Harness.readInboxConversation, .read_task_fn = Harness.readInboxTask, .open_file_fn = Harness.openInboxFile, .send_fn = Harness.sendInbox, .list_people_fn = Harness.listInboxPeople, .cancel_fn = Harness.cancelInbox });
@@ -12586,9 +12627,10 @@ test "the Office card's answer decodes the Renderer's exact payload and reaches 
     }) |invalid| try std.testing.expect(Host.contains(Host.dispatch(native, source, &output, invalid), "handler_failed"));
 }
 
-test "a load read answers its own request once, and a newer one or a lost connection settles it" {
+test "a menu read answers its own request once, and a newer one of its kind or a lost connection settles it" {
     const Host = struct {
-        read: ?models_contract.ModelLoadSink = null,
+        read: ?models_contract.MenuSink(.load) = null,
+        ratios: ?models_contract.MenuSink(.ratio) = null,
         reads: usize = 0,
         response: [4096]u8 = undefined,
         response_len: usize = 0,
@@ -12610,10 +12652,14 @@ test "a load read answers its own request once, and a newer one or a lost connec
         fn reset(_: *anyopaque, _: u64) models_contract.CommandResult {
             unreachable;
         }
-        fn load(context: *anyopaque, read: models_contract.ModelLoadSink) void {
+        fn load(context: *anyopaque, read: models_contract.MenuSink(.load)) void {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.read = read;
             self.reads += 1;
+        }
+        fn readRatios(context: *anyopaque, read: models_contract.MenuSink(.ratio)) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.ratios = read;
         }
         fn receive(context: *anyopaque, _: native_sdk.bridge.Source, bytes: []const u8) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(context));
@@ -12622,11 +12668,14 @@ test "a load read answers its own request once, and a newer one or a lost connec
             self.responses += 1;
         }
         fn invoke(self: *@This(), native: native_sdk.bridge.Dispatcher, window_id: u64, id: []const u8, generation: u64, rest: []const u8) !void {
+            return self.invokeCommand(commands.models_read_load, native, window_id, id, generation, rest);
+        }
+        fn invokeCommand(self: *@This(), command: []const u8, native: native_sdk.bridge.Dispatcher, window_id: u64, id: []const u8, generation: u64, rest: []const u8) !void {
             var bytes: [256]u8 = undefined;
             const payload = try std.fmt.bufPrint(&bytes, "{{\"generation\":\"{d}\"{s}}}", .{ generation, rest });
-            const handler = native.async_registry.find(commands.models_read_load).?;
+            const handler = native.async_registry.find(command).?;
             const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = window_id };
-            try handler.invoke_fn(handler.context, .{ .request = .{ .id = id, .command = commands.models_read_load, .payload = payload }, .source = source }, .{ .context = self, .source = source, .respond_fn = receive });
+            try handler.invoke_fn(handler.context, .{ .request = .{ .id = id, .command = command, .payload = payload }, .source = source }, .{ .context = self, .source = source, .respond_fn = receive });
         }
         fn expect(self: *@This(), responses: usize, id: []const u8, needle: []const u8) !void {
             try std.testing.expectEqual(responses, self.responses);
@@ -12636,7 +12685,7 @@ test "a load read answers its own request once, and a newer one or a lost connec
         }
     };
     var harness: Host = .{};
-    // The load never touches Product Control.
+    // Neither read touches Product Control.
     var dispatcher = try Dispatcher.init(std.testing.allocator, undefined, undefined, undefined, .{
         .context = &harness,
         .wake_fn = Host.wake,
@@ -12652,7 +12701,7 @@ test "a load read answers its own request once, and a newer one or a lost connec
     }, .{}, 3);
     dispatcher.control = null;
     defer dispatcher.deinit();
-    dispatcher.setModelsHost(.{ .context = &harness, .refresh_catalog_fn = Host.refresh, .reset_store_fn = Host.reset, .read_load_fn = Host.load });
+    dispatcher.setModelsHost(.{ .context = &harness, .refresh_catalog_fn = Host.refresh, .reset_store_fn = Host.reset, .read_load_fn = Host.load, .read_ratios_fn = Host.readRatios });
     const native = dispatcher.register(@import("policy.zig").product(.release));
     const source: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
     const connect = "{\"id\":\"c\",\"command\":\"" ++ commands.connect ++ "\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}";
@@ -12690,22 +12739,45 @@ test "a load read answers its own request once, and a newer one or a lost connec
     harness.read.?.answer(&.{});
     try std.testing.expectEqual(@as(usize, 7), harness.responses);
 
+    // The ratios have a command and an answer of their own: neither read
+    // settles the other, and every number goes out as it came.
+    try harness.invokeCommand(commands.models_read_ratios, native, 3, "bad ratio", generation, ",\"requestId\":\"0\"");
+    try harness.expect(8, "bad ratio", "handler_failed");
+    try harness.invoke(native, 3, "load", generation, ",\"requestId\":\"20\"");
+    try harness.invokeCommand(commands.models_read_ratios, native, 3, "ratio", generation, ",\"requestId\":\"9\"");
+    try std.testing.expectEqual(@as(usize, 8), harness.responses);
+    harness.ratios.?.answer(&.{
+        .{ .model_id = "kimi-k3.1-pro", .ratio = 1.19 },
+        .{ .model_id = "glm-5.3-flash", .ratio = 0.059 },
+        .{ .model_id = "glm-5.3", .ratio = 1 },
+        .{ .model_id = "a \"quoted\" id", .ratio = 12.5 },
+    });
+    try harness.expect(9, "ratio", std.mem.trimEnd(u8, @embedFile("model_ratios.fixture"), "\r\n"));
+    try harness.invokeCommand(commands.models_read_ratios, native, 3, "older ratio", generation, ",\"requestId\":\"10\"");
+    try harness.invokeCommand(commands.models_read_ratios, native, 3, "newer ratio", generation, ",\"requestId\":\"11\"");
+    try harness.expect(10, "older ratio", "{\"requestId\":\"10\",\"state\":\"superseded\",\"models\":[]}");
+    harness.ratios.?.answer(null);
+    try harness.expect(11, "newer ratio", "{\"requestId\":\"11\",\"state\":\"unavailable\",\"models\":[]}");
+    harness.read.?.answer(&.{});
+    try harness.expect(12, "load", "{\"requestId\":\"20\",\"state\":\"ready\",\"models\":[]}");
+
     // Not learned, a connection replaced or lost, and no Host all say so.
     try harness.invoke(native, 3, "third", generation, ",\"requestId\":\"10\"");
     harness.read.?.answer(null);
-    try harness.expect(8, "third", "{\"requestId\":\"10\",\"state\":\"unavailable\",\"models\":[]}");
+    try harness.expect(13, "third", "{\"requestId\":\"10\",\"state\":\"unavailable\",\"models\":[]}");
     try harness.invoke(native, 3, "fourth", generation, ",\"requestId\":\"11\"");
     _ = native.dispatch(connect, source, &output);
-    try harness.expect(9, "fourth", "\"state\":\"unavailable\"");
+    try harness.expect(14, "fourth", "\"state\":\"unavailable\"");
     const next = dispatcher.productDelivery().connectedGeneration().?;
     try harness.invoke(native, 3, "fifth", next, ",\"requestId\":\"12\"");
+    try harness.invokeCommand(commands.models_read_ratios, native, 3, "fifth ratio", next, ",\"requestId\":\"12\"");
     dispatcher.breakConnection();
-    try harness.expect(10, "fifth", "\"state\":\"unavailable\"");
+    try harness.expect(16, "fifth ratio", "\"state\":\"unavailable\"");
     _ = native.dispatch(connect, source, &output);
     dispatcher.setModelsHost(null);
     try harness.invoke(native, 3, "sixth", dispatcher.productDelivery().connectedGeneration().?, ",\"requestId\":\"13\"");
-    try harness.expect(11, "sixth", "\"state\":\"unavailable\"");
-    try std.testing.expectEqual(@as(usize, 5), harness.reads);
+    try harness.expect(17, "sixth", "\"state\":\"unavailable\"");
+    try std.testing.expectEqual(@as(usize, 6), harness.reads);
 }
 
 test "Task and project pin Bridge receipts follow the Product owner" {

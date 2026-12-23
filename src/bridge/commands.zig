@@ -116,6 +116,7 @@ pub const account_open_account_page = "metawork.account.openAccountPage";
 pub const models_refresh_catalog = "metawork.models.refreshCatalog";
 pub const models_reset_store = "metawork.models.resetStore";
 pub const models_read_load = "metawork.models.readLoad";
+pub const models_read_ratios = "metawork.models.readRatios";
 pub const models_set_reasoning_effort = "metawork.models.setReasoningEffort";
 pub const custom_provider_create = "metawork.models.customProviders.create";
 pub const builtin_provider_create = "metawork.models.builtinProviders.create";
@@ -276,6 +277,7 @@ pub const product = [_][]const u8{
     models_refresh_catalog,
     models_reset_store,
     models_read_load,
+    models_read_ratios,
     models_set_reasoning_effort,
     custom_provider_create,
     builtin_provider_create,

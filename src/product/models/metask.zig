@@ -1,4 +1,5 @@
-//! Models-owned Metask provider catalog and model load policy.
+//! Models-owned Metask provider policy: the catalog, and what the model menu
+//! reads of its models.
 const std = @import("std");
 const builtin = @import("builtin");
 const contract = @import("metawork_product_models_contract");
@@ -7,6 +8,7 @@ const transport_api = @import("metask_transport");
 
 pub const models_url = "https://www.metask-ai.com/v1/models";
 pub const model_load_url = "https://www.metask-ai.com/v1/model-load";
+pub const model_ratios_url = "https://www.metask-ai.com/api/models/ratios";
 pub const anthropic_messages_url = contract.metask_anthropic_messages_url;
 
 pub const Limits = struct {
@@ -592,56 +594,108 @@ fn fetch(
     return parse(allocator, response.body);
 }
 
-/// The load of the models the gateway answered for, once. A model it left
-/// out, and a level this version does not know, are not in it.
-pub const ModelLoads = struct {
-    arena: std.heap.ArenaAllocator,
-    models: []const contract.ModelLoad,
-
-    /// Asks with the token of this request, which is not kept.
-    pub fn load(
-        allocator: std.mem.Allocator,
-        transport: transport_api.Transport,
-        access_token: []const u8,
-        principal: []const u8,
-        control: ?transport_api.RequestControl,
-        http: *contract.CatalogHttp,
-    ) Error!ModelLoads {
-        return fetch(ModelLoads, parse, .model_load, allocator, transport, access_token, principal, control, http);
-    }
-
-    pub fn deinit(self: *ModelLoads) void {
-        self.arena.deinit();
-        self.* = undefined;
-    }
-
-    const Response = struct {
-        object: []const u8,
-        data: []const struct { model_id: []const u8, level: []const u8 },
+/// What the gateway answered of one menu fact, once. A model it left out, or
+/// said nothing usable of, is not in it; an answer of another shape is refused
+/// whole.
+pub fn MenuAnswer(comptime fact: contract.MenuFact) type {
+    const Wire = switch (fact) {
+        .load => LoadsWire,
+        .ratio => RatiosWire,
     };
+    return struct {
+        arena: std.heap.ArenaAllocator,
+        models: []const Model,
 
-    fn parse(allocator: std.mem.Allocator, body: []const u8) Error!ModelLoads {
-        var scratch = try JsonScratch.init(allocator, body);
-        defer scratch.deinit();
-        const response = try scratch.parse(Response, body);
-        if (!std.mem.eql(u8, response.object, "list")) return error.ProtocolInvalid;
-        if (response.data.len > contract.Limits.model_entries) return error.CatalogTooLarge;
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        errdefer arena.deinit();
-        const models = arena.allocator().alloc(contract.ModelLoad, response.data.len) catch return error.OutOfMemory;
-        var count: usize = 0;
-        for (response.data, 0..) |entry, index| {
-            const id = try ModelId.init(entry.model_id);
-            for (response.data[0..index]) |existing| if (std.mem.eql(u8, existing.model_id, id.view()))
-                return error.ProtocolInvalid;
-            models[count] = .{
-                .level = std.meta.stringToEnum(contract.ModelLoadLevel, entry.level) orelse continue,
-                .model_id = arena.allocator().dupe(u8, id.view()) catch return error.OutOfMemory,
-            };
-            count += 1;
+        const Self = @This();
+        const Model = fact.Model();
+
+        /// Asks with the token of this request, which is not kept.
+        pub fn load(
+            allocator: std.mem.Allocator,
+            transport: transport_api.Transport,
+            access_token: []const u8,
+            principal: []const u8,
+            control: ?transport_api.RequestControl,
+            http: *contract.CatalogHttp,
+        ) Error!Self {
+            return fetch(Self, parse, Wire.kind, allocator, transport, access_token, principal, control, http);
         }
-        return .{ .arena = arena, .models = models[0..count] };
+
+        pub fn deinit(self: *Self) void {
+            self.arena.deinit();
+            self.* = undefined;
+        }
+
+        fn parse(allocator: std.mem.Allocator, body: []const u8) Error!Self {
+            var scratch = try JsonScratch.init(allocator, body);
+            defer scratch.deinit();
+            const entries = try (try scratch.parse(Wire, body)).entries();
+            if (entries.len > contract.Limits.model_entries) return error.CatalogTooLarge;
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            errdefer arena.deinit();
+            const models = arena.allocator().alloc(Model, entries.len) catch return error.OutOfMemory;
+            var count: usize = 0;
+            for (entries, 0..) |entry, index| {
+                const id = try ModelId.init(@field(entry, Wire.id_field));
+                for (entries[0..index]) |existing| if (std.mem.eql(u8, @field(existing, Wire.id_field), id.view()))
+                    return error.ProtocolInvalid;
+                const owned = arena.allocator().dupe(u8, id.view()) catch return error.OutOfMemory;
+                models[count] = entry.model(owned) orelse continue;
+                count += 1;
+            }
+            return .{ .arena = arena, .models = models[0..count] };
+        }
+    };
+}
+
+const LoadsWire = struct {
+    object: []const u8,
+    data: []const Entry,
+
+    const kind: transport_api.RequestKind = .model_load;
+    const id_field = "model_id";
+
+    fn entries(self: LoadsWire) Error![]const Entry {
+        if (!std.mem.eql(u8, self.object, "list")) return error.ProtocolInvalid;
+        return self.data;
     }
+
+    const Entry = struct {
+        model_id: []const u8,
+        level: []const u8,
+
+        /// A level this version does not know says nothing.
+        fn model(self: Entry, owned_id: []const u8) ?contract.ModelLoad {
+            return .{ .model_id = owned_id, .level = std.meta.stringToEnum(contract.ModelLoadLevel, self.level) orelse return null };
+        }
+    };
+};
+
+const RatiosWire = struct {
+    models: []const Entry,
+
+    const kind: transport_api.RequestKind = .model_ratios;
+    const id_field = "id";
+
+    fn entries(self: RatiosWire) Error![]const Entry {
+        return self.models;
+    }
+
+    const Entry = struct {
+        id: []const u8,
+        ratio: std.json.Value = .null,
+
+        /// Only a finite positive number is a ratio.
+        fn model(self: Entry, owned_id: []const u8) ?contract.ModelRatio {
+            const text = switch (self.ratio) {
+                .number_string => |text| text,
+                else => return null,
+            };
+            const ratio = std.fmt.parseFloat(f64, text) catch return null;
+            if (!std.math.isFinite(ratio) or ratio <= 0) return null;
+            return .{ .model_id = owned_id, .ratio = ratio };
+        }
+    };
 };
 
 const ModelsResponse = struct {
@@ -1259,7 +1313,7 @@ test "catalog request flow uses OAuth access token directly" {
 }
 
 test "the models' load keeps the levels it knows and leaves every other model out" {
-    var loads = try ModelLoads.parse(std.testing.allocator,
+    var loads = try MenuAnswer(.load).parse(std.testing.allocator,
         \\{"object":"list","revision":2,"data":[
         \\{"model_id":"calm","level":"normal","sampled_at":"2026-12-23T01:16:13.000Z"},
         \\{"model_id":"busy","level":"busy","sampled_at":null},
@@ -1282,7 +1336,7 @@ test "the models' load keeps the levels it knows and leaves every other model ou
         try std.testing.expectEqual(want.level, got.level);
     }
     // No model has anything to say: an answer, not a failure.
-    var empty = try ModelLoads.parse(std.testing.allocator, "{\"object\":\"list\",\"data\":[]}");
+    var empty = try MenuAnswer(.load).parse(std.testing.allocator, "{\"object\":\"list\",\"data\":[]}");
     defer empty.deinit();
     try std.testing.expectEqual(@as(usize, 0), empty.models.len);
 }
@@ -1300,30 +1354,74 @@ test "a malformed or oversized load answer is refused whole" {
         "{\"object\":\"list\",\"data\":[{\"model_id\":\"a\",\"level\":3}]}",
         "{\"object\":\"list\",\"data\":[{\"model_id\":\"a\",\"level\":\"busy\"},{\"model_id\":\"a\",\"level\":\"normal\"}]}",
         "{\"error\":{\"code\":\"token_expired\",\"message\":\"expired\",\"type\":\"auth\"}}",
-    }) |body| try std.testing.expectError(error.ProtocolInvalid, ModelLoads.parse(std.testing.allocator, body));
-    try std.testing.expectError(error.CatalogFieldTooLarge, ModelLoads.parse(std.testing.allocator, "{\"object\":\"list\",\"data\":[{\"model_id\":\"" ++ "m" ** (contract.Limits.model_id_bytes + 1) ++ "\",\"level\":\"busy\"}]}"));
+    }) |body| try std.testing.expectError(error.ProtocolInvalid, MenuAnswer(.load).parse(std.testing.allocator, body));
+    try std.testing.expectError(error.CatalogFieldTooLarge, MenuAnswer(.load).parse(std.testing.allocator, "{\"object\":\"list\",\"data\":[{\"model_id\":\"" ++ "m" ** (contract.Limits.model_id_bytes + 1) ++ "\",\"level\":\"busy\"}]}"));
     var body: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer body.deinit();
     try body.writer.writeAll("{\"object\":\"list\",\"data\":[");
     for (0..contract.Limits.model_entries + 1) |index|
         try body.writer.print("{s}{{\"model_id\":\"m{d}\",\"level\":\"busy\"}}", .{ if (index == 0) "" else ",", index });
     try body.writer.writeAll("]}");
-    try std.testing.expectError(error.CatalogTooLarge, ModelLoads.parse(std.testing.allocator, body.written()));
+    try std.testing.expectError(error.CatalogTooLarge, MenuAnswer(.load).parse(std.testing.allocator, body.written()));
 }
 
-test "the models' load is one request with the account's own token, and fails by what came back" {
+test "the models' ratios keep each finite positive number exactly and skip every other one" {
+    var ratios = try MenuAnswer(.ratio).parse(std.testing.allocator,
+        \\{"base_model":"glm-5.3","models":[
+        \\{"id":"kimi-k3.1-pro","name":"kimi-k3.1-pro","ratio":1.19,"peak":null,"offpeak":null,"peak_hours":null},
+        \\{"id":"small","name":"small","ratio":0.059,"peak":0.118,"offpeak":0.059,"peak_hours":[{"from":"09:00"}]},
+        \\{"id":"zero","ratio":0},
+        \\{"id":"negative","ratio":-1.5},
+        \\{"id":"huge","ratio":1e999},
+        \\{"id":"tiny","ratio":1e-999},
+        \\{"id":"text","ratio":"1.19"},
+        \\{"id":"none","ratio":null},
+        \\{"id":"left-out"},
+        \\{"id":"nested","ratio":{"now":2}},
+        \\{"id":"glm-5.3","ratio":1}]}
+    );
+    defer ratios.deinit();
+    const expected = [_]contract.ModelRatio{
+        .{ .model_id = "kimi-k3.1-pro", .ratio = 1.19 },
+        .{ .model_id = "small", .ratio = 0.059 },
+        .{ .model_id = "glm-5.3", .ratio = 1 },
+    };
+    try std.testing.expectEqual(expected.len, ratios.models.len);
+    for (expected, ratios.models) |want, got| {
+        try std.testing.expectEqualStrings(want.model_id, got.model_id);
+        try std.testing.expectEqual(want.ratio, got.ratio);
+    }
+    var empty = try MenuAnswer(.ratio).parse(std.testing.allocator, "{\"models\":[]}");
+    defer empty.deinit();
+    try std.testing.expectEqual(@as(usize, 0), empty.models.len);
+    for ([_][]const u8{
+        "not json",
+        "[]",
+        "{}",
+        "{\"models\":null}",
+        "{\"models\":{}}",
+        "{\"models\":[1.19]}",
+        "{\"models\":[{\"ratio\":1.19}]}",
+        "{\"models\":[{\"id\":\"\",\"ratio\":1.19}]}",
+        "{\"models\":[{\"id\":\"a\",\"ratio\":1},{\"id\":\"a\",\"ratio\":2}]}",
+        "{\"error\":{\"code\":\"ratios_unavailable\"}}",
+    }) |body| try std.testing.expectError(error.ProtocolInvalid, MenuAnswer(.ratio).parse(std.testing.allocator, body));
+}
+
+test "a menu read is one request with the account's own token, and fails by what came back" {
     const Fake = struct {
+        kind: transport_api.RequestKind,
         answer: transport_api.TransportError!u16,
         requests: usize = 0,
 
         fn perform(context: *anyopaque, request: transport_api.Request, output: []u8) transport_api.TransportError!transport_api.Response {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.requests += 1;
-            if (request.kind != .model_load or !std.mem.eql(u8, request.bearer.?, "oauth-access") or !std.mem.eql(u8, request.principal.?, "account-1"))
+            if (request.kind != self.kind or !std.mem.eql(u8, request.bearer.?, "oauth-access") or !std.mem.eql(u8, request.principal.?, "account-1"))
                 return error.ProtocolFailed;
-            const body = "{\"object\":\"list\",\"data\":[{\"model_id\":\"a\",\"level\":\"busy\"}]}";
+            const body = if (self.kind == .model_load) "{\"object\":\"list\",\"data\":[{\"model_id\":\"a\",\"level\":\"busy\"}]}" else "{\"models\":[{\"id\":\"a\",\"ratio\":1.19}]}";
             @memcpy(output[0..body.len], body);
-            return .{ .status = try self.answer, .body = output[0..body.len], .request_id = transport_api.RequestId.init("gw-load") };
+            return .{ .status = try self.answer, .body = output[0..body.len], .request_id = transport_api.RequestId.init("gw-menu") };
         }
     };
     for ([_]struct { transport_api.TransportError!u16, ?Error }{
@@ -1336,21 +1434,21 @@ test "the models' load is one request with the account's own token, and fails by
         .{ error.NetworkNotSent, error.ServiceUnavailable },
         .{ error.DeadlineExceeded, error.DeadlineExceeded },
         .{ error.ResponseTooLarge, error.CatalogTooLarge },
-    }) |case| {
-        var fake: Fake = .{ .answer = case[0] };
+    }) |case| inline for (.{ .load, .ratio }, .{ .model_load, .model_ratios }) |fact, kind| {
+        var fake: Fake = .{ .kind = kind, .answer = case[0] };
         var http: contract.CatalogHttp = .{};
-        var result = ModelLoads.load(std.testing.allocator, .{ .context = &fake, .perform_fn = Fake.perform }, "oauth-access", "account-1", null, &http);
+        var result = MenuAnswer(fact).load(std.testing.allocator, .{ .context = &fake, .perform_fn = Fake.perform }, "oauth-access", "account-1", null, &http);
         if (case[1]) |expected| try std.testing.expectError(expected, result) else {
-            var loads = try result;
-            defer loads.deinit();
-            try std.testing.expectEqualStrings("a", loads.models[0].model_id);
+            var answer = try result;
+            defer answer.deinit();
+            try std.testing.expectEqualStrings("a", answer.models[0].model_id);
         }
         _ = &result;
         // Nothing is asked again here, whatever came back.
         try std.testing.expectEqual(@as(usize, 1), fake.requests);
         const status: ?u16 = case[0] catch null;
         try std.testing.expectEqual(status, http.http_status);
-    }
+    };
 }
 
 test "one OAuth catalog request owns both purpose projections across reset and image-only replacement" {

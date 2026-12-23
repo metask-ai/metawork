@@ -607,6 +607,7 @@ const App = struct {
             .refresh_catalog_fn = refreshModelsCatalog,
             .reset_store_fn = resetModelsStore,
             .read_load_fn = readModelLoad,
+            .read_ratios_fn = readModelRatios,
         });
         self.dispatcher.?.setSettingsHost(.{
             .context = self,
@@ -2170,9 +2171,14 @@ fn resetModelsStore(context: *anyopaque, expected_revision: u64) models_contract
     return coordinator.resetModelsStore(expected_revision);
 }
 
-fn readModelLoad(context: *anyopaque, read: models_contract.ModelLoadSink) void {
+fn readModelLoad(context: *anyopaque, read: models_contract.MenuSink(.load)) void {
     const coordinator: *models_coordinator.Coordinator = @ptrCast(@alignCast(context));
     coordinator.readModelLoad(read);
+}
+
+fn readModelRatios(context: *anyopaque, read: models_contract.MenuSink(.ratio)) void {
+    const coordinator: *models_coordinator.Coordinator = @ptrCast(@alignCast(context));
+    coordinator.readModelRatios(read);
 }
 
 test "Application remains a composition root with explicit platform limits" {
