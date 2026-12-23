@@ -1248,7 +1248,7 @@ summary::-webkit-details-marker {
 .settings-identity-meta span + span::before {
   margin-right: 8px;
   color: var(--settings-line-strong);
-  content: "路";
+  content: "·";
 }
 
 .settings-identity-wallet {
@@ -8342,7 +8342,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 
 .tool-summary-state > span::before {
   margin-right: 6px;
-  content: "路";
+  content: "·";
 }
 
 .ai-conversation-empty {
