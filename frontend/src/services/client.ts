@@ -22,6 +22,10 @@ import {
   type SettingsResult,
 } from "../contracts/settings.ts";
 import {
+  decodeRecoveredConfigs,
+  type RecoveredConfig,
+} from "../contracts/config-recovery.ts";
+import {
   decodeDraftImport,
   decodeDraftRead,
   decodeDraftsDescription,
@@ -643,6 +647,20 @@ export class BridgeClient {
   ): Promise<LegacyCredentials> {
     return decodeLegacyCredentials(
       await this.invoke(commands.identityLegacyCredentials, { action }),
+    );
+  }
+  /** The damaged configurations set aside that the user was not told about. */
+  async describeConfigRecovery(): Promise<RecoveredConfig[]> {
+    return decodeRecoveredConfigs(
+      await this.invoke(commands.configRecoveryDescribe, {}),
+    );
+  }
+  /** The user saw these; the reply carries what is still to be shown. */
+  async acknowledgeConfigRecovery(
+    configs: RecoveredConfig[],
+  ): Promise<RecoveredConfig[]> {
+    return decodeRecoveredConfigs(
+      await this.invoke(commands.configRecoveryAcknowledge, { configs }),
     );
   }
   /** Which drafts the Host keeps for this history, and every handoff record. */

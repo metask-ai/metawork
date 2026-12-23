@@ -280,8 +280,7 @@ export type ModelsErrorCode =
   | "catalog_too_large"
   | "no_models"
   | "operation_in_progress"
-  | "local_resource_exhausted"
-  | "credentials_retained";
+  | "local_resource_exhausted";
 export const reasoningEfforts = [
   "minimal",
   "low",

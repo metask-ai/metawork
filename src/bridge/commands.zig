@@ -30,6 +30,8 @@ pub const feedback_stage = "metawork.feedback.stage";
 pub const settings_describe = "metawork.settings.describe";
 pub const settings_update = "metawork.settings.update";
 pub const settings_import_legacy = "metawork.settings.importLegacy";
+pub const config_recovery_describe = "metawork.configRecovery.describe";
+pub const config_recovery_acknowledge = "metawork.configRecovery.acknowledge";
 pub const drafts_describe = "metawork.drafts.describe";
 pub const drafts_read = "metawork.drafts.read";
 pub const drafts_write = "metawork.drafts.write";
@@ -189,6 +191,8 @@ pub const product = [_][]const u8{
     settings_describe,
     settings_update,
     settings_import_legacy,
+    config_recovery_describe,
+    config_recovery_acknowledge,
     drafts_describe,
     drafts_read,
     drafts_write,

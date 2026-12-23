@@ -8,6 +8,7 @@ const renderer_errors = @import("renderer_errors.zig");
 const inbox = @import("metawork_product_inbox");
 const feedback = @import("metawork_product_feedback");
 const drafts = @import("metawork_product_drafts");
+const config_file = @import("config_file");
 const native_sdk = @import("native_sdk");
 const account_contract = @import("metawork_account_contract");
 const models_contract = @import("metawork_product_models_contract");
@@ -84,6 +85,16 @@ fn settingsChange(wire: handlers.SettingsChange) !SettingsChange {
         .automatic_error_reports = wire.automaticErrorReports,
         .model_setup_introduced = wire.modelSetupIntroduced,
     };
+}
+
+fn writeConfigs(output: []u8, configs: std.EnumSet(config_file.Config)) ![]const u8 {
+    var writer: std.Io.Writer = .fixed(output);
+    try writer.writeAll("{\"configs\":[");
+    var entries = configs.iterator();
+    var first = true;
+    while (entries.next()) |config| : (first = false) try writer.print("{s}\"{t}\"", .{ if (first) "" else ",", config });
+    try writer.writeAll("]}");
+    return writer.buffered();
 }
 
 fn writeSettingsView(output: []u8, view: SettingsView) ![]const u8 {
@@ -264,6 +275,14 @@ pub const SettingsHost = struct {
     /// Transition T6 (src/app/legacy_preferences_import.zig): fills only
     /// what the user has not decided; false when nothing could be recorded.
     import_legacy_fn: *const fn (*anyopaque, SettingsChange) bool,
+};
+
+/// The damaged configuration files that were set aside and that the user was
+/// not told about yet (src/app/config_notices.zig).
+pub const ConfigRecoveryHost = struct {
+    context: *anyopaque,
+    pending_fn: *const fn (*anyopaque) std.EnumSet(config_file.Config),
+    acknowledge_fn: *const fn (*anyopaque, std.EnumSet(config_file.Config)) void,
 };
 
 /// Transition T4 (src/app/identity_migration/legacy_import.zig): the old
@@ -495,6 +514,7 @@ pub const Dispatcher = struct {
     inbox_host: ?InboxHost = null,
     feedback_host: ?FeedbackHost = null,
     settings_host: ?SettingsHost = null,
+    config_recovery_host: ?ConfigRecoveryHost = null,
     legacy_credentials_host: ?LegacyCredentialsHost = null,
     drafts_host: ?DraftsHost = null,
     bootstrap_window_id: native_sdk.platform.WindowId,
@@ -580,6 +600,10 @@ pub const Dispatcher = struct {
         self.feedback_host = host;
     }
 
+    pub fn setConfigRecoveryHost(self: *Dispatcher, host: ?ConfigRecoveryHost) void {
+        self.config_recovery_host = host;
+    }
+
     pub fn setSettingsHost(self: *Dispatcher, host: ?SettingsHost) void {
         self.settings_host = host;
     }
@@ -647,6 +671,8 @@ pub const Dispatcher = struct {
             .{ .name = commands.settings_describe, .function = describeSettings },
             .{ .name = commands.settings_update, .function = updateSettings },
             .{ .name = commands.settings_import_legacy, .function = importLegacySettings },
+            .{ .name = commands.config_recovery_describe, .function = describeConfigRecovery },
+            .{ .name = commands.config_recovery_acknowledge, .function = acknowledgeConfigRecovery },
             .{ .name = commands.identity_legacy_credentials, .function = legacyCredentials },
             .{ .name = commands.drafts_describe, .function = describeDrafts },
             .{ .name = commands.connect, .function = connectEvents },
@@ -1359,6 +1385,33 @@ pub const Dispatcher = struct {
         if (change.count() == 0) return error.InvalidBridgePayload;
         const host = self.settings_host orelse return error.InvalidBridgePayload;
         return writeSettingsResult(output, host.import_legacy_fn(host.context, change), host.describe_fn(host.context));
+    }
+
+    fn describeConfigRecovery(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
+        defer parsed.deinit();
+        const host = self.config_recovery_host orelse return error.InvalidBridgePayload;
+        return writeConfigs(output, host.pending_fn(host.context));
+    }
+
+    /// The reply carries what is still to be shown.
+    fn acknowledgeConfigRecovery(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.ConfigRecoveryAcknowledge, invocation.request.payload);
+        defer parsed.deinit();
+        var seen: std.EnumSet(config_file.Config) = .empty;
+        for (parsed.value.configs) |name|
+            seen.insert(std.meta.stringToEnum(config_file.Config, name) orelse return error.InvalidBridgePayload);
+        const host = self.config_recovery_host orelse return error.InvalidBridgePayload;
+        host.acknowledge_fn(host.context, seen);
+        return writeConfigs(output, host.pending_fn(host.context));
     }
 
     /// Transition T4: describes the old credentials left for the user, or
@@ -10206,6 +10259,31 @@ test "Dispatcher validates authority before domain calls and preserves committed
         try std.testing.expect(settings_harness.imported.?.display_language == null);
         settings_harness.accept = false;
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"modelSetupIntroduced\":true}}", source, &response), "{\"accepted\":false,\"settings\":{\"displayLanguage\":\"zh-CN\",\"automaticErrorReports\":false,\"modelSetupIntroduced\":false,\"available\":true}}") != null);
+        const ConfigRecoveryHarness = struct {
+            pending: std.EnumSet(config_file.Config) = .initMany(&.{ .scheduled_tasks, .settings }),
+
+            fn describe(context: *anyopaque) std.EnumSet(config_file.Config) {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                return self.pending;
+            }
+            fn acknowledge(context: *anyopaque, seen: std.EnumSet(config_file.Config)) void {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                self.pending = self.pending.differenceWith(seen);
+            }
+        };
+        var config_recovery_harness: ConfigRecoveryHarness = .{};
+        dispatcher.setConfigRecoveryHost(.{ .context = &config_recovery_harness, .pending_fn = ConfigRecoveryHarness.describe, .acknowledge_fn = ConfigRecoveryHarness.acknowledge });
+        defer dispatcher.setConfigRecoveryHost(null);
+        for ([_][2][]const u8{
+            .{ "describe\",\"payload\":{}}", "{\"configs\":[\"scheduled_tasks\",\"settings\"]}" },
+            .{ "acknowledge\",\"payload\":{\"configs\":[\"settings\"]}}", "{\"configs\":[\"scheduled_tasks\"]}" },
+            .{ "acknowledge\",\"payload\":{\"configs\":[\"scheduled_tasks\"]}}", "{\"configs\":[]}" },
+        }) |case| {
+            var request: [256]u8 = undefined;
+            const text = try std.fmt.bufPrint(&request, "{{\"id\":\"recovery\",\"command\":\"metawork.configRecovery.{s}", .{case[0]});
+            try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(text, source, &response), case[1]) != null);
+        }
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"recovery\",\"command\":\"metawork.configRecovery.acknowledge\",\"payload\":{\"configs\":[\"history\"]}}", source, &response), "configs") == null);
         // Transition T4: without a host there is nothing to import; with one,
         // each action reaches it and its answer comes back as recorded.
         const describe_legacy = "{\"id\":\"legacy\",\"command\":\"metawork.identity.legacyCredentials\",\"payload\":{\"action\":\"describe\"}}";

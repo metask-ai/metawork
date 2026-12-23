@@ -1741,13 +1741,6 @@ test("Models recovery-required health crosses the strict snapshot decoder", () =
   };
 
   assert.deepEqual(decodeAppSnapshot(recoveryRequired), recoveryRequired);
-  const retained = clone(fixture);
-  retained.models.errorCode = "credentials_retained";
-  assert.deepEqual(decodeAppSnapshot(retained), retained);
-  // Only the whole store has keys a reset left behind.
-  const retainedByProvider = clone(fixture);
-  retainedByProvider.models.providers[0].errorCode = "credentials_retained";
-  assert.throws(() => decodeAppSnapshot(retainedByProvider), /errorCode/);
   const suspended = clone(fixture);
   suspended.models.providers[0].errorCode = "account_suspended";
   assert.deepEqual(decodeAppSnapshot(suspended), suspended);

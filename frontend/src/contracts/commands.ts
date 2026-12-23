@@ -26,6 +26,8 @@ export const commands = {
   settingsDescribe: "metawork.settings.describe",
   settingsUpdate: "metawork.settings.update",
   settingsImportLegacy: "metawork.settings.importLegacy",
+  configRecoveryDescribe: "metawork.configRecovery.describe",
+  configRecoveryAcknowledge: "metawork.configRecovery.acknowledge",
   draftsDescribe: "metawork.drafts.describe",
   draftsRead: "metawork.drafts.read",
   draftsWrite: "metawork.drafts.write",

@@ -409,12 +409,7 @@ const modelsErrorCodes = [
   "no_models",
   "operation_in_progress",
   "local_resource_exhausted",
-  "credentials_retained",
 ] as const;
-// Keys a reset left behind are the whole store's, published only at the top.
-const providerErrorCodes = modelsErrorCodes.filter(
-  (code) => code !== "credentials_retained",
-);
 const executionCommandErrorCodes = [
   "none",
   "operation_in_progress",
@@ -2020,7 +2015,7 @@ function decodeModels(value: unknown, path: string): ModelsView {
         errorCode: enumValue(
           provider.errorCode,
           `${itemPath}.errorCode`,
-          providerErrorCodes,
+          modelsErrorCodes,
         ),
         safeDiagnostic: stringValue(
           provider.safeDiagnostic,

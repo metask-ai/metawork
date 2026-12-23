@@ -830,12 +830,6 @@ test("Models canonical recovery preserves Account identity without restoring def
   );
   assert.match(accountMarkup, /Metask User/);
   assert.match(modelsMarkup, /Custom model configuration cannot be read/);
-  const retainedMarkup = renderSettings(
-    readyAccount,
-    { ...readyModels, errorCode: "credentials_retained" },
-    { initialSection: "models" },
-  );
-  assert.match(retainedMarkup, /The original configuration was saved aside/);
   assert.doesNotMatch(modelsMarkup, />Sign in with Metask</);
   assert.doesNotMatch(modelsMarkup, /id="settings-model"/);
   assert.match(modelsMarkup, />Recover model configuration</);

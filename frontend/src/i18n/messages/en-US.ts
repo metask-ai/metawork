@@ -2410,7 +2410,7 @@ export const enUS = {
   "settings.automatic_workspace.health.persistence_unavailable":
     "Automatic Workspace location settings are unavailable in this installation.",
   "settings.automatic_workspace.health.read_failed":
-    "MetaWork could not read the saved location. Choose a folder or restore the system default.",
+    "The saved location cannot be read right now, so new automatic workspaces are paused. The saved setting was not changed; MetaWork reads it again the next time it starts.",
   "settings.automatic_workspace.health.corrupt":
     "The saved location setting is invalid. Choose a folder or restore the system default.",
   "settings.automatic_workspace.health.write_failed":
@@ -2457,8 +2457,6 @@ export const enUS = {
   "settings.models_reset_dialog_title": "Recover model configuration?",
   "settings.models_reset_dialog_body":
     "MetaWork first validates and restores the existing configuration. A configuration this version cannot read is saved aside, then the custom models are cleared; the custom model keys it names stay in the system credential store, and your account, Tasks, Workspaces, and conversations stay intact.",
-  "settings.models_credentials_retained":
-    "The original configuration was saved aside. The custom model keys it names are still in the system credential store.",
   "settings.models_reset_confirm": "Recover and continue",
   "settings.models_reset_pending": "Recovering…",
   "settings.models_reset_failed":
@@ -2852,7 +2850,8 @@ export const enUS = {
   "scheduled.occurrence.starting": "Starting",
   "scheduled.persistence.unavailable":
     "Durable schedules are not available on this device.",
-  "scheduled.persistence.read_failed": "Saved schedules could not be read.",
+  "scheduled.persistence.read_failed":
+    "Saved schedules cannot be read right now. Automatic runs are stopped. The file was not changed; MetaWork reads it again the next time it starts.",
   "scheduled.persistence.corrupt":
     "Schedule data is damaged. Automatic runs are stopped to prevent duplicates.",
   "scheduled.persistence.write_failed":
@@ -2867,6 +2866,27 @@ export const enUS = {
     "The latest task change could not be saved. You can keep working while MetaWork retries later changes.",
   "task.persistence.outcome_unknown":
     "MetaWork could not confirm whether the latest task change was saved. You can keep working while later changes retry the save.",
+  "config_recovery.title":
+    "Some configuration files were damaged and have been started again. The original files were saved aside.",
+  "config_recovery.acknowledge": "Got it",
+  "config_recovery.scheduled_tasks":
+    "Your earlier scheduled tasks will no longer run. Create them again if you need them.",
+  "config_recovery.custom_models":
+    "Custom models were cleared; add them again. Their earlier keys are still in the system credential store.",
+  "config_recovery.reasoning_efforts":
+    "Each model's reasoning effort is back to its default.",
+  "config_recovery.connectors": "Connectors were cleared; add them again.",
+  "config_recovery.skill_enablement":
+    "Which skills are enabled is back to the default.",
+  "config_recovery.skill_installations":
+    "Skill installation records were cleared. The installed skill files were not changed.",
+  "config_recovery.settings":
+    "The display language and other settings are back to their defaults, and automatic error reports are off.",
+  "config_recovery.automatic_workspaces":
+    "New automatic workspaces are now created in: {path}",
+  "config_recovery.web_sites":
+    "The addresses of local web pages will change. What those pages stored in the browser before may no longer be visible.",
+  "config_recovery.memory": "Memory is on again.",
   "persistence.recovery.action": "Start with a clean store",
   "persistence.recovery.original_retained":
     "The current file will be retained as a recovery copy.",

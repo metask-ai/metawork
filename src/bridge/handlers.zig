@@ -343,6 +343,9 @@ pub const SettingsChange = struct {
     modelSetupIntroduced: ?bool = null,
 };
 
+/// The damaged configurations whose notice the user saw, by name.
+pub const ConfigRecoveryAcknowledge = struct { configs: []const []const u8 };
+
 /// Which draft: exactly one id, the one its kind names.
 pub const DraftSlot = struct {
     kind: []const u8,

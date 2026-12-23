@@ -2139,7 +2139,7 @@ export const zhCN: Record<MessageId, string> = {
   "settings.automatic_workspace.health.persistence_unavailable":
     "当前安装无法保存自动工作区位置设置。",
   "settings.automatic_workspace.health.read_failed":
-    "MetaWork 无法读取已保存的位置。请选择文件夹或恢复系统默认位置。",
+    "暂时无法读取已保存的位置，新自动工作区暂停创建。原设置没有改动，下次启动时会再次读取。",
   "settings.automatic_workspace.health.corrupt":
     "已保存的位置设置无效。请选择文件夹或恢复系统默认位置。",
   "settings.automatic_workspace.health.write_failed":
@@ -2185,8 +2185,6 @@ export const zhCN: Record<MessageId, string> = {
   "settings.models_reset_dialog_title": "恢复模型配置？",
   "settings.models_reset_dialog_body":
     "MetaWork 会先验证并恢复现有配置。本版本读不了的配置会另存原文件，再清空自定义模型，原文件里的自定义模型 Key 仍保留在系统凭据库中；账户、Task、Workspace 与对话会保留。",
-  "settings.models_credentials_retained":
-    "原配置文件已另存，其中的自定义模型 Key 仍在系统凭据库中。",
   "settings.models_reset_confirm": "恢复并继续",
   "settings.models_reset_pending": "正在恢复…",
   "settings.models_reset_failed": "模型配置恢复结果尚未确认",
@@ -2523,7 +2521,8 @@ export const zhCN: Record<MessageId, string> = {
   "scheduled.occurrence.rejected": "未能开始",
   "scheduled.occurrence.starting": "正在启动",
   "scheduled.persistence.unavailable": "当前设备不支持持久定时任务。",
-  "scheduled.persistence.read_failed": "无法读取已保存的定时任务。",
+  "scheduled.persistence.read_failed":
+    "暂时无法读取已保存的定时任务，自动触发已停止。原文件没有改动，下次启动时会再次读取。",
   "scheduled.persistence.corrupt":
     "定时任务数据已损坏。为避免重复运行，自动触发已停止。",
   "scheduled.persistence.write_failed": "最近的更改未能保存，自动触发已停止。",
@@ -2537,6 +2536,23 @@ export const zhCN: Record<MessageId, string> = {
     "最近的任务更改未能保存。你可以继续工作，MetaWork 会在后续更改时再次尝试保存。",
   "task.persistence.outcome_unknown":
     "无法确认最近的任务更改是否已保存。你可以继续工作，后续更改会再次尝试保存。",
+  "config_recovery.title": "有些配置文件已损坏，已重新开始。原文件已另存。",
+  "config_recovery.acknowledge": "知道了",
+  "config_recovery.scheduled_tasks":
+    "以前的定时任务不会再运行，需要时请重新创建。",
+  "config_recovery.custom_models":
+    "自定义模型已清空，请重新添加。以前的 Key 仍在系统凭据库中。",
+  "config_recovery.reasoning_efforts": "各模型的推理强度已恢复默认。",
+  "config_recovery.connectors": "连接器已清空，请重新添加。",
+  "config_recovery.skill_enablement": "技能的启用状态已恢复默认。",
+  "config_recovery.skill_installations":
+    "技能的安装记录已清空，已安装的技能文件没有改动。",
+  "config_recovery.settings":
+    "界面语言等设置已恢复默认，自动发送错误报告已关闭。",
+  "config_recovery.automatic_workspaces": "新自动工作区现在建在：{path}",
+  "config_recovery.web_sites":
+    "本地网页的地址会改变，网页以前在浏览器里存的内容可能看不到。",
+  "config_recovery.memory": "记忆已恢复为开启。",
   "persistence.recovery.action": "使用新的存储继续",
   "persistence.recovery.original_retained": "当前文件会保留为恢复副本。",
   "persistence.recovery.task.title": "替换已保存的任务历史？",

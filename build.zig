@@ -3947,6 +3947,7 @@ fn wireAgentCore(
     product_drafts.addImport("metawork_log_contract", metawork_log_contract);
     app.addImport("metawork_product_drafts", product_drafts);
     bridge.addImport("metawork_product_drafts", product_drafts);
+    bridge.addImport("config_file", config_file);
     // Product Control's memory store (docs/product-architecture.md, 记忆).
     // Like the drafts store, it reaches the disk only through the Files
     // port Application injects.
