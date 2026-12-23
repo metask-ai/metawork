@@ -112,7 +112,7 @@ const SchedulePersistence = struct {
     }
 
     fn capability() control_api.SchedulePersistence {
-        return .{ .enabled = true, .commit_fn = commit, .recover_fn = commit };
+        return .{ .enabled = true, .commit_fn = commit };
     }
 
     fn now(_: ?*anyopaque) ?u64 {

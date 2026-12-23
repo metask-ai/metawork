@@ -168,6 +168,10 @@ import {
   useReasoningEffort,
 } from "../features/models/hooks.ts";
 import { useHostSettings } from "./host-settings.ts";
+import {
+  ConfigRecoveryNotice,
+  useConfigRecovery,
+} from "../features/config-recovery/ConfigRecoveryNotice.tsx";
 export default function App() {
   return (
     <AppProvider>
@@ -245,6 +249,11 @@ function AppContent() {
   const connectionNoticeKind = useConnectionNotice(connectionOutage);
   const client = useHostClient();
   const hostSettings = useHostSettings(client, bridgeReady, bridgeGeneration);
+  const configRecovery = useConfigRecovery(
+    client,
+    bridgeReady,
+    bridgeGeneration,
+  );
   const draftStore = useHostDrafts(client, bridgeReady, bridgeGeneration);
   // Transition T4: old credentials the identity migration left for the user.
   const legacyImport = useLegacyImport(client, bridgeReady, bridgeGeneration);
@@ -1288,6 +1297,12 @@ function AppContent() {
                     />
                   ) : (
                     <>
+                      <ConfigRecoveryNotice
+                        control={configRecovery}
+                        automaticWorkspaceRoot={
+                          snapshot.automaticWorkspaceRoot.canonicalRoot
+                        }
+                      />
                       <TaskHistoryRecovery
                         capabilities={snapshot.capabilities}
                         revision={snapshot.revision}
@@ -1437,6 +1452,7 @@ function AppContent() {
               focusTarget={settingsFocus}
               onSectionChange={setSettingsSection}
               onBack={navigation.closeSettings}
+              settingsReadFailed={hostSettings.settings?.available === false}
               legacyImport={
                 <LegacyImportSettingsRow
                   control={legacyImport}

@@ -2335,18 +2335,7 @@ test("Product Schedule owns its aggregate state and persistence", () => {
   assert.match(scheduleRuntime, /@import\("product_schedule_view"\)/);
   assert.match(scheduleView, /@import\("product_schedule_state"\)/);
   assert.match(persistence, /@import\("product_schedule_state"\)/);
-  assert.match(persistence, /\.scheduled-tasks\.recovery\.\{s\}\.pending/);
-  assert.match(persistence, /\.scheduled-tasks\.recovery\.\{s\}\.quarantine/);
-  assert.match(persistence, /hasIncompleteRecoveryArtifact/);
-  assert.match(persistence, /settleIncompleteRecoveries/);
-  assert.match(
-    persistence,
-    /recoveryTransactionId\(entry\.name, "\.pending"\)/,
-  );
-  assert.match(
-    persistence,
-    /rename\(\s*file_name,\s*self\.dir,\s*quarantine_name,/,
-  );
+  assert.match(persistence, /@import\("config_file"\)/);
   assert.doesNotMatch(persistence, /deleteFile\(\s*self\.io,\s*file_name\s*\)/);
   assert.match(stores, /@import\("product_schedule_persistence"\)/);
   assert.doesNotMatch(
@@ -4357,9 +4346,8 @@ test("Native SDK use needs no compatibility seam", () => {
     mcpPlatform,
     /extern "kernel32" fn (?:CreateProcess|CreatePipe|ReadFile|WriteFile)/,
   );
-  // MCP quarantine is an exclusive rename through Application's Foundation
-  // fs engine. Office resource publication is gone: the built-in Office
-  // Skill ships with the application.
+  // Office resource publication is gone: the built-in Office Skill ships
+  // with the application.
   assert.ok(!existsSync(new URL("src/app/office_skills.zig", root)));
   assert.doesNotMatch(
     mcpPlatform,
@@ -4369,14 +4357,27 @@ test("Native SDK use needs no compatibility seam", () => {
     read("src/product/mcp/configuration.zig"),
     /renameatx_np|renamePreserve\(/,
   );
+  // Every damaged configuration file is set aside in one place, by a rename
+  // that replaces nothing, through Application's Foundation fs engine.
+  const configFile = read("src/product/config_file.zig");
   assert.match(
-    mcpPlatform,
-    /files\.move\(io, source, request\.sourceName\(\), target, request\.targetName\(&storage\), \.exclusive, null\)/,
+    configFile,
+    /files\.move\(self\.io, self\.dir, self\.name, self\.dir, name, \.exclusive, null\)/,
   );
-  assert.match(
-    read("src/app/stores.zig"),
-    /store\.quarantine_move = mcp_platform\.quarantineMove\(&self\.mcp_quarantine_files\)/,
-  );
+  const configOwners = [
+    "src/product/schedule/persistence.zig",
+    "src/product/models/providers.zig",
+    "src/product/mcp/configuration.zig",
+    "src/product/skill/enablement.zig",
+    "src/product/skill/management.zig",
+    "src/product/workspace/configuration.zig",
+    "src/product/memory/store.zig",
+    "src/app/settings.zig",
+    "src/app/web_site_registry.zig",
+  ];
+  for (const path of configOwners) {
+    assert.match(read(path), /config_file\.File\b/, path);
+  }
 
   // Window controls are Runtime calls.
   assert.doesNotMatch(window, /system_webview_window_controls/);

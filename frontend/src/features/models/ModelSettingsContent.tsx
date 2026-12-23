@@ -1,8 +1,7 @@
 import type { ModelsView } from "../../contracts/contracts.ts";
 import type { MarkdownWebLink } from "../../components/ai/Markdown.tsx";
-import { ConfirmationNotice } from "../../components/ConfirmationNotice.tsx";
+import { SavedDataNotice } from "../../components/SavedDataNotice.tsx";
 import { useI18n } from "../../i18n/context.ts";
-import { isStaleHostCommand } from "../../services/react/settled-value.ts";
 import { supportsCustomProviders } from "../../stores/model-setup.ts";
 import {
   CustomModelsSettings,
@@ -10,9 +9,8 @@ import {
 } from "./CustomModelsSettings.tsx";
 
 /**
- * The Settings page's Models section, under its heading: the reset of a
- * stored configuration that needs recovery, the note that old credentials
- * were kept, and the user-added models.
+ * The Settings page's Models section, under its heading: why the user-added
+ * models cannot be used now, if so, and the models themselves.
  */
 export function ModelSettingsContent({
   models,
@@ -21,7 +19,6 @@ export function ModelSettingsContent({
   customProviderCapabilities,
   disabled,
   executionDisabled,
-  onResetModels,
   onCreateCustomProvider,
   onCreateBuiltinProvider,
   onSaveCustomModel,
@@ -40,7 +37,6 @@ export function ModelSettingsContent({
   };
   disabled: boolean;
   executionDisabled: boolean;
-  onResetModels: () => Promise<boolean>;
 } & CustomModelActions) {
   const { t } = useI18n();
   const customProviderSettingsAvailable = supportsCustomProviders(
@@ -48,37 +44,11 @@ export function ModelSettingsContent({
   );
   return (
     <>
-      {models.persistenceHealth === "recovery_required" && (
-        <ConfirmationNotice
-          className="task-persistence-error settings-model-reset-notice"
-          message={t("settings.models_reset_message")}
-          detail={t("settings.models_reset_detail")}
-          actionLabel={t("settings.models_reset_action")}
-          dialogTitle={t("settings.models_reset_dialog_title")}
-          dialogDescription={t("settings.models_reset_dialog_body")}
-          cancelLabel={t("common.cancel")}
-          confirmLabel={t("settings.models_reset_confirm")}
-          pendingLabel={t("settings.models_reset_pending")}
-          failureMessage={t("settings.models_reset_failed")}
-          actionAvailable
-          disabled={disabled || executionDisabled}
-          onConfirm={async () => {
-            try {
-              return (await onResetModels())
-                ? null
-                : t("settings.models_reset_failed");
-            } catch (error) {
-              // A result of an older generation shows nothing.
-              if (isStaleHostCommand(error)) return undefined;
-              throw error;
-            }
-          }}
+      {(models.persistenceHealth === "read_failed" ||
+        models.persistenceHealth === "outcome_unknown") && (
+        <SavedDataNotice
+          message={t(`settings.models.${models.persistenceHealth}`)}
         />
-      )}
-      {models.errorCode === "credentials_retained" && (
-        <p className="projection-note" role="status">
-          {t("settings.models_credentials_retained")}
-        </p>
       )}
       {customProviderSettingsAvailable && (
         <CustomModelsSettings

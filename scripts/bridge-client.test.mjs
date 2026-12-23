@@ -1066,25 +1066,9 @@ test("the fixed revision 1 contract keeps Models selection separate from Product
   ]);
 });
 
-test("Models recovery keeps exact CAS while retired default setters have no client API", async () => {
-  const calls = [];
-  const client = new BridgeClient({
-    bridge: bridgeWith(async (command, payload) => {
-      calls.push({ command, payload });
-      return { accepted: true, errorCode: "none", attemptId: null };
-    }),
-  });
-  assert.deepEqual(await client.models.resetStore("41"), {
-    accepted: true,
-    errorCode: "none",
-    attemptId: null,
-  });
-  assert.deepEqual(calls, [
-    {
-      command: "metawork.models.resetStore",
-      payload: { expectedRevision: "41" },
-    },
-  ]);
+test("the retired Models setters have no client API", () => {
+  const client = new BridgeClient({ bridge: bridgeWith(async () => null) });
+  assert.equal(client.models.resetStore, undefined);
   assert.equal(client.selectModelsDefault, undefined);
   assert.equal(client.configureMetaskSelection, undefined);
 });

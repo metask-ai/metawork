@@ -61,8 +61,6 @@
 | [Metask 来源代次改写](#metask-来源代次改写) | 过渡 | 0.2.10–0.2.14 |
 | [MCP 配置 schema 2 迁移](#mcp-配置-schema-2-迁移) | 过渡 | 0.1.0–0.2.10 |
 | [MCP 配置 schema 3 迁移](#mcp-配置-schema-3-迁移) | 过渡 | 0.2.11 至 0.3.9 的前一个版本 |
-| [Models 退役格式识别](#models-退役格式识别) | 过渡 | 0.1.6–0.2.9 |
-| [定时任务退役格式识别](#定时任务退役格式识别) | 过渡 | 0.1.0–0.2.9 |
 | [定时任务计时边界补建](#定时任务计时边界补建) | 过渡 | 0.1.7–0.2.11 |
 | [用户设置的一次性导入](#用户设置的一次性导入) | 过渡 | 0.1.0–0.3.7 |
 | [交接草稿的一次性导入](#交接草稿的一次性导入)         | 过渡 | 0.3.0–0.3.7 |
@@ -97,8 +95,8 @@
 
 ### Metask 来源代次改写
 
-- **做什么**：旧版本在 `models.json` 里记了随机抽取的 Metask 来源代次，现在代次由账号 principal 派生。启动或重置 Models 时，先把定时任务绑定中的旧代次换成派生值，再改写 `models.json`。行为见 [Product 架构](product-architecture.md#21-models-aggregate-与-account-handoff)的 Models 一节和 [Scheduled Task](product-architecture.md#23-scheduled-task) 一节。
-- **代码**：入口是 `src/product/control/runtime.zig` 的 `adoptMetaskSourceNoFail`，由 `startCustomProviders` 和 `resetModelsStore` 调用；`src/product/models/runtime.zig` 的 `pendingMetaskAdoption`、`adoptMetaskGeneration` 及 `persistMetaskSource` 对旧代次的判断；`src/product/schedule/runtime.zig` 的 `rebindSourceNoFail`。测试在这三个文件里。没有 guard。
+- **做什么**：旧版本在 `models.json` 里记了随机抽取的 Metask 来源代次，现在代次由账号 principal 派生。Models 启动时，先把定时任务绑定中的旧代次换成派生值，再改写 `models.json`。行为见 [Product 架构](product-architecture.md#21-models-aggregate-与-account-handoff)的 Models 一节和 [Scheduled Task](product-architecture.md#23-scheduled-task) 一节。
+- **代码**：入口是 `src/product/control/runtime.zig` 的 `adoptMetaskSourceNoFail`，由 `startCustomProviders` 调用；`src/product/models/runtime.zig` 的 `pendingMetaskAdoption`、`adoptMetaskGeneration` 及 `persistMetaskSource` 对旧代次的判断；`src/product/schedule/runtime.zig` 的 `rebindSourceNoFail`。测试在这三个文件里。没有 guard。
 - **owner**：Product Control，涉及 Models 和 Schedule aggregate。
 - **为什么需要**：0.2.10–0.2.14 写入随机代次，0.3.0 起改为派生。
 - **删除条件**：在 0.4.0 删除，0.3.x 的最后一个版本作为中间版本。
@@ -111,7 +109,7 @@
 - **owner**：Product Control 持有的 MCP aggregate。
 - **为什么需要**：0.1.0–0.2.10 写 schema 2，0.2.11 起写 schema 3。
 - **删除条件**：在 0.4.0 删除，0.3.x 的最后一个版本作为中间版本。
-- **删除后旧版本用户怎么升级**：先安装任一 0.2.11–0.3.x 版本并启动一次。直接升级时 schema 2 配置按无法解码处理：原字节隔离、装入空配置，用户需要重新添加连接器；系统凭据库里的旧凭据留在原处。
+- **删除后旧版本用户怎么升级**：先安装任一 0.2.11–0.3.x 版本并启动一次。直接升级时 schema 2 配置按坏文件处理：另存原文件、装入空配置，用户需要重新添加连接器；系统凭据库里的旧凭据留在原处。
 
 ### MCP 配置 schema 3 迁移
 
@@ -120,25 +118,7 @@
 - **owner**：Product Control 持有的 MCP aggregate。
 - **为什么需要**：0.2.11 到 0.3.9 的前一个版本写 schema 3，0.3.9 起写 schema 4（`ManageMcp` 取代 `InstallMcpServer`）。
 - **删除条件**：0.3.9 发出满 90 天，并且之后至少又发出两个对外版本。0.3.9 是第一个带 `ManageMcp` 的对外版本。
-- **删除后旧版本用户怎么升级**：先安装 0.3.9 到删除前的任一版本并启动一次。直接升级时 schema 3 配置按无法解码处理：原字节隔离、装入空配置，用户需要重新添加连接器；系统凭据库里的旧凭据留在原处。
-
-### Models 退役格式识别
-
-- **做什么**：识别 schema 1、2 的 `models.json`，把原字节隔离后装入空的当前 store，不迁移旧内容。行为见 [Product 架构](product-architecture.md#21-models-aggregate-与-account-handoff)。
-- **代码**：`src/product/models/providers.zig` 的 `isRetiredCanonical`，由 `src/product/models/runtime.zig` 的启动与重置路径调用。没有 guard。
-- **owner**：Models aggregate。
-- **为什么需要**：`models.json` 从 0.1.6 开始存在，0.1.6–0.2.9 写 schema 1、2，0.2.10 起写 schema 3。旧内容不迁移，这一项只决定旧文件是自动隔离还是走需要用户确认的恢复。
-- **删除条件**：在 0.4.0 删除，0.3.x 的最后一个版本作为中间版本。
-- **删除后旧版本用户怎么升级**：可以直接升级。旧文件按当前格式损坏处理，用户需要在界面里显式重置 Models；先启动任一 0.2.10–0.3.x 版本一次则无需重置。已隔离的旧文件留在用户机器上。
-
-### 定时任务退役格式识别
-
-- **做什么**：识别 schema 2 的定时任务 store，以及含 `execution_generation`、`selection_revision` 或 `legacy_execution` 的 schema 1 记录，把原字节隔离后装入空的当前 store。行为见 [Product 架构](product-architecture.md#23-scheduled-task)。
-- **代码**：`src/product/schedule/persistence.zig` 的 `isRetiredStore`，由 `src/product/schedule/runtime.zig` 的启动路径调用。没有 guard。
-- **owner**：Schedule aggregate。
-- **为什么需要**：这些形状由 0.1.0–0.2.9 写出，0.2.10 起不再写。
-- **删除条件**：在 0.4.0 删除，0.3.x 的最后一个版本作为中间版本。
-- **删除后旧版本用户怎么升级**：同 [Models 退役格式识别](#models-退役格式识别)：直接升级时需要显式恢复，先启动任一 0.2.10–0.3.x 版本一次则不需要。
+- **删除后旧版本用户怎么升级**：先安装 0.3.9 到删除前的任一版本并启动一次。直接升级时 schema 3 配置按坏文件处理：另存原文件、装入空配置，用户需要重新添加连接器；系统凭据库里的旧凭据留在原处。
 
 ### 定时任务计时边界补建
 
@@ -187,7 +167,7 @@
   - 改名时旧数据根里没有 `settings/` 目录，说明这个数据根从没运行过由 Host 保存用户设置的版本（0.3.8 起，见[用户设置的一次性导入](#用户设置的一次性导入)）。这些设置留在旧 bundle id 的 WebKit 存储里，新身份读不到。改名前在迁移记录里记下这一点；取得租约以后、设置的 store 打开之前，经设置的 owner 只填用户还没定的项：模型设置引导记为已处理（这些版本第一次启动就会弹出它）。自动错误报告不填，按默认开启；语言不填，跟随系统。填不上时不挡其他步骤，下次启动再试。Windows 的数据根不搬，安装器复制了旧 WebView2 profile，由用户设置的一次性导入带过去，不做这一步。
   - 历史以外的存储里，MetaWork 自己默认不写数据根下的绝对路径，搬迁时没有别的文件要改写。只有用户或模型把位置选在了数据根里才会有，这两处不跟随搬迁：MCP 连接器里 STDIO 服务器的命令、参数和工作目录（模型在自动工作区里装本地 MCP 服务器时会出现），搬迁后这个连接器启动不了，重新安装一次即可；改它会改变连接的批准指纹，不为一段过渡代码改变批准的语义。自定义的自动工作区根选在旧数据根里时，搬迁后显示不可用，重新选择或恢复默认即可。
   - 凭据在各 owner 读凭据之前，从旧服务名 `com.metask.metawork.dev.account`、`….account.custom-providers`、`….mcp` 搬到 `com.metask.metawork.account`、`….models`、`….mcp`。要搬的账户名由 Account、Models、MCP 只读地列出；每一项读旧、写新、读回核对，相同才删旧；旧条目删不掉时覆盖成占位值，此后旧服务名下只剩占位值的条目不算有旧值，从不搬；新服务名下已经有值时，以新的为准，读回以后删旧（不同只会出现在上一次失败、owner 随后运行并写了自己的值的时候）。Account 的 refresh token 和与它绑定的进行中标记作为一个单元：新服务名下任何一个有了自己的值，新的一对保留，旧的一对一起删。Models 排队等删除的槽位先删，不搬。每一项单独成败，一项失败不挡后面的项，失败的下次启动重试。以上是 Windows 的做法：凭据管理器按当前用户存放，不区分程序，静默完成。
-  - macOS 上读别的程序建的钥匙串条目会弹系统对话框，所以启动时一个旧值都不读：只用不读值的属性查询找出哪些旧条目存在，新服务名下已经有值的旧条目不读就退役（删不掉就覆盖成占位值，从不在没有条目的地方新建），其余按 owner、按条目记进迁移记录（`waiting`），留给用户。之后每次启动先结清这份清单，同样不读任何值：新服务名下有了值（例如用户重新登录、重新填写）或 owner 已经不再引用的旧条目退役，已经不存在的移出清单；owner 的文件不在时，它的旧条目留着，作为恢复的依据。一个 owner 清单空了就算完成。
+  - macOS 上读别的程序建的钥匙串条目会弹系统对话框，所以启动时一个旧值都不读：只用不读值的属性查询找出哪些旧条目存在，新服务名下已经有值的旧条目不读就退役（删不掉就覆盖成占位值，从不在没有条目的地方新建），其余按 owner、按条目记进迁移记录（`waiting`），留给用户。之后每次启动先结清这份清单，同样不读任何值：新服务名下有了值（例如用户重新登录、重新填写）或 owner 已经不再引用的旧条目退役，已经不存在的移出清单；owner 的文件不在，或者坏文件另存的副本还在（当前清单不完整）时，不按清单退役，旧条目留着，作为恢复的依据。一个 owner 清单空了就算完成。
   - 留给用户的条目里，模型 API Key 和用户在连接器里填的密钥（传输的参数、环境变量、请求头、敏感地址，以及安装要求的密钥）可以在用户同意后导入：一次性说明和设置里的「从旧版导入」把用户的回答交给 Host，导入安排在下次启动、任何 owner 读凭据之前，由主程序逐项读旧值，macOS 每项弹一次钥匙串对话框，再按上面同样的规则写新、读回、处理旧条目。只计入、只读取确实存在、新服务名下还没有值的旧条目；新服务名下已经有值的不读就退役。每一项单独成败，用户拒绝的留在清单里，可以再次要求导入；一次要求只导入一次。Account 的 refresh token、MCP 的 OAuth 授权（客户端密钥、token、私有资源地址）不导入，用户重新登录、重新授权即可，不用为它们放行钥匙串；MCP `transaction.json` 里没完成的变更引用的定位符也不导入，那次变更按 MCP 自己的恢复规则收尾。owner 自己不会在运行中看到凭据被换掉。
   - 新旧数据根并存时，新根就是数据根，旧根原样留着、不读。Account 的凭据照样搬：它的两个账户名不来自数据根里的任何文件，搬了用户就不用重新登录。Models、MCP 的账户名按新根里的文件列出，只被旧根里的文件引用的条目留在旧服务名下，和引用它们的数据在一起。
   - 每一步做完或者留给下次启动，崩溃以后从中断处续做。进度记在数据根的 `.metawork-identity.json`，旧数据根的路径记在这里，改名前写进旧根，随目录一起搬走；改名以后记录读不出来时，按 macOS 的目录布局推出旧根，历史照样跟随。
@@ -199,7 +179,7 @@
   - 启动点：`src/app/startup_migration.zig` 定义一次性启动迁移在启动中的四个位置，不是过渡代码。
   - 用到的 owner 能力不是过渡代码，也不认识任何身份：Task 历史的数据根搬迁（`src/product/task/history_relocation.zig`、`Repository.relocate`、`history_store.Store.relocation`），Models 的 `providers.readCredentialAccounts`，MCP 的 `configuration.readCredentialLocators`。
   - guard：`scripts/architecture-boundaries.test.mjs` 的 `transition T3 spells the retired identity only in its legacy module`、`transition T3 is reached only from one row of Application's startup migrations` 和 `transition T4's import of what was left for the user has one command and one host`（命令名只在命令表和 `app.zon` 里，处理只注册一次，`legacy_import.zig` 只被 `src/app.zig` 引用一次，host 只在上述构建里装上），以及 `scripts/frontend-boundaries.test.mjs` 的 `transition T4 keeps the import of old credentials in one feature that only the App uses`，都用违规样本证明生效。字面量规则没有临时条目：`app.zon` 写的是正式版身份。[安装器退役旧安装](#正式版身份安装器退役旧安装)的模块和 CI 场景也在它的允许列表里。
-  - 测试：`zig build test-identity-migration`。`src/app/identity_migration/tests.zig` 在临时目录和内存凭据库里跑完整迁移，在每两步之间注入崩溃再重跑，并覆盖旧版占着旧根（等待期间反复尝试租约）、同版本另一个实例已经改名（包括旧根在取租约时消失）、没有旧根而数据根的位置被文件占着、新旧数据根并存、凭据新旧并存（包括 Account 一对里只有一个冲突、上次失败后 owner 写了自己的值）、读回不一致、owner 文件解不开、改名失败、改名后记录读不出来、迁移完成后旧数据再次出现、一项失败不挡后面的项几种情况，以及旧根没有 `settings/` 时补上设置、有时不动、补之前用户已经定的项保留、补不上不挡历史改写；macOS 的部分覆盖启动时不读任何旧值、按 owner 和条目留给用户、新服务名下已有值的不读就退役、只记存在的条目、不在没有条目的地方新建占位值、每次启动结清清单（重新登录、重新填写、owner 不再引用、条目不在了；owner 文件不在时留着）、只提示一次、下次启动只导入用户要求的且只读确实存在的、拒绝的留下、已经搬过的退役、没有记录或没有留下的值时什么都不提供；`legacy_import.zig` 的测试覆盖 MCP 只导入用户填的密钥；`src/app.zig` 的测试钉住 host 只在 macOS 的 release 构建里装上，并在每个目标上编译它。`src/bridge/dispatcher.zig` 里有这条命令的断言（`zig build test-drafts`），`scripts/legacy-import.test.mjs` 测 Renderer 的说明和设置行。
+  - 测试：`zig build test-identity-migration`。`src/app/identity_migration/tests.zig` 在临时目录和内存凭据库里跑完整迁移，在每两步之间注入崩溃再重跑，并覆盖旧版占着旧根（等待期间反复尝试租约）、同版本另一个实例已经改名（包括旧根在取租约时消失）、没有旧根而数据根的位置被文件占着、新旧数据根并存、凭据新旧并存（包括 Account 一对里只有一个冲突、上次失败后 owner 写了自己的值）、读回不一致、owner 文件解不开、改名失败、改名后记录读不出来、迁移完成后旧数据再次出现、一项失败不挡后面的项几种情况，以及旧根没有 `settings/` 时补上设置、有时不动、补之前用户已经定的项保留、补不上不挡历史改写；macOS 的部分覆盖启动时不读任何旧值、按 owner 和条目留给用户、新服务名下已有值的不读就退役、只记存在的条目、不在没有条目的地方新建占位值、每次启动结清清单（重新登录、重新填写、owner 不再引用、条目不在了；owner 文件不在或另存的副本还在时留着）、只提示一次、下次启动只导入用户要求的且只读确实存在的、拒绝的留下、已经搬过的退役、没有记录或没有留下的值时什么都不提供；`legacy_import.zig` 的测试覆盖 MCP 只导入用户填的密钥；`src/app.zig` 的测试钉住 host 只在 macOS 的 release 构建里装上，并在每个目标上编译它。`src/bridge/dispatcher.zig` 里有这条命令的断言（`zig build test-drafts`），`scripts/legacy-import.test.mjs` 测 Renderer 的说明和设置行。
 - **owner**：Application（启动顺序、数据根、凭据搬迁的机制）。路径改写和搬迁记录归 Product Control；要搬的账户名由 Account、Models、MCP 各自列出。
 - **为什么需要**：0.1.0 至 0.3.9 的前一个版本以开发身份发布，数据和凭据都在开发身份的位置和服务名下；从 0.3.9 起正式版用自己的身份。
 - **和存储布局迁移的约定**：同一次启动里先改名数据根，再做布局迁移，然后历史跟随搬迁、搬凭据。身份迁移只决定数据根在哪，不读布局；后两步通过 owner 当前的代码读文件，布局迁移做没做过都一样。两边不读写对方的进度。后合入的一方带上组合测试：用 0.3.7 的数据一次跨过两次迁移，每两步之间注入崩溃。

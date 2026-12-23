@@ -14,6 +14,7 @@ const SettingsOutcome = memory.store.SettingsOutcome;
 
 const testing = std.testing;
 const engine = @import("metawork_fs_engine");
+const config_file = @import("config_file");
 const log = @import("metawork_log_contract");
 
 const Fixture = struct {
@@ -300,21 +301,45 @@ test "project scopes keep their label and load again" {
     try testing.expectEqual(@as(usize, 1), project.entries.len);
 }
 
-test "the switch: the product default when unreadable, the file kept until chosen again" {
+test "the switch: a damaged file is set aside for the product default" {
+    for ([_][]const u8{ "{\"schema\":2,\"enabled\":false}", "" }) |damaged| {
+        var f: Fixture = undefined;
+        f.init();
+        defer f.deinit();
+        try f.tmp.dir.createDirPath(testing.io, "memory");
+        try f.writeFile("memory/settings.json", damaged);
+        {
+            var store = f.open();
+            defer store.deinit();
+            try testing.expect(store.enabled);
+            try testing.expectEqual(SettingsState.default, store.settings);
+            var dir = try f.tmp.dir.openDir(testing.io, "memory", .{ .iterate = true });
+            defer dir.close(testing.io);
+            try testing.expect(try config_file.unseen(testing.io, dir, .memory));
+            try testing.expectEqual(SettingsOutcome.saved, try store.setEnabled(false));
+        }
+        var store = f.open();
+        defer store.deinit();
+        try testing.expect(!store.enabled);
+        try testing.expectEqual(SettingsState.saved, store.settings);
+    }
+}
+
+test "the switch: a file that cannot be read is never written over" {
     var f: Fixture = undefined;
     f.init();
     defer f.deinit();
     try f.tmp.dir.createDirPath(testing.io, "memory");
-    try f.writeFile("memory/settings.json", "{\"schema\":2,\"enabled\":false}");
+    try f.writeFile("memory/settings.json", "{\"schema\":1,\"enabled\":false}");
     {
+        var dir = try f.tmp.dir.openDir(testing.io, "memory", .{});
+        defer dir.close(testing.io);
+        var unreadable = try config_file.testing.Unreadable.hold(dir, "settings.json");
+        defer unreadable.release();
         var store = f.open();
         defer store.deinit();
-        try testing.expect(store.enabled);
         try testing.expectEqual(SettingsState.unreadable, store.settings);
-        const kept = try f.readFile("memory/settings.json");
-        defer testing.allocator.free(kept);
-        try testing.expectEqualStrings("{\"schema\":2,\"enabled\":false}", kept);
-        try testing.expectEqual(SettingsOutcome.saved, try store.setEnabled(false));
+        try testing.expectEqual(SettingsOutcome.unavailable, try store.setEnabled(true));
     }
     var store = f.open();
     defer store.deinit();

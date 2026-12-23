@@ -123,7 +123,6 @@ const feedbackPort = {
 
 const requestNames = [
   "refreshCatalog",
-  "resetStore",
   "createCustomProvider",
   "createBuiltinProvider",
   "removeCustomModel",
@@ -326,18 +325,26 @@ test("a configuration command holds models.configuration, not account, and one r
 
 test("a configuration command that the Host refused or that failed reads the committed view before it answers", async (ctx) => {
   const app = await renderModels(ctx);
-  let reset;
+  let tested;
   await act(async () => {
-    reset = answer(app.view.result.current.configuration.resetStore("41"));
+    tested = answer(
+      app.view.result.current.configuration.testCustomModel(
+        "source-1",
+        "3",
+        "model-a",
+        "5",
+        "7",
+      ),
+    );
   });
-  assert.deepEqual(app.sent[0].values, ["41"]);
+  assert.equal(app.sent[0].name, "testCustomModel");
   await act(async () =>
     app.sent[0].reply.resolve({ accepted: false, errorCode: "unavailable" }),
   );
   assert.equal(app.refreshes.length, 1);
-  assert.equal(await settledYet(reset), false);
+  assert.equal(await settledYet(tested), false);
   await act(async () => app.refreshes[0].resolve());
-  assert.equal(await accepted(reset), false);
+  assert.equal(await accepted(tested), false);
 
   let removed;
   await act(async () => {
@@ -482,13 +489,27 @@ test("a reasoning effort is chosen one at a time and shows its result once the c
     "model_picker.effort_not_saved",
   );
 
+  // What was saved could not be read: choosing again would change nothing.
   await act(async () => {
     chosen = app.selectEffort(kimi, "low");
   });
   await act(async () =>
-    app.sent[2].reply.resolve({ accepted: true, errorCode: "none" }),
+    app.sent[2].reply.resolve({ accepted: false, errorCode: "read_failed" }),
   );
   await act(async () => app.refreshes[2].resolve());
+  await act(async () => chosen);
+  assert.equal(
+    feedbackEntry("model-effort:metask:kimi")?.id,
+    "model_picker.effort_read_failed",
+  );
+
+  await act(async () => {
+    chosen = app.selectEffort(kimi, "low");
+  });
+  await act(async () =>
+    app.sent[3].reply.resolve({ accepted: true, errorCode: "none" }),
+  );
+  await act(async () => app.refreshes[3].resolve());
   await act(async () => chosen);
   assert.equal(feedbackEntry("model-effort:metask:kimi"), null);
 });
@@ -703,7 +724,6 @@ function UnkeyedModelSettings({ models }) {
     cancelDisabled: false,
     onBack() {},
     onCancel() {},
-    onResetModels: () => configuration.resetStore("41"),
     onChooseAutomaticWorkspaceRoot: async () => false,
     onResetAutomaticWorkspaceRoot: async () => false,
     onRetryAutomaticWorkspaceRoot: async () => false,
@@ -742,30 +762,6 @@ function assertNotShown(element, what) {
   assert.ok(element === null, `${what} is still shown`);
 }
 const shown = (words) => document.body.textContent.includes(words);
-
-test("without the generation key, a reset answered in a newer generation ends its confirmation's busy and shows no failure", async (ctx) => {
-  const app = await renderModelSettings(ctx, {
-    ...fixture.models,
-    persistenceHealth: "recovery_required",
-  });
-  fireEvent.click(
-    screen.getByRole("button", { name: text("settings.models_reset_action") }),
-  );
-  const confirm = () =>
-    screen.getByRole("button", { name: text("settings.models_reset_confirm") });
-  fireEvent.click(confirm());
-  await act(async () => {});
-  assert.deepEqual(app.sent.at(-1).values, ["41"]);
-  assert.equal(shown(text("settings.models_reset_pending")), true);
-  await app.raise("onGeneration", "2");
-  await act(async () =>
-    app.sent.at(-1).reply.resolve({ accepted: true, errorCode: "none" }),
-  );
-  assert.equal(app.refreshes.length, 0);
-  assert.equal(shown(text("settings.models_reset_pending")), false);
-  assert.equal(shown(text("settings.models_reset_failed")), false);
-  assert.equal(confirm().disabled, false);
-});
 
 test("without the generation key, a removal answered in a newer generation ends what is in flight and shows no failure", async (ctx) => {
   const app = await renderModelSettings(ctx, {

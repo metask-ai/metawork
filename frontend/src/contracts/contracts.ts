@@ -280,8 +280,7 @@ export type ModelsErrorCode =
   | "catalog_too_large"
   | "no_models"
   | "operation_in_progress"
-  | "local_resource_exhausted"
-  | "credentials_retained";
+  | "local_resource_exhausted";
 export const reasoningEfforts = [
   "minimal",
   "low",
@@ -298,7 +297,7 @@ export type ReasoningEffortChoice = {
 };
 export type ReasoningEffortResult = {
   accepted: boolean;
-  errorCode: "none" | "unavailable" | "persistence_failed";
+  errorCode: "none" | "unavailable" | "read_failed" | "persistence_failed";
 };
 export type CatalogModelView = {
   id: string;
@@ -309,7 +308,9 @@ export type CatalogModelView = {
 };
 export type ModelsView = {
   availability: ModelsCatalogState;
-  persistenceHealth: "ready" | "recovery_required" | "unavailable";
+  /** `read_failed`: not read at start, and left as it was. */
+  persistenceHealth:
+    "ready" | "read_failed" | "outcome_unknown" | "unavailable";
   providers: {
     id: string;
     displayName: string;

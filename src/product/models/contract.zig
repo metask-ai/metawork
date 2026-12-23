@@ -111,9 +111,14 @@ pub const CatalogState = enum {
     unavailable,
 };
 
+/// Whether models.json can be trusted. Damage never shows here: a damaged
+/// file is set aside and the store is ready, empty.
 pub const PersistenceHealth = enum {
     ready,
-    recovery_required,
+    /// It could not be read at start and was left as it was.
+    read_failed,
+    /// Whether the last write landed is not known.
+    outcome_unknown,
     unavailable,
 };
 
@@ -135,9 +140,6 @@ pub const ModelsError = enum {
     no_models,
     operation_in_progress,
     local_resource_exhausted,
-    /// An explicit reset set a file aside; the keys it names stay in the
-    /// credential store.
-    credentials_retained,
 };
 
 /// Provider declarations, not MetaWork feature gates. null means unknown.
@@ -261,7 +263,9 @@ pub const ReasoningEffortView = struct {
 
 /// How setting a model's effort ended: it is not offered now, or it was
 /// offered and could not be saved.
-pub const ReasoningEffortResult = enum { accepted, unavailable, persistence_failed };
+/// `read_failed`: the efforts saved before could not be read at start, so
+/// nothing is written over them.
+pub const ReasoningEffortResult = enum { accepted, unavailable, read_failed, persistence_failed };
 
 test "a model offers only its declared efforts, in order, with two distinct ones at least" {
     const Case = struct { supported: ?bool, efforts: []const []const u8, default_effort: ?[]const u8, offered: []const ReasoningEffort, default: ?ReasoningEffort };

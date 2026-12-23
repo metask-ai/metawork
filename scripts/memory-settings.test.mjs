@@ -146,6 +146,11 @@ test("the switch saves the person's choice and reads it again", async () => {
   section(failing);
   fireEvent.click(await screen.findByRole("checkbox", { name: "Use memory" }));
   await screen.findByText("The setting could not be saved. Try again.");
+  cleanup();
+
+  section(host({ switch: "unavailable" }));
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Use memory" }));
+  await screen.findByText(/^The saved memory switch cannot be read right now/u);
 });
 
 test("an unavailable store says so and shows no switch", async () => {

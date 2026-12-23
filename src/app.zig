@@ -79,6 +79,7 @@ pub fn testDecodeAttachmentImage(io: std.Io, services: native_sdk.platform.Platf
 const feedback_coordinator = @import("app/feedback_coordinator.zig");
 const feedback_http = @import("app/feedback_http_transport.zig");
 const app_settings = @import("app/settings.zig");
+const config_notices = @import("app/config_notices.zig");
 const legacy_preferences_import = @import("app/legacy_preferences_import.zig");
 const fs_clients = @import("app/fs_clients.zig");
 /// Transition T4 (src/app/identity_migration/legacy_import.zig): the old
@@ -326,6 +327,8 @@ const App = struct {
     feedback: ?feedback_coordinator.Coordinator = null,
     /// The settings the user decides; null only before run() opens them.
     settings: ?*app_settings.Store = null,
+    /// Null only before run() gives the data directories.
+    config_notices: ?config_notices.Notices = null,
     /// The fs port and directory the drafts store opens with once Product
     /// Control has read the history; set by run().
     drafts_files: ?fs_contract.Files = null,
@@ -615,7 +618,6 @@ const App = struct {
         (self.dispatcher orelse @panic("Bridge Dispatcher is not composed")).setModelsHost(.{
             .context = models_management,
             .refresh_catalog_fn = refreshModelsCatalog,
-            .reset_store_fn = resetModelsStore,
             .read_load_fn = readModelLoad,
             .read_ratios_fn = readModelRatios,
         });
@@ -624,6 +626,11 @@ const App = struct {
             .describe_fn = describeSettings,
             .update_fn = updateSettings,
             .import_legacy_fn = importLegacySettings,
+        });
+        if (self.config_notices != null) self.dispatcher.?.setConfigRecoveryHost(.{
+            .context = self,
+            .pending_fn = pendingConfigNotices,
+            .acknowledge_fn = acknowledgeConfigNotices,
         });
         if (comptime legacy_credentials_enabled)
             self.dispatcher.?.setLegacyCredentialsHost(.{ .context = self, .run_fn = runLegacyCredentials });
@@ -867,6 +874,14 @@ const App = struct {
             .model_setup_introduced = view.model_setup_introduced,
             .available = view.available,
         };
+    }
+    fn pendingConfigNotices(context: *anyopaque) config_notices.Configs {
+        const self: *App = @ptrCast(@alignCast(context));
+        return self.config_notices.?.pending();
+    }
+    fn acknowledgeConfigNotices(context: *anyopaque, seen: config_notices.Configs) void {
+        const self: *App = @ptrCast(@alignCast(context));
+        self.config_notices.?.acknowledge(seen);
     }
     fn updateSettings(context: *anyopaque, change: bridge_api.SettingsChange) bool {
         const self: *App = @ptrCast(@alignCast(context));
@@ -1898,8 +1913,9 @@ pub fn run(init: std.process.Init) !void {
             relocating = migration;
         }
     };
+    const recovery_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.config_recovery));
     stores_state.initRelocating(init.io, std.heap.c_allocator, &paths_state, log_sink, .{
-        .mcp_quarantine = fs_engine_state.files(@intFromEnum(fs_clients.Client.mcp_quarantine)),
+        .config_recovery = recovery_files,
         .outputs = fs_engine_state.files(@intFromEnum(fs_clients.Client.outputs)),
     }, history_relocation);
     defer stores_state.deinit();
@@ -1918,6 +1934,7 @@ pub fn run(init: std.process.Init) !void {
     var settings_state = app_settings.Store.open(std.heap.c_allocator, init.io, settings_files, paths_state.directory(.settings), log_sink);
     defer settings_state.deinit();
     app.settings = &settings_state;
+    app.config_notices = .{ .io = init.io, .files = recovery_files, .directories = &paths_state.directories };
     // HTML outputs in a folder of their Workspace open as local web sites.
     // Nothing is read or bound until the first one opens.
     var web_sites_state: web_site.Sites = undefined;
@@ -1949,6 +1966,7 @@ pub fn run(init: std.process.Init) !void {
     app.history_restore_owner = &stores_state;
     app.control_configuration = .{
         .log_sink = log_sink,
+        .config_recovery = .{ .files = recovery_files, .log_sink = log_sink },
         .process_number_for_session = execution_client.processNumberForSession,
         .change_notifier = .{
             .context = &app.platform,
@@ -2015,7 +2033,7 @@ pub fn run(init: std.process.Init) !void {
             .restored_bytes = stores_state.scheduled_task_restored_bytes,
             .restore_error = stores_state.scheduled_task_restore_error,
             .commit_fn = app_stores.commitScheduledTaskStore,
-            .recover_fn = app_stores.recoverScheduledTaskStore,
+            .set_aside_fn = app_stores.setAsideScheduledTaskStore,
         },
         .task_persistence = .{
             .context = &stores_state,
@@ -2178,11 +2196,6 @@ fn followAuthorization(context: *anyopaque, authorization: account_contract.Auth
 fn refreshModelsCatalog(context: *anyopaque) models_contract.CommandResult {
     const coordinator: *models_coordinator.Coordinator = @ptrCast(@alignCast(context));
     return coordinator.refreshCatalog();
-}
-
-fn resetModelsStore(context: *anyopaque, expected_revision: u64) models_contract.CommandResult {
-    const coordinator: *models_coordinator.Coordinator = @ptrCast(@alignCast(context));
-    return coordinator.resetModelsStore(expected_revision);
 }
 
 fn readModelLoad(context: *anyopaque, read: models_contract.MenuSink(.load)) void {
@@ -2515,6 +2528,7 @@ test "MCP Application composition imports the startup owner" {
 
 test {
     std.testing.refAllDecls(app_settings);
+    std.testing.refAllDecls(config_notices);
     std.testing.refAllDecls(legacy_preferences_import);
     std.testing.refAllDecls(fs_clients);
     std.testing.refAllDecls(drafts_coordinator);

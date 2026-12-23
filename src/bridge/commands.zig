@@ -30,6 +30,8 @@ pub const feedback_stage = "metawork.feedback.stage";
 pub const settings_describe = "metawork.settings.describe";
 pub const settings_update = "metawork.settings.update";
 pub const settings_import_legacy = "metawork.settings.importLegacy";
+pub const config_recovery_describe = "metawork.configRecovery.describe";
+pub const config_recovery_acknowledge = "metawork.configRecovery.acknowledge";
 pub const drafts_describe = "metawork.drafts.describe";
 pub const drafts_read = "metawork.drafts.read";
 pub const drafts_write = "metawork.drafts.write";
@@ -115,7 +117,6 @@ pub const account_refresh_summary = "metawork.account.refreshSummary";
 pub const account_open_recharge = "metawork.account.openRecharge";
 pub const account_open_account_page = "metawork.account.openAccountPage";
 pub const models_refresh_catalog = "metawork.models.refreshCatalog";
-pub const models_reset_store = "metawork.models.resetStore";
 pub const models_read_load = "metawork.models.readLoad";
 pub const models_read_ratios = "metawork.models.readRatios";
 pub const models_set_reasoning_effort = "metawork.models.setReasoningEffort";
@@ -192,6 +193,8 @@ pub const product = [_][]const u8{
     settings_describe,
     settings_update,
     settings_import_legacy,
+    config_recovery_describe,
+    config_recovery_acknowledge,
     drafts_describe,
     drafts_read,
     drafts_write,
@@ -277,7 +280,6 @@ pub const product = [_][]const u8{
     account_open_recharge,
     account_open_account_page,
     models_refresh_catalog,
-    models_reset_store,
     models_read_load,
     models_read_ratios,
     models_set_reasoning_effort,

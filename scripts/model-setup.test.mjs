@@ -981,7 +981,7 @@ test("Host preparation, failures and default selection are not first-use setup",
   assert.deepEqual(classify(state), { reason: "preparing", action: null });
   // The Models store holds Custom Providers only: a Metask flow goes on with
   // a note beside it, and only a Custom choice waits for the store.
-  state.models.persistenceHealth = "recovery_required";
+  state.models.persistenceHealth = "read_failed";
   assert.deepEqual(classify(state), { reason: "preparing", action: null });
   assert.deepEqual(
     classify(state, { selected: { sourceId: "custom", modelId: "model" } }),
@@ -991,6 +991,8 @@ test("Host preparation, failures and default selection are not first-use setup",
     reason: "custom_models_unavailable",
     action: "models",
   });
+  state.models.persistenceHealth = "outcome_unknown";
+  assert.ok(customModelsUnavailableNotice(state.models));
   state.models.persistenceHealth = "ready";
   assert.equal(customModelsUnavailableNotice(state.models), null);
   state.newTaskAdmission.reason = "none";
@@ -1592,54 +1594,4 @@ test("schedule persistence recovery opens its existing page without starting mod
   assert.equal(app.calls.login, 0);
   assert.equal(app.calls.select, 0);
   assert.equal(app.calls.create, 0);
-});
-
-test("an accepted model reset remains accepted when its own refresh advances security", async (ctx) => {
-  hostSettings.modelSetupIntroduced = true;
-  const state = customModels();
-  state.models.persistenceHealth = "recovery_required";
-  let calls = 0;
-  ctx.mock.method(ModelRequests.prototype, "resetStore", async () => {
-    calls++;
-    state.securityEpoch = "2";
-    state.revision = String(BigInt(state.revision) + 1n);
-    return { accepted: true, errorCode: "none" };
-  });
-  await renderApp(ctx, state);
-  const user = userEvent.setup({ document });
-  await user.click(
-    screen.getByRole("button", {
-      name: "Sign in · Account and application menu",
-    }),
-  );
-  await user.click(
-    await screen.findByRole("menuitem", { name: "Settings", exact: true }),
-  );
-  await user.click(screen.getByRole("link", { name: "Models", exact: true }));
-  await user.click(
-    screen.getByRole("button", {
-      name: translate("en-US", "settings.models_reset_action"),
-      exact: true,
-    }),
-  );
-  await user.click(
-    screen.getByRole("button", {
-      name: translate("en-US", "settings.models_reset_confirm"),
-      exact: true,
-    }),
-  );
-  await waitFor(() => assert.equal(calls, 1));
-  await waitFor(() => assert.ok(screen.queryByRole("alertdialog") === null));
-  assert.ok(
-    !document.body.textContent.includes(
-      translate("en-US", "settings.models_reset_failed"),
-    ),
-  );
-  assert.equal(
-    screen.getByRole("button", {
-      name: translate("en-US", "settings.models_reset_action"),
-      exact: true,
-    }).disabled,
-    false,
-  );
 });

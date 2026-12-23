@@ -954,6 +954,7 @@ desktopVertical: try {
       "inbox",
       "mcp_configuration",
       "models",
+      "outputs",
       "schedules",
       "skills",
       "workbench_config",

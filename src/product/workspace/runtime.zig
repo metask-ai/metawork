@@ -456,7 +456,8 @@ pub const Runtime = struct {
             .persistence_unavailable, .read_failed, .corrupt, .outcome_unknown => null,
         };
         const configuration = settings.configuration;
-        const store_available = self.automatic_root_store != null and !shutting_down;
+        // A setting that could not be read is left for the next start.
+        const store_available = self.automatic_root_store != null and !shutting_down and settings.health != .read_failed;
         return .{
             .generation = settings.generation,
             .mode = if (path != null) if (configuration) |value| value.mode else null else null,
@@ -503,6 +504,7 @@ pub const Runtime = struct {
 
     fn commitAutomaticRoot(self: *Runtime, configuration: *const root_configuration.Configuration, path: []const u8) Error!void {
         const store = self.automatic_root_store orelse return error.AutomaticWorkspaceRootPersistenceUnavailable;
+        if (self.automatic_root_configuration.health == .read_failed) return error.AutomaticWorkspaceRootPersistenceUnavailable;
         var root = try self.openAutomaticRoot(path, configuration.mode, null);
         defer root.deinit();
         try self.validateAutomaticRootCandidate(root.canonicalPath());
@@ -515,15 +517,13 @@ pub const Runtime = struct {
         errdefer replacement.deinit();
 
         const settings = &self.automatic_root_configuration;
-        if (settings.recovery_required)
-            store.recover(encoded) catch |err| return self.failAutomaticRootPersistence(err)
-        else
-            store.commit(encoded) catch |err| return self.failAutomaticRootPersistence(err);
+        // A damaged setting is kept, never written over.
+        if (settings.health == .corrupt) store.setAside(error.StoreCorrupt) catch return error.AutomaticWorkspaceRootPersistenceFailed;
+        store.commit(encoded) catch |err| return self.failAutomaticRootPersistence(err);
 
         if (settings.configuration) |*current| current.deinit();
         settings.configuration = replacement;
         settings.health = .ready;
-        settings.recovery_required = false;
         self.replaceAutomaticRoot(&root);
         settings.advanceGeneration();
     }
@@ -535,11 +535,10 @@ pub const Runtime = struct {
             error.PersistenceOutcomeUnknown => blk: {
                 self.disableAutomaticRoot();
                 settings.health = .outcome_unknown;
-                settings.recovery_required = true;
                 break :blk error.AutomaticWorkspaceRootPersistenceOutcomeUnknown;
             },
             else => blk: {
-                if (!settings.recovery_required and settings.health == .ready) settings.health = .write_failed;
+                if (settings.health == .ready) settings.health = .write_failed;
                 break :blk error.AutomaticWorkspaceRootPersistenceFailed;
             },
         };

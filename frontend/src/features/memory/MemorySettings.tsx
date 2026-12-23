@@ -22,18 +22,25 @@ export function MemorySettings({
   const { t } = useI18n();
   const memory = port.loading || port.failed ? null : port.memory?.value;
   const [switching, setSwitching] = useState(false);
-  const [switchFailed, setSwitchFailed] = useState(false);
+  const [switchFailed, setSwitchFailed] = useState<
+    "read_failed" | "switch_failed" | null
+  >(null);
 
   async function setEnabled(enabled: boolean) {
     setSwitching(true);
-    setSwitchFailed(false);
+    setSwitchFailed(null);
     try {
       const result = await port.setEnabled(enabled);
-      if (result.outcome !== "saved") setSwitchFailed(true);
+      // The switch shows, so "unavailable" is its file alone: not read at
+      // start, and never written over.
+      if (result.outcome !== "saved")
+        setSwitchFailed(
+          result.outcome === "unavailable" ? "read_failed" : "switch_failed",
+        );
       port.reload();
     } catch (error) {
       if (isStaleHostCommand(error)) return;
-      setSwitchFailed(true);
+      setSwitchFailed("switch_failed");
     } finally {
       setSwitching(false);
     }
@@ -90,7 +97,7 @@ export function MemorySettings({
               </label>
               {switchFailed ? (
                 <p className="settings-instructions-error" role="alert">
-                  {t("settings.memory.switch_failed")}
+                  {t(`settings.memory.${switchFailed}`)}
                 </p>
               ) : null}
             </>

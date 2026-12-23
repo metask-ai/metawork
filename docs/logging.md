@@ -98,7 +98,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 | Application | 启动，包括未成为主实例时的结果、阶段和 Native SDK 的交接结果（§7.2）；退出及退出原因（用户退出、单实例交接、系统会话结束、安装器关闭、启动失败），用户退出只指 MetaWork 自己的退出入口（托盘、界面恢复对话框和更新重启），macOS 应用菜单的「退出」（⌘Q）由 SDK 作为一般关闭送达，同其他关闭一样记为 `unknown`；收到系统或安装器的关闭请求（Windows 的会话结束与 Restart Manager 关闭请求、macOS 的系统关机或注销）及其处理结果；后来的启动交到时激活主窗口及其失败，收不到后来的启动（SDK 未取得 ownership 或启动通道没有打开）时记一条警告；Runtime 启动后记一条 `app.webview_engine`，含 SDK 报告的 WebView 引擎名和版本号（WebView2 预览渠道附带的渠道名不记），SDK 说不出时记一条警告；托盘操作；窗口创建与关闭。关闭来源（系统会话结束、安装器关闭、关机或注销）需要 Native SDK 提供分类型通知；在此之前记为 `unknown`。 |
 | 执行进程管理 | 启动、就绪、心跳超时、重启及退避、按证据暂缓启动及其结束、防崩溃循环暂停自动启动与用户要求的重新启动、退出码；链路上一段资源不足期的汇总（见 §8）；执行进程自报的资源失败及其读到的整机可提交余量、界面判定失联的原因、界面失联时读到的整机余量与据此判定的原因，各自作为独立事实记录 |
 | Account | 状态切换、续期结果；凭据被拒绝时记录（见 §5 的请求标识）；充值页打不开、后台刷新余额摘要失败时记录 |
-| Models | 目录刷新结果、来源变更、解析失败；用户要求的 Provider 与模型变更、推理强度保存和模型存储重置失败时，记录操作、阶段、界面原因、错误名和 `origin`；读取模型当前负载或消耗倍率失败 |
+| Models | 目录刷新结果、来源变更、解析失败；用户要求的 Provider 与模型变更和推理强度保存失败时，记录操作、阶段、界面原因、错误名和 `origin`；读取模型当前负载或消耗倍率失败 |
 | Task 与 Run | Run 的开始与终态（结果、原因、耗时）、恢复、压缩、终止请求 |
 | 定时任务 | 触发结果、延迟及错过的计划时间点数，准入延后状态变化、需人工处理的原因、一次性计划完成，以及持久化故障使自动执行停止 |
 | 审批与自动审核 | 自动审核的结果、失败原因及转交用户的情况，最终审批决定及决定方；Run 终态汇总审批请求与自动允许次数 |
@@ -302,7 +302,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 - Product MCP 在满一小时后的首次刷新完成时汇总本周期，退出时补报，有实际启动的刷新才写入。用各原因的启动数除以 `period_s` 可比较不同时段的频率。用户请求、TTL 到期、准入因目录过期被拦、配置应用后刷新和失败重试各自计数。合并保留首个请求的原因。汇总同时给出合并数、推迟数、成功数、保留旧目录数、失败数，以及当前服务器数、最小非零 TTL 和零 TTL 服务器数。运行时清单中的已加载服务器从配置生效起计入 `server_count`，即使首次目录刷新失败也计入。TTL 取自当前目录，没有非零 TTL 时 `min_ttl_ms` 为 null。
 - Product MCP 记录刷新或配置应用引起的服务器健康变化。变为 ready 记 info，变为 degraded 或 unavailable 记 warn。整次刷新失败后恢复时仍可按服务器 ID 关联。每个周期每台服务器最多单记十次，余下次数写入汇总的 `state_changes_suppressed`。单台服务器的失败归属为 unknown，整次失败按目录或调用错误归类。连续失败五次或配置应用结果未知导致自动刷新暂停时，记录一次 error 和当时的连续失败数。
 - MCP 每次配置应用记录提交结果。配置提交后，记录服务器增删和启停。进程观察记录已确认的启动失败及其原因。授权结束时记录步骤、结果、类型化原因和可用的 HTTP 状态码。连接测试区分已保存服务器、草稿检测和添加前验证，记录探测结果、失败原因与可用的 HTTP 错误状态码。服务器标识遵循 §5.2。
-- MCP 启动时，完成隔离或接续未完成的隔离会记录 registry 或 journal。后续启动发现已保留的隔离目录时记录凭据保留诊断。高版本 registry 和 journal 的打开失败归为 `VersionUnknown`、`origin=user`。OAuth 恢复提交导致管理存储不可用时记录健康状态变化。
+- 用户配置坏了、被另存时记 `storage.quarantined`（warn）：`store`、`kind`（哪一份配置）、`reason`，`origin=unknown`，不记文件名和内容；另存失败或读不出来按打开失败记录。MCP 的 OAuth 恢复提交导致管理存储不可用时记录健康状态变化。
 - Account 在提交实际状态变化时记录原因。用户操作和自动续期的结束事件记录耗时、结果、错误归属及续期决定。已安排重试的失败记 warn，最终失败记 error，取消记 info。Metask 凭据被拒时记录消费者和拒绝类型，撤销失败时记录原因。
 - Models 记录每次目录请求的结果，以及来源切换或目录替换时移除的模型数。加载的短间隔重试与下一次独立的周期刷新分别结算。Account 和 Models 使用同一 HTTP 引擎编号与经校验的网关响应头 `X-Metask-Request-Id` 关联请求。日志字段不含账户标识或凭据。
 - 定时任务记录自动触发和手动运行的结果、与最近计划时间点的时差，以及补跑时跳过的时间点数。准入延后按计划记录首次观察和原因变化。若到点前已观察到账号限制，且限制持续至到点后，延后时长从应触发时间算起。首次观察到延后超过一小时就记 warn，同一原因持续期间只记一次 warn。一次性计划提交后记录完成，计划停用时记录原因，持久化故障阻止自动执行时沿用存储事件的归属。
@@ -331,7 +331,6 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 站点开始服务（第一次交给浏览器）记 `web_site.serving`（info，`port`）。
   - 站点停止记 `web_site.stopped`（info）：`port`、`reason`（`workspace_revoked`、`evicted`、`shutdown`），以及它按规则拒绝过的请求数 `refused`（只算 400、403、405）。从没交给浏览器就停掉的站点不记。
   - 原来的端口被别人占着、换了新端口，记 `web_site.address_changed`（warn，`from_port`、`port`）。
-  - 端口登记解不开而被隔离，记 `web_site.registry_quarantined`（warn，`reason`，`origin=unknown`）。
   - 打开时站点起不来记 `web_site.start_failed`（error）：`stage`（`folder`、`registry`、`bind`、`ports`、`commit`、`capacity`、`start`）、`error`、`origin`。界面得到的打开失败另由 `file.operation_failed` 记一次。
 - 设置的保存和旧设置导入写入失败时记 `settings.operation_failed`，阶段取文件层的步骤。设置存储在启动时就不可用的，已在打开时记过，不再记。
 - 自动工作区根目录在启动时打不开、或恢复后与已有工作区冲突时，记一次 `workspace.operation_failed`（warn）。选择、重置、重试根目录的命令失败仍由 `bridge.command_failed` 记录。
@@ -349,8 +348,8 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 不记：用户输入没通过校验、存储在请求前就已阻塞（变为阻塞时已由 `storage.health_changed` 记过），以及授权、刷新这类 MCP 自己发起的变更（它们有自己的结果记录）。
   - HTTP 草稿探测的应答编码失败、验证后添加的结果编码失败，由 Bridge 记 `bridge.command_failed`。
 - 用户要求的 Models 变更失败时，Models 记一次 `models.operation_failed`。
-  - 操作：新建、修改、删除 Provider，测试模型，增、改、删模型，记录测试结果，修改内置 Provider 的地址，替换密钥，保存推理强度，重置模型存储。
-  - 字段：`operation`、`stage`、界面得到的 `reason`、`error`、`origin`。阶段区分取新代次（随机数）、编码、凭据存储、注册表自身的账目、提交、读回存储和替换为空存储。提交失败记折叠前的系统错误。
+  - 操作：新建、修改、删除 Provider，测试模型，增、改、删模型，记录测试结果，修改内置 Provider 的地址，替换密钥，保存推理强度。
+  - 字段：`operation`、`stage`、界面得到的 `reason`、`error`、`origin`。阶段区分取新代次（随机数）、编码、凭据存储、注册表自身的账目和提交。提交失败记折叠前的系统错误。
   - 不记：输入校验、Provider 或模型已不在、代次已变、容量、正在进行，以及存储在请求前就已不可用。Models 自己发起的账目写入（清理凭据、标记凭据缺失）不记。
   - 测试自定义模型失败、结果已落到模型上时，记一次 warn（`operation=test_model`，`stage=probe`）：探测的原因、服务商的 `http_status` 和拒绝类别 `category`、传输失败的阶段 `transport`、没能开始时 Host 的 `error`。密钥、地址、模型名被拒归为 `user`，限流和服务商故障归为 `external_service`，传输失败归为 `environment`。关闭时取消的探测和已过期的结果不记；界面仍只看到成功或失败。
   - 测试没能开始、原因是读不到密钥或请求配置不出来时，记 `stage=start`，原因是界面得到的 `test_unavailable`：凭据库读不了归为 `environment`，存的密钥不能用、配置不出来、内存不足归为 `internal`。Provider 或模型已不在、代次已变、Provider 已停用或密钥未就绪、凭据库里没有这把密钥，都是用户看得到的状态，不记。
@@ -368,7 +367,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 - 定时任务「立即运行」因 Host 时钟不可用而没能开始时，`bridge.command_failed` 记一次，`origin=environment`；以前这个错误被当作正常结果跳过。
 - 运行中追加的消息没能续上当前 Run 时，Task 记一条 `input.failed`，带 `kind=additional` 和原因背后的 `error`；级别和 `origin` 与排队消息失败的规则相同。
 - 用户把排队的消息「立即插入」当前 Run 时，Task 记一条 info 的 `input.insert_requested`，带 Task、Run 和消息的展示序号，`origin=user`；同一轮重复请求不再记。用户删除排队的消息时记一条 info 的 `input.withdrawn`，带 Task 和展示序号，`origin=user`；取回编辑把它停下时记 `input.stopped`，字段相同。用户删除一条已停止、没有执行过的消息时记一条 info 的 `input.deleted`，字段相同。继续一轮的命令（#701）未被接收时照普通消息记 `input.rejected`，动作为 `recover`。插入没能进行而回到下一轮时不另记事件。
-- 用户要求恢复历史库或定时任务存储而恢复失败时，记一次 `storage.recovery_failed`：`store`、`stage`（历史库分回读、投影、构建、凭据检查、恢复；定时任务分复制、分配、编码、凭据检查、恢复）、步骤返回的 `error`、`origin`。恢复后存储健康状态不变，`storage.health_changed` 不会再记。
+- 用户要求恢复历史库或定时任务存储而恢复失败时，记一次 `storage.recovery_failed`：`store`、`stage`（历史库分回读、投影、构建、凭据检查、恢复；定时任务分复制、分配、编码、凭据检查、另存、恢复）、步骤返回的 `error`、`origin`。恢复后存储健康状态不变，`storage.health_changed` 不会再记。
 - Session 关不掉时，Task 记一次 `task.session_close_failed`：`task_id`、`stage`（关闭、关闭后释放、起不了关闭线程）、`error`、关闭结果 `completion`、`origin`。关闭线程把阶段和错误写进附着状态，再发布完成标志；记录在主线程合并完成时做。恢复会话丢弃候选时关不掉，由 `task.recovery_finished` 记，不在这里重复。
 - 删除任务失败时，Product Control 在删除流程得知失败的地方记一次 `task.delete_failed`：`task_id`、`stage`（释放 Session、写历史）、写历史的结果、释放失败的 `error`、`origin`。用户的删除命令和之后的生命周期轮次都在这一处记；命令以 `TaskPersistenceFailed` 或 `TaskPersistenceOutcomeUnknown` 回答时，Bridge 不再记。Session 关不掉导致删除失败的，已由 `task.session_close_failed` 记。
 - 审批模式切换最终失败时，Task 记一次 `task.approval_change_failed`：`task_id`、`revision`、界面得到的 `reason`、恢复前的第一个原因 `first_reason`、遇到错误的步骤 `stage` 与 `error`、`origin`。后台任务把步骤和错误带回主线程；需要先恢复会话的，失败原因和错误先存下，等切换结束时一起记。取消、正忙、需要预算不记。

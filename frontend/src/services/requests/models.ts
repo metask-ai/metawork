@@ -77,11 +77,6 @@ export class ModelRequests {
       }),
     );
   }
-  async resetStore(expectedRevision: string) {
-    return decodeExecutionCommandResult(
-      await this.#invoke(commands.modelsResetStore, { expectedRevision }),
-    );
-  }
   async createCustomProvider(input: {
     displayName: string;
     protocol: Protocol;

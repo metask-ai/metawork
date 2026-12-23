@@ -6,7 +6,6 @@
 
 const log = @import("metawork_log_contract");
 const std = @import("std");
-const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
 const models_contract = @import("metawork_product_models_contract");
 const state = @import("product_schedule_state");
@@ -69,20 +68,25 @@ pub const Persistence = struct {
     restored_bytes: ?[]const u8 = null,
     restore_error: ?anyerror = null,
     commit_fn: *const fn (?*anyopaque, []const u8) PersistenceCommit = unsupportedCommit,
-    recover_fn: *const fn (?*anyopaque, []const u8) PersistenceCommit = unsupportedCommit,
+    /// Sets a file aside whose bytes could not be decoded.
+    set_aside_fn: *const fn (?*anyopaque, anyerror) anyerror!void = unsupportedSetAside,
 
     fn commit(self: Persistence, bytes: []const u8) PersistenceCommit {
         if (!self.enabled) return .failed;
         return self.commit_fn(self.context, bytes);
     }
 
-    fn recover(self: Persistence, bytes: []const u8) PersistenceCommit {
-        if (!self.enabled) return .failed;
-        return self.recover_fn(self.context, bytes);
+    fn setAside(self: Persistence, reason: anyerror) !void {
+        if (!self.enabled) return error.Unsupported;
+        return self.set_aside_fn(self.context, reason);
     }
 
     fn unsupportedCommit(_: ?*anyopaque, _: []const u8) PersistenceCommit {
         return .failed;
+    }
+
+    fn unsupportedSetAside(_: ?*anyopaque, _: anyerror) anyerror!void {
+        return error.Unsupported;
     }
 };
 
@@ -125,32 +129,14 @@ fn bootstrapStore(
         limits,
     ) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (!try persistence.isRetiredStore(allocator, persistence_capability.restored_bytes.?)) {
+        // The user starts again from no schedules, with the old file kept.
+        // While it cannot be set aside it is never written over.
+        persistence_capability.setAside(err) catch |failure| {
             health.* = .corrupt;
-            log.storageOpenFailed(sink, .schedules, err);
-            recordPersistenceBlocked(sink, health.*, log.storageFailureOrigin(err));
-            return state.Store.init(allocator, limits);
-        }
-        var empty = try state.Store.init(allocator, limits);
-        errdefer empty.deinit();
-        const output = try allocator.alloc(u8, persistence.max_store_bytes);
-        defer allocator.free(output);
-        const bytes = try persistence.encode(output, &empty);
-        const outcome = persistence_capability.recover(bytes);
-        health.* = switch (outcome) {
-            .committed => return empty,
-            .failed, .environment_failed => .write_failed,
-            .outcome_unknown => .outcome_unknown,
+            log.storageOpenFailed(sink, .schedules, failure);
+            recordPersistenceBlocked(sink, health.*, log.storageFailureOrigin(failure));
         };
-        const recovery_error = switch (outcome) {
-            .failed => error.WriteFailed,
-            .environment_failed => error.IoFailed,
-            .outcome_unknown => error.PersistenceOutcomeUnknown,
-            .committed => unreachable,
-        };
-        log.storageOpenFailed(sink, .schedules, recovery_error);
-        recordPersistenceBlocked(sink, health.*, log.storageFailureOrigin(recovery_error));
-        return empty;
+        return state.Store.init(allocator, limits);
     };
 }
 
@@ -602,14 +588,15 @@ pub const Runtime = struct {
     pub fn persistenceRecoveryAvailable(self: *const Runtime) bool {
         if (!self.persistence.enabled) return false;
         return switch (self.persistence_health) {
-            .read_failed, .corrupt, .write_failed, .outcome_unknown => true,
-            .unavailable, .ready => false,
+            // A file that could not be read is left for the next start.
+            .corrupt, .write_failed, .outcome_unknown => true,
+            .unavailable, .ready, .read_failed => false,
         };
     }
 
     /// One record of a recovery the user asked for that failed: the step,
     /// the error where the step returned one, and who acts on it.
-    fn recordRecoveryFailed(self: *const Runtime, stage: enum { clone, allocate, encode, credential, store }, err: ?anyerror, origin: log.Origin) void {
+    fn recordRecoveryFailed(self: *const Runtime, stage: enum { clone, allocate, encode, credential, set_aside, store }, err: ?anyerror, origin: log.Origin) void {
         const sink = self.log_sink orelse return;
         sink.record(.@"error", .@"storage.recovery_failed", .{
             .store = log.Store.schedules,
@@ -646,7 +633,13 @@ pub const Runtime = struct {
             self.recordRecoveryFailed(.credential, null, .internal);
             return .failed;
         }
-        switch (self.persistence.recover(bytes)) {
+        // What is in memory is all the user has, so it is written again. Only
+        // a damaged file holds something else, and is kept.
+        if (self.persistence_health == .corrupt) self.persistence.setAside(error.ScheduledTaskStoreCorrupt) catch |err| {
+            self.recordRecoveryFailed(.set_aside, err, log.storageFailureOrigin(err));
+            return .failed;
+        };
+        switch (self.persistence.commit(bytes)) {
             .committed => {
                 self.setPersistenceHealth(.ready, .unknown);
                 self.replace(&candidate);
@@ -964,13 +957,13 @@ pub const Runtime = struct {
         return self.reconcileWorkspaceNoFail(binding, redaction);
     }
 
-    /// A user's Models command replaced or removed a source identity, or
-    /// reset the store (`source_id` null). The enabled definitions on it that
-    /// can never run again stop now, while the user is looking, instead of
-    /// losing their next due point; nothing else is judged.
+    /// A user's Models command replaced or removed a source identity. The
+    /// enabled definitions on it that can never run again stop now, while the
+    /// user is looking, instead of losing their next due point; nothing else
+    /// is judged.
     pub fn stopGoneSourceNoFail(
         self: *Runtime,
-        source_id: ?[]const u8,
+        source_id: []const u8,
         binding: ExecutionBinding,
         redaction: Redaction,
     ) bool {
@@ -981,7 +974,7 @@ pub const Runtime = struct {
         var changed = false;
         for (candidate.items) |*entry| {
             const item = &(entry.* orelse continue);
-            if (source_id) |id| if (!std.mem.eql(u8, item.binding.source_id, id)) continue;
+            if (!std.mem.eql(u8, item.binding.source_id, source_id)) continue;
             changed = stopGoneBinding(&candidate, item, binding) or changed;
         }
         if (!changed) return false;
@@ -1986,9 +1979,9 @@ const TestEffects = struct {
     restored_bytes: ?[]const u8 = null,
     commit_result: PersistenceCommit = .committed,
     fail_commit_at: ?usize = null,
-    recovery_result: PersistenceCommit = .committed,
+    set_aside_error: ?anyerror = null,
     commits: usize = 0,
-    recoveries: usize = 0,
+    set_asides: usize = 0,
     notifications: usize = 0,
     notification_kind: ?NotificationKind = null,
     notification_task_id: u64 = 0,
@@ -2029,10 +2022,10 @@ const TestEffects = struct {
         return self.commit_result;
     }
 
-    fn recover(context: ?*anyopaque, _: []const u8) PersistenceCommit {
+    fn setAside(context: ?*anyopaque, _: anyerror) anyerror!void {
         const self: *TestEffects = @ptrCast(@alignCast(context.?));
-        self.recoveries += 1;
-        return self.recovery_result;
+        self.set_asides += 1;
+        if (self.set_aside_error) |err| return err;
     }
 
     fn timer(self: *TestEffects) Timer {
@@ -2051,7 +2044,7 @@ const TestEffects = struct {
             .enabled = true,
             .restored_bytes = self.restored_bytes,
             .commit_fn = commit,
-            .recover_fn = recover,
+            .set_aside_fn = setAside,
         };
     }
 
@@ -2586,7 +2579,7 @@ test "the highest Task number an occurrence names is known only from readable re
     var unread = try Runtime.init(std.testing.allocator, limits, .{ .persistence = .{ .restore_error = error.AccessDenied } });
     defer unread.deinit();
     try std.testing.expectEqual(@as(?u64, null), unread.highestOccurrenceTaskId());
-    var damaged: TestEffects = .{ .restored_bytes = "not-json" };
+    var damaged: TestEffects = .{ .restored_bytes = "not-json", .set_aside_error = error.AccessDenied };
     var corrupt = try Runtime.init(std.testing.allocator, limits, .{ .persistence = damaged.persistence() });
     defer corrupt.deinit();
     try std.testing.expectEqual(@as(?u64, null), corrupt.highestOccurrenceTaskId());
@@ -2731,44 +2724,57 @@ test "matching credential admission preserves the dirty Schedule and rejects unh
     }
 }
 
-const retired_schedule_bytes =
-    "{\"schema_version\":1,\"next_id\":8,\"items\":[{\"id\":7,\"epoch\":3,\"title\":\"Legacy schedule\",\"execution_generation\":19,\"execution_protocol\":\"anthropic_messages\",\"execution_model\":\"legacy-model\",\"permission_profile\":\"approval_required\",\"input\":{\"kind\":\"text\",\"text\":\"inspect\"},\"recurrence\":{\"kind\":\"once\",\"at_unix_seconds\":200},\"enabled\":true,\"health\":\"ready\",\"failure_reason\":null,\"next_run_at_unix_seconds\":200,\"occurrences\":[]}]}";
-
-test "bootstrap quarantines retired Schedule shapes and continues with an empty current store" {
-    var effects: TestEffects = .{ .restored_bytes = retired_schedule_bytes };
-    var runtime = try Runtime.init(std.testing.allocator, .{
-        .max_items = 2,
-        .max_projection_bytes = 4096,
-    }, .{
-        .timer = effects.timer(),
-        .persistence = effects.persistence(),
-    });
-    defer runtime.deinit();
-
-    try std.testing.expectEqual(PersistenceHealth.ready, runtime.persistenceHealth());
-    try std.testing.expectEqual(@as(usize, 0), effects.commits);
-    try std.testing.expectEqual(@as(usize, 1), effects.recoveries);
-    try std.testing.expect(!runtime.persistenceRecoveryAvailable());
-    try std.testing.expect(testing.item(&runtime, 7) == null);
-}
-
-test "current Schedule corruption and allocation exhaustion never authorize an automatic hard cut" {
-    for ([_][]const u8{ "not-json", "{\"schema_version\":3,\"next_id\":1,\"items\":[]}", "{\"schema_version\":1,\"next_id\":1,\"items\":[],\"extra\":true}" }) |bytes| {
+test "a schedule file nobody can decode is set aside and its owner starts from nothing" {
+    const limits: Limits = .{ .max_items = 1, .max_projection_bytes = 4096 };
+    for ([_][]const u8{
+        "not-json",
+        "{\"schema_version\":3,\"next_id\":1,\"items\":[]}",
+        "{\"schema_version\":1,\"next_id\":1,\"items\":[],\"extra\":true}",
+        // A shape an old version wrote.
+        "{\"schema_version\":1,\"next_id\":8,\"items\":[{\"id\":7,\"epoch\":3,\"title\":\"Legacy schedule\",\"execution_generation\":19,\"execution_protocol\":\"anthropic_messages\",\"execution_model\":\"legacy-model\",\"permission_profile\":\"approval_required\",\"input\":{\"kind\":\"text\",\"text\":\"inspect\"},\"recurrence\":{\"kind\":\"once\",\"at_unix_seconds\":200},\"enabled\":true,\"health\":\"ready\",\"failure_reason\":null,\"next_run_at_unix_seconds\":200,\"occurrences\":[]}]}",
+    }) |bytes| {
         var effects: TestEffects = .{ .restored_bytes = bytes };
         var records: log.testing.Records = .{};
-        var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 4096 }, .{ .log_sink = records.sink(), .persistence = effects.persistence() });
+        var runtime = try Runtime.init(std.testing.allocator, limits, .{ .timer = effects.timer(), .log_sink = records.sink(), .persistence = effects.persistence() });
         defer runtime.deinit();
-        try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "schedules", .@"error" = "ScheduledTaskStoreCorrupt", .origin = "unknown" });
-        try records.expect(1, .@"schedule.persistence_blocked", .@"error", .{ .health = "corrupt", .origin = "unknown" });
+        try std.testing.expectEqual(PersistenceHealth.ready, runtime.persistenceHealth());
+        try std.testing.expectEqual(1, effects.set_asides);
+        try std.testing.expectEqual(0, effects.commits);
+        try records.expect(0, .@"storage.opened", .info, .{ .store = "schedules" });
+        try std.testing.expectEqual(1, records.count);
+        _ = try runtime.create(testDefinition("new", "inspect"), testBinding(), testRedaction(&effects));
+
+        // One that cannot be set aside is never written over.
+        records = .{};
+        effects = .{ .restored_bytes = bytes, .set_aside_error = error.AccessDenied };
+        var blocked = try Runtime.init(std.testing.allocator, limits, .{ .timer = effects.timer(), .log_sink = records.sink(), .persistence = effects.persistence() });
+        defer blocked.deinit();
+        try std.testing.expectEqual(PersistenceHealth.corrupt, blocked.persistenceHealth());
+        try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "schedules", .@"error" = "AccessDenied", .origin = "environment" });
+        try records.expect(1, .@"schedule.persistence_blocked", .@"error", .{ .health = "corrupt", .origin = "environment" });
         try std.testing.expectEqual(2, records.count);
-        try std.testing.expectEqual(PersistenceHealth.corrupt, runtime.persistenceHealth());
-        try std.testing.expectEqual(@as(usize, 0), effects.recoveries);
-        try std.testing.expectEqual(@as(usize, 0), effects.commits);
+        try std.testing.expectError(error.ScheduledTaskPersistenceUnavailable, blocked.create(testDefinition("new", "inspect"), testBinding(), testRedaction(&effects)));
+        try std.testing.expectEqual(0, effects.commits);
     }
+}
+
+test "a schedule file that could not be read is not offered to be replaced" {
+    var effects: TestEffects = .{};
+    var capability = effects.persistence();
+    capability.restore_error = error.AccessDenied;
+    var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 1, .max_projection_bytes = 4096 }, .{ .timer = effects.timer(), .persistence = capability });
+    defer runtime.deinit();
+    try std.testing.expectEqual(PersistenceHealth.read_failed, runtime.persistenceHealth());
+    try std.testing.expect(!runtime.persistenceRecoveryAvailable());
+    try std.testing.expectEqual(PersistenceRecoveryOutcome.unavailable, runtime.recoverPersistence(testRedaction(&effects)));
+    try std.testing.expectEqual(0, effects.commits + effects.set_asides);
+}
+
+test "running out of memory while reading schedules sets nothing aside" {
     var effects: TestEffects = .{ .restored_bytes = "{\"schema_version\":1,\"next_id\":1,\"items\":[]}" };
-    var allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(error.OutOfMemory, Runtime.init(allocator.allocator(), .{ .max_items = 1, .max_projection_bytes = 4096 }, .{ .persistence = effects.persistence() }));
-    try std.testing.expectEqual(@as(usize, 0), effects.recoveries);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, Runtime.init(failing.allocator(), .{ .max_items = 1, .max_projection_bytes = 4096 }, .{ .persistence = effects.persistence() }));
+    try std.testing.expectEqual(0, effects.commits + effects.set_asides);
 }
 
 test "occurrence claim owns launch facts across later store replacement" {
@@ -3098,18 +3104,19 @@ test "explicit Schedule recovery preserves memory and only reopens committed per
     // A recovery the store refused is recorded once.
     var records: log.testing.Records = .{ .only = .@"storage.recovery_failed" };
     runtime.log_sink = records.sink();
-    effects.recovery_result = .failed;
+    effects.set_aside_error = error.AccessDenied;
     try std.testing.expectEqual(
         PersistenceRecoveryOutcome.failed,
         runtime.recoverPersistence(testRedaction(&effects)),
     );
     runtime.log_sink = null;
     try std.testing.expectEqual(@as(usize, 1), records.count);
-    try records.expect(0, .@"storage.recovery_failed", .@"error", .{ .store = "schedules", .stage = "store", .origin = "unknown" });
+    try records.expect(0, .@"storage.recovery_failed", .@"error", .{ .store = "schedules", .stage = "set_aside", .@"error" = "AccessDenied", .origin = "environment" });
     try std.testing.expectEqual(PersistenceHealth.corrupt, runtime.persistenceHealth());
     try std.testing.expect(testing.item(&runtime, id) != null);
 
-    effects.recovery_result = .outcome_unknown;
+    effects.set_aside_error = null;
+    effects.commit_result = .outcome_unknown;
     try std.testing.expectEqual(
         PersistenceRecoveryOutcome.outcome_unknown,
         runtime.recoverPersistence(testRedaction(&effects)),
@@ -3117,14 +3124,16 @@ test "explicit Schedule recovery preserves memory and only reopens committed per
     try std.testing.expectEqual(PersistenceHealth.outcome_unknown, runtime.persistenceHealth());
     try std.testing.expect(testing.item(&runtime, id) != null);
 
-    effects.recovery_result = .committed;
+    effects.commit_result = .committed;
     try std.testing.expectEqual(
         PersistenceRecoveryOutcome.recovered,
         runtime.recoverPersistence(testRedaction(&effects)),
     );
     try std.testing.expectEqual(PersistenceHealth.ready, runtime.persistenceHealth());
     try std.testing.expect(testing.item(&runtime, id) != null);
-    try std.testing.expectEqual(@as(usize, 3), effects.recoveries);
+    // Only the damaged file was set aside; what was saved before an unknown
+    // outcome is what memory holds.
+    try std.testing.expectEqual(@as(usize, 2), effects.set_asides);
 }
 
 test "submitted Task identity remains in memory when Schedule commit fails" {
@@ -3755,45 +3764,6 @@ test "only a command's own definitions stop, and only when their source is gone"
     // Resuming the paused one judges it alone.
     try std.testing.expect(!try runtime.setEnabled(ids[2], 2, true, admission.binding(), redaction));
     try std.testing.expectEqual(Health.needs_attention, runtime.store.find(ids[2]).?.health);
-}
-
-test "old Schedule canonical is quarantined before bootstrap installs the empty current store" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var files: persistence.FileStore = .{ .io = std.testing.io, .dir = tmp.dir };
-    try files.commit(retired_schedule_bytes);
-    const old = (try files.loadAlloc(std.testing.allocator)).?;
-    defer std.testing.allocator.free(old);
-    const Recover = struct {
-        fn apply(context: ?*anyopaque, bytes: []const u8) PersistenceCommit {
-            const store: *persistence.FileStore = @ptrCast(@alignCast(context.?));
-            store.recover(bytes) catch |err| return if (err == error.PersistenceOutcomeUnknown) .outcome_unknown else .failed;
-            return .committed;
-        }
-    };
-    var runtime = try Runtime.init(std.testing.allocator, .{ .max_items = 2, .max_projection_bytes = 8192 }, .{ .persistence = .{ .enabled = true, .context = &files, .restored_bytes = old, .recover_fn = Recover.apply } });
-    defer runtime.deinit();
-    try std.testing.expectEqual(PersistenceHealth.ready, runtime.persistenceHealth());
-    try std.testing.expect(runtime.store.find(7) == null);
-    const current = (try files.loadAlloc(std.testing.allocator)).?;
-    defer std.testing.allocator.free(current);
-    var decoded = try persistence.decode(std.testing.allocator, current, .{ .max_items = 2, .max_projection_bytes = 8192 });
-    defer decoded.deinit();
-    try std.testing.expect(decoded.find(7) == null);
-    var dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true, .follow_symlinks = false });
-    defer dir.close(std.testing.io);
-    var it = dir.iterate();
-    var count: usize = 0;
-    while (try it.next(std.testing.io)) |entry| {
-        if (!std.mem.endsWith(u8, entry.name, ".quarantine")) continue;
-        const file = try no_follow_file.open(dir, std.testing.io, entry.name, .{ .follow_symlinks = false });
-        defer file.close(std.testing.io);
-        var bytes: [retired_schedule_bytes.len]u8 = undefined;
-        try std.testing.expectEqual(bytes.len, try file.readPositionalAll(std.testing.io, &bytes, 0));
-        try std.testing.expectEqualStrings(retired_schedule_bytes, &bytes);
-        count += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 1), count);
 }
 
 test "preflight failure isolates one plan across lifecycle wakes and store replacements" {

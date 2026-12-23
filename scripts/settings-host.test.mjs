@@ -133,7 +133,6 @@ const feedbackPort = {
 
 const modelRequests = [
   "refreshCatalog",
-  "resetStore",
   "createCustomProvider",
   "createBuiltinProvider",
   "removeCustomModel",
@@ -798,21 +797,6 @@ test("the Instructions editor waits while the session is unavailable", async (ct
   assert.equal(editor().disabled, false);
   await app.raise("onReady", false);
   assert.equal(editor().disabled, true);
-});
-
-test("a reset of the stored model configuration expects the revision the snapshot shows", async (ctx) => {
-  const app = await renderSettings(ctx, {
-    models: { ...fixture.models, persistenceHealth: "recovery_required" },
-  });
-  openSection("settings.models");
-  fireEvent.click(
-    screen.getByRole("button", { name: text("settings.models_reset_action") }),
-  );
-  fireEvent.click(
-    screen.getByRole("button", { name: text("settings.models_reset_confirm") }),
-  );
-  await act(async () => {});
-  assert.deepEqual(app.named("models.resetStore")[0].values, ["41"]);
 });
 
 test("the Models section waits while a configuration command another view started is in flight", async (ctx) => {
