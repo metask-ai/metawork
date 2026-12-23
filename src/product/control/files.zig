@@ -90,6 +90,28 @@ pub const FileVersion = struct {
     copy: output_store.Found,
 };
 
+/// One version of an output, under the Run that made it.
+pub const OutputVersion = struct { run_id: u64, size_bytes: ?u64, version: FileVersion };
+
+/// Every version of an output, from the first; none when the output is not
+/// there to be asked about. Reads the names of the copies and no content. The
+/// caller owns the list.
+pub fn outputVersions(self: *const Runtime, allocator: std.mem.Allocator, target: FileTarget.Output) std.mem.Allocator.Error![]OutputVersion {
+    var scratch: [file_target.max_path_bytes]u8 = undefined;
+    _ = resolveFileTarget(self, .{ .output = target }, &scratch) catch return &.{};
+    const made = try self.task_runtime.outputVersions(allocator, target.task_id, target.id);
+    defer allocator.free(made);
+    const versions = try allocator.alloc(OutputVersion, made.len);
+    const copies: ?output_store.Store.Copies = if (self.output_store) |store| store.open(target.task_id) else null;
+    defer if (copies) |value| value.close();
+    for (versions, made) |*version, *from| version.* = .{
+        .run_id = from.run_id,
+        .size_bytes = if (from.version.content) |content| content.size_bytes else null,
+        .version = .{ .number = from.version.number, .copy = if (copies) |value| value.find(from.version.content) else .not_kept },
+    };
+    return versions;
+}
+
 /// Which version a target names; null for a target that names a file as it is.
 pub fn fileVersion(self: *const Runtime, target: FileTarget) ?FileVersion {
     const value = switch (target) {
@@ -553,9 +575,20 @@ pub fn registerInspectedOutput(self: *Runtime, input: *const file_action.Input, 
 }
 
 pub fn requestFileSave(self: *Runtime, id: u64, parent: u64, completion: *const FileSavePort.Completion) !u64 {
-    const source = try borrowFileSaveSource(self, id);
+    const pending = try pendingFileSave(self, id);
     const port = self.file_save orelse return error.UnsupportedService;
-    return port.begin_fn(port.context, id, parent, std.fs.path.basename(source.relative_path), completion);
+    var buffer: [file_target.max_path_bytes]u8 = undefined;
+    return port.begin_fn(port.context, id, parent, try suggestedSaveName(self, pending, &buffer), completion);
+}
+
+/// An earlier version has its number in its name: beside the file as it is
+/// now, the file's own name would offer to replace that.
+fn suggestedSaveName(self: *const Runtime, input: *const file_action.Input, buffer: *[file_target.max_path_bytes]u8) ![]const u8 {
+    const target = input.subject.file.target;
+    if (target != .output_version) return std.fs.path.basename(input.location.relative);
+    const version = fileVersion(self, target) orelse return error.UnknownFile;
+    const name = std.fs.path.basename((try outputLocation(self, target.output_version)).relative);
+    return std.fmt.bufPrint(buffer, "{s}-v{d}{s}", .{ std.fs.path.stem(name), version.number, std.fs.path.extension(name) });
 }
 
 pub fn cancelFileSaveDialog(self: *Runtime, handle: u64) void {
@@ -563,10 +596,23 @@ pub fn cancelFileSaveDialog(self: *Runtime, handle: u64) void {
 }
 
 pub fn borrowFileSaveSource(self: *Runtime, id: u64) file_target.Error!control_ports.FileSaveInput {
+    const input = try pendingFileSave(self, id);
+    return .{
+        .io = self.io,
+        .workspace_root = input.location.root,
+        .relative_path = input.location.relative,
+        .expected = switch (input.subject.file.target) {
+            .output_version => |value| (self.task_runtime.outputVersion(value.task_id, value.run_id, value.id) orelse return error.UnknownFile).content,
+            .reference, .output, .workspace => null,
+        },
+    };
+}
+
+fn pendingFileSave(self: *Runtime, id: u64) file_target.Error!*const file_action.Input {
     for (&self.pending_file_saves) |*slot| if (slot.*) |*pending| {
         if (pending.id != id) continue;
         try revalidateFileAction(self, &pending.input);
-        return .{ .io = self.io, .workspace_root = pending.input.location.root, .relative_path = pending.input.location.relative };
+        return &pending.input;
     };
     return error.UnknownFile;
 }

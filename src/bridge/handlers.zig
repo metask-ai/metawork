@@ -902,6 +902,7 @@ pub const RunProcessRequest = struct {
     /// Optional end of the requested range, after `afterOrder`.
     throughOrder: ?[]const u8 = null,
 };
+pub const OutputVersionsRequest = struct { taskId: []const u8, runId: []const u8, outputId: []const u8 };
 pub const FilePreviewRequest = struct { generation: []const u8, previewId: []const u8, target: FileTarget };
 pub const FileChangeDiffRequest = struct {
     taskId: []const u8,

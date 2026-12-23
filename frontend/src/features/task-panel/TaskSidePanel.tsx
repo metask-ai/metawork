@@ -141,6 +141,11 @@ export function TaskSidePanel({
       {versionTab && (
         <VersionNote
           version={versionTab.version}
+          copy={
+            versionGap === null || versionGap === "no_preview"
+              ? taskPanelFile(versionTab)
+              : null
+          }
           onLatest={panel.openLatestOfVersion}
         />
       )}

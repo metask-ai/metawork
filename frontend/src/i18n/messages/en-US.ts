@@ -1935,6 +1935,8 @@ export const enUS = {
   "outputs.updated_short": "Updated",
   "outputs.version": "Version {number}",
   "outputs.version.latest": "View latest",
+  "outputs.version.current": "Latest",
+  "outputs.versions": "{count} versions",
   "outputs.version.too_large": "Too large to keep",
   "outputs.version.cleared": "Cleared",
   "outputs.version.not_kept": "Not kept at the time",

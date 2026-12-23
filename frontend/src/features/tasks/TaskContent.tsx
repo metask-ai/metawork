@@ -8,6 +8,7 @@ import { RunFiles } from "./RunFiles.tsx";
 import { RunMedia } from "./RunMedia.tsx";
 import {
   menuFile,
+  outputRows,
   type EarlierOutputs,
   type FileDescriber,
   type FilePreviewLoader,
@@ -971,6 +972,15 @@ export function TaskContent({
   const [pendingJump, setPendingJump] = useState<PendingJump | null>(null);
   const [scrollable, setScrollable] = useState(false);
   const rail = useMemo(() => railEntries(runManifest), [runManifest]);
+  const conversationOutputs = task?.conversationOutputs;
+  const outputsCount = useMemo(
+    () =>
+      (conversationOutputs ?? []).reduce(
+        (rows, output) => rows + outputRows(output),
+        0,
+      ),
+    [conversationOutputs],
+  );
   const [editing, setEditing] = useState<{
     taskId: string;
     runId: string;
@@ -2076,7 +2086,7 @@ export function TaskContent({
               responseDisabled={responseDisabled}
               fileChangesEnabled={fileChangesEnabled}
               outputsEnabled={outputsEnabled}
-              outputsCount={task.conversationOutputs?.length ?? 0}
+              outputsCount={outputsCount}
               onShowOutputs={onShowOutputsProp ? onShowOutputs : undefined}
               webLink={webLink}
               workspaceIdentity={workspaceIdentity}

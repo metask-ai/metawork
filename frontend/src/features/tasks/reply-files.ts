@@ -1,4 +1,5 @@
 import type {
+  ConversationOutputView,
   FileActionHandler,
   FileActionState,
   FileDescriptionResult,
@@ -7,6 +8,7 @@ import type {
   FileTarget,
   FileVersion,
   MediaThumbnailResult,
+  OutputVersionView,
   TaskView,
   WorkspaceView,
 } from "../../contracts/contracts.ts";
@@ -43,6 +45,23 @@ export type OutputVersionTarget = Extract<
   { kind: "outputVersion" }
 >;
 
+/** Lists an output's versions, the first one first; none once it is gone. */
+export type OutputVersionsLoader = (
+  taskId: string,
+  runId: string,
+  outputId: string,
+) => Promise<OutputVersionView[]>;
+
+/**
+ * How many rows the outputs list has for one output: each picture or video a
+ * turn left is one, and a file is one with its versions under it.
+ */
+export function outputRows(output: ConversationOutputView): number {
+  return output.kind === "image" || output.kind === "video"
+    ? (output.versionCount ?? 1)
+    : 1;
+}
+
 /** The outputs of one Run whose files hold other content by now. */
 export type EarlierOutputs = {
   has: (outputId: string) => boolean;
@@ -71,7 +90,8 @@ export function runOutputTarget(
 
 /**
  * The menu of one file, whose target only the handler above it reads back. An
- * earlier version is the Host's own copy, which has none.
+ * earlier version is the Host's own copy, which can only be saved elsewhere;
+ * without a copy it has no menu.
  */
 export function menuFile(
   target: Exclude<FileTarget, { kind: "outputVersion" }>,
@@ -88,8 +108,10 @@ export function menuFile(
   displayPath: string,
   facts: Pick<MenuFile, "available" | "openable"> = {},
 ): MenuFile | null {
-  if (target.kind === "outputVersion") return null;
-  return { target, displayPath, ...facts };
+  if (target.kind !== "outputVersion") return { target, displayPath, ...facts };
+  return facts.available === false
+    ? null
+    : { target, displayPath, keptCopy: target.runId };
 }
 
 export function menuFileTarget(file: MenuFile): FileTarget {
@@ -118,6 +140,9 @@ export async function performFileMenuAction(
       return signal.aborted
         ? null
         : fileMenuOutcome(await reference(target, file.displayPath, signal));
+    // The copy was there when it was offered.
+    if (target.kind === "outputVersion" && state === "missing")
+      return { message: "outputs.version.cleared" };
     return fileMenuOutcome(state, action);
   } catch {
     if (action === "save") return { message: "outputs.state.save_unknown" };

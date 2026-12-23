@@ -87,13 +87,15 @@ function orderedFileChanges(changes: FileChangeView[]): FileChangeView[] {
   });
 }
 
-/** The file a tab shows, whose menu its button opens; a kept copy has none. */
+/** The file a tab shows, whose menu its button opens. */
 export function taskPanelFile(tab: TaskPanelTab): MenuFile | null {
-  if (tab.kind === "outputVersion") return null;
   const target = taskPanelFileTarget(tab);
-  return target && "displayPath" in tab
-    ? { target, displayPath: tab.displayPath }
-    : null;
+  if (!target || !("displayPath" in tab)) return null;
+  const { displayPath } = tab;
+  if (tab.kind !== "outputVersion") return { target, displayPath };
+  return tab.version.unavailable
+    ? null
+    : { target, displayPath, keptCopy: tab.runId };
 }
 
 export type TaskPanelInput = {

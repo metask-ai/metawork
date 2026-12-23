@@ -691,6 +691,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.inbox_load_earlier, .function = loadEarlierInbox },
             .{ .name = commands.inbox_mark_read, .function = markInboxRead },
             .{ .name = commands.cancel_file_action, .function = cancelFileAction },
+            .{ .name = commands.output_versions, .function = listOutputVersions },
             .{ .name = commands.remove_workspace, .function = removeWorkspace },
             .{ .name = commands.remove_project, .function = removeProject },
             .{ .name = commands.set_project_pinned, .function = setProjectPinned },
@@ -2015,6 +2016,37 @@ pub const Dispatcher = struct {
         return std.fmt.bufPrint(output, "{{\"generation\":\"{d}\",\"operationId\":\"{d}\",\"cancelled\":{}}}", .{ generation, operation, cancelled });
     }
 
+    /// Every version of an output, first to last. An output that is gone, or
+    /// out of reach by now, has none.
+    fn listOutputVersions(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.OutputVersionsRequest, invocation.request.payload);
+        defer parsed.deinit();
+        const target: product_control.FileTarget.Output = .{
+            .task_id = try handlers.parseWireId(parsed.value.taskId),
+            .run_id = try handlers.parseWireId(parsed.value.runId),
+            .id = try handlers.parseOutputId(parsed.value.outputId),
+        };
+        if (target.task_id == 0 or target.run_id == 0) return error.InvalidBridgeId;
+        const versions = try (try self.requireProductControl()).outputVersions(self.allocator, target);
+        defer self.allocator.free(versions);
+        var writer = std.Io.Writer.fixed(output);
+        try writer.writeAll("{\"versions\":[");
+        for (versions, 0..) |*entry, index| {
+            if (index > 0) try writer.writeByte(',');
+            try writer.print("{{\"runId\":\"{d}\",\"sizeBytes\":", .{entry.run_id});
+            if (entry.size_bytes) |bytes| try writer.print("\"{d}\"", .{bytes}) else try writer.writeAll("null");
+            try writer.writeAll(",\"version\":");
+            try writeFileVersion(&writer, entry.version);
+            try writer.writeByte('}');
+        }
+        try writer.writeAll("]}");
+        return writer.buffered();
+    }
+
     fn updateFileActionTimer(self: *Dispatcher) void {
         const active = if (self.control) |control| control.hasFileActions() else false;
         if (active and !self.file_action_timer_armed) {
@@ -2622,10 +2654,15 @@ pub const Dispatcher = struct {
             try writer.writeByte('}');
         } else try writer.writeAll("null");
         if (version) |value| {
-            try writer.print(",\"version\":{{\"number\":{d},\"unavailable\":", .{value.number});
-            if (value.copy == .kept) try writer.writeAll("null}") else try writer.print("\"{s}\"}}", .{@tagName(value.copy)});
+            try writer.writeAll(",\"version\":");
+            try writeFileVersion(writer, value);
         }
         try writer.writeByte('}');
+    }
+
+    fn writeFileVersion(writer: *std.Io.Writer, version: product_control.FileVersion) !void {
+        try writer.print("{{\"number\":{d},\"unavailable\":", .{version.number});
+        if (version.copy == .kept) try writer.writeAll("null}") else try writer.print("\"{s}\"}}", .{@tagName(version.copy)});
     }
 
     /// Every content outcome is a ready description, so the states left are
@@ -11968,6 +12005,17 @@ test "Output action Bridge binds fixture identities and refuses replay cancellat
     // `check` compares with a delivery, so any other identity is not a request
     // at all; the refused id is not spent either.
     const checked = effect.prepares;
+    // The versions of an output are asked for by its identity, and one that is
+    // gone has none.
+    const versions = native.registry.find(commands.output_versions).?;
+    for ([_][2][]const u8{
+        .{ "7", "{\"versions\":[{\"runId\":\"7\",\"sizeBytes\":\"42\",\"version\":{\"number\":1,\"unavailable\":\"not_kept\"}}]}" },
+        .{ "8", "{\"versions\":[]}" },
+    }) |case| {
+        var payload_buffer: [128]u8 = undefined;
+        const payload = try std.fmt.bufPrint(&payload_buffer, "{{\"taskId\":\"3\",\"runId\":\"{s}\",\"outputId\":\"{s}\"}}", .{ case[0], "03" ** 16 });
+        try std.testing.expectEqualStrings(case[1], try versions.invoke_fn(versions.context, .{ .request = .{ .id = "versions", .command = commands.output_versions, .payload = payload }, .source = .{ .origin = "zero://app", .window_id = 3 } }, &output));
+    }
     try capture.invoke(native, "{\"generation\":\"1\",\"operationId\":\"5\",\"target\":{\"kind\":\"workspace\",\"taskId\":\"3\",\"workspaceId\":\"2\",\"workspaceEpoch\":\"1\",\"path\":\"results/年度报告.docx\"},\"action\":\"check\"}", 3);
     try std.testing.expect(std.mem.indexOf(u8, capture.response.?, "\"error\"") != null);
     try std.testing.expectEqual(checked, effect.prepares);

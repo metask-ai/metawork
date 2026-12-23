@@ -83,6 +83,9 @@ const { WorkspaceRequests } = await vite.ssrLoadModule(
 const { FileRequests } = await vite.ssrLoadModule(
   "/src/services/requests/files.ts",
 );
+const { OutputRequests } = await vite.ssrLoadModule(
+  "/src/services/requests/outputs.ts",
+);
 const { MediaRequests } = await vite.ssrLoadModule(
   "/src/services/requests/media.ts",
 );
@@ -11899,6 +11902,12 @@ async function renderAppFixture(
       ctx.mock.method(MediaRequests.prototype, name.slice("media.".length), fn);
     else if (name.startsWith("tasks."))
       ctx.mock.method(TaskRequests.prototype, name.slice("tasks.".length), fn);
+    else if (name.startsWith("outputs."))
+      ctx.mock.method(
+        OutputRequests.prototype,
+        name.slice("outputs.".length),
+        fn,
+      );
     else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(localizedView(createElement(App)));
   return {
@@ -12311,6 +12320,7 @@ test("an earlier turn's file opens as that turn left it, in a tab of its own, an
     { number: 1, unavailable: "too_large" },
     { number: 1, unavailable: null },
   ];
+  const actions = [];
   const fixture = await renderAppFixture(
     ctx,
     1440,
@@ -12331,6 +12341,10 @@ test("an earlier turn's file opens as that turn left it, in a tab of its own, an
               file: { kind: "file", sizeBytes: "42", previewable: true },
               version,
             };
+      },
+      "files.action": async (...args) => {
+        actions.push(args.slice(0, 2));
+        return "saved";
       },
     },
   );
@@ -12406,22 +12420,96 @@ test("an earlier turn's file opens as that turn left it, in a tab of its own, an
   assert.ok(panel.getByRole("button", { name: "View latest" }));
   assert.equal(fixture.previews.length, 2);
 
-  // A kind with no preview has its copy all the same. Nothing here may act on
-  // the Workspace's file, which holds other content by now.
+  // A kind with no preview has its copy all the same, to save elsewhere.
+  // Nothing here may act on the Workspace's file, which holds other content.
   await user.click(
     screen.getByRole("button", { name: "Preview plan.docx, Version 1, 42 B" }),
   );
   await act(async () => fixture.previews[2].resolve({ state: "unsupported" }));
   assert.ok(panel.getByText("This version cannot be previewed here"));
-  const tab = panel.getByRole("tab", { name: "plan.docx · Version 1" });
-  assert.equal(tab.hasAttribute("aria-keyshortcuts"), false);
-  fireEvent.contextMenu(tab);
-  assert.ok(!screen.queryByRole("menu"));
+  fireEvent.contextMenu(
+    panel.getByRole("tab", { name: "plan.docx · Version 1" }),
+  );
   assert.deepEqual(
+    within(await screen.findByRole("menu"))
+      .getAllByRole("menuitem")
+      .map((item) => item.textContent),
+    ["Save as…"],
+  );
+  await user.keyboard("{Escape}");
+  const offered = () =>
     within(document.getElementById("task-panel-tabpanel"))
       .getAllByRole("button")
-      .map((button) => button.textContent),
-    ["View latest"],
+      .map((button) => button.textContent);
+  assert.deepEqual(offered(), ["View latest", "Save as…"]);
+  await user.click(panel.getByRole("button", { name: "Save as…" }));
+  assert.deepEqual(actions, [
+    [
+      {
+        kind: "outputVersion",
+        taskId: task.id,
+        runId: task.runs[0].id,
+        outputId: outputs[2].id,
+      },
+      "save",
+    ],
+  ]);
+  await user.click(panel.getByRole("tab", { name: "huge.md · Version 1" }));
+  assert.deepEqual(offered(), ["View latest"]);
+});
+
+test("the versions opened in the outputs list are still open after a tab was looked at", async (ctx) => {
+  const output = {
+    id: "0a".repeat(16),
+    displayPath: "report.txt",
+    sizeBytes: "12",
+    contentVersion: "00000000000000b2",
+    redacted: false,
+  };
+  const fixture = await renderAppFixture(
+    ctx,
+    1440,
+    { outputs: [output] },
+    {
+      "files.describe": async () => ({
+        state: "ready",
+        file: { kind: "file", sizeBytes: "12", previewable: true },
+      }),
+      "outputs.versions": async (_taskId, runId) =>
+        [1, 2].map((number) => ({
+          runId,
+          sizeBytes: "12",
+          version: { number, unavailable: null },
+        })),
+    },
+  );
+  const task = fixture.snapshot.tasks[0];
+  fixture.snapshot.capabilities.typedOutputs = true;
+  task.conversationOutputs = [
+    { ...output, runId: task.runs[0].id, versionCount: 2 },
+  ];
+  await publishAppFixture(fixture);
+  await selectRecentTask(/First task/);
+  const user = userEvent.setup({ document });
+  await user.click(
+    screen.getByRole("button", { name: "View all outputs (1)" }),
+  );
+  const panel = within(document.getElementById("task-panel"));
+  await user.click(
+    await panel.findByRole("button", { name: "report.txt, 2 versions" }),
+  );
+  await user.click(await panel.findByRole("button", { name: "Version 1" }));
+  assert.ok(
+    panel.getByRole("tab", { name: "report.txt · Version 1", selected: true }),
+  );
+  assert.equal(fixture.previews[0].target.kind, "outputVersion");
+  await user.click(panel.getByRole("tab", { name: "Delivered files" }));
+  assert.ok(await panel.findByRole("button", { name: "Version 1" }));
+  assert.ok(
+    panel.getByRole("button", {
+      name: "report.txt, 2 versions",
+      expanded: true,
+    }),
   );
 });
 

@@ -1394,8 +1394,34 @@ function AppContent() {
                       : undefined
                   }
                   describe={run.describeFile}
+                  loadVersions={run.loadOutputVersions}
+                  onPreviewVersion={
+                    taskPanel.workspaceFilesAvailable
+                      ? taskPanel.openOutputVersion
+                      : undefined
+                  }
+                  manifest={
+                    snapshot.taskPage?.task.id === panelTask.id
+                      ? snapshot.taskPage.runManifest
+                      : undefined
+                  }
                   filter={outputFilter}
                   onFilterChange={setOutputFilter}
+                  expanded={
+                    outputTab
+                      ? taskPanel.views.stateFor(outputTab.tabId).expandedFiles
+                      : undefined
+                  }
+                  onExpandedChange={
+                    outputTab
+                      ? (path, expanded) =>
+                          taskPanel.views.setFileExpanded(
+                            outputTab.tabId,
+                            path,
+                            expanded,
+                          )
+                      : undefined
+                  }
                   searchInHeader={!!listSearch}
                 />
               ) : null

@@ -106,13 +106,32 @@ pub const Store = struct {
 
     /// Reads names only.
     pub fn find(self: *Store, task_id: u64, content: ?Content) Found {
-        const wanted = content orelse return .not_kept;
-        if (wanted.size_bytes > max_copy_bytes) return .too_large;
-        const dir = self.openTask(task_id, false) orelse return .not_kept;
-        defer dir.close(self.io);
-        const name = std.fmt.bytesToHex(wanted.sha256, .lower);
-        if (self.isFile(dir, &name)) return .kept;
-        return if (self.isFile(dir, &name ++ cleared_suffix)) .cleared else .not_kept;
+        const copies = self.open(task_id);
+        defer copies.close();
+        return copies.find(content);
+    }
+
+    /// One Task's copies, for whoever asks about many of them.
+    pub const Copies = struct {
+        store: *Store,
+        dir: ?std.Io.Dir,
+
+        pub fn close(self: Copies) void {
+            if (self.dir) |dir| dir.close(self.store.io);
+        }
+
+        pub fn find(self: Copies, content: ?Content) Found {
+            const wanted = content orelse return .not_kept;
+            if (wanted.size_bytes > max_copy_bytes) return .too_large;
+            const dir = self.dir orelse return .not_kept;
+            const name = std.fmt.bytesToHex(wanted.sha256, .lower);
+            if (self.store.isFile(dir, &name)) return .kept;
+            return if (self.store.isFile(dir, &name ++ cleared_suffix)) .cleared else .not_kept;
+        }
+    };
+
+    pub fn open(self: *Store, task_id: u64) Copies {
+        return .{ .store = self, .dir = self.openTask(task_id, false) };
     }
 
     /// Whether a Task's copies hold more than they may, for `trim`.
