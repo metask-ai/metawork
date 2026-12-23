@@ -19549,17 +19549,20 @@ test "terminal disposition folds exactly once without reopening a closing Task" 
     );
 }
 
+// Publish the simulated worker's result without taking the join away
+// from the lifecycle code under test.
+fn completeCloseForTest(
+    binding: *task_test_agent_session.Binding,
+    completion: *std.atomic.Value(CloseCompletion),
+    result: CloseCompletion,
+    done: *std.Io.Event,
+) void {
+    if (result == .closed) binding.markReleasedForTest();
+    completion.store(result, .release);
+    done.set(std.testing.io);
+}
+
 test "poisoned Session close preserves ownership until successful release" {
-    const Harness = struct {
-        fn complete(
-            binding: *task_test_agent_session.Binding,
-            completion: *std.atomic.Value(CloseCompletion),
-            result: CloseCompletion,
-        ) void {
-            if (result == .closed) binding.markReleasedForTest();
-            completion.store(result, .release);
-        }
-    };
     const cases = [_]struct {
         completion: CloseCompletion,
         expected_health: ?task_test_attachment.AttachedHealth,
@@ -19591,15 +19594,14 @@ test "poisoned Session close preserves ownership until successful release" {
         task.runtime.close_requested = false;
         try std.testing.expect(task.runtime.beginClosing());
         task.runtime.close_completion.store(.running, .release);
-        task.runtime.close_thread = try std.Thread.spawn(.{}, Harness.complete, .{
+        var done: std.Io.Event = .unset;
+        task.runtime.close_thread = try std.Thread.spawn(.{}, completeCloseForTest, .{
             task.runtime.closingWorkerBinding().?,
             &task.runtime.close_completion,
             case.completion,
+            &done,
         });
-        for (0..10_000) |_| {
-            if (task.runtime.close_completion.load(.acquire) == case.completion) break;
-            std.Thread.yield() catch {};
-        }
+        done.waitUncancelable(std.testing.io);
         try std.testing.expectEqual(
             case.completion,
             task.runtime.close_completion.load(.acquire),
@@ -24470,16 +24472,6 @@ test "event drain barrier atomically publishes terminal product state" {
 }
 
 test "close and delete wait for terminal event drain" {
-    const Harness = struct {
-        fn complete(
-            binding: *task_test_agent_session.Binding,
-            completion: *std.atomic.Value(CloseCompletion),
-        ) void {
-            binding.markReleasedForTest();
-            completion.store(.closed, .release);
-        }
-    };
-
     var control = try testRuntime();
     defer control.deinit();
     const task = control.testTaskSlots()[0].?;
@@ -24488,9 +24480,12 @@ test "close and delete wait for terminal event drain" {
     try std.testing.expect(task.runtime.beginClosing());
     task.durable.archived = true;
     task.runtime.close_completion.store(.running, .release);
-    task.runtime.close_thread = try std.Thread.spawn(.{}, Harness.complete, .{
+    var done: std.Io.Event = .unset;
+    task.runtime.close_thread = try std.Thread.spawn(.{}, completeCloseForTest, .{
         task.runtime.closingWorkerBinding().?,
         &task.runtime.close_completion,
+        .closed,
+        &done,
     });
     try std.testing.expect(commitTerminal(
         run,
@@ -24502,10 +24497,7 @@ test "close and delete wait for terminal event drain" {
         false,
     ));
 
-    for (0..10_000) |_| {
-        if (task.runtime.close_completion.load(.acquire) == .closed) break;
-        std.Thread.yield() catch {};
-    }
+    done.waitUncancelable(std.testing.io);
     try std.testing.expectEqual(
         CloseCompletion.closed,
         task.runtime.close_completion.load(.acquire),

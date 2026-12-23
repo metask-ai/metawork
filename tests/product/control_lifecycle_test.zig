@@ -3027,17 +3027,13 @@ test "Task Session Binding close waits for Access quiescence and returns its Run
         close_thread.join();
     };
 
-    for (0..10_000) |_| {
-        if (binding.acquireAccess()) |probe_value| {
-            var probe = probe_value;
-            probe.deinit();
-            std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
-            continue;
-        } else |err| {
-            try std.testing.expectEqual(error.SessionClosing, err);
-            break;
-        }
-    } else return error.TestUnexpectedResult;
+    // The live Access keeps this sole Session in its slot until released.
+    try runtime.sessions[0].?.waitForState(.closing);
+    if (binding.acquireAccess()) |value| {
+        var probe = value;
+        probe.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.SessionClosing, err);
     try std.testing.expect(!context.finished.load(.acquire));
 
     access.deinit();
@@ -6389,10 +6385,15 @@ test "restart recovery revalidates live authority and continues the same Convers
         fake_core.releaseControlledRestore();
         shutdown_thread.join();
     };
-    for (0..10_000) |_| {
-        if (shutdown_restore.testRestoreCancellationRequested(task_id)) break;
-        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
-    } else return error.TestUnexpectedResult;
+    // Shutdown requests cancellation before stopping the executor. The
+    // controlled restore keeps its job alive until we release it below.
+    {
+        const executor = shutdown_restore.executor;
+        executor.mutex.lockUncancelable(executor.io);
+        defer executor.mutex.unlock(executor.io);
+        while (!executor.stopping) executor.condition.waitUncancelable(executor.io, &executor.mutex);
+    }
+    try std.testing.expect(shutdown_restore.testRestoreCancellationRequested(task_id));
     fake_core.releaseControlledRestore();
     shutdown_thread.join();
     shutdown_joined = true;
