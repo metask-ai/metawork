@@ -44,7 +44,6 @@ const packagingInputs = new Set([
   "scripts/main-package-contents.mjs",
   "scripts/office-skill-assets.mjs",
   "scripts/macos-executable-integrity.mjs",
-  "scripts/macos-icon-preflight.mjs",
   "scripts/verify-native-automation-isolation.mjs",
   "scripts/verify-frontend-build.mjs",
   "scripts/generate-renderer-wire.mjs",
