@@ -1842,18 +1842,19 @@ test "a concurrency refusal is sent again unsent until it succeeds, and nothing 
         .{ .answers = &.{.{ 503, limited }}, .requests = 1, .outcome = .{ .failed = .provider_rejected }, .status = 503 },
         // Stopped between refusals: nothing was sent.
         .{ .answers = &.{ .{ 429, limited }, .{ 429, limited } }, .requests = 2, .outcome = .{ .failed = .cancelled }, .status = 429, .stop_after = 2 },
-        // Out of time while refused: nothing was sent, and it timed out.
-        .{ .answers = &([_]Answer{.{ 429, limited }} ** 64), .requests = 0, .outcome = .{ .failed = .not_sent }, .reason = .timeout, .status = 429, .deadline_ms = 30 },
+        // Attempts at 0, 1, 3, 7, 15 and 25 ms. The next wait hits 30 ms.
+        .{ .answers = &([_]Answer{.{ 429, limited }} ** 6), .requests = 6, .outcome = .{ .failed = .not_sent }, .reason = .timeout, .status = 429, .deadline_ms = 30 },
     }) |case| {
         var fixture: Fixture = .{ .answers = case.answers, .success = success, .stop_after = case.stop_after };
         const transport: http.Transport = .{ .context = &fixture, .perform_fn = Fixture.fetch };
         var binding = try OwnedBinding.initForTesting(std.testing.allocator, .{ .endpoint = "http://127.0.0.1:1/v1/images/generations", .source = "fixture-source", .model = "fixture-image", .credential = "synthetic-image-key", .output = .{ .context = &fixture, .commit_fn = Fixture.output } });
         defer binding.deinit(std.testing.allocator);
-        const now = std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds;
+        const io = ManualClock.start(true);
+        const now = std.Io.Timestamp.now(io, .awake).nanoseconds;
         var call: Call = .{
             .cancellation = http.Cancellation.init(transport),
             .deadline_ns = now + @as(i96, case.deadline_ms orelse 10_000) * std.time.ns_per_ms,
-            .io = std.testing.io,
+            .io = io,
         };
         fixture.call = &call;
         const outcome = perform(std.testing.allocator, transport, &binding, "red pixel", limits, &call);
@@ -1861,7 +1862,7 @@ test "a concurrency refusal is sent again unsent until it succeeds, and nothing 
             .saved => try std.testing.expectEqual(png.len, outcome.saved.size_bytes),
             .failed => |failure| try std.testing.expectEqual(failure, outcome.failed),
         }
-        if (case.requests != 0) try std.testing.expectEqual(case.requests, fixture.requests) else try std.testing.expect(fixture.requests > 1);
+        try std.testing.expectEqual(case.requests, fixture.requests);
         try std.testing.expectEqual(case.reason, call.reason);
         try std.testing.expectEqual(@as(?u16, case.status), call.http_status);
         // A refusal for concurrency leaves nothing sent; any other answer may be charged.

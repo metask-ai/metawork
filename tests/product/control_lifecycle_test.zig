@@ -3027,17 +3027,13 @@ test "Task Session Binding close waits for Access quiescence and returns its Run
         close_thread.join();
     };
 
-    for (0..10_000) |_| {
-        if (binding.acquireAccess()) |probe_value| {
-            var probe = probe_value;
-            probe.deinit();
-            std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
-            continue;
-        } else |err| {
-            try std.testing.expectEqual(error.SessionClosing, err);
-            break;
-        }
-    } else return error.TestUnexpectedResult;
+    // The live Access keeps this sole Session in its slot until released.
+    try runtime.sessions[0].?.waitForState(.closing);
+    if (binding.acquireAccess()) |value| {
+        var probe = value;
+        probe.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.SessionClosing, err);
     try std.testing.expect(!context.finished.load(.acquire));
 
     access.deinit();
@@ -6389,10 +6385,15 @@ test "restart recovery revalidates live authority and continues the same Convers
         fake_core.releaseControlledRestore();
         shutdown_thread.join();
     };
-    for (0..10_000) |_| {
-        if (shutdown_restore.testRestoreCancellationRequested(task_id)) break;
-        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
-    } else return error.TestUnexpectedResult;
+    // Shutdown requests cancellation before stopping the executor. The
+    // controlled restore keeps its job alive until we release it below.
+    {
+        const executor = shutdown_restore.executor;
+        executor.mutex.lockUncancelable(executor.io);
+        defer executor.mutex.unlock(executor.io);
+        while (!executor.stopping) executor.condition.waitUncancelable(executor.io, &executor.mutex);
+    }
+    try std.testing.expect(shutdown_restore.testRestoreCancellationRequested(task_id));
     fake_core.releaseControlledRestore();
     shutdown_thread.join();
     shutdown_joined = true;
@@ -8169,8 +8170,9 @@ test "a full-access scheduled run waits on a person for an ungranted Core safety
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"unattendedDeadlineUnixMs\":null") == null);
     try std.testing.expectEqual(product_control.PermissionProfile.full_access, try scenario.control.taskPermissionProfile(task_id));
     fake_core.lock();
-    try std.testing.expectEqual(@as(usize, 0), fake_core.ui_answered_callbacks);
+    const ui_answered_callbacks = fake_core.ui_answered_callbacks;
     fake_core.unlock();
+    try std.testing.expectEqual(@as(usize, 0), ui_answered_callbacks);
     try std.testing.expect(scenario.control.testTask(task_id).?.unattended_wait != null);
 }
 
@@ -8282,16 +8284,16 @@ test "a scheduled run waits on its approval, ends it unanswered at the limit, an
     var snapshot = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"permissionInteraction\":\"noninteractive\"") != null);
     fake_core.lock();
-    try std.testing.expectEqual(@as(usize, 0), fake_core.ui_unavailable_callbacks);
-    try std.testing.expectEqual(@as(usize, 0), fake_core.abort_calls);
+    const initial_ui_unavailable_callbacks = fake_core.ui_unavailable_callbacks;
+    const initial_abort_calls = fake_core.abort_calls;
     fake_core.unlock();
+    try std.testing.expectEqual(@as(usize, 0), initial_ui_unavailable_callbacks);
+    try std.testing.expectEqual(@as(usize, 0), initial_abort_calls);
 
     // One millisecond short of the limit nothing happens.
     clock.now_unix_ms += limit - 1;
     control.onUnattendedWaitTimer();
-    fake_core.lock();
-    try std.testing.expectEqual(@as(usize, 0), fake_core.ui_unavailable_callbacks);
-    fake_core.unlock();
+    try std.testing.expectEqual(@as(usize, 0), ScheduledApproval.unavailableCallbacks());
     // At the limit the request ends unanswered and the Run goes on: the
     // timer's own pass ends it.
     clock.now_unix_ms += 1;
@@ -8311,10 +8313,12 @@ test "a scheduled run waits on its approval, ends it unanswered at the limit, an
         break;
     }
     fake_core.lock();
-    // The Core had its callback back, unanswered, before the Run could end.
-    try std.testing.expectEqual(@as(usize, 1), fake_core.ui_unavailable_callbacks);
-    try std.testing.expectEqual(@as(usize, 0), fake_core.abort_calls);
+    const final_ui_unavailable_callbacks = fake_core.ui_unavailable_callbacks;
+    const final_abort_calls = fake_core.abort_calls;
     fake_core.unlock();
+    // The Core had its callback back, unanswered, before the Run could end.
+    try std.testing.expectEqual(@as(usize, 1), final_ui_unavailable_callbacks);
+    try std.testing.expectEqual(@as(usize, 0), final_abort_calls);
     try waitControlSnapshot(&control, "\"unapprovedSteps\":true");
     snapshot = try control.writeAggregateFixture(&snapshot_storage);
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"state\":\"unanswered\"") != null);
@@ -8352,9 +8356,7 @@ test "a scheduled run waits on its approval, ends it unanswered at the limit, an
     try std.testing.expectEqual(arms_before_user_run, clock.arm_count);
     clock.now_unix_ms += 3 * std.time.ms_per_hour;
     control.onUnattendedWaitTimer();
-    fake_core.lock();
-    try std.testing.expectEqual(@as(usize, 1), fake_core.ui_unavailable_callbacks);
-    fake_core.unlock();
+    try std.testing.expectEqual(@as(usize, 1), ScheduledApproval.unavailableCallbacks());
 }
 
 test "a plan due again while its previous run waits on an approval ends that wait and runs once the previous run ends" {
@@ -8438,8 +8440,9 @@ test "a plan due again while its previous run waits on an approval ends that wai
         if (control.testTask(first).?.durable.runs[0].?.permission_unanswered != 0) break;
     }
     fake_core.lock();
-    try std.testing.expectEqual(@as(usize, 0), fake_core.abort_calls);
+    const abort_calls = fake_core.abort_calls;
     fake_core.unlock();
+    try std.testing.expectEqual(@as(usize, 0), abort_calls);
     fake_core.setNextPlan(.controlled);
     fake_core.releaseControlled();
     // The Run ends on its worker; its events and its end each wake Control.
@@ -8901,8 +8904,9 @@ test "a message queued behind an unknown history write starts once the writer re
     try std.testing.expectEqual(.accepted, sent.outcome);
     for (0..20) |_| control.syncLifecycle();
     fake_core.lock();
-    try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
+    const blocked_run_calls = fake_core.run_calls;
     fake_core.unlock();
+    try std.testing.expectEqual(@as(usize, 1), blocked_run_calls);
 
     // The store recovers. Application runs the writer's timer out; nothing
     // else writes history, and plain wakes carry the message into its Run.
@@ -9293,8 +9297,9 @@ test "a Skill selected with attachments runs as one multimodal Run carrying its 
         .skill = .{ .skill_id = fixture.fixture_skill_id, .catalog_revision = "stale-revision", .selection_revision = catalog.selection_revision.? },
     } }));
     fake_core.lock();
-    try std.testing.expectEqual(@as(usize, 0), fake_core.run_calls);
+    const stale_run_calls = fake_core.run_calls;
     fake_core.unlock();
+    try std.testing.expectEqual(@as(usize, 0), stale_run_calls);
     try std.testing.expect(control.releaseAttachment(ids[0]));
 
     descriptors = try control.stageAttachments(&files, &descriptor_storage);
