@@ -178,6 +178,12 @@ export type ComposerInput = {
   readingAnchor(task: TaskView | null, sequence: number): LocalSubmissionAnchor;
   /** The Run's: keeps a Task's history back to `runId` (features/tasks). */
   retainHistory(taskId: string, runId: string): void;
+  /** The Run's: notes a message the user sends to a Task (features/tasks). */
+  noteSentInput(
+    taskId: string,
+    operationId: string,
+    delivery: InputDelivery,
+  ): void;
 };
 
 /**
@@ -296,6 +302,7 @@ export function useComposer(input: ComposerInput) {
     navigation: input.navigation,
     readingAnchor: input.readingAnchor,
     retainHistory: input.retainHistory,
+    noteSentInput: input.noteSentInput,
   });
   const { localSubmissionCount, taskIdentityPending, taskOperationInFlight } =
     submission;
@@ -608,6 +615,7 @@ export function useComposer(input: ComposerInput) {
     const feedbackToken = beginOperationFeedback(key, audience);
     try {
       if (action === "insert") {
+        input.noteSentInput(taskId, operationId, "current_run");
         const result = await client.tasks.insertInput(taskId, operationId);
         settleOperationFeedback(
           feedbackToken,

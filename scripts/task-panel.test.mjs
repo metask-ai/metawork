@@ -15,6 +15,7 @@ import test from "node:test";
 
 import { JSDOM } from "jsdom";
 import { createElement, useState } from "react";
+import { flushSync } from "react-dom";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 import { holdSyncFailures } from "./test-support/sync-failures.mjs";
@@ -4552,19 +4553,25 @@ function streamingTask(text) {
   });
 }
 
-/** Captures the conversation's ResizeObserver callback for the test body. */
+/**
+ * Captures the conversation's ResizeObserver callback, and what it observes,
+ * for the test body.
+ */
 function withResizeObserver(body) {
   const previousObserver = globalThis.ResizeObserver;
   let resize;
+  const observed = [];
   globalThis.ResizeObserver = class {
     constructor(callback) {
       resize = callback;
     }
-    observe() {}
+    observe(target) {
+      observed.push(target);
+    }
     disconnect() {}
   };
   try {
-    body(() => act(() => resize()));
+    body(() => act(() => resize()), observed);
   } finally {
     globalThis.ResizeObserver = previousObserver;
   }
@@ -4583,24 +4590,45 @@ function followingConversation(options = {}) {
   const view = render(taskContentElement(streamingTask(text), "1", options));
   const viewport = document.querySelector(".ai-conversation-viewport");
   let height = 1000;
+  let visible = 400;
   let top = 600;
-  const floor = () => Math.max(0, height - 400);
+  const floor = () => Math.max(0, height - visible);
   Object.defineProperties(viewport, {
     scrollHeight: { configurable: true, get: () => height },
-    clientHeight: { configurable: true, value: 400 },
+    clientHeight: { configurable: true, get: () => visible },
     scrollTop: {
       configurable: true,
-      get: () => Math.min(top, floor()),
+      get: () => top,
       set: (value) => {
         top = Math.max(0, Math.min(value, floor()));
       },
     },
   });
+  // Shrinking for a moment moves the position for good, as in a browser.
+  const setHeight = (value, viewportHeight = visible) => {
+    height = value;
+    visible = viewportHeight;
+    top = Math.min(top, floor());
+  };
   fireEvent.scroll(viewport);
   return {
     viewport,
-    setHeight: (value) => {
-      height = value;
+    setHeight,
+    /** The reader scrolls to `value` and stops there. */
+    scrollTo: (value) => {
+      viewport.scrollTop = value;
+      fireEvent.scroll(viewport);
+      scrollEnd(viewport);
+    },
+    /** Shows `value`, whose content is `contentHeight` high. */
+    show: (value, contentHeight, overrides = {}) => {
+      setHeight(contentHeight);
+      view.rerender(
+        taskContentElement(value, String(++revision), {
+          ...options,
+          ...overrides,
+        }),
+      );
     },
     /** New output makes the content 200px taller. */
     output: () => {
@@ -4792,6 +4820,914 @@ test("the reader stops Jump to latest's smooth scroll where it is, and that plac
   fireEvent.scroll(viewport);
   scrollEnd(viewport);
   assert.equal(jumpToLatestShown(), true);
+});
+
+/** The streaming Task once its Run has ended and its process has folded. */
+const endedTask = (overrides = {}) =>
+  task({ runs: [run({ id: "9" })], ...overrides });
+/** The ended Task with one more Run, still going, after it. */
+function nextTurnTask(nextRun = {}, overrides = {}) {
+  return task({
+    currentRunId: "10",
+    currentRunPhase: "running",
+    runs: [
+      run({ id: "9" }),
+      { ...streamingTask("next").runs[0], id: "10", ...nextRun },
+    ],
+    ...overrides,
+  });
+}
+/** Where an input the user or the queue sent reads in a Run. */
+const submitted = (operationId) => ({
+  operationId,
+  anchorRunId: null,
+  afterOutputCount: 0,
+  presentationOrder: "1",
+  receivedAtUnixMs: null,
+});
+const following = (memory, id = "3") =>
+  memory.reading.get(id)?.followingLatest ?? true;
+
+test("a turn that folds away to one screen hides the jump and follows the next turn", () => {
+  const memory = createTaskReadingMemory();
+  const { viewport, scrollTo, show } = followingConversation({ memory });
+  scrollTo(100);
+  assert.equal(jumpToLatestShown(), true);
+  show(endedTask(), 380);
+  assert.equal(jumpToLatestShown(), false);
+  assert.equal(following(memory), true);
+  show(nextTurnTask(), 1400);
+  assert.equal(viewport.scrollTop, 1000);
+  assert.equal(jumpToLatestShown(), false);
+});
+
+test("a long conversation whose ended turn folds up to the reader follows from the bottom", () => {
+  const memory = createTaskReadingMemory();
+  const { viewport, scrollTo, setHeight, show } = followingConversation({
+    memory,
+  });
+  setHeight(3000);
+  scrollTo(1800);
+  show(endedTask(), 1500);
+  assert.equal(viewport.scrollTop, 1100);
+  assert.equal(jumpToLatestShown(), false);
+  show(nextTurnTask(), 1900);
+  assert.equal(viewport.scrollTop, 1500);
+
+  // Folding that leaves something below keeps the reader where they are.
+  show(streamingTask("again"), 3000);
+  scrollTo(500);
+  show(endedTask(), 1500);
+  assert.equal(viewport.scrollTop, 500);
+  assert.equal(following(memory), false);
+  assert.equal(jumpToLatestShown(), true);
+  show(nextTurnTask(), 1900);
+  assert.equal(viewport.scrollTop, 500);
+});
+
+test("a turn that ends as the queue starts the next one still follows from the bottom", () => {
+  const { viewport, scrollTo, show } = followingConversation();
+  scrollTo(100);
+  show(nextTurnTask(), 380);
+  assert.equal(jumpToLatestShown(), false);
+  show(nextTurnTask({ elapsedMs: "13000" }), 1400);
+  assert.equal(viewport.scrollTop, 1000);
+});
+
+test("content shrinking during a turn hides the jump without following", () => {
+  withResizeObserver((resize) => {
+    const memory = createTaskReadingMemory();
+    const { viewport, scrollTo, setHeight, show } = followingConversation({
+      memory,
+    });
+    scrollTo(100);
+    // A step folds away: nothing is below for a moment.
+    show(streamingTask("first step"), 380);
+    assert.equal(jumpToLatestShown(), false);
+    fireEvent.scroll(viewport);
+    resize();
+    assert.equal(following(memory), false);
+    // What the turn writes next does not take the reader along.
+    show(streamingTask("first step, second"), 1400);
+    assert.equal(viewport.scrollTop, 0);
+    assert.equal(jumpToLatestShown(), true);
+    // The same when the layout changes without a new view.
+    setHeight(380);
+    resize();
+    assert.equal(jumpToLatestShown(), false);
+    setHeight(1400);
+    resize();
+    assert.equal(viewport.scrollTop, 0);
+    assert.equal(following(memory), false);
+    assert.equal(jumpToLatestShown(), true);
+  });
+});
+
+test("content shrinking under a reader still scrolling is not them reaching the bottom", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const memory = createTaskReadingMemory();
+  const { viewport, setHeight, show } = followingConversation({ memory });
+  viewport.scrollTop = 300;
+  fireEvent.scroll(viewport);
+  // The browser moves the position up to the new bottom.
+  setHeight(500);
+  assert.equal(viewport.scrollTop, 100);
+  fireEvent.scroll(viewport);
+  act(() => t.mock.timers.tick(500));
+  assert.equal(following(memory), false);
+  assert.equal(jumpToLatestShown(), false);
+  show(streamingTask("first more"), 1400);
+  assert.equal(viewport.scrollTop, 100);
+  assert.equal(jumpToLatestShown(), true);
+});
+
+test("a taller viewport that shows everything hides the jump", () => {
+  withResizeObserver((resize, observed) => {
+    const memory = createTaskReadingMemory();
+    const { viewport, scrollTo, setHeight, show } = followingConversation({
+      memory,
+    });
+    assert.equal(observed.includes(viewport), true);
+    show(endedTask(), 1000);
+    scrollTo(100);
+    assert.equal(jumpToLatestShown(), true);
+    setHeight(1000, 1000);
+    resize();
+    assert.equal(jumpToLatestShown(), false);
+    assert.equal(following(memory), true);
+  });
+});
+
+test("earlier history loaded above a view that follows leaves it following", () => {
+  const memory = createTaskReadingMemory();
+  const { viewport, output, show } = followingConversation({ memory });
+  output();
+  const streaming = streamingTask("first more");
+  show(
+    task({ ...streaming, runs: [run({ id: "1" }), ...streaming.runs] }),
+    2000,
+  );
+  assert.equal(following(memory), true);
+  assert.equal(viewport.scrollTop, 1600);
+  assert.equal(jumpToLatestShown(), false);
+});
+
+test("what the user sent shows and is followed once it reads in the conversation", () => {
+  const sending = {
+    operationId: "op-1",
+    anchor: {
+      anchorRunId: "9",
+      afterOutputCount: 1,
+      afterPresentationOrder: "0",
+      sequence: 1,
+    },
+    content: createElement("p", { key: "op-1" }, "Sending"),
+  };
+  for (const [name, idle, intoRun, shown, overrides] of [
+    [
+      "a message this window is still sending",
+      true,
+      false,
+      endedTask(),
+      { localSubmissions: [sending] },
+    ],
+    [
+      "a turn that started",
+      true,
+      false,
+      nextTurnTask({ submission: submitted("op-1") }),
+    ],
+    [
+      "a message the running turn took",
+      false,
+      true,
+      (() => {
+        const value = streamingTask("first");
+        value.runs[0].additionalInputs = [
+          {
+            submission: submitted("op-1"),
+            id: "1",
+            afterOutputCount: 1,
+            operationId: "op-1",
+            text: "And the tests",
+            redacted: false,
+            sequence: 1,
+            adoptedTurn: null,
+            order: null,
+            state: "pending",
+            transferredToRunId: null,
+            continuationReason: null,
+          },
+        ];
+        return value;
+      })(),
+    ],
+  ]) {
+    const memory = createTaskReadingMemory();
+    const { viewport, scrollTo, show } = followingConversation({ memory });
+    if (idle) show(endedTask(), 2000);
+    scrollTo(300);
+    assert.equal(jumpToLatestShown(), true, name);
+    memory.sent.set("3", { operationId: "op-1", intoRun });
+    // Until it reads there, the view stays.
+    show(idle ? endedTask() : streamingTask("first"), 2000);
+    assert.equal(viewport.scrollTop, 300, name);
+    show(shown, 2200, overrides);
+    assert.equal(viewport.scrollTop, 1800, name);
+    assert.equal(jumpToLatestShown(), false, name);
+    // It counts once: scrolling up afterwards is the reader's again.
+    scrollTo(300);
+    show(shown, 2400, overrides);
+    assert.equal(viewport.scrollTop, 300, name);
+    cleanup();
+  }
+});
+
+test("a turn the user did not just send keeps the reader's place", () => {
+  for (const [name, sent, operationId] of [
+    ["a queued message's turn", null, "queued-1"],
+    ["a scheduled turn", null, null],
+    [
+      "a message the running turn did not take",
+      { operationId: "op-1", intoRun: true },
+      "op-1",
+    ],
+  ]) {
+    const memory = createTaskReadingMemory();
+    const { viewport, scrollTo, setHeight, show } = followingConversation({
+      memory,
+    });
+    setHeight(2000);
+    scrollTo(300);
+    if (sent) memory.sent.set("3", sent);
+    const submission = operationId && submitted(operationId);
+    show(nextTurnTask({ submission }), 2200);
+    show(nextTurnTask({ submission, elapsedMs: "13000" }), 2400);
+    assert.equal(viewport.scrollTop, 300, name);
+    assert.equal(following(memory), false, name);
+    assert.equal(jumpToLatestShown(), true, name);
+    cleanup();
+  }
+});
+
+test("sending in one Task moves no other, and is followed when its Task shows again", () => {
+  const memory = createTaskReadingMemory();
+  const { viewport, scrollTo, show } = followingConversation({ memory });
+  const other = (overrides) =>
+    task({ id: "4", runs: [run({ id: "19" })], ...overrides });
+  show(endedTask(), 2000);
+  scrollTo(300);
+  show(other(), 2000);
+  scrollTo(700);
+  // Task 3's turn starts while Task 4 shows.
+  memory.sent.set("3", { operationId: "op-1", intoRun: false });
+  show(other({ recentOrder: "2" }), 2200);
+  assert.equal(viewport.scrollTop, 700);
+  assert.equal(following(memory, "4"), false);
+  show(nextTurnTask({ submission: submitted("op-1") }), 2400);
+  assert.equal(viewport.scrollTop, 2000);
+  assert.equal(jumpToLatestShown(), false);
+  show(other({ recentOrder: "2" }), 2200);
+  assert.equal(viewport.scrollTop, 700);
+  assert.equal(jumpToLatestShown(), true);
+
+  // Folding away in one Task ends nothing in the other either.
+  show(nextTurnTask({ submission: submitted("op-1") }), 2400);
+  scrollTo(300);
+  show(endedTask(), 380);
+  assert.equal(following(memory), true);
+  show(other({ recentOrder: "2" }), 2200);
+  assert.equal(viewport.scrollTop, 700);
+  assert.equal(jumpToLatestShown(), true);
+});
+
+/** What each part of a conversation measures in `layOutConversation`. */
+const blockHeights = [
+  [".run-process-header, .run-process-tool, .run-process-tools-status", 30],
+  [
+    ".run-process-tool-detail",
+    (element) => (element.querySelector("details[open]") ? 500 : 300),
+  ],
+  [".permission-handled-toggle, .permission-handled-list > li", 30],
+  ["[data-height]", (element) => Number(element.dataset.height)],
+  [
+    "[data-reading-id]",
+    (element) => element.textContent.split(/\s+/).filter(Boolean).length * 20,
+  ],
+];
+const words = (count) => Array(count).fill("word").join(" ");
+
+/**
+ * Lays a conversation out from what it shows, 400px of it at a time, one
+ * block above the other, and holds the scroll position within it as a
+ * browser does. `frame` is what a browser does before it paints: it reports
+ * changed sizes, then a moved position.
+ */
+function layOutConversation(ctx) {
+  const visible = 400;
+  const tops = new WeakMap();
+  const viewport = () => document.querySelector(".ai-conversation-viewport");
+  const measured = blockHeights.map(([selector]) => selector).join(", ");
+  function blocks() {
+    return [...viewport().querySelectorAll(measured)]
+      .filter((element) => !element.querySelector(measured))
+      .map((element) => {
+        const [, height] = blockHeights.find(([selector]) =>
+          element.matches(selector),
+        );
+        return [
+          element,
+          typeof height === "function" ? height(element) : height,
+        ];
+      });
+  }
+  const total = (entries) =>
+    entries.reduce((sum, [, height]) => sum + height, 0);
+  const floor = () => Math.max(0, total(blocks()) - visible);
+  function scrollTop(node) {
+    const top = Math.min(tops.get(node) ?? 0, floor());
+    tops.set(node, top);
+    return top;
+  }
+  const prototype = HTMLElement.prototype;
+  const original = prototype.getBoundingClientRect;
+  const isViewport = (element) =>
+    element.classList.contains("ai-conversation-viewport");
+  const geometry = {
+    scrollHeight: {
+      get: (element) => (isViewport(element) ? total(blocks()) : 0),
+    },
+    clientHeight: { get: (element) => (isViewport(element) ? visible : 0) },
+    scrollTop: {
+      get: (element) =>
+        isViewport(element) ? scrollTop(element) : (tops.get(element) ?? 0),
+      set: (element, value) =>
+        tops.set(
+          element,
+          isViewport(element) ? Math.max(0, Math.min(value, floor())) : value,
+        ),
+    },
+  };
+  for (const [name, { get, set }] of Object.entries(geometry))
+    Object.defineProperty(prototype, name, {
+      configurable: true,
+      get() {
+        return get(this);
+      },
+      set(value) {
+        set?.(this, value);
+      },
+    });
+  prototype.getBoundingClientRect = function () {
+    const node = viewport();
+    if (this === node) return { top: 0, bottom: visible, height: visible };
+    if (!node?.contains(this)) return original.call(this);
+    const before = blocks().filter(
+      ([element]) =>
+        element !== this &&
+        element.compareDocumentPosition(this) ===
+          Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+    const top = total(before) - scrollTop(node);
+    const height = total(
+      blocks().filter(([element]) => this.contains(element)),
+    );
+    return { top, bottom: top + height, height };
+  };
+  const previousObserver = globalThis.ResizeObserver;
+  let resize = null;
+  globalThis.ResizeObserver = class {
+    constructor(callback) {
+      this.callback = callback;
+    }
+    observe(target) {
+      if (viewport()?.contains(target)) resize = this.callback;
+    }
+    disconnect() {}
+  };
+  ctx.after(() => {
+    for (const name of Object.keys(geometry)) delete prototype[name];
+    prototype.getBoundingClientRect = original;
+    globalThis.ResizeObserver = previousObserver;
+  });
+  let painted = {};
+  function frame() {
+    const height = viewport().scrollHeight;
+    if (height !== painted.height) act(() => resize?.());
+    const top = viewport().scrollTop;
+    if (top !== painted.top) fireEvent.scroll(viewport());
+    painted = { height, top: viewport().scrollTop };
+  }
+  return {
+    frame,
+    top: () => viewport().scrollTop,
+    bottom: floor,
+    /** Where an element shows, from the top of the viewport. */
+    at: (element) => element.getBoundingClientRect().top,
+    scrollTo(value) {
+      viewport().scrollTop = value;
+      fireEvent.scroll(viewport());
+      scrollEnd(viewport());
+      painted.top = viewport().scrollTop;
+    },
+  };
+}
+
+/** Records of `count` failed calls, which a finished turn lists. */
+const failedCalls = (count) =>
+  Array.from({ length: count }, (_, index) =>
+    technicalTool({
+      id: `call-${index}`,
+      order: String(index + 1),
+      state: "failed",
+      isError: true,
+      errorDetail: "Not found",
+    }),
+  );
+/**
+ * Reads the records of a Run only when the test lets them arrive: all that
+ * were asked for, or those of the group that starts at `firstOrder`.
+ */
+function heldRecords(runs) {
+  const read = runToolsLoaderFor(runs);
+  let waiting = [];
+  return {
+    loadRunTools: async (...request) => {
+      await new Promise((resolve) =>
+        waiting.push({ firstOrder: String(Number(request[2]) + 1), resolve }),
+      );
+      return read(...request);
+    },
+    arrive: (firstOrder) =>
+      act(async () => {
+        const arrived = waiting.filter(
+          (entry) => !firstOrder || entry.firstOrder === firstOrder,
+        );
+        waiting = waiting.filter((entry) => !arrived.includes(entry));
+        arrived.forEach(({ resolve }) => resolve());
+      }),
+  };
+}
+const foldHeader = (runId = "9") =>
+  document.querySelector(
+    `[data-run-id="${runId}"] .run-process-fold > .run-process-header`,
+  );
+/** A finished turn that lists `calls` failed calls once it is opened. */
+const foldedRun = (calls, overrides = {}) =>
+  run({
+    tools: failedCalls(calls),
+    output: { ...run().output, response: words(1) },
+    ...overrides,
+  });
+const longRun = (count = 30) =>
+  run({ id: "8", output: { ...run().output, response: words(count) } });
+
+/** `value` laid out and shown at its bottom, following. */
+function shownConversation(ctx, value, overrides = {}) {
+  const layout = layOutConversation(ctx);
+  const memory = createTaskReadingMemory();
+  const records = heldRecords(value.runs);
+  const options = {
+    memory,
+    runToolsCache: runToolsCacheFor(null),
+    loadRunTools: records.loadRunTools,
+    ...overrides,
+  };
+  let revision = 1;
+  const page = render(taskContentElement(value, "1", options));
+  layout.frame();
+  assert.equal(layout.top(), layout.bottom());
+  // A real click runs microtasks between its listeners, so React renders
+  // what its capturing one changed before its bubbling one runs, and what
+  // both changed before the browser opens a details element. Dispatched from
+  // a script it does not, which hides whatever relies on one render.
+  const rendered = () => flushSync(() => {});
+  document
+    .querySelector(".ai-conversation-viewport")
+    .addEventListener("click", rendered, true);
+  window.addEventListener("click", rendered);
+  ctx.after(() => window.removeEventListener("click", rendered));
+  return {
+    ...layout,
+    memory,
+    show(next) {
+      page.rerender(taskContentElement(next, String(++revision), options));
+      layout.frame();
+    },
+    click(control) {
+      fireEvent.click(control);
+      layout.frame();
+    },
+    async recordsArrive(firstOrder) {
+      await records.arrive(firstOrder);
+      layout.frame();
+    },
+  };
+}
+/** A turn at work that wrote `count` words after `calls` calls. */
+const workingRun = (count, overrides = {}) => ({
+  ...streamingTask(words(count)).runs[0],
+  tools: Array.from({ length: 10 }, (_, index) =>
+    technicalTool({
+      id: `call-${index}`,
+      order: String(index + 1),
+      name: "Bash",
+      input: '{"command":"pwd"}',
+      content: "raw envelope",
+      bash: { command: "pwd", description: "Look around", result: null },
+    }),
+  ),
+  ...overrides,
+});
+const working = (...runs) =>
+  task({ currentRunId: "9", currentRunPhase: "running", runs });
+const groupHeader = () =>
+  document.querySelector(".run-process-group > .run-process-header");
+const firstCall = () => document.querySelector("button.run-process-tool");
+
+test("coming back to a Task keeps the reader's place while its opened steps are read again", async (ctx) => {
+  const reader = task({ runs: [longRun(), foldedRun(10)] });
+  const view = shownConversation(ctx, reader);
+  view.click(foldHeader());
+  await view.recordsArrive();
+  // 40px above the bottom, the turn's message at the top of the view.
+  view.scrollTo(view.bottom() - 40);
+  const place = view.top();
+  view.show(task({ id: "4", runs: [run({ id: "19" })] }));
+  view.show(reader);
+  assert.ok(document.querySelector(".run-process-tools-status") !== null);
+  assert.equal(following(view.memory), false);
+  await view.recordsArrive();
+  assert.equal(view.top(), place);
+  assert.equal(jumpToLatestShown(), true);
+});
+
+test("coming back to a Task whose turn ended and folded up to the bottom follows", async (ctx) => {
+  const view = shownConversation(ctx, working(longRun(10), workingRun(40)));
+  view.scrollTo(view.bottom() - 300);
+  assert.equal(following(view.memory), false);
+  view.show(task({ id: "4", runs: [run({ id: "19" })] }));
+  view.show(task({ runs: [longRun(10), foldedRun(10)] }));
+  assert.equal(following(view.memory), true);
+  assert.equal(jumpToLatestShown(), false);
+  assert.equal(view.top(), view.bottom());
+});
+
+test("a turn that ends while its opened steps are read follows once they leave the view at the bottom", async (ctx) => {
+  // One failed call takes the height of the line that says it is loading.
+  const live = working(longRun(), {
+    ...workingRun(30),
+    tools: failedCalls(1),
+  });
+  const view = shownConversation(ctx, live);
+  view.scrollTo(view.bottom() - 100);
+  view.show(
+    task({
+      runs: [
+        longRun(),
+        foldedRun(1, { phase: "failed", terminal: terminal("failed") }),
+      ],
+    }),
+  );
+  assert.equal(view.top(), view.bottom());
+  assert.equal(following(view.memory), false);
+  await view.recordsArrive();
+  assert.equal(following(view.memory), true);
+});
+
+/** Something another feature shows in the conversation, opened in place. */
+function OpenableCard() {
+  const [open, setOpen] = useState(false);
+  return createElement(
+    "section",
+    null,
+    createElement(
+      "button",
+      {
+        "data-height": 30,
+        "aria-expanded": open,
+        onClick: () => setOpen(!open),
+      },
+      "Card",
+    ),
+    open && createElement("p", { "data-height": 200 }, "Opened"),
+  );
+}
+const openable = [
+  {
+    name: "a finished turn's steps",
+    value: task({ runs: [longRun(), foldedRun(10)] }),
+    control: foldHeader,
+  },
+  {
+    name: "a group of the running turn",
+    value: working(longRun(), workingRun(1)),
+    control: groupHeader,
+  },
+  {
+    name: "a call's details",
+    value: working(longRun(), workingRun(1)),
+    before: [groupHeader],
+    control: firstCall,
+  },
+  {
+    name: "a call's raw data",
+    value: working(longRun(), workingRun(1)),
+    before: [groupHeader, firstCall],
+    control: () => document.querySelector(".tool-unparsed-details > summary"),
+  },
+  {
+    name: "the steps handled for the user",
+    value: {
+      ...working(longRun(), workingRun(1)),
+      uiHistory: [
+        {
+          requestId: "1",
+          runId: "9",
+          order: "1",
+          kind: "permission",
+          state: "allowed_once",
+          answeredBy: "policy",
+          review: null,
+          reviewReason: null,
+          agentRequestId: "agent-1",
+          permission: { toolName: "Bash" },
+          detail: "{}",
+          itemCount: 1,
+          detailTruncated: false,
+          redacted: false,
+        },
+      ],
+    },
+    control: () => document.querySelector(".permission-handled-toggle"),
+  },
+  {
+    name: "a card another feature shows",
+    value: working(longRun(), workingRun(1)),
+    overrides: { renderRunSupplement: () => createElement(OpenableCard) },
+    control: () => screen.getAllByRole("button", { name: "Card" }).at(-1),
+  },
+];
+for (const { name, value, before = [], control, overrides } of openable)
+  test(`opening ${name} at the bottom keeps the row in place, and closing it follows again`, async (ctx) => {
+    const view = shownConversation(ctx, value, overrides);
+    for (const opened of before) {
+      view.click(opened());
+      await view.recordsArrive();
+      view.scrollTo(view.bottom());
+    }
+    assert.equal(following(view.memory), true);
+    const place = view.at(control());
+    view.click(control());
+    await view.recordsArrive();
+    assert.equal(view.at(control()), place);
+    assert.equal(following(view.memory), false);
+    assert.equal(jumpToLatestShown(), true);
+    // The next output leaves the row there too.
+    const latest = value.runs.at(-1);
+    view.show({
+      ...value,
+      runs: [
+        value.runs[0],
+        latest.terminal
+          ? latest
+          : { ...latest, output: streamingTask(words(10)).runs[0].output },
+      ],
+    });
+    view.show(value);
+    assert.equal(view.at(control()), place);
+    assert.equal(following(view.memory), false);
+
+    // Closing it shows the very bottom, which follows, also while it works.
+    view.click(control());
+    assert.equal(view.at(control()), place);
+    assert.equal(following(view.memory), true);
+    assert.equal(jumpToLatestShown(), false);
+    view.show(task({ ...value, runs: [longRun(50), ...value.runs.slice(1)] }));
+    assert.equal(view.top(), view.bottom());
+  });
+
+test("the keyboard opens and closes the same way", async (ctx) => {
+  const user = userEvent.setup({ document: dom.window.document });
+  const view = shownConversation(
+    ctx,
+    task({ runs: [longRun(), foldedRun(10)] }),
+  );
+  const place = view.at(foldHeader());
+  foldHeader().focus();
+  await user.keyboard("{Enter}");
+  view.frame();
+  await view.recordsArrive();
+  assert.equal(foldHeader().getAttribute("aria-expanded"), "true");
+  assert.equal(view.at(foldHeader()), place);
+  assert.equal(following(view.memory), false);
+  await user.keyboard(" ");
+  view.frame();
+  assert.equal(foldHeader().getAttribute("aria-expanded"), "false");
+  assert.equal(view.at(foldHeader()), place);
+  assert.equal(following(view.memory), true);
+});
+
+test("opening content that still fits goes on following, until its records push the latest out", async (ctx) => {
+  // 60 + 60 for the earlier turn, 60 + 30 for this one's message and group.
+  const view = shownConversation(ctx, working(longRun(3), workingRun(1)));
+  assert.equal(view.bottom(), 0);
+  view.click(groupHeader());
+  assert.equal(following(view.memory), true);
+  assert.equal(jumpToLatestShown(), false);
+  // Output while the records are read is followed as ever.
+  view.show(working(longRun(3), workingRun(12)));
+  assert.equal(view.top(), view.bottom());
+  assert.equal(view.bottom() > 0, true);
+  const place = view.at(groupHeader());
+  await view.recordsArrive();
+  assert.equal(view.at(groupHeader()), place);
+  assert.equal(following(view.memory), false);
+  assert.equal(jumpToLatestShown(), true);
+});
+
+test("records opened with a finished turn leave a one-screen conversation following", async (ctx) => {
+  const view = shownConversation(ctx, task({ runs: [foldedRun(2)] }));
+  view.click(foldHeader());
+  await view.recordsArrive();
+  assert.equal(view.bottom(), 0);
+  assert.equal(following(view.memory), true);
+  view.show(working(foldedRun(2, { id: "8" }), workingRun(40, { tools: [] })));
+  assert.equal(view.top(), view.bottom());
+});
+
+test("someone reading further up keeps the row they open and close in place", async (ctx) => {
+  const value = task({
+    runs: [foldedRun(10, { id: "8" }), longRun(60)].map((item, index) => ({
+      ...item,
+      id: String(index + 8),
+    })),
+  });
+  const view = shownConversation(ctx, value);
+  // The header is the first thing in view; what reads below it moves.
+  view.scrollTo(60);
+  assert.equal(view.at(foldHeader("8")), 0);
+  view.click(foldHeader("8"));
+  assert.equal(view.at(foldHeader("8")), 0);
+  await view.recordsArrive();
+  assert.equal(view.at(foldHeader("8")), 0);
+  assert.equal(following(view.memory), false);
+  view.click(foldHeader("8"));
+  assert.equal(view.at(foldHeader("8")), 0);
+  assert.equal(following(view.memory), false);
+  assert.equal(jumpToLatestShown(), true);
+});
+
+test("records read again after a failure leave the reader's place", async (ctx) => {
+  const value = task({ runs: [longRun(), foldedRun(10)] });
+  const read = runToolsLoaderFor(value.runs);
+  let fails = true;
+  const view = shownConversation(ctx, value, {
+    loadRunTools: async (...request) => {
+      if (fails) throw new Error("Unavailable");
+      return read(...request);
+    },
+  });
+  view.click(foldHeader());
+  await act(async () => {});
+  view.frame();
+  view.scrollTo(view.bottom());
+  assert.equal(following(view.memory), true);
+  const place = view.at(foldHeader());
+  fails = false;
+  view.click(document.querySelector(".run-process-tools-action"));
+  await act(async () => {});
+  view.frame();
+  assert.equal(document.querySelectorAll("li .run-process-tool").length, 10);
+  assert.equal(view.at(foldHeader()), place);
+  assert.equal(following(view.memory), false);
+});
+
+test("steps a turn shows by itself are followed, also while ones the user opened are read", async (ctx) => {
+  const calls = Array.from({ length: 30 }, (_, index) =>
+    technicalTool({
+      id: `call-${index}`,
+      order: String(index + 1),
+      ...(index < 20 ? {} : { state: "failed", isError: true }),
+    }),
+  );
+  const view = shownConversation(
+    ctx,
+    working(longRun(3), workingRun(1, { tools: calls })),
+  );
+  view.click(groupHeader());
+  assert.equal(view.bottom(), 0);
+  // The second group lists its failed calls without being opened.
+  await view.recordsArrive("21");
+  assert.equal(view.bottom() > 0, true);
+  assert.equal(view.top(), view.bottom());
+  assert.equal(following(view.memory), true);
+  const place = view.at(groupHeader());
+  await view.recordsArrive("1");
+  assert.equal(view.at(groupHeader()), place);
+  assert.equal(following(view.memory), false);
+});
+
+test("a control below what it opens stays in place, with the latest still in view", (ctx) => {
+  function Command() {
+    const [open, setOpen] = useState(false);
+    return createElement(
+      "section",
+      null,
+      createElement("pre", { "data-height": open ? 260 : 60 }, "command"),
+      createElement(
+        "button",
+        {
+          "data-height": 30,
+          "aria-expanded": open,
+          onClick: () => setOpen(!open),
+        },
+        "Whole command",
+      ),
+      createElement("p", { "data-height": 40 }, "Allow or deny"),
+    );
+  }
+  const view = shownConversation(ctx, working(longRun(), workingRun(1)), {
+    renderRunSupplement: ({ runId }) => runId === "9" && createElement(Command),
+  });
+  const control = () => screen.getByRole("button", { name: "Whole command" });
+  const place = view.at(control());
+  for (let index = 0; index < 2; index++) {
+    view.click(control());
+    assert.equal(view.at(control()), place);
+    assert.equal(view.top(), view.bottom());
+    assert.equal(following(view.memory), true);
+  }
+  // Someone reading above it stays with it too.
+  view.scrollTo(view.bottom() - 100);
+  const above = view.at(control());
+  view.click(control());
+  assert.equal(view.at(control()), above);
+  assert.equal(following(view.memory), false);
+});
+
+test("going to the latest while opened records are read follows them", async (ctx) => {
+  const view = shownConversation(ctx, working(longRun(), workingRun(1)));
+  view.click(groupHeader());
+  assert.equal(following(view.memory), false);
+  view.scrollTo(view.bottom());
+  assert.equal(following(view.memory), true);
+  await view.recordsArrive();
+  assert.equal(following(view.memory), true);
+  assert.equal(view.top(), view.bottom());
+});
+
+test("a menu opened in the conversation changes nothing about following", (ctx) => {
+  const live = (count) => working(longRun(3), workingRun(count));
+  const view = shownConversation(ctx, live(40), {
+    renderRunSupplement: () => createElement(MenuButton),
+  });
+  view.scrollTo(100);
+  view.show(live(1));
+  assert.equal(following(view.memory), false);
+  const menu = () => screen.getAllByRole("button", { name: "Menu" }).at(-1);
+  view.click(menu());
+  view.click(menu());
+  assert.equal(following(view.memory), false);
+});
+function MenuButton() {
+  const [open, setOpen] = useState(false);
+  return createElement(
+    "button",
+    {
+      "aria-haspopup": "menu",
+      "aria-expanded": open,
+      onClick: () => setOpen(!open),
+    },
+    "Menu",
+  );
+}
+
+test("content that opens by itself is followed, also after a click that left it closed", (ctx) => {
+  let openCard;
+  function BusyCard() {
+    const [open, setOpen] = useState(false);
+    openCard = () => setOpen(true);
+    return createElement(
+      "section",
+      null,
+      createElement("button", { "aria-expanded": open }, "Busy"),
+      open && createElement("p", { "data-height": 300 }, "Content"),
+    );
+  }
+  const view = shownConversation(ctx, working(longRun(), workingRun(1)), {
+    renderRunSupplement: ({ runId }) =>
+      runId === "9" && createElement(BusyCard),
+  });
+  const card = () => screen.getByRole("button", { name: "Busy" });
+  const bottom = view.bottom();
+  view.click(card());
+  act(() => openCard());
+  view.frame();
+  assert.equal(card().getAttribute("aria-expanded"), "true");
+  assert.equal(view.bottom() > bottom, true);
+  assert.equal(view.top(), view.bottom());
+  assert.equal(following(view.memory), true);
 });
 
 test("Task reading restoration and short content do not automatically page history", () => {

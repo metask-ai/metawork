@@ -4,7 +4,7 @@ import type {
   WaitingInputView,
 } from "../../contracts/contracts.ts";
 import type { MessageId } from "../../i18n/context.ts";
-import { pendingInputContinuation } from "../../stores/selectors.ts";
+import { taskHasWork } from "../../stores/selectors.ts";
 import { composerDraftUnsent, type ComposerDraft } from "./slash.ts";
 
 /**
@@ -20,18 +20,6 @@ export function queuedMessages(
 ): QueuedMessage[] {
   return (task?.inputSubmissions ?? []).filter(
     (record): record is QueuedMessage => Boolean(record.queue),
-  );
-}
-
-/**
- * Whether the Task has work in hand: an operation, a continuation or a
- * waiting message. A message sent now waits in its queue.
- */
-export function taskHasWork(task: TaskView | null | undefined) {
-  return Boolean(
-    task?.activeOperation ||
-    pendingInputContinuation(task ?? null) ||
-    task?.inputSubmissions.some((record) => record.state === "waiting"),
   );
 }
 

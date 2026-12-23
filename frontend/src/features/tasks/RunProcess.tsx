@@ -1,4 +1,11 @@
-import { useEffect, useId, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 
 import type {
   RunActivity,
@@ -573,6 +580,7 @@ export function RunProcess({
   onExpandedChange,
   expandedToolIds,
   onToolExpandedChange,
+  onRecordsShown,
   fileChanges = null,
   onReviewFileChanges,
 }: {
@@ -589,6 +597,8 @@ export function RunProcess({
   onExpandedChange?: (open: boolean) => void;
   expandedToolIds: ReadonlySet<string>;
   onToolExpandedChange: (id: string, open: boolean) => void;
+  /** Called with the group once the records it was reading show. */
+  onRecordsShown?: (group: Element) => void;
   fileChanges?: RunFileChanges | null;
   onReviewFileChanges?: (path: string, opener: HTMLButtonElement) => void;
 }) {
@@ -603,6 +613,14 @@ export function RunProcess({
   const showDetails =
     open || hasFileAudit || segment.failed > 0 || segment.unfinished > 0;
   const { page, retry } = useProcessGroup(toolSource, segment, showDetails);
+  const loading = showDetails && (!page || page.status === "loading");
+  const group = useRef<HTMLElement>(null);
+  const wasLoading = useRef(false);
+  useLayoutEffect(() => {
+    if (wasLoading.current && !loading && group.current)
+      onRecordsShown?.(group.current);
+    wasLoading.current = loading;
+  }, [loading, onRecordsShown]);
   const details = page?.entries.flatMap((entry) => {
     if (!("id" in entry)) return [];
     const auditPath = hasFileAudit
@@ -619,7 +637,9 @@ export function RunProcess({
   });
   return (
     <section
+      ref={group}
       className="run-process run-process-group"
+      data-records-loading={loading || undefined}
       data-expanded={onExpandedChange ? open : undefined}
       data-first-order={segment.firstOrder}
     >
@@ -631,7 +651,7 @@ export function RunProcess({
         onToggle={onExpandedChange && (() => onExpandedChange(!open))}
       />
       {showDetails &&
-        (!page || page.status === "loading" ? (
+        (!page || loading ? (
           <p id={bodyId} className="run-process-tools-status" role="status">
             {t("run.process.tools_loading")}
           </p>
@@ -641,6 +661,7 @@ export function RunProcess({
             <button
               type="button"
               className="run-process-tools-action"
+              aria-controls={bodyId}
               onClick={retry}
             >
               {t("run.process.tools_retry")}
