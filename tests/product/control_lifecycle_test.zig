@@ -6058,17 +6058,12 @@ test "Run checkpoint commits immutable blob before durable descriptor" {
     try std.testing.expect(std.mem.indexOf(
         u8,
         persistence_storage[0..persistence.len],
-        "\"checkpoint\":null,\"checkpoint_anchor\":\"blob_mismatch\"",
+        "\"checkpoint_anchor\":\"blob_mismatch\"",
     ) != null);
-    try std.testing.expectError(error.BlobMissing, checkpoint_store.verify(post_compact_run_identity));
+    // The damaged blob stays, and so does the record that names it.
+    try std.testing.expectError(error.BlobMismatch, checkpoint_store.verify(post_compact_run_identity));
+    try std.testing.expect(std.mem.indexOf(u8, persistence_storage[0..persistence.len], "\"checkpoint\":null") == null);
     restored.deinit();
-
-    {
-        var replacement_writer = try checkpoint_store.begin(task_id, 1024);
-        defer replacement_writer.deinit();
-        try replacement_writer.write("fixture-checkpoint");
-        _ = try replacement_writer.commit(2, digest, "fixture-checkpoint".len);
-    }
     checkpoint_store.delete(post_compact_run_identity);
     var missing_configuration = productControlConfiguration();
     missing_configuration.task_persistence = persistence.capabilityRestored(restart_history);
@@ -6089,12 +6084,210 @@ test "Run checkpoint commits immutable blob before durable descriptor" {
     try std.testing.expect(std.mem.indexOf(
         u8,
         persistence_storage[0..persistence.len],
-        "\"checkpoint\":null,\"checkpoint_anchor\":\"blob_missing\"",
+        "\"checkpoint_anchor\":\"blob_missing\"",
     ) != null);
     fake_core.lock();
     const session_count = fake_core.session_created;
     fake_core.unlock();
     try std.testing.expectEqual(@as(usize, 1), session_count);
+}
+
+/// A checkpoint file nobody else can read while this is held: a lock on
+/// Windows, where reads honour it, and no permission elsewhere.
+const HeldBlob = struct {
+    dir: std.Io.Dir,
+    path: []const u8,
+    locked: ?std.Io.File = null,
+
+    fn hold(dir: std.Io.Dir, path: []const u8) !HeldBlob {
+        if (@import("builtin").os.tag == .windows)
+            return .{ .dir = dir, .path = path, .locked = try dir.openFile(std.testing.io, path, .{ .mode = .read_write, .lock = .exclusive }) };
+        try dir.setFilePermissions(std.testing.io, path, .fromMode(0), .{});
+        return .{ .dir = dir, .path = path };
+    }
+
+    fn release(self: *HeldBlob) void {
+        if (@import("builtin").os.tag == .windows) return self.locked.?.close(std.testing.io);
+        self.dir.setFilePermissions(std.testing.io, self.path, .fromMode(0o600), .{}) catch unreachable;
+    }
+};
+
+test "a checkpoint that cannot be used leaves the other Tasks their conversations, and is kept with its Task" {
+    const good = "fixture-checkpoint";
+    const bad = "corrupt";
+    fake_core.reset();
+    fake_core.setCheckpointGeneration(1);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+    const storage = try std.testing.allocator.alloc(u8, product_task.history.max_store_bytes);
+    defer std.testing.allocator.free(storage);
+    const Saved = struct {
+        home: []const u8,
+        store: product_task.checkpoint_store.FileStore,
+        persistence: TaskPersistenceProbe,
+        runtime: *lifecycle.Runtime,
+        control: product_control.Runtime = undefined,
+        history: ?[]u8 = null,
+        logical_ids: [3][]u8 = undefined,
+
+        fn input(self: *const @This()) @TypeOf(productControlTaskInput()) {
+            var value = productControlTaskInput();
+            value.workspace_root = self.home;
+            value.trust = .explicitly_trusted;
+            value.approval_mode = .manual;
+            return value;
+        }
+
+        /// A start over the history as it was last written.
+        fn start(self: *@This()) !void {
+            var configuration = productControlConfiguration();
+            configuration.directories.canonical_user_home = self.home;
+            configuration.checkpoint_store = .{ .file_store = &self.store };
+            configuration.task_persistence = if (self.history) |bytes| self.persistence.capabilityRestored(bytes) else self.persistence.capability();
+            self.control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, self.runtime.runtimePort(), .{
+                .worker_count = 1,
+                .queue_capacity = 4,
+                .max_tasks = 3,
+                .max_runs_per_task = 4,
+            }, configuration);
+            errdefer self.control.deinit();
+            try installControlExecution(&self.control);
+            if (self.history == null) return;
+            const workspace = try self.control.openWorkspace(self.input());
+            try settleWorkspaceSkillQueries(&self.control, workspace);
+        }
+
+        fn stop(self: *@This()) !void {
+            self.control.shutdownExecutor();
+            self.control.deinit();
+            const bytes = try std.testing.allocator.dupe(u8, self.persistence.storage.?[0..self.persistence.len]);
+            if (self.history) |old| std.testing.allocator.free(old);
+            self.history = bytes;
+        }
+
+        fn restoresAs(self: *@This(), task_id: u64) void {
+            fake_core.setRestoredLogicalId(self.logical_ids[task_id - 1]);
+        }
+
+        /// Sends a message to `task_id`; why it was not sent, or null once
+        /// its Run ended.
+        fn send(self: *@This(), operation: []const u8, task_id: u64) !?task_state.SendInputReason {
+            self.restoresAs(task_id);
+            const task = self.control.testTaskConst(task_id).?;
+            const before = task.durable.next_run_generation;
+            _ = try self.control.sendInput(operation, task_id, .{ .text = "go on" });
+            var wait = beginControlWait(&self.control);
+            while (true) : (try wait.next()) {
+                try self.control.drainAgentEvents();
+                self.control.syncLifecycle();
+                for (task.input_submissions.items) |*record| {
+                    if (record.state == .failed and std.mem.eql(u8, record.submission.operationId(), operation)) return record.reason;
+                }
+                if (task.durable.next_run_generation > before and task.runtime.active_operation == .none and
+                    !task.runtime.worker_leases.hasLive()) return null;
+            }
+        }
+    };
+    var saved: Saved = .{
+        .home = home,
+        .store = try product_task.checkpoint_store.FileStore.init(std.testing.io, home),
+        .persistence = .{ .storage = storage },
+        .runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 4, .max_sessions = 3 }),
+    };
+    defer {
+        shutdownTestComposition(saved.runtime) catch unreachable;
+        deinitTestComposition(saved.runtime);
+        saved.store.deinit();
+        if (saved.history) |bytes| std.testing.allocator.free(bytes);
+    }
+    var recorded: usize = 0;
+    defer for (saved.logical_ids[0..recorded]) |id| std.testing.allocator.free(id);
+    var path_storage: [160]u8 = undefined;
+    var path: []const u8 = undefined;
+    {
+        try saved.start();
+        for (1..4) |number| {
+            const id = try saved.control.createTask(saved.input(), try product_control.TestSupport.fixtureModelSelection(&saved.control));
+            try std.testing.expectEqual(@as(u64, number), id);
+            _ = try runPreparedTask(&saved.control, id, .{ .text = "remember this" });
+            const task = saved.control.testTaskConst(id).?;
+            var wait = beginControlWait(&saved.control);
+            while (true) : (try wait.next()) {
+                try saved.control.drainAgentEvents();
+                saved.control.syncLifecycle();
+                if (task.durable.checkpoint != null) break;
+            }
+            const record = task.durable.checkpoint.?;
+            saved.logical_ids[recorded] = try std.testing.allocator.dupe(u8, record.session.logical_session_id);
+            recorded += 1;
+            if (id == 1) path = try std.fmt.bufPrint(&path_storage, "1/{d}-{s}.ckpt", .{ record.blob.generation, std.fmt.bytesToHex(record.blob.digest, .lower) });
+        }
+        try saved.stop();
+    }
+    fake_core.lock();
+    fake_core.restore_last_run_id = 1;
+    fake_core.unlock();
+    const written = try std.testing.allocator.dupe(u8, saved.history.?);
+    defer std.testing.allocator.free(written);
+
+    const Fault = enum { unreadable, missing, damaged };
+    for ([_]Fault{ .unreadable, .missing, .damaged }) |fault| {
+        std.testing.allocator.free(saved.history.?);
+        saved.history = try std.testing.allocator.dupe(u8, written);
+        var held: ?HeldBlob = null;
+        switch (fault) {
+            .unreadable => held = try .hold(tmp.dir, path),
+            .missing => try tmp.dir.deleteFile(std.testing.io, path),
+            .damaged => try tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = bad }),
+        }
+        try saved.start();
+        try std.testing.expectEqual(.ready, saved.control.checkpointStoreHealth());
+        for ([_]u64{ 2, 3 }) |id| {
+            saved.restoresAs(id);
+            _ = try saved.control.restoreTaskConversation(id, try saved.control.taskBindingEpoch(id));
+            const task = saved.control.testTaskConst(id).?;
+            var wait = beginControlWait(&saved.control);
+            while (true) : (try wait.next()) {
+                try saved.control.drainAgentEvents();
+                saved.control.syncLifecycle();
+                if (task.runtime.restore_job == null and !task.runtime.worker_leases.hasLive()) break;
+            }
+            try std.testing.expect(task.runtime.hasAttachedSession());
+        }
+        try std.testing.expectEqual(.checkpoint_unavailable, (try saved.send("before", 1)).?);
+        if (held) |*blob| {
+            blob.release();
+            try std.testing.expectEqual(null, try saved.send("after", 1));
+        }
+        try saved.stop();
+        if (fault == .missing) {
+            // Nothing was left in the Task's directory, so it went.
+            try tmp.dir.createDirPath(std.testing.io, "1");
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = good });
+        }
+    }
+
+    // Two more starts keep the damaged file. Repaired, but in the way of
+    // another program while the next one starts, it is read when needed.
+    for ([_][]const u8{ "second-start", "third-start" }) |operation| {
+        try saved.start();
+        try std.testing.expectEqual(.checkpoint_unavailable, (try saved.send(operation, 1)).?);
+        try saved.stop();
+        const kept = try tmp.dir.readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(1024));
+        defer std.testing.allocator.free(kept);
+        try std.testing.expectEqualStrings(bad, kept);
+    }
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = good });
+    var held = try HeldBlob.hold(tmp.dir, path);
+    try saved.start();
+    held.release();
+    try std.testing.expectEqual(null, try saved.send("repaired", 1));
+    try saved.control.deleteTask(1);
+    try waitTaskDeleted(&saved.control, 1);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "1", .{}));
+    try saved.stop();
 }
 
 test "restart recovery revalidates live authority and continues the same Conversation" {

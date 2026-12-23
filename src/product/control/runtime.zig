@@ -7855,7 +7855,6 @@ pub const Runtime = struct {
         const store = self.checkpoint_store orelse return;
         self.task_runtime.reconcileCheckpointStoreNoFail(
             store,
-            &self.checkpoint_store_health,
             self.taskRuntimeCheckpointEffects(),
         );
     }

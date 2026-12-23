@@ -4731,69 +4731,45 @@ pub const Runtime = struct {
         return changed;
     }
 
+    /// Before any Session: marks each Task whose checkpoint is gone or
+    /// damaged, then deletes the blobs no record names. One Task's checkpoint
+    /// never decides about another's, and a damaged blob stays with its
+    /// record until the Task is deleted.
     pub fn reconcileCheckpointStoreNoFail(
         self: *Runtime,
         store: *checkpoint_store.FileStore,
-        health: *std.atomic.Value(checkpoint_store.Health),
         effects: CheckpointEffects,
     ) void {
+        var changed = false;
         for (self.tasks) |*entry| {
             const task = entry.* orelse continue;
-            const record = task.durable.checkpoint orelse continue;
-            store.verify(record.blob) catch |err| {
-                const anchor: task_state.CheckpointAnchor = switch (err) {
-                    error.BlobMissing => .blob_missing,
-                    error.BlobMismatch => .blob_mismatch,
-                    else => {
-                        health.store(.unavailable, .release);
-                        return;
-                    },
-                };
-                var removed = task.durable.checkpoint.?;
-                const previous_anchor = task.durable.checkpoint_anchor;
+            const record = if (task.durable.checkpoint) |*value| value else continue;
+            const anchor: task_state.CheckpointAnchor = if (store.verify(record.blob)) |_| .available else |err| switch (err) {
+                error.BlobMissing => .blob_missing,
+                error.BlobMismatch => .blob_mismatch,
+                // Not read now says nothing about it: the Task reads it
+                // again when it goes on.
+                else => .available,
+            };
+            if (anchor == task.durable.checkpoint_anchor) continue;
+            task.durable.checkpoint_anchor = anchor;
+            changed = true;
+            // It held no turn: the Task can start its conversation afresh.
+            if (anchor != .available and coversNothing(task)) {
+                record.deinit(self.allocator);
                 task.durable.checkpoint = null;
-                task.durable.checkpoint_anchor = anchor;
-                if (effects.commit(null) != .committed) {
-                    task.durable.checkpoint = removed;
-                    task.durable.checkpoint_anchor = previous_anchor;
-                    return;
-                }
-                removed.deinit(self.allocator);
-            };
+            }
         }
-        var reference_count: usize = 0;
-        for (self.tasks) |entry| if (entry) |task|
-            if (task.durable.checkpoint != null) {
-                reference_count += 1;
-            };
-        const references = self.allocator.alloc(
-            checkpoint_store.Identity,
-            reference_count,
-        ) catch {
-            health.store(.unavailable, .release);
-            return;
+        // Best effort: the next start finds the same again.
+        if (changed) _ = effects.commit(null);
+        var references: std.ArrayList(checkpoint_store.Identity) = .empty;
+        defer references.deinit(self.allocator);
+        for (self.tasks) |entry| if (entry) |task| {
+            if (task.durable.checkpoint) |record| references.append(self.allocator, record.blob) catch return;
         };
-        defer self.allocator.free(references);
-        var index: usize = 0;
-        for (self.tasks) |entry| if (entry) |task|
-            if (task.durable.checkpoint) |record| {
-                references[index] = record.blob;
-                index += 1;
-            };
-        const unrestored = self.unrestoredTaskIds(self.allocator) catch {
-            health.store(.unavailable, .release);
-            return;
-        };
+        const unrestored = self.unrestoredTaskIds(self.allocator) catch return;
         defer self.allocator.free(unrestored);
-        store.cleanupOrphans(self.allocator, references, self.owned_task_floor, unrestored) catch |err| {
-            health.store(
-                if (err == error.PersistenceOutcomeUnknown)
-                    .outcome_unknown
-                else
-                    .unavailable,
-                .release,
-            );
-        };
+        store.cleanupOrphans(self.allocator, references.items, self.owned_task_floor, unrestored) catch {};
     }
 
     /// The Run's record is complete by now, so what it says is each file's
@@ -7271,8 +7247,12 @@ pub fn checkpointMutationPending(
 }
 
 pub fn freshConversationAllowed(task: *const task_state.Task) bool {
-    return task.durable.checkpoint == null and
-        task_policy.maxCoveredRunId(task) == 0 and
+    return task.durable.checkpoint == null and coversNothing(task);
+}
+
+/// Whether no Run or compaction is in the conversation a checkpoint holds.
+fn coversNothing(task: *const task_state.Task) bool {
+    return task_policy.maxCoveredRunId(task) == 0 and
         task_policy.maxCoveredCompactId(task) == 0 and
         !task_policy.hasPendingConversationCoverage(task);
 }
