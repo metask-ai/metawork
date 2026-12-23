@@ -20101,9 +20101,7 @@ test "a Run whose save waits for the history writer has its version kept, once" 
     });
     control.projection_bytes += "report.docx".len;
 
-    _ = try runPreparedTask(control, task_id, .{ .text = "still working" });
-    try waitControlSnapshot(control, "\"inputReady\":true");
-    w.run_calls = RecoveryContract.counter("run_calls");
+    try w.work();
     try w.hold(.projection);
     const run = w.source();
     try w.endRun();
@@ -21255,9 +21253,7 @@ const WaitingSave = struct {
     fn init(self: *WaitingSave, write: LaneWrite, inserted: bool) !void {
         try self.start(write);
         errdefer self.c.deinit();
-        _ = try runPreparedTask(&self.c.control, self.task.durable.id, .{ .text = "still working" });
-        try waitControlSnapshot(&self.c.control, "\"inputReady\":true");
-        self.run_calls = RecoveryContract.counter("run_calls");
+        try self.work();
         if (inserted) {
             const accepted = try self.c.control.testSendInput("inserted", self.task.durable.id, self.task.durable.binding_epoch, .{ .run = self.source().id }, .{ .text = inserted_text });
             try std.testing.expectEqual(.submitted, accepted.outcome);
@@ -21294,6 +21290,20 @@ const WaitingSave = struct {
 
     fn deinit(self: *WaitingSave) void {
         self.c.deinit();
+    }
+
+    /// Starts the second Run, and returns once Core holds it.
+    fn work(self: *WaitingSave) !void {
+        _ = try runPreparedTask(&self.c.control, self.task.durable.id, .{ .text = "still working" });
+        try waitControlSnapshot(&self.c.control, "\"inputReady\":true");
+        // The pass that saves the Run as handed to Core writes the history
+        // itself; a write held before that pass would find nothing to do.
+        try self.c.waitUntil(self, struct {
+            fn done(w: *WaitingSave) bool {
+                return w.source().core_handoff_saved;
+            }
+        }.done);
+        self.run_calls = RecoveryContract.counter("run_calls");
     }
 
     /// Puts `write` on the approval lane, where the store holds it.
