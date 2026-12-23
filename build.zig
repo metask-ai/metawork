@@ -282,6 +282,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = bundle.link_libc,
     });
     office_pipeline_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    office_pipeline_cases.addImport("config_file", existingImport(test_modules.product_workspace_configuration, "config_file"));
     office_pipeline_cases.addOptions("office_pipeline_options", office_pipeline_options);
     const managed_shell_test = b.addRunArtifact(b.addTest(.{ .name = "metawork-office-component-shell", .root_module = office_pipeline_cases, .filters = &.{"Office component production Bash"} }));
     managed_shell_test.addPathDir(std.fs.path.dirname(bundle.runtime_files[0]).?);
