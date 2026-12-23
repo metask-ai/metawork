@@ -9,6 +9,7 @@ import claudeUrl from "@lobehub/icons-static-svg/icons/claude.svg?url";
 import openaiUrl from "@lobehub/icons-static-svg/icons/openai.svg?url";
 import geminiUrl from "@lobehub/icons-static-svg/icons/gemini.svg?url";
 import mimoUrl from "@lobehub/icons-static-svg/icons/xiaomimimo.svg?url";
+import metaskUrl from "../../../../assets/brand/logo-mark.svg?url";
 import { Icon } from "./Icon.tsx";
 
 const marks = {
@@ -23,6 +24,7 @@ const marks = {
   openai: openaiUrl,
   gemini: geminiUrl,
   mimo: mimoUrl,
+  metask: metaskUrl,
 };
 
 export type Brand = keyof typeof marks | "custom";

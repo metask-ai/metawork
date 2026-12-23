@@ -9901,6 +9901,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 .composer-model-trigger {
+  --ui-control-focus-border: transparent;
   gap: 8px;
   max-width: min(280px, 100%);
   height: 32px;
@@ -9910,6 +9911,10 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   background: transparent;
   font-size: var(--text-control);
   font-weight: 400;
+}
+
+.composer-model-trigger:focus-visible {
+  background: var(--ui-action-hover-surface);
 }
 
 .composer-model-trigger .selection-trigger-leading {

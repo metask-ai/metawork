@@ -19,6 +19,7 @@ export type ModelVendor =
   | "qwen"
   | "claude"
   | "gemini"
+  | "metask"
   | "mimo"
   | "deepseek"
   | "doubao"
@@ -74,6 +75,8 @@ function catalogModelVendor(modelId: string): ModelVendor {
       return family;
     case "gpt":
       return "openai";
+    case "metadlm":
+      return "metask";
     case "hy3":
     case "hy4":
       return "hunyuan";
