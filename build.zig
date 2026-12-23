@@ -3707,6 +3707,7 @@ fn wireAgentCore(
     image_output.addImport("metawork_agent", agent);
     image_output.addImport("metawork_select_start", metawork_select_start);
     image_output.addImport("metawork_product_workspace", product_workspace);
+    image_output.addImport("app_output_file", output_file);
     const product_control_runtime = b.createModule(.{
         .root_source_file = b.path("src/product/control/runtime.zig"),
         .target = target,

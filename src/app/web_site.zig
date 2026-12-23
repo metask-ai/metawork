@@ -1099,6 +1099,21 @@ test "web site: a folder is served on 127.0.0.1 under the request rules, and not
     try expectNotListening(port);
 }
 
+test "web site: a folder is served without opening the folders above its Workspace" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const fixture = try Fixture.create(.{});
+    defer fixture.destroy();
+    try fixture.write("site/index.html", "<p>chosen</p>");
+    try fixture.tmp.dir.setPermissions(testing.io, .fromMode(0o111));
+    defer fixture.tmp.dir.setPermissions(testing.io, .fromMode(0o700)) catch {};
+    const open = try fixture.open("site/index.html");
+    defer fixture.sites.release(&open);
+    _ = try fixture.sites.activate(&open);
+    const response = try get(portOf(&open), "/index.html", "");
+    defer response.deinit();
+    try testing.expectEqual(@as(u16, 200), response.status());
+}
+
 test "web site: one folder is one site and one port however often and however concurrently it opens" {
     const fixture = try Fixture.create(.{});
     defer fixture.destroy();

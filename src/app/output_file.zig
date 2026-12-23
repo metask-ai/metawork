@@ -755,7 +755,7 @@ fn walkDirectories(io: std.Io, root: std.Io.Dir, path: []const u8) !Walk {
     errdefer walk.close(io);
     var names = std.mem.splitScalar(u8, path, '/');
     while (names.next()) |name| {
-        var child = try walk.dir.openDir(io, name, .{ .access_sub_paths = true, .follow_symlinks = false });
+        var child = try openWithoutLinks(io, walk.dir, name);
         errdefer child.close(io);
         // Windows' no-follow flag on a multi-component file open protects
         // only the last component. Inspect every intermediate directory.
@@ -852,16 +852,28 @@ fn openScopedFile(io: std.Io, root: std.Io.Dir, path: []const u8) !std.Io.File {
     return file;
 }
 
-/// Application filesystem effects share the same no-follow ancestor walk.
+/// The directory an absolute `path` names, for the file effects that work
+/// below one: a Workspace, or the folder a copy is saved in. No link is
+/// followed on the way, and `.` and `..` are refused. Entries below it can be
+/// opened, created and renamed; on macOS the handle cannot list them.
+///
+/// macOS opens it in one step, never its parents. Those can be folders the
+/// user did not choose, such as Downloads, and opening one makes the system
+/// ask the user and hold the call until they answer.
 pub fn openRoot(io: std.Io, path: []const u8) !std.Io.Dir {
     var parts = std.fs.path.componentIterator(path);
     const volume = parts.root() orelse return error.InvalidWorkspaceRoot;
+    if (builtin.os.tag == .macos) {
+        // The system would follow these; it refuses only links.
+        while (parts.next()) |part| if (isStep(part.name)) return error.InvalidWorkspaceRoot;
+        return openWithoutLinks(io, .cwd(), path);
+    }
     var current = try std.Io.Dir.openDirAbsolute(io, volume, .{ .access_sub_paths = true, .follow_symlinks = false });
     errdefer current.close(io);
     try rejectReparse(current.handle);
     if ((try current.stat(io)).kind != .directory) return error.InvalidWorkspaceRoot;
     while (parts.next()) |part| {
-        if (std.mem.eql(u8, part.name, ".") or std.mem.eql(u8, part.name, "..")) return error.InvalidWorkspaceRoot;
+        if (isStep(part.name)) return error.InvalidWorkspaceRoot;
         var child = try current.openDir(io, part.name, .{ .access_sub_paths = true, .follow_symlinks = false });
         errdefer child.close(io);
         try rejectReparse(child.handle);
@@ -871,6 +883,44 @@ pub fn openRoot(io: std.Io, path: []const u8) !std.Io.Dir {
     }
     return current;
 }
+
+fn isStep(name: []const u8) bool {
+    return std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..");
+}
+
+/// Opens the directory `path` names from `parent`. On macOS `path` may have
+/// several components and none of them may be a link; elsewhere it is one
+/// name, and a caller on Windows still asks `rejectReparse` about the result.
+fn openWithoutLinks(io: std.Io, parent: std.Io.Dir, path: []const u8) !std.Io.Dir {
+    if (builtin.os.tag != .macos)
+        return parent.openDir(io, path, .{ .access_sub_paths = true, .follow_symlinks = false });
+    // What std's own open does first: a cancelled task stops here, and a NUL
+    // is no part of a path.
+    try io.checkCancel();
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.BadPathName;
+    const handle = std.posix.openat(parent.handle, path, @bitCast(darwin.pass_through), 0) catch |err| return switch (err) {
+        // A link is not a directory, which is what macOS answers for one when
+        // only the last name is looked at: one reason, however it is opened.
+        error.SymLinkLoop => error.NotDir,
+        else => |other| other,
+    };
+    return .{ .handle = handle };
+}
+
+/// The open(2) flags of <sys/fcntl.h> that Zig 0.16 does not name. macOS 13,
+/// the oldest one supported, has both.
+const darwin = struct {
+    /// With `O_DIRECTORY` this is `O_SEARCH`: the right to pass through the
+    /// directory, not to list it, which is all that opening an entry takes.
+    const O_EXEC: u32 = 0x4000_0000;
+    /// Refuses a link in any component, where `O_NOFOLLOW` looks at the last
+    /// one only. The system refuses the two together with `EINVAL`, so
+    /// `O_NOFOLLOW` must not be added back. Zig calls this bit `ALERT`.
+    const O_NOFOLLOW_ANY: u32 = 0x2000_0000;
+
+    const pass_through: u32 = O_EXEC | O_NOFOLLOW_ANY |
+        @as(u32, @bitCast(std.posix.O{ .DIRECTORY = true, .CLOEXEC = true }));
+};
 
 fn rejectReparse(handle: std.Io.File.Handle) !void {
     if (builtin.os.tag != .windows) return;
@@ -1429,4 +1479,129 @@ test "Save As refuses source overwrite and main thread effects and releases allo
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.init, .{ source.request, selected });
+}
+
+/// Folders as they are for a user who chose only `chosen/workspace` and
+/// `chosen/saved`: `chosen` can be passed through and not listed. macOS
+/// answers its own privacy question at the same call, with a prompt no test
+/// can show, so what must not be opened is made unreadable instead.
+const TestChosen = struct {
+    tmp: std.testing.TmpDir,
+    root: [:0]u8,
+    workspace: []u8,
+
+    fn init() !TestChosen {
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "chosen/workspace/sub");
+        try tmp.dir.createDirPath(io, "chosen/saved");
+        try tmp.dir.writeFile(io, .{ .sub_path = "chosen/workspace/sub/report.txt", .data = "abc" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "chosen/saved/existing.txt", .data = "keep me" });
+        const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+        errdefer std.testing.allocator.free(root);
+        const workspace = try std.fs.path.join(std.testing.allocator, &.{ root, "chosen/workspace" });
+        errdefer std.testing.allocator.free(workspace);
+        return .{ .tmp = tmp, .root = root, .workspace = workspace };
+    }
+
+    fn permit(self: *TestChosen, path: []const u8, mode: std.posix.mode_t) !void {
+        try self.tmp.dir.setFilePermissions(std.testing.io, path, .fromMode(mode), .{});
+    }
+
+    fn deinit(self: *TestChosen) void {
+        for ([_][]const u8{ "chosen", "chosen/saved", "chosen/workspace" }) |path| self.permit(path, 0o700) catch {};
+        std.testing.allocator.free(self.workspace);
+        std.testing.allocator.free(self.root);
+        self.tmp.cleanup();
+    }
+
+    fn request(self: *const TestChosen) Request {
+        return .{ .workspace_root = self.workspace, .relative_path = "sub/report.txt", .main_thread_id = std.Thread.getCurrentId() };
+    }
+
+    fn saveAs(self: *TestChosen, name: []const u8) !void {
+        const destination = try std.fs.path.join(std.testing.allocator, &.{ self.root, "chosen/saved", name });
+        defer std.testing.allocator.free(destination);
+        var save = try Save.init(std.testing.allocator, std.testing.io, self.request(), destination);
+        defer save.deinit();
+        var step: TestSave = .{ .save = &save, .operation = .stage };
+        try step.execute();
+        step.operation = .publish;
+        try step.execute();
+    }
+};
+
+test "a Workspace is read and a copy saved without opening the folders above" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    var chosen: TestChosen = try .init();
+    defer chosen.deinit();
+    try chosen.permit("chosen", 0o111);
+    // The condition the rest stands on: the folder above cannot be opened.
+    try std.testing.expectError(error.AccessDenied, chosen.tmp.dir.openDir(io, "chosen", .{}));
+
+    var delivered: TestWork = .{ .request = chosen.request() };
+    try std.testing.expectEqual(@as(u64, 3), (try delivered.execute()).size_bytes);
+    var located: TestLocate = .{ .request = chosen.request() };
+    try std.testing.expectEqual(@as(u64, 3), (try located.execute()).file.size);
+    const image = try openImageSource(io, chosen.workspace, "sub/report.txt");
+    image.close(io);
+
+    try chosen.saveAs("new.txt");
+    try expectSaveContents(chosen.tmp.dir, "chosen/saved/new.txt", "abc");
+    try chosen.saveAs("existing.txt");
+    try expectSaveContents(chosen.tmp.dir, "chosen/saved/existing.txt", "abc");
+}
+
+test "Save As passes through its folder and writes there without listing it" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var chosen: TestChosen = try .init();
+    defer chosen.deinit();
+    try chosen.permit("chosen/saved", 0o311);
+    try std.testing.expectError(error.AccessDenied, chosen.tmp.dir.openDir(std.testing.io, "chosen/saved", .{}));
+    try chosen.saveAs("new.txt");
+    try chosen.saveAs("existing.txt");
+    try chosen.permit("chosen/saved", 0o700);
+    try expectSaveContents(chosen.tmp.dir, "chosen/saved/new.txt", "abc");
+    try expectSaveContents(chosen.tmp.dir, "chosen/saved/existing.txt", "abc");
+    // Nothing staged is left beside them.
+    var saved = try chosen.tmp.dir.openDir(std.testing.io, "chosen/saved", .{});
+    defer saved.close(std.testing.io);
+    try expectSaveFiles(saved, 2);
+}
+
+test "a link anywhere in the path of a folder reads as no directory, and a step as no path" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    var chosen: TestChosen = try .init();
+    defer chosen.deinit();
+    try chosen.tmp.dir.symLink(io, "chosen", "linked", .{ .is_directory = true });
+    try chosen.tmp.dir.symLink(io, "workspace", "chosen/linked", .{ .is_directory = true });
+    try chosen.tmp.dir.symLink(io, "sub", "chosen/workspace/linked", .{ .is_directory = true });
+    for ([_]struct { []const u8, anyerror }{
+        .{ "linked/workspace", error.NotDir },
+        .{ "chosen/linked", error.NotDir },
+        .{ "chosen/linked/", error.NotDir },
+        .{ "chosen/linked/sub", error.NotDir },
+        .{ "chosen/../chosen/workspace", error.InvalidWorkspaceRoot },
+        .{ "chosen/./workspace", error.InvalidWorkspaceRoot },
+        .{ "chosen/workspace/..", error.InvalidWorkspaceRoot },
+        .{ "chosen/workspace/sub/report.txt", error.NotDir },
+        .{ "chosen/workspace/sub/report.txt/below", error.NotDir },
+        .{ "chosen/missing", error.FileNotFound },
+    }) |case| {
+        const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/{s}", .{ chosen.root, case[0] });
+        defer std.testing.allocator.free(path);
+        errdefer std.debug.print("path: {s}\n", .{case[0]});
+        if (openRoot(io, path)) |dir| {
+            dir.close(io);
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(case[1], @as(anyerror, err));
+    }
+    try std.testing.expectError(error.InvalidWorkspaceRoot, openRoot(io, "chosen/workspace"));
+    // Below the root the same link is refused the same way.
+    var below: TestWork = .{ .request = chosen.request() };
+    below.request.relative_path = "linked/report.txt";
+    try std.testing.expectError(error.NotDir, below.execute());
 }
