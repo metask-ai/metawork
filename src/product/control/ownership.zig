@@ -70,6 +70,7 @@ const control_fields = [_]Field{
     .{ .name = "log_sink", .type_name = "?contract.Sink", .category = .component },
     .{ .name = "task_persistence", .type_name = "persistence.Capability", .category = .component },
     .{ .name = "drafts_port", .type_name = "?runtime.DraftsPort", .category = .component },
+    .{ .name = "cleanup_port", .type_name = "?runtime.CleanupPort", .category = .component },
     .{ .name = "execution_status", .type_name = "?runtime.ExecutionStatusPort", .category = .component },
     .{ .name = "history_writer", .type_name = "history_writer.Writer", .category = .component },
     // The Task driver's tripwire and its end-of-pass Schedule publication.

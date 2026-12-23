@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const agent = @import("metawork_agent_contract");
+const checkpoint_record = @import("product_task_checkpoint_record");
 const task_state = @import("product_task_state");
 const task_policy = @import("product_task_policy");
 const task_deletion = @import("product_task_deletion");
@@ -130,11 +131,15 @@ pub fn settle(self: *Runtime, ticket: protocol.Ticket, outcome: protocol.Outcome
         },
         .committed => {
             const owns_storage = self.ownsTaskStorage(ticket.task_id);
+            const session_id = if (held.task.durable.checkpoint) |record|
+                checkpoint_record.parseSessionId(record.session.logical_session_id)
+            else
+                null;
             deinitTask(self, held.task, leaves.operation.release);
             self.allocator.destroy(held.task);
             self.noteSearchChange();
             var count: usize = 0;
-            self.settled_effects[count] = .task_removed;
+            self.settled_effects[count] = .{ .task_removed = .{ .session_id = session_id } };
             count += 1;
             if (owns_storage) {
                 self.settled_effects[count] = .delete_task_storage;

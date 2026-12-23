@@ -482,14 +482,14 @@ const RecoveryFixture = struct {
     paths: app_paths.Paths = undefined,
     root: [:0]u8,
 
-    fn init(fixture: *RecoveryFixture, temporary: *std.testing.TmpDir) !void {
+    pub fn init(fixture: *RecoveryFixture, temporary: *std.testing.TmpDir) !void {
         const a = std.testing.allocator;
         fixture.* = .{ .root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a) };
         errdefer a.free(fixture.root);
         try initTestPaths(&fixture.paths, fixture.root);
     }
 
-    fn deinit(fixture: *RecoveryFixture) void {
+    pub fn deinit(fixture: *RecoveryFixture) void {
         fixture.paths.deinit();
         std.testing.allocator.free(fixture.root);
     }
@@ -511,7 +511,7 @@ const RecoveryFixture = struct {
     }
 
     /// A file that is no database.
-    fn writeDamagedHistory(fixture: *RecoveryFixture) !void {
+    pub fn writeDamagedHistory(fixture: *RecoveryFixture) !void {
         try fixture.writeHistoryBytes("not a database " ** 512);
     }
 
@@ -561,7 +561,7 @@ const RecoveryFixture = struct {
     }
 
     /// Written while nothing holds the stores, as an earlier launch would.
-    fn writeBlobs(fixture: *RecoveryFixture, task_id: u64) !Blobs {
+    pub fn writeBlobs(fixture: *RecoveryFixture, task_id: u64) !Blobs {
         const a = std.testing.allocator;
         const io = std.testing.io;
         var checkpoints = try product_task.checkpoint_store.FileStore.init(io, fixture.paths.checkpointsDir());
@@ -595,6 +595,10 @@ const RecoveryFixture = struct {
         stores.init(std.testing.io, std.testing.allocator, &fixture.paths, null, testPorts());
         errdefer stores.deinit();
         try product_control.TestSupport.initHistoryFixture(std.testing.allocator, control, .{}, .{
+            .directories = .{
+                .automatic_workspace_system_root = fixture.paths.automaticWorkspaceSystemRoot(),
+                .automatic_workspace_configuration_store = if (stores.automatic_workspace_configuration) |*store| store else null,
+            },
             .task_persistence = .{
                 .enabled = stores.task != null,
                 .context = stores,
@@ -672,19 +676,19 @@ const Launch = struct {
     stores: Stores,
     control: *product_control.Runtime,
 
-    fn start(self: *Launch, fixture: *RecoveryFixture) !void {
+    pub fn start(self: *Launch, fixture: *RecoveryFixture) !void {
         self.control = try std.testing.allocator.create(product_control.Runtime);
         errdefer std.testing.allocator.destroy(self.control);
         try fixture.launch(&self.stores, self.control);
     }
 
-    fn stop(self: *Launch) void {
+    pub fn stop(self: *Launch) void {
         self.control.deinit();
         self.stores.deinit();
         std.testing.allocator.destroy(self.control);
     }
 
-    fn recover(self: *Launch) product_control.PersistenceRecoveryOutcome {
+    pub fn recover(self: *Launch) product_control.PersistenceRecoveryOutcome {
         return self.control.recoverTaskHistory(self.control.currentRevision());
     }
 
@@ -693,6 +697,12 @@ const Launch = struct {
         try std.testing.expectEqual(recoverable, self.control.taskHistoryRecoveryAvailable());
     }
 };
+
+/// A data directory with a history, for the tests of what reads it at start.
+pub const testing = if (builtin.is_test) struct {
+    pub const Fixture = RecoveryFixture;
+    pub const Start = Launch;
+} else struct {};
 
 /// What keeps a healthy history file from being read, and goes away again.
 const Obstacle = union(enum) {

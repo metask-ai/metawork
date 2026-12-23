@@ -10,6 +10,8 @@ const automatic_root = @import("product_workspace_automatic_root");
 const root_configuration = @import("product_workspace_configuration");
 
 pub const AutomaticRoot = automatic_root.Root;
+pub const AutomaticKey = automatic_root.Key;
+pub const parseAutomaticKey = automatic_root.parseKey;
 pub const AutomaticRootInputs = struct {
     system_path: ?[]const u8 = null,
     store: ?root_configuration.Persistence = null,
@@ -556,6 +558,23 @@ pub const Runtime = struct {
     pub fn automaticRootPath(self: *const Runtime) ?[]const u8 {
         const allocator = if (self.automatic_allocator) |*value| value else return null;
         return allocator.canonicalRoot();
+    }
+
+    /// The names in the default automatic location that are in use: every
+    /// Workspace's own directory, and the automatic root itself, which a
+    /// person may have chosen there. By name alone, because the data
+    /// directory can have moved since a path was written down. Null while
+    /// the chosen root is not known: any directory could be it.
+    pub fn automaticKeysInUse(self: *const Runtime, allocator: std.mem.Allocator) std.mem.Allocator.Error!?[]automatic_root.Key {
+        const settings = &self.automatic_root_configuration;
+        const chosen = settings.committedRoot(self.automatic_root_system_path) orelse return null;
+        var keys: std.ArrayList(automatic_root.Key) = .empty;
+        errdefer keys.deinit(allocator);
+        if (automatic_root.parseKey(std.fs.path.basename(chosen))) |key| try keys.append(allocator, key);
+        for (self.records) |entry| if (entry) |record| {
+            if (automatic_root.parseKey(std.fs.path.basename(record.canonical_root))) |key| try keys.append(allocator, key);
+        };
+        return try keys.toOwnedSlice(allocator);
     }
 
     pub fn automaticRootContains(self: *const Runtime, path: []const u8) bool {

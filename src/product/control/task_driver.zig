@@ -389,7 +389,7 @@ fn stepDeletion(self: *Runtime, task_id: u64, pass: *DeletionPass) void {
             finishExecution(self, &slot, outcome);
             const settled = self.task_runtime.settle(need.ticket, outcome, deletionLeaves(self, &slot));
             for (settled.effects) |effect| switch (effect) {
-                .task_removed => self.releaseRemovedTask(task_id),
+                .task_removed => |removed| self.releaseRemovedTask(task_id, removed),
                 .delete_task_storage => self.deleteRemovedTaskStorage(task_id),
                 else => unreachable,
             };

@@ -88,6 +88,7 @@ const fs_clients = @import("app/fs_clients.zig");
 const legacy_credentials = @import("app/identity_migration/legacy_import.zig");
 const legacy_credentials_enabled = builtin.os.tag == .macos and app_identity.artifact_kind == .release;
 const drafts_coordinator = @import("app/drafts_coordinator.zig");
+const storage_cleanup = @import("app/storage_cleanup.zig");
 const fs_contract = @import("metawork_fs_contract");
 const fs_engine = @import("metawork_fs_engine");
 const product_feedback = @import("metawork_product_feedback");
@@ -336,6 +337,9 @@ const App = struct {
     memory_files: ?fs_contract.Files = null,
     memory_directory: ?[]const u8 = null,
     drafts: ?drafts_coordinator.Coordinator = null,
+    /// Where the cleaner works once Product Control has read the history.
+    cleanup_places: ?storage_cleanup.Places = null,
+    cleaner: ?storage_cleanup.Cleaner = null,
     /// The previous launch's crash summary, handed to feedback at start.
     crash_summary: []const u8 = "",
     /// Whether the previous launch ended in a recorded fault.
@@ -634,6 +638,7 @@ const App = struct {
         });
         if (comptime legacy_credentials_enabled)
             self.dispatcher.?.setLegacyCredentialsHost(.{ .context = self, .run_fn = runLegacyCredentials });
+        self.startCleaner(control_storage);
         self.startDrafts(control_storage);
         self.startMemory(control_storage);
 
@@ -695,6 +700,22 @@ const App = struct {
             self.startInbox(control_storage, native_runtime.app_active);
         }
         (self.dispatcher orelse @panic("Bridge Dispatcher is not composed")).startIngress();
+    }
+
+    /// Deletes what nothing uses any more. It lists first and no Session
+    /// has opened yet, so what a new one makes is never on the list.
+    fn startCleaner(self: *App, control: *product_control.Runtime) void {
+        self.cleaner = .{
+            .allocator = std.heap.c_allocator,
+            .io = self.io,
+            .log_sink = self.control_configuration.log_sink,
+            .places = self.cleanup_places orelse return,
+        };
+        const cleaner = &self.cleaner.?;
+        const keeps = control.cleanupKeeps(std.heap.c_allocator) catch null;
+        defer if (keeps) |value| value.deinit(std.heap.c_allocator);
+        cleaner.start(keeps);
+        control.setCleanupPort(cleaner.port());
     }
 
     /// Opens the drafts of the history Product Control read, before Bridge
@@ -996,6 +1017,9 @@ const App = struct {
         // before the Bridge proves quiescence.
         if (self.control) |control| control.setDraftsPort(null);
         if (self.drafts) |*coordinator| coordinator.shutdown(drafts_coordinator.shutdown_ms);
+        if (self.control) |control| control.setCleanupPort(null);
+        if (self.cleaner) |*cleaner| cleaner.shutdown();
+        self.cleaner = null;
         if (self.dispatcher) |dispatcher| dispatcher.stopIngress();
         if (self.control) |control| {
             control.shutdownAttachmentStagingExecutor();
@@ -1948,6 +1972,10 @@ pub fn run(init: std.process.Init) !void {
     app.platform.web_sites = &web_sites_state;
     app.drafts_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.drafts));
     app.drafts_directory = paths_state.directory(.drafts);
+    app.cleanup_places = .{
+        .agentcore = paths_state.directory(.agentcore),
+        .workspaces = paths_state.automaticWorkspaceSystemRoot(),
+    };
     app.memory_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.memory));
     app.memory_directory = paths_state.directory(.memory);
     // The one file of a module still kept in the data directory itself.
@@ -2534,6 +2562,7 @@ test {
     std.testing.refAllDecls(legacy_preferences_import);
     std.testing.refAllDecls(fs_clients);
     std.testing.refAllDecls(drafts_coordinator);
+    std.testing.refAllDecls(storage_cleanup);
     std.testing.refAllDecls(office_skill_root);
     std.testing.refAllDecls(account_coordinator);
     std.testing.refAllDecls(metask_http_transport);
