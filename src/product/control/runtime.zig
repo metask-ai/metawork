@@ -2809,11 +2809,10 @@ pub const Runtime = struct {
         self.bumpRevision();
     }
 
-    /// A user's Models command may have replaced or removed a source identity
-    /// (`source_id`), or reset the store (null). Definitions on it that can
-    /// never run again stop now, before the change is published, on the same
-    /// Account sample.
-    fn finishModelsCommandNoFail(self: *Runtime, source_id: ?[]const u8) void {
+    /// A user's Models command may have replaced or removed the source
+    /// identity `source_id`. Definitions on it that can never run again stop
+    /// now, before the change is published, on the same Account sample.
+    fn finishModelsCommandNoFail(self: *Runtime, source_id: []const u8) void {
         const authority = self.scheduleAuthority();
         _ = self.schedule.stopGoneSourceNoFail(source_id, authority.binding(), self.scheduleRedaction());
         self.publishAdmission(&authority);
@@ -2870,28 +2869,6 @@ pub const Runtime = struct {
     pub fn stopCustomProviders(self: *Runtime) void {
         self.custom_providers.stop();
         self.syncProviderCredentialsNoFail();
-    }
-
-    /// Hard-resets the Models canonical store after an explicit user
-    /// confirmation. The snapshot revision is the Product CAS boundary;
-    /// Models itself owns the canonical file and credential scrub.
-    pub fn resetModelsStore(
-        self: *Runtime,
-        expected_revision: u64,
-    ) models_contract.CommandResult {
-        if (self.shutting_down)
-            return .rejected(.operation_in_progress);
-        if (expected_revision != self.revision)
-            return .rejected(.generation_mismatch);
-
-        if (self.modelsView().persistence_health != .recovery_required)
-            return .rejected(.persistence_unavailable);
-        const result = self.custom_providers.resetStore();
-        if (!result.accepted) return result;
-
-        self.adoptMetaskSourceNoFail();
-        self.finishModelsCommandNoFail(null);
-        return result;
     }
 
     pub fn submitCustomProviderCommand(
@@ -15334,7 +15311,7 @@ test "Scheduled Task keeps its Metask model across renewals, logins and restarts
 }
 
 test "Scheduled Task follows its account's generation out of an older version's store" {
-    for ([_]enum { adopted, schedule_write_fails, interrupted, reset }{ .adopted, .schedule_write_fails, .interrupted, .reset }) |case| {
+    for ([_]enum { adopted, schedule_write_fails, interrupted }{ .adopted, .schedule_write_fails, .interrupted }) |case| {
         var fixture: MetaskScheduleFixture = undefined;
         try fixture.init();
         defer fixture.deinit();
@@ -15349,11 +15326,7 @@ test "Scheduled Task follows its account's generation out of an older version's 
         if (moves) fixture.control.schedule.store.find(id).?.binding.source_generation = 1234;
         if (case == .schedule_write_fails) fixture.persistence.result = .failed;
         const commits = fixture.persistence.commits;
-        if (case == .reset) {
-            fixture.control.custom_providers.registry.metask_source_generation = derived;
-            fixture.control.custom_providers.store_healthy = false;
-            try std.testing.expect(fixture.control.resetModelsStore(fixture.control.currentRevision()).accepted);
-        } else try fixture.restartModels();
+        try fixture.restartModels();
         try fixture.loadCatalog("token-b");
         try fixture.expectRunnable(id, if (case == .schedule_write_fails) 1234 else derived);
         try std.testing.expectEqual(commits + @intFromBool(moves), fixture.persistence.commits);
@@ -15437,17 +15410,17 @@ test "a damaged models.json stops the plans on the Custom Providers it held" {
     var fixture: MetaskScheduleFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    try fixture.loadCatalog("token-a");
-    const metask = try fixture.schedule();
     const selection = try createReadyTestCustomProvider(&fixture.control);
     try std.testing.expect(fixture.control.custom_providers.rememberPreference(.{ .source_id = selection.source_id, .model_id = "gpt-5" }).accepted);
     const custom = try fixture.schedule();
     try fixture.models_tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data = "damaged" });
-    fixture.control.custom_providers.store_healthy = false;
-    fixture.control.custom_providers.store.?.recovery = config_file.testing.recovery(null);
-    try std.testing.expect(fixture.control.resetModelsStore(fixture.control.currentRevision()).accepted);
+    fixture.control.custom_providers.config_recovery = config_file.testing.recovery(null);
+    try fixture.restartModels();
+    // The page says so at once; the plan itself stops at its due point.
+    try fixture.expectProjected(custom, "source_changed");
+    fixture.clock.now = 2_000;
+    fixture.control.onScheduledTaskTimer();
     try std.testing.expectEqual(product_schedule.Health.needs_attention, fixture.stored(custom).health);
-    try std.testing.expectEqual(product_schedule.Health.ready, fixture.stored(metask).health);
     // Nobody removed the provider, so its key stays.
     try std.testing.expect(fixture.vault.present);
 }
@@ -16864,60 +16837,6 @@ test "Account identity and Models execution publish through separate projections
     try std.testing.expect(control.newTaskAdmissionView().available);
 }
 
-test "Product Control non-destructively recovers Models admission without touching task state" {
-    var control = try testRuntime();
-    defer control.deinit();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var directory_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const directory_len = try tmp.dir.realPath(std.testing.io, &directory_storage);
-    var vault: TestCustomProviderVault = .{};
-    // `testRuntime` installs a transient Models catalog to seed the live
-    // Task binding. Stop that owner before starting the persistence-backed
-    // Models instance; the Task keeps its own execution copy.
-    control.stopCustomProviders();
-    try control.startCustomProviders(directory_storage[0..directory_len], vault.port());
-    defer control.stopCustomProviders();
-    const selection = try createReadyTestCustomProvider(&control);
-    try std.testing.expect(control.custom_providers.rememberPreference(.{ .source_id = selection.source_id, .model_id = "gpt-5" }).accepted);
-    try std.testing.expect(control.canCreateTask());
-    const task_route = control.testTaskSlots()[0].?.runtime.routeId();
-    const task_execution = control.testTaskSlots()[0].?.runtime.executionConst().?;
-    const task_model = control.testTaskSlots()[0].?.durable.execution_model;
-    const task_run_id = control.testTaskSlots()[0].?.durable.runs[0].?.id;
-    const revision = control.currentRevision();
-    try std.testing.expectEqual(
-        models_contract.ManagementError.generation_mismatch,
-        control.resetModelsStore(revision - 1).error_code.?,
-    );
-    try std.testing.expectEqual(
-        models_contract.ManagementError.persistence_unavailable,
-        control.resetModelsStore(revision).error_code.?,
-    );
-    try std.testing.expect(vault.present);
-    try std.testing.expect(control.canCreateTask());
-
-    control.custom_providers.store_healthy = false;
-    try std.testing.expectEqual(
-        models_contract.PersistenceHealth.recovery_required,
-        control.modelsView().persistence_health,
-    );
-    var snapshot_storage: [96 * 1024]u8 = undefined;
-    const recovery_snapshot = try control.writeAggregateFixture(&snapshot_storage);
-    try std.testing.expect(
-        std.mem.indexOf(u8, recovery_snapshot, "\"persistenceHealth\":\"recovery_required\"") != null,
-    );
-    try std.testing.expect(control.resetModelsStore(revision).accepted);
-    try std.testing.expectEqual(@as(usize, 1), control.modelsView().custom_providers.len);
-    try std.testing.expect(control.modelsView().default_selection != null);
-    try std.testing.expect(control.newTaskAdmissionView().available);
-    try std.testing.expect(vault.present);
-    try std.testing.expectEqual(task_route, control.testTaskSlots()[0].?.runtime.routeId());
-    try std.testing.expectEqual(task_execution, control.testTaskSlots()[0].?.runtime.executionConst().?);
-    try std.testing.expectEqualStrings(task_model, control.testTaskSlots()[0].?.durable.execution_model);
-    try std.testing.expectEqual(task_run_id, control.testTaskSlots()[0].?.durable.runs[0].?.id);
-}
-
 test "identity replacement does not disturb live Task runtime references" {
     var control = try testRuntime();
     defer control.deinit();
@@ -17068,12 +16987,12 @@ test "Product Control publishes Task model selection availability from cross-own
     try std.testing.expect(std.mem.indexOf(u8, refreshed, "\"modelSelectionAvailability\":\"available\"") != null);
     _ = control.failMetaskCatalogRequest(load, .{ .code = .catalog_unavailable, .retryable = false }, 0);
     try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
-    control.custom_providers.store_healthy = false;
+    control.custom_providers.store_health = .outcome_unknown;
     try std.testing.expectEqual(
         product_task.ModelSelectionAvailability.catalog_unavailable,
         control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())),
     );
-    control.custom_providers.store_healthy = true;
+    control.custom_providers.store_health = .ready;
 
     const ready_models = [_]models_contract.ModelView{.{ .id = "fixture-model", .display_name = "Fixture model" }};
     try TestSupport.replaceMetaskCatalog(&control, &ready_models, "fixture-model");
@@ -17108,9 +17027,9 @@ test "Product Control publishes Task model selection availability from cross-own
         .expected_catalog_generation = provider.catalog_generation,
     });
     // Metask stays selectable when the chosen Custom Provider is unavailable.
-    control.custom_providers.store_healthy = false;
+    control.custom_providers.store_health = .outcome_unknown;
     try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
-    control.custom_providers.store_healthy = true;
+    control.custom_providers.store_health = .ready;
     try std.testing.expect(control.submitCustomProviderCommand(.{ .update = .{
         .selection = .{ .source_id = custom.source_id, .expected_provider_revision = provider.provider_revision },
         .spec = .{
@@ -17127,9 +17046,9 @@ test "Product Control publishes Task model selection availability from cross-own
         .expected_provider_revision = configuring.provider_revision,
     } }).accepted);
     try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
-    control.custom_providers.store_healthy = false;
+    control.custom_providers.store_health = .outcome_unknown;
     try std.testing.expectEqual(product_task.ModelSelectionAvailability.available, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
-    control.custom_providers.store_healthy = true;
+    control.custom_providers.store_health = .ready;
     task.durable.archived = true;
     try std.testing.expectEqual(product_task.ModelSelectionAvailability.task_unavailable, control.taskModelSelectionAvailability(query, control.metaskGate(control.metaskUse())));
     task.durable.archived = false;

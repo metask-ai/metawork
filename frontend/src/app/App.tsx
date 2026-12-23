@@ -1426,6 +1426,7 @@ function AppContent() {
               focusTarget={settingsFocus}
               onSectionChange={setSettingsSection}
               onBack={navigation.closeSettings}
+              settingsReadFailed={hostSettings.settings?.available === false}
               legacyImport={
                 <LegacyImportSettingsRow
                   control={legacyImport}

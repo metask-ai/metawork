@@ -95,8 +95,8 @@
 
 ### Metask 来源代次改写
 
-- **做什么**：旧版本在 `models.json` 里记了随机抽取的 Metask 来源代次，现在代次由账号 principal 派生。启动或重置 Models 时，先把定时任务绑定中的旧代次换成派生值，再改写 `models.json`。行为见 [Product 架构](product-architecture.md#21-models-aggregate-与-account-handoff)的 Models 一节和 [Scheduled Task](product-architecture.md#23-scheduled-task) 一节。
-- **代码**：入口是 `src/product/control/runtime.zig` 的 `adoptMetaskSourceNoFail`，由 `startCustomProviders` 和 `resetModelsStore` 调用；`src/product/models/runtime.zig` 的 `pendingMetaskAdoption`、`adoptMetaskGeneration` 及 `persistMetaskSource` 对旧代次的判断；`src/product/schedule/runtime.zig` 的 `rebindSourceNoFail`。测试在这三个文件里。没有 guard。
+- **做什么**：旧版本在 `models.json` 里记了随机抽取的 Metask 来源代次，现在代次由账号 principal 派生。Models 启动时，先把定时任务绑定中的旧代次换成派生值，再改写 `models.json`。行为见 [Product 架构](product-architecture.md#21-models-aggregate-与-account-handoff)的 Models 一节和 [Scheduled Task](product-architecture.md#23-scheduled-task) 一节。
+- **代码**：入口是 `src/product/control/runtime.zig` 的 `adoptMetaskSourceNoFail`，由 `startCustomProviders` 调用；`src/product/models/runtime.zig` 的 `pendingMetaskAdoption`、`adoptMetaskGeneration` 及 `persistMetaskSource` 对旧代次的判断；`src/product/schedule/runtime.zig` 的 `rebindSourceNoFail`。测试在这三个文件里。没有 guard。
 - **owner**：Product Control，涉及 Models 和 Schedule aggregate。
 - **为什么需要**：0.2.10–0.2.14 写入随机代次，0.3.0 起改为派生。
 - **删除条件**：在 0.4.0 删除，0.3.x 的最后一个版本作为中间版本。

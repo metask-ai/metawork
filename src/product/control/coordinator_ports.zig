@@ -43,7 +43,6 @@ pub fn modelsManagement(self: *Runtime) control_ports.ModelsManagement {
         .start_custom_providers_fn = controlStartCustomProviders,
         .start_custom_providers_unavailable_fn = controlStartCustomProvidersUnavailable,
         .stop_custom_providers_fn = controlStopCustomProviders,
-        .reset_model_store_fn = controlResetModelStore,
         .create_custom_provider_fn = controlCreateCustomProvider,
         .create_builtin_provider_fn = controlCreateBuiltinProvider,
         .update_builtin_provider_base_url_fn = controlUpdateBuiltinProviderBaseUrl,
@@ -148,9 +147,6 @@ fn controlStartCustomProvidersUnavailable(context: *anyopaque) void {
 }
 fn controlStopCustomProviders(context: *anyopaque) void {
     controlOwner(context).stopCustomProviders();
-}
-fn controlResetModelStore(context: *anyopaque, expected_revision: u64) models_contract.CommandResult {
-    return controlOwner(context).resetModelsStore(expected_revision);
 }
 fn controlPrepareMediaCandidate(context: *anyopaque, kind: models_contract.MediaKind) models_contract.MediaPreparation {
     return controlOwner(context).custom_providers.prepareMediaCandidate(kind);

@@ -957,13 +957,13 @@ pub const Runtime = struct {
         return self.reconcileWorkspaceNoFail(binding, redaction);
     }
 
-    /// A user's Models command replaced or removed a source identity, or
-    /// reset the store (`source_id` null). The enabled definitions on it that
-    /// can never run again stop now, while the user is looking, instead of
-    /// losing their next due point; nothing else is judged.
+    /// A user's Models command replaced or removed a source identity. The
+    /// enabled definitions on it that can never run again stop now, while the
+    /// user is looking, instead of losing their next due point; nothing else
+    /// is judged.
     pub fn stopGoneSourceNoFail(
         self: *Runtime,
-        source_id: ?[]const u8,
+        source_id: []const u8,
         binding: ExecutionBinding,
         redaction: Redaction,
     ) bool {
@@ -974,7 +974,7 @@ pub const Runtime = struct {
         var changed = false;
         for (candidate.items) |*entry| {
             const item = &(entry.* orelse continue);
-            if (source_id) |id| if (!std.mem.eql(u8, item.binding.source_id, id)) continue;
+            if (!std.mem.eql(u8, item.binding.source_id, source_id)) continue;
             changed = stopGoneBinding(&candidate, item, binding) or changed;
         }
         if (!changed) return false;

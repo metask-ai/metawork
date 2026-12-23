@@ -310,6 +310,23 @@ test("Skills center distinguishes unavailable, empty, and filtered states", () =
     }),
     /Skill management is unavailable/,
   );
+  // Files that could not be read, or a damaged one that could not be set
+  // aside: only the next start reads them again.
+  for (const health of ["read_failed", "corrupt"]) {
+    assert.match(
+      render({
+        management: { ...readyManagement, availability: health, assets: [] },
+      }),
+      /Your saved skill installation records cannot be read right now/,
+    );
+    assert.match(
+      render({
+        management: { ...readyManagement, enablementAvailability: health },
+        catalog: { revision: "1", availability: "unavailable", issues: [] },
+      }),
+      /Your saved skill switches cannot be read right now/,
+    );
+  }
   assert.match(
     render({
       management: {

@@ -99,7 +99,10 @@ test("one notice names every configuration that started again, and one answer en
   const host = fakeHost(recoveredConfigs);
   const notice = await mount(host.client);
   assert.equal(notice.lines(), recoveredConfigs.length);
-  assert.match(notice.text(), /earlier scheduled tasks will no longer run/u);
+  assert.match(
+    notice.text(),
+    /Scheduled tasks: cleared\. They will not run again/u,
+  );
   assert.ok(notice.text().includes("D:\\Data\\workspaces"));
   await notice.click();
   assert.equal(notice.text(), "");

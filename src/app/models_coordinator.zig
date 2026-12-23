@@ -578,19 +578,6 @@ pub const Coordinator = struct {
         return result;
     }
 
-    /// Resets Product-owned Models state through the snapshot CAS boundary.
-    /// The Metask catalog never stood on models.json, so a request underway
-    /// goes on; acceptance only confirms the durable reset.
-    pub fn resetModelsStore(
-        self: *Coordinator,
-        expected_revision: u64,
-    ) models_contract.CommandResult {
-        self.assertMainThread();
-        const result = self.management.resetModelStore(expected_revision);
-        if (result.accepted) self.reconcile();
-        return result;
-    }
-
     /// One catalog request, when Models finds it due or the person asks.
     /// The person asking while one is underway makes it theirs.
     fn requestCatalog(self: *Coordinator, kind: models_contract.CatalogRequestKind) models_contract.CommandResult {

@@ -17,7 +17,6 @@ pub const RendererBridgeConnect = struct {
     contractRevision: u32,
 };
 pub const EventDisconnect = struct { generation: []const u8 };
-pub const ModelsResetStore = struct { expectedRevision: []const u8 };
 pub const ModelsSetReasoningEffort = struct {
     modelRef: struct {
         sourceId: []const u8,

@@ -62,7 +62,6 @@ pub const ModelsManagement = struct {
     start_custom_providers_fn: *const fn (*anyopaque, []const u8, models_ports.CredentialVault) anyerror!void,
     start_custom_providers_unavailable_fn: *const fn (*anyopaque) void,
     stop_custom_providers_fn: *const fn (*anyopaque) void,
-    reset_model_store_fn: *const fn (*anyopaque, u64) models_contract.CommandResult,
     create_custom_provider_fn: *const fn (*anyopaque, []const u8, models_contract.CustomProviderSpec) models_contract.CommandResult,
     create_builtin_provider_fn: *const fn (*anyopaque, []const u8, models_contract.BuiltinProviderId, []const u8, ?models_contract.CustomModelInput) models_contract.CommandResult,
     update_builtin_provider_base_url_fn: *const fn (*anyopaque, models_contract.CustomProviderSelectionCommand, []const u8) models_contract.CommandResult,
@@ -89,9 +88,6 @@ pub const ModelsManagement = struct {
     }
     pub fn stopCustomProviders(self: ModelsManagement) void {
         self.stop_custom_providers_fn(self.context);
-    }
-    pub fn resetModelStore(self: ModelsManagement, expected_revision: u64) models_contract.CommandResult {
-        return self.reset_model_store_fn(self.context, expected_revision);
     }
     pub fn createCustomProviderWithCredential(self: ModelsManagement, secret: []const u8, spec: models_contract.CustomProviderSpec) models_contract.CommandResult {
         return self.create_custom_provider_fn(self.context, secret, spec);

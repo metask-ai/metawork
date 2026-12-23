@@ -1729,18 +1729,19 @@ test("Account publishes no concurrency allowance, wallet or usage totals", () =>
   }
 });
 
-test("Models recovery-required health crosses the strict snapshot decoder", () => {
-  const recoveryRequired = clone(fixture);
-  recoveryRequired.models.availability = "unavailable";
-  recoveryRequired.models.persistenceHealth = "recovery_required";
-  recoveryRequired.models.errorCode = "persistence_unavailable";
-  recoveryRequired.newTaskAdmission = {
-    available: true,
-    reason: "none",
-    metask: "none",
-  };
-
-  assert.deepEqual(decodeAppSnapshot(recoveryRequired), recoveryRequired);
+test("Models health that cannot be trusted crosses the strict snapshot decoder", () => {
+  for (const health of ["read_failed", "outcome_unknown"]) {
+    const untrusted = clone(fixture);
+    untrusted.models.availability = "unavailable";
+    untrusted.models.persistenceHealth = health;
+    untrusted.models.errorCode = "persistence_unavailable";
+    untrusted.newTaskAdmission = {
+      available: true,
+      reason: "none",
+      metask: "none",
+    };
+    assert.deepEqual(decodeAppSnapshot(untrusted), untrusted);
+  }
   const suspended = clone(fixture);
   suspended.models.providers[0].errorCode = "account_suspended";
   assert.deepEqual(decodeAppSnapshot(suspended), suspended);

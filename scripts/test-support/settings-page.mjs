@@ -75,6 +75,7 @@ export async function loadSettingsPage(vite) {
       initialSection: props.initialSection,
       onBack: props.onBack,
       general: createElement(GeneralSettings, {
+        readFailed: props.settingsReadFailed ?? false,
         legacyImport: props.legacyImport,
         automaticWorkspaceRoot: createElement(AutomaticWorkspaceRootSetting, {
           root: props.automaticWorkspaceRoot,
@@ -110,7 +111,6 @@ export async function loadSettingsPage(vite) {
         customProviderCapabilities: props.customProviderCapabilities,
         disabled: props.disabled,
         executionDisabled: props.executionDisabled,
-        onResetModels: props.onResetModels,
         onCreateCustomProvider: props.onCreateCustomProvider,
         onCreateBuiltinProvider: props.onCreateBuiltinProvider,
         onSaveCustomModel: props.onSaveCustomModel,

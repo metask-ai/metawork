@@ -291,16 +291,6 @@ pub const Registry = struct {
         try self.pending_credential_deletions.append(self.allocator, owned);
     }
 
-    /// An empty registry that still owes this one's pending deletions.
-    pub fn pendingDeletionsCandidate(self: *const Registry) (std.mem.Allocator.Error || Error)!Registry {
-        var result = Registry.init(self.allocator);
-        errdefer result.deinit();
-        for (self.pending_credential_deletions.items) |provider_id| {
-            try result.reserveCredentialDeletion(provider_id);
-        }
-        return result;
-    }
-
     pub fn credentialDeletions(self: *const Registry) []const []const u8 {
         return self.pending_credential_deletions.items;
     }

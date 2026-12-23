@@ -359,14 +359,9 @@ fn draftSlot(wire: handlers.DraftSlot) !drafts.Slot {
 pub const ModelsHost = struct {
     context: *anyopaque,
     refresh_catalog_fn: *const fn (*anyopaque) models_contract.CommandResult,
-    reset_store_fn: *const fn (*anyopaque, u64) models_contract.CommandResult,
 
     fn refreshCatalog(self: ModelsHost) models_contract.CommandResult {
         return self.refresh_catalog_fn(self.context);
-    }
-
-    fn resetStore(self: ModelsHost, expected_revision: u64) models_contract.CommandResult {
-        return self.reset_store_fn(self.context, expected_revision);
     }
 };
 
@@ -735,7 +730,6 @@ pub const Dispatcher = struct {
             .{ .name = commands.account_open_recharge, .function = accountOpenRecharge },
             .{ .name = commands.account_open_account_page, .function = accountOpenAccountPage },
             .{ .name = commands.models_refresh_catalog, .function = modelsRefreshCatalog },
-            .{ .name = commands.models_reset_store, .function = modelsResetStore },
             .{ .name = commands.models_set_reasoning_effort, .function = modelsSetReasoningEffort },
             .{ .name = commands.custom_provider_create, .function = customProviderCreate },
             .{ .name = commands.builtin_provider_create, .function = builtinProviderCreate },
@@ -3824,28 +3818,6 @@ pub const Dispatcher = struct {
         return encodeExecutionResult(output, host.refreshCatalog());
     }
 
-    fn modelsResetStore(
-        context: *anyopaque,
-        invocation: native_sdk.bridge.Invocation,
-        output: []u8,
-    ) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        var callback = try self.callbacks.enter();
-        defer callback.deinit();
-        try self.requireManagementAuthority(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(
-            handlers.ModelsResetStore,
-            invocation.request.payload,
-        );
-        defer parsed.deinit();
-        const host = self.models_host orelse
-            return encodeExecutionResult(output, .rejected(.persistence_unavailable));
-        return encodeExecutionResult(
-            output,
-            host.resetStore(try handlers.parseWireId(parsed.value.expectedRevision)),
-        );
-    }
-
     fn modelsSetReasoningEffort(
         context: *anyopaque,
         invocation: native_sdk.bridge.Invocation,
@@ -3866,6 +3838,7 @@ pub const Dispatcher = struct {
         const error_code: []const u8 = switch (control.setModelReasoningEffort(target, parsed.value.reasoningEffort)) {
             .accepted => "none",
             .unavailable => "unavailable",
+            .read_failed => "read_failed",
             .persistence_failed => "persistence_failed",
         };
         var writer = std.Io.Writer.fixed(output);
@@ -9780,13 +9753,6 @@ test "Dispatcher validates authority before domain calls and preserves committed
             self.models_calls += 1;
             return self.models_result;
         }
-
-        fn resetModels(
-            context: *anyopaque,
-            _: u64,
-        ) models_contract.CommandResult {
-            return refreshModels(context);
-        }
     };
 
     fixture.fake_core.reset();
@@ -9846,7 +9812,6 @@ test "Dispatcher validates authority before domain calls and preserves committed
     dispatcher.setModelsHost(.{
         .context = &harness,
         .refresh_catalog_fn = Harness.refreshModels,
-        .reset_store_fn = Harness.resetModels,
     });
     dispatcher.setFeedbackHost(.{ .context = &harness, .submit_fn = Harness.submitFeedback, .stage_fn = Harness.stageFeedback, .describe_fn = Harness.describeFeedback });
     dispatcher.setInboxHost(.{ .context = &harness, .retry_fn = Harness.retryInbox, .load_earlier_fn = Harness.loadEarlierInbox, .mark_read_fn = Harness.markInboxRead, .read_conversation_fn = Harness.readInboxConversation, .read_task_fn = Harness.readInboxTask, .open_file_fn = Harness.openInboxFile, .send_fn = Harness.sendInbox, .list_people_fn = Harness.listInboxPeople, .cancel_fn = Harness.cancelInbox });
@@ -10588,25 +10553,6 @@ test "Dispatcher validates authority before domain calls and preserves committed
     ) != null);
     try std.testing.expectEqual(@as(usize, 2), harness.account_calls);
     try std.testing.expectEqual(@as(usize, 1), harness.models_calls);
-    var reset_request_storage: [256]u8 = undefined;
-    const reset_request = try std.fmt.bufPrint(
-        &reset_request_storage,
-        "{{\"id\":\"reset-models\",\"command\":\"metawork.models.resetStore\",\"payload\":{{\"expectedRevision\":\"{d}\"}}}}",
-        .{control.currentRevision()},
-    );
-    const reset_response = native_dispatcher.dispatch(
-        reset_request,
-        source,
-        &response,
-    );
-    try std.testing.expect(std.mem.indexOf(u8, reset_response, "\"accepted\":true") != null);
-    try std.testing.expectEqual(@as(usize, 2), harness.models_calls);
-    const malformed_reset = native_dispatcher.dispatch(
-        "{\"id\":\"bad-reset\",\"command\":\"metawork.models.resetStore\",\"payload\":{\"expectedRevision\":\"1\",\"extra\":true}}",
-        source,
-        &response,
-    );
-    try std.testing.expect(std.mem.indexOf(u8, malformed_reset, "\"handler_failed\"") != null);
     // A model's effort: an exact payload, and one answer per refusal.
     var effort_request_storage: [256]u8 = undefined;
     for ([_]struct { effort: []const u8, answer: []const u8 }{
@@ -10786,7 +10732,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
     // Models commands are routed through the Models host and never manufacture
     // an Account attempt identity.
     try std.testing.expectEqual(@as(usize, 4), harness.account_calls);
-    try std.testing.expectEqual(@as(usize, 3), harness.models_calls);
+    try std.testing.expectEqual(@as(usize, 2), harness.models_calls);
     try std.testing.expect(std.mem.indexOf(
         u8,
         metask_default,
