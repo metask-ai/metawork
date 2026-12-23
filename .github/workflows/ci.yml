@@ -185,9 +185,10 @@ jobs:
           # pin, deliberately, and not a drift to reconcile: the application's
           # declared macOS baseline is 13.0, no hosted image runs 13 any more,
           # so the test jobs take the oldest image that still exists. The
-          # packaging legs are pinned forward instead because the Icon Composer
-          # gate only accepts reviewed actool builds. Neither image covers 13.0
-          # itself, which docs/validation.md still carries as an open gap.
+          # packaging legs are pinned forward instead because Native SDK needs
+          # Xcode 26 or later to compile the app icon, and this image's default
+          # is older. Neither image covers 13.0 itself, which
+          # docs/validation.md still carries as an open gap.
           - name: macOS arm64
             runner: macos-15
             target: aarch64-macos
@@ -344,11 +345,8 @@ jobs:
             architecture: x64
             script: package:windows
             target: x86_64-windows-msvc
-          # macos-26 because scripts/package-macos.mjs compiles the app icon
-          # through Icon Composer, whose gate accepts only actool builds that
-          # have been reviewed, and this image's default Xcode 26.6 reports one
-          # of them. If that image's default Xcode moves, this leg is supposed
-          # to fail by name rather than package a different icon quietly.
+          # macos-26 because its default Xcode is 26 or later, which Native
+          # SDK needs to compile the app icon.
           - name: macOS arm64
             runner: macos-26
             architecture: arm64

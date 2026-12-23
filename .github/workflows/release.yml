@@ -388,13 +388,8 @@ jobs:
       # the x64 artifact has always been cross-built from the same Mac, so an
       # Intel runner would verify a path nobody releases from.
       #
-      # The image is pinned to macos-26 rather than macos-latest because the
-      # Icon Composer gate only accepts actool builds that have been reviewed,
-      # and this image's default Xcode is the 26.6 whose actool build (24765)
-      # is already in that allowlist, measured on 2026-11-16. DEVELOPER_DIR is
-      # deliberately not pinned on top of that: when the image's default Xcode
-      # moves, the gate is supposed to say so by name, which is the same thing
-      # it does on the release machine.
+      # The image is macos-26 because its default Xcode is 26 or later, which
+      # Native SDK needs to compile the app icon.
       matrix:
         include:
           - architecture: arm64

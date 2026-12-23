@@ -119,7 +119,6 @@ test("distribution changes select the package beside the Native tests", () => {
   const packaging = [
     "packaging/windows/migration.nsh",
     "assets/icons/MetaWork.icon/icon.json",
-    "scripts/macos-icon-preflight.mjs",
     "scripts/main-package-contents.mjs",
     "scripts/office-skill-assets.mjs",
     "scripts/update-config.mjs",
