@@ -4449,6 +4449,11 @@ test "pre-admission resource limit leaves the Session reusable" {
 }
 
 test "closing an active Run aborts, joins, and preserves the first termination signal" {
+    try expectTerminationRace(.before_core);
+    try expectTerminationRace(.in_core);
+}
+
+fn expectTerminationRace(when: enum { before_core, in_core }) !void {
     fake_core.reset();
     fake_core.setNextPlan(.controlled_callback_failed);
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
@@ -4457,16 +4462,28 @@ test "closing an active Run aborts, joins, and preserves the first termination s
         deinitTestComposition(runtime);
     }
     const session = try openSession(runtime);
-    const run_id = try submitSession(session, "race cancel with callback failure");
-    try session.waitForState(.running);
+    // Session.running precedes Core admission. Exercise both sides of the
+    // handoff, keeping the race between the two termination signals.
+    const prompt = "race cancel with callback failure";
+    const run_id = switch (when) {
+        .before_core => try session.prepareRun(.{ .text = prompt }),
+        .in_core => try submitSession(session, prompt),
+    };
+    var pending = if (when == .before_core) try session.beginRun(run_id) else null;
+    if (when == .in_core) fake_core.waitRunEntered();
 
     const cancel_thread = try std.Thread.spawn(.{}, cancelOnThread, .{ session, run_id });
     const failure_thread = try std.Thread.spawn(.{}, failPipelineOnThread, .{session});
     cancel_thread.join();
     failure_thread.join();
-    try session.waitRun(run_id);
 
-    var terminal = takeTestTerminal(session, run_id);
+    var terminal = if (pending) |*run| result: {
+        defer run.deinit();
+        break :result run.execute();
+    } else result: {
+        try session.waitRun(run_id);
+        break :result takeTestTerminal(session, run_id);
+    };
     defer terminal.deinit();
     const signal = terminal.termination_signal.?;
     try std.testing.expect(switch (signal) {
@@ -4474,26 +4491,23 @@ test "closing an active Run aborts, joins, and preserves the first termination s
         .event_pump_failure => |value| value == .consumer_rejected,
         else => false,
     });
-    // The signal is whichever of the two threads got there first, and the raw
-    // status does not follow it symmetrically. A cancel that wins prevents the
-    // Core call, and an absent raw status is exactly what the control block
-    // reports as `prevented_core_call`, so requiring one unconditionally
-    // asserted a single branch of the race this test deliberately runs both
-    // ways. A status that did arrive still has to be the callback failure.
-    switch (signal) {
-        .event_pump_failure => try std.testing.expectEqual(
-            @as(?u32, wire.STATUS_CALLBACK_FAILED),
-            terminal.raw_status_code,
-        ),
-        else => if (terminal.raw_status_code) |code|
-            try std.testing.expectEqual(@as(u32, wire.STATUS_CALLBACK_FAILED), code),
-    }
     session.recordTerminationSignal(.{ .interrupted = .timeout });
     try closeSession(session, .session_close);
     fake_core.lock();
+    const run_calls = fake_core.run_calls;
     const abort_calls = fake_core.abort_calls;
     fake_core.unlock();
-    try std.testing.expectEqual(@as(usize, 1), abort_calls);
+
+    try std.testing.expectEqual(when == .in_core, terminal.coreWasInvoked());
+    if (when == .in_core) {
+        try std.testing.expectEqual(@as(usize, 1), run_calls);
+        try std.testing.expectEqual(@as(usize, 1), abort_calls);
+        try std.testing.expectEqual(@as(?u32, wire.STATUS_CALLBACK_FAILED), terminal.raw_status_code);
+    } else {
+        try std.testing.expectEqual(.prevented_core_call, terminal.terminationEffect());
+        try std.testing.expectEqual(@as(usize, 0), run_calls);
+        try std.testing.expectEqual(@as(usize, 0), abort_calls);
+    }
 }
 
 test "malformed Core events fail the Run instead of entering the bounded sink" {
