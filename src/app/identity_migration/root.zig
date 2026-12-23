@@ -77,7 +77,6 @@ const product_control = @import("metawork_product_control");
 const startup = @import("../startup_migration.zig");
 const app_paths = @import("../paths.zig");
 const app_settings = @import("../settings.zig");
-const data_directories = @import("../data_directories.zig");
 const mcp_startup = @import("../mcp_startup.zig");
 const legacy = @import("legacy.zig");
 const record_api = @import("record.zig");
@@ -215,7 +214,7 @@ pub fn afterLeaseSteps(context: startup.AfterLease, legacy_root: ?[]const u8, fa
             started.paths = .pending;
             // Whether the old root had a settings directory went with the
             // record; the settings file is what is left to go by.
-            if (!try settingsFileExists(context.io, dir)) started.settings = .pending;
+            if (!try (try context.configs.file(.settings)).exists()) started.settings = .pending;
         };
         try record_api.write(context.allocator, context.io, context.files, dir, started, faults);
         break :blk started;
@@ -252,25 +251,12 @@ pub const lost_settings: app_settings.Values = .{
 /// before its store opens for this launch; then notes it in the record. A
 /// decision the user makes in between is never replaced.
 fn fillLostSettings(context: startup.AfterLease, dir: std.Io.Dir, record: *record_api.Record, faults: ?*faults_api.Faults) !void {
-    {
-        const directory = try data_directories.path(context.allocator, context.data_dir, .settings);
-        defer context.allocator.free(directory);
-        var store = app_settings.Store.open(context.allocator, context.io, context.files, directory, context.sink);
-        defer store.deinit();
-        try faults_api.step(faults);
-        try store.fillUndecided(lost_settings);
-    }
+    var store = app_settings.Store.open(context.allocator, context.configs.file(.settings), context.sink);
+    try faults_api.step(faults);
+    try store.fillUndecided(lost_settings);
     record.settings = .done;
     record.settle();
     try record_api.write(context.allocator, context.io, context.files, dir, record.*, faults);
-}
-
-fn settingsFileExists(io: std.Io, dir: std.Io.Dir) !bool {
-    _ = dir.statFile(io, app_settings.directory_name ++ std.fs.path.sep_str ++ app_settings.file_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return err,
-    };
-    return true;
 }
 
 fn afterHistory(context: startup.AfterHistory) void {
@@ -379,15 +365,11 @@ fn ownerOps(a: std.mem.Allocator, context: startup.BeforeCredentials, comptime o
             return ops;
         },
         .models => {
-            var dir = (try openOptional(context.io, context.models_dir)) orelse return &.{};
-            defer dir.close(context.io);
-            const accounts = (try models_providers.readCredentialAccounts(a, context.io, dir)) orelse return &.{};
+            const accounts = (try models_providers.readCredentialAccounts(a, try context.configs.file(.custom_models))) orelse return &.{};
             return credentials.moveOps(a, accounts.live, accounts.pending_deletion);
         },
         .mcp => {
-            var dir = (try openOptional(context.io, context.mcp_dir)) orelse return &.{};
-            defer dir.close(context.io);
-            const locators = (try mcp_configuration.readCredentialLocators(a, context.io, dir, mcp_startup.configuration_limits)) orelse return &.{};
+            const locators = (try mcp_configuration.readCredentialLocators(a, try context.configs.file(.connectors), try context.configs.file(.connector_change), mcp_startup.configuration_limits)) orelse return &.{};
             return credentials.moveOps(a, locators, &.{});
         },
         else => @compileError("not a credential owner"),
@@ -396,13 +378,6 @@ fn ownerOps(a: std.mem.Allocator, context: startup.BeforeCredentials, comptime o
 
 fn openRoot(io: std.Io, path: []const u8) !std.Io.Dir {
     return std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
-}
-
-fn openOptional(io: std.Io, path: []const u8) !?std.Io.Dir {
-    return std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => err,
-    };
 }
 
 test {

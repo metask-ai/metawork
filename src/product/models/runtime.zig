@@ -11,10 +11,7 @@ const registry_impl = @import("product_models_providers");
 const metask_provider = @import("product_models_metask");
 const builtin_providers = @import("product_models_builtin_providers");
 
-pub const StartError = error{
-    CustomProvidersDirectoryUnavailable,
-    ModelsStateUnavailable,
-};
+pub const StartError = error{ModelsStateUnavailable};
 pub const ModelBinding = registry_impl.Registry.ModelBinding;
 
 /// Which source identity a lookup asks about.
@@ -358,7 +355,6 @@ const Resident = struct {
     }
 };
 
-pub const reasoning_efforts_file_name = "reasoning-efforts.json";
 const reasoning_efforts_schema: u32 = 1;
 
 const ReasoningEffortEntryWire = struct {
@@ -428,9 +424,6 @@ pub const Runtime = struct {
     /// One that is not ready stays so until the next start reads it again.
     store_health: contract.PersistenceHealth = .unavailable,
     log_sink: ?log.Sink = null,
-    /// How a damaged models.json or reasoning-efforts.json is set aside.
-    /// Set before `start`.
-    config_recovery: ?config_file.Recovery = null,
     credential_vault: ?ports.CredentialVault = null,
     /// Where the Metask credential of the moment comes from, beside the vault.
     /// Read once per resolution; Models keeps no Metask token.
@@ -545,8 +538,6 @@ pub const Runtime = struct {
         std.debug.assert(self.credential_vault == null);
         if (self.metask_public_catalog) |public_catalog|
             self.allocator.destroy(public_catalog);
-        if (self.store) |*store| store.deinit();
-        if (self.efforts_store) |*store| store.deinit();
         freeReasoningEfforts(self.allocator, &self.reasoning_efforts);
         if (self.metask.catalog) |*catalog| catalog.deinit();
         for (self.resident.items) |*entry| entry.deinit(self.allocator);
@@ -656,18 +647,16 @@ pub const Runtime = struct {
         return true;
     }
 
-    pub fn start(self: *Runtime, absolute_directory: []const u8, vault: ports.CredentialVault) StartError!void {
+    pub fn start(self: *Runtime, files: ports.Files, vault: ports.CredentialVault) StartError!void {
         self.assertMainThread();
         std.debug.assert(self.store == null and self.credential_vault == null);
-        if (absolute_directory.len == 0 or !std.fs.path.isAbsolute(absolute_directory))
-            return error.CustomProvidersDirectoryUnavailable;
         const public_catalog = self.allocator.create(metask_provider.PublicCatalog) catch
             return error.ModelsStateUnavailable;
         public_catalog.* = .{};
         self.metask_public_catalog = public_catalog;
         self.credential_vault = vault;
-        self.restore(absolute_directory);
-        self.restoreReasoningEfforts(absolute_directory);
+        self.restore(files.custom_models);
+        self.restoreReasoningEfforts(files.reasoning_efforts);
     }
 
     pub fn startUnavailable(self: *Runtime) void {
@@ -677,10 +666,8 @@ pub const Runtime = struct {
 
     pub fn stop(self: *Runtime) void {
         self.assertMainThread();
-        if (self.store) |*store| store.deinit();
         self.store = null;
         self.store_health = .unavailable;
-        if (self.efforts_store) |*store| store.deinit();
         self.efforts_store = null;
         freeReasoningEfforts(self.allocator, &self.reasoning_efforts);
         self.credential_vault = null;
@@ -1361,14 +1348,10 @@ pub const Runtime = struct {
         return next;
     }
 
-    fn restoreReasoningEfforts(self: *Runtime, absolute_directory: []const u8) void {
+    fn restoreReasoningEfforts(self: *Runtime, file: anyerror!config_file.File) void {
         freeReasoningEfforts(self.allocator, &self.reasoning_efforts);
-        var store = registry_impl.FileStore.initNamed(self.io, absolute_directory, reasoning_efforts_file_name, .reasoning_efforts) catch return;
-        if (self.config_recovery) |recovery| store.adopt(recovery);
-        self.readReasoningEfforts(&store) catch |err| {
-            store.deinit();
-            return log.storageOpenFailed(self.log_sink, .models, err);
-        };
+        var store: registry_impl.FileStore = .{ .file = file catch return };
+        self.readReasoningEfforts(&store) catch |err| return log.storageOpenFailed(self.log_sink, .models, err);
         self.efforts_store = store;
     }
 
@@ -1988,20 +1971,19 @@ pub const Runtime = struct {
         return self.store_health == .ready;
     }
 
-    fn restore(self: *Runtime, absolute_directory: []const u8) void {
+    fn restore(self: *Runtime, file: anyerror!config_file.File) void {
         // Only what this start reads is known: a file it cannot read or
         // decode lists no provider, whatever an earlier start had.
         var empty = registry_impl.Registry.init(self.allocator);
         self.registry.replace(&empty);
         empty.deinit();
         self.metask_source = null;
-        self.store = registry_impl.FileStore.init(self.io, absolute_directory) catch |err| {
+        self.store = .{ .file = file catch |err| {
             log.storageOpenFailed(self.log_sink, .models, err);
             self.store_health = .read_failed;
             return;
-        };
+        } };
         const store = &self.store.?;
-        if (self.config_recovery) |recovery| store.adopt(recovery);
         self.store_health = .ready;
         defer if (self.storeHealthy()) log.storageOpened(self.log_sink, .models, registry_impl.schema_version, 0);
         self.readStore(store) catch |err| {
@@ -2243,7 +2225,7 @@ test "choosing the retained preference after an unknown commit confirms the cano
     defer std.testing.allocator.free(root);
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
     defer runtime.deinit();
-    runtime.store = try registry_impl.FileStore.init(std.testing.io, root);
+    runtime.store = .{ .file = config_file.testing.file(.custom_models, root) };
     try TestSupport.installMetaskDefault(&runtime, "principal", "synthetic-key", &.{
         .{ .id = "model-1", .display_name = "One" },
         .{ .id = "model-2", .display_name = "Two" },
@@ -2381,7 +2363,7 @@ test "credential cleanup skips failed tombstones and completes later IDs" {
     const directory_len = try tmp.dir.realPath(std.testing.io, &directory_storage);
     var vault: CleanupTestVault = .{ .fail_id = cleanup_a };
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(directory_storage[0..directory_len], vault.port());
+    try runtime.start(ports.testing.files(directory_storage[0..directory_len]), vault.port());
     defer {
         runtime.stop();
         runtime.deinit();
@@ -2436,7 +2418,7 @@ test "Models Runtime creates a connection and its first model in the same durabl
         var vault: TestVault = .{};
         {
             var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-            try runtime.start(directory, vault.port());
+            try runtime.start(ports.testing.files(directory), vault.port());
             defer {
                 runtime.stop();
                 runtime.deinit();
@@ -2471,7 +2453,7 @@ test "Models Runtime creates a connection and its first model in the same durabl
             try std.testing.expect(std.mem.indexOf(u8, persisted, "secret") == null);
         }
         var restored = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-        try restored.start(directory, vault.port());
+        try restored.start(ports.testing.files(directory), vault.port());
         defer {
             restored.stop();
             restored.deinit();
@@ -2499,7 +2481,7 @@ test "a create names the source it committed, and a refused one names none" {
         const directory_len = try tmp.dir.realPath(std.testing.io, &directory_storage);
         var vault: TestVault = .{};
         var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-        try runtime.start(directory_storage[0..directory_len], vault.port());
+        try runtime.start(ports.testing.files(directory_storage[0..directory_len]), vault.port());
         defer {
             runtime.stop();
             runtime.deinit();
@@ -2557,7 +2539,7 @@ test "Models Runtime durably creates a Provider before its first model" {
 
     {
         var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-        try runtime.start(directory, vault.port());
+        try runtime.start(ports.testing.files(directory), vault.port());
         defer {
             runtime.stop();
             runtime.deinit();
@@ -2577,7 +2559,7 @@ test "Models Runtime durably creates a Provider before its first model" {
 
     {
         var restored = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-        try restored.start(directory, vault.port());
+        try restored.start(ports.testing.files(directory), vault.port());
         defer {
             restored.stop();
             restored.deinit();
@@ -2596,7 +2578,7 @@ test "built-in recipe fixes protocol and endpoint while rejecting credential slo
     const directory_len = try tmp.dir.realPath(std.testing.io, &directory_storage);
     var vault: TestVault = .{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(directory_storage[0..directory_len], vault.port());
+    try runtime.start(ports.testing.files(directory_storage[0..directory_len]), vault.port());
     defer {
         runtime.stop();
         runtime.deinit();
@@ -2659,7 +2641,7 @@ test "Models Runtime owns durable custom providers and source resolution" {
 
     {
         var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-        try runtime.start(directory, vault.port());
+        try runtime.start(ports.testing.files(directory), vault.port());
         defer {
             runtime.stop();
             runtime.deinit();
@@ -2724,7 +2706,7 @@ test "Models Runtime owns durable custom providers and source resolution" {
 
     {
         var restored = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-        try restored.start(directory, vault.port());
+        try restored.start(ports.testing.files(directory), vault.port());
         defer {
             restored.stop();
             restored.deinit();
@@ -2755,7 +2737,7 @@ test "Models Runtime owns durable custom providers and source resolution" {
 
     {
         var restarted = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-        try restarted.start(directory, vault.port());
+        try restarted.start(ports.testing.files(directory), vault.port());
         defer {
             restarted.stop();
             restarted.deinit();
@@ -2780,7 +2762,7 @@ test "a custom model test that failed is recorded once with what the Provider an
     const length = try tmp.dir.realPath(std.testing.io, &path);
     var vault: TestVault = .{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(path[0..length], vault.port());
+    try runtime.start(ports.testing.files(path[0..length]), vault.port());
     defer {
         runtime.stop();
         runtime.deinit();
@@ -2875,7 +2857,7 @@ test "Models explicit resolution preserves the global default across sources" {
     const length = try tmp.dir.realPath(std.testing.io, &path);
     var vault: TestVault = .{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(path[0..length], vault.port());
+    try runtime.start(ports.testing.files(path[0..length]), vault.port());
     defer {
         runtime.stop();
         runtime.deinit();
@@ -2930,7 +2912,7 @@ test "Models explicit resolution uses the target Metask protocol and rejects sta
     const length = try tmp.dir.realPath(std.testing.io, &path);
     var vault: TestVault = .{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(path[0..length], vault.port());
+    try runtime.start(ports.testing.files(path[0..length]), vault.port());
     defer {
         runtime.stop();
         runtime.deinit();
@@ -2979,7 +2961,7 @@ test "credential replacement revokes readiness before writing and restores fresh
     var vault: TestVault = .{};
 
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(directory, vault.port());
+    try runtime.start(ports.testing.files(directory), vault.port());
     defer {
         runtime.stop();
         runtime.deinit();
@@ -3069,7 +3051,7 @@ test "Models owns Metask catalog authority without changing global default" {
     const directory = directory_storage[0..directory_len];
     var vault: TestVault = .{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(directory, vault.port());
+    try runtime.start(ports.testing.files(directory), vault.port());
     defer {
         runtime.stop();
         runtime.deinit();
@@ -3158,7 +3140,7 @@ test "Metask catalog drift keeps a tracked global default durable" {
 
     {
         var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-        try runtime.start(directory, vault.port());
+        try runtime.start(ports.testing.files(directory), vault.port());
         defer {
             runtime.stop();
             runtime.deinit();
@@ -3185,7 +3167,7 @@ test "Metask catalog drift keeps a tracked global default durable" {
 
     {
         var restarted = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-        try restarted.start(directory, vault.port());
+        try restarted.start(ports.testing.files(directory), vault.port());
         defer {
             restarted.stop();
             restarted.deinit();
@@ -3220,7 +3202,7 @@ test "Models without a models.json starts empty, writes none and ignores retired
 
     var vault: TestVault = .{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(directory, vault.port());
+    try runtime.start(ports.testing.files(directory), vault.port());
     defer {
         runtime.stop();
         runtime.deinit();
@@ -3247,7 +3229,7 @@ const damaged_stores = [_][]const u8{
 };
 
 fn expectStoreFile(dir: std.Io.Dir, expected: []const u8) !void {
-    const bytes = try dir.readFileAlloc(std.testing.io, registry_impl.store_file_name, std.testing.allocator, .limited(1024 * 1024));
+    const bytes = try dir.readFileAlloc(std.testing.io, config_file.Config.custom_models.fileName(), std.testing.allocator, .limited(1024 * 1024));
     defer std.testing.allocator.free(bytes);
     try std.testing.expectEqualStrings(expected, bytes);
 }
@@ -3258,13 +3240,12 @@ test "a damaged models.json is set aside at start, with every key it names kept"
         defer tmp.cleanup();
         const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
         defer std.testing.allocator.free(root);
-        try writeTestFile(&tmp.dir, registry_impl.store_file_name, damaged);
+        try writeTestFile(&tmp.dir, config_file.Config.custom_models.fileName(), damaged);
         var vault: CleanupTestVault = .{};
         // Nothing takes the file's place, so the second start finds none.
         for (0..2) |_| {
             var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-            runtime.config_recovery = config_file.testing.recovery(null);
-            try runtime.start(root, vault.port());
+            try runtime.start(ports.testing.files(root), vault.port());
             defer {
                 runtime.stop();
                 runtime.deinit();
@@ -3274,7 +3255,7 @@ test "a damaged models.json is set aside at start, with every key it names kept"
             try std.testing.expect(view.default_selection == null);
             try std.testing.expectEqual(0, view.custom_providers.len);
             try std.testing.expectEqual(0, view.providers[0].source_generation);
-            try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, registry_impl.store_file_name, .{}));
+            try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, config_file.Config.custom_models.fileName(), .{}));
             const aside = (try quarantinedFile(&tmp.dir)) orelse return error.TestExpectedEqual;
             defer std.testing.allocator.free(aside);
             try std.testing.expectEqualStrings(damaged, aside);
@@ -3289,14 +3270,16 @@ test "a damaged models.json that cannot be set aside stays as it is until a star
         defer tmp.cleanup();
         const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
         defer std.testing.allocator.free(root);
-        try writeTestFile(&tmp.dir, registry_impl.store_file_name, damaged);
+        try writeTestFile(&tmp.dir, config_file.Config.custom_models.fileName(), damaged);
         var vault: CleanupTestVault = .{};
         var records: log.testing.Records = .{};
         var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
         runtime.log_sink = records.sink();
-        try runtime.start(root, vault.port());
+        var files = ports.testing.files(root);
+        files.custom_models = config_file.testing.stuck(try files.custom_models);
+        try runtime.start(files, vault.port());
         defer runtime.deinit();
-        try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "models", .@"error" = "Unsupported", .origin = "unknown" });
+        try records.expect(0, .@"storage.open_failed", .@"error", .{ .store = "models", .@"error" = "AccessDenied", .origin = "environment" });
         try std.testing.expectEqual(1, records.count);
         runtime.log_sink = null;
         try std.testing.expectEqual(contract.CatalogState.unavailable, runtime.view().availability);
@@ -3307,11 +3290,10 @@ test "a damaged models.json that cannot be set aside stays as it is until a star
         runtime.stop();
         try expectStoreFile(tmp.dir, damaged);
 
-        runtime.config_recovery = config_file.testing.recovery(null);
-        try runtime.start(root, vault.port());
+        try runtime.start(ports.testing.files(root), vault.port());
         defer runtime.stop();
         try std.testing.expectEqual(contract.PersistenceHealth.ready, runtime.view().persistence_health);
-        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, registry_impl.store_file_name, .{}));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, config_file.Config.custom_models.fileName(), .{}));
         const aside = (try quarantinedFile(&tmp.dir)) orelse return error.TestExpectedEqual;
         defer std.testing.allocator.free(aside);
         try std.testing.expectEqualStrings(damaged, aside);
@@ -3326,8 +3308,7 @@ test "a models.json that cannot be read is never replaced, and is there once it 
     defer std.testing.allocator.free(root);
     var vault: TestVault = .{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    runtime.config_recovery = config_file.testing.recovery(null);
-    try runtime.start(root, vault.port());
+    try runtime.start(ports.testing.files(root), vault.port());
     defer runtime.deinit();
     try createTestProviderWithModel(&runtime, "kept-secret", .{
         .display_name = "Kept",
@@ -3336,14 +3317,14 @@ test "a models.json that cannot be read is never replaced, and is there once it 
     }, .{ .id = "gpt-5", .display_name = "GPT-5" });
     runtime.stop();
     {
-        var unreadable = try config_file.testing.Unreadable.hold(tmp.dir, registry_impl.store_file_name);
+        var unreadable = try config_file.testing.Unreadable.hold(tmp.dir, config_file.Config.custom_models.fileName());
         defer unreadable.release();
-        try runtime.start(root, vault.port());
+        try runtime.start(ports.testing.files(root), vault.port());
         defer runtime.stop();
         try std.testing.expectEqual(contract.PersistenceHealth.read_failed, runtime.view().persistence_health);
         try std.testing.expectEqual(0, runtime.views().len);
     }
-    try runtime.start(root, vault.port());
+    try runtime.start(ports.testing.files(root), vault.port());
     defer runtime.stop();
     try std.testing.expectEqual(1, runtime.views().len);
     try std.testing.expect(vault.present);
@@ -3357,7 +3338,7 @@ test "a start settles the test an earlier run left unfinished" {
     const directory_len = try tmp.dir.realPath(std.testing.io, &directory_storage);
     var vault: TestVault = .{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(directory_storage[0..directory_len], vault.port());
+    try runtime.start(ports.testing.files(directory_storage[0..directory_len]), vault.port());
     defer {
         runtime.stop();
         runtime.deinit();
@@ -3385,7 +3366,7 @@ test "a start settles the test an earlier run left unfinished" {
     );
 
     runtime.stop();
-    try runtime.start(directory_storage[0..directory_len], vault.port());
+    try runtime.start(ports.testing.files(directory_storage[0..directory_len]), vault.port());
     try std.testing.expect(runtime.storeHealthy());
     try std.testing.expectEqual(
         contract.CustomModelTestStatus.failed,
@@ -3429,7 +3410,7 @@ test "successful empty Metask catalog preserves intent but removes all resolvabl
     defer std.testing.allocator.free(home);
     var vault = TestVault{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(home, vault.port());
+    try runtime.start(ports.testing.files(home), vault.port());
     defer {
         runtime.stop();
         runtime.deinit();
@@ -3467,7 +3448,7 @@ test "fixed image model resolves without user configuration alongside a Custom d
     const directory = directory_storage[0..directory_len];
     var vault: TestVault = .{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(directory, vault.port());
+    try runtime.start(ports.testing.files(directory), vault.port());
     defer {
         runtime.stop();
         runtime.deinit();
@@ -3515,7 +3496,7 @@ test "fixed image model resolves without user configuration alongside a Custom d
     try std.testing.expectEqualStrings("custom-secret", dialogue.input().api_key);
     try std.testing.expectEqual(dialogue_revision, runtime.view().selection_revision);
     runtime.stop();
-    try runtime.start(directory, vault.port());
+    try runtime.start(ports.testing.files(directory), vault.port());
     try std.testing.expectEqual(contract.ModelsError.none, try TestSupport.refreshMetaskCatalogResponse(&runtime, "principal-b", catalog));
     // Another account's credential does not resolve against this catalog.
     credentials = TestSupport.FakeMetaskCredentials.init("principal-a", "new-account-lease", 18);
@@ -3537,7 +3518,7 @@ test "image preparation requires current lease and falls back only before sendin
     const len = try tmp.dir.realPath(std.testing.io, &path);
     var vault: TestVault = .{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(path[0..len], vault.port());
+    try runtime.start(ports.testing.files(path[0..len]), vault.port());
     defer {
         runtime.stop();
         runtime.deinit();
@@ -3593,7 +3574,7 @@ test "first empty Metask catalog has no inferred selection" {
     const length = try tmp.dir.realPath(std.testing.io, &path);
     var vault: TestVault = .{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(path[0..length], vault.port());
+    try runtime.start(ports.testing.files(path[0..length]), vault.port());
     defer {
         runtime.stop();
         runtime.deinit();
@@ -3646,7 +3627,7 @@ test "declared protocol refresh changes default authority and preserves old owne
     const length = try tmp.dir.realPath(std.testing.io, &path);
     var vault: TestVault = .{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(path[0..length], vault.port());
+    try runtime.start(ports.testing.files(path[0..length]), vault.port());
     defer {
         runtime.stop();
         runtime.deinit();
@@ -3692,7 +3673,7 @@ test "vision target stays in its source and follows dialogue image capability an
     defer std.testing.allocator.free(path);
     var vault: TestVault = .{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(path, vault.port());
+    try runtime.start(ports.testing.files(path), vault.port());
     defer {
         runtime.stop();
         runtime.deinit();
@@ -3732,7 +3713,7 @@ test "image model policy prefers the default and then the first declared generat
     defer std.testing.allocator.free(path);
     var vault: TestVault = .{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(path, vault.port());
+    try runtime.start(ports.testing.files(path), vault.port());
     defer {
         runtime.stop();
         runtime.deinit();
@@ -3794,7 +3775,7 @@ test "Metask source survives a credential change when the selected model leaves 
         defer std.testing.allocator.free(home);
         var vault = TestVault{};
         var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-        try runtime.start(home, vault.port());
+        try runtime.start(ports.testing.files(home), vault.port());
         defer {
             runtime.stop();
             runtime.deinit();
@@ -3836,7 +3817,7 @@ test "Metask source follows its account through a switch, a return, a restart an
     defer std.testing.allocator.free(home);
     var vault = TestVault{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(home, vault.port());
+    try runtime.start(ports.testing.files(home), vault.port());
     defer {
         runtime.stop();
         runtime.deinit();
@@ -3855,7 +3836,7 @@ test "Metask source follows its account through a switch, a return, a restart an
     }
     try std.testing.expect(seen[0] == seen[1] and seen[0] == seen[3] and seen[0] != seen[2]);
     runtime.stop();
-    try runtime.start(home, vault.port());
+    try runtime.start(ports.testing.files(home), vault.port());
     try std.testing.expectEqual(seen[0], runtime.view().providers[0].source_generation);
     try std.testing.expect(runtime.pendingMetaskAdoption() == null);
 
@@ -3864,7 +3845,7 @@ test "Metask source follows its account through a switch, a return, a restart an
     try std.testing.expect(runtime.rememberPreference(.{ .source_id = "metask", .model_id = "model-1" }).accepted);
     for ([_]bool{ false, true }) |writes| {
         runtime.stop();
-        try runtime.start(home, vault.port());
+        try runtime.start(ports.testing.files(home), vault.port());
         const adoption = runtime.pendingMetaskAdoption().?;
         try std.testing.expectEqual(@as(u64, 1234), adoption.stored);
         try std.testing.expectEqual(seen[0], adoption.derived);
@@ -3881,7 +3862,7 @@ test "Metask source follows its account through a switch, a return, a restart an
         try std.testing.expectEqual(!writes, runtime.pendingMetaskAdoption() != null);
     }
     runtime.stop();
-    try runtime.start(home, vault.port());
+    try runtime.start(ports.testing.files(home), vault.port());
     try std.testing.expect(runtime.pendingMetaskAdoption() == null);
     try std.testing.expectEqual(seen[0], runtime.view().providers[0].source_generation);
 }
@@ -3952,7 +3933,7 @@ test "a held key is zeroed when it is dropped and when Models is destroyed" {
         const directory_len = try tmp.dir.realPath(std.testing.io, &directory_storage);
         var vault: TestVault = .{};
         var runtime = Runtime.init(watching.allocator(), std.testing.io, std.Thread.getCurrentId());
-        try runtime.start(directory_storage[0..directory_len], vault.port());
+        try runtime.start(ports.testing.files(directory_storage[0..directory_len]), vault.port());
         try std.testing.expect(runtime.createWithCredential(secret, .{
             .display_name = "Local",
             .protocol = .openai_chat_completions,
@@ -4006,7 +3987,7 @@ test "a key the sink refuses is not read again until its revision changes or the
     const directory_len = try tmp.dir.realPath(std.testing.io, &directory_storage);
     var vault: TestVault = .{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(directory_storage[0..directory_len], vault.port());
+    try runtime.start(ports.testing.files(directory_storage[0..directory_len]), vault.port());
     defer {
         runtime.stop();
         runtime.deinit();
@@ -4062,6 +4043,7 @@ test "every catalog helper starts the shared credential port afresh" {
 /// A started Models runtime for the Metask catalog tests below.
 const MetaskCatalogFixture = struct {
     tmp: std.testing.TmpDir,
+    directory: config_file.testing.Directory = undefined,
     vault: TestVault = .{},
     runtime: Runtime,
     credentials: TestSupport.FakeMetaskCredentials,
@@ -4072,9 +4054,8 @@ const MetaskCatalogFixture = struct {
             .runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId()),
             .credentials = TestSupport.FakeMetaskCredentials.init("principal", "token-a", 17),
         };
-        var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const len = try self.tmp.dir.realPath(std.testing.io, &path);
-        try self.runtime.start(path[0..len], self.vault.port());
+        self.directory = try .of(self.tmp.dir);
+        try self.runtime.start(ports.testing.files(self.directory.path()), self.vault.port());
         self.runtime.metask_credentials = self.credentials.port();
     }
 
@@ -4491,10 +4472,12 @@ test "one lookup answers every source state for both identities" {
     defer tmp.cleanup();
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const length = try tmp.dir.realPath(std.testing.io, &path);
-    try writeTestFile(&tmp.dir, registry_impl.store_file_name, "{\"schema\":4}");
+    try writeTestFile(&tmp.dir, config_file.Config.custom_models.fileName(), "{\"schema\":4}");
     var vault: TestVault = .{};
     var unread = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try unread.start(path[0..length], vault.port());
+    var files = ports.testing.files(path[0..length]);
+    files.custom_models = config_file.testing.stuck(try files.custom_models);
+    try unread.start(files, vault.port());
     defer {
         unread.stop();
         unread.deinit();
@@ -4519,7 +4502,7 @@ fn testSelectedEffort(runtime: *Runtime, model_id: []const u8) ?contract.Reasoni
 }
 
 fn testReadEfforts(dir: std.Io.Dir) ![]u8 {
-    return dir.readFileAlloc(std.testing.io, reasoning_efforts_file_name, std.testing.allocator, .limited(4096));
+    return dir.readFileAlloc(std.testing.io, config_file.Config.reasoning_efforts.fileName(), std.testing.allocator, .limited(4096));
 }
 
 test "a model's reasoning effort is remembered for every Task and only where its catalog offers it" {
@@ -4597,7 +4580,7 @@ test "a model's reasoning effort is remembered for every Task and only where its
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const len = try fixture.tmp.dir.realPath(std.testing.io, &path);
     runtime.stop();
-    try runtime.start(path[0..len], fixture.vault.port());
+    try runtime.start(ports.testing.files(path[0..len]), fixture.vault.port());
     runtime.metask_credentials = fixture.credentials.port();
     _ = runtime.followMetaskPrincipal("principal", 17);
     try std.testing.expect(try fixture.complete(fixture.begin(.due, 17, 2).outcome.started, &reasoning_catalog, 2));
@@ -4624,12 +4607,11 @@ test "a damaged reasoning-efforts file is set aside and the next choice starts a
         try fixture.init();
         defer fixture.deinit();
         const runtime = &fixture.runtime;
-        try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = reasoning_efforts_file_name, .data = damaged });
+        try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = config_file.Config.reasoning_efforts.fileName(), .data = damaged });
         var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const len = try fixture.tmp.dir.realPath(std.testing.io, &path);
         runtime.stop();
-        runtime.config_recovery = config_file.testing.recovery(null);
-        try runtime.start(path[0..len], fixture.vault.port());
+        try runtime.start(ports.testing.files(path[0..len]), fixture.vault.port());
         runtime.metask_credentials = fixture.credentials.port();
         try std.testing.expectEqual(@as(usize, 0), runtime.reasoning_efforts.items.len);
         // models.json is not touched by it.
@@ -4658,7 +4640,7 @@ test "emptying the store never deletes a key the user saved" {
         const length = try tmp.dir.realPath(std.testing.io, &path);
         var vault: TestVault = .{};
         var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-        try runtime.start(path[0..length], vault.port());
+        try runtime.start(ports.testing.files(path[0..length]), vault.port());
         defer {
             runtime.stop();
             runtime.deinit();
@@ -4669,10 +4651,9 @@ test "emptying the store never deletes a key the user saved" {
             .normalized_base_url = "https://api.openai.com/v1/responses",
         }, .{ .id = "gpt-5", .display_name = "GPT-5" });
         runtime.stop();
-        try tmp.dir.deleteFile(std.testing.io, registry_impl.store_file_name);
-        if (left) |bytes| try writeTestFile(&tmp.dir, registry_impl.store_file_name, bytes);
-        runtime.config_recovery = config_file.testing.recovery(null);
-        try runtime.start(path[0..length], vault.port());
+        try tmp.dir.deleteFile(std.testing.io, config_file.Config.custom_models.fileName());
+        if (left) |bytes| try writeTestFile(&tmp.dir, config_file.Config.custom_models.fileName(), bytes);
+        try runtime.start(ports.testing.files(path[0..length]), vault.port());
         try std.testing.expectEqual(0, runtime.views().len);
         try std.testing.expect(vault.present);
     }
@@ -4684,14 +4665,14 @@ test "a reasoning-efforts file that cannot be read is never written over" {
     defer fixture.deinit();
     const runtime = &fixture.runtime;
     const kept = "{\"schema\":1,\"entries\":[{\"source_id\":\"metask\",\"model_id\":\"kimi\",\"effort\":\"low\"}]}";
-    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = reasoning_efforts_file_name, .data = kept });
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = config_file.Config.reasoning_efforts.fileName(), .data = kept });
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const len = try fixture.tmp.dir.realPath(std.testing.io, &path);
     runtime.stop();
     {
-        var unreadable = try config_file.testing.Unreadable.hold(fixture.tmp.dir, reasoning_efforts_file_name);
+        var unreadable = try config_file.testing.Unreadable.hold(fixture.tmp.dir, config_file.Config.reasoning_efforts.fileName());
         defer unreadable.release();
-        try runtime.start(path[0..len], fixture.vault.port());
+        try runtime.start(ports.testing.files(path[0..len]), fixture.vault.port());
     }
     runtime.metask_credentials = fixture.credentials.port();
     try std.testing.expect(runtime.storeHealthy());
@@ -4741,10 +4722,10 @@ test "an older version's generation outlasts a switch until Schedule has moved i
     defer tmp.cleanup();
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const length = try tmp.dir.realPath(std.testing.io, &path);
-    try writeTestFile(&tmp.dir, registry_impl.store_file_name, older_record);
+    try writeTestFile(&tmp.dir, config_file.Config.custom_models.fileName(), older_record);
     var vault: TestVault = .{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(path[0..length], vault.port());
+    try runtime.start(ports.testing.files(path[0..length]), vault.port());
     defer {
         runtime.stop();
         runtime.deinit();
@@ -4835,7 +4816,7 @@ test "denied canonical readback reports one environmental health transition for 
     }, .{ .id = "first" });
     var records: log.testing.Records = .{};
     runtime.log_sink = records.sink();
-    const file = registry_impl.store_file_name;
+    const file = config_file.Config.custom_models.fileName();
     try fixture.tmp.dir.setFilePermissions(std.testing.io, file, .fromMode(0), .{});
     defer fixture.tmp.dir.setFilePermissions(std.testing.io, file, .fromMode(0o600), .{}) catch unreachable;
     if (fixture.tmp.dir.openFile(std.testing.io, file, .{})) |readable| {
@@ -4875,7 +4856,7 @@ test "a preference that cannot be saved publishes no notice of its own" {
     const length = try tmp.dir.realPath(std.testing.io, &path);
     var vault: CleanupTestVault = .{};
     var runtime = Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId());
-    try runtime.start(path[0..length], vault.port());
+    try runtime.start(ports.testing.files(path[0..length]), vault.port());
     defer {
         runtime.stop();
         runtime.deinit();

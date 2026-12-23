@@ -58,6 +58,23 @@ pub fn path(allocator: std.mem.Allocator, root: []const u8, directory: Directory
     return std.fs.path.join(allocator, &.{ root, directory.name() });
 }
 
+/// The absolute path of every registered directory.
+pub const Paths = std.EnumArray(Directory, []const u8);
+
+/// The registered directories of the data directory `root`, each path owned
+/// by the caller (`freePaths`).
+pub fn paths(allocator: std.mem.Allocator, root: []const u8) std.mem.Allocator.Error!Paths {
+    var result: Paths = .initFill("");
+    errdefer freePaths(allocator, &result);
+    for (std.enums.values(Directory)) |directory| result.set(directory, try path(allocator, root, directory));
+    return result;
+}
+
+pub fn freePaths(allocator: std.mem.Allocator, owned: *Paths) void {
+    for (owned.values) |value| allocator.free(value);
+    owned.* = .initFill("");
+}
+
 /// Opens a registered directory, given its own absolute path, making it in
 /// the existing data directory when missing. Follows no link. The caller
 /// owns the handle.

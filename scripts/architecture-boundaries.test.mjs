@@ -1229,7 +1229,10 @@ test("Product Models owns custom providers independently of Account", () => {
     modelsRuntime,
     /\bexecution_generation\b|resolve(?:Default|Probe)Execution|prepareExecution/,
   );
-  assert.match(modelsRegistry, /store_file_name = "models\.json"/);
+  assert.match(
+    read("src/product/config_file.zig"),
+    /\.custom_models => "models\.json"/,
+  );
   assert.doesNotMatch(
     modelsRegistry,
     /legacy_(?:connection|preference)_store_file_name|decodeLegacy|migrateLegacyStores|archiveLegacy/,
@@ -3771,7 +3774,7 @@ test("Account owns platform ports while Application binds Native SDK effects", (
   assert.match(binding, /\.get_refresh_token_fn = getRefreshToken/);
   assert.match(binding, /\.delete_refresh_token_fn = deleteRefreshToken/);
   assert.match(app, /account_platform_binding\.Adapter\.init/);
-  assert.match(app, /models_management\.start\(\s*self\.account_path,/);
+  assert.match(app, /models_management\.start\(\s*self\.modelsFiles\(\),/);
   assert.match(
     app,
     /coordinator\.shutdown\(\);[\s\S]*coordinator\.drain\(\);[\s\S]*binding\.deinit\(\)/,
@@ -4362,7 +4365,7 @@ test("Native SDK use needs no compatibility seam", () => {
   const configFile = read("src/product/config_file.zig");
   assert.match(
     configFile,
-    /files\.move\(self\.io, self\.dir, self\.name, self\.dir, name, \.exclusive, null\)/,
+    /files\.move\(self\.io, dir, self\.name, dir, name, \.exclusive, null\)/,
   );
   const configOwners = [
     "src/product/schedule/persistence.zig",

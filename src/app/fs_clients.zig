@@ -6,15 +6,15 @@
 const fs_engine = @import("metawork_fs_engine");
 
 pub const Client = enum(fs_engine.Client) {
-    settings = 0,
+    // 0 wrote settings.json and 6 web-sites.json: config_files writes every
+    // configuration file now. Neither is reused.
     drafts = 1,
     identity_migration = 2,
     // 3 published the archived Office Skills; retired with them, not reused.
-    // 4 set MCP's damaged files aside; that is config_recovery's now.
+    // 4 set MCP's damaged files aside; that is config_files's now.
     memory = 5,
-    web_sites = 6,
     outputs = 7,
-    config_recovery = 8,
+    config_files = 8,
 };
 
 comptime {

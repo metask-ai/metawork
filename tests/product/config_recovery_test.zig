@@ -18,36 +18,14 @@ const io = testing.io;
 const damaged = "{\"broken\":";
 const saved = "{\"saved\":true}";
 
-fn openScheduledTasks(path: []const u8) !schedule.FileStore {
-    return schedule.FileStore.init(io, path);
-}
-fn openModels(path: []const u8) !models.FileStore {
-    return models.FileStore.init(io, path);
-}
-fn openEfforts(path: []const u8) !models.FileStore {
-    return models.FileStore.initNamed(io, path, "reasoning-efforts.json", .reasoning_efforts);
-}
-fn openConnectors(path: []const u8) !mcp.FileStore {
-    return mcp.FileStore.init(io, path);
-}
-fn openEnablement(path: []const u8) !enablement.FileStore {
-    return enablement.FileStore.init(io, path);
-}
-fn openManagement(path: []const u8) !management.FileStore {
-    return management.FileStore.init(io, path);
-}
-fn openWorkspace(path: []const u8) !workspace.FileStore {
-    return workspace.FileStore.init(io, path);
-}
-
 const owners = .{
-    .{ config_file.Config.scheduled_tasks, schedule.file_name, schedule.max_store_bytes, openScheduledTasks },
-    .{ config_file.Config.custom_models, models.store_file_name, models.max_store_bytes, openModels },
-    .{ config_file.Config.reasoning_efforts, "reasoning-efforts.json", models.max_store_bytes, openEfforts },
-    .{ config_file.Config.connectors, mcp.file_name, mcp.max_store_bytes, openConnectors },
-    .{ config_file.Config.skill_enablement, enablement.file_name, enablement.max_store_bytes, openEnablement },
-    .{ config_file.Config.skill_installations, management.file_name, management.max_store_bytes, openManagement },
-    .{ config_file.Config.automatic_workspaces, workspace.file_name, workspace.max_store_bytes, openWorkspace },
+    .{ config_file.Config.scheduled_tasks, schedule.max_store_bytes, schedule.FileStore },
+    .{ config_file.Config.custom_models, models.max_store_bytes, models.FileStore },
+    .{ config_file.Config.reasoning_efforts, models.max_store_bytes, models.FileStore },
+    .{ config_file.Config.connectors, mcp.max_store_bytes, mcp.FileStore },
+    .{ config_file.Config.skill_enablement, enablement.max_store_bytes, enablement.FileStore },
+    .{ config_file.Config.skill_installations, management.max_store_bytes, management.FileStore },
+    .{ config_file.Config.automatic_workspaces, workspace.max_store_bytes, workspace.FileStore },
 };
 
 const Place = struct {
@@ -71,12 +49,21 @@ const Place = struct {
         try self.tmp.dir.writeFile(io, .{ .sub_path = name, .data = bytes });
     }
 
+    fn file(self: *Place, config: config_file.Config) config_file.File {
+        var result = config_file.testing.file(config, self.path);
+        result.files = self.engine.files(0);
+        return result;
+    }
+
     /// One start of `owner`: what it reads, after setting aside what it could
     /// not use. `save` is then saved when given.
     fn start(self: *Place, comptime owner: anytype, save: ?[]const u8) !?[]u8 {
-        var store = try owner[3](self.path);
-        defer store.deinit();
-        store.adopt(.{ .files = self.engine.files(0) });
+        // As Application hands files out: what interrupted writes left goes first.
+        self.file(owner[0]).sweep();
+        var store: owner[2] = if (owner[0] == .connectors)
+            .{ .registry = self.file(.connectors), .transaction = self.file(.connector_change) }
+        else
+            .{ .file = self.file(owner[0]) };
         const read: ?[]u8 = store.loadAllocWithCause(testing.allocator) catch |err| read: {
             if (!config_file.isDamage(err)) return err;
             try store.setAside(err);
@@ -108,6 +95,11 @@ const Place = struct {
         try testing.expectEqualStrings(expected orelse return error.TestUnexpectedResult, bytes);
     }
 
+    fn unseen(self: *Place, config: config_file.Config) !bool {
+        var storage: config_file.CopyName = undefined;
+        return try config_file.findCopy(io, self.path, config, .unseen, &storage) != null;
+    }
+
     /// The set-aside copies, and that `content` is among them.
     fn copies(self: *Place, content: ?[]const u8) !usize {
         var count: usize = 0;
@@ -126,15 +118,15 @@ const Place = struct {
 
 test "a damaged file is set aside whole and its owner starts again" {
     inline for (owners) |owner| {
-        const oversized: [owner[2] + 1]u8 = @splat(' ');
+        const oversized: [owner[1] + 1]u8 = @splat(' ');
         for ([_][]const u8{ damaged, "", &oversized }) |bytes| {
             var place: Place = undefined;
             try place.init();
             defer place.deinit();
-            try place.write(owner[1], bytes);
+            try place.write(owner[0].fileName(), bytes);
             try testing.expect(try place.start(owner, saved) == null);
             try testing.expectEqual(1, try place.copies(bytes));
-            try testing.expect(try config_file.unseen(io, place.tmp.dir, owner[0]));
+            try testing.expect(try place.unseen(owner[0]));
             try place.expectStart(owner, saved);
             try testing.expectEqual(1, try place.copies(bytes));
         }
@@ -146,9 +138,9 @@ test "a file that cannot be read is left as it is for the next start" {
         var place: Place = undefined;
         try place.init();
         defer place.deinit();
-        try place.write(owner[1], saved);
+        try place.write(owner[0].fileName(), saved);
         {
-            var unreadable = try config_file.testing.Unreadable.hold(place.tmp.dir, owner[1]);
+            var unreadable = try config_file.testing.Unreadable.hold(place.tmp.dir, owner[0].fileName());
             defer unreadable.release();
             if (place.start(owner, null)) |_| return error.TestUnexpectedResult else |_| {}
         }
@@ -162,13 +154,13 @@ test "a damaged file that cannot be set aside stays, and the next start tries ag
         var place: Place = undefined;
         try place.init();
         defer place.deinit();
-        try place.write(owner[1], damaged);
+        try place.write(owner[0].fileName(), damaged);
         {
             engine.testing.arm(.{ .step = .rename, .action = .{ .fail = error.AccessDenied } });
             defer engine.testing.disarm();
             try testing.expectError(error.AccessDenied, place.start(owner, null));
         }
-        try place.expectFile(owner[1], damaged);
+        try place.expectFile(owner[0].fileName(), damaged);
         try testing.expectEqual(0, try place.copies(null));
         try place.expectStart(owner, null);
         try testing.expectEqual(1, try place.copies(damaged));
@@ -180,17 +172,17 @@ test "a start that ends right after setting a file aside is finished by the next
         var place: Place = undefined;
         try place.init();
         defer place.deinit();
-        try place.write(owner[1], damaged);
+        try place.write(owner[0].fileName(), damaged);
         // The rename took place; nothing after it did.
         {
             engine.testing.arm(.{ .step = .sync_parent, .action = .{ .fail = error.Failed } });
             defer engine.testing.disarm();
             if (place.start(owner, null)) |_| {} else |_| {}
         }
-        try place.expectFile(owner[1], null);
+        try place.expectFile(owner[0].fileName(), null);
         try place.expectStart(owner, null);
         try testing.expectEqual(1, try place.copies(damaged));
-        try testing.expect(try config_file.unseen(io, place.tmp.dir, owner[0]));
+        try testing.expect(try place.unseen(owner[0]));
     }
 }
 
@@ -223,24 +215,24 @@ test "the latest three copies of a file are kept, and seeing them hides none" {
     try place.write(".skill-enablement.0123456789abcdef0123456789abcdef.quarantine", "theirs");
     for (0..5) |n| {
         const bytes: [2]u8 = .{ ' ', '0' + @as(u8, @intCast(n)) };
-        const oversized = try testing.allocator.alloc(u8, owner[2] + 1);
+        const oversized = try testing.allocator.alloc(u8, owner[1] + 1);
         defer testing.allocator.free(oversized);
         @memset(oversized, bytes[1]);
-        try place.write(owner[1], oversized);
-        const file = try place.tmp.dir.openFile(io, owner[1], .{ .mode = .read_write });
+        try place.write(owner[0].fileName(), oversized);
+        const file = try place.tmp.dir.openFile(io, owner[0].fileName(), .{ .mode = .read_write });
         try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = (1_700_000_000 + @as(i96, @intCast(n))) * std.time.ns_per_s } } });
         file.close(io);
         try place.expectStart(owner, null);
         try testing.expectEqual(@as(usize, 1) + @min(n + 1, config_file.kept_copies), try place.copies(oversized));
         if (n == 2) {
-            try config_file.acknowledge(place.engine.files(0), io, place.tmp.dir, owner[0]);
-            try testing.expect(!try config_file.unseen(io, place.tmp.dir, owner[0]));
-            try testing.expect(try config_file.hasCopy(io, place.tmp.dir, owner[0]));
-            try testing.expect(!try config_file.hasCopy(io, place.tmp.dir, .custom_models));
+            try config_file.acknowledge(place.engine.files(0), io, place.path, owner[0]);
+            try testing.expect(!try place.unseen(owner[0]));
+            try testing.expect(try place.file(owner[0]).hasCopy());
+            try testing.expect(!try place.file(.custom_models).hasCopy());
             try testing.expectEqual(4, try place.copies(oversized));
         }
     }
-    try testing.expect(try config_file.unseen(io, place.tmp.dir, owner[0]));
+    try testing.expect(try place.unseen(owner[0]));
     var entries = place.tmp.dir.iterate();
     while (try entries.next(io)) |entry| if (std.mem.startsWith(u8, entry.name, ".scheduled-tasks.")) {
         const file = try place.tmp.dir.openFile(io, entry.name, .{});

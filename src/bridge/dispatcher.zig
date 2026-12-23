@@ -278,7 +278,7 @@ pub const SettingsHost = struct {
 };
 
 /// The damaged configuration files that were set aside and that the user was
-/// not told about yet (src/app/config_notices.zig).
+/// not told about yet (src/app/config_files.zig).
 pub const ConfigRecoveryHost = struct {
     context: *anyopaque,
     pending_fn: *const fn (*anyopaque) std.EnumSet(config_file.Config),
@@ -8977,7 +8977,7 @@ test "a provider create answers with the source it committed and the epoch Contr
     var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var vault: Vault = .{};
     control.stopCustomProviders();
-    try control.startCustomProviders(root[0..try tmp.dir.realPath(std.testing.io, &root)], vault.port());
+    try control.startCustomProviders(fixture.models_ports.testing.files(root[0..try tmp.dir.realPath(std.testing.io, &root)]), vault.port());
     defer control.stopCustomProviders();
     var dispatcher = try Dispatcher.init(std.testing.allocator, &control, undefined, undefined, .{
         .context = null,
@@ -9547,10 +9547,8 @@ test "Automatic Workspace root Bridge keeps paths Host-only and mutates by gener
     const custom_len = try tmp.dir.realPathFile(std.testing.io, "custom", &custom_storage);
     const default_root = default_storage[0..default_len];
     const custom_root = custom_storage[0..custom_len];
-    var store: product_control.AutomaticWorkspaceRootConfigurationFileStore = .{
-        .io = std.testing.io,
-        .dir = tmp.dir,
-    };
+    const store_path: config_file.testing.Directory = try .of(tmp.dir);
+    var store: product_control.AutomaticWorkspaceRootConfigurationFileStore = .{ .file = store_path.file(.automatic_workspaces) };
 
     fixture.fake_core.reset();
     const runtime = try fixture.createTestRuntime(.{ .max_sessions = 1 });
@@ -12413,7 +12411,7 @@ test "Skill import admission retains busy confirmation, consumes once, and revok
     const source_path = try source.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(source_path);
     try source.dir.writeFile(std.testing.io, .{ .sub_path = "SKILL.md", .data = "---\nname: demo\ndescription: Demo\n---\nHello.\n" });
-    var store: skill_management.FileStore = .{ .io = std.testing.io, .dir = home.dir };
+    var store: skill_management.FileStore = .{ .file = config_file.testing.file(.skill_installations, home_path) };
     const control = try std.testing.allocator.create(product_control.Runtime);
     defer std.testing.allocator.destroy(control);
     try product_control.TestSupport.skillImportFixture(control, home_path, &store);

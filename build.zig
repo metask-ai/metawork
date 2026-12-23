@@ -785,6 +785,7 @@ pub fn build(b: *std.Build) void {
     });
     skill_import_measurement_module.addImport("metawork_product_control", test_modules.product_control);
     skill_import_measurement_module.addImport("product_skill_management", test_modules.product_skill_management);
+    skill_import_measurement_module.addImport("config_file", existingImport(test_modules.product_skill_management, "config_file"));
     skill_import_measurement_module.addImport("product_skill_package", test_modules.product_skill_package);
     skill_import_measurement_module.link_libc = bundle.link_libc;
     const skill_import_measurement_tests = b.addTest(.{ .root_module = skill_import_measurement_module, .filters = &.{"Skill file lifecycle isolated measurements"} });
@@ -1763,6 +1764,7 @@ fn createLifecycleFixture(
     fixture.addImport("metask_transport", modules.metask_transport);
     fixture.addImport("metawork_product_models_contract", modules.models_contract);
     fixture.addImport("product_models_ports", modules.models_ports);
+    fixture.addImport("config_file", existingImport(modules.models_ports, "config_file"));
     fixture.addImport("event_pump", modules.event_pump);
     fixture.addImport("metask_agentcore", modules.sdk);
     fixture.addImport("product_control_executor", modules.product_control_executor);
@@ -2955,6 +2957,7 @@ fn wireAgentCore(
     config_file.addImport("metawork_fs_contract", app_fs_contract);
     config_file.addImport("metawork_log_contract", metawork_log_contract);
     config_file.addImport("no_follow_file", no_follow_file);
+    models_ports.addImport("config_file", config_file);
     const models_providers = b.createModule(.{
         .root_source_file = b.path("src/product/models/providers.zig"),
         .target = target,
@@ -3299,6 +3302,7 @@ fn wireAgentCore(
     product_skill_runtime.addImport("product_skill_catalog", catalog_snapshot);
     product_skill_runtime.addImport("product_skill_enablement", skill_enablement);
     product_skill_runtime.addImport("product_skill_management", skill_management);
+    product_skill_runtime.addImport("config_file", config_file);
     product_skill_runtime.addImport(
         "product_skill_management_runtime",
         product_skill_management_runtime,
@@ -3552,7 +3556,6 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     mcp_configuration.addImport("metawork_log_contract", metawork_log_contract);
-    mcp_configuration.addImport("no_follow_file", no_follow_file);
     mcp_configuration.addImport("config_file", config_file);
     mcp_configuration.addImport("metawork_http_contract", metawork_http_contract);
     mcp_configuration.addImport("agent_mcp_http_protocol", agent_mcp_http_protocol);

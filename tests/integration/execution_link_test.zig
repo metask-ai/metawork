@@ -1064,8 +1064,7 @@ test "a Skill selected with attachments crosses into the execution process as th
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
     defer allocator.free(root);
-    var skill_enablement_store = try lifecycle.product_skill.enablement.FileStore.init(io, root);
-    defer skill_enablement_store.deinit();
+    var skill_enablement_store: lifecycle.product_skill.enablement.FileStore = .{ .file = lifecycle.config_file.testing.file(.skill_enablement, root) };
     var attachment_store = try product_control.AttachmentFileStore.init(io, allocator, root);
     defer attachment_store.deinit();
     {

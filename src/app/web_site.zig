@@ -27,7 +27,7 @@ const select_start = @import("metawork_select_start");
 const loopback_listen = @import("metawork_loopback_listen");
 const rules = @import("web_site_request.zig");
 const registry = @import("web_site_registry.zig");
-const data_directories = @import("data_directories.zig");
+const config_file = @import("config_file");
 
 pub const PortRange = registry.PortRange;
 
@@ -57,9 +57,8 @@ const max_refused_ports = 64;
 pub const max_url_bytes = "http://".len + rules.loopback_host.len + ":65535/".len + 3 * 255;
 
 pub const Options = struct {
-    files: fs.Files,
-    /// The registry's directory, absolute. Borrowed for the owner's lifetime.
-    directory: []const u8,
+    /// The registry's file, or why it cannot be used in this launch.
+    registry: anyerror!config_file.File,
     ports: PortRange,
     log_sink: ?log.Sink = null,
     /// From accepting a connection to its whole request head.
@@ -205,7 +204,7 @@ pub const Sites = struct {
         defer if (listener_owned) loopback_listen.close(&bound.listener, io_value);
         candidate.put(path, bound.port, now_ms, LiveView{ .sites = self }) catch |err| return self.startFailed(.registry, err);
         var diagnostic: fs.Diagnostic = undefined;
-        registry.commit(self.allocator, io_value, self.options.files, self.options.directory, &candidate, &diagnostic) catch |err| return self.startFailed(.commit, err);
+        registry.commit(self.allocator, self.registryFile(), &candidate, &diagnostic) catch |err| return self.startFailed(.commit, err);
         current.deinit();
         self.registry = candidate;
         adopted = true;
@@ -364,9 +363,16 @@ pub const Sites = struct {
         return loopback_listen.listen(port, 16);
     }
 
+    /// Read and written on the sites' own threads.
+    fn registryFile(self: *Sites) anyerror!config_file.File {
+        var file = try self.options.registry;
+        file.io = self.io();
+        return file;
+    }
+
     fn loadedRegistry(self: *Sites) !*registry.Registry {
         if (self.registry) |*value| return value;
-        self.registry = registry.load(self.allocator, self.io(), self.options.files, self.options.directory, self.options.ports, self.options.log_sink) catch |err|
+        self.registry = registry.load(self.allocator, self.registryFile(), self.options.ports) catch |err|
             return self.startFailed(.registry, err);
         return &self.registry.?;
     }
@@ -761,7 +767,7 @@ const FixtureOptions = struct {
 const Fixture = struct {
     tmp: testing.TmpDir,
     engine: fs_engine.Engine,
-    directory: []u8,
+    directory: [:0]u8,
     workspace: [:0]u8,
     events: Events = .{},
     options: FixtureOptions,
@@ -774,18 +780,17 @@ const Fixture = struct {
         self.engine.init(testing.io);
         try self.tmp.dir.createDirPath(testing.io, "data");
         try self.tmp.dir.createDirPath(testing.io, "workspace/site");
-        const data = try self.tmp.dir.realPathFileAlloc(testing.io, "data", testing.allocator);
-        defer testing.allocator.free(data);
-        self.directory = try data_directories.path(testing.allocator, data, .@"web-sites");
+        self.directory = try self.tmp.dir.realPathFileAlloc(testing.io, "data", testing.allocator);
         self.workspace = try self.tmp.dir.realPathFileAlloc(testing.io, "workspace", testing.allocator);
         self.start();
         return self;
     }
 
     fn start(self: *Fixture) void {
+        var file = config_file.testing.file(.web_sites, self.directory);
+        file.files = self.engine.files(0);
         self.sites.init(testing.allocator, .{
-            .files = self.engine.files(0),
-            .directory = self.directory,
+            .registry = file,
             .ports = self.options.ports,
             .log_sink = self.events.sink(),
             .head_timeout_ms = self.options.head_timeout_ms,
@@ -1285,7 +1290,7 @@ test "web site: a port someone holds is passed over and never handed out; any ot
     try fixture.write("other/index.html", "y");
     const used = try testing.allocator.dupe(u8, fixture.sites.registry.?.used);
     defer testing.allocator.free(used);
-    const path = "data/" ++ registry.directory_name ++ "/" ++ registry.file_name;
+    const path = "data/" ++ comptime config_file.Config.web_sites.fileName();
     const written = try fixture.tmp.dir.readFileAlloc(testing.io, path, testing.allocator, .limited(registry.max_file_bytes));
     defer testing.allocator.free(written);
     BindFaults.reset(0, true);

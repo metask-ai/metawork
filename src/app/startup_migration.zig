@@ -10,6 +10,7 @@ const native_sdk = @import("native_sdk");
 const product_control = @import("metawork_product_control");
 const instance = @import("metawork_app_instance");
 const fs_clients = @import("fs_clients.zig");
+const ConfigFiles = @import("config_files.zig").ConfigFiles;
 
 pub const Migration = struct {
     /// Its own Files client, never shared with another owner.
@@ -50,6 +51,8 @@ pub const AfterLease = struct {
     files: fs.Files,
     /// The canonical data root.
     data_dir: []const u8,
+    /// Where every configuration file is in this launch.
+    configs: *const ConfigFiles,
     sink: ?log.Sink,
 };
 
@@ -69,10 +72,9 @@ pub const BeforeCredentials = struct {
     allocator: std.mem.Allocator,
     files: fs.Files,
     data_dir: []const u8,
-    /// The directory Application gives the Models runtime.
-    models_dir: []const u8,
-    /// The directory Application gives the MCP configuration store.
-    mcp_dir: []const u8,
+    /// Where every configuration file is in this launch: the files each
+    /// owner is handed.
+    configs: *const ConfigFiles,
     runtime: *native_sdk.Runtime,
     sink: ?log.Sink,
 };

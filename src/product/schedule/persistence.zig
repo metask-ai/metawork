@@ -15,40 +15,14 @@ pub const Error = scheduled.Error || error{
     ScheduledTaskStoreEncodeFailed,
 };
 
-pub const file_name = "scheduled-tasks.json";
 pub const FileStoreError = std.mem.Allocator.Error || error{
-    DirectoryUnavailable,
     ReadFailed,
     WriteFailed,
     PersistenceOutcomeUnknown,
 };
 
 pub const FileStore = struct {
-    io: std.Io,
-    dir: std.Io.Dir,
-    recovery: ?config_file.Recovery = null,
-
-    pub fn init(
-        io: std.Io,
-        absolute_directory: []const u8,
-    ) FileStoreError!FileStore {
-        if (!std.fs.path.isAbsolute(absolute_directory))
-            return error.DirectoryUnavailable;
-        const dir = std.Io.Dir.cwd().createDirPathOpen(
-            io,
-            absolute_directory,
-            .{
-                .open_options = .{ .follow_symlinks = false },
-                .permissions = directoryPermissions(),
-            },
-        ) catch return error.DirectoryUnavailable;
-        return .{ .io = io, .dir = dir };
-    }
-
-    pub fn deinit(self: *FileStore) void {
-        self.dir.close(self.io);
-        self.* = undefined;
-    }
+    file: config_file.File,
 
     pub fn loadAlloc(
         self: *FileStore,
@@ -60,27 +34,13 @@ pub const FileStore = struct {
         };
     }
 
-    pub fn loadAllocWithCause(
-        self: *FileStore,
-        allocator: std.mem.Allocator,
-    ) !?[]u8 {
-        return self.configFile().load(allocator);
+    pub fn loadAllocWithCause(self: *FileStore, allocator: std.mem.Allocator) !?[]u8 {
+        return self.file.load(allocator, max_store_bytes);
     }
 
     /// Sets the file aside when its bytes could not be decoded.
     pub fn setAside(self: *FileStore, reason: anyerror) !void {
-        return self.configFile().setAside(reason);
-    }
-
-    /// Before the first read: how to set the file aside, and nothing left of
-    /// a write that was interrupted.
-    pub fn adopt(self: *FileStore, recovery: config_file.Recovery) void {
-        self.recovery = recovery;
-        self.configFile().sweep();
-    }
-
-    fn configFile(self: *FileStore) config_file.File {
-        return .{ .config = .scheduled_tasks, .io = self.io, .dir = self.dir, .name = file_name, .max_bytes = max_store_bytes, .recovery = self.recovery };
+        return self.file.setAside(reason);
     }
 
     pub fn commit(
@@ -99,15 +59,18 @@ pub const FileStore = struct {
     ) !void {
         if (bytes.len == 0 or bytes.len > max_store_bytes)
             return error.WriteFailed;
+        const io = self.file.io;
+        const dir = try self.file.openDirectory();
+        defer dir.close(io);
         var random: [8]u8 = undefined;
-        try std.Io.randomSecure(self.io, &random);
+        try std.Io.randomSecure(io, &random);
         const random_hex = std.fmt.bytesToHex(random, .lower);
         var temp_name_storage: [64]u8 = undefined;
         var name_writer = std.Io.Writer.fixed(&temp_name_storage);
-        try name_writer.print(".{s}.{s}.tmp", .{ self.configFile().config.stem(), random_hex });
+        try name_writer.print(".{s}.{s}.tmp", .{ self.file.config.stem(), random_hex });
         const temp_name = name_writer.buffered();
-        const file = try self.dir.createFile(
-            self.io,
+        const file = try dir.createFile(
+            io,
             temp_name,
             .{
                 .exclusive = true,
@@ -118,31 +81,31 @@ pub const FileStore = struct {
         var file_open = true;
         var temp_exists = true;
         defer {
-            if (file_open) file.close(self.io);
-            if (temp_exists) self.dir.deleteFile(
-                self.io,
+            if (file_open) file.close(io);
+            if (temp_exists) dir.deleteFile(
+                io,
                 temp_name,
             ) catch {};
         }
-        try file.writeStreamingAll(self.io, bytes);
-        try file.sync(self.io);
-        file.close(self.io);
+        try file.writeStreamingAll(io, bytes);
+        try file.sync(io);
+        file.close(io);
         file_open = false;
-        try self.dir.rename(
+        try dir.rename(
             temp_name,
-            self.dir,
-            file_name,
-            self.io,
+            dir,
+            self.file.name,
+            io,
         );
         temp_exists = false;
-        if (!self.syncCommit()) return error.PersistenceOutcomeUnknown;
+        if (!self.syncCommit(io, dir)) return error.PersistenceOutcomeUnknown;
     }
 
-    fn syncCommit(self: *FileStore) bool {
+    fn syncCommit(self: *FileStore, io: std.Io, dir: std.Io.Dir) bool {
         if (builtin.os.tag == .windows) {
-            const file = self.dir.openFile(
-                self.io,
-                file_name,
+            const file = dir.openFile(
+                io,
+                self.file.name,
                 .{
                     .mode = .read_write,
                     .allow_directory = false,
@@ -150,25 +113,18 @@ pub const FileStore = struct {
                     .resolve_beneath = true,
                 },
             ) catch return false;
-            defer file.close(self.io);
-            file.sync(self.io) catch return false;
+            defer file.close(io);
+            file.sync(io) catch return false;
             return true;
         }
         const directory_file: std.Io.File = .{
-            .handle = self.dir.handle,
+            .handle = dir.handle,
             .flags = .{ .nonblocking = false },
         };
-        directory_file.sync(self.io) catch return false;
+        directory_file.sync(io) catch return false;
         return true;
     }
 };
-
-fn directoryPermissions() std.Io.File.Permissions {
-    return if (builtin.os.tag == .windows)
-        .default_dir
-    else
-        .fromMode(0o700);
-}
 
 fn privateFilePermissions() std.Io.File.Permissions {
     return if (builtin.os.tag == .windows)
@@ -778,10 +734,8 @@ test "scheduled task store rejects retired schema 1 shape" {
 test "scheduled task file store atomically replaces and restores bytes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var file_store: FileStore = .{
-        .io = std.testing.io,
-        .dir = tmp.dir,
-    };
+    const file_store_path: config_file.testing.Directory = try .of(tmp.dir);
+    var file_store: FileStore = .{ .file = file_store_path.file(.scheduled_tasks) };
     try file_store.commit(
         "{\"schema_version\":1,\"next_id\":1,\"items\":[]}",
     );

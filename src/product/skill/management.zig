@@ -5,7 +5,6 @@ const builtin = @import("builtin");
 const skill_package = @import("product_skill_package");
 
 pub const schema_version: u8 = 1;
-pub const file_name = "skill-management.json";
 pub const max_store_bytes: usize = 512 * 1024;
 pub const install_id_bytes: usize = 16;
 pub const hash_bytes: usize = std.crypto.hash.sha2.Sha256.digest_length;
@@ -37,7 +36,6 @@ pub const Error = std.mem.Allocator.Error || error{
 };
 
 pub const FileStoreError = std.mem.Allocator.Error || error{
-    DirectoryUnavailable,
     ReadFailed,
     WriteFailed,
     PersistenceOutcomeUnknown,
@@ -1087,25 +1085,9 @@ const CommitFault = enum {
 };
 
 pub const FileStore = struct {
-    io: std.Io,
-    dir: std.Io.Dir,
-    recovery: ?config_file.Recovery = null,
+    file: config_file.File,
     commit_fault: if (builtin.is_test) CommitFault else void =
         if (builtin.is_test) .none else {},
-
-    pub fn init(io: std.Io, absolute_directory: []const u8) FileStoreError!FileStore {
-        if (!std.fs.path.isAbsolute(absolute_directory)) return error.DirectoryUnavailable;
-        const dir = std.Io.Dir.cwd().createDirPathOpen(io, absolute_directory, .{
-            .open_options = .{ .follow_symlinks = false },
-            .permissions = directoryPermissions(),
-        }) catch return error.DirectoryUnavailable;
-        return .{ .io = io, .dir = dir };
-    }
-
-    pub fn deinit(self: *FileStore) void {
-        self.dir.close(self.io);
-        self.* = undefined;
-    }
 
     pub fn loadAlloc(self: *FileStore, allocator: std.mem.Allocator) FileStoreError!?[]u8 {
         return self.loadAllocWithCause(allocator) catch |err| switch (err) {
@@ -1115,23 +1097,12 @@ pub const FileStore = struct {
     }
 
     pub fn loadAllocWithCause(self: *FileStore, allocator: std.mem.Allocator) !?[]u8 {
-        return self.configFile().load(allocator);
+        return self.file.load(allocator, max_store_bytes);
     }
 
     /// Sets the file aside when its bytes could not be decoded.
     pub fn setAside(self: *FileStore, reason: anyerror) !void {
-        return self.configFile().setAside(reason);
-    }
-
-    /// Before the first read: how to set the file aside, and nothing left of
-    /// a write that was interrupted.
-    pub fn adopt(self: *FileStore, recovery: config_file.Recovery) void {
-        self.recovery = recovery;
-        self.configFile().sweep();
-    }
-
-    fn configFile(self: *FileStore) config_file.File {
-        return .{ .config = .skill_installations, .io = self.io, .dir = self.dir, .name = file_name, .max_bytes = max_store_bytes, .recovery = self.recovery };
+        return self.file.setAside(reason);
     }
 
     pub fn commit(self: *FileStore, bytes: []const u8) FileStoreError!void {
@@ -1148,14 +1119,17 @@ pub const FileStore = struct {
             .write_failed => return error.WriteFailed,
             .outcome_unknown => return error.PersistenceOutcomeUnknown,
         };
+        const io = self.file.io;
+        const dir = try self.file.openDirectory();
+        defer dir.close(io);
         var random: [8]u8 = undefined;
-        try std.Io.randomSecure(self.io, &random);
+        try std.Io.randomSecure(io, &random);
         const random_hex = std.fmt.bytesToHex(random, .lower);
         var temp_name_storage: [64]u8 = undefined;
         var name_writer = std.Io.Writer.fixed(&temp_name_storage);
-        try name_writer.print(".{s}.{s}.tmp", .{ self.configFile().config.stem(), random_hex });
+        try name_writer.print(".{s}.{s}.tmp", .{ self.file.config.stem(), random_hex });
         const temp_name = name_writer.buffered();
-        const file = try self.dir.createFile(self.io, temp_name, .{
+        const file = try dir.createFile(io, temp_name, .{
             .exclusive = true,
             .permissions = privateFilePermissions(),
             .resolve_beneath = true,
@@ -1163,35 +1137,35 @@ pub const FileStore = struct {
         var file_open = true;
         var temp_exists = true;
         defer {
-            if (file_open) file.close(self.io);
-            if (temp_exists) self.dir.deleteFile(self.io, temp_name) catch {};
+            if (file_open) file.close(io);
+            if (temp_exists) dir.deleteFile(io, temp_name) catch {};
         }
-        try file.writeStreamingAll(self.io, bytes);
-        try file.sync(self.io);
-        file.close(self.io);
+        try file.writeStreamingAll(io, bytes);
+        try file.sync(io);
+        file.close(io);
         file_open = false;
-        try self.dir.rename(temp_name, self.dir, file_name, self.io);
+        try dir.rename(temp_name, dir, self.file.name, io);
         temp_exists = false;
-        if (!self.syncCommit()) return error.PersistenceOutcomeUnknown;
+        if (!self.syncCommit(io, dir)) return error.PersistenceOutcomeUnknown;
     }
 
-    fn syncCommit(self: *FileStore) bool {
+    fn syncCommit(self: *FileStore, io: std.Io, dir: std.Io.Dir) bool {
         if (builtin.os.tag == .windows) {
-            const file = self.dir.openFile(self.io, file_name, .{
+            const file = dir.openFile(io, self.file.name, .{
                 .mode = .read_write,
                 .allow_directory = false,
                 .follow_symlinks = false,
                 .resolve_beneath = true,
             }) catch return false;
-            defer file.close(self.io);
-            file.sync(self.io) catch return false;
+            defer file.close(io);
+            file.sync(io) catch return false;
             return true;
         }
         const directory_file: std.Io.File = .{
-            .handle = self.dir.handle,
+            .handle = dir.handle,
             .flags = .{ .nonblocking = false },
         };
-        directory_file.sync(self.io) catch return false;
+        directory_file.sync(io) catch return false;
         return true;
     }
 };
@@ -1522,10 +1496,8 @@ fn exercisePreparedRecovery(case: PreparedRecoveryCase) !void {
         target_path_storage[0..target_path_len],
     );
     defer root.deinit();
-    var persistence: FileStore = .{
-        .io = std.testing.io,
-        .dir = persistence_dir.dir,
-    };
+    const persistence_path: config_file.testing.Directory = try .of(persistence_dir.dir);
+    var persistence: FileStore = .{ .file = persistence_path.file(.skill_installations) };
     var transactions = Transactions.init(
         std.testing.io,
         std.testing.allocator,
@@ -1830,7 +1802,8 @@ test "inventory decoder rejects unknown fields and invalid direct entries" {
 test "skill inventory file store atomically replaces bytes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir };
+    const store_path: config_file.testing.Directory = try .of(tmp.dir);
+    var store: FileStore = .{ .file = store_path.file(.skill_installations) };
     try store.commit("{\"schema_version\":1,\"assets\":[]}");
     const restored = (try store.loadAlloc(std.testing.allocator)).?;
     defer std.testing.allocator.free(restored);
@@ -1864,7 +1837,8 @@ test "publish and reconciliation commit install one bounded Skill directory" {
     defer root.deinit();
     var persistence_dir = std.testing.tmpDir(.{});
     defer persistence_dir.cleanup();
-    var persistence: FileStore = .{ .io = std.testing.io, .dir = persistence_dir.dir };
+    const persistence_path: config_file.testing.Directory = try .of(persistence_dir.dir);
+    var persistence: FileStore = .{ .file = persistence_path.file(.skill_installations) };
     var transactions = Transactions.init(
         std.testing.io,
         std.testing.allocator,
@@ -1935,7 +1909,8 @@ test "candidate rejection restores an existing external directory" {
     defer root.deinit();
     var persistence_dir = std.testing.tmpDir(.{});
     defer persistence_dir.cleanup();
-    var persistence: FileStore = .{ .io = std.testing.io, .dir = persistence_dir.dir };
+    const persistence_path: config_file.testing.Directory = try .of(persistence_dir.dir);
+    var persistence: FileStore = .{ .file = persistence_path.file(.skill_installations) };
     var transactions = Transactions.init(
         std.testing.io,
         std.testing.allocator,

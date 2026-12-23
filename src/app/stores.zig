@@ -5,6 +5,7 @@ const product_control = @import("metawork_product_control");
 const schedule_persistence = @import("product_schedule_persistence");
 const mcp_configuration = @import("metawork_product_mcp").contract;
 const config_file = @import("config_file");
+const ConfigFiles = @import("config_files.zig").ConfigFiles;
 const fs = @import("metawork_fs_contract");
 const fs_engine = @import("metawork_fs_engine");
 const skill_enablement = @import("metawork_product_skill").enablement;
@@ -21,8 +22,8 @@ fn openedOrNull(sink: ?log.Sink, store: log.Store, result: anytype) ?@typeInfo(@
     };
 }
 
-/// The Files ports of the stores that reach the disk through one.
-pub const Ports = struct { config_recovery: fs.Files, outputs: fs.Files };
+/// What the stores reach the disk through.
+pub const Ports = struct { configs: *const ConfigFiles, outputs: fs.Files };
 
 pub const Stores = struct {
     allocator: std.mem.Allocator = undefined,
@@ -60,8 +61,7 @@ pub const Stores = struct {
 
     /// `relocation` is a move of the whole data root that the paths history
     /// recorded have not followed yet; history applies it while it loads.
-    /// `history_relocation` says how that went. A damaged configuration file
-    /// is set aside through `ports.config_recovery`.
+    /// `history_relocation` says how that went.
     pub fn initRelocating(
         self: *Stores,
         io: std.Io,
@@ -72,19 +72,14 @@ pub const Stores = struct {
         relocation: ?product_control.HistoryRelocation,
     ) void {
         self.* = .{ .allocator = allocator };
-        const recovery: config_file.Recovery = .{ .files = ports.config_recovery, .log_sink = sink };
+        const configs = ports.configs;
 
-        self.automatic_workspace_configuration =
-            openedOrNull(sink, .workbench_config, product_control.AutomaticWorkspaceRootConfigurationFileStore.init(
-                io,
-                paths.workbenchDir(),
-            ));
-        if (self.automatic_workspace_configuration) |*store| store.adopt(recovery);
-        self.mcp_configuration = openedOrNull(sink, .mcp_configuration, mcp_configuration.FileStore.init(
-            io,
-            paths.mcpDir(),
-        ));
-        if (self.mcp_configuration) |*store| store.adopt(recovery);
+        if (openedOrNull(sink, .workbench_config, configs.file(.automatic_workspaces))) |file|
+            self.automatic_workspace_configuration = .{ .file = file };
+        if (openedOrNull(sink, .mcp_configuration, configs.file(.connectors))) |registry|
+            if (openedOrNull(sink, .mcp_configuration, configs.file(.connector_change))) |transaction| {
+                self.mcp_configuration = .{ .registry = registry, .transaction = transaction };
+            };
 
         // Lock order: Task history, checkpoints, attachments, then file changes.
         self.task = openedOrNull(sink, .history, history_store.Store.init(io, allocator, paths.workbenchDir()));
@@ -130,12 +125,12 @@ pub const Stores = struct {
             .failed;
 
         self.scheduled_task_restore_error = null;
-        self.scheduled_task = schedule_persistence.FileStore.init(io, paths.workbenchDir()) catch |err| failed: {
+        if (configs.file(.scheduled_tasks)) |file| {
+            self.scheduled_task = .{ .file = file };
+        } else |err| {
             self.scheduled_task_restore_error = err;
             log.storageOpenFailed(sink, .schedules, err);
-            break :failed null;
-        };
-        if (self.scheduled_task) |*store| store.adopt(recovery);
+        }
         self.scheduled_task_restored_bytes = if (self.scheduled_task) |*store|
             store.loadAllocWithCause(allocator) catch |err| failed: {
                 self.scheduled_task_restore_error = err;
@@ -145,11 +140,7 @@ pub const Stores = struct {
         else
             null;
 
-        self.skill_management = openedOrNull(sink, .skills, skill_management.FileStore.init(
-            io,
-            paths.workbenchDir(),
-        ));
-        if (self.skill_management) |*store| store.adopt(recovery);
+        if (openedOrNull(sink, .skills, configs.file(.skill_installations))) |file| self.skill_management = .{ .file = file };
         self.skill_management_restore_failed = self.skill_management == null;
         self.skill_management_restored_bytes = if (self.skill_management) |*store|
             store.loadAllocWithCause(allocator) catch |err| failed: {
@@ -160,11 +151,7 @@ pub const Stores = struct {
         else
             null;
 
-        self.skill_enablement = openedOrNull(sink, .skills, skill_enablement.FileStore.init(
-            io,
-            paths.workbenchDir(),
-        ));
-        if (self.skill_enablement) |*store| store.adopt(recovery);
+        if (openedOrNull(sink, .skills, configs.file(.skill_enablement))) |file| self.skill_enablement = .{ .file = file };
         self.skill_enablement_restore_failed = self.skill_enablement == null;
         self.skill_enablement_restored_bytes = if (self.skill_enablement) |*store|
             store.loadAllocWithCause(allocator) catch |err| failed: {
@@ -190,19 +177,14 @@ pub const Stores = struct {
     pub fn deinit(self: *Stores) void {
         const allocator = self.allocator;
         if (self.skill_enablement_restored_bytes) |bytes| self.allocator.free(bytes);
-        if (self.skill_enablement) |*store| store.deinit();
         if (self.skill_management_restored_bytes) |bytes| self.allocator.free(bytes);
-        if (self.skill_management) |*store| store.deinit();
         if (self.scheduled_task_restored_bytes) |bytes| self.allocator.free(bytes);
-        if (self.scheduled_task) |*store| store.deinit();
         if (self.task_restored_history) |*restored| restored.deinit();
         if (self.outputs) |*store| store.deinit();
         if (self.file_change) |*store| store.deinit();
         if (self.attachments) |*store| store.deinit();
         if (self.checkpoint) |*store| store.deinit();
         if (self.task) |*store| store.deinit();
-        if (self.mcp_configuration) |*store| store.deinit();
-        if (self.automatic_workspace_configuration) |*store| store.deinit();
         self.* = .{ .allocator = allocator };
     }
 
@@ -290,8 +272,9 @@ fn testFiles() fs.Files {
     return test_engine.files(0);
 }
 
-fn testPorts() Ports {
-    return .{ .config_recovery = testFiles(), .outputs = testFiles() };
+/// Where `paths` keeps the configuration files.
+fn testConfigs(paths: *const app_paths.Paths) ConfigFiles {
+    return .init(std.testing.io, testFiles(), null, &paths.directories);
 }
 
 fn initTestPaths(paths: *app_paths.Paths, root: []const u8) !void {
@@ -330,7 +313,8 @@ test "SQLite history startup reports incompatible migrations and preserves faile
 
         var records: product_control.TestSupport.RunLog = .{ .only = .@"storage.open_failed" };
         var stores: Stores = undefined;
-        stores.init(io, a, &paths, records.sink(), testPorts());
+        const configs = testConfigs(&paths);
+        stores.init(io, a, &paths, records.sink(), .{ .configs = &configs, .outputs = testFiles() });
         defer stores.deinit();
         try std.testing.expect(stores.task_restore_failed);
         try std.testing.expectEqual(case.err == error.VersionUnknown, stores.task.?.incompatible);
@@ -380,7 +364,8 @@ test "SQLite history records applied migrations and attributes a failed commit t
     for ([_]usize{ version, 0 }) |applied| {
         var opened: log.testing.Records = .{ .only = .@"storage.opened" };
         var stores: Stores = undefined;
-        stores.init(std.testing.io, a, &paths, opened.sink(), testPorts());
+        const configs = testConfigs(&paths);
+        stores.init(std.testing.io, a, &paths, opened.sink(), .{ .configs = &configs, .outputs = testFiles() });
         defer stores.deinit();
         var history_count: usize = 0;
         for (opened.entries[0..opened.count], 0..) |entry, i| {
@@ -431,7 +416,8 @@ test "SQLite history refuses a Product candidate holding a known credential as M
     try initTestPaths(&paths, root);
     defer paths.deinit();
     var stores: Stores = undefined;
-    stores.init(std.testing.io, a, &paths, null, testPorts());
+    const configs = testConfigs(&paths);
+    stores.init(std.testing.io, a, &paths, null, .{ .configs = &configs, .outputs = testFiles() });
     defer stores.deinit();
     var changes: log.testing.Records = .{ .only = .@"storage.health_changed" };
     const control = try a.create(product_control.Runtime);
@@ -592,7 +578,8 @@ const RecoveryFixture = struct {
     }
 
     fn launch(fixture: *RecoveryFixture, stores: *Stores, control: *product_control.Runtime) !void {
-        stores.init(std.testing.io, std.testing.allocator, &fixture.paths, null, testPorts());
+        const configs = testConfigs(&fixture.paths);
+        stores.init(std.testing.io, std.testing.allocator, &fixture.paths, null, .{ .configs = &configs, .outputs = testFiles() });
         errdefer stores.deinit();
         try product_control.TestSupport.initHistoryFixture(std.testing.allocator, control, .{}, .{
             .task_persistence = .{

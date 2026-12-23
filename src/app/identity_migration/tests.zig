@@ -21,10 +21,13 @@ const credentials = @import("credentials.zig");
 const legacy_import = @import("legacy_import.zig");
 const faults_api = @import("faults.zig");
 const app_settings = @import("../settings.zig");
+const data_directories = @import("../data_directories.zig");
+const ConfigFiles = @import("../config_files.zig").ConfigFiles;
 const config_file = @import("config_file");
 
 const testing = std.testing;
 const io = testing.io;
+const settings_directory = data_directories.Directory.settings.name();
 
 const test_services: root.Services = .{
     .account = .{ .old = "metawork-rm-test.old.account", .new = "metawork-rm-test.new.account" },
@@ -263,7 +266,10 @@ const Env = struct {
         defer testing.allocator.free(canonical);
         var legacy_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const legacy_root = if (platform == .macos) root.legacyRootOf(&legacy_buffer, canonical) else null;
-        if (try root.afterLeaseSteps(.{ .io = io, .allocator = testing.allocator, .files = self.files(), .data_dir = canonical, .sink = null }, legacy_root, faults)) |relocation| {
+        var directories = try data_directories.paths(testing.allocator, canonical);
+        defer data_directories.freePaths(testing.allocator, &directories);
+        const configs: ConfigFiles = .init(io, self.files(), null, &directories);
+        if (try root.afterLeaseSteps(.{ .io = io, .allocator = testing.allocator, .files = self.files(), .data_dir = canonical, .configs = &configs, .sink = null }, legacy_root, faults)) |relocation| {
             try testing.expectEqualStrings(canonical, relocation.new_root);
             try testing.expect(std.mem.endsWith(u8, relocation.old_root, legacy.macos_data_directory_name));
             // History's own load, relocation and commit (history_store.zig).
@@ -271,17 +277,12 @@ const Env = struct {
             self.relocations += 1;
             try root.afterHistorySteps(.{ .io = io, .allocator = testing.allocator, .files = self.files(), .data_dir = canonical, .sink = null, .relocation = .relocated }, faults);
         }
-        const models_dir = try std.fs.path.join(testing.allocator, &.{ canonical, "account" });
-        defer testing.allocator.free(models_dir);
-        const mcp_dir = try std.fs.path.join(testing.allocator, &.{ canonical, "mcp" });
-        defer testing.allocator.free(mcp_dir);
         try root.beforeCredentialsSteps(.{
             .io = io,
             .allocator = testing.allocator,
             .files = self.files(),
             .data_dir = canonical,
-            .models_dir = models_dir,
-            .mcp_dir = mcp_dir,
+            .configs = &configs,
             .runtime = undefined,
             .sink = null,
         }, test_services, self.store.store(), if (self.leave) .{ .leave = self.store.presence() } else .{ .move = .{ .reader = self.store.reader(), .retire = self.retire } }, faults);
@@ -298,7 +299,7 @@ const Env = struct {
     fn settingsPath(self: *Env, allocator: std.mem.Allocator) ![]u8 {
         const data_dir = try self.dataDir();
         defer testing.allocator.free(data_dir);
-        return std.fs.path.join(allocator, &.{ data_dir, app_settings.directory_name, app_settings.file_name });
+        return std.fs.path.join(allocator, &.{ data_dir, settings_directory, config_file.Config.settings.fileName() });
     }
 
     fn hasSettingsFile(self: *Env) !bool {
@@ -402,7 +403,7 @@ fn seedData(data_root_path: []const u8) !void {
     try registry.reserveCredentialDeletion(queued_slot);
     const bytes = try models_providers.encodeAlloc(testing.allocator, &registry);
     defer testing.allocator.free(bytes);
-    try data.writeFile(io, .{ .sub_path = "account/" ++ models_providers.store_file_name, .data = bytes });
+    try data.writeFile(io, .{ .sub_path = "account/models.json", .data = bytes });
     try data.writeFile(io, .{ .sub_path = "mcp/registry.json", .data = mcp_registry });
     try data.writeFile(io, .{ .sub_path = "workbench/history-stand-in", .data = "kept" });
 }
@@ -599,7 +600,7 @@ test "identity migration leaves an owner file it cannot read to that owner and m
     var env: Env = undefined;
     try env.init(.windows);
     defer env.deinit();
-    const models_file = try std.fs.path.join(testing.allocator, &.{ env.seeded, "account", models_providers.store_file_name });
+    const models_file = try std.fs.path.join(testing.allocator, &.{ env.seeded, "account", "models.json" });
     defer testing.allocator.free(models_file);
     const original = try std.Io.Dir.cwd().readFileAlloc(io, models_file, testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(original);
@@ -930,7 +931,7 @@ test "identity migration keeps the settings of a root a release keeping them in 
     defer env.deinit();
     // That release makes the directory at every launch, with a file only
     // once the user decides something.
-    const directory = try std.fs.path.join(testing.allocator, &.{ env.seeded, app_settings.directory_name });
+    const directory = try std.fs.path.join(testing.allocator, &.{ env.seeded, settings_directory });
     defer testing.allocator.free(directory);
     try std.Io.Dir.cwd().createDirPath(io, directory);
     try env.launch(.macos, null);
@@ -976,7 +977,7 @@ test "identity migration fills a moved root's settings without holding up histor
     // A file where the settings directory belongs: nothing can be recorded.
     const data_dir = try env.dataDir();
     defer testing.allocator.free(data_dir);
-    const blocker = try std.fs.path.join(testing.allocator, &.{ data_dir, app_settings.directory_name });
+    const blocker = try std.fs.path.join(testing.allocator, &.{ data_dir, settings_directory });
     defer testing.allocator.free(blocker);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = blocker, .data = "" });
     try env.launch(.macos, null);
@@ -1004,14 +1005,13 @@ test "identity migration derives the old root only from the release layout" {
     try testing.expect(root.legacyRootOf(&buffer, "base" ++ sep ++ "Other" ++ sep ++ "Data") == null);
 }
 
-fn credentialsContext(env: *Env, canonical: []const u8, models_dir: []const u8, mcp_dir: []const u8) startup.BeforeCredentials {
+fn credentialsContext(env: *Env, canonical: []const u8, configs: *const ConfigFiles) startup.BeforeCredentials {
     return .{
         .io = io,
         .allocator = testing.allocator,
         .files = env.files(),
         .data_dir = canonical,
-        .models_dir = models_dir,
-        .mcp_dir = mcp_dir,
+        .configs = configs,
         .runtime = undefined,
         .sink = null,
     };
@@ -1022,8 +1022,8 @@ fn credentialsContext(env: *Env, canonical: []const u8, models_dir: []const u8, 
 const LeftForUser = struct {
     env: Env,
     canonical: [:0]u8,
-    models_dir: []u8,
-    mcp_dir: []u8,
+    directories: data_directories.Paths,
+    configs: ConfigFiles,
 
     fn init(self: *LeftForUser) !void {
         try self.env.init(.macos);
@@ -1032,19 +1032,26 @@ const LeftForUser = struct {
         const data_dir = try self.env.dataDir();
         defer testing.allocator.free(data_dir);
         self.canonical = try std.Io.Dir.realPathFileAbsoluteAlloc(io, data_dir, testing.allocator);
-        self.models_dir = try std.fs.path.join(testing.allocator, &.{ self.canonical, "account" });
-        self.mcp_dir = try std.fs.path.join(testing.allocator, &.{ self.canonical, "mcp" });
+        self.directories = try data_directories.paths(testing.allocator, self.canonical);
+        self.configs = .init(io, self.env.files(), null, &self.directories);
     }
 
     fn deinit(self: *LeftForUser) void {
         testing.allocator.free(self.canonical);
-        testing.allocator.free(self.models_dir);
-        testing.allocator.free(self.mcp_dir);
+        data_directories.freePaths(testing.allocator, &self.directories);
         self.env.deinit();
     }
 
     fn context(self: *LeftForUser) startup.BeforeCredentials {
-        return credentialsContext(&self.env, self.canonical, self.models_dir, self.mcp_dir);
+        return credentialsContext(&self.env, self.canonical, &self.configs);
+    }
+
+    /// What `config`'s owner finds in its file.
+    fn write(self: *LeftForUser, config: config_file.Config, bytes: []const u8) !void {
+        const file = try self.configs.file(config);
+        var dir = try std.Io.Dir.openDirAbsolute(io, file.directory, .{});
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = file.name, .data = bytes });
     }
 
     fn run(self: *LeftForUser, action: legacy_import.Action) !legacy_import.Description {
@@ -1134,13 +1141,16 @@ test "identity migration has nothing to import without a record or where nothing
     defer env.deinit();
     const data_dir = try env.dataDir();
     defer testing.allocator.free(data_dir);
-    const before = try legacy_import.run(credentialsContext(&env, data_dir, data_dir, data_dir), test_services, env.store.store(), env.store.presence(), .request);
-    try testing.expectEqual(legacy_import.Description{}, before);
-    try env.launch(.windows, null);
     const canonical = try std.Io.Dir.realPathFileAbsoluteAlloc(io, data_dir, testing.allocator);
     defer testing.allocator.free(canonical);
-    const after = try legacy_import.run(credentialsContext(&env, canonical, canonical, canonical), test_services, env.store.store(), env.store.presence(), .request);
-    try testing.expectEqual(legacy_import.Description{}, after);
+    var directories = try data_directories.paths(testing.allocator, canonical);
+    defer data_directories.freePaths(testing.allocator, &directories);
+    for (0..2) |launched| {
+        if (launched != 0) try env.launch(.windows, null);
+        const configs: ConfigFiles = .init(io, env.files(), null, &directories);
+        const offered = try legacy_import.run(credentialsContext(&env, canonical, &configs), test_services, env.store.store(), env.store.presence(), .request);
+        try testing.expectEqual(legacy_import.Description{}, offered);
+    }
 }
 
 test "identity migration never moves the placeholder a retired entry holds" {
@@ -1204,9 +1214,7 @@ test "identity migration settles what no longer waits at every launch, reading n
     try left.env.store.put(test_services.account.new, token_account, "token-two");
     try left.env.store.put(test_services.mcp.new, mcp_locator, "entered-again");
     // The Models file is gone (set aside, say): its old key stays as evidence.
-    var data = try std.Io.Dir.cwd().openDir(io, left.models_dir, .{});
-    try data.deleteFile(io, models_providers.store_file_name);
-    data.close(io);
+    try (try left.configs.file(.custom_models)).setAside(error.InvalidData);
     const reads = left.env.store.old_reads;
     try left.settle();
     try testing.expectEqual(reads, left.env.store.old_reads);
@@ -1284,9 +1292,7 @@ test "identity migration keeps the old key of a provider whose models.json was d
     defer left.deinit();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var data = try std.Io.Dir.cwd().openDir(io, left.models_dir, .{});
-    defer data.close(io);
-    try data.writeFile(io, .{ .sub_path = models_providers.store_file_name, .data = "damaged" });
+    try left.write(.custom_models, "damaged");
     var vault: UntouchedVault = .{};
     // The first launch sets the file aside, the second writes one that does
     // not list the provider, and the third finds that one.
@@ -1295,13 +1301,12 @@ test "identity migration keeps the old key of a provider whose models.json was d
         try testing.expectEqualStrings("live-key", left.env.store.value(test_services.models.old, live_slot).?);
         var models = ModelsRuntime.init(testing.allocator, io, std.Thread.getCurrentId());
         defer models.deinit();
-        models.config_recovery = config_file.testing.recovery(null);
-        try models.start(left.models_dir, vault.port());
+        try models.start(.{ .custom_models = left.configs.file(.custom_models), .reasoning_efforts = left.configs.file(.reasoning_efforts) }, vault.port());
         defer models.stop();
         try testing.expectEqual(.ready, models.view().persistence_health);
         try testing.expectEqual(0, models.views().len);
         if (launch == 1) try landCatalog(&models);
-        const written = try models_providers.readCredentialAccounts(arena.allocator(), io, data);
+        const written = try models_providers.readCredentialAccounts(arena.allocator(), try left.configs.file(.custom_models));
         try testing.expectEqual(launch != 0, written != null);
         if (written) |accounts| try testing.expectEqual(0, accounts.live.len);
     }
@@ -1319,18 +1324,14 @@ const other_connector =
 ;
 
 test "identity migration keeps the old secret of a connector while a damaged file is set aside" {
-    for ([_][]const u8{ mcp_configuration.file_name, mcp_configuration.transaction_file_name }) |damaged| {
+    for ([_]config_file.Config{ .connectors, .connector_change }) |damaged| {
         var left: LeftForUser = undefined;
         try left.init();
         defer left.deinit();
         {
-            var data = try std.Io.Dir.cwd().openDir(io, left.mcp_dir, .{});
-            defer data.close(io);
-            try data.writeFile(io, .{ .sub_path = damaged, .data = "damaged" });
-            var connectors = try mcp_configuration.FileStore.init(io, left.mcp_dir);
-            defer connectors.deinit();
-            connectors.adopt(config_file.testing.recovery(null));
-            if (std.mem.eql(u8, damaged, mcp_configuration.file_name))
+            try left.write(damaged, "damaged");
+            var connectors: mcp_configuration.FileStore = .{ .registry = try left.configs.file(.connectors), .transaction = try left.configs.file(.connector_change) };
+            if (damaged == .connectors)
                 try connectors.setAside(error.StoreCorrupt)
             else
                 try connectors.setAsideTransaction(error.TransactionCorrupt);
@@ -1354,10 +1355,8 @@ test "identity migration retires the old entries of what the user removed" {
         defer registry.deinit();
         const bytes = try models_providers.encodeAlloc(testing.allocator, &registry);
         defer testing.allocator.free(bytes);
-        var data = try std.Io.Dir.cwd().openDir(io, left.canonical, .{});
-        defer data.close(io);
-        try data.writeFile(io, .{ .sub_path = "account/" ++ models_providers.store_file_name, .data = bytes });
-        try data.writeFile(io, .{ .sub_path = "mcp/" ++ mcp_configuration.file_name, .data = other_connector });
+        try left.write(.custom_models, bytes);
+        try left.write(.connectors, other_connector);
     }
     const reads = left.env.store.old_reads;
     try left.settle();

@@ -638,8 +638,10 @@ test "Skill records nobody can decode are set aside, and stay while that fails" 
         defer storage.cleanup();
         var root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const root = root_storage[0..try storage.dir.realPath(std.testing.io, &root_storage)];
-        var management_store: management.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
-        var enablement_store: enablement.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
+        const management_store_path: config_file.testing.Directory = try .of(storage.dir);
+        var management_store: management.FileStore = .{ .file = management_store_path.file(.skill_installations) };
+        const enablement_store_path: config_file.testing.Directory = try .of(storage.dir);
+        var enablement_store: enablement.FileStore = .{ .file = enablement_store_path.file(.skill_enablement) };
         try management_store.commit(damaged[0]);
         try enablement_store.commit(damaged[1]);
         var records: log.testing.Records = .{};
@@ -701,7 +703,8 @@ test "an enablement store 0.3.8 wrote is read as it is, with office enabled by d
     };
     var storage = std.testing.tmpDir(.{});
     defer storage.cleanup();
-    var file_store: enablement.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
+    const file_store_path: config_file.testing.Directory = try .of(storage.dir);
+    var file_store: enablement.FileStore = .{ .file = file_store_path.file(.skill_enablement) };
     // The user turned off docx and review; one Workspace turned review back
     // on and pptx off.
     const written = "{\"schema\":1,\"last_revision\":5,\"user\":{\"policy_revision\":3,\"disabled_skill_policy_keys\":[\"docx\",\"review\"]},\"workspaces\":[{\"workspace_id\":7,\"policy_revision\":5,\"enabled_override_skill_policy_keys\":[\"review\"],\"disabled_override_skill_policy_keys\":[\"pptx\"]}]}";

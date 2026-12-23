@@ -41,7 +41,6 @@ const std = @import("std");
 const native_sdk = @import("native_sdk");
 const log = @import("metawork_log_contract");
 const account_store = @import("account_credential_store");
-const config_file = @import("config_file");
 const models_providers = @import("product_models_providers");
 const mcp_configuration = @import("metawork_product_mcp").contract;
 const startup = @import("../startup_migration.zig");
@@ -250,9 +249,7 @@ fn importable(a: std.mem.Allocator, context: startup.BeforeCredentials, comptime
     switch (owner) {
         .models => return waiting,
         .mcp => {
-            var dir = (try openOptional(context.io, context.mcp_dir)) orelse return &.{};
-            defer dir.close(context.io);
-            const entered = (try mcp_configuration.readEnteredSecretLocators(a, context.io, dir, mcp_startup.configuration_limits)) orelse return &.{};
+            const entered = (try mcp_configuration.readEnteredSecretLocators(a, try context.configs.file(.connectors), mcp_startup.configuration_limits)) orelse return &.{};
             var accounts: std.ArrayList([]const u8) = .empty;
             for (waiting) |account| if (contains(entered, account)) try accounts.append(a, account);
             return accounts.items;
@@ -273,26 +270,14 @@ fn referred(a: std.mem.Allocator, context: startup.BeforeCredentials, comptime o
             return accounts;
         },
         .models => {
-            var dir = (try openOptional(context.io, context.models_dir)) orelse return null;
-            defer dir.close(context.io);
-            if (try config_file.hasCopy(context.io, dir, .custom_models)) return null;
-            const accounts = (try models_providers.readCredentialAccounts(a, context.io, dir)) orelse return null;
+            if (try context.configs.hasCopy(.custom_models)) return null;
+            const accounts = (try models_providers.readCredentialAccounts(a, try context.configs.file(.custom_models))) orelse return null;
             return accounts.live;
         },
         .mcp => {
-            var dir = (try openOptional(context.io, context.mcp_dir)) orelse return null;
-            defer dir.close(context.io);
-            for ([_]config_file.Config{ .connectors, .connector_change }) |config|
-                if (try config_file.hasCopy(context.io, dir, config)) return null;
-            return try mcp_configuration.readCredentialLocators(a, context.io, dir, mcp_startup.configuration_limits);
+            if (try context.configs.hasCopy(.connectors) or try context.configs.hasCopy(.connector_change)) return null;
+            return try mcp_configuration.readCredentialLocators(a, try context.configs.file(.connectors), try context.configs.file(.connector_change), mcp_startup.configuration_limits);
         },
         else => @compileError("not a credential owner"),
     }
-}
-
-fn openOptional(io: std.Io, path: []const u8) !?std.Io.Dir {
-    return std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => err,
-    };
 }
