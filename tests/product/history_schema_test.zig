@@ -55,6 +55,124 @@ fn temporaryPath(allocator: std.mem.Allocator, dir: std.Io.Dir) ![]const u8 {
     return std.fs.path.join(allocator, &.{ bytes[0..len], "history.db" });
 }
 
+/// Every merged history migration: its name and the SHA-256 of its SQL. A
+/// store records the same facts for each migration it ran, and one whose
+/// record no longer agrees does not open. So a line here never changes; a new
+/// migration appends its own.
+const merged_migrations = [_]struct { []const u8, []const u8 }{
+    .{ "product_history", "37c9fa21f1946091a4dca77dbad791469f997e42f776c839ed5da02767bc0682" },
+    .{ "run_model_error", "81122f40bfb7e36dbb200a86bb958e0dbb2abf83324d72bf33f9f45c9ec07a2c" },
+    .{ "workspace_project_removal", "0eff4abc36e1128454d56fa4c85c5512958ae3d31e08709d3d2228188ca584c8" },
+    .{ "generated_video_references", "341283289e62f1ae2c77f4fbf0c45b04f083a66533608f7a645bd5a5e66a1c71" },
+    .{ "input_submission_failure", "20b51acd9276f32c0b6b7df16a679445ac9b7b8696decc0d46b8cdd60d7963bf" },
+    .{ "input_admission_failure_categories", "ed401c63d162c23f4147486b60c6a1fd075b07adbdfd885edf23893c953b113f" },
+    .{ "input_failure_history_domain", "2bfd2a8b3b473f4ff276d42b2ce6d98330eea9eae55ce34825754e51f3238a06" },
+    .{ "run_cause_approval_mode_change", "5d45ddfaa082e07ad1b1e82e129a390a47d03e664034d4ecf8cbe33286f5654c" },
+    .{ "attachment_media_identity", "8cfdaaca4e37ae88176a74414491217dcb6cb99f477cde455529d630c69cab2f" },
+    .{ "conversation_position", "ee33233714d871758c93aaaaebdfcb5060d084816bd9f2ea8c4ef479ba625e71" },
+    .{ "run_output_updates", "a81fad1f1b74beac75ecf1c7756db041ffd326ce98c124d512d320cc071805d5" },
+    .{ "task_project_membership", "3ff5cca5d4b394851d8694ca7be3f719de7d086f9bd1e66cb6950677418390a7" },
+    .{ "multimodal_skill_selection", "9b7a9bf18aa6981003c4e2ac0d3a2272caae5cdcb8d53c89778bbf2949a1d18c" },
+    .{ "unbounded_run_tools", "5df29871425dc90d471ed6baa2e196229d51ec453acf927d871245a91a0610e9" },
+    .{ "task_handoff", "da8e856e719050cc8b4481a5727c0c7578f05f5bf058f55ab84a7790884f6755" },
+    .{ "run_cause_account_logout", "0b901ecb1662c1069fa94c13860bd287ec9d7ab5a15addfa34b936ae642ac13a" },
+    .{ "attachment_original_identity", "0710631499c687fc9ac1adbd2bcc59df3db4250cd9ef68c63c3555ad8d42b3a6" },
+    .{ "run_process", "5b01c1fabf53f255a62e157adad618fc65f6c7ed3dc825b364da5403ff363f6e" },
+    .{ "live_profile_run", "e1c3ab7e179a61a72df970ea0c5e2b77642063964f2e0fbf16a7b91524f00c6b" },
+    .{ "run_budget_causes", "049428aaea9addb34a7cb854b59c2250e6fdcb02d389fdbce41c6b293292e22d" },
+    .{ "task_project_pinning", "083fda6ac80e637f3f2db134f53a7313a0fe8e0f610744aad2b691ed8fa20ddb" },
+    .{ "run_environment_fault", "51f8bdb58490d32f667b5379efc6221ca98f47ac0e6bc00cad06c4fff70202bc" },
+    .{ "owned_task_floor", "81ed26510fcb093bca8d6ab36e0033f31996bf94db348a00efb525722a3818b4" },
+    .{ "task_permission_grants", "adc77a7a6c53ee8106ac8d7f8b7dde4478776212a32a9ed573cccf3174b64d46" },
+    .{ "permission_reads_and_fetches", "6da121ca69801e12e303210121dfa8592eb9078e7436e277fca608106bb8eeab" },
+    .{ "data_root_relocations", "e337f67d6d2523558a6ae8842db358a15cb871f06164d80613093c31fdc40aed" },
+    .{ "unattended_approval", "f7cb822a5fe8c88e3249a5b4b45b0972d9f3d5164a118f580265fd3e86bef9b6" },
+    .{ "permission_review_audit", "53a4bcd709b2b05f5a30dbf8f12f1f279641a1ed47854611b9308aa876573cc8" },
+    .{ "default_approval_mode_reset", "4aa23aa5da178c5ae2b7730512898c9441468de7aab8dd682440f111c2572267" },
+    .{ "output_kinds_and_places", "a6cf7dc5b11805d75f3dfd9395ce364c7a7452f8c114ef31e1633133d735158c" },
+    .{ "run_recovery", "49128da3f348964fbe08db12be359065c8d2b3daa0c492a0db3ec79647d66b46" },
+    .{ "checkpoint_message_count", "a1f6dd069b0ffaf6fe2c27a795ccdfe06d11d0317ff32bc06c63d3bfd990d214" },
+    .{ "checkpoint_context", "c701607b1addc2e721275579de9a873666c431c18c1f721d9122f9e6f20b181b" },
+    .{ "run_tool_mcp_name", "e180ecf43e4819a1a2fe1f92eb27cc975a10d5eed14052ad92a4a6c83331f6d6" },
+};
+
+test "a merged history migration never changes" {
+    for (schema.migrations, 0..) |migration, index| {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(migration.sql, &digest, .{});
+        const actual = std.fmt.bytesToHex(digest, .lower);
+        if (index >= merged_migrations.len) {
+            std.debug.print("migration {d} is new; append its line to merged_migrations:\n    .{{ \"{s}\", \"{s}\" }},\n", .{ migration.version, migration.name, actual });
+            return error.MigrationNotRecorded;
+        }
+        const name, const merged = merged_migrations[index];
+        if (std.mem.eql(u8, name, migration.name) and std.mem.eql(u8, merged, &actual)) continue;
+        std.debug.print("migration {d} ({s}) changed after it was merged; put it back and append a new one\n", .{ migration.version, name });
+        return error.MergedMigrationChanged;
+    }
+    try std.testing.expectEqual(merged_migrations.len, schema.migrations.len);
+}
+
+test "every later migration keeps what the last release wrote" {
+    // 0.3.10 shipped the first 30. A migration that means to change what is
+    // stored says so in the state expected here, or in a test of its own when
+    // it touches a field this state leaves out.
+    const released = 30;
+    const tables = [_][]const u8{ "history_state", "workspaces", "tasks", "runs", "run_tools", "run_thinking", "run_file_changes", "task_compacts", "task_ui_history", "task_permission_grants", "task_input_submissions", "run_additional_inputs", "retained_records", "data_root_relocations" };
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    const state = try history.fixture(a);
+    const task = &state.tasks[0];
+    const run = &task.runs[0];
+    const record = &task.ui_history[0];
+    var thinking = [_]history.wire.ThinkingWire{.{ .order = run.next_activity_order, .after_output_count = 0, .text = "first thought", .bytes = 13, .elapsed_ms = 27, .redacted = true, .truncated = false }};
+    run.next_activity_order += 1;
+    run.thinking = &thinking;
+    run.tools[0].after_output_count = 0;
+    var outputs = [_]history.wire.OutputWire{.{ .id = "01" ** 16, .locator = "report.docx", .kind = "file", .anchor = null, .size_bytes = 42, .sha256 = "ab" ** 32, .redacted = false }};
+    run.outputs = &outputs;
+    run.model_error = modelErrorFixture();
+    task.handoff = .{ .account = "a" ** 64, .ids = &.{ "new", "old" }, .preferred = true };
+    task.creation_receipt = @splat(17);
+    task.model_intent = .{ .source_id = "metask", .model_id = "next-model", .revision = 7 };
+    task.pinned = true;
+    var grants = [_]history.wire.PermissionGrantWire{.{ .schema = 1, .id = 5, .effect = "allow", .kind = "exact_call", .tool_namespace = "builtin", .tool_name = "Read", .tool_binding = "read-route", .key = "a" ** 64, .run_id = record.run_id, .request_id = record.request_id }};
+    task.permission_grants = &grants;
+    record.answered_by = "policy";
+    record.policy_basis = "grant";
+    record.grant_id = 5;
+    var before: [tables.len]?i64 = undefined;
+    {
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..released]);
+        defer old.destroy() catch unreachable;
+        try insertAtVersion(a, old.capability(), state, released);
+        // Two kinds of row the state does not carry.
+        const beside = [_]sql.Mutation{
+            .{ .statement = .{ .sql = "INSERT INTO retained_records(kind,id,occurrence,recent_order,payload) VALUES('task',X'0000000000000001',0,X'0000000000000001',X'ff')" } },
+            .{ .statement = .{ .sql = "INSERT INTO data_root_relocations(old_root,new_root) VALUES(X'2F6F6C64',X'2F6E6577')" } },
+        };
+        try std.testing.expectEqual(sql.MutationOutcome.committed, old.capability().mutate(&beside));
+        inline for (tables, &before) |table, *rows| {
+            rows.* = try rowCount(old.capability(), table);
+            try std.testing.expect(rows.*.? != 0);
+        }
+    }
+    const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer db.destroy() catch unreachable;
+    try expectSame(a, db.capability(), state);
+    inline for (tables, before) |table, rows| try std.testing.expectEqual(rows, try rowCount(db.capability(), table));
+}
+
+fn rowCount(database: sql.Database, comptime table: []const u8) !?i64 {
+    var count: Count = .{};
+    try std.testing.expectEqual(sql.QueryOutcome.ok, database.query("SELECT COUNT(*) FROM " ++ table, &.{}, count.receiver()));
+    return count.value;
+}
+
 test "v17 tool anchors stay unknown and new process rows round trip" {
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();

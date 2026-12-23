@@ -1404,6 +1404,22 @@ test "inbox cache: a page keeps to its size and text budget; changes go on from 
     try testing.expect(reads >= 2);
 }
 
+test "inbox cache: a merged migration never changes" {
+    // Name and SHA-256 of the SQL, one line each; a new migration appends its
+    // own. A cache that ran another text is thrown away and fetched again.
+    const merged = [_]struct { []const u8, []const u8 }{
+        .{ "message_cache", "a5a67059185a0d1b36f6e6592f40985aef4c74ee9e5620f2b3b719afacfbc2a9" },
+        .{ "rebuild_receipt_keys", "2bcf2c342bd445e715fe802bce228b0143649122d85bb231ce53ede30b1fbae1" },
+    };
+    try testing.expectEqual(merged.len, migrations.len);
+    for (migrations, merged) |migration, expected| {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(migration.sql, &digest, .{});
+        try testing.expectEqualStrings(expected[0], migration.name);
+        try testing.expectEqualStrings(expected[1], &std.fmt.bytesToHex(digest, .lower));
+    }
+}
+
 test "inbox cache: upgrading v1 rebuilds each scope and preserves the connection owner" {
     var temp = testing.tmpDir(.{});
     defer temp.cleanup();
