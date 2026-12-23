@@ -4478,6 +4478,86 @@ test("AgentCore owns Run dates without a Host clock or timezone seam", () => {
   );
 });
 
+// docs/data-storage.md, "放哪里": each owner of a user configuration file is
+// handed that one file (src/product/config_file.zig, `File`). It never looks
+// at where the file is, and writes it in no other way.
+const configFileOwners = [
+  "src/product/schedule/persistence.zig",
+  "src/product/models/providers.zig",
+  "src/product/models/runtime.zig",
+  "src/product/models/ports.zig",
+  "src/product/mcp/configuration.zig",
+  "src/product/skill/enablement.zig",
+  "src/product/workspace/configuration.zig",
+  "src/app/settings.zig",
+  "src/app/web_site_registry.zig",
+  "src/app/mcp_startup.zig",
+  "src/app/stores.zig",
+];
+
+function configFileOwnerViolations(file, source) {
+  const code = zigWithoutTests(source);
+  // An owner's store, where it has one: beside it are its test helpers.
+  const store =
+    code.match(
+      /\npub const (?:FileStore|Store) = struct \{[\s\S]*?\n\};/u,
+    )?.[0] ?? code;
+  // These two only pass their files on.
+  const passesOn = [
+    "src/app/stores.zig",
+    "src/product/models/runtime.zig",
+  ].includes(file);
+  return [
+    ...store.matchAll(
+      /\b(?:file|registry|transaction)\.(?:directory|name|files)\b/gu,
+    ),
+    ...(passesOn
+      ? []
+      : store.matchAll(
+          /\b(?:createDirPathOpen|openDirAbsolute|createFile|deleteFile)\(|\.rename\(/gu,
+        )),
+  ].map(([use]) => `${file}: ${use}`);
+}
+
+/** Only Application's composition says where a configuration file is. */
+function configDirectoryViolations(file, source) {
+  if (["src/app/config_files.zig", "src/app/earlier_places.zig"].includes(file))
+    return [];
+  return [
+    ...zigWithoutTests(source).matchAll(
+      /\b(?:directory|get|path)\((?:[^()]*,\s*)?\.(?:settings|account|mcp)\)/gu,
+    ),
+  ].map(([use]) => `${file}: ${use}`);
+}
+
+test("a configuration file's owner is handed that one file, and no path", () => {
+  for (const file of configFileOwners)
+    assert.deepEqual(configFileOwnerViolations(file, read(file)), [], file);
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(configDirectoryViolations(file, read(file)), [], file);
+  for (const source of [
+    "const dir = try std.Io.Dir.openDirAbsolute(io, self.file.directory, .{});",
+    "try dir.rename(temp_name, dir, target, io);",
+    "const file = try dir.createFile(io, temp_name, .{});",
+    "const beside = self.registry.name;",
+  ])
+    assert.notDeepEqual(
+      configFileOwnerViolations(configFileOwners[0], source),
+      [],
+      source,
+    );
+  for (const source of [
+    "const settings = paths_state.directory(.settings);",
+    "const mcp = directories.get(.mcp);",
+    "const path = try data_directories.path(allocator, root, .account);",
+  ])
+    assert.notDeepEqual(
+      configDirectoryViolations("src/app.zig", source),
+      [],
+      source,
+    );
+});
+
 // docs/data-storage.md, "放哪里": a module is handed its own registered
 // directory (src/app/data_directories.zig), never the data directory.
 const wholeDataDirectoryUses = (source) =>

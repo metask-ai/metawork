@@ -156,9 +156,21 @@ pub const File = struct {
         return self.files.replace(self.io, dir, self.name, fs.Prefix.parse(self.config.stem()).?, bytes, diagnostic);
     }
 
-    /// The directory, for an owner that still writes its own way.
-    pub fn openDirectory(self: File) !std.Io.Dir {
-        return open(self.io, self.directory, false);
+    /// `replace` for an owner that only tells a write nobody can confirm from
+    /// one that failed.
+    pub fn commit(self: File, bytes: []const u8) !void {
+        self.replace(bytes, null) catch |err| return if (err == error.OutcomeUnknown) error.PersistenceOutcomeUnknown else err;
+    }
+
+    /// Removes the file, durably. No file is no error.
+    pub fn remove(self: File) !void {
+        var dir = open(self.io, self.directory, false) catch |err| return if (err == error.FileNotFound) {} else err;
+        defer dir.close(self.io);
+        self.files.remove(self.io, dir, self.name, null) catch |err| return switch (err) {
+            error.NotFound => {},
+            error.OutcomeUnknown => error.PersistenceOutcomeUnknown,
+            else => err,
+        };
     }
 
     /// Sets the file aside because of `reason`, for an owner that could not
@@ -395,6 +407,91 @@ pub const testing = if (builtin.is_test) struct {
 
         pub fn file(self: *const Directory, config: Config) File {
             return testing.file(config, self.path());
+        }
+    };
+
+    /// `inner` as a process that ends after `left` changes leaves the disk:
+    /// nothing after them happens. With `unconfirmed`, one more change
+    /// happens, and nobody can confirm it.
+    pub const Interrupted = struct {
+        inner: fs.Files,
+        left: usize,
+        unconfirmed: bool = false,
+        /// Whether something was left undone.
+        stopped: bool = false,
+
+        const Turn = enum { done, unconfirmed, never };
+
+        const interrupted_vtable: fs.Files.VTable = vtable: {
+            var table: fs.Files.VTable = undefined;
+            table.ensure_dir = ensureDir;
+            table.open_dir = openDir;
+            table.replace = @This().replace;
+            table.move = @This().move;
+            table.remove = @This().remove;
+            table.sweep = @This().sweep;
+            break :vtable table;
+        };
+
+        pub fn files(self: *Interrupted) fs.Files {
+            return .{ .context = self, .vtable = &interrupted_vtable };
+        }
+
+        fn turn(self: *Interrupted) Turn {
+            if (self.stopped) return .never;
+            if (self.left != 0) {
+                self.left -= 1;
+                return .done;
+            }
+            self.stopped = true;
+            return if (self.unconfirmed) .unconfirmed else .never;
+        }
+
+        fn of(context: *anyopaque) *Interrupted {
+            return @ptrCast(@alignCast(context));
+        }
+
+        fn ensureDir(context: *anyopaque, io: std.Io, parent: std.Io.Dir, name: []const u8, diagnostic: ?*fs.Diagnostic) fs.Error!std.Io.Dir {
+            const self = of(context);
+            const now = self.turn();
+            if (now == .never) return error.Failed;
+            const made = try self.inner.ensureDir(io, parent, name, diagnostic);
+            if (now == .done) return made;
+            made.close(io);
+            return error.OutcomeUnknown;
+        }
+
+        fn openDir(context: *anyopaque, io: std.Io, parent: std.Io.Dir, name: []const u8, options: fs.OpenDirOptions, diagnostic: ?*fs.Diagnostic) fs.Error!std.Io.Dir {
+            return of(context).inner.openDir(io, parent, name, options, diagnostic);
+        }
+
+        fn replace(context: *anyopaque, io: std.Io, dir: std.Io.Dir, name: []const u8, prefix: fs.Prefix, bytes: []const u8, diagnostic: ?*fs.Diagnostic) fs.Error!void {
+            const self = of(context);
+            const now = self.turn();
+            if (now == .never) return error.Failed;
+            try self.inner.replace(io, dir, name, prefix, bytes, diagnostic);
+            if (now == .unconfirmed) return error.OutcomeUnknown;
+        }
+
+        fn move(context: *anyopaque, io: std.Io, from_dir: std.Io.Dir, from: []const u8, to_dir: std.Io.Dir, to: []const u8, mode: fs.Mode, diagnostic: ?*fs.Diagnostic) fs.Error!void {
+            const self = of(context);
+            const now = self.turn();
+            if (now == .never) return error.Failed;
+            try self.inner.move(io, from_dir, from, to_dir, to, mode, diagnostic);
+            if (now == .unconfirmed) return error.OutcomeUnknown;
+        }
+
+        fn remove(context: *anyopaque, io: std.Io, dir: std.Io.Dir, name: []const u8, diagnostic: ?*fs.Diagnostic) fs.Error!void {
+            const self = of(context);
+            const now = self.turn();
+            if (now == .never) return error.Failed;
+            try self.inner.remove(io, dir, name, diagnostic);
+            if (now == .unconfirmed) return error.OutcomeUnknown;
+        }
+
+        fn sweep(context: *anyopaque, io: std.Io, dir: std.Io.Dir, prefix: fs.Prefix) fs.Sweep {
+            const self = of(context);
+            return if (self.turn() == .never) .{} else self.inner.sweep(io, dir, prefix);
         }
     };
 

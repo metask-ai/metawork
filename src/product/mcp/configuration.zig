@@ -6159,7 +6159,7 @@ pub const FileStore = struct {
 
     pub fn commitWithCause(self: *FileStore, bytes: []const u8) !void {
         if (bytes.len == 0 or bytes.len > max_store_bytes) return error.WriteFailed;
-        try write(self.registry, bytes);
+        try self.registry.commit(bytes);
     }
 
     pub fn commitTransaction(self: *FileStore, bytes: []const u8) FileStoreError!void {
@@ -6168,7 +6168,7 @@ pub const FileStore = struct {
 
     fn commitTransactionWithCause(self: *FileStore, bytes: []const u8) !void {
         if (bytes.len == 0 or bytes.len > max_transaction_bytes) return error.WriteFailed;
-        try write(self.transaction, bytes);
+        try self.transaction.commit(bytes);
     }
 
     pub fn mutationPersistence(self: *FileStore) MutationPersistence {
@@ -6185,17 +6185,10 @@ pub const FileStore = struct {
         self.clearTransactionWithCause() catch |err| return narrowWriteFailure(err);
     }
 
+    /// Replaying credential cleanup is idempotent, so a journal that comes
+    /// back after a crash is only replayed once more.
     fn clearTransactionWithCause(self: *FileStore) !void {
-        const dir = try self.transaction.openDirectory();
-        defer dir.close(self.transaction.io);
-        dir.deleteFile(self.transaction.io, self.transaction.name) catch |err| switch (err) {
-            error.FileNotFound => return,
-            else => return err,
-        };
-        // Replaying credential cleanup is idempotent. Windows cannot fsync the
-        // containing directory, so a crash may leave the journal to be replayed
-        // once more instead of making the cleanup outcome ambiguous.
-        if (!syncCommit(self.transaction.io, dir, null)) return error.PersistenceOutcomeUnknown;
+        try self.transaction.remove();
     }
 
     pub fn recoverPendingCredentialTransaction(
@@ -6225,37 +6218,6 @@ pub const FileStore = struct {
         return if (err == error.PersistenceOutcomeUnknown) error.PersistenceOutcomeUnknown else error.WriteFailed;
     }
 
-    fn write(target: config_file.File, bytes: []const u8) !void {
-        const io = target.io;
-        const dir = try target.openDirectory();
-        defer dir.close(io);
-        var random: [8]u8 = undefined;
-        try std.Io.randomSecure(io, &random);
-        const random_hex = std.fmt.bytesToHex(random, .lower);
-        var name_storage: [64]u8 = undefined;
-        var writer = std.Io.Writer.fixed(&name_storage);
-        try writer.print(".{s}.{s}.tmp", .{ target.config.stem(), random_hex });
-        const temp_name = writer.buffered();
-        const file = try dir.createFile(io, temp_name, .{
-            .exclusive = true,
-            .permissions = privateFilePermissions(),
-            .resolve_beneath = true,
-        });
-        var file_open = true;
-        var temp_exists = true;
-        defer {
-            if (file_open) file.close(io);
-            if (temp_exists) dir.deleteFile(io, temp_name) catch {};
-        }
-        try file.writeStreamingAll(io, bytes);
-        try file.sync(io);
-        file.close(io);
-        file_open = false;
-        try dir.rename(temp_name, dir, target.name, io);
-        temp_exists = false;
-        if (!syncCommit(io, dir, target.name)) return error.PersistenceOutcomeUnknown;
-    }
-
     fn persistenceFailure(err: anyerror) PersistenceEffect {
         if (err == error.PersistenceOutcomeUnknown) return .outcome_unknown;
         return if (log.storageFailureOrigin(err) == .environment) .environment_failed else .failed;
@@ -6278,32 +6240,7 @@ pub const FileStore = struct {
         self.clearTransactionWithCause() catch |err| return persistenceFailure(err);
         return .committed;
     }
-
-    fn syncCommit(io: std.Io, dir: std.Io.Dir, target_name: ?[]const u8) bool {
-        if (builtin.os.tag == .windows) {
-            const name = target_name orelse return true;
-            const file = dir.openFile(io, name, .{
-                .mode = .read_write,
-                .allow_directory = false,
-                .follow_symlinks = false,
-                .resolve_beneath = true,
-            }) catch return false;
-            defer file.close(io);
-            file.sync(io) catch return false;
-            return true;
-        }
-        const directory_file: std.Io.File = .{
-            .handle = dir.handle,
-            .flags = .{ .nonblocking = false },
-        };
-        directory_file.sync(io) catch return false;
-        return true;
-    }
 };
-
-fn privateFilePermissions() std.Io.File.Permissions {
-    return if (builtin.os.tag == .windows) .default_file else .fromMode(0o600);
-}
 
 const test_limits: Limits = .{
     .max_servers = 4,
@@ -7711,7 +7648,7 @@ fn verifyFileStoreMutation(deny_cleanup: bool) !void {
             fn clear(context: ?*anyopaque) PersistenceEffect {
                 if (builtin.os.tag == .windows) unreachable;
                 const files: *FileStore = @ptrCast(@alignCast(context.?));
-                const dir = files.transaction.openDirectory() catch unreachable;
+                const dir = std.Io.Dir.openDirAbsolute(std.testing.io, files.transaction.directory, .{}) catch unreachable;
                 defer dir.close(std.testing.io);
                 dir.setFilePermissions(std.testing.io, ".", .fromMode(0o500), .{}) catch unreachable;
                 defer dir.setFilePermissions(std.testing.io, ".", .fromMode(0o700), .{}) catch unreachable;

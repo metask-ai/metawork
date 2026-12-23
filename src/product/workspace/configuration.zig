@@ -344,79 +344,10 @@ pub const FileStore = struct {
         if (bytes.len == 0 or bytes.len > max_store_bytes)
             return error.WriteFailed;
         if (self.commit_fault == .write_failed) return error.WriteFailed;
-        const io = self.file.io;
-        const dir = self.file.openDirectory() catch return error.WriteFailed;
-        defer dir.close(io);
-        var random: [8]u8 = undefined;
-        std.Io.randomSecure(io, &random) catch return error.WriteFailed;
-        const random_hex = std.fmt.bytesToHex(random, .lower);
-        var temp_name_storage: [72]u8 = undefined;
-        var name_writer = std.Io.Writer.fixed(&temp_name_storage);
-        name_writer.print(".{s}.{s}.tmp", .{ self.file.config.stem(), random_hex }) catch return error.WriteFailed;
-        const temp_name = name_writer.buffered();
-        const file = dir.createFile(
-            io,
-            temp_name,
-            .{
-                .exclusive = true,
-                .permissions = privateFilePermissions(),
-                .resolve_beneath = true,
-            },
-        ) catch return error.WriteFailed;
-        var file_open = true;
-        var temp_exists = true;
-        defer {
-            if (file_open) file.close(io);
-            if (temp_exists) dir.deleteFile(io, temp_name) catch {};
-        }
-        file.writeStreamingAll(io, bytes) catch return error.WriteFailed;
-        file.sync(io) catch return error.WriteFailed;
-        file.close(io);
-        file_open = false;
-        dir.rename(temp_name, dir, self.file.name, io) catch
-            return error.WriteFailed;
-        temp_exists = false;
-        if (self.commit_fault == .outcome_unknown_after_install)
-            return error.PersistenceOutcomeUnknown;
-        if (!syncPath(io, dir, self.file.name)) return error.PersistenceOutcomeUnknown;
-    }
-
-    fn syncPath(io: std.Io, dir: std.Io.Dir, name: []const u8) bool {
-        if (builtin.os.tag == .windows) {
-            const file = dir.openFile(
-                io,
-                name,
-                .{
-                    .mode = .read_write,
-                    .allow_directory = false,
-                    .follow_symlinks = false,
-                    .resolve_beneath = true,
-                },
-            ) catch return false;
-            defer file.close(io);
-            file.sync(io) catch return false;
-            return true;
-        }
-        return syncDirectory(io, dir);
-    }
-
-    fn syncDirectory(io: std.Io, dir: std.Io.Dir) bool {
-        if (builtin.os.tag == .windows) return true;
-        const directory_file: std.Io.File = .{
-            .handle = dir.handle,
-            .flags = .{ .nonblocking = false },
-        };
-        directory_file.sync(io) catch return false;
-        return true;
+        self.file.commit(bytes) catch |err| return if (err == error.PersistenceOutcomeUnknown) error.PersistenceOutcomeUnknown else error.WriteFailed;
+        if (self.commit_fault == .outcome_unknown_after_install) return error.PersistenceOutcomeUnknown;
     }
 };
-
-fn privateFilePermissions() std.Io.File.Permissions {
-    return if (builtin.os.tag == .windows)
-        .default_file
-    else
-        .fromMode(0o600);
-}
 
 pub const testing = if (builtin.is_test) struct {
     pub fn setCommitFault(store: *FileStore, fault: CommitFault) void {

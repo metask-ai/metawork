@@ -461,11 +461,6 @@ test "MCP startup migrates schema 3 and retires only the credentials its install
 }
 
 test "MCP startup logs a failed OAuth recovery commit" {
-    const Fail = struct {
-        fn sync(_: ?*anyopaque, _: std.Io.File) std.Io.File.SyncError!void {
-            return error.InputOutput;
-        }
-    };
     var server: mcp_configuration.ServerWire = .{
         .id = "oauth",
         .namespace = "oauth",
@@ -500,10 +495,9 @@ test "MCP startup logs a failed OAuth recovery commit" {
     const directory: config_file.testing.Directory = try .of(tmp.dir);
     var store = mcp_configuration.testing.store(directory.path());
     try store.commit(bytes);
-    var vtable = std.testing.io.vtable.*;
-    vtable.fileSync = Fail.sync;
-    store.registry.io.vtable = &vtable;
-    store.transaction.io.vtable = &vtable;
+    var interrupted: config_file.testing.Interrupted = .{ .inner = store.registry.files, .left = 0 };
+    store.registry.files = interrupted.files();
+    store.transaction.files = interrupted.files();
     const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
     defer harness.destroy(std.testing.allocator);
     var credentials: mcp_platform.CredentialStore = .{ .io = std.testing.io, .runtime = &harness.runtime, .main_thread_id = std.Thread.getCurrentId() };

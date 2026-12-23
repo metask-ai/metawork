@@ -1119,54 +1119,7 @@ pub const FileStore = struct {
             .write_failed => return error.WriteFailed,
             .outcome_unknown => return error.PersistenceOutcomeUnknown,
         };
-        const io = self.file.io;
-        const dir = try self.file.openDirectory();
-        defer dir.close(io);
-        var random: [8]u8 = undefined;
-        try std.Io.randomSecure(io, &random);
-        const random_hex = std.fmt.bytesToHex(random, .lower);
-        var temp_name_storage: [64]u8 = undefined;
-        var name_writer = std.Io.Writer.fixed(&temp_name_storage);
-        try name_writer.print(".{s}.{s}.tmp", .{ self.file.config.stem(), random_hex });
-        const temp_name = name_writer.buffered();
-        const file = try dir.createFile(io, temp_name, .{
-            .exclusive = true,
-            .permissions = privateFilePermissions(),
-            .resolve_beneath = true,
-        });
-        var file_open = true;
-        var temp_exists = true;
-        defer {
-            if (file_open) file.close(io);
-            if (temp_exists) dir.deleteFile(io, temp_name) catch {};
-        }
-        try file.writeStreamingAll(io, bytes);
-        try file.sync(io);
-        file.close(io);
-        file_open = false;
-        try dir.rename(temp_name, dir, self.file.name, io);
-        temp_exists = false;
-        if (!self.syncCommit(io, dir)) return error.PersistenceOutcomeUnknown;
-    }
-
-    fn syncCommit(self: *FileStore, io: std.Io, dir: std.Io.Dir) bool {
-        if (builtin.os.tag == .windows) {
-            const file = dir.openFile(io, self.file.name, .{
-                .mode = .read_write,
-                .allow_directory = false,
-                .follow_symlinks = false,
-                .resolve_beneath = true,
-            }) catch return false;
-            defer file.close(io);
-            file.sync(io) catch return false;
-            return true;
-        }
-        const directory_file: std.Io.File = .{
-            .handle = dir.handle,
-            .flags = .{ .nonblocking = false },
-        };
-        directory_file.sync(io) catch return false;
-        return true;
+        try self.file.commit(bytes);
     }
 };
 

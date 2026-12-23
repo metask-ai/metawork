@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const config_file = @import("config_file");
-const builtin = @import("builtin");
 
 pub const schema_version: u8 = 1;
 pub const max_store_bytes: usize = 512 * 1024;
@@ -310,54 +309,7 @@ pub const FileStore = struct {
 
     pub fn commitWithCause(self: *FileStore, bytes: []const u8) !void {
         if (bytes.len == 0 or bytes.len > max_store_bytes) return error.WriteFailed;
-        const io = self.file.io;
-        const dir = try self.file.openDirectory();
-        defer dir.close(io);
-        var random: [8]u8 = undefined;
-        try std.Io.randomSecure(io, &random);
-        const random_hex = std.fmt.bytesToHex(random, .lower);
-        var temp_name_storage: [64]u8 = undefined;
-        var writer = std.Io.Writer.fixed(&temp_name_storage);
-        try writer.print(".{s}.{s}.tmp", .{ self.file.config.stem(), random_hex });
-        const temp_name = writer.buffered();
-        const file = try dir.createFile(io, temp_name, .{
-            .exclusive = true,
-            .permissions = privateFilePermissions(),
-            .resolve_beneath = true,
-        });
-        var file_open = true;
-        var temp_exists = true;
-        defer {
-            if (file_open) file.close(io);
-            if (temp_exists) dir.deleteFile(io, temp_name) catch {};
-        }
-        try file.writeStreamingAll(io, bytes);
-        try file.sync(io);
-        file.close(io);
-        file_open = false;
-        try dir.rename(temp_name, dir, self.file.name, io);
-        temp_exists = false;
-        if (!self.syncCommit(io, dir)) return error.PersistenceOutcomeUnknown;
-    }
-
-    fn syncCommit(self: *FileStore, io: std.Io, dir: std.Io.Dir) bool {
-        if (builtin.os.tag == .windows) {
-            const file = dir.openFile(io, self.file.name, .{
-                .mode = .read_write,
-                .allow_directory = false,
-                .follow_symlinks = false,
-                .resolve_beneath = true,
-            }) catch return false;
-            defer file.close(io);
-            file.sync(io) catch return false;
-            return true;
-        }
-        const directory_file: std.Io.File = .{
-            .handle = dir.handle,
-            .flags = .{ .nonblocking = false },
-        };
-        directory_file.sync(io) catch return false;
-        return true;
+        try self.file.commit(bytes);
     }
 };
 
@@ -589,10 +541,6 @@ fn sortPolicyKeys(items: [][]u8) void {
 
 fn jsonString(writer: *std.Io.Writer, value: []const u8) !void {
     try std.json.Stringify.value(value, .{}, writer);
-}
-
-fn privateFilePermissions() std.Io.File.Permissions {
-    return if (builtin.os.tag == .windows) .default_file else .fromMode(0o600);
 }
 
 test "User defaults stamp every Workspace with one global revision" {
