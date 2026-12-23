@@ -1936,6 +1936,7 @@ export const enUS = {
   "outputs.version.too_large": "Too large to keep",
   "outputs.version.cleared": "Cleared",
   "outputs.version.not_kept": "Not kept at the time",
+  "outputs.version.no_preview": "This version cannot be previewed here",
   "outputs.hidden_path": "File path hidden",
   "file_menu.label": "File actions",
   "file_card.separator": ", ",

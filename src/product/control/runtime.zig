@@ -5334,6 +5334,8 @@ pub const Runtime = struct {
         self.scheduled_task_requests.close(self.io);
         self.memory_requests.close(self.io);
         self.inbox.stop();
+        // The exit waits for the worker that copies, maybe a large file.
+        if (self.output_store) |store| store.stop();
         self.file_actions.stopAdmission();
         self.cancelSnapshot();
         self.shutting_down = true;
@@ -7317,7 +7319,6 @@ pub const Runtime = struct {
         });
         if (self.executor_shutdown) return;
         self.shutting_down = true;
-        if (self.output_store) |store| store.stop();
         self.attachments.cancelActiveReceive();
         if (self.mcp) |*runtime| runtime.beginShutdown();
         self.schedule.cancelTimer();

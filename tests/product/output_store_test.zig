@@ -136,8 +136,20 @@ test "the limit removes the oldest first and never what the caller left out" {
     // Delivered once more, it is kept again; not while the process ends.
     _ = try fixture.put(3, "1" ** 10);
     try testing.expectEqual(.kept, fixture.store.find(3, one));
-    fixture.store.stop();
-    try testing.expectEqual(.not_kept, fixture.store.find(3, try fixture.put(3, "4" ** 10)));
+    // The end of the process interrupts a copy under way and lets none begin.
+    const ending: Source = .{ .context = &fixture.store, .path = "report.docx", .copy_fn = struct {
+        fn copy(context: *anyopaque, _: []const u8, cancelled: *const std.atomic.Value(bool), file: std.Io.File) anyerror!Content {
+            const store: *Store = @ptrCast(@alignCast(context));
+            try file.writeStreamingAll(testing.io, "44444");
+            store.stop();
+            try testing.expect(cancelled.load(.acquire));
+            return error.Cancelled;
+        }
+    }.copy };
+    const files = try fixture.count("3");
+    fixture.store.keep(3, contentOf("4" ** 10), ending);
+    _ = try fixture.put(3, "5" ** 10);
+    try testing.expectEqual(files, try fixture.count("3"));
 }
 
 test "cleanup removes what no Task names and nothing it cannot recognize" {

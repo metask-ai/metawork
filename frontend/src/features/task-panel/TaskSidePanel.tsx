@@ -73,14 +73,18 @@ export function TaskSidePanel({
         panelTarget.path === previewTarget.path));
   const versionTab =
     target.activeTab?.kind === "outputVersion" ? target.activeTab : null;
+  const versionPreview =
+    versionTab && previewMatchesTarget ? filePreviewViewState?.preview : null;
   // A copy that was there when the tab opened and is not now was cleared.
+  // One of a kind that has no preview is there all the same, and says so.
   const versionGap =
     versionTab &&
     (versionTab.version.unavailable ??
-      (previewMatchesTarget &&
-      filePreviewViewState?.preview?.state === "missing"
+      (versionPreview?.state === "missing"
         ? "cleared"
-        : null));
+        : versionPreview?.state === "unsupported" && !versionPreview.reason
+          ? "no_preview"
+          : null));
   const reviewMatchesTarget =
     panelTarget.kind === "review" &&
     fileChanges.kind !== "closed" &&

@@ -19377,6 +19377,7 @@ test "a working directory that is not explicitly trusted, and a scheduled Task, 
 const DeliveredFile = struct {
     now: []const u8,
     next: ?[]const u8 = null,
+    copies: usize = 0,
 
     fn contentOf(bytes: []const u8) product_task.output_store.Content {
         var content: product_task.output_store.Content = .{ .size_bytes = bytes.len, .sha256 = undefined };
@@ -19399,6 +19400,7 @@ const DeliveredFile = struct {
     fn copy(context: *anyopaque, path: []const u8, _: *const std.atomic.Value(bool), file: std.Io.File) anyerror!product_task.output_store.Content {
         const self: *DeliveredFile = @ptrCast(@alignCast(context));
         try std.testing.expectEqualStrings("report.docx", path);
+        self.copies += 1;
         try file.writeStreamingAll(std.testing.io, self.now);
         return contentOf(self.now);
     }
@@ -19512,6 +19514,51 @@ test "what a Run leaves in a delivered file is kept as its version, cleared for 
         if (control.task_runtime.taskWorkspaceId(task_id) == null) break;
     }
     try std.testing.expectEqual(@as(u64, 0), try store.highestTaskNumber());
+    // The exit's first step, before anything it waits for.
+    control.beginShutdown();
+    try std.testing.expect(store.stopping.load(.acquire));
+}
+
+test "a Run whose save waits for the history writer has its version kept, once" {
+    var w: WaitingSave = undefined;
+    try w.start(.projection);
+    defer w.deinit();
+    const control = &w.c.control;
+    const task_id = w.task.durable.id;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(directory);
+    var engine: @import("metawork_fs_engine").Engine = undefined;
+    engine.init(std.testing.io);
+    defer engine.deinit();
+    var store: product_task.output_store.Store = .init(std.testing.io, engine.files(0), directory, try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true }));
+    defer store.deinit();
+    control.output_store = &store;
+    defer control.output_store = null;
+    var file: DeliveredFile = .{ .now = "one", .next = "two" };
+    control.setFileDeliveryPreparation(.{ .context = &file, .prepare_fn = DeliveredFile.prepare });
+    try w.task.durable.runs[0].?.outputs.append(std.testing.allocator, .{
+        .id = @splat(1),
+        .locator = try std.testing.allocator.dupe(u8, "report.docx"),
+        .kind = .file,
+        .anchor = null,
+        .digest = DeliveredFile.contentOf("one"),
+    });
+    control.projection_bytes += "report.docx".len;
+
+    _ = try runPreparedTask(control, task_id, .{ .text = "still working" });
+    try waitControlSnapshot(control, "\"inputReady\":true");
+    w.run_calls = RecoveryContract.counter("run_calls");
+    try w.hold(.projection);
+    const run = w.source();
+    try w.endRun();
+    try w.expectWaiting(&run.checkpoint);
+    try w.release();
+    try w.expectSaved(run.id);
+    try std.testing.expectEqual(DeliveredFile.contentOf("two"), run.updated_outputs[0].digest().?);
+    try std.testing.expectEqual(.kept, store.find(task_id, DeliveredFile.contentOf("two")));
+    try std.testing.expectEqual(@as(usize, 1), file.copies);
 }
 
 // Memory rides a Run's profile with the user's instructions: installed

@@ -12295,18 +12295,21 @@ test("reply cards open workspace results directly and reuse the same tabs as the
 });
 
 test("an earlier turn's file opens as that turn left it, in a tab of its own, and the latest from there", async (ctx) => {
-  const outputs = ["results/notes.md", "results/huge.md"].map(
-    (displayPath, index) => ({
-      id: (index === 0 ? "01" : "02").repeat(16),
-      displayPath,
-      redacted: false,
-      sizeBytes: "42",
-      contentVersion: "00000000000000a1",
-    }),
-  );
+  const outputs = [
+    "results/notes.md",
+    "results/huge.md",
+    "results/plan.docx",
+  ].map((displayPath, index) => ({
+    id: `0${index + 1}`.repeat(16),
+    displayPath,
+    redacted: false,
+    sizeBytes: "42",
+    contentVersion: "00000000000000a1",
+  }));
   const versions = [
     { number: 1, unavailable: null },
     { number: 1, unavailable: "too_large" },
+    { number: 1, unavailable: null },
   ];
   const fixture = await renderAppFixture(
     ctx,
@@ -12314,7 +12317,8 @@ test("an earlier turn's file opens as that turn left it, in a tab of its own, an
     { outputs },
     {
       "files.describe": async (target) => {
-        const version = versions[target.outputId === outputs[0].id ? 0 : 1];
+        const version =
+          versions[outputs.findIndex(({ id }) => id === target.outputId)];
         if (target.kind !== "outputVersion")
           return {
             state: "ready",
@@ -12401,6 +12405,24 @@ test("an earlier turn's file opens as that turn left it, in a tab of its own, an
   assert.ok(panel.getByText("Too large to keep"));
   assert.ok(panel.getByRole("button", { name: "View latest" }));
   assert.equal(fixture.previews.length, 2);
+
+  // A kind with no preview has its copy all the same. Nothing here may act on
+  // the Workspace's file, which holds other content by now.
+  await user.click(
+    screen.getByRole("button", { name: "Preview plan.docx, Version 1, 42 B" }),
+  );
+  await act(async () => fixture.previews[2].resolve({ state: "unsupported" }));
+  assert.ok(panel.getByText("This version cannot be previewed here"));
+  const tab = panel.getByRole("tab", { name: "plan.docx · Version 1" });
+  assert.equal(tab.hasAttribute("aria-keyshortcuts"), false);
+  fireEvent.contextMenu(tab);
+  assert.ok(!screen.queryByRole("menu"));
+  assert.deepEqual(
+    within(document.getElementById("task-panel-tabpanel"))
+      .getAllByRole("button")
+      .map((button) => button.textContent),
+    ["View latest"],
+  );
 });
 
 function assertOutputsWithoutTabs(panel) {

@@ -1725,6 +1725,7 @@ export const zhCN: Record<MessageId, string> = {
   "outputs.version.too_large": "文件太大，没有保存",
   "outputs.version.cleared": "已清理",
   "outputs.version.not_kept": "当时没有保存",
+  "outputs.version.no_preview": "这一版不能在这里预览",
   "outputs.hidden_path": "文件路径已隐藏",
   "file_menu.label": "文件操作",
   "file_card.separator": "，",
