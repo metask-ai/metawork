@@ -1948,8 +1948,11 @@ pub fn run(init: std.process.Init) !void {
     app.drafts_directory = paths_state.directory(.drafts);
     app.memory_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.memory));
     app.memory_directory = paths_state.directory(.memory);
-    // The one file of a module still kept in the data directory itself.
-    const inbox_mirror_path = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.dataDir(), product_inbox.cache_database_name });
+    const cache_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.message_cache));
+    config_files.earlier_places.removeMessageCache(init.io, cache_files, paths_state.dataDir());
+    // Where it cannot be made, the cache is in memory for this launch.
+    if (data_directories.open(init.io, cache_files, paths_state.directory(.cache), .{})) |cache| cache.close(init.io) else |_| {}
+    const inbox_mirror_path = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.directory(.cache), product_inbox.cache_database_name });
     defer std.heap.c_allocator.free(inbox_mirror_path);
     app.inbox_mirror_path = inbox_mirror_path;
     app.components_directory = paths_state.directory(.components);

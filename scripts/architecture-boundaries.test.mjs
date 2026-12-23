@@ -4595,8 +4595,8 @@ test("only the owners of the whole data directory are handed it", () => {
       ".data_dir = paths_state.dataDir(),",
       ".data_dir = paths_state.dataDir(),",
       "app.migration_data_dir = paths_state.dataDir();",
-      // The message cache, which has no directory of its own yet.
-      "const inbox_mirror_path = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.dataDir(), product_inbox.cache_database_name });",
+      // The message cache earlier releases kept in it (transition T7).
+      "config_files.earlier_places.removeMessageCache(init.io, cache_files, paths_state.dataDir());",
     ].sort(),
     // The evaluations take the lease; memory's also protects the directory.
     "src/app/memory_account_eval.zig": [

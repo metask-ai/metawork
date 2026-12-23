@@ -1,7 +1,8 @@
-//! Transition T7, registered as 小配置的新位置 in
+//! Transition T7, registered as 小配置与消息缓存的新位置 in
 //! docs/transition-compatibility.md: releases 0.1.0 to 0.3.10 kept the user
-//! configuration files in four directories. They are all in `settings` now
-//! (config_files.zig).
+//! configuration files in four directories, and the message cache in the
+//! data directory itself. The files are all in `settings` now
+//! (config_files.zig), and the cache is in `cache`.
 //!
 //! Each launch, holding the data directory's lease and before any owner
 //! opens its file, `resolve` renames every file that is still in its earlier
@@ -32,7 +33,7 @@
 //! Upgrading from 0.3.10 or before after removal: install the last release
 //! before the removal and open it until the files have moved: once, or twice
 //! where a connector change was not finished.
-//! Remove together: this file; its uses in config_files.zig;
+//! Remove together: this file; its uses in config_files.zig and src/app.zig;
 //! the directories `account` and `mcp` in data_directories.zig; its guard in
 //! scripts/architecture-boundaries.test.mjs; its tests
 //! (tests/product/config_upgrade_test.zig and "earlier places" in
@@ -102,6 +103,16 @@ pub fn resolve(directories: *const data_directories.Paths, places: *Files) void 
     var lock = change;
     lock.name = ".registry.lock";
     lock.remove() catch {};
+}
+
+/// The message cache 0.3.10 kept in the data directory `root` itself, with
+/// what SQLite and a damaged one left beside it. It is not moved: the new
+/// one fills from MetaTeam again.
+pub fn removeMessageCache(io: std.Io, files: fs.Files, root: []const u8) void {
+    var dir = std.Io.Dir.openDirAbsolute(io, root, .{ .follow_symlinks = false }) catch return;
+    defer dir.close(io);
+    inline for (.{ "", ".quarantine" }) |state| inline for (.{ "-wal", "-shm", "" }) |part|
+        files.remove(io, dir, "message.sqlite" ++ state ++ part, null) catch {};
 }
 
 fn earlierFile(directories: *const data_directories.Paths, places: *const Files, config: Config) ?File {

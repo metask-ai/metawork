@@ -422,6 +422,23 @@ test "half-written files and the retired lock go, and what is not known stays" {
     for (samples) |one| try data.expectMoved(one);
 }
 
+test "the message cache kept in the data directory itself is removed by name" {
+    var data: Data = undefined;
+    try data.init();
+    defer data.deinit();
+    const gone = [_][]const u8{ "message.sqlite", "message.sqlite-wal", "message.sqlite-shm", "message.sqlite.quarantine", "message.sqlite.quarantine-wal", "message.sqlite.quarantine-shm" };
+    for (gone) |name| try data.write(name, "x");
+    try data.write("message.sqlite.mine", "kept");
+    try data.tmp.dir.createDirPath(io, "cache");
+    try data.write("cache/message.sqlite", "the new one");
+    for (0..2) |_| {
+        app.earlier_places.removeMessageCache(io, data.engine.files(0), data.root);
+        for (gone) |name| try data.expect(name, null);
+        try data.expect("message.sqlite.mine", "kept");
+        try data.expect("cache/message.sqlite", "the new one");
+    }
+}
+
 /// Files that refuse to rename one name.
 const OneName = struct {
     inner: fs.Files,

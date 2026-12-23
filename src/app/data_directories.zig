@@ -18,6 +18,8 @@ pub const Directory = enum {
     agentcore,
     /// The Office Skills earlier releases published; left on disk.
     @"builtin-office",
+    /// What MetaWork can fetch again: the message cache.
+    cache,
     components,
     /// The Native SDK's single-instance lock (macOS and Linux).
     data,

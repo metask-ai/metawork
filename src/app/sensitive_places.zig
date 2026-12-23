@@ -175,6 +175,14 @@ test "places resolve under each base on this platform, and every protected data 
     if (table.currentPlatform() != null) try std.testing.expect(ssh);
     for (std.enums.values(data_directories.Directory)) |directory|
         try std.testing.expectEqual(directory != .workspaces, closed.contains(directory));
+    // The message cache, which holds other people's words, and the user's
+    // configuration among them.
+    for ([_][]const u8{ "/nonexistent-data/cache/message.sqlite", "/nonexistent-data/settings/connectors.json" }) |path| {
+        const asked = for (resolved.places) |place| {
+            if (place.id == .metawork_data and std.mem.startsWith(u8, path, place.path) and path[place.path.len] == '/') break true;
+        } else false;
+        try std.testing.expect(asked);
+    }
     if (builtin.os.tag == .windows) {
         var roaming = false;
         var default_roaming = false;
