@@ -284,6 +284,7 @@ pub const task_port = [_]PortMethod{
     .{ .name = "runExecutionIdentity", .category = .query },
     .{ .name = "searchRevision", .category = .query },
     .{ .name = "sessionCloseBlockers", .category = .query },
+    .{ .name = "sessionIdsInUse", .category = .query },
     .{ .name = "taskApprovalMode", .category = .query },
     .{ .name = "taskBindingEpoch", .category = .query },
     .{ .name = "taskCount", .category = .query },
