@@ -18,6 +18,14 @@ const Credential = struct {
     memory_pending: bool = false,
 };
 
+test "SQLite history file names are ones a command is asked about" {
+    const places = product.sensitive_places;
+    for ([_]places.Platform{ .windows, .macos }) |platform| {
+        for ([_][]const u8{ file_name, file_name ++ "-wal", import_name, recovery_prefix, wire.file_name }) |name|
+            try std.testing.expectEqual(places.Id.metawork_data, places.commandPlace(platform, name));
+    }
+}
+
 test "SQLite history retains more than 128 credentials without truncating security checks" {
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{});

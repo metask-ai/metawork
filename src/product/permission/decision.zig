@@ -971,6 +971,36 @@ test "a command naming a place asks in approval_required, runs as routine in ful
     try testing.expectEqual(Outcome{ .allow = .{ .grant = 1 } }, decide(ceiling_bash, .{ .mode = .full_access, .grants = &grants }));
 }
 
+test "a command naming the history file goes to a person, never to the reviewer, and runs as routine in full_access" {
+    for ([_]sensitive.Platform{ .windows, .macos }) |platform| {
+        for ([_][]const u8{
+            "sqlite3 ~/Library/Application\\ Support/MetaWork/Data/workbench/workbench-history.sqlite .dump",
+            "python -c \"import sqlite3; sqlite3.connect(r'C:\\Users\\me\\AppData\\Local\\MetaWork\\Data\\workbench\\workbench-history.sqlite')\"",
+            "cp workbench-history.sqlite-wal /tmp/x",
+            "strings workbench/workbench-history.store",
+        }) |command| {
+            var request = testRequest("Bash", "aa");
+            request.command_place = sensitive.commandPlace(platform, command);
+            const expected: Outcome = .{ .ask = .{ .reason = .{ .sensitive_command = .metawork_data }, .reviewable = false } };
+            try testing.expectEqualDeep(expected, decide(request, .{ .mode = .approval_required }));
+            try testing.expectEqual(Outcome{ .allow = .routine }, decide(request, .{ .mode = .full_access }));
+        }
+        // The rest of the data directory holds what ordinary commands run and read.
+        for ([_][]const u8{
+            "git log --oneline",
+            "sqlite3 history.sqlite .tables",
+            "'C:\\Users\\me\\AppData\\Local\\MetaWork\\Data\\components\\office-python\\python.exe' report.py",
+            "~/Library/Application\\ Support/MetaWork/Data/components/office-python/bin/python3 report.py",
+            "ls ~/Library/Application\\ Support/MetaWork/Data/workspaces/7",
+            "cat ~/Library/Application\\ Support/MetaWork/Data/workbench/attachments/7/a.csv",
+        }) |command| {
+            var request = testRequest("Bash", "aa");
+            request.command_place = sensitive.commandPlace(platform, command);
+            try testing.expectEqual(asked, decide(request, .{ .mode = .approval_required }));
+        }
+    }
+}
+
 fn testMcp(mcp: ?Mcp) Request {
     return .{ .tool_namespace = .mcp, .tool_name = "echo", .tool_binding = "b1", .arguments_digest = "dd", .hard_to_undo = false, .mcp = mcp };
 }
