@@ -8264,6 +8264,87 @@ const ScheduledApproval = struct {
     }
 };
 
+test "scheduled Tasks wait while the Task history cannot be used, and run once when it is back" {
+    const Plan = struct { recurrence: product_control.ScheduledTaskRecurrence, points: usize };
+    const plans = [_]Plan{
+        .{ .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } }, .points = 1 },
+        .{ .recurrence = .{ .interval = .{ .start_at_unix_seconds = 2_000, .every_seconds = 86_400 } }, .points = 3 },
+    };
+    for (plans) |plan| {
+        var scenario: ScheduledApproval = undefined;
+        try scenario.init(.{ .plan = .immediate });
+        defer scenario.deinit();
+        const control = &scenario.control;
+        control.setScheduleBackgroundAvailableNoFail(true);
+        const id = try control.createScheduledTask(.{
+            .title = "Waits for its history",
+            .model_selection = try product_control.TestSupport.fixtureModelSelection(control),
+            .approval_mode = .manual,
+            .input = "Summarize current work",
+            .recurrence = plan.recurrence,
+        });
+        control.history_writer.health = .corrupt;
+        const commits = scenario.schedule_support.commits;
+        const item = control.schedule.store.find(id).?;
+        // Every point passes while no Task could be kept.
+        for (0..plan.points) |day| {
+            scenario.schedule_support.now = 2_000 + day * 86_400;
+            control.onScheduledTaskTimer();
+            control.syncLifecycle();
+        }
+        try std.testing.expectError(error.TaskPersistenceUnavailable, control.runScheduledTaskNow(id, item.epoch));
+        try std.testing.expectEqual(commits, scenario.schedule_support.commits);
+        try std.testing.expectEqual(0, control.schedule.store.find(id).?.occurrence_count);
+        try std.testing.expect(control.schedule.store.find(id).?.enabled);
+        try std.testing.expectEqual(null, scenario.schedule_support.notification_kind);
+
+        try std.testing.expectEqual(.recovered, control.recoverTaskHistory(control.currentRevision()));
+        control.onScheduledTaskTimer();
+        control.onScheduledTaskTimer();
+        const back = control.schedule.store.find(id).?;
+        try std.testing.expectEqual(1, back.occurrence_count);
+        try std.testing.expectEqual(.submitted, back.last_occurrence.?.result);
+        // The one-time plan has done its run; the daily one goes on.
+        try std.testing.expectEqualStrings(if (plan.points > 1) "ready" else "completed", @tagName(back.health));
+        try std.testing.expectEqual(plan.points > 1, back.enabled);
+    }
+}
+
+test "what an earlier process left of a scheduled run is settled only with the Task history" {
+    var scenario: ScheduledApproval = undefined;
+    try scenario.init(.{ .plan = .immediate });
+    defer scenario.deinit();
+    const control = &scenario.control;
+    const id = try control.createScheduledTask(.{
+        .title = "Interrupted",
+        .model_selection = try product_control.TestSupport.fixtureModelSelection(control),
+        .approval_mode = .manual,
+        .input = "Summarize current work",
+        .recurrence = .{ .interval = .{ .start_at_unix_seconds = 9_000, .every_seconds = 3_600 } },
+    });
+    // One run whose Task is in the history, and one claimed and never started.
+    const schedule = &control.schedule;
+    try schedule.store.claim(schedule.store.find(id).?, 100, 100, .manual);
+    try schedule.store.finalizeClaimSubmitted(schedule.store.find(id).?, 100, .manual, 7);
+    try schedule.store.claim(schedule.store.find(id).?, 200, 200, .manual);
+    schedule.interrupted_settled = false;
+    control.history_writer.health = .corrupt;
+    const commits = scenario.schedule_support.commits;
+    control.syncLifecycle();
+    control.onScheduledTaskTimer();
+    const left = schedule.store.find(id).?.occurrences();
+    try std.testing.expectEqual(null, left[0].task_outcome);
+    try std.testing.expectEqual(.claimed, left[1].result);
+    try std.testing.expect(schedule.store.find(id).?.enabled);
+    try std.testing.expectEqual(commits, scenario.schedule_support.commits);
+
+    try std.testing.expectEqual(.recovered, control.recoverTaskHistory(control.currentRevision()));
+    const settled = schedule.store.find(id).?.occurrences();
+    try std.testing.expectEqual(.unavailable, settled[0].task_outcome.?);
+    try std.testing.expectEqual(.rejected, settled[1].result);
+    try std.testing.expectEqual(.host_interrupted, settled[1].reason.?);
+}
+
 // What a scheduled occurrence's trigger answers and records for each launch
 // outcome, run by hand and by the timer. Pinned before PR 5 (S10) makes the
 // trigger two steps: Schedule claims and registers the launch, Control

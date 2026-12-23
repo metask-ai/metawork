@@ -2382,7 +2382,7 @@ pub const Runtime = struct {
         // Skill records name Workspace ids; the allocator must never hand out
         // an id they still claim, whatever history survived.
         control.workspace.reserveIdentity(control.skill.maxWorkspaceId());
-        _ = control.schedule.recoverInterruptedNoFail(
+        if (!control.history_writer.untaken()) _ = control.schedule.settleInterruptedNoFail(
             control.scheduleRedaction(),
         );
         if (control.schedule.takeChanged()) control.bumpRevision();
@@ -5770,6 +5770,7 @@ pub const Runtime = struct {
         defer self.publishScheduleChangesNoFail();
         if (self.shutting_down) return error.ExecutorShuttingDown;
         self.syncLifecycle();
+        if (self.history_writer.untaken()) return error.TaskPersistenceUnavailable;
         const authority = self.scheduleAuthority();
         self.schedule.runNow(
             id,
@@ -5901,7 +5902,11 @@ pub const Runtime = struct {
     }
 
     pub fn recoverTaskHistory(self: *Runtime, expected_revision: u64) PersistenceRecoveryOutcome {
-        return self.history_writer.recover(expected_revision);
+        const outcome = self.history_writer.recover(expected_revision);
+        // The scheduled Tasks waited for a history; this pass settles and
+        // arms them.
+        if (outcome == .recovered) self.syncLifecycle();
+        return outcome;
     }
 
     pub fn recoverScheduledTaskStore(

@@ -307,6 +307,7 @@ function runNowErrorMessageId(error: unknown): MessageId {
     case "ScheduledTaskPersistenceUnavailable":
     case "ScheduledTaskPersistenceFailed":
     case "TaskPersistenceFailed":
+    case "TaskPersistenceUnavailable":
       return "scheduled.reason.persistence_failed";
     default:
       return "scheduled.error";
