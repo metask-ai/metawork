@@ -1,5 +1,4 @@
 export const enUS = {
-  "model_picker.close": "Close model menu",
   "model_picker.back": "Back to models",
   "model_picker.check_failed": "Couldn't check",
   "model_picker.unknown": "Not provided",
@@ -12,7 +11,7 @@ export const enUS = {
   "model_picker.load.unavailable": "Unavailable",
   "model_picker.score": "AA score",
   "model_picker.multiplier": "Usage multiplier",
-  "model_picker.inputs": "Capabilities",
+  "model_picker.inputs": "Input types",
   "model_picker.text": "Text",
   "model_picker.image": "Images",
   "model_picker.audio": "Audio",

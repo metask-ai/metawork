@@ -103,6 +103,9 @@
   --ui-file-archive: #8a5515;
   --ui-file-media: #a83279;
   --ui-file-other: var(--ui-content-muted);
+  --ui-model-detail-ink: #50535c;
+  --ui-model-effort-selected: var(--ui-control-checked);
+  --ui-model-effort-selected-disabled: #696970;
   --ui-action-hover-surface: var(--ui-surface-panel-2);
   --ui-action-hover-content: var(--ui-content-primary);
   --ui-action-selected-surface: color-mix(
@@ -192,6 +195,9 @@
   --ui-file-pdf: #f28b82;
   --ui-file-archive: #f5b97a;
   --ui-file-media: #f0a6d0;
+  --ui-model-detail-ink: #e0e2e8;
+  --ui-model-effort-selected: #d5d5dd;
+  --ui-model-effort-selected-disabled: #b8bbc5;
   --ui-action-danger-surface: color-mix(
     in srgb,
     var(--ui-surface-panel) 85%,
@@ -209,6 +215,36 @@
   );
   --ui-overlay-scrim: rgb(0 0 0 / 56%);
   --ui-shadow-overlay: 0 20px 56px rgb(0 0 0 / 42%);
+}
+
+:root,
+[data-theme="dark"],
+.dark {
+  --ui-model-input-text: color-mix(
+    in srgb,
+    #808080 10%,
+    var(--ui-surface-content)
+  );
+  --ui-model-input-image: color-mix(
+    in srgb,
+    #3280dd 13%,
+    var(--ui-surface-content)
+  );
+  --ui-model-input-audio: color-mix(
+    in srgb,
+    #139948 13%,
+    var(--ui-surface-content)
+  );
+  --ui-model-input-video: color-mix(
+    in srgb,
+    #9065d0 13%,
+    var(--ui-surface-content)
+  );
+  --ui-model-input-pdf: color-mix(
+    in srgb,
+    #ce514d 13%,
+    var(--ui-surface-content)
+  );
 }
 
 @theme inline {
