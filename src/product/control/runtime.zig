@@ -997,6 +997,7 @@ pub const Configuration = struct {
     task_persistence: TaskPersistence = .{},
     checkpoint_store: CheckpointStoreConfiguration = .{},
     file_change_store: FileChangeStoreConfiguration = .{},
+    output_store: ?*product_task.output_store.Store = null,
     attachment_store: ?*product_attachment.FileStore = null,
     /// The platform image decoder. Attachment staging and File Preview's
     /// derived previews both decode with it, on their own workers.
@@ -1688,6 +1689,7 @@ pub const FilePreviewMedia = struct {
     original: ?@import("metawork_image_pixels").Size = null,
 };
 pub const FileDescription = file_preview.Description;
+pub const FileVersion = control_files.FileVersion;
 
 comptime {
     // A generated video and a delivered one are played by the same element
@@ -1997,6 +1999,7 @@ pub const Runtime = struct {
         touched_at: std.Io.Timestamp,
     } = @splat(null),
     file_change_store: ?*file_change_store.FileStore,
+    output_store: ?*product_task.output_store.Store,
     file_change_executor: ?*executor_impl.Executor,
     file_change_lane: ?*file_change_io.Lane,
     shutting_down: bool = false,
@@ -2320,6 +2323,8 @@ pub const Runtime = struct {
             .preview_executor = preview_executor,
             .preview_lane = preview_lane,
             .file_change_store = configuration.file_change_store.file_store,
+            .output_store = configuration.output_store,
+            .file_actions = .{ .outputs = configuration.output_store },
             .file_change_executor = file_change_executor_value,
             .file_change_lane = file_change_lane_value,
             .account_projection = account_projection_state,
@@ -2365,6 +2370,7 @@ pub const Runtime = struct {
         control.reserveTaskNumbersNoFail(history_next_task_id);
         control.reconcileCheckpointStoreNoFail();
         control.cleanupFileChangeStoreNoFail();
+        if (control.history_writer.health == .ready) if (control.output_store) |store| control.task_runtime.cleanupOutputStoreNoFail(store);
         control.cleanupAttachmentStoreNoFail();
         // Skill records name Workspace ids; the allocator must never hand out
         // an id they still claim, whatever history survived.
@@ -2441,6 +2447,7 @@ pub const Runtime = struct {
     pub const drainAttachmentStagingCompletions = control_files.drainAttachmentStagingCompletions;
     pub const beginFilePreview = control_files.beginFilePreview;
     pub const beginFileDescription = control_files.beginFileDescription;
+    pub const fileVersion = control_files.fileVersion;
     pub const beginFileThumbnail = control_files.beginFileThumbnail;
     pub const beginDirectory = control_files.beginDirectory;
     const queueFilePreview = control_files.queueFilePreview;
@@ -7310,6 +7317,7 @@ pub const Runtime = struct {
         });
         if (self.executor_shutdown) return;
         self.shutting_down = true;
+        if (self.output_store) |store| store.stop();
         self.attachments.cancelActiveReceive();
         if (self.mcp) |*runtime| runtime.beginShutdown();
         self.schedule.cancelTimer();
@@ -7900,6 +7908,7 @@ pub const Runtime = struct {
         };
         reservation.claim(if (self.checkpoint_store) |store| store.highestTaskNumber() catch null else null);
         reservation.claim(if (self.file_change_store) |store| store.highestTaskNumber() catch null else null);
+        reservation.claim(if (self.output_store) |store| store.highestTaskNumber() catch null else null);
         reservation.claim(self.attachments.highestTaskNumber());
         // Occurrence records name Tasks but hold no directory, so records
         // that cannot be read hide none: the reservation stays complete.
@@ -8137,6 +8146,7 @@ pub const Runtime = struct {
     pub fn deleteRemovedTaskStorage(self: *Runtime, task_id: u64) void {
         if (self.checkpoint_store) |store| store.deleteTask(task_id);
         if (self.file_change_store) |store| store.deleteTask(task_id);
+        if (self.output_store) |store| store.deleteTask(task_id);
         self.attachments.deleteTaskFiles(task_id);
     }
 
@@ -8335,6 +8345,7 @@ pub const Runtime = struct {
                     .store_health = &self.checkpoint_store_health,
                     .limits = checkpoint_export_limits,
                 },
+                .outputs = self.output_store,
             },
             .limits = .{
                 .max_user_message_bytes = self.limits.max_user_message_bytes,
@@ -8372,6 +8383,7 @@ pub const Runtime = struct {
             .retire_outside_task_fn = retireTaskRuntimeCredentialOutside,
             .release_projection_bytes_fn = releaseTaskRuntimeProjectionBytes,
             .discard_retry_attachment_fn = discardRetryAttachment,
+            .outputs = self.output_store,
             .redaction = self.taskRedactionEffects(),
         };
     }
@@ -20115,7 +20127,7 @@ test "the longest entry of a Run's output fits its snapshot allowance beside its
     output.kind = .image;
     output.anchor = .{ .after_output_count = std.math.maxInt(u32), .presentation_order = std.math.maxInt(u64) };
     output.digest = .{ .size_bytes = std.math.maxInt(u64), .sha256 = @splat(0xff) };
-    run.updated_output_ids = try control.allocator.dupe([32]u8, &.{std.fmt.bytesToHex(output.id, .lower)});
+    run.updated_outputs = try control.allocator.dupe(product_task.testing.state_module.UpdatedOutput, &.{.{ .id = std.fmt.bytesToHex(output.id, .lower), .content = null }});
 
     const storage = try std.testing.allocator.alloc(u8, 256 * 1024);
     defer std.testing.allocator.free(storage);
@@ -27646,9 +27658,10 @@ test "Output check deadline and shutdown cancel then join before releasing froze
 }
 
 test "File actions accept each identity exactly as declared" {
-    const targets = [_]FileTarget{ testReference(7, "file-3-1-1-1"), testOutput(@splat(3)), .{ .workspace = testWorkspacePath(3, 1, "image.jpg") } };
+    // An earlier version is only looked at: no action reaches its kept copy.
+    const targets = [_]FileTarget{ testReference(7, "file-3-1-1-1"), testOutput(@splat(3)), .{ .workspace = testWorkspacePath(3, 1, "image.jpg") }, .{ .output_version = testOutput(@splat(3)).output } };
     for (targets) |target| for (std.enums.values(FileAction)) |action| {
-        try std.testing.expectEqual(action != .check or target == .output, action.accepts(target));
+        try std.testing.expectEqual(target != .output_version and (action != .check or target == .output), action.accepts(target));
     };
     var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId() };
     var control = try testRuntime();

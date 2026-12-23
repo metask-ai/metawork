@@ -29,14 +29,19 @@ export function useTaskPanelTarget(
 ) {
   const [stored, setSession] = useState(emptyTaskPanelSession);
   function authorizedTab(tab: TaskPanelTab) {
-    if (tab.kind !== "workspace" && tab.kind !== "output") return true;
+    if (
+      tab.kind !== "workspace" &&
+      tab.kind !== "output" &&
+      tab.kind !== "outputVersion"
+    )
+      return true;
     return (
       task?.lifecycle === "open" &&
       task.deletionStatus === "idle" &&
       workspace?.authorization === "available" &&
       !workspace.redacted &&
       workspace.id === task.workspaceId &&
-      (tab.kind === "output" ||
+      (tab.kind !== "workspace" ||
         (tab.workspaceId === workspace.id &&
           tab.workspaceEpoch === workspace.epoch))
     );
@@ -78,6 +83,7 @@ export function useTaskPanelTarget(
       activeTab &&
       activeTab.kind !== "workspace" &&
       activeTab.kind !== "output" &&
+      activeTab.kind !== "outputVersion" &&
       activeTab.kind !== "outputs" &&
       !task?.runs.some((run) => run.id === activeTab.runId),
     ),

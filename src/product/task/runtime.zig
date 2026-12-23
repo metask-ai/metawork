@@ -35,6 +35,7 @@ const task_view = @import("product_task_view");
 const checkpoint_store = @import("product_task_checkpoint_store");
 const checkpoint_record = @import("product_task_checkpoint_record");
 const file_change_store = @import("product_task_file_change_store");
+const output_store = @import("product_task_output_store");
 const task_execution = @import("product_task_execution");
 const task_attachment = @import("product_task_attachment");
 const task_deletion = @import("product_task_deletion");
@@ -381,6 +382,7 @@ pub const WorkerResources = struct {
         .project_fn = task_execution.projectSanitized,
     },
     checkpoint: task_execution.CheckpointResources,
+    outputs: ?*output_store.Store = null,
 };
 
 pub const WorkspaceOrderEffect = struct {
@@ -737,6 +739,7 @@ pub const ReleaseEffects = struct {
     retire_outside_task_fn: *const fn (*anyopaque, []const u8, protocol.CredentialsScrubbed) void,
     release_projection_bytes_fn: *const fn (*anyopaque, usize) void,
     discard_retry_attachment_fn: ?*const fn (*anyopaque, u64, u64) void = null,
+    outputs: ?*output_store.Store = null,
     /// What Task scrubs its own projections with.
     redaction: RedactionEffects,
 
@@ -2987,6 +2990,16 @@ pub const Runtime = struct {
         };
     }
 
+    /// Which version of an output a Run left. Null when the conversation shows
+    /// no such output in that Run.
+    pub fn outputVersion(self: *const Runtime, task_id: u64, run_id: u64, output_id: [16]u8) ?task_policy.OutputVersion {
+        const task = self.findConst(task_id) orelse return null;
+        if (task.deletion != .idle) return null;
+        const output = task_policy.outputByIdentity(task, output_id) orelse return null;
+        if (output.redacted or output.locator.len == 0) return null;
+        return task_policy.outputVersion(task, output, run_id);
+    }
+
     pub fn outputFileReference(
         self: *const Runtime,
         task_id: u64,
@@ -3003,8 +3016,8 @@ pub const Runtime = struct {
             if (std.mem.eql(u8, &canonical.id, &output_id)) break canonical;
         } else observed: {
             const hex = std.fmt.bytesToHex(output_id, .lower);
-            for (run.updated_output_ids) |id| {
-                if (std.mem.eql(u8, &id, &hex)) break :observed task_policy.outputByIdentity(task, output_id) orelse return null;
+            for (run.updated_outputs) |updated| {
+                if (std.mem.eql(u8, &updated.id, &hex)) break :observed task_policy.outputByIdentity(task, output_id) orelse return null;
             }
             return null;
         };
@@ -4278,19 +4291,19 @@ pub const Runtime = struct {
         var context = EventContext{ .runtime = self, .effects = effects, .credential_views = run.redactionSecrets() };
         var changed = false;
         defer if (changed) run.noteProjectionChange();
-        if (run.updated_output_ids.len == 0) {
+        if (run.updated_outputs.len == 0) {
             var count: usize = 0;
-            for (execution.tracked_outputs) |output| if (output.changed) {
+            for (execution.tracked_outputs) |output| if (output.after != null) {
                 count += 1;
             };
             if (count != 0) {
-                const ids = try self.allocator.alloc([32]u8, count);
+                const updated = try self.allocator.alloc(task_state.UpdatedOutput, count);
                 var index: usize = 0;
-                for (execution.tracked_outputs) |output| if (output.changed) {
-                    ids[index] = output.id;
+                for (execution.tracked_outputs) |output| if (output.after) |content| {
+                    updated[index] = .of(output.id, content);
                     index += 1;
                 };
-                run.updated_output_ids = ids;
+                run.updated_outputs = updated;
                 changed = true;
             }
         }
@@ -4660,6 +4673,7 @@ pub const Runtime = struct {
                 }
                 if (run.image_execution) |image| if (!prepareMediaCredentialRelease(effects, &image.candidate, &image.authorization)) continue;
                 if (run.video_execution) |video| if (!prepareMediaCredentialRelease(effects, &video.candidate, &video.authorization)) continue;
+                if (execution.copies_over_limit) if (effects.outputs) |store| self.trimOutputs(store, task);
                 releaseRunEffects(self, run, effects);
                 releaseAutomaticTitle(&execution.automatic_title);
                 freeTrackedOutputs(self.allocator, execution.tracked_outputs);
@@ -4768,6 +4782,33 @@ pub const Runtime = struct {
                 .release,
             );
         };
+    }
+
+    /// The Run's record is complete by now, so what it says is each file's
+    /// latest content really is.
+    fn trimOutputs(self: *Runtime, store: *output_store.Store, task: *const task_state.Task) void {
+        const oldest = task_policy.earlierOutputContents(self.allocator, task) catch return;
+        defer self.allocator.free(oldest);
+        store.trim(task.durable.id, oldest);
+    }
+
+    /// Deletes the copies no Run names. A Task that could not be read may
+    /// name any of them, so then none goes.
+    pub fn cleanupOutputStoreNoFail(self: *Runtime, store: *output_store.Store) void {
+        const unrestored = self.unrestoredTaskIds(self.allocator) catch return;
+        defer self.allocator.free(unrestored);
+        if (unrestored.len != 0) return;
+        var references: output_store.References = .empty;
+        defer references.deinit(self.allocator);
+        for (self.tasks) |entry| if (entry) |task| {
+            for (task.durable.runs) |*slot| if (slot.*) |*run| {
+                for (run.outputs.items) |*output| if (output.digest) |content|
+                    references.put(self.allocator, .{ .task_id = task.durable.id, .sha256 = content.sha256 }, {}) catch return;
+                for (run.updated_outputs) |*output| if (output.digest()) |content|
+                    references.put(self.allocator, .{ .task_id = task.durable.id, .sha256 = content.sha256 }, {}) catch return;
+            };
+        };
+        store.cleanupOrphans(self.allocator, &references, self.owned_task_floor) catch {};
     }
 
     pub fn cleanupFileChangeStoreNoFail(
@@ -7974,7 +8015,7 @@ pub fn deinitRun(
     if (run.file_changes.len != 0) self.allocator.free(run.file_changes);
     for (run.outputs.items) |output| releaseProjectedSlice(self, effects, output.locator);
     run.outputs.deinit(self.allocator);
-    self.allocator.free(run.updated_output_ids);
+    self.allocator.free(run.updated_outputs);
     self.allocator.free(run.commentary_ends);
     deinitRunInput(self, effects, &run.input);
     self.discardInputPayloads(run);

@@ -303,6 +303,7 @@ pub fn prepareRun(
         .notifier = effects.worker.notifier,
         .projector = effects.worker.projector,
         .checkpoint = effects.worker.checkpoint,
+        .outputs = effects.worker.outputs,
     };
     run_lease_owned = false;
     checkpoint_lease_owned = false;

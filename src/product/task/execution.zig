@@ -8,6 +8,7 @@ const credential_match = @import("product_credential_match");
 const agent = @import("metawork_agent_contract");
 const checkpoint_record = @import("product_task_checkpoint_record");
 const checkpoint_store = @import("product_task_checkpoint_store");
+const output_store = @import("product_task_output_store");
 const agent_session = @import("product_task_agent_session");
 const state = @import("product_task_state");
 const policy = @import("product_task_policy");
@@ -147,6 +148,7 @@ pub const RunJob = struct {
     notifier: Notifier,
     projector: TextProjector,
     checkpoint: CheckpointResources,
+    outputs: ?*output_store.Store = null,
     access: ?agent_session.Access = null,
 
     pub fn sessionAccess(self: *RunJob) *agent_session.Access {
@@ -257,6 +259,7 @@ pub fn executeRun(context: *anyopaque) void {
     job.notifier.notify();
     observeOutputs(run, .before, &.{});
     var terminal = agent_run.execute();
+    const terminal_allocator = terminal.allocator;
     if (terminal.coreWasInvoked()) {
         refreshShownOutputs(run, terminal.receipts.shown.items);
         observeOutputs(run, .after, terminal.receipts.shown.items);
@@ -268,6 +271,9 @@ pub fn executeRun(context: *anyopaque) void {
     _ = commitAgentTerminal(job.projector, run, &terminal);
     const checkpoint_eligible = terminal.coreWasInvoked() and !terminal.refused_before_admission and
         terminal.session_disposition_at_completion == .reusable;
+    var shown = terminal.receipts.shown;
+    defer shown.deinit(terminal_allocator);
+    terminal.receipts.shown = .empty;
     terminal.deinit();
     agent_run.deinit();
     _ = checkpoint_eligible and postprocessCheckpoint(
@@ -279,6 +285,21 @@ pub fn executeRun(context: *anyopaque) void {
     );
     job.releaseSessionAccess();
     job.notifier.notify();
+    if (job.outputs) |store| keepOutputs(store, job.task_id, run, shown.items);
+}
+
+/// Copies what the Run left in the files it showed or changed, under the
+/// contents its record names. The Run has ended by now: nobody waits for the
+/// copies, and the lease this job still holds keeps the Task's next Run from
+/// changing the files meanwhile.
+fn keepOutputs(store: *output_store.Store, task_id: u64, run: *const state.RunRecord, shown: []const agent.OutputReceipt) void {
+    const delivery = if (run.file_delivery) |*value| value else return;
+    const execution = run.execution orelse return;
+    for (shown) |*receipt|
+        delivery.keepCopy(store, task_id, receipt.pathView(), .{ .size_bytes = receipt.size_bytes, .sha256 = receipt.sha256 });
+    for (execution.tracked_outputs) |*output|
+        if (output.after) |content| delivery.keepCopy(store, task_id, output.locator, content);
+    execution.copies_over_limit = store.overLimit(task_id);
 }
 
 /// Reads every file this Run showed once more as it ended, so its record
@@ -325,8 +346,8 @@ fn observeOutputs(run: *state.RunRecord, phase: enum { before, after }, shown: [
         if (observation != .verified) continue;
         if (phase == .before) {
             output.before = observation.verified.sha256;
-        } else {
-            output.changed = !std.mem.eql(u8, &output.before.?, &observation.verified.sha256);
+        } else if (!std.mem.eql(u8, &output.before.?, &observation.verified.sha256)) {
+            output.after = .{ .size_bytes = observation.verified.size_bytes, .sha256 = observation.verified.sha256 };
         }
     }
 }
@@ -349,13 +370,13 @@ test "Run output observation compares against bytes at execution start" {
     run.file_delivery = .{ .input = .{ .context = &source, .inspect_fn = Source.inspect }, .release_fn = Source.release };
     observeOutputs(&run, .before, &.{});
     observeOutputs(&run, .after, &.{});
-    try std.testing.expect(!artifacts[0].changed);
+    try std.testing.expect(artifacts[0].after == null);
     source.byte = 3;
     var shown = [_]agent.OutputReceipt{try .init(("02" ** 8).*, "report.docx", .{ .size_bytes = 4, .sha256 = @splat(2), .kind = .file, .modified_ns = 0 })};
     observeOutputs(&run, .after, &shown);
-    try std.testing.expect(!artifacts[0].changed);
+    try std.testing.expect(artifacts[0].after == null);
     observeOutputs(&run, .after, &.{});
-    try std.testing.expect(artifacts[0].changed);
+    try std.testing.expectEqual(state.OutputRecord.Digest{ .size_bytes = 4, .sha256 = @splat(3) }, artifacts[0].after.?);
 }
 
 test "the end of a Run reads a shown file again only when its size or modification time moved" {

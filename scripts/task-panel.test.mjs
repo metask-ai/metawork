@@ -12294,6 +12294,115 @@ test("reply cards open workspace results directly and reuse the same tabs as the
   assert.ok(screen.getByRole("group", { name: "report.docx, 42 B" }));
 });
 
+test("an earlier turn's file opens as that turn left it, in a tab of its own, and the latest from there", async (ctx) => {
+  const outputs = ["results/notes.md", "results/huge.md"].map(
+    (displayPath, index) => ({
+      id: (index === 0 ? "01" : "02").repeat(16),
+      displayPath,
+      redacted: false,
+      sizeBytes: "42",
+      contentVersion: "00000000000000a1",
+    }),
+  );
+  const versions = [
+    { number: 1, unavailable: null },
+    { number: 1, unavailable: "too_large" },
+  ];
+  const fixture = await renderAppFixture(
+    ctx,
+    1440,
+    { outputs },
+    {
+      "files.describe": async (target) => {
+        const version = versions[target.outputId === outputs[0].id ? 0 : 1];
+        if (target.kind !== "outputVersion")
+          return {
+            state: "ready",
+            file: { kind: "file", sizeBytes: "64", previewable: true },
+          };
+        return version.unavailable
+          ? { state: "missing", file: null, version }
+          : {
+              state: "ready",
+              file: { kind: "file", sizeBytes: "42", previewable: true },
+              version,
+            };
+      },
+    },
+  );
+  const task = fixture.snapshot.tasks[0];
+  fixture.snapshot.capabilities.typedOutputs = true;
+  // A later turn left other content in both.
+  task.conversationOutputs = outputs.map((output) => ({
+    ...output,
+    contentVersion: "00000000000000b2",
+    sizeBytes: "64",
+    runId: task.runs[0].id,
+  }));
+  await publishAppFixture(fixture);
+  await selectRecentTask(/First task/);
+  const user = userEvent.setup({ document });
+  const card = await screen.findByRole("button", {
+    name: "Preview notes.md, Version 1, 42 B",
+  });
+  await user.click(card);
+  const panel = within(document.getElementById("task-panel"));
+  assert.ok(
+    panel.getByRole("tab", { name: "notes.md · Version 1", selected: true }),
+  );
+  assert.equal(fixture.previews.length, 1);
+  assert.deepEqual(fixture.previews[0].target, {
+    kind: "outputVersion",
+    taskId: task.id,
+    runId: task.runs[0].id,
+    outputId: outputs[0].id,
+  });
+  await act(async () =>
+    fixture.previews[0].resolve({
+      state: "ready",
+      content: "# As it was",
+      truncated: false,
+      redacted: false,
+    }),
+  );
+  // Rendered by its name, though the copy has none, and only to be read.
+  assert.ok(panel.getByRole("heading", { name: "As it was" }));
+  assert.ok(panel.getByText("Version 1"));
+  assert.ok(!panel.queryByRole("button", { name: "Refresh" }));
+  assert.ok(!panel.queryByRole("button", { name: "More file actions" }));
+
+  await user.click(panel.getByRole("button", { name: "View latest" }));
+  assert.ok(panel.getByRole("tab", { name: "notes.md", selected: true }));
+  assert.ok(panel.getByRole("tab", { name: "notes.md · Version 1" }));
+  assert.deepEqual(
+    fixture.previews[1].target,
+    workspaceTarget("results/notes.md"),
+  );
+  await act(async () =>
+    fixture.previews[1].resolve({
+      state: "ready",
+      content: "# As it is",
+      truncated: false,
+      redacted: false,
+    }),
+  );
+  assert.ok(panel.getByRole("heading", { name: "As it is" }));
+  assert.ok(!panel.queryByRole("button", { name: "View latest" }));
+
+  // Without a copy the tab says why, and reads nothing.
+  await user.click(
+    screen.getByRole("button", {
+      name: "Preview huge.md, Version 1, Too large to keep",
+    }),
+  );
+  assert.ok(
+    panel.getByRole("tab", { name: "huge.md · Version 1", selected: true }),
+  );
+  assert.ok(panel.getByText("Too large to keep"));
+  assert.ok(panel.getByRole("button", { name: "View latest" }));
+  assert.equal(fixture.previews.length, 2);
+});
+
 function assertOutputsWithoutTabs(panel) {
   assert.ok(panel.getByRole("searchbox", { name: "Search files" }));
   assert.ok(!panel.queryByRole("tablist", { hidden: true }));

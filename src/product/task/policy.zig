@@ -1325,6 +1325,87 @@ pub fn latestOutput(task: *const task_state.Task, output: *const task_state.Outp
     return output;
 }
 
+/// What a Run left at an output's path: what it showed there, or what it
+/// changed the file into without showing it again.
+const LeftContent = struct { digest: ?task_state.OutputRecord.Digest, updated: bool };
+
+fn leftContent(run: *const task_state.RunRecord, output: *const task_state.OutputRecord) ?LeftContent {
+    var index = run.outputs.items.len;
+    while (index > 0) {
+        index -= 1;
+        const shown = &run.outputs.items[index];
+        if (shown == output or (!shown.redacted and shown.locator.len != 0 and std.mem.eql(u8, shown.locator, output.locator)))
+            return .{ .digest = shown.digest, .updated = false };
+    }
+    const hex = std.fmt.bytesToHex(output.id, .lower);
+    for (run.updated_outputs) |*updated| if (std.mem.eql(u8, &updated.id, &hex))
+        return .{ .digest = updated.digest(), .updated = true };
+    return null;
+}
+
+/// What the last visible Run to touch a conversation's output left in it, as
+/// far as it was recorded: an update recorded without a content is passed over.
+pub fn latestOutputContent(task: *const task_state.Task, output: *const task_state.OutputRecord) ?task_state.OutputRecord.Digest {
+    var index = task.durable.runs.len;
+    while (index > 0) {
+        index -= 1;
+        const run = &(task.durable.runs[index] orelse continue);
+        if (!runProjected(task, run)) continue;
+        const left = leftContent(run, output) orelse continue;
+        if (left.digest != null or !left.updated) return left.digest;
+    }
+    return output.digest;
+}
+
+pub const OutputVersion = struct {
+    /// From 1, over the visible Runs. A Run that left the file as the one
+    /// before it did adds no version.
+    number: u32,
+    /// Null when what the Run left was not recorded.
+    content: ?task_state.OutputRecord.Digest,
+};
+
+/// Which version of a conversation's output a visible Run left. Null when the
+/// Run left none.
+pub fn outputVersion(task: *const task_state.Task, output: *const task_state.OutputRecord, run_id: u64) ?OutputVersion {
+    var number: u32 = 0;
+    var last: ?task_state.OutputRecord.Digest = null;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        if (!runProjected(task, run)) continue;
+        const left = leftContent(run, output) orelse continue;
+        const unknown_update = left.updated and left.digest == null;
+        if (number == 0 or unknown_update or !std.meta.eql(last, left.digest)) number += 1;
+        last = left.digest;
+        if (run.id == run_id) return .{ .number = number, .content = left.digest };
+    };
+    return null;
+}
+
+/// The contents that are no file's latest any more, oldest first by the last
+/// Run that left them: what may go when a Task's copies hold too much.
+pub fn earlierOutputContents(allocator: std.mem.Allocator, task: *const task_state.Task) std.mem.Allocator.Error![][32]u8 {
+    var seen: std.AutoArrayHashMapUnmanaged([32]u8, void) = .empty;
+    defer seen.deinit(allocator);
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        if (!runProjected(task, run)) continue;
+        for (run.outputs.items) |*output| {
+            if (conversationOutput(task, output) != output) continue;
+            if (latestOutputContent(task, output)) |content| try seen.put(allocator, content.sha256, {});
+        }
+    };
+    const latest_count = seen.count();
+    var index = task.durable.runs.len;
+    while (index > 0) {
+        index -= 1;
+        const run = &(task.durable.runs[index] orelse continue);
+        for (run.outputs.items) |*output| if (output.digest) |content| try seen.put(allocator, content.sha256, {});
+        for (run.updated_outputs) |*updated| if (updated.digest()) |content| try seen.put(allocator, content.sha256, {});
+    }
+    const oldest = try allocator.dupe([32]u8, seen.keys()[latest_count..]);
+    std.mem.reverse([32]u8, oldest);
+    return oldest;
+}
+
 pub fn outputRegistrationCandidate(task: *const task_state.Task, run: *const task_state.RunRecord, change: *const task_state.FileChangeView) bool {
     return task.deletion == .idle and task.read_only_history == null and runProjected(task, run) and
         task_state.productTerminalPayload(run) != null and !change.redacted and
@@ -3071,6 +3152,57 @@ test "conversation output identity survives different bytes, follows Run visibil
     runs[0].?.superseded_by_run_id = null;
     runs[1].?.superseded_by_run_id = 3;
     try std.testing.expectEqual(@as(u64, 11), latestOutput(&task, &first[0]).digest.?.size_bytes);
+}
+
+test "a version is what a Run left in a delivered file, shown again or not, and the same content is no new one" {
+    const id = std.fmt.bytesToHex(@as([16]u8, @splat(1)), .lower);
+    const content = struct {
+        fn of(byte: u8) task_state.OutputRecord.Digest {
+            return .{ .size_bytes = byte, .sha256 = @splat(byte) };
+        }
+    }.of;
+    var delivered = [_]task_state.OutputRecord{testOutput(1, "report.xlsx", 1)};
+    var again = [_]task_state.OutputRecord{testOutput(1, "report.xlsx", 1)};
+    again[0].id = @splat(2);
+    var replaced = [_]task_state.OutputRecord{testOutput(5, "report.xlsx", 5)};
+    var last = [_]task_state.OutputRecord{testOutput(6, "report.xlsx", 6)};
+    var other = [_]task_state.OutputRecord{testOutput(7, "notes.md", 7)};
+    const changed = [_]task_state.UpdatedOutput{.of(id, content(3))};
+    // A Run from before contents were recorded says only that it changed.
+    const unrecorded = [_]task_state.UpdatedOutput{.{ .id = id, .content = null }};
+    var runs = [_]?task_state.RunRecord{
+        terminalRun(1, .covered), terminalRun(2, .covered), terminalRun(3, .covered), terminalRun(4, .covered),
+        terminalRun(5, .covered), terminalRun(6, .covered), terminalRun(7, .covered),
+    };
+    runs[0].?.outputs = .fromOwnedSlice(&delivered);
+    runs[1].?.outputs = .fromOwnedSlice(&again);
+    runs[2].?.updated_outputs = &changed;
+    runs[3].?.updated_outputs = &unrecorded;
+    runs[4].?.outputs = .fromOwnedSlice(&replaced);
+    runs[4].?.superseded_by_run_id = 6;
+    runs[5].?.outputs = .fromOwnedSlice(&last);
+    runs[6].?.outputs = .fromOwnedSlice(&other);
+    var task: task_state.Task = undefined;
+    task.durable.runs = &runs;
+    const output = &delivered[0];
+
+    try std.testing.expectEqual(OutputVersion{ .number = 1, .content = content(1) }, outputVersion(&task, output, 1).?);
+    try std.testing.expectEqual(OutputVersion{ .number = 1, .content = content(1) }, outputVersion(&task, output, 2).?);
+    try std.testing.expectEqual(OutputVersion{ .number = 2, .content = content(3) }, outputVersion(&task, output, 3).?);
+    try std.testing.expectEqual(OutputVersion{ .number = 3, .content = null }, outputVersion(&task, output, 4).?);
+    // An edited message took this turn's place, and this one left no such file.
+    try std.testing.expect(outputVersion(&task, output, 5) == null);
+    try std.testing.expect(outputVersion(&task, output, 7) == null);
+    try std.testing.expectEqual(OutputVersion{ .number = 4, .content = content(6) }, outputVersion(&task, output, 6).?);
+    try std.testing.expectEqual(content(6), latestOutputContent(&task, output).?);
+
+    // What may go: neither file's latest, by when a Run last left it.
+    const earlier = try earlierOutputContents(std.testing.allocator, &task);
+    defer std.testing.allocator.free(earlier);
+    try std.testing.expectEqualDeep(@as([]const [32]u8, &.{ @splat(1), @splat(3), @splat(5) }), earlier);
+    runs[5].?.superseded_by_run_id = 7;
+    // The update without a content is passed over for the one before it.
+    try std.testing.expectEqual(content(3), latestOutputContent(&task, output).?);
 }
 
 test "approval checkpoint survives a later Task model change but keeps revision and frontier exact" {
