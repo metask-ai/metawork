@@ -12,6 +12,8 @@ const fs = @import("metawork_fs_contract");
 
 /// A tag is the directory's name on disk.
 pub const Directory = enum {
+    /// Configuration files that have not moved to `settings` yet
+    /// (earlier_places.zig).
     account,
     agentcore,
     /// The Office Skills earlier releases published; left on disk.
@@ -24,15 +26,16 @@ pub const Directory = enum {
     /// Where the Native SDK puts logs when all application data is kept in
     /// one directory; MetaWork's own are beside the data directory.
     logs,
+    /// As `account`.
     mcp,
     memory,
     /// What each Run left in the files it delivered.
     outputs,
+    /// Every user configuration file (config_files.zig).
     settings,
     /// The installers Windows releases 0.3.3 to 0.3.8 downloaded; left on
     /// disk (docs/transition-compatibility.md, "旧更新器的下载目录").
     updates,
-    @"web-sites",
     workbench,
     workspaces,
 

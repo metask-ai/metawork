@@ -268,7 +268,17 @@ const Env = struct {
         const legacy_root = if (platform == .macos) root.legacyRootOf(&legacy_buffer, canonical) else null;
         var directories = try data_directories.paths(testing.allocator, canonical);
         defer data_directories.freePaths(testing.allocator, &directories);
-        const configs: ConfigFiles = .init(io, self.files(), null, &directories);
+        // The configuration files move here, and a crash may come between any
+        // two of their steps too.
+        const allowed = if (faults) |f| f.countdown orelse std.math.maxInt(usize) else std.math.maxInt(usize);
+        var interrupted: config_file.testing.Interrupted = .{ .inner = self.files(), .left = allowed };
+        const configs: ConfigFiles = .init(io, interrupted.files(), null, &directories);
+        if (faults) |f| {
+            f.taken += allowed - interrupted.left;
+            if (f.countdown != null) f.countdown = interrupted.left;
+        }
+        if (interrupted.stopped) return error.InjectedCrash;
+        interrupted.left = std.math.maxInt(usize);
         if (try root.afterLeaseSteps(.{ .io = io, .allocator = testing.allocator, .files = self.files(), .data_dir = canonical, .configs = &configs, .sink = null }, legacy_root, faults)) |relocation| {
             try testing.expectEqualStrings(canonical, relocation.new_root);
             try testing.expect(std.mem.endsWith(u8, relocation.old_root, legacy.macos_data_directory_name));
@@ -359,8 +369,10 @@ const Env = struct {
         }
         const data_dir = try self.dataDir();
         defer testing.allocator.free(data_dir);
-        const models_file = try std.fs.path.join(arena.allocator(), &.{ data_dir, "account", "models.json" });
-        try testing.expect(exists(models_file));
+        for ([_][2][]const u8{ .{ "account/models.json", "settings/models.json" }, .{ "mcp/registry.json", "settings/connectors.json" }, .{ "memory/settings.json", "settings/memory.json" } }) |file| {
+            try testing.expect(!exists(try std.fs.path.join(arena.allocator(), &.{ data_dir, file[0] })));
+            try testing.expect(exists(try std.fs.path.join(arena.allocator(), &.{ data_dir, file[1] })));
+        }
         try expectMoved(&self.store);
     }
 };
@@ -393,6 +405,8 @@ fn seedData(data_root_path: []const u8) !void {
     try data.createDirPath(io, "account");
     try data.createDirPath(io, "mcp");
     try data.createDirPath(io, "workbench");
+    try data.createDirPath(io, "memory");
+    try data.writeFile(io, .{ .sub_path = "memory/settings.json", .data = "{\"schema\":1,\"enabled\":false}" });
     var registry = models_providers.Registry.init(testing.allocator);
     defer registry.deinit();
     try registry.create(.{
@@ -434,8 +448,9 @@ test "identity migration finishes after a crash between any two of its steps" {
         try env.expectMigrated(true);
         total = counting.taken;
     }
-    // Record, rename, history, record, and a dozen credential operations.
-    try testing.expect(total >= 15);
+    // Record, rename, the configuration files, history, record, and a dozen
+    // credential operations.
+    try testing.expect(total >= 25);
     for (0..total) |crash_at| {
         var env: Env = undefined;
         try env.init(.macos);
@@ -615,10 +630,12 @@ test "identity migration leaves an owner file it cannot read to that owner and m
     try testing.expectEqual(record_api.Credentials.done, record.mcp);
     try testing.expectEqualStrings("live-key", env.store.value(test_services.models.old, live_slot).?);
     // The file is untouched; Models' own rules decide about it.
-    const kept = try std.Io.Dir.cwd().readFileAlloc(io, models_file, testing.allocator, .limited(64));
+    const moved_file = try std.fs.path.join(testing.allocator, &.{ env.seeded, settings_directory, "models.json" });
+    defer testing.allocator.free(moved_file);
+    const kept = try std.Io.Dir.cwd().readFileAlloc(io, moved_file, testing.allocator, .limited(64));
     defer testing.allocator.free(kept);
     try testing.expectEqualStrings("{\"schema\":2}", kept);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = models_file, .data = original });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = moved_file, .data = original });
     try env.launch(.windows, null);
     try env.expectMigrated(false);
 }
@@ -1381,4 +1398,63 @@ test "identity migration counts and imports only old entries that are there" {
     const record = (try left.env.record(arena.allocator())).?;
     try testing.expectEqual(record_api.Credentials.done, record.models);
     try testing.expectEqual(record_api.Credentials.done, record.mcp);
+}
+
+test "identity migration keeps the old secret of connectors 0.3.10 set aside in earlier places" {
+    for ([_][]const u8{ "mcp/.quarantine/finished-0123456789abcdef", "mcp/.quarantine/pending-registry" }) |aside| {
+        var left: LeftForUser = undefined;
+        try left.init();
+        defer left.deinit();
+        // The only connector that uses the secret is in the file set aside.
+        var data = try std.Io.Dir.openDirAbsolute(io, left.canonical, .{});
+        defer data.close(io);
+        try data.createDirPath(io, aside);
+        try left.write(.connectors, other_connector);
+        try left.settle();
+        try testing.expectEqualStrings("mcp-secret", left.env.store.value(test_services.mcp.old, mcp_locator).?);
+    }
+}
+
+test "identity migration reads configuration files that are still in their earlier places" {
+    var left: LeftForUser = undefined;
+    try left.init();
+    defer left.deinit();
+    // As if no rename had worked, in this launch and those before it.
+    var data = try std.Io.Dir.openDirAbsolute(io, left.canonical, .{});
+    defer data.close(io);
+    for ([_][2][]const u8{ .{ "settings/models.json", "account/models.json" }, .{ "settings/connectors.json", "mcp/registry.json" } }) |file|
+        try data.rename(file[0], data, file[1], io);
+    var interrupted: config_file.testing.Interrupted = .{ .inner = left.env.files(), .left = 0 };
+    left.configs = .init(io, interrupted.files(), null, &left.directories);
+    try testing.expectEqualStrings("registry.json", (try left.configs.file(.connectors)).name);
+    // What they refer to is neither retired nor lost from the offer.
+    try left.settle();
+    try testing.expectEqualStrings("live-key", left.env.store.value(test_services.models.old, live_slot).?);
+    try testing.expectEqualStrings("mcp-secret", left.env.store.value(test_services.mcp.old, mcp_locator).?);
+    try testing.expectEqual(@as(u32, 2), (try left.run(.request)).items);
+    try left.importAtLaunch(left.env.store.reader());
+    try testing.expectEqualStrings("live-key", left.env.store.value(test_services.models.new, live_slot).?);
+    try testing.expectEqualStrings("mcp-secret", left.env.store.value(test_services.mcp.new, mcp_locator).?);
+}
+
+test "identity migration retires nothing while a copy is still in its earlier place" {
+    var left: LeftForUser = undefined;
+    try left.init();
+    defer left.deinit();
+    var data = try std.Io.Dir.openDirAbsolute(io, left.canonical, .{});
+    defer data.close(io);
+    try data.writeFile(io, .{ .sub_path = "account/.models.0123456789abcdef0123456789abcdef.quarantine", .data = "damaged" });
+    try left.write(.connectors, other_connector);
+    {
+        var registry = models_providers.Registry.init(testing.allocator);
+        defer registry.deinit();
+        const bytes = try models_providers.encodeAlloc(testing.allocator, &registry);
+        defer testing.allocator.free(bytes);
+        try left.write(.custom_models, bytes);
+    }
+    try left.settle();
+    // The copy may be all that lists the provider; nothing says so of the
+    // connector.
+    try testing.expectEqualStrings("live-key", left.env.store.value(test_services.models.old, live_slot).?);
+    try testing.expect(left.env.store.value(test_services.mcp.old, mcp_locator) == null);
 }

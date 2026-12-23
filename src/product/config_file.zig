@@ -40,7 +40,8 @@ pub const Config = enum {
     memory,
 
     /// The part of a set-aside copy's name, and of a temporary file's, that
-    /// says which file it was.
+    /// says which file it was. Releases wrote copies under these names while
+    /// some files were called otherwise, so the two can differ.
     pub fn stem(self: Config) []const u8 {
         return switch (self) {
             .scheduled_tasks => "scheduled-tasks",
@@ -63,13 +64,14 @@ pub const Config = enum {
             .scheduled_tasks => "scheduled-tasks.json",
             .custom_models => "models.json",
             .reasoning_efforts => "reasoning-efforts.json",
-            .connectors => "registry.json",
-            .connector_change => "transaction.json",
+            .connectors => "connectors.json",
+            .connector_change => "connector-change.json",
             .skill_enablement => "skill-enablement.json",
             .skill_installations => "skill-management.json",
-            .settings, .memory => "settings.json",
-            .automatic_workspaces => "automatic-workspace-root.store",
+            .settings => "settings.json",
+            .automatic_workspaces => "workspace-location.json",
             .web_sites => "web-sites.json",
+            .memory => "memory.json",
         };
     }
 
@@ -207,11 +209,9 @@ pub const File = struct {
         _ = self.files.sweep(self.io, dir, fs.Prefix.parse(self.config.stem()).?);
     }
 
+    /// An error is no answer: the file may be there.
     pub fn exists(self: File) !bool {
-        var dir = open(self.io, self.directory, false) catch |err| return if (err == error.FileNotFound) false else err;
-        defer dir.close(self.io);
-        _ = dir.statFile(self.io, self.name, .{ .follow_symlinks = false }) catch |err| return if (err == error.FileNotFound) false else err;
-        return true;
+        return entryExists(self.io, self.directory, self.name);
     }
 
     /// Whether a copy of this file was set aside beside it, told or not.
@@ -278,6 +278,17 @@ pub fn findCopy(io: std.Io, directory: []const u8, config: Config, which: enum {
         return storage[0..entry.name.len];
     }
     return null;
+}
+
+/// Whether `directory` holds `name`, whatever it is. An error is no answer.
+/// Listed rather than looked up: on Windows std opens a file to look at it,
+/// and tries for seconds while another program holds it.
+pub fn entryExists(io: std.Io, directory: []const u8, name: []const u8) !bool {
+    var dir = open(io, directory, true) catch |err| return if (err == error.FileNotFound) false else err;
+    defer dir.close(io);
+    var entries = dir.iterate();
+    while (try entries.next(io)) |entry| if (std.mem.eql(u8, entry.name, name)) return true;
+    return false;
 }
 
 /// The user saw that `config`'s file was set aside in `directory`. A copy
@@ -490,8 +501,9 @@ pub const testing = if (builtin.is_test) struct {
         }
 
         fn sweep(context: *anyopaque, io: std.Io, dir: std.Io.Dir, prefix: fs.Prefix) fs.Sweep {
+            // Not a step of its own: nothing depends on what it removes.
             const self = of(context);
-            return if (self.turn() == .never) .{} else self.inner.sweep(io, dir, prefix);
+            return if (self.stopped) .{} else self.inner.sweep(io, dir, prefix);
         }
     };
 

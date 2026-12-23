@@ -1,7 +1,7 @@
-//! The memory store in `<data>/memory/`: the switch in `settings.json`, the
-//! global notes in `global/`, and each project's notes in
-//! `projects/<project key>/` with its `scope.json`. Every file goes through
-//! the Foundation fs port (docs/filesystem.md).
+//! The memory store in `<data>/memory/`: the global notes in `global/`, and
+//! each project's notes in `projects/<project key>/` with its `scope.json`;
+//! and the switch, in a configuration file of its own. Every file goes
+//! through the Foundation fs port (docs/filesystem.md).
 //!
 //! The store is the only writer. Its owner calls it from one thread, so
 //! writes happen one at a time in the order they arrive. A note's file is
@@ -67,7 +67,7 @@ pub const Target = union(enum) {
 pub const Unreadable = enum { invalid_name, invalid_format, too_large, read_failed };
 
 pub const SettingsState = enum {
-    /// `settings.json` holds the user's choice.
+    /// The file holds the user's choice.
     saved,
     /// No choice was made: the product default applies.
     default,

@@ -43,8 +43,8 @@ const instance_lease = @import("app/instance_lease.zig");
 const startup_migration = @import("app/startup_migration.zig");
 
 /// One-time startup migrations, in the order they run at each point of
-/// startup (app/startup_migration.zig). The storage layout migration joins
-/// this list.
+/// startup (app/startup_migration.zig). The configuration files move between
+/// the first two points, in every build (app/config_files.zig).
 const startup_migrations = startupMigrationsFor(app_identity.artifact_kind);
 
 fn startupMigrationsFor(comptime kind: app_identity.ArtifactKind) []const startup_migration.Migration {

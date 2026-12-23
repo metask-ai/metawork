@@ -1431,7 +1431,26 @@ pub fn build(b: *std.Build) void {
     config_recovery_module.addImport("product_workspace_configuration", test_modules.product_workspace_configuration);
     const config_recovery_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-config-recovery", .root_module = config_recovery_module }));
     artifacts.tests.step.dependOn(&config_recovery_run.step);
-    b.step("test-config-recovery", "Damage every configuration file and see its owner start again without losing it").dependOn(&config_recovery_run.step);
+    const config_recovery_step = b.step("test-config-recovery", "Damage every configuration file, and open a data directory an earlier release left, without losing one");
+    config_recovery_step.dependOn(&config_recovery_run.step);
+    const config_files_module = b.createModule(.{
+        .root_source_file = b.path("src/app/config_files.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    for ([_][]const u8{ "config_file", "metawork_fs_contract", "metawork_log_contract" }) |name|
+        config_files_module.addImport(name, existingImport(test_modules.app, name));
+    const config_upgrade_module = b.createModule(.{
+        .root_source_file = b.path("tests/product/config_upgrade_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    for (config_recovery_module.import_table.keys(), config_recovery_module.import_table.values()) |name, module| config_upgrade_module.addImport(name, module);
+    config_upgrade_module.addImport("app_config_files", config_files_module);
+    config_upgrade_module.addImport("metawork_product_memory", existingImport(test_modules.app, "metawork_product_memory"));
+    const config_upgrade_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-config-upgrade", .root_module = config_upgrade_module }));
+    artifacts.tests.step.dependOn(&config_upgrade_run.step);
+    config_recovery_step.dependOn(&config_upgrade_run.step);
     const single_instance_step = b.step(
         "test-single-instance",
         "Run Application single-instance, data-root lease and real second-launch tests",

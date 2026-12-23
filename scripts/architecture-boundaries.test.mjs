@@ -5660,6 +5660,56 @@ test("the tool's name before PresentFiles is read only where a step's kind is na
 });
 
 /**
+ * Transition T7 (docs/transition-compatibility.md): the names configuration
+ * files had in earlier releases are spelled only in its module, which only
+ * Application's configuration files and composition reach.
+ */
+const earlierPlaces = "src/app/earlier_places.zig";
+const earlierConfigNames =
+  /\bregistry\.json\b|\btransaction\.json\b|automatic-workspace-root\.store|\.registry\.lock/gu;
+
+function earlierPlacesViolations(file, source) {
+  // The identity migration's tests seed what 0.3.x left.
+  if (file === earlierPlaces || file.endsWith("/tests.zig")) return [];
+  const names = [...zigLiteralText(source).matchAll(earlierConfigNames)].map(
+    ([name]) => `${file}: ${name}`,
+  );
+  const code = zigWithoutTests(source).replace(/\/\/[^\n]*/gu, "");
+  const reached = code.match(
+    file === "src/app/config_files.zig"
+      ? /(?!)/u
+      : file === "src/app.zig"
+        ? /@import\("[^"]*earlier_places\.zig"\)|\bearlier_places\.(?!removeMessageCache\()/u
+        : /\bearlier_places\b/u,
+  );
+  return reached ? [...names, `${file}: ${reached[0]}`] : names;
+}
+
+test("transition T7 knows the earlier places of configuration files in one module", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(earlierPlacesViolations(file, read(file)), [], file);
+  const module = read(earlierPlaces);
+  for (const name of [
+    '"registry.json"',
+    '"transaction.json"',
+    '"automatic-workspace-root.store"',
+    '".registry.lock"',
+  ])
+    assert.ok(module.includes(name), name);
+  assert.match(
+    read("src/app/config_files.zig"),
+    /earlier_places\.resolve\(directories, &self\.places\);/u,
+  );
+  for (const [file, source] of [
+    ["src/app/stores.zig", 'const name = "registry.json";'],
+    ["src/product/mcp/configuration.zig", 'const lock = ".registry.lock";'],
+    ["src/app/stores.zig", 'const old = @import("earlier_places.zig");'],
+    ["src/app.zig", "config_files.earlier_places.resolve(&directories);"],
+  ])
+    assert.notDeepEqual(earlierPlacesViolations(file, source), [], source);
+});
+
+/**
  * Transition T3, the release identity migration
  * (docs/transition-compatibility.md): the identity 0.3.x releases ran as is
  * spelled only in its legacy module, and only Application's composition

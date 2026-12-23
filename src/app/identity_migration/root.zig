@@ -56,15 +56,11 @@
 //! root's files, so what only the old root's files refer to stays under the
 //! old services, with the data that refers to it.
 //!
-//! The storage layout migration (storage PR F, not merged yet) joins
-//! `startup_migrations` under this contract: the data root moves first, then
-//! the layout migrates inside the current root, then history follows the
-//! moved root and the credentials move. This module decides only where the
-//! data root is and never reads the layout; steps 3 and 4 read through the
-//! owners' current code, so they find the files wherever the layout put
-//! them; neither migration reads or writes the other's progress. Whichever
-//! of the two merges later brings the combined test: a 0.3.7 data root
-//! through both, with a crash injected between every two steps.
+//! The configuration files move to `settings` (earlier_places.zig) between
+//! steps 1 and 2, inside the current root, so the data root has moved before
+//! them. Steps 2 and 4 read them where Application found them for this
+//! launch (config_files.zig), moved or not; neither migration reads or
+//! writes the other's progress.
 const std = @import("std");
 const builtin = @import("builtin");
 const fs = @import("metawork_fs_contract");
