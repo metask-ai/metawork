@@ -407,6 +407,28 @@ pub fn build(b: *std.Build) void {
     const edit_after_restore_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-edit-after-restore", .root_module = edit_after_restore_cases }));
     b.step("test-edit-after-restore", "Run canonical Core and Product edit of an earlier message after a compaction and a restore against a local provider").dependOn(&edit_after_restore_tests.step);
     artifacts.tests.step.dependOn(&edit_after_restore_tests.step);
+    const storage_cleanup = b.createModule(.{
+        .root_source_file = b.path("src/app/storage_cleanup.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    for ([_][]const u8{ "metawork_log_contract", "metawork_product_control", "metawork_product_task", "metawork_product_workspace", "metawork_thread" }) |name|
+        storage_cleanup.addImport(name, existingImport(test_modules.app, name));
+    const deleted_task_output_options = b.addOptions();
+    deleted_task_output_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the deleted Task provider fixture"));
+    deleted_task_output_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/long_output_provider.mjs"));
+    const deleted_task_output_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/deleted_task_output_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    deleted_task_output_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    deleted_task_output_cases.addImport("app_storage_cleanup", storage_cleanup);
+    deleted_task_output_cases.addOptions("deleted_task_output_options", deleted_task_output_options);
+    const deleted_task_output_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-deleted-task-output", .root_module = deleted_task_output_cases }));
+    b.step("test-deleted-task-output", "Run canonical Core, Product and the storage cleaner over a deleted Task's long results against a local provider").dependOn(&deleted_task_output_tests.step);
+    artifacts.tests.step.dependOn(&deleted_task_output_tests.step);
 
     // The default Agent contract root already runs the media, MCP and ReadOffice cases.
     const image_unit = b.createModule(.{
@@ -1116,6 +1138,8 @@ pub fn build(b: *std.Build) void {
     inbox_host_step.dependOn(&b.addRunArtifact(app_inbox_tests).step);
     inbox_host_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-inbox-bridge", .root_module = test_modules.bridge, .filters = &.{"Dispatcher validates authority"} })).step);
     b.step("test-app-history", "Verify Application SQLite history lifecycle").dependOn(&b.addRunArtifact(app_history_tests).step);
+    b.step("test-storage-cleanup", "Verify what the start and a Task's deletion remove from the data directory, and what they keep")
+        .dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-storage-cleanup", .root_module = test_modules.app, .filters = &.{"storage cleanup"} })).step);
     const storage_tests = b.addTest(.{
         .name = "metawork-storage",
         .root_module = test_modules.metawork_storage_sqlite,

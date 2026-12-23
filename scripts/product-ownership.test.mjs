@@ -303,6 +303,10 @@ const TASK_EXPORTS = [
   "ModelSelectionAvailability",
   "history",
   "checkpoint_store",
+  // The id that names what AgentCore keeps for a Session, and its check:
+  // the cleaner deletes and keeps directories by it.
+  "SessionId",
+  "parseSessionId",
   "file_change_store",
   "output_store",
   "testing",

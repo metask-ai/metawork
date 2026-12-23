@@ -15,6 +15,7 @@ const std = @import("std");
 const agent = @import("metawork_agent_contract");
 const models_contract = @import("metawork_product_models_contract");
 const product_skill = @import("metawork_product_skill");
+const checkpoint_record = @import("product_task_checkpoint_record");
 const task_state = @import("product_task_state");
 const task_attachment = @import("product_task_attachment");
 const task_recovery = @import("product_task_recovery");
@@ -127,8 +128,9 @@ pub const LeafEffect = union(enum) {
     /// history takes it now, as the failed submission it is.
     commit_history_now,
     /// A deleted Task's record is gone from history and memory: MCP releases
-    /// the reference it held for the Task and its draft is removed.
-    task_removed,
+    /// the reference it held for the Task, and its draft and what AgentCore
+    /// kept for its Session are removed.
+    task_removed: RemovedTask,
     /// The deleted Task's checkpoint, file change and attachment blobs are
     /// removed: they belong to this history.
     delete_task_storage,
@@ -136,6 +138,11 @@ pub const LeafEffect = union(enum) {
     /// credential and released it: what was shown is revoked when anything
     /// was rewritten, and the history store learns the set without it.
     credential_retired: CredentialRetired,
+};
+
+pub const RemovedTask = struct {
+    /// The Session its checkpoint named, while that is a Session's id.
+    session_id: ?checkpoint_record.SessionId,
 };
 
 // ---------------------------------------------------------------- facts

@@ -150,6 +150,8 @@ pub const writeInputAcceptance = view.writeInputAcceptance;
 pub const ModelSelectionAvailability = view.ModelSelectionAvailability;
 pub const history = @import("product_task_persistence");
 pub const checkpoint_store = @import("product_task_checkpoint_store");
+pub const SessionId = runtime.SessionId;
+pub const parseSessionId = runtime.parseSessionId;
 pub const file_change_store = @import("product_task_file_change_store");
 pub const output_store = @import("product_task_output_store");
 
