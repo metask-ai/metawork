@@ -236,7 +236,7 @@ Task 在调用前预留有界 identity、安全消息投影及独立的原文 ow
 
 Task 只在来源 Run 正常 completed、完整事件排空后计数整体可信、Session reusable 且无输出投影故障时，为确定未采纳且原文完整的消息建立运行时接续预留；已采纳和未知消息不带走。停止、失败、中断、预算或轮数停止均不接续。确认采纳的原文立即清零释放，其余原文在取消、失败或目标取得输入所有权后释放。批次按提交 identity 合并全部未采纳原文，以两个换行分隔，分隔符计入普通输入字节上限；超限整批结束，不截断、不拆分。每个来源至多尝试一次，恢复或重复 lifecycle wake 不重新激活。
 
-Task 决定等待来源事件、Session 调用、worker lease 与 checkpoint 全部收尾，Control 协调跨对象结果；checkpoint 失败结束本批。有关联待确认 Scheduled occurrence 时，必须先确认原 Run 结果并成功写盘，复用 pending occurrence 与 persistence health，并观察本次确认的明确失败（包括未改变健康状态的分配或编码失败）；不能让后续 Run 替换 Schedule 观察的终态，不等待系统通知送达。失败或未知取消相关批次，恢复存储不复活；无关 Task 不受此门禁影响。等待期间 Task 接收新消息，拒绝冲突的显式新 Run、compact 与 restore，但不伪造来源 Run 的 active phase。收尾完成后，认领与一次普通准入在同一主线程同步完成，不发布中间空闲状态；准入仍检查 binding、工作目录、模型、审批、容量、存储与 shutdown，不能被自身预留阻挡。
+Task 决定等待来源事件、Session 调用、worker lease 与 checkpoint 全部收尾，Control 协调跨对象结果；checkpoint 失败结束本批，等待写入器不是失败（见 §4.5）。有关联待确认 Scheduled occurrence 时，必须先确认原 Run 结果并成功写盘，复用 pending occurrence 与 persistence health，并观察本次确认的明确失败（包括未改变健康状态的分配或编码失败）；不能让后续 Run 替换 Schedule 观察的终态，不等待系统通知送达。失败或未知取消相关批次，恢复存储不复活；无关 Task 不受此门禁影响。等待期间 Task 接收新消息，拒绝冲突的显式新 Run、compact 与 restore，但不伪造来源 Run 的 active phase。收尾完成后，认领与一次普通准入在同一主线程同步完成，不发布中间空闲状态；准入仍检查 binding、工作目录、模型、审批、容量、存储与 shutdown，不能被自身预留阻挡。
 
 Task stop 在同一次主线程事务里结束当时已有等待消息与接续，并请求停止当前 operation。同一窗口、同一连接里 Bridge 按发起顺序把请求交给主线程，所以用户在 Stop 之前发出、晚于 Stop 才送达的消息不存在：它总在 Stop 之前被接收，并被这次 Stop 标为已停止；Stop 之后用户新发的消息是新的意图，等待停止完成，不被旧 stopped/cancelled 终态取消。Stop 时每条排队的消息都逐条留在记录里标为已停止，在重发额度内各保留一次显式重发，可以删除；没有消息放回草稿。编辑重跑的消息不是队列项，照旧停止。独立真实失败首次收口时结束当时等待项，原因为 `previous_run_ended`（仅运行时），每条在重发额度内保留一次显式重发；之后新输入不被旧回调追溯取消。指定 Run cancel 的取消意图绑定来源 Run，独立于普通 cancel_requested。有效 Stop、归档、删除、移除 Workspace、关闭 Task、显式退出或 authority 失效，在目标接纳前均结束本批；来源已 terminal 仍可停止预留，旧来源 Stop 不影响已接纳目标。取消只覆盖当时已有的消息，不得恢复旧消息的接续；审批修改保留本批，来源仍在运行时随后接收的插话加入同一批次。隐藏窗口、切页面或 Renderer 断连不取消 Host 意图。来源转入关联与真实目标 Run 在同一候选历史中发布；准备失败且目标回滚时恢复未采纳，普通准入已接纳的目标即使 enqueue 失败也保留真实终态与转入关联。沿用普通 admission 的 best-effort 历史写入语义，不从写入错误推断执行未接纳、不自动重试。目标后续失败或停止不回流来源；未读回执语义保持现状。完成通知只在 Task 停下来等用户时发：一轮 completed 后 Task 马上还有下一轮要跑（已开始的后续 Run、等待中的消息或接续），这一轮先不通知，通知标记也不推进；Task 停下来时，如果没有更新的终态 Run（例如排着的消息在开跑前失败），这一轮作为 completed 通知一次，否则只通知更新的那一轮，被跳过的这一轮不再通知。failed 照常通知；第一次见到 Task 时仍只采用现状、不通知。
 
@@ -712,6 +712,8 @@ Product aggregate 独占产品事实、局部事务和执行资格。Product Con
 | 消息交接（确认提交）                       | 回读后完成或放弃交接                                                   | 写入器自动                                           | 同上，另加新的交接                                                      |
 | 模型意图、审批切换、恢复绑定（采纳事务）   | 保留精确候选与原状态，不重试写入、不丢候选、不推测；回读仍未知保持冻结 | 写入器自动（单飞、退避）；显式「恢复历史」可立即再试 | 该 Task 的新 Run 与再次选择、审批与恢复；恢复绑定冻结其他历史写入与恢复 |
 
+Run 与 compact 的 checkpoint 在主线程提交，只等正在进行的历史写入：审批 lane 上的写入，或已经写入、尚未采纳的恢复绑定，不论属于哪个 Task。待处理的审批切换不让它等，因为切换可能正在等这个 checkpoint 持有的 lease；未知结果冻结历史期间也不等，按提交失败处置。写入器对它的回答分 `committed`、`busy`、`failed`、`outcome_unknown`，Task 不从错误名推断。
+
 主线程不做回读（Store 的回读要关库重开）；只有关闭时，主线程写入的未知结果在 lane 已停止后回读一次，Task 自己的采纳事务留到下次启动。Store 的凭据集合用独立的小锁，主线程取凭据不等后台落盘。
 
 增量提交是契约、按条件实现：改变 durable 事实的 aggregate 在返回值里报出改了哪些记录（`DurableChanges`，今天只报「有没有变化」）；任何报不出精确集合的变化都让本次提交按全量处理，测试构建中每次提交另做一次全量比较，实际变了却未报出即失败。启用条件是 #530 给出的重新评估条件之一成立：真实用户的提交中位数到约 25 ms、Windows 上历史到约 10 MiB，或审批闭环的等待在 Run 时长里可见；条件不成立就不做。增量之后仍是 O(全部历史) 的（历史投影、整份校验、凭据集合变化时的整库扫描）要一并改成按集合处理或如实写明，一次改多个 Task 的路径（顺序重排、全部投影清洗）必须报全或按全量。
@@ -908,6 +910,8 @@ AgentCore checkpoint blob 与 Product checkpoint record 是两个提交边界。
 
 Run/compact 的 durable coverage 精确取 `pending | covered | excluded`。`pending` 表示当前 live attachment 仍可能把 operation 纳入后续 checkpoint；`covered` 表示 canonical checkpoint 已知包含它；`excluded` 表示记录保留在 Product history，但不属于恢复后的 Conversation。checkpoint record commit 与其 coverage overlay 是一个 Product transaction：overlay 后 checkpoint 的 last ids 必须分别等于最大 covered Run/compact id，且不能剩余 pending；不满足即拒绝 commit 并记录 dependency contract failure。`excluded` 不得转回 `covered`，跨 attachment 也不存在 pending 继承。
 
+写入器忙时不算提交失败（见 §4.1）：候选、blob 和它的 lease 原样保留，coverage 仍为 `pending`，正在进行的写入结束后的 lifecycle pass 再提交这同一个候选。等待期间 operation 按真实终态展示，Task 视为尚未收尾：继续接收消息但不开始新 operation，用户可以停止、归档或删除。导出时观察到的 live Session 事实只在首次观察时记录，再次尝试提交不重复记录。等待没有计时器和次数上限；那次写入以失败结束时照常提交本候选，以未知结果结束时按提交失败处置。
+
 checkpoint record 只保存：
 
 - blob 的 Task/generation/size/digest identity；
@@ -968,7 +972,7 @@ Skill 的原 pinned 投影留在 Task attachment，由主线程管理；worker �
 
 历史 Task 不占用永久 Session 名额。Session 容量不足时，Product 可以按近期使用顺序选择可恢复且完全静止的 attachment，沿既有异步 close/release owner 释放；不得取消 active operation、输入接续、权限事务、尚未消费的事件或 worker/artifact 引用来腾出名额。释放前保留同进程的 Skill/MCP 能力上限与目录投影，恢复沿现有 authority 收窄和候选提交边界，不保留执行 credential、SDK Session handle 或额外的持久化恢复事实。关闭待决只拒绝本次 admission，调用方显式重试，不接纳虚假的 Task/attempt，也不把 Session 压力映射为历史 Task 容量；关闭失败不得自动重试。未具备精确 checkpoint 或合法空 Conversation 恢复条件的 attachment 不参与压力回收。
 
-graceful close/shutdown 必须先停止 admission，对已进入 AgentCore 的 operation 请求终止并等待真实 terminal/event drain（等待期间持续消费事件，terminal 可能排在尚未获得空间的事件之后），再等待 checkpoint postprocess 与全部 worker lease settled；只有此后才能把剩余 pending 标为 excluded、持久化最终历史并开始 Session close/release。checkpoint commit 与 pending exclusion 不得并发交错。已提交 history 但尚未进入 Core 的失败直接归为 excluded；尚未提交 history 的 prepared operation 不产生可排除记录。
+graceful close/shutdown 必须先停止 admission，对已进入 AgentCore 的 operation 请求终止并等待真实 terminal/event drain（等待期间持续消费事件，terminal 可能排在尚未获得空间的事件之后），再等待 checkpoint postprocess 与全部 worker lease settled；只有此后才能把剩余 pending 标为 excluded、持久化最终历史并开始 Session close/release。checkpoint commit 与 pending exclusion 不得并发交错。关闭时仍在等待写入器的 checkpoint，在审批 lane 停止、其写入结果已采纳之后提交；那时仍不能提交的丢弃，例如另一 Task 已取消重绑、其 Session 还在关闭。已提交 history 但尚未进入 Core 的失败直接归为 excluded；尚未提交 history 的 prepared operation 不产生可排除记录。
 
 Agent terminal fact 将当前 attachment 标记为 poisoned 后，Product 必须停止该 Session 的新 admission，并在 terminal event、checkpoint postprocess、Session access 与全部 worker lease 收口后自动进入同一 close/release 路径。只有 Session 已成功 close、Agent Runtime slot 已 release 且 Product 仍持有完整 owner 事实时，Task 才能 detach，并按本节的 checkpoint restore 或 fresh attach 规则继续；close 失败必须保留真实的 attached/closing attachment、execution authority 与资源 owner，不得伪装 detached、开放 recovery 或自动形成无界重试循环。已获接纳 attachment 的可复用 close failure 可以恢复原 admission；poisoned/closing failure 继续不可用，直到已有显式生命周期动作安全重试。
 

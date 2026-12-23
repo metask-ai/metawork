@@ -48,7 +48,19 @@ pub const SlowHistoryCommits = struct {
     suppressed: u64 = 0,
 };
 
-pub const HistoryWritePurpose = enum { projection, required };
+pub const HistoryWritePurpose = enum {
+    projection,
+    required,
+    checkpoint,
+
+    fn writeKind(self: HistoryWritePurpose) WriteKind {
+        return switch (self) {
+            .projection => .projection,
+            .required => .required,
+            .checkpoint => .checkpoint,
+        };
+    }
+};
 
 /// A one-shot monotonic timer for the writer's readback backoff. The writer
 /// asks for it and Application runs it, then calls
@@ -81,6 +93,9 @@ pub const WriteKind = enum {
     recovery_binding,
     /// The writer's own best-effort commit on the approval lane.
     background_projection,
+    /// A Run's or a compaction's exported checkpoint, on the main thread. It
+    /// waits for a write that is under way and for nothing else.
+    checkpoint,
     /// A Session detach that exports a checkpoint first.
     checkpoint_detach,
 };
@@ -201,6 +216,17 @@ pub const Writer = struct {
                 .open,
             .background_projection => if (!self.dirty or c.shutting_down or
                 !self.health.operational() or self.blocked())
+                .busy
+            else
+                .open,
+            // A pending approval change is no reason to wait: it may itself
+            // wait for the lease this checkpoint holds. What an unknown
+            // outcome freezes ends with no write, so it is not busy either.
+            .checkpoint => if (self.ordinaryPending())
+                .outcome_unknown
+            else if (self.background_unknown != null or c.task_runtime.approvalHistoryUnknown())
+                .unavailable
+            else if (c.task_runtime.approvalHistoryBlocked())
                 .busy
             else
                 .open,
@@ -730,6 +756,22 @@ pub const Writer = struct {
         });
     }
 
+    /// A checkpoint's commit, or the record of an export that failed. A busy
+    /// writer does not hold the checkpoint: its owner keeps it and asks again
+    /// on a later pass.
+    pub fn commitCheckpoint(self: *Writer, checkpoint_override: ?CheckpointPersistenceOverride) product_task.CheckpointCommit {
+        // Only the gate says busy. Past it, every error is this commit's own.
+        if (self.gate(.checkpoint) == .busy) {
+            self.dirty = true;
+            return .busy;
+        }
+        self.commit(checkpoint_override, .checkpoint, null) catch |err| return switch (err) {
+            error.TaskPersistenceOutcomeUnknown => .outcome_unknown,
+            else => .failed,
+        };
+        return .committed;
+    }
+
     pub fn commitWith(self: *Writer, checkpoint_override: ?CheckpointPersistenceOverride, purpose: HistoryWritePurpose) Error!void {
         return self.commit(checkpoint_override, purpose, null);
     }
@@ -738,7 +780,7 @@ pub const Writer = struct {
     pub fn commit(self: *Writer, checkpoint_override: ?CheckpointPersistenceOverride, purpose: HistoryWritePurpose, transaction: ?*HandoffTransaction) Error!void {
         const c = self.control();
         const started_ms = c.run_clock.now();
-        switch (self.gate(if (purpose == .required) .required else .projection)) {
+        switch (self.gate(purpose.writeKind())) {
             .open => {},
             .outcome_unknown => return error.TaskPersistenceOutcomeUnknown,
             .busy => {
@@ -746,10 +788,16 @@ pub const Writer = struct {
                 // join the existing bounded history writer. Even a gap
                 // between its jobs must not turn cancel/terminal
                 // reconciliation into synchronous disk I/O.
-                if (purpose == .projection) self.dirty = true;
+                if (purpose != .required) self.dirty = true;
                 return error.TaskBusy;
             },
-            .not_configured, .unavailable => unreachable,
+            // Only a checkpoint is told so: history is frozen behind an
+            // unknown outcome.
+            .unavailable => {
+                self.dirty = true;
+                return error.TaskPersistenceUnavailable;
+            },
+            .not_configured => unreachable,
         }
         // Retry failed memory scrubs using the Store's retained credential
         // lease, even if its execution owner has already retired.
@@ -792,7 +840,7 @@ pub const Writer = struct {
                 // behind a write of its own the writer does not wait on:
                 // nothing was written, so this is the busy answer.
                 self.ordinary_unknown = candidate.token orelse {
-                    if (purpose == .projection) self.dirty = true;
+                    if (purpose != .required) self.dirty = true;
                     return error.TaskBusy;
                 };
                 self.setHealth(.outcome_unknown, .unknown);

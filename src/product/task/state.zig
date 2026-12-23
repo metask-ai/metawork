@@ -1265,6 +1265,9 @@ pub const CheckpointPostprocess = struct {
     session_disposition: ?agent.SessionDisposition = null,
     binding_epoch: u64 = 0,
     lease: ?worker_lease.WorkerLease = null,
+    /// The candidate was observed, and is kept until the history writer is
+    /// done with another write.
+    awaiting_writer: bool = false,
 };
 
 /// Whether this durable Product operation is present in the recoverable

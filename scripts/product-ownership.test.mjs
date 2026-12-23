@@ -248,6 +248,7 @@ const TASK_EXPORTS = [
   "ProjectedText",
   "TextProjection",
   "DurableCommit",
+  "CheckpointCommit",
   "CheckpointEffects",
   "OperationEffects",
   // The Office request (task/office_request.zig): the user's answer on
