@@ -94,6 +94,34 @@ pub const Config = enum {
     }
 };
 
+/// What came of `File.save`.
+pub const Saved = union(enum) {
+    /// The file holds the bytes.
+    committed,
+    /// The file holds what it held.
+    not_committed: fs.Error,
+    /// Nobody can say which: why the file could not be read back, or
+    /// `PersistenceOutcomeUnknown` when it holds something else.
+    unresolved: anyerror,
+
+    pub fn failure(self: Saved) ?anyerror {
+        return switch (self) {
+            .committed => null,
+            .not_committed => |err| err,
+            .unresolved => |err| err,
+        };
+    }
+
+    /// For an owner that reports what the write itself answered.
+    pub fn check(self: Saved) fs.Error!void {
+        return switch (self) {
+            .committed => {},
+            .not_committed => |err| err,
+            .unresolved => error.OutcomeUnknown,
+        };
+    }
+};
+
 /// One configuration file, as Application hands it to its owner. The owner
 /// uses the file through what is declared here and never looks at where it
 /// is. Borrows the directory's path and the name.
@@ -156,6 +184,24 @@ pub const File = struct {
         };
         defer dir.close(self.io);
         return self.files.replace(self.io, dir, self.name, fs.Prefix.parse(self.config.stem()).?, bytes, diagnostic);
+    }
+
+    /// `replace` for an owner that writes the whole file over from what it
+    /// holds in memory. A write nobody can confirm is read back, and has
+    /// happened when the file holds exactly `bytes`: an owner that kept its
+    /// old values would undo it with the next write. Not for an owner whose
+    /// next step relies on the write outlasting a power failure.
+    pub fn save(self: File, allocator: std.mem.Allocator, bytes: []const u8, diagnostic: ?*fs.Diagnostic) Saved {
+        self.replace(bytes, diagnostic) catch |err| {
+            if (err != error.OutcomeUnknown) return .{ .not_committed = err };
+            const different: Saved = .{ .unresolved = error.PersistenceOutcomeUnknown };
+            // A file that is empty or longer than `bytes` holds something else.
+            const read_back = self.read(allocator, bytes.len) catch |cause| return if (isDamage(cause)) different else .{ .unresolved = cause };
+            const found = read_back orelse return different;
+            defer allocator.free(found);
+            if (!std.mem.eql(u8, found, bytes)) return different;
+        };
+        return .committed;
     }
 
     /// `replace` for an owner that only tells a write nobody can confirm from
@@ -371,6 +417,38 @@ test "only copies of the same file are recognised" {
     }
 }
 
+test "a write nobody can confirm is saved only when the file holds exactly its bytes" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory: testing.Directory = try .of(tmp.dir);
+    const file = directory.file(.settings);
+    var interrupted: testing.Interrupted = .{ .inner = file.files, .left = 1, .unconfirmed = true };
+    var unconfirmed = file;
+    unconfirmed.files = interrupted.files();
+    // Confirmed, written but not confirmed, and not written at all.
+    try t.expectEqual(Saved.committed, unconfirmed.save(t.allocator, "first", null));
+    try t.expectEqual(Saved.committed, unconfirmed.save(t.allocator, "second", null));
+    try t.expectEqual(Saved{ .not_committed = error.Failed }, unconfirmed.save(t.allocator, "third", null));
+    // The file holds something else, of any length, or is not there.
+    const different: Saved = .{ .unresolved = error.PersistenceOutcomeUnknown };
+    for ([_][]const u8{ "secon2", "sec", "second and more" }) |bytes|
+        try t.expectEqual(different, testing.unwritten(file).save(t.allocator, bytes, null));
+    {
+        var unreadable = try testing.Unreadable.hold(tmp.dir, file.name);
+        defer unreadable.release();
+        const saved = testing.unwritten(file).save(t.allocator, "second", null);
+        try t.expect(saved == .unresolved and saved.unresolved != error.PersistenceOutcomeUnknown);
+        try t.expectError(error.OutcomeUnknown, saved.check());
+    }
+    // Reading back changes nothing.
+    const kept = (try file.load(t.allocator, 64)).?;
+    defer t.allocator.free(kept);
+    try t.expectEqualStrings("second", kept);
+    try file.remove();
+    try t.expectEqual(different, testing.unwritten(file).save(t.allocator, "second", null));
+}
+
 /// Configuration files for the tests inside a Product module, which link no
 /// engine (docs/filesystem.md, "Owner 与模块边界"): renames, writes and
 /// removals as std does them, and no sweep. What the engine promises is
@@ -391,6 +469,14 @@ pub const testing = if (builtin.is_test) struct {
     pub fn stuck(from: File) File {
         var result = from;
         result.files.vtable = &stuck_vtable;
+        return result;
+    }
+
+    /// `from`, whose writes leave the file as it was and say that nobody can
+    /// confirm them.
+    pub fn unwritten(from: File) File {
+        var result = from;
+        result.files.vtable = &unwritten_vtable;
         return result;
     }
 
@@ -547,6 +633,11 @@ pub const testing = if (builtin.is_test) struct {
         table.move = refuseMove;
         break :vtable table;
     };
+    const unwritten_vtable: fs.Files.VTable = vtable: {
+        var table = vtable;
+        table.replace = leaveUnwritten;
+        break :vtable table;
+    };
 
     fn failure(err: anyerror) fs.Error {
         return switch (err) {
@@ -561,6 +652,11 @@ pub const testing = if (builtin.is_test) struct {
         const temporary = fs.tempName(prefix, @splat(0));
         dir.writeFile(io, .{ .sub_path = temporary.slice(), .data = bytes }) catch |err| return failure(err);
         dir.rename(temporary.slice(), dir, name, io) catch |err| return failure(err);
+    }
+
+    fn leaveUnwritten(_: *anyopaque, _: std.Io, _: std.Io.Dir, _: []const u8, _: fs.Prefix, _: []const u8, diagnostic: ?*fs.Diagnostic) fs.Error!void {
+        if (diagnostic) |facts| facts.* = .{ .op = .replace, .step = .sync_parent, .cause = .outcome_unknown, .change = .unknown };
+        return error.OutcomeUnknown;
     }
 
     fn move(_: *anyopaque, io: std.Io, from_dir: std.Io.Dir, from: []const u8, to_dir: std.Io.Dir, to: []const u8, _: fs.Mode, _: ?*fs.Diagnostic) fs.Error!void {

@@ -94,15 +94,15 @@ pub const Store = struct {
         return self.values.automatic_error_reports orelse true;
     }
 
-    /// Writes `candidate` durably, then adopts it. A failed write changes
-    /// nothing in memory.
+    /// Writes `candidate`, then adopts it. A write that failed, or that
+    /// nobody can say happened, changes nothing in memory.
     pub fn commit(self: *Store, candidate: Values) CommitError!void {
         self.last_failure = null;
         const file = self.file orelse return error.Unavailable;
         const bytes = try encode(self.allocator, candidate);
         defer self.allocator.free(bytes);
         var diagnostic: fs.Diagnostic = undefined;
-        file.replace(bytes, &diagnostic) catch |err| {
+        file.save(self.allocator, bytes, &diagnostic).check() catch |err| {
             self.last_failure = diagnostic;
             return err;
         };
@@ -377,6 +377,33 @@ test "settings: a change that cannot be written is recorded once with where it s
     var unavailable = openForTest(blocked.engine.files(0), blocked.directory.path(), records.sink());
     unavailable.recordCommitFailure(.update, error.Unavailable);
     try testing.expectEqual(@as(usize, 1), records.count);
+}
+
+test "settings: a change nobody could confirm is kept by the next one when the file holds it" {
+    var fixture: Fixture = undefined;
+    fixture.init();
+    defer fixture.deinit();
+    var store = fixture.open();
+    {
+        // Replaced, and then not confirmed.
+        fs_engine.testing.arm(.{ .step = .sync_parent, .action = .{ .fail = error.InUse } });
+        defer fs_engine.testing.disarm();
+        try store.commit(.{ .automatic_error_reports = false });
+    }
+    try testing.expect(!store.automaticReportsAllowed());
+    var next = store.values;
+    next.display_language = .@"zh-CN";
+    try store.commit(next);
+    // The file holds something else: not saved, and nothing is adopted.
+    const file = store.file.?;
+    store.file = config_file.testing.unwritten(file);
+    next.automatic_error_reports = true;
+    try testing.expectError(error.OutcomeUnknown, store.commit(next));
+    try testing.expectEqual(fs.Step.sync_parent, store.last_failure.?.step);
+    try testing.expect(!store.automaticReportsAllowed());
+    const reopened = fixture.open();
+    try testing.expectEqual(false, reopened.values.automatic_error_reports.?);
+    try testing.expectEqual(Language.@"zh-CN", reopened.values.display_language.?);
 }
 
 test "settings: values carried over fill only what the user has not decided" {

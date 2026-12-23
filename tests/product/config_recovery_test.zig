@@ -76,7 +76,10 @@ const Place = struct {
             break :kept null;
         } else null;
         errdefer if (kept) |bytes| testing.allocator.free(bytes);
-        if (save) |bytes| try store.commit(bytes);
+        if (save) |bytes| if (owner[2] == models.FileStore)
+            try store.save(testing.allocator, bytes).check()
+        else
+            try store.commit(bytes);
         return kept;
     }
 
