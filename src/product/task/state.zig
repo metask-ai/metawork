@@ -1439,8 +1439,8 @@ pub const OwnedFileDelivery = struct {
     /// names only the kind of failure.
     last_error_fn: ?*const fn (*anyopaque) ?anyerror = null,
     /// A file's size and modification time, read without reading the file:
-    /// the check at the end of a Run reads a file shown in it again only when
-    /// these moved since it was shown. Null when the file cannot be located.
+    /// the check at the end of a Run reads a file again only when these moved
+    /// since the Run last read it. Null when the file cannot be located.
     stamp_fn: ?*const fn (*anyopaque, []const u8, *const std.atomic.Value(bool)) ?OutputStamp = null,
 
     /// Writes the file into a new empty file, from one stable read, and says
@@ -1514,7 +1514,8 @@ pub const RunExecution = struct {
 pub const TrackedOutput = struct {
     id: [32]u8,
     locator: []u8,
-    before: ?[32]u8 = null,
+    /// What the file was as the Run began.
+    before: ?@FieldType(agent.FileDeliveryInspection, "verified") = null,
     /// What the Run left in the file, once it changed it.
     after: ?OutputRecord.Digest = null,
 };

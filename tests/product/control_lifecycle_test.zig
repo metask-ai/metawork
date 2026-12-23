@@ -19499,12 +19499,39 @@ test "what a Run leaves in a delivered file is kept as its version, cleared for 
     // There is nothing to show of the first, and no other file stands in.
     try std.testing.expectEqual(.immediate, std.meta.activeTag(control.beginFilePreview(2, .{ .output_version = .{ .task_id = task_id, .run_id = first.id, .id = id } })));
 
+    // Stopped halfway: what the Run left is a version of its own, kept, and the
+    // turn before it is an earlier one that opens as it was.
+    fake_core.setSessionPlan(.controlled);
+    fake_core.rearmControlled();
+    file.next = "half";
+    const stopped_id = try runPreparedTask(&control, task_id, .{ .text = "stopped" });
+    fake_core.waitRunEntered();
+    try control.cancel(task_id, stopped_id);
+    const task = control.testTask(task_id).?;
+    var settled = beginControlWait(&control);
+    while (true) : (try settled.next()) {
+        try control.drainAgentEvents();
+        if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive()) break;
+    }
+    fake_core.setSessionPlan(.immediate);
+    fake_core.rearmControlled();
+    const stopped = task_state.findRun(task.durable.runs, stopped_id).?;
+    try std.testing.expectEqual(@as(?task_state.RunCause, .user_cancel), task_state.productTerminalFacts(stopped).?.cause);
+    try std.testing.expectEqual(DeliveredFile.contentOf("half"), stopped.updated_outputs[0].digest().?);
+    const latest = "\"displayPath\":\"report.docx\",\"kind\":\"file\",\"anchor\":null,\"sizeBytes\":\"4\",\"contentVersion\":\"";
+    var listed: [latest.len + 16]u8 = undefined;
+    try waitControlSnapshot(&control, try std.fmt.bufPrint(&listed, latest ++ "{s}", .{std.fmt.bytesToHex(DeliveredFile.contentOf("half").sha256[0..8], .lower)}));
+    try std.testing.expectEqual(product_control.FileVersion{ .number = 2, .copy = .kept }, version(&control, task_id, second.id).?);
+    try std.testing.expectEqual(product_control.FileVersion{ .number = 3, .copy = .kept }, version(&control, task_id, stopped_id).?);
+    shown = .{};
+    try std.testing.expectEqualStrings("two", try shown.read(&control, .{ .output_version = .{ .task_id = task_id, .run_id = second.id, .id = id } }));
+
     store.max_task_bytes = "three".len;
     file.next = "three";
     const third = try runInstructionTurn(&control, task_id, "third");
     try std.testing.expect(third.execution == null);
     try std.testing.expectEqual(product_control.FileVersion{ .number = 2, .copy = .cleared }, version(&control, task_id, second.id).?);
-    try std.testing.expectEqual(product_control.FileVersion{ .number = 3, .copy = .kept }, version(&control, task_id, third.id).?);
+    try std.testing.expectEqual(product_control.FileVersion{ .number = 4, .copy = .kept }, version(&control, task_id, third.id).?);
 
     try std.testing.expectEqual(task_id, try store.highestTaskNumber());
     try control.deleteTask(task_id);
