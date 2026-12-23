@@ -1138,7 +1138,8 @@ fn expectLoss(capture: *EventRecorder, level: log.Level, reason: []const u8, dea
         try std.testing.expect(fields.cause == null and fields.commit_limit_mib == null);
     } else try std.testing.expectEqualStrings("unexpected", fields.cause.?);
     if (deadline_ms) |ms| {
-        try std.testing.expect((fields.silent_ms orelse return error.MissingSilentDuration) > ms);
+        const silent_ms = fields.silent_ms orelse return error.MissingSilentDuration;
+        try std.testing.expect(silent_ms > ms and silent_ms < 2 * ms);
     } else try std.testing.expectEqual(null, fields.silent_ms);
 }
 
@@ -1560,13 +1561,32 @@ test "a responsive execution process survives a two-hour jump before its next he
 }
 
 test "a process that stops answering is given up within the deadline, and a call waiting on it returns" {
+    // The heartbeat's clock moves only as this test says, so a slow machine
+    // costs the process nothing while it starts and while it answers. The
+    // same deadline bounds the exchange of identity, on the awake clock, so
+    // it is not a short one.
+    const deadline_ms = test_handshake_deadline_ms;
+    const Clock = struct {
+        var now_ms: std.atomic.Value(i64) = .init(0);
+        /// The calls in flight to the suspended process. While there is one,
+        /// a second goes by with every reading.
+        var waiting: std.atomic.Value(?*const std.atomic.Value(u32)) = .init(null);
+
+        fn now(context: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (clock != .boot) return io.vtable.now(context, clock);
+            const calls = if (waiting.load(.acquire)) |count| count.load(.acquire) else 0;
+            const value = if (calls == 0) now_ms.load(.acquire) else now_ms.fetchAdd(1_000, .acq_rel) + 1_000;
+            return .{ .nanoseconds = @as(i96, value) * std.time.ns_per_ms };
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.now = Clock.now;
     const fixture = try fixturePath();
     defer allocator.free(fixture);
     var wake: Wake = .{};
     var owner: execution_client.Owner = undefined;
     var losses: EventRecorder = .{ .event = .@"execution.lost" };
-    const deadline_ms: u64 = 300;
-    try owner.init(io, allocator, .{
+    try owner.init(.{ .userdata = io.userdata, .vtable = &vtable }, allocator, .{
         .identity = matching_identity,
         .message_limits = fixture_message_limits,
         .queue_limits = .{},
@@ -1583,25 +1603,36 @@ test "a process that stops answering is given up within the deadline, and a call
         const task_id = try createRunningTask(&control, "Say something short");
         try waitSnapshot(&control, &owner, "\"terminal\":{\"outcome\":\"completed\"");
         const first = owner.currentProcess() orelse return error.NoProcess;
+        const generation = running: {
+            owner.mutex.lockUncancelable(owner.io);
+            defer owner.mutex.unlock(owner.io);
+            break :running owner.current orelse return error.NoProcess;
+        };
 
         // Answers for as long as it answers pings: well past the deadline,
         // the process is still the same one.
-        try std.Io.sleep(io, .fromMilliseconds(@intCast(deadline_ms * 3)), .awake);
+        for (0..6) |_| {
+            const asked_ms = Clock.now_ms.fetchAdd(deadline_ms / 2, .acq_rel) + deadline_ms / 2;
+            var waited: u64 = 0;
+            // Idle too, so that the call below is the only one in flight.
+            while (generation.answered_ms.load(.acquire) < asked_ms or generation.in_flight.load(.acquire) != 0) : (waited += wait_tick_ms) {
+                try std.testing.expectEqual(@as(?u32, first), owner.currentProcess());
+                if (waited >= wait_limit_ms) return error.PingNeverAnswered;
+                try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
+            }
+        }
         try std.testing.expectEqual(first, owner.currentProcess().?);
         try std.testing.expect(owner.takeLoss() == null);
 
         try suspendProcess(execution_client.TestSupport.currentChild(&owner) orelse return error.NoProcess);
+        Clock.waiting.store(&generation.in_flight, .release);
         // A call on the UI's own thread, as Product's projection makes on every
         // Task read. With the process stopped, nothing but the liveness check
         // can end this wait.
-        const started = std.Io.Timestamp.now(io, .awake);
         const admission = owner.runtimePort().restoreAdmission(null);
-        const waited_ms = started.durationTo(.now(io, .awake)).toMilliseconds();
-        // The lost answer: the process holds nothing any more.
+        // The lost answer: the process holds nothing any more. The loss below
+        // says the call did wait: the deadline passes only while it does.
         try std.testing.expectEqual(agent.RuntimePort.RestoreAdmission.available, admission);
-        // It did wait: nothing answered it but the end of the process.
-        try std.testing.expect(waited_ms >= @as(i64, @intCast(deadline_ms / 2)));
-        try std.testing.expect(waited_ms < 10_000);
 
         // Given up exactly as a crash is: the process is ended, and its Task
         // detached for the next message to restore.
