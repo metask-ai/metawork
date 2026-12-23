@@ -19,7 +19,8 @@
 //! Every launch also settles the list without reading anything: an old
 //! entry whose value the new service already holds, or that its owner no
 //! longer refers to, is retired and leaves the list; one that is gone just
-//! leaves it. An owner is done once nothing of it waits.
+//! leaves it. Where a damaged file of the owner was set aside, not referring
+//! to an entry says nothing. An owner is done once nothing of it waits.
 //!
 //! Only the release build on macOS can have anything waiting.
 //! Remove when: 90 days have passed since <V>, the release that switches
@@ -40,6 +41,7 @@ const std = @import("std");
 const native_sdk = @import("native_sdk");
 const log = @import("metawork_log_contract");
 const account_store = @import("account_credential_store");
+const config_file = @import("config_file");
 const models_providers = @import("product_models_providers");
 const mcp_configuration = @import("metawork_product_mcp").contract;
 const startup = @import("../startup_migration.zig");
@@ -144,8 +146,9 @@ pub fn settle(context: startup.BeforeCredentials, services: root.Services, store
                     const old: credentials.Key = .{ .service = owner_services.old, .account = account };
                     if (!try presence.present_fn(presence.context, old)) continue;
                     const replaced = if (owner == .account) signed_in else try holds(store, owner_services.new, account);
-                    // An owner without its file keeps the old entries: a file
-                    // set aside is recovery evidence, and so are they.
+                    // An owner whose list is missing or incomplete keeps the
+                    // old entries: a file set aside is recovery evidence, and
+                    // so are they.
                     const dropped = if (current) |referred_now| !contains(referred_now, account) else false;
                     if (replaced or dropped) {
                         if (try retire(owner_services, store, presence, account)) continue;
@@ -259,7 +262,8 @@ fn importable(a: std.mem.Allocator, context: startup.BeforeCredentials, comptime
 }
 
 /// What an owner refers to now, read-only through its own code; null when
-/// it has no file to refer from.
+/// that cannot be all: it has no file, or an earlier one was set aside and
+/// what only that one referred to was never removed by the user.
 fn referred(a: std.mem.Allocator, context: startup.BeforeCredentials, comptime owner: @TypeOf(.enum_literal)) !?[]const []const u8 {
     switch (owner) {
         .account => {
@@ -271,12 +275,15 @@ fn referred(a: std.mem.Allocator, context: startup.BeforeCredentials, comptime o
         .models => {
             var dir = (try openOptional(context.io, context.models_dir)) orelse return null;
             defer dir.close(context.io);
+            if (try config_file.hasCopy(context.io, dir, .custom_models)) return null;
             const accounts = (try models_providers.readCredentialAccounts(a, context.io, dir)) orelse return null;
             return accounts.live;
         },
         .mcp => {
             var dir = (try openOptional(context.io, context.mcp_dir)) orelse return null;
             defer dir.close(context.io);
+            for ([_]config_file.Config{ .connectors, .connector_change }) |config|
+                if (try config_file.hasCopy(context.io, dir, config)) return null;
             return try mcp_configuration.readCredentialLocators(a, context.io, dir, mcp_startup.configuration_limits);
         },
         else => @compileError("not a credential owner"),

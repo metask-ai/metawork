@@ -7,6 +7,8 @@ const log = @import("metawork_log_contract");
 const fs_engine = @import("metawork_fs_engine");
 const models_providers = @import("product_models_providers");
 const models_ports = @import("product_models_ports");
+const models_metask = @import("product_models_metask");
+const mcp_configuration = @import("metawork_product_mcp").contract;
 const product_control = @import("metawork_product_control");
 const app_identity = @import("metawork_app_identity");
 const fs_clients = @import("../fs_clients.zig");
@@ -1257,31 +1259,111 @@ const UntouchedVault = struct {
     }
 };
 
+/// Product Control owns the Models runtime a launch starts.
+const ModelsRuntime = @FieldType(product_control.Runtime, "custom_providers");
+
+/// A signed-in user's catalog lands: Models records its source in models.json.
+fn landCatalog(models: *ModelsRuntime) !void {
+    const account = "account";
+    var session = models_metask.CatalogSession.init(testing.allocator);
+    defer session.deinit();
+    try models_metask.TestSupport.replaceOwnedCatalog(&session, account, &.{.{ .id = "model", .display_name = "Model" }});
+    _ = models.followMetaskPrincipal(account, 1);
+    const id = switch (models.beginMetaskCatalogRequest(.user, .{ .ready = .{ .principal_ref = account, .generation = 1 } }, 0).outcome) {
+        .started => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+    var completion = models_metask.OwnedCatalogCompletion.init(&session);
+    var port = completion.ownedPort();
+    try testing.expect(models.completeMetaskCatalogRequest(id, &port, 0));
+}
+
 test "identity migration keeps the old key of a provider whose models.json was damaged" {
     var left: LeftForUser = undefined;
     try left.init();
     defer left.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
     var data = try std.Io.Dir.cwd().openDir(io, left.models_dir, .{});
     defer data.close(io);
     try data.writeFile(io, .{ .sub_path = models_providers.store_file_name, .data = "damaged" });
     var vault: UntouchedVault = .{};
-    // The first launch sets the file aside; the later ones find none.
-    for (0..3) |_| {
+    // The first launch sets the file aside, the second writes one that does
+    // not list the provider, and the third finds that one.
+    for (0..3) |launch| {
         try left.settle();
         try testing.expectEqualStrings("live-key", left.env.store.value(test_services.models.old, live_slot).?);
-        // Product Control owns the Models runtime a launch starts.
-        var models = @FieldType(product_control.Runtime, "custom_providers").init(testing.allocator, io, std.Thread.getCurrentId());
+        var models = ModelsRuntime.init(testing.allocator, io, std.Thread.getCurrentId());
         defer models.deinit();
         models.config_recovery = config_file.testing.recovery(null);
         try models.start(left.models_dir, vault.port());
         defer models.stop();
         try testing.expectEqual(.ready, models.view().persistence_health);
         try testing.expectEqual(0, models.views().len);
-        try testing.expectError(error.FileNotFound, data.statFile(io, models_providers.store_file_name, .{}));
+        if (launch == 1) try landCatalog(&models);
+        const written = try models_providers.readCredentialAccounts(arena.allocator(), io, data);
+        try testing.expectEqual(launch != 0, written != null);
+        if (written) |accounts| try testing.expectEqual(0, accounts.live.len);
     }
     try testing.expectEqual(0, vault.calls);
-    // It can still be imported once the user asks.
+    // It can still be imported, and goes once the new service holds a value.
     try testing.expectEqual(@as(u32, 2), (try left.run(.describe)).items);
+    try left.env.store.put(test_services.models.new, live_slot, "entered-again");
+    try left.settle();
+    try testing.expect(left.env.store.value(test_services.models.old, live_slot) == null);
+}
+
+/// The connectors after the one that used `mcp_locator` is gone.
+const other_connector =
+    \\{"schema_version":1,"generation":5,"servers":[{"id":"other","namespace":"other","display_name":"Other","enabled":true,"negotiation":"automatic","timeout_ms":1000,"transport":{"kind":"streamable_http","url":"https://other.example.test/rpc","headers":[{"name":"Authorization","value":{"credential_ref":"v1/fedcba9876543210fedcba9876543210"}}]},"tools":[]}]}
+;
+
+test "identity migration keeps the old secret of a connector while a damaged file is set aside" {
+    for ([_][]const u8{ mcp_configuration.file_name, mcp_configuration.transaction_file_name }) |damaged| {
+        var left: LeftForUser = undefined;
+        try left.init();
+        defer left.deinit();
+        {
+            var data = try std.Io.Dir.cwd().openDir(io, left.mcp_dir, .{});
+            defer data.close(io);
+            try data.writeFile(io, .{ .sub_path = damaged, .data = "damaged" });
+            var connectors = try mcp_configuration.FileStore.init(io, left.mcp_dir);
+            defer connectors.deinit();
+            connectors.adopt(config_file.testing.recovery(null));
+            if (std.mem.eql(u8, damaged, mcp_configuration.file_name))
+                try connectors.setAside(error.StoreCorrupt)
+            else
+                try connectors.setAsideTransaction(error.TransactionCorrupt);
+            // The user adds a connector again.
+            try connectors.commit(other_connector);
+        }
+        try left.settle();
+        try testing.expectEqualStrings("mcp-secret", left.env.store.value(test_services.mcp.old, mcp_locator).?);
+        try left.env.store.put(test_services.mcp.new, mcp_locator, "entered-again");
+        try left.settle();
+        try testing.expect(left.env.store.value(test_services.mcp.old, mcp_locator) == null);
+    }
+}
+
+test "identity migration retires the old entries of what the user removed" {
+    var left: LeftForUser = undefined;
+    try left.init();
+    defer left.deinit();
+    {
+        var registry = models_providers.Registry.init(testing.allocator);
+        defer registry.deinit();
+        const bytes = try models_providers.encodeAlloc(testing.allocator, &registry);
+        defer testing.allocator.free(bytes);
+        var data = try std.Io.Dir.cwd().openDir(io, left.canonical, .{});
+        defer data.close(io);
+        try data.writeFile(io, .{ .sub_path = "account/" ++ models_providers.store_file_name, .data = bytes });
+        try data.writeFile(io, .{ .sub_path = "mcp/" ++ mcp_configuration.file_name, .data = other_connector });
+    }
+    const reads = left.env.store.old_reads;
+    try left.settle();
+    try testing.expectEqual(reads, left.env.store.old_reads);
+    try testing.expect(left.env.store.value(test_services.models.old, live_slot) == null);
+    try testing.expect(left.env.store.value(test_services.mcp.old, mcp_locator) == null);
 }
 
 test "identity migration counts and imports only old entries that are there" {

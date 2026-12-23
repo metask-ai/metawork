@@ -160,16 +160,6 @@ pub const File = struct {
         _ = recovery.files.sweep(self.io, dir, fs.Prefix.parse(self.config.stem()).?);
     }
 
-    /// Whether a copy of an earlier file is here.
-    pub fn hasCopy(self: File) !bool {
-        var dir = try listing(self.io, self.dir);
-        defer dir.close(self.io);
-        var entries = dir.iterate();
-        while (try entries.next(self.io)) |entry|
-            if (entry.kind == .file and copyState(self.config, entry.name) != null) return true;
-        return false;
-    }
-
     /// Leaves the latest copies: a copy keeps the time its content was
     /// written. `newest` was just made. Best effort: what stays is looked at
     /// again next time.
@@ -208,6 +198,18 @@ pub const File = struct {
 /// Whether an error of `File.read` means that the file is damaged.
 pub fn isDamage(err: anyerror) bool {
     return err == error.FileEmpty or err == error.FileTooLarge;
+}
+
+/// Whether a set-aside copy of `config`'s file is in `dir`, told or not: what
+/// the current file lists is then not all the user had. `dir` may be one its
+/// owner keeps.
+pub fn hasCopy(io: std.Io, dir: std.Io.Dir, config: Config) !bool {
+    var listed = try listing(io, dir);
+    defer listed.close(io);
+    var entries = listed.iterate();
+    while (try entries.next(io)) |entry|
+        if (entry.kind == .file and copyState(config, entry.name) != null) return true;
+    return false;
 }
 
 /// Whether the user has not been told yet that `config`'s file was set aside.

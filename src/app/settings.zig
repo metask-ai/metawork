@@ -171,21 +171,21 @@ pub const Store = struct {
             .max_bytes = max_file_bytes,
             .recovery = .{ .files = self.files, .log_sink = self.log_sink },
         };
-        const bytes = try file.load(self.allocator) orelse return self.startWithoutFile(file);
+        const bytes = try file.load(self.allocator) orelse return self.startWithoutFile();
         defer self.allocator.free(bytes);
         self.values = decode(self.allocator, bytes) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 try file.setAside(err);
-                return self.startWithoutFile(file);
+                return self.startWithoutFile();
             },
         };
     }
 
     /// A new user, or one whose file was set aside. The latter may have
     /// turned automatic reports off in the file just lost, so they are off.
-    fn startWithoutFile(self: *Store, file: config_file.File) !void {
-        if (!try file.hasCopy()) return;
+    fn startWithoutFile(self: *Store) !void {
+        if (!try config_file.hasCopy(self.io, self.dir.?, .settings)) return;
         self.values = .{ .automatic_error_reports = false };
         // Best effort: if this write fails, the copy keeps the next launch
         // from taking the user for a new one.

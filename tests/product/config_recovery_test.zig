@@ -235,6 +235,8 @@ test "the latest three copies of a file are kept, and seeing them hides none" {
         if (n == 2) {
             try config_file.acknowledge(place.engine.files(0), io, place.tmp.dir, owner[0]);
             try testing.expect(!try config_file.unseen(io, place.tmp.dir, owner[0]));
+            try testing.expect(try config_file.hasCopy(io, place.tmp.dir, owner[0]));
+            try testing.expect(!try config_file.hasCopy(io, place.tmp.dir, .custom_models));
             try testing.expectEqual(4, try place.copies(oversized));
         }
     }

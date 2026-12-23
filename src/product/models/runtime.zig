@@ -1987,8 +1987,7 @@ pub const Runtime = struct {
     }
 
     /// Without a file, or with a damaged one set aside, the Custom part starts
-    /// empty and nothing is written: an empty list would say that nobody needs
-    /// the keys earlier providers left in the credential store.
+    /// empty and nothing is written: nobody chose an empty list.
     fn readStore(self: *Runtime, store: *registry_impl.FileStore) !void {
         const bytes = try store.loadAllocWithCause(self.allocator) orelse return;
         defer self.allocator.free(bytes);

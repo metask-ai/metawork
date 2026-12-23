@@ -161,7 +161,7 @@ Models 每次 resolve 只产生精确 `ModelRef + source_generation + protocol` 
 
 按模型记住的推理强度单独存在 Models 目录下的 `reasoning-efforts.json`，格式为 `{"schema":1,"entries":[{"source_id","model_id","effort"}]}`，键是完整 `ModelRef`，本版只接受 Metask。它与 `models.json` 的读取和 persistence health 互不影响，其他版本不读它。文件缺失时当作空表；坏了时按[数据存储规范](data-storage.md#5-读不了怎么办)另存后从空表开始；读不出来时本次没有记忆，也不写这个文件，下次启动再读。写入是原子替换（写临时文件后改名），每次只保留当前目录里还有的模型；写入失败时命令报告没有保存，内存里的记忆不变。
 
-`models.json` 坏了（包括退役格式和不认识的 schema）时按[数据存储规范](data-storage.md#5-读不了怎么办)另存原文件并从空状态开始，不恢复旧 Provider、模型、偏好或执行 authority。没有用户的删除动作就不删 Key：被另存的文件所指的 Key、内存里随它一起丢弃的 Provider 的 Key 都保留在系统凭据库，修好另存的副本时仍可用。没有文件时，不论是刚另存还是本来就没有，启动都不写一份空的：合法的空清单等于说这些 Key 已经没人用，旧凭据的清理会据此删掉它们。只有当前 registry 已排队的 tombstone 照常删除：canonical 提交确认后才删除系统凭据，删除失败保留 tombstone 并跨重启重试。
+`models.json` 坏了（包括退役格式和不认识的 schema）时按[数据存储规范](data-storage.md#5-读不了怎么办)另存原文件并从空状态开始，不恢复旧 Provider、模型、偏好或执行 authority。没有用户的删除动作就不删 Key：被另存的文件所指的 Key、内存里随它一起丢弃的 Provider 的 Key 都保留在系统凭据库，修好另存的副本时仍可用。没有文件时，不论是刚另存还是本来就没有，启动都不写文件。之后写出的清单不含另存副本里的 Provider，所以只要另存的副本还在，旧凭据的清理（[正式版身份迁移](transition-compatibility.md#正式版身份迁移)）就不按当前清单删 Key。只有当前 registry 已排队的 tombstone 照常删除：canonical 提交确认后才删除系统凭据，删除失败保留 tombstone 并跨重启重试。
 
 看图在 Run 准备时按主模型来源冻结。Metask 首选支持图片输入的对话模型 `DeepSeek-V4.1-Flash-1017`，其次取目录顺序中首个明确支持图片的对话模型。自定义服务取同一实例中用户标为支持图片的首个模型。无合格模型时返回不可用，每次调用只发送一次请求。
 
