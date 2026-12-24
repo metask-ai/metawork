@@ -221,7 +221,7 @@ Product 在 Renderer 生命周期之外拥有产品状态。主视图进程丢�
 | 同进程 + bounded Executor | 无进程级隔离                   | 只用于测试组装，产品不提供         |
 | 每 active Session Worker  | Session 级隔离                 | 只有单执行进程证据不足时才评估     |
 
-AgentCore 运行在窗口进程之外的单个执行进程里。执行进程是同一个可执行文件以 `--execution-host` 启动的实例，从不拥有窗口；Application 的执行进程 owner 在第一次有调用需要它时启动，应用退出时随链路结束。两侧经一条 versioned 链路交换：握手先核对产品 version、AgentCore manifest digest 与 ABI revision，任一不符即拒绝；消息按类别有上限、队列有字节上限，事件按 credit 背压，请求与回答按 correlation 配对。反方向的调用复用同一帧与 correlation 表：留在窗口一侧的能力——MCP 连接、OAuth 与凭据，Skill 来源 pin，文件交付登记，图像、视频生成的出站 HTTP、凭据读取与产物提交，MCP 安装——在执行进程里各有一个同接口的转发替身，由窗口在 worker 线程上执行原有实现。
+AgentCore 运行在窗口进程之外的单个执行进程里。执行进程是同一个可执行文件以 `--execution-host` 启动的实例，从不拥有窗口；Application 的执行进程 owner 在第一次有调用需要它时启动，应用退出时随链路结束。两侧经一条 versioned 链路交换：握手先核对产品 version、AgentCore manifest digest 与 ABI revision，任一不符即拒绝；消息按类别有上限、队列有字节上限，事件按 credit 背压，请求与回答按 correlation 配对。反方向的调用复用同一帧与 correlation 表：留在窗口一侧的能力——MCP 连接、OAuth 与凭据，Skill 来源 pin，文件交付登记，图像、视频、音频生成的出站 HTTP、凭据读取与产物提交，MCP 安装——在执行进程里各有一个同接口的转发替身，由窗口在 worker 线程上执行原有实现。
 
 Product 主线程作答的 Host tool 调用（`ManageScheduledTasks`）同样在执行侧等待：UI 侧回调只把调用放进 Product 的信箱，不等主线程；回答作为单独一次调用回到执行侧。等待只因回答、Run 终止、Session 关闭或 Runtime shutdown 结束。
 
@@ -237,7 +237,7 @@ Product 主线程作答的 Host tool 调用（`ManageScheduledTasks`）同样在
 
 进程级致命故障自身必须留下独立于 Product 持久化的事实，因为它发生时正常提交路径已经不再运行。该事实由故障所在进程在自己的故障处理路径上写出：一条预先分配的定长记录，带构建与 AgentCore artifact 身份、出事线程、故障地址及其所属模块区间和调用栈；一个标明进程内哪些 Run 正在执行的 breadcrumb 环，由持有 Run 的 worker 经 Application 定义的窄 capability 发布，使处理路径只复制内存而不读取 Product state。单实例租约上的标记在启动时记为“运行中”，在停止回调中记为“已完成关闭”，随后按[日志合同](logging.md#8-写入与可靠性)刷写退出日志，主循环正常返回并完成收尾时清除。只有停在“运行中”的标记本身表示上次退出不干净。若故障记录的 pid 和进程启动时间与标记匹配，两个阶段都要报告故障，包括停止回调之后的收尾故障。处理路径只能使用异步信号安全的手段，不分配内存、不取锁、不走正常 I/O 与格式化，否则在真正的致命故障里写不出来；完整记录必须在走栈之前落盘，因为走栈本身在一个已经证明状态错误的进程里可能再次故障。记录只负责离线归因，即把故障地址归到 AgentCore 还是 MetaWork 自己的代码并保留当时在执行的 Run；它不解释产品语义，不代替 Product 对 Run 终态的判定，也不自带上报通道，面向用户的呈现属于产品级反馈机制。两个进程各自安装并写出自己的记录，记录标明由哪一方写出，因为被隔离的那一侧留下的记录正是要读的那一份：窗口写 `faults/last-fault.bin`，执行进程写 `faults/last-execution-fault.bin`，由窗口把数据根传给它。窗口失去执行进程时按该进程的 pid 与启动时间读回它的记录，写出报告；被外部结束或没有派发故障的进程不留记录。
 
-模块归属上，执行进程持有 Run 本身和 compaction 所需的模型凭据，随 Session 的打开与续期传入。首个 Run 的自动标题和自动审批的复核是 Product 的独立 Completion 调用（辅助调用），留在窗口进程；图像、视频生成的出站 HTTP、凭据读取与产物提交也留在窗口，执行进程经反向调用到达它们，所以媒体凭据只在窗口一侧续期。窗口一侧的 fatal 本来就结束执行进程，因此这些调用放在窗口不会让窗口的存活成为一个本可继续的 Run 的前提。复核的输入含工具参数与用户历史，脱敏由持有该数据的 Product 一侧完成；permission 仍是 §6 所定的 Product 与 Agent 协作的安全事实。进程级致命故障的事实来源是上述记录，不是 Run 行上新增的终止原因值；Run 行只需与记录中的 Task 与 Run 标识可关联。
+模块归属上，执行进程持有 Run 本身和 compaction 所需的模型凭据，随 Session 的打开与续期传入。首个 Run 的自动标题和自动审批的复核是 Product 的独立 Completion 调用（辅助调用），留在窗口进程；图像、视频、音频生成的出站 HTTP、凭据读取与产物提交也留在窗口，执行进程经反向调用到达它们，所以媒体凭据只在窗口一侧续期。窗口一侧的 fatal 本来就结束执行进程，因此这些调用放在窗口不会让窗口的存活成为一个本可继续的 Run 的前提。复核的输入含工具参数与用户历史，脱敏由持有该数据的 Product 一侧完成；permission 仍是 §6 所定的 Product 与 Agent 协作的安全事实。进程级致命故障的事实来源是上述记录，不是 Run 行上新增的终止原因值；Run 行只需与记录中的 Task 与 Run 标识可关联。
 
 ## 6. 安全边界
 
@@ -251,7 +251,7 @@ Product 主线程作答的 Host tool 调用（`ManageScheduledTasks`）同样在
 - AgentCore 只负责提问。是否放行由 Product 在主线程接住请求的那一点判断：判断函数是纯函数（`src/product/permission/decision.zig`），在登记、排序、通知、投影之前完成；能答的直接回答，答不了的交给审核或卡片。回答 AgentCore 时只用 `allow_once`/`deny_once`，不用 Core 的 Session grant，因为 Core 改规则或运行中切换模式时会把它们清掉。用户在卡片上选择「记住」时，记录的是 Product 自己的授权，存在历史库里，归 Task 所有。判断顺序如下，前面的先生效：
   1. 硬限制：built-in Write/Edit 写进 MetaWork 数据目录（不含其中的自动 Workspace 根目录），所有模式下都拒绝；按字面路径和 OS 解析出的最终路径各查一次；
   2. 记住的拒绝；
-  3. MetaWork 自己的常规工具（只认 Host 命名空间，同名的 MCP 或内置工具不算）：PresentFiles、LoadPythonRuntime、GenerateImage、ManageMemory，所有模式下都放行，不出卡片，不送审核，不写审计记录，只记调试日志。GenerateVideo 和 ManageMcp 的添加、删除不在其中；
+  3. MetaWork 自己的常规工具（只认 Host 命名空间，同名的 MCP 或内置工具不算）：PresentFiles、LoadPythonRuntime、GenerateImage、GenerateAudio、ManageMemory，所有模式下都放行，不出卡片，不送审核，不写审计记录，只记调试日志。GenerateVideo 和 ManageMcp 的添加、删除不在其中；
   4. 读取（Read、Grep、Glob，以及 MetaWork 自己的 ViewImage、ReadOffice）：
      - 完全访问模式下直接放行，不写审计记录（记住的拒绝在步骤 2 仍先生效）；
      - 人工审批与自动审批模式下，目标无法核对（UNC 或网络盘、设备前缀、`::$DATA` 以外的数据流、OS 拒绝解析的路径、解析出的最终路径无法规范化），交给人，不提供「记住」。本地路径经链接解析到网络共享（最终路径是 `\\?\UNC\…`）的同样算网络路径，除非 Workspace 本身就在那个共享上；

@@ -502,7 +502,8 @@ pub const OperationEffects = struct {
     /// Caller owns until a Run record is installed; preparation consumes it.
     /// The pointer is callback-scoped and cleared from retained effects.
     image_execution: ?*?task_state.OwnedImageExecution = null,
-    video_execution: ?*?task_state.OwnedVideoExecution = null,
+    video_execution: ?*?task_state.OwnedMediaJobExecution = null,
+    audio_execution: ?*?task_state.OwnedMediaJobExecution = null,
     file_delivery: ?*?task_state.OwnedFileDelivery = null,
     mcp_manage: ?agent.McpManageInput = null,
     /// ManageScheduledTasks: given only to Runs someone is there to answer.
@@ -4700,6 +4701,7 @@ pub const Runtime = struct {
                 }
                 if (run.image_execution) |image| if (!prepareMediaCredentialRelease(effects, &image.candidate, &image.authorization)) continue;
                 if (run.video_execution) |video| if (!prepareMediaCredentialRelease(effects, &video.candidate, &video.authorization)) continue;
+                if (run.audio_execution) |audio| if (!prepareMediaCredentialRelease(effects, &audio.candidate, &audio.authorization)) continue;
                 if (execution.copies_over_limit) if (effects.outputs) |store| self.trimOutputs(store, task);
                 releaseRunEffects(self, run, effects);
                 releaseAutomaticTitle(&execution.automatic_title);
@@ -7109,12 +7111,12 @@ fn releaseRunEffects(self: *Runtime, run: *task_state.RunRecord, effects: Releas
         image.deinit();
         run.image_execution = null;
     }
-    if (run.video_execution) |*video| {
-        self.retireCredential(effects, video.candidate.input().bearer);
-        for (video.authorization.versions.items) |value| self.retireCredential(effects, value);
-        video.deinit();
-        run.video_execution = null;
-    }
+    for ([_]*?task_state.OwnedMediaJobExecution{ &run.video_execution, &run.audio_execution }) |slot| if (slot.*) |*job| {
+        self.retireCredential(effects, job.candidate.input().bearer);
+        for (job.authorization.versions.items) |value| self.retireCredential(effects, value);
+        job.deinit();
+        slot.* = null;
+    };
     if (run.file_readers) |*v| {
         v.deinit();
         run.file_readers = null;
@@ -7442,12 +7444,16 @@ pub fn requestRunTermination(
     };
 }
 
+/// An image's, a video's and an audio file's, in the order they are walked.
+const media_kinds_per_run = 3;
+
 /// Read-only secret views stay stable while the worker transfers its owned
 /// execution into a candidate. No worker mutates these composition views.
 const RetainedCredentials = struct {
     task: *const task_state.Task,
     index: usize = 0,
     retired_index: usize = 0,
+    /// The Run and, within it, the kind of media.
     media_index: usize = 0,
     media_version_index: usize = 0,
 
@@ -7470,15 +7476,14 @@ const RetainedCredentials = struct {
                 return value;
             }
         }
-        while (self.media_index / 2 < self.task.durable.runs.len) {
-            if (self.task.durable.runs[self.media_index / 2]) |*run| {
+        while (self.media_index / media_kinds_per_run < self.task.durable.runs.len) {
+            if (self.task.durable.runs[self.media_index / media_kinds_per_run]) |*run| {
                 const Secrets = struct { candidate: *const models_contract.OwnedMediaCandidate, authorization: *const task_state.MediaCredentials };
-                const media: ?Secrets = if (self.media_index % 2 == 0)
-                    if (run.image_execution) |*image| .{ .candidate = &image.candidate, .authorization = &image.authorization } else null
-                else if (run.video_execution) |*video|
-                    .{ .candidate = &video.candidate, .authorization = &video.authorization }
-                else
-                    null;
+                const media: ?Secrets = switch (self.media_index % media_kinds_per_run) {
+                    0 => if (run.image_execution) |*image| .{ .candidate = &image.candidate, .authorization = &image.authorization } else null,
+                    1 => if (run.video_execution) |*video| .{ .candidate = &video.candidate, .authorization = &video.authorization } else null,
+                    else => if (run.audio_execution) |*audio| .{ .candidate = &audio.candidate, .authorization = &audio.authorization } else null,
+                };
                 if (media) |value| {
                     const index = self.media_version_index;
                     self.media_version_index += 1;

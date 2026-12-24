@@ -25,17 +25,11 @@ export function MediaStatusTile({
         data-state="generating"
         aria-busy="true"
       >
-        <span className="sr-only">
-          {t(
-            kind === "image"
-              ? "media.generating_image"
-              : "media.generating_video",
-          )}
-        </span>
+        <span className="sr-only">{t(`media.generating_${kind}`)}</span>
         <span aria-hidden="true">{t("media.generating")}</span>
       </div>
     );
-  const reason = mediaCallFailure(call);
+  const reason = mediaCallFailure(call, kind);
   return (
     <div className="reply-media-status" data-state={call.state}>
       {reason === "media.failed" || reason === "media.stopped" ? (

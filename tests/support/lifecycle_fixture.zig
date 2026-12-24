@@ -594,6 +594,7 @@ pub const FakeCore = struct {
     image_tool: ?wire.HostToolV1 = null,
     delivery_tool: ?wire.HostToolV1 = null,
     video_tool: ?wire.HostToolV1 = null,
+    audio_tool: ?wire.HostToolV1 = null,
     vision_tool: ?wire.HostToolV1 = null,
     product_allowlist_seen: bool = false,
     last_allowed_tool_count: usize = 0,
@@ -1313,12 +1314,13 @@ pub fn runtimeCreate(
             return wire.STATUS_INVALID_ARGUMENT;
     } else std.debug.assert(config.?.settings == null);
     fake_core.runtime_created += 1;
-    fake_core.image_tool = if (config.?.host_tool_count == 9) config.?.host_tools.?[0] else null;
-    fake_core.delivery_tool = if (config.?.host_tool_count == 9) config.?.host_tools.?[1] else null;
-    fake_core.video_tool = if (config.?.host_tool_count == 9) config.?.host_tools.?[3] else null;
-    fake_core.vision_tool = if (config.?.host_tool_count == 9) config.?.host_tools.?[4] else null;
+    fake_core.image_tool = if (config.?.host_tool_count == 10) config.?.host_tools.?[0] else null;
+    fake_core.delivery_tool = if (config.?.host_tool_count == 10) config.?.host_tools.?[1] else null;
+    fake_core.video_tool = if (config.?.host_tool_count == 10) config.?.host_tools.?[3] else null;
+    fake_core.audio_tool = if (config.?.host_tool_count == 10) config.?.host_tools.?[9] else null;
+    fake_core.vision_tool = if (config.?.host_tool_count == 10) config.?.host_tools.?[4] else null;
     fake_core.image_tool_seen = if (config.?.host_tools) |tools|
-        config.?.host_tool_count == 9 and
+        config.?.host_tool_count == 10 and
             config.?.builtin_tools != null and config.?.builtin_tool_count == 10 and
             std.mem.eql(u8, sdk.borrowedBytes(tools[0].name) catch "", "GenerateImage") and
             tools[0].execute != null and tools[0].release_result != null
@@ -1500,14 +1502,15 @@ pub fn sessionCreate(
             fake_core.session_created += 1;
             fake_core.credential_seen = std.mem.eql(u8, key, "fixture-secret");
             fake_core.product_allowlist_seen = host.allowed_tools != null and
-                host.allowed_tool_count == 19 and
+                host.allowed_tool_count == 20 and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[16]) catch "", "LoadPythonRuntime") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[17]) catch "", "ManageScheduledTasks") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[18]) catch "", "ManageMemory") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[10]) catch "", "GenerateImage") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[11]) catch "", "PresentFiles") and
                 std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[12]) catch "", "ManageMcp") and
-                std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[13]) catch "", "GenerateVideo");
+                std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[13]) catch "", "GenerateVideo") and
+                std.mem.eql(u8, sdk.borrowedBytes(host.allowed_tools.?[19]) catch "", "GenerateAudio");
             recordAllowedTools(
                 host,
                 &fake_core.last_allowed_tool_count,

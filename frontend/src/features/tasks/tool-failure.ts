@@ -1,6 +1,11 @@
 import type { ProcessToolKind, ToolView } from "../../contracts/contracts.ts";
 import type { MessageId } from "../../i18n/context.ts";
-import { mediaCall, mediaCallFailure } from "./media-calls.ts";
+import {
+  mediaCall,
+  mediaCallFailure,
+  mediaKinds,
+  mediaToolKinds,
+} from "./media-calls.ts";
 
 /**
  * What a failed step's row says after its verb: a sentence a person can
@@ -70,8 +75,8 @@ export function toolFailure(
   kind: ProcessToolKind,
 ): ToolFailure {
   if (tool.state !== "failed") return null;
-  if (kind === "generate_image" || kind === "generate_video")
-    return { message: mediaCallFailure(mediaCall(tool)) };
+  const media = mediaKinds.find((entry) => mediaToolKinds[entry] === kind);
+  if (media) return { message: mediaCallFailure(mediaCall(tool), media) };
   if (summarized(tool)) return null;
   const result = tool.bash?.result;
   const source =

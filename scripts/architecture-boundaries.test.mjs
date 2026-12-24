@@ -285,6 +285,7 @@ const foundationContracts = [
   // The fs family is built twice: for its own tests, with fault points, and
   // as the instance Application composes, without (build.zig).
   "app_fs_contract",
+  "metawork_audio_format",
   "metawork_fs_contract",
   "metawork_log_contract",
   "metawork_http_contract",
@@ -5530,9 +5531,9 @@ test("older history's output shapes are read in one module and named only where 
 /**
  * Outputs are shown by their kind and place alone (docs/ui-design.md §12.3).
  * The Renderer code that places outputs in a reply, lays them out and lists
- * them never names how one was made, and a reply reaches its pictures and
- * videos only through RunFiles and a turn's media component, so an image or
- * a video takes one path whatever made it. A generation call only holds the
+ * them never names how one was made, and a reply reaches its pictures,
+ * videos and audio only through RunFiles and a turn's media component, so
+ * each takes one path whatever made it. A generation call only holds the
  * tile its file then takes.
  */
 const outputPresentationFiles = [
@@ -5544,6 +5545,8 @@ const outputPresentationFiles = [
   "frontend/src/features/tasks/MediaStatusTile.tsx",
   "frontend/src/features/tasks/ReplyImage.tsx",
   "frontend/src/features/tasks/ReplyVideo.tsx",
+  "frontend/src/features/tasks/ReplyAudio.tsx",
+  "frontend/src/features/tasks/playback.ts",
   "frontend/src/features/tasks/DescribedFileCard.tsx",
   "frontend/src/features/tasks/media-grid.ts",
   "frontend/src/features/tasks/RunOutputs.tsx",
@@ -5566,7 +5569,7 @@ function outputPresentationViolations(file, source) {
   );
   if (
     file === "frontend/src/features/tasks/TaskContent.tsx" &&
-    /from\s+["']\.\/Reply(?:Image|Video)\.tsx["']/u.test(code)
+    /from\s+["']\.\/Reply(?:Image|Video|Audio)\.tsx["']/u.test(code)
   )
     violations.push(`${file} shows media outside RunFiles`);
   return violations;

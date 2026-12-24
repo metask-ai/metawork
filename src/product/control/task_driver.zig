@@ -48,7 +48,8 @@ pub const RunSlot = struct {
     order_context: control.TaskWorkspaceOrderContext = undefined,
     workspace_order: ?product_task.WorkspaceOrderEffect = null,
     image: ?product_task.OwnedImageExecution = null,
-    video: ?product_task.OwnedVideoExecution = null,
+    video: ?product_task.OwnedMediaJobExecution = null,
+    audio: ?product_task.OwnedMediaJobExecution = null,
     delivery: ?product_task.OwnedFileDelivery = null,
     instructions: ?product_instructions.Preparation = null,
     /// The memory the Run is to carry, owned until the Run is prepared.
@@ -60,8 +61,9 @@ pub const RunSlot = struct {
     staged: Runtime.StagedTaskInput = .{},
     acceptance: control.AttachmentRunAcceptanceContext = undefined,
     run_acceptance: product_task.RunAcceptanceEffect = .{},
-    /// Credentials registered for this need, for Task's own scrub.
-    learned: [3][]const u8 = undefined,
+    /// Credentials registered for this need, for Task's own scrub: at most the
+    /// model's and one for each kind of media.
+    learned: [4][]const u8 = undefined,
     learned_count: usize = 0,
     mcp_prepared: ?Runtime.McpTaskReference = null,
     catalog: ?Runtime.TaskCatalogOffer = null,

@@ -149,13 +149,15 @@ pub const Callback = enum(u16) {
     mcp_manage = 6,
     /// Named mcp_install_wake until revision 17.
     mcp_manage_wake = 7,
-    /// A Run's file delivery, image and video effects, which stay with the
+    /// A Run's file delivery and media generation effects, which stay with the
     /// Host. Each names the Session and carries the Run.
     delivery_inspect = 8,
     media_credential_read = 9,
     media_perform = 10,
     image_commit = 11,
-    video_commit = 12,
+    /// The file a gateway job made. Named video_commit, and carried only a
+    /// video, until revision 24.
+    media_job_commit = 12,
     vision_read = 13,
     office_read = 14,
     /// AgentCore retired a connection on this transport after a FATAL
@@ -175,7 +177,10 @@ pub const Callback = enum(u16) {
     memory = 18,
 };
 
-pub const MediaTool = enum { image, video, vision };
+pub const MediaTool = enum { image, video, audio, vision };
+
+/// The tools whose generation the gateway runs as a job.
+pub const MediaJobTool = enum { video, audio };
 
 /// A Run's image generation binding, but its effects: the transport, the
 /// credential reader and the output stay with the Host and are called back.
@@ -193,7 +198,9 @@ pub const VisionRun = struct {
     can_disable_reasoning: bool,
 };
 
-pub const VideoRun = struct {
+/// A Run's binding of one such tool, but its effects, as an `ImageRun`'s.
+/// The Host reads its credential for each request.
+pub const MediaJobRun = struct {
     endpoint: []const u8,
     source: []const u8,
     model: []const u8,
@@ -498,7 +505,7 @@ fn CallbackRequest(comptime callback: Callback) type {
         .media_credential_read => struct { run_id: u64, tool: MediaTool, capacity: u32 },
         .media_perform => struct { run_id: u64, tool: MediaTool, request: HttpRequest, response_capacity: u64 },
         .image_commit => struct { run_id: u64, bytes: []const u8, format: contract.image_generation.Format },
-        .video_commit => struct { run_id: u64, bytes: []const u8, length: ?u64 },
+        .media_job_commit => struct { run_id: u64, tool: MediaJobTool, bytes: []const u8, length: ?u64 },
     };
 }
 
@@ -518,7 +525,7 @@ fn CallbackResponse(comptime callback: Callback) type {
         .media_credential_read => ?[]const u8,
         .media_perform => HttpOutcome,
         .image_commit => contract.image_generation.OutputResult,
-        .video_commit => contract.generate_video.Outcome,
+        .media_job_commit => contract.MediaJobOutcome,
     };
 }
 
@@ -551,7 +558,9 @@ fn MethodRequest(comptime method: Method) type {
             scheduled_tasks: ?ScheduledTasks = null,
             memory: ?Memory = null,
             image: ?ImageRun,
-            video: ?VideoRun,
+            video: ?MediaJobRun,
+            /// Since revision 24.
+            audio: ?MediaJobRun = null,
             delivery: bool,
             vision: ?VisionRun = null,
             office: bool = false,

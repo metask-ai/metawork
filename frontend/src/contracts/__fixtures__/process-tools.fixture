@@ -13,6 +13,7 @@
     "ViewImage": "view_image",
     "GenerateImage": "generate_image",
     "GenerateVideo": "generate_video",
+    "GenerateAudio": "generate_audio",
     "DeliverFile": "deliver_file",
     "Skill": "skill",
     "ManageMcp": "manage_mcp",

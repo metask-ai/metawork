@@ -6,6 +6,7 @@ import {
   FileText,
   Film,
   Image,
+  Music,
   Presentation,
   Table2,
 } from "lucide-react";
@@ -21,6 +22,7 @@ const categories = {
   code: CodeXml,
   image: Image,
   video: Film,
+  audio: Music,
   archive: FileArchive,
   other: Files,
 };

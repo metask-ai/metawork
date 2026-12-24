@@ -125,10 +125,12 @@ export function deriveRunPresentation(run: RunView): RunPresentation {
     ? (run.activity ?? fallbackActivity(run.phase))
     : null;
   const responseVisible = run.output.response.length > 0;
-  // A video shown where it happened is a reply in itself.
-  const videoVisible = run.outputs.some(
+  // A video or audio shown where it happened is a reply in itself.
+  const played = run.outputs.some(
     (output) =>
-      output.kind === "video" && output.anchor !== null && !output.redacted,
+      (output.kind === "video" || output.kind === "audio") &&
+      output.anchor !== null &&
+      !output.redacted,
   );
 
   return {
@@ -140,7 +142,7 @@ export function deriveRunPresentation(run: RunView): RunPresentation {
       (run.terminal.recordingIncomplete ||
         run.output.responseKind === "partial" ||
         run.terminal.outcome !== "completed" ||
-        (!responseVisible && !videoVisible)),
+        (!responseVisible && !played)),
     runningToolName:
       activity?.kind === "executing_tools" && activity.inFlight === "1"
         ? (run.process.segments.find((s) => s.runningCount === 1)?.running

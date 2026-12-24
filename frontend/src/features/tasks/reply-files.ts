@@ -238,6 +238,9 @@ export function previewNotInline(
   return (
     preview.state === "unsupported" ||
     (preview.state === "missing" && target.kind === "outputVersion") ||
-    (preview.state === "ready" && !preview.image && !preview.video)
+    (preview.state === "ready" &&
+      !preview.image &&
+      !preview.video &&
+      !preview.audio)
   );
 }

@@ -9,6 +9,7 @@ import {
   mediaToolKinds,
   type MediaKind,
 } from "./media-calls.ts";
+import { ReplyAudioGroup } from "./ReplyAudio.tsx";
 import { ReplyImageGroup, type ReplyImageItem } from "./ReplyImage.tsx";
 import { ReplyVideoGroup, type ReplyVideoItem } from "./ReplyVideo.tsx";
 import {
@@ -35,9 +36,9 @@ function useNear(root: RefObject<HTMLElement | null>) {
 }
 
 /**
- * A turn's one component of images, or of videos. Each generation holds a
- * tile from the moment it starts, in the order the calls started; its file
- * takes that tile once saved. While the turn works a failed or stopped call
+ * A turn's one component of images, of videos or of audio. Each generation
+ * holds a tile, of audio a row, from the moment it starts, in the order the
+ * calls started; its file takes that place once saved. While the turn works a failed or stopped call
  * says why in its tile; once it ended only files remain.
  *
  * The calls come from the Tool records of the groups that ran them, read
@@ -109,6 +110,7 @@ export function RunMedia({
     return { key: tile.key, item: items.length - 1 };
   });
   const identity = `${runId}:${kind}`;
+  const Played = kind === "audio" ? ReplyAudioGroup : ReplyVideoGroup;
   return (
     <div ref={root} className="run-media" data-media={kind}>
       {kind === "image" ? (
@@ -122,7 +124,7 @@ export function RunMedia({
           describe={describe}
         />
       ) : load && enabled ? (
-        <ReplyVideoGroup
+        <Played
           identity={identity}
           items={items}
           slots={slots}
@@ -130,7 +132,7 @@ export function RunMedia({
           describe={describe}
         />
       ) : (
-        // A video that cannot play now still names itself as a card.
+        // A file that cannot play now still names itself as a card.
         <RunFiles
           taskId={taskId}
           runId={runId}

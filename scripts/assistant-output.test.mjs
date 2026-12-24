@@ -558,6 +558,27 @@ test("a file reads where it was shown, and a turn's images and videos after its 
   ]);
   // The components keep their identities when the turn ends, and so what
   // they already show.
+  const audio = {
+    ...image("speech", 2, "9"),
+    displayPath: "speech.mp3",
+    kind: "audio",
+  };
+  const spoken = presentedRun("running");
+  spoken.outputs = [audio, ...spoken.outputs];
+  assert.deepEqual(flowLabels(readingPlan(spoken)).slice(-4), [
+    "images:shot+chart",
+    "videos:clip",
+    "audios:speech",
+    "supplement",
+  ]);
+  // One that is being made has its place before there is a file.
+  const making = presentedRun("running");
+  making.outputs = [];
+  making.process.segments[1].tools = { generate_audio: 1 };
+  assert.deepEqual(flowLabels(readingPlan(making)).slice(-2), [
+    "audios:",
+    "supplement",
+  ]);
   for (const media of ["image", "video"])
     assert.equal(
       done.find((entry) => entry.media === media).identity,

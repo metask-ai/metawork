@@ -4488,7 +4488,7 @@ fn validatePresentation(allocator: std.mem.Allocator, task: TaskWire, limits: Li
         for (run.additional_inputs) |input| {
             if (input.submission) |record| try validatePresentationItem(task, record.presentation_state, record.presentation_order, record.after_output_count, limits, &seen);
         }
-        // What GenerateImage and GenerateVideo saved in the Run, together.
+        // The images and videos history marked on their Tools' references.
         var generated: usize = 0;
         for (run.tools) |tool| if (tool.file_refs) |refs| {
             for (refs) |ref| {
@@ -7522,6 +7522,9 @@ test "Output metadata validates identities, kinds, bytes, safe locators, redacti
     values[0].sha256 = null;
     try std.testing.expectError(error.Invalid, validateOutputs(&values));
     values[0].kind = "file";
+    try std.testing.expectError(error.Invalid, validateOutputs(&values));
+    // Audio was never recorded without its bytes.
+    values[0].kind = "audio";
     try std.testing.expectError(error.Invalid, validateOutputs(&values));
     values[0].kind = "video";
     try validateOutputs(&values);

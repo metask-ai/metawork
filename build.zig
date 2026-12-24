@@ -442,18 +442,24 @@ pub fn build(b: *std.Build) void {
     const image_tests = b.addTest(.{ .name = "metawork-generate-image-unit", .root_module = image_unit });
     const image_unit_run = b.addRunArtifact(image_tests);
     b.step("test-generate-image-unit", "Run GenerateImage codec and argument tests").dependOn(&image_unit_run.step);
-    const video_unit = b.createModule(.{
-        .root_source_file = b.path("src/agent/generate_video.zig"),
-        .target = test_modules.agent.resolved_target,
-        .optimize = test_modules.agent.optimize,
-        .link_libc = bundle.link_libc,
-    });
-    video_unit.addImport("agent_present_files", test_modules.agent_present_files);
-    video_unit.addImport("agent_http_transport", test_modules.agent_http_transport);
-    video_unit.addImport("metawork_image_metadata", test_modules.metawork_image_metadata);
-    video_unit.addImport("metawork_log_contract", existingImport(test_modules.agent_contract, "metawork_log_contract"));
-    const video_unit_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-generate-video-unit", .root_module = video_unit }));
-    b.step("test-generate-video-unit", "Run GenerateVideo model-facing contract tests").dependOn(&video_unit_run.step);
+    for ([_][3][]const u8{
+        .{ "src/agent/generate_video.zig", "video", "GenerateVideo" },
+        .{ "src/agent/generate_audio.zig", "audio", "GenerateAudio" },
+    }) |tool| {
+        const media_job_unit = b.createModule(.{
+            .root_source_file = b.path(tool[0]),
+            .target = test_modules.agent.resolved_target,
+            .optimize = test_modules.agent.optimize,
+            .link_libc = bundle.link_libc,
+        });
+        media_job_unit.addImport("agent_present_files", test_modules.agent_present_files);
+        media_job_unit.addImport("agent_http_transport", test_modules.agent_http_transport);
+        media_job_unit.addImport("metawork_image_metadata", test_modules.metawork_image_metadata);
+        media_job_unit.addImport("metawork_audio_format", test_modules.metawork_audio_format);
+        media_job_unit.addImport("metawork_log_contract", existingImport(test_modules.agent_contract, "metawork_log_contract"));
+        const media_job_unit_run = b.addRunArtifact(b.addTest(.{ .name = b.fmt("metawork-generate-{s}-unit", .{tool[1]}), .root_module = media_job_unit }));
+        b.step(b.fmt("test-generate-{s}-unit", .{tool[1]}), b.fmt("Run {s} model-facing contract tests", .{tool[2]})).dependOn(&media_job_unit_run.step);
+    }
     const mcp_manage_unit = b.createModule(.{
         .root_source_file = b.path("src/agent/mcp_manage.zig"),
         .target = test_modules.agent.resolved_target,
@@ -498,6 +504,7 @@ pub fn build(b: *std.Build) void {
     image_codec_unit.addImport("agent_http_transport", test_modules.agent_http_transport);
     image_codec_unit.addImport("metawork_image_metadata", test_modules.metawork_image_metadata);
     artifacts.tests.step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_image_metadata })).step);
+    artifacts.tests.step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_audio_format })).step);
     const image_codec_tests = b.addTest(.{ .name = "metawork-image-generation-unit", .root_module = image_codec_unit });
     const image_codec_run = b.addRunArtifact(image_codec_tests);
     b.step("test-image-generation-unit", "Run bounded Images Generation tests").dependOn(&image_codec_run.step);
@@ -873,6 +880,7 @@ pub fn build(b: *std.Build) void {
     artifacts.tests.step.dependOn(&run_control_view_tests.step);
     const file_preview_step = b.step("test-file-preview", "Run image container, preview lane and Product resource tests");
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_image_metadata })).step);
+    file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_audio_format })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.bridge, .filters = &.{"file preview"} })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_file_preview })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_file_target })).step);
@@ -1672,6 +1680,7 @@ const WiredModules = struct {
     agent_completion: *std.Build.Module,
     agent_http_transport: *std.Build.Module,
     metawork_image_metadata: *std.Build.Module,
+    metawork_audio_format: *std.Build.Module,
     metawork_image_encode: *std.Build.Module,
     product_permission_review: *std.Build.Module,
     product_permission_decision: *std.Build.Module,
@@ -1718,7 +1727,7 @@ const WiredModules = struct {
     product_workspace: *std.Build.Module,
     product_workspace_runtime: *std.Build.Module,
     image_output: *std.Build.Module,
-    video_output: *std.Build.Module,
+    media_job_output: *std.Build.Module,
     output_file: *std.Build.Module,
     account_coordinator: *std.Build.Module,
     metask_http_transport: *std.Build.Module,
@@ -2073,6 +2082,7 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
     fixture_options.addOption([]const u8, "png_path", b.pathFromRoot("src/agent/testdata/generated.png"));
     fixture_options.addOptionPath("execution_fixture", execution_fixture);
     fixture_options.addOption([]const u8, "mp4_path", b.pathFromRoot("tests/fixtures/generated-video.mp4"));
+    fixture_options.addOption([]const u8, "mp3_path", b.pathFromRoot("tests/fixtures/generated-audio.mp3"));
     fixture_options.addOption([]const u8, "xlsx_path", b.pathFromRoot("tests/fixtures/office/checked-summary.xlsx"));
     fixture_options.addOption([]const u8, "xlsx_report_path", b.pathFromRoot("tests/fixtures/office/checked-summary-report.json"));
     const backend = b.createModule(.{ .root_source_file = b.path("src/app/completion_http_transport.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize });
@@ -2086,7 +2096,7 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
     cases.addImport("app_execution_client", modules.app_execution_client);
     cases.addImport("metawork_http_transport", existingImport(modules.app, "metawork_http_transport"));
     cases.addImport("image_output", modules.image_output);
-    cases.addImport("video_output", modules.video_output);
+    cases.addImport("media_job_output", modules.media_job_output);
     cases.addImport("app_output_file", modules.output_file);
     cases.addImport("metawork_fs_engine", existingImport(modules.app, "metawork_fs_engine"));
     cases.addImport("product_control_file_preview", modules.product_control_file_preview);
@@ -2123,6 +2133,11 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
         .name = "metawork-generate-video",
         .root_module = cases,
         .filters = &.{"GenerateVideo"},
+    })).step);
+    b.step("test-generate-audio", "Run the canonical Core audio tool fixture tests").dependOn(&b.addRunArtifact(b.addTest(.{
+        .name = "metawork-generate-audio",
+        .root_module = cases,
+        .filters = &.{"GenerateAudio"},
     })).step);
     b.step("test-generate-image-product", "Run canonical Product image lifecycle tests against local fixtures").dependOn(&b.addRunArtifact(b.addTest(.{
         .name = "metawork-generate-image-product",
@@ -2473,6 +2488,11 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     metawork_image_metadata.addImport("metawork_image_pixels", metawork_image_pixels);
+    const metawork_audio_format = b.createModule(.{
+        .root_source_file = b.path("src/foundation/audio/format.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
     agent_completion.addImport("agent_protocol", agent_protocol);
     agent_completion.addImport("agent_model_binding", agent_model_binding);
     agent_completion.addImport("agent_http_transport", agent_http_transport);
@@ -2592,6 +2612,7 @@ fn wireAgentCore(
     agent_contract.addImport("agent_output_receipt", agent_output_receipt);
     agent_contract.addImport("agent_http_transport", agent_http_transport);
     agent_contract.addImport("metawork_image_metadata", metawork_image_metadata);
+    agent_contract.addImport("metawork_audio_format", metawork_audio_format);
     agent_contract.addImport("agent_model_binding", agent_model_binding);
     agent_contract.addImport("agent_catalog", agent_catalog);
     agent_contract.addImport("agent_mcp_catalog", agent_mcp_catalog);
@@ -3132,6 +3153,7 @@ fn wireAgentCore(
     });
     file_preview.addImport("no_follow_file", no_follow_file);
     file_preview.addImport("metawork_image_metadata", metawork_image_metadata);
+    file_preview.addImport("metawork_audio_format", metawork_audio_format);
     file_preview.addImport("metawork_image_pixels", metawork_image_pixels);
     file_preview.addImport("metawork_image_encode", metawork_image_encode);
     const file_target = b.createModule(.{
@@ -3763,14 +3785,14 @@ fn wireAgentCore(
         .files = &.{ "xmlparse.c", "xmlrole.c", "xmltok.c", "xcs.c", if (target.result.os.tag == .windows) "random_rand_s.c" else "random_arc4random_buf.c" },
         .flags = &.{ "-std=c99", "-DXML_STATIC" },
     });
-    const video_output = b.createModule(.{
-        .root_source_file = b.path("src/app/video_output.zig"),
+    const media_job_output = b.createModule(.{
+        .root_source_file = b.path("src/app/media_job_output.zig"),
         .target = target,
         .optimize = root_module.optimize,
     });
-    video_output.addImport("metawork_agent", agent);
-    video_output.addImport("metawork_product_workspace", product_workspace);
-    video_output.addImport("app_output_file", output_file);
+    media_job_output.addImport("metawork_agent", agent);
+    media_job_output.addImport("metawork_product_workspace", product_workspace);
+    media_job_output.addImport("app_output_file", output_file);
     product_control_ports.addImport("metawork_product_workspace", product_workspace);
     image_output.addImport("metawork_agent", agent);
     image_output.addImport("metawork_select_start", metawork_select_start);
@@ -3981,7 +4003,7 @@ fn wireAgentCore(
     models_coordinator.addImport("metawork_product_task", product_task);
     models_coordinator.addImport("metawork_product_workspace", product_workspace);
     models_coordinator.addImport("image_output", image_output);
-    models_coordinator.addImport("video_output", video_output);
+    models_coordinator.addImport("media_job_output", media_job_output);
     const app = b.createModule(.{
         .root_source_file = b.path("src/app.zig"),
         .target = target,
@@ -4161,6 +4183,7 @@ fn wireAgentCore(
         .agent_completion = agent_completion,
         .agent_http_transport = agent_http_transport,
         .metawork_image_metadata = metawork_image_metadata,
+        .metawork_audio_format = metawork_audio_format,
         .metawork_image_encode = metawork_image_encode,
         .product_permission_review = product_permission_review,
         .product_permission_decision = product_permission_decision,
@@ -4207,7 +4230,7 @@ fn wireAgentCore(
         .product_workspace = product_workspace,
         .product_workspace_runtime = product_workspace_runtime,
         .image_output = image_output,
-        .video_output = video_output,
+        .media_job_output = media_job_output,
         .output_file = output_file,
         .account_coordinator = account_coordinator,
         .metask_http_transport = metask_http_transport,

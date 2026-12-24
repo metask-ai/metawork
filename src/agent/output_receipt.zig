@@ -8,13 +8,13 @@ const std = @import("std");
 /// its budget sets this. What generation tools save is bounded apart.
 pub const max_shown_per_run = 64;
 
-/// Files GenerateImage and GenerateVideo may save in one Run, together. A
+/// Files the generation tools may save in one Run, together. A
 /// bound for the snapshot and history, not a limit anyone is meant to meet:
 /// each generation takes tens of seconds and is charged.
 pub const max_generated_per_run = 64;
 
 /// What a file is, judged from its content by the Host's one rule.
-pub const Kind = enum { image, video, file };
+pub const Kind = enum { image, video, audio, file };
 
 /// One stable read of a regular file in the Workspace.
 pub const Facts = struct {

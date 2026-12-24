@@ -1203,7 +1203,7 @@ test "GenerateImage fixture initializer uses the same fixed tool as product init
     }
     try std.testing.expect(fake_core.image_tool_seen);
     const session = try openSession(runtime);
-    try std.testing.expectEqual(@as(usize, 19), fake_core.last_allowed_tool_count);
+    try std.testing.expectEqual(@as(usize, 20), fake_core.last_allowed_tool_count);
     try std.testing.expectEqualStrings("GenerateImage", std.mem.sliceTo(&fake_core.last_allowed_tool_names[10], 0));
     const run_id = try session.prepareRun(.{ .text = "ordinary text remains available" });
     var run = try session.beginRun(run_id);
@@ -1868,8 +1868,10 @@ test "ViewImage Stop ends the reads and the waits for memory, and nothing is des
 
 /// A Metask video gateway whose job completes at once, with a fault on the
 /// first create request, and the output that saves what it streams.
-const VideoGateway = struct {
+const JobGateway = struct {
     const mp4 = "\x00\x00\x00\x10ftypisom\x00\x00\x00\x00";
+    const mp3 = "ID3\x04\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x64";
+    tool: enum { video, audio } = .video,
     first_create: enum { answered, not_sent, lost } = .answered,
     /// Answered create requests are held until this many have arrived.
     together: usize = 1,
@@ -1891,32 +1893,38 @@ const VideoGateway = struct {
                 .lost => return error.ReadFailed,
             };
             if (self.answered.fetchAdd(1, .acq_rel) + 1 >= self.together) self.arrived.set(std.testing.io) else self.arrived.waitUncancelable(std.testing.io);
-            const body = "{\"task_id\":\"video_fixture\",\"status\":\"completed\"}";
+            const body = switch (self.tool) {
+                .video => "{\"task_id\":\"video_fixture\",\"status\":\"completed\"}",
+                .audio => "{\"id\":\"aud_fixture\",\"status\":\"completed\",\"files\":[{\"type\":\"audio\",\"role\":\"audio\",\"url\":\"https://files.example.test/a.mp3\"}]}",
+            };
             @memcpy(buffer[0..body.len], body);
             return .{ .status = 200, .body = buffer[0..body.len] };
         }
         const stream = request.stream orelse return error.Unexpected;
-        var reader: std.Io.Reader = .fixed(mp4);
-        stream.receive_fn(stream.context, "video/mp4", mp4.len, &reader);
+        // Only the gateway is told whose request it is.
+        if ((request.headers.len != 0) != (self.tool == .video)) return error.Unexpected;
+        const bytes = if (self.tool == .video) mp4 else mp3;
+        var reader: std.Io.Reader = .fixed(bytes);
+        stream.receive_fn(stream.context, if (self.tool == .video) "video/mp4" else null, bytes.len, &reader);
         return .{ .status = 200, .body = &.{} };
     }
-    fn commit(context: *anyopaque, reader: *std.Io.Reader, _: ?u64, _: *const lifecycle.CompletionCancellation) lifecycle.VideoGenerationOutcome {
+    fn commit(context: *anyopaque, reader: *std.Io.Reader, _: ?u64, _: *const lifecycle.CompletionCancellation) lifecycle.MediaJobOutcome {
         const self: *@This() = @ptrCast(@alignCast(context));
         const size = reader.discardRemaining() catch return .{ .failed = .{ .output_failed = .filesystem } };
         var name: [32]u8 = undefined;
         const index = self.saved.fetchAdd(1, .acq_rel);
-        const path = std.fmt.bufPrint(&name, "clips/{d}.mp4", .{index}) catch unreachable;
-        return .{ .saved = lifecycle.VideoGenerationReceipt.init(path, size) catch return .{ .failed = .{ .output_failed = .filesystem } } };
+        const path = std.fmt.bufPrint(&name, "clips/{d}.{s}", .{ index, if (self.tool == .video) "mp4" else "mp3" }) catch unreachable;
+        return .{ .saved = lifecycle.MediaJobReceipt.init(path, size) catch return .{ .failed = .{ .output_failed = .filesystem } } };
     }
     fn credential(_: *anyopaque, buffer: []u8) ?usize {
         @memcpy(buffer[0..13], "synthetic-key");
         return 13;
     }
-    fn input(self: *@This()) lifecycle.VideoGenerationRunInput {
+    fn input(self: *@This()) lifecycle.MediaJobInput {
         return .{
-            .endpoint = "https://videos.example.test/v1/videos",
+            .endpoint = if (self.tool == .video) "https://gateway.example.test/v1/videos" else "https://gateway.example.test/v1/audio/generations",
             .source = "fixture-source",
-            .model = "fixture-video",
+            .model = "fixture-model",
             .credential = .{ .context = self, .read_fn = credential },
             .transport = .{ .context = self, .perform_fn = perform },
             .output = .{ .context = self, .commit_fn = commit },
@@ -1924,10 +1932,18 @@ const VideoGateway = struct {
             .max_poll_backoff_ms = 1,
         };
     }
+    fn prepare(self: *@This(), session: *lifecycle.Session, text: []const u8) !u64 {
+        const job = self.input();
+        const video = self.tool == .video;
+        return session.prepareRunWithSchedule(.{ .text = text }, null, null, null, if (video) job else null, if (video) null else job, null, null, null, null);
+    }
+    fn coreTool(self: *const @This()) wire.HostToolV1 {
+        return if (self.tool == .video) fake_core.video_tool.? else fake_core.audio_tool.?;
+    }
 };
 
-fn expectSecondVideo(first: @FieldType(VideoGateway, "first_create"), statuses: [2][]const u8, creates: usize, saved: usize) !void {
-    var gateway: VideoGateway = .{ .first_create = first };
+fn expectSecondJob(tool: @FieldType(JobGateway, "tool"), first: @FieldType(JobGateway, "first_create"), statuses: [2][]const u8, creates: usize, saved: usize) !void {
+    var gateway: JobGateway = .{ .tool = tool, .first_create = first };
     var network: ImageNoEffects = .{};
     fake_core.reset();
     fake_core.setNextPlan(.controlled);
@@ -1937,7 +1953,7 @@ fn expectSecondVideo(first: @FieldType(VideoGateway, "first_create"), statuses: 
         runtime.deinit();
     }
     const session = try openSession(runtime);
-    const id = try session.prepareRunWithTools(.{ .text = "two clips" }, null, null, null, gateway.input());
+    const id = try gateway.prepare(session, "two clips");
     var work: ImageRunWork = .{ .session = session, .id = id };
     const run_thread = try std.Thread.spawn(.{}, ImageRunWork.execute, .{&work});
     defer {
@@ -1947,7 +1963,7 @@ fn expectSecondVideo(first: @FieldType(VideoGateway, "first_create"), statuses: 
     }
     fake_core.waitRunEntered();
     for (statuses) |status| {
-        var invocation: ToolInvocation = .{ .tool = fake_core.video_tool.?, .identity = imageIdentity(session, id), .arguments = "{\"prompt\":\"a clip\"}" };
+        var invocation: ToolInvocation = .{ .tool = gateway.coreTool(), .identity = imageIdentity(session, id), .arguments = "{\"prompt\":\"a clip\"}" };
         invocation.execute();
         // A status alone is the whole result; a saved one says more.
         if (std.mem.endsWith(u8, status, "}"))
@@ -1958,20 +1974,23 @@ fn expectSecondVideo(first: @FieldType(VideoGateway, "first_create"), statuses: 
     }
     try std.testing.expectEqual(creates, gateway.creates.load(.acquire));
     try std.testing.expectEqual(saved, gateway.saved.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 0), runtime.video_results_outstanding.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), runtime.media_job_results_outstanding.load(.acquire));
 }
 
-test "GenerateVideo submits again after a saved video and after one that was not sent" {
-    try expectSecondVideo(.answered, .{ "{\"status\":\"saved\"", "{\"status\":\"saved\"" }, 2, 2);
-    try expectSecondVideo(.not_sent, .{ "{\"status\":\"not_sent\"}", "{\"status\":\"saved\"" }, 2, 1);
+test "GenerateVideo and GenerateAudio submit again after a saved file and after one that was not sent" {
+    for ([_]@FieldType(JobGateway, "tool"){ .video, .audio }) |tool| {
+        try expectSecondJob(tool, .answered, .{ "{\"status\":\"saved\"", "{\"status\":\"saved\"" }, 2, 2);
+        try expectSecondJob(tool, .not_sent, .{ "{\"status\":\"not_sent\"}", "{\"status\":\"saved\"" }, 2, 1);
+    }
 }
 
-test "GenerateVideo does not submit again after a job whose outcome is unknown, and says why" {
-    try expectSecondVideo(.lost, .{ "{\"status\":\"outcome_unknown\",\"reason\":\"timeout\"}", "{\"status\":\"not_sent\",\"reason\":\"previous_outcome_unknown\"}" }, 1, 0);
+test "GenerateVideo and GenerateAudio do not submit again after a job whose outcome is unknown, and say why" {
+    for ([_]@FieldType(JobGateway, "tool"){ .video, .audio }) |tool| try expectSecondJob(tool, .lost, .{ "{\"status\":\"outcome_unknown\",\"reason\":\"timeout\"}", "{\"status\":\"not_sent\",\"reason\":\"previous_outcome_unknown\"}" }, 1, 0);
 }
 
-test "GenerateVideo calls of one Session run side by side" {
-    var gateway: VideoGateway = .{ .together = 3 };
+test "a video job whose outcome is unknown does not hold back an audio job" {
+    var videos: JobGateway = .{ .first_create = .lost };
+    var audio: JobGateway = .{ .tool = .audio };
     var network: ImageNoEffects = .{};
     fake_core.reset();
     fake_core.setNextPlan(.controlled);
@@ -1981,7 +2000,47 @@ test "GenerateVideo calls of one Session run side by side" {
         runtime.deinit();
     }
     const session = try openSession(runtime);
-    const id = try session.prepareRunWithTools(.{ .text = "three clips at once" }, null, null, null, gateway.input());
+    const id = try session.prepareRunWithSchedule(.{ .text = "a clip and its narration" }, null, null, null, videos.input(), audio.input(), null, null, null, null);
+    var work: ImageRunWork = .{ .session = session, .id = id };
+    const run_thread = try std.Thread.spawn(.{}, ImageRunWork.execute, .{&work});
+    defer {
+        fake_core.releaseControlled();
+        run_thread.join();
+        work.result.?.deinit();
+    }
+    fake_core.waitRunEntered();
+    const expected = [_]struct { *const JobGateway, []const u8 }{
+        .{ &videos, "{\"status\":\"outcome_unknown\"" },
+        .{ &audio, "{\"status\":\"saved\"" },
+        .{ &videos, "{\"status\":\"not_sent\",\"reason\":\"previous_outcome_unknown\"}" },
+        .{ &audio, "{\"status\":\"saved\"" },
+    };
+    for (expected) |call| {
+        var invocation: ToolInvocation = .{ .tool = call[0].coreTool(), .identity = imageIdentity(session, id), .arguments = "{\"prompt\":\"a clip\"}" };
+        invocation.execute();
+        try std.testing.expect(std.mem.startsWith(u8, try invocation.text(), call[1]));
+        invocation.release();
+    }
+    try std.testing.expectEqual(@as(usize, 1), videos.creates.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 2), audio.saved.load(.acquire));
+}
+
+test "GenerateVideo and GenerateAudio calls of one Session run side by side" {
+    for ([_]@FieldType(JobGateway, "tool"){ .video, .audio }) |tool| try expectJobsSideBySide(tool);
+}
+
+fn expectJobsSideBySide(tool: @FieldType(JobGateway, "tool")) !void {
+    var gateway: JobGateway = .{ .tool = tool, .together = 3 };
+    var network: ImageNoEffects = .{};
+    fake_core.reset();
+    fake_core.setNextPlan(.controlled);
+    const runtime = try lifecycle.Runtime.initImageGenerationWithApiForTesting(std.testing.io, std.testing.allocator, &fake_api, .{ .max_sessions = 1 }, .{ .transport = .{ .context = &network, .perform_fn = ImageNoEffects.perform } });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const session = try openSession(runtime);
+    const id = try gateway.prepare(session, "three clips at once");
     var work: ImageRunWork = .{ .session = session, .id = id };
     const run_thread = try std.Thread.spawn(.{}, ImageRunWork.execute, .{&work});
     defer {
@@ -1994,7 +2053,7 @@ test "GenerateVideo calls of one Session run side by side" {
     var invocations: [3]ToolInvocation = undefined;
     var threads: [3]std.Thread = undefined;
     for (&invocations, &threads) |*invocation, *thread| {
-        invocation.* = .{ .tool = fake_core.video_tool.?, .identity = imageIdentity(session, id), .arguments = "{\"prompt\":\"a clip\"}" };
+        invocation.* = .{ .tool = gateway.coreTool(), .identity = imageIdentity(session, id), .arguments = "{\"prompt\":\"a clip\"}" };
         thread.* = try std.Thread.spawn(.{}, ToolInvocation.execute, .{invocation});
     }
     for (threads) |thread| thread.join();
@@ -4343,7 +4402,7 @@ test "Agent Runtime applies the fixed MetaWork built-in and Host tool surface to
     defer closeSession(session, .session_close) catch {};
 
     const expected = [_][]const u8{
-        "Read", "Write", "Edit", "Glob", "Grep", "Bash", "BashOutput", "KillShell", "WebSearch", "WebFetch", "GenerateImage", "PresentFiles", "ManageMcp", "GenerateVideo", "ViewImage", "ReadOffice", "LoadPythonRuntime", "ManageScheduledTasks", "ManageMemory",
+        "Read", "Write", "Edit", "Glob", "Grep", "Bash", "BashOutput", "KillShell", "WebSearch", "WebFetch", "GenerateImage", "PresentFiles", "ManageMcp", "GenerateVideo", "ViewImage", "ReadOffice", "LoadPythonRuntime", "ManageScheduledTasks", "ManageMemory", "GenerateAudio",
     };
     try std.testing.expectEqual(expected.len, fake_core.last_allowed_tool_count);
     for (expected, 0..) |name, index| {

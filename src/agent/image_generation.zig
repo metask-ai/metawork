@@ -61,13 +61,13 @@ pub const production_limits: Limits = .{
     .download_ms = 60_000,
 };
 
-/// The longest address a picture is downloaded from. Signed ones carry a
-/// token and run to a few hundred bytes, rarely past 2 KiB.
+/// The longest address a generated file is downloaded from. Signed ones carry
+/// a token and run to a few hundred bytes, rarely past 2 KiB.
 pub const max_image_url_bytes = 4096;
 /// Downloads after the first of a picture already generated.
 pub const max_download_retries = 3;
 /// A download with no byte arriving for this long is broken off.
-const download_stall_ms: u32 = 15_000;
+pub const download_stall_ms: u32 = 15_000;
 
 pub const Failure = enum {
     unavailable,
@@ -104,8 +104,9 @@ pub const Reason = enum {
     /// The call ran out of time, or it is unknown what became of a request
     /// already sent. Never for a call the Run stopped.
     timeout,
-    /// GenerateVideo did not submit: an earlier call of the Run submitted a
-    /// job whose outcome is unknown, which may still be charged.
+    /// GenerateVideo or GenerateAudio did not submit: an earlier call of that
+    /// tool in the Run submitted a job whose outcome is unknown, which may
+    /// still be charged.
     previous_outcome_unknown,
 };
 
@@ -317,6 +318,12 @@ pub fn validateEndpoint(value: []const u8) error{InvalidBinding}!void {
     if (uri.query != null or uri.fragment != null) return error.InvalidBinding;
 }
 
+/// Whether a generated file may be downloaded from `value`, which the gateway
+/// names and someone else may serve: a bounded HTTPS address.
+pub fn validateFileUrl(value: []const u8) error{InvalidBinding}!void {
+    _ = try parseHttps(value, max_image_url_bytes);
+}
+
 /// A bounded HTTPS address without userinfo or anything that hides its host.
 fn parseHttps(value: []const u8, max_bytes: usize) error{InvalidBinding}!std.Uri {
     if (value.len == 0 or value.len > max_bytes or !std.unicode.utf8ValidateSlice(value)) return error.InvalidBinding;
@@ -486,8 +493,12 @@ pub const Call = struct {
         return true;
     }
 
-    /// Leaves the call at least `window_ms` from `now_ns`. False, and nothing
+    /// Leaves the call at least `window_ms` from now. False, and nothing
     /// changes, when it already ran out of time or was stopped.
+    pub fn extend(self: *Call, window_ms: u32) bool {
+        return self.extendAt(self.now(), window_ms);
+    }
+
     fn extendAt(self: *Call, now_ns: i96, window_ms: u32) bool {
         self.deadline_mutex.lockUncancelable(self.io);
         defer self.deadline_mutex.unlock(self.io);
@@ -548,10 +559,10 @@ pub const Call = struct {
 
 pub const Outcome = union(enum) { saved: Receipt, failed: Failure, output_failure: OutputFailure };
 
-/// Where a request that got no answer failed, as GenerateVideo names it.
+/// Where a request that got no answer failed.
 pub const TransportError = enum { dns, connect, tls, write, read, other };
 
-fn transportError(err: anyerror) TransportError {
+pub fn transportError(err: anyerror) TransportError {
     return switch (err) {
         error.DnsFailed => .dns,
         error.ConnectFailed => .connect,
@@ -1516,7 +1527,8 @@ test "an answer carries its picture inline or names an address, and only a safe 
 }
 
 /// Time as a test moves it: waits end at once and move it on by what they
-/// asked for. One test uses it at a time, GenerateVideo's included.
+/// asked for. One test uses it at a time, those of the tools that generate as
+/// a job included.
 pub const ManualClock = struct {
     var now_ns: std.atomic.Value(i64) = .init(0);
     /// Waits begun, for a test that needs the watchdog to have looked again.

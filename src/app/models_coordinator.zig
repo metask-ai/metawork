@@ -10,7 +10,10 @@ const agent_protocol = @import("product_agent_protocol_adapter");
 const product_task = @import("metawork_product_task");
 const product_workspace = @import("metawork_product_workspace");
 const image_output = @import("image_output");
-const video_output = @import("video_output");
+const media_job_output = @import("media_job_output");
+
+/// What a generated file is named by.
+pub const Clock = media_job_output.Clock;
 
 pub const ProbeNotifier = struct {
     context: *anyopaque,
@@ -387,6 +390,8 @@ pub const Coordinator = struct {
     host: ?Host = null,
     /// Where a 401 on the Account token goes.
     unauthorized: ?account_contract.UnauthorizedReport = null,
+    /// What generated files are named by; UTC until it is set.
+    clock: Clock = .{},
 
     pub fn init(
         credentials: account_contract.CredentialSource,
@@ -410,6 +415,10 @@ pub const Coordinator = struct {
 
     pub fn setUnauthorizedReport(self: *Coordinator, report: account_contract.UnauthorizedReport) void {
         self.unauthorized = report;
+    }
+
+    pub fn setClock(self: *Coordinator, clock: Clock) void {
+        self.clock = clock;
     }
 
     pub fn setHost(self: *Coordinator, host: Host) void {
@@ -460,8 +469,12 @@ pub const Coordinator = struct {
         return .{ .context = self, .prepare_fn = prepareImageRun };
     }
 
-    pub fn videoRunPreparation(self: *Coordinator) control_ports.VideoRunPreparation {
+    pub fn videoRunPreparation(self: *Coordinator) control_ports.MediaJobPreparation {
         return .{ .context = self, .prepare_fn = prepareVideoRun };
+    }
+
+    pub fn audioRunPreparation(self: *Coordinator) control_ports.MediaJobPreparation {
+        return .{ .context = self, .prepare_fn = prepareAudioRun };
     }
 
     const PreparedMedia = struct {
@@ -492,17 +505,14 @@ pub const Coordinator = struct {
 
             const Owner = @This();
 
-            fn create(coordinator: *Coordinator, workspace: product_workspace.TaskAuthority, inner: agent.CompletionTransport) ?*Owner {
-                const allocator = std.heap.c_allocator;
-                const owner = allocator.create(Owner) catch return null;
-                owner.* = .{
-                    .output = Output.init(allocator, coordinator.io, coordinator.main_thread_id, workspace) catch {
-                        allocator.destroy(owner);
-                        return null;
-                    },
-                    .inner = inner,
-                    .unauthorized = coordinator.unauthorized,
+            /// Takes the output over, also when it answers null.
+            fn create(coordinator: *Coordinator, output: Output, inner: agent.CompletionTransport) ?*Owner {
+                const owner = std.heap.c_allocator.create(Owner) catch {
+                    var unowned = output;
+                    unowned.deinit();
+                    return null;
                 };
+                owner.* = .{ .output = output, .inner = inner, .unauthorized = coordinator.unauthorized };
                 return owner;
             }
 
@@ -521,9 +531,16 @@ pub const Coordinator = struct {
             fn perform(context: ?*anyopaque, request: agent.CompletionHttpRequest, cancellation: *const agent.CompletionCancellation, buffer: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
                 const self: *Owner = @ptrCast(@alignCast(context.?));
                 const response = try self.inner.perform(request, cancellation, buffer);
-                if (response.status == 401) if (self.unauthorized) |report| if (self.generation) |generation|
+                if (response.status == 401 and carriesCredential(request)) if (self.unauthorized) |report| if (self.generation) |generation|
                     report.report(generation.current(), .other, .media);
                 return response;
+            }
+
+            /// A file is downloaded from the address the gateway named without
+            /// the token: whoever serves it says nothing of the account.
+            fn carriesCredential(request: agent.CompletionHttpRequest) bool {
+                for (request.headers) |header| if (std.ascii.eqlIgnoreCase(header.name, "Authorization")) return true;
+                return false;
             }
 
             fn signal(context: ?*anyopaque, cancellation: *agent.CompletionCancellation) void {
@@ -547,7 +564,7 @@ pub const Coordinator = struct {
     }
 
     const ImageOwner = MediaOwner(image_output.Output);
-    const VideoOwner = MediaOwner(video_output.Output);
+    const JobOwner = MediaOwner(media_job_output.Output);
 
     fn prepareImageRun(context: *anyopaque, workspace: product_workspace.TaskAuthority) ?product_task.OwnedImageExecution {
         const self: *Coordinator = @ptrCast(@alignCast(context));
@@ -555,7 +572,8 @@ pub const Coordinator = struct {
         var prepared = self.prepareMedia(.image) orelse return null;
         defer prepared.candidate.deinit();
         const allocator = std.heap.c_allocator;
-        const owner = ImageOwner.create(self, workspace, transport) orelse return null;
+        const output = image_output.Output.init(allocator, self.io, self.main_thread_id, workspace) catch return null;
+        const owner = ImageOwner.create(self, output, transport) orelse return null;
         var result: product_task.OwnedImageExecution = .{
             .candidate = prepared.candidate.take(),
             .transport = owner.transport(),
@@ -571,18 +589,26 @@ pub const Coordinator = struct {
         return result;
     }
 
-    fn prepareVideoRun(context: *anyopaque, workspace: product_workspace.TaskAuthority) ?product_task.OwnedVideoExecution {
-        const self: *Coordinator = @ptrCast(@alignCast(context));
+    fn prepareVideoRun(context: *anyopaque, workspace: product_workspace.TaskAuthority) ?product_task.OwnedMediaJobExecution {
+        return prepareJobRun(@ptrCast(@alignCast(context)), .video, media_job_output.videos, workspace);
+    }
+
+    fn prepareAudioRun(context: *anyopaque, workspace: product_workspace.TaskAuthority) ?product_task.OwnedMediaJobExecution {
+        return prepareJobRun(@ptrCast(@alignCast(context)), .audio, media_job_output.audio, workspace);
+    }
+
+    fn prepareJobRun(self: *Coordinator, kind: models_contract.MediaKind, place: media_job_output.Place, workspace: product_workspace.TaskAuthority) ?product_task.OwnedMediaJobExecution {
         const transport = self.completion_transport orelse return null;
-        var prepared = self.prepareMedia(.video) orelse return null;
+        var prepared = self.prepareMedia(kind) orelse return null;
         defer prepared.candidate.deinit();
         const allocator = std.heap.c_allocator;
-        const owner = VideoOwner.create(self, workspace, transport) orelse return null;
-        var result: product_task.OwnedVideoExecution = .{
+        const output = media_job_output.Output.init(allocator, self.io, self.main_thread_id, workspace, place, self.clock) catch return null;
+        const owner = JobOwner.create(self, output, transport) orelse return null;
+        var result: product_task.OwnedMediaJobExecution = .{
             .candidate = prepared.candidate.take(),
             .transport = owner.transport(),
             .output = owner.output.port(),
-            .release_output_fn = VideoOwner.releaseOutput,
+            .release_output_fn = JobOwner.releaseOutput,
         };
         result.authorization.enable(allocator, self.io, result.candidate.input().bearer, prepared.generation) catch {
             result.deinit();
@@ -1370,9 +1396,6 @@ test "a media request refused for its token tells Account the generation it send
         status: u16 = 401,
         reported: ?u64 = null,
         const Stub = struct {
-            fn init(_: std.mem.Allocator, _: std.Io, _: std.Thread.Id, _: product_workspace.TaskAuthority) !Stub {
-                return .{};
-            }
             fn deinit(_: *Stub) void {}
         };
         fn take(_: *anyopaque) std.mem.Allocator.Error!?account_contract.OwnedAuthorizationLease {
@@ -1397,8 +1420,7 @@ test "a media request refused for its token tells Account the generation it send
     var coordinator = Coordinator.init(.{ .context = &fixture, .take_fn = Fixture.take }, .{ .context = &fixture, .perform_fn = Fixture.modelsHttp }, management, std.Thread.getCurrentId(), std.testing.io);
     coordinator.setUnauthorizedReport(.{ .context = &fixture, .report_fn = Fixture.report });
     const Owner = Coordinator.MediaOwner(Fixture.Stub);
-    const authority: product_workspace.TaskAuthority = .{ .id = 5, .epoch = 2, .kind = .manual, .canonical_root = "", .trust = .explicitly_trusted };
-    const owner = Owner.create(&coordinator, authority, .{ .context = &fixture, .perform_fn = Fixture.media }).?;
+    const owner = Owner.create(&coordinator, .{}, .{ .context = &fixture, .perform_fn = Fixture.media }).?;
     defer Owner.release(owner);
     var credentials: product_task.MediaCredentials = .{};
     try credentials.enable(std.testing.allocator, std.testing.io, "token-a", 7);
@@ -1408,15 +1430,21 @@ test "a media request refused for its token tells Account the generation it send
     var buffer: [8]u8 = undefined;
     for ([_]u16{ 200, 401 }) |status| {
         fixture.status = status;
-        const response = try owner.transport().perform(.{ .url = "https://www.metask-ai.com/v1/images/generations", .headers = &.{}, .body = "", .connect_timeout_ms = 1000, .idle_timeout_ms = 1000, .source = "metask" }, &cancellation, &buffer);
+        const response = try owner.transport().perform(.{ .url = "https://www.metask-ai.com/v1/images/generations", .headers = &.{.{ .name = "Authorization", .value = "Bearer token", .sensitive = true }}, .body = "", .connect_timeout_ms = 1000, .idle_timeout_ms = 1000, .source = "metask" }, &cancellation, &buffer);
         // The answer itself goes on unchanged.
         try std.testing.expectEqual(status, response.status);
         try std.testing.expectEqual(@as(?u64, if (status == 401) 7 else null), fixture.reported);
     }
+    // A generated file's own server is sent no token: what it refuses is the
+    // address, and says nothing of the account.
+    fixture.reported = null;
+    const refused = try owner.transport().perform(.{ .url = "https://files.example.test/a.mp3?signature=s", .method = .get, .headers = &.{}, .body = "", .connect_timeout_ms = 1000, .idle_timeout_ms = 1000, .source = "metask" }, &cancellation, &buffer);
+    try std.testing.expectEqual(@as(u16, 401), refused.status);
+    try std.testing.expectEqual(@as(?u64, null), fixture.reported);
     // Renewed, the Run sends the next generation's token, and that is the
     // generation refused.
     credentials.source.?.replaceAt("token-b", 8);
-    _ = try owner.transport().perform(.{ .url = "https://www.metask-ai.com/v1/images/generations", .headers = &.{}, .body = "", .connect_timeout_ms = 1000, .idle_timeout_ms = 1000, .source = "metask" }, &cancellation, &buffer);
+    _ = try owner.transport().perform(.{ .url = "https://www.metask-ai.com/v1/images/generations", .headers = &.{.{ .name = "Authorization", .value = "Bearer token", .sensitive = true }}, .body = "", .connect_timeout_ms = 1000, .idle_timeout_ms = 1000, .source = "metask" }, &cancellation, &buffer);
     try std.testing.expectEqual(@as(?u64, 8), fixture.reported);
 }
 

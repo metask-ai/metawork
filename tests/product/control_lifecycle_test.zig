@@ -2817,7 +2817,7 @@ test "a routine read is answered at adoption with no card and no record" {
 }
 
 test "MetaWork's routine tools are answered at adoption in manual and automatic review: no card, no record, no review" {
-    for ([_]product_control.ApprovalMode{ .manual, .auto_review }) |mode| for ([_][]const u8{ "PresentFiles", "LoadPythonRuntime", "GenerateImage" }) |name| {
+    for ([_]product_control.ApprovalMode{ .manual, .auto_review }) |mode| for ([_][]const u8{ "PresentFiles", "LoadPythonRuntime", "GenerateImage", "GenerateAudio" }) |name| {
         var records: product_control.TestSupport.RunLog = .{ .only = .@"permission.answered" };
         var transport: ReviewerTransport = .{};
         var configuration = productControlConfiguration();
@@ -6584,7 +6584,7 @@ test "restart recovery revalidates live authority and continues the same Convers
             .argument_values = &.{},
         } }),
     );
-    try std.testing.expectEqual(@as(usize, 19), fake_core.last_restored_allowed_tool_count);
+    try std.testing.expectEqual(@as(usize, 20), fake_core.last_restored_allowed_tool_count);
     const restored_tools = fake_core.last_restored_allowed_tool_names[0..fake_core.last_restored_allowed_tool_count];
     for ([_][]const u8{ "ViewImage", "LoadPythonRuntime" }) |expected| for (restored_tools) |name| {
         if (std.mem.eql(u8, std.mem.sliceTo(&name, 0), expected)) break;
@@ -8630,6 +8630,14 @@ test "a scheduled run waits on its approval, ends it unanswered at the limit, an
     var image: ImageAdmissionProbe = .{};
     control.setImageRunPreparation(.{ .context = &image, .prepare_fn = ImageAdmissionProbe.prepare });
     defer control.setImageRunPreparation(null);
+    // Audio is routine as an image is, so an unattended Run may make it. A
+    // video asks somebody first, and nobody is there.
+    var audio: JobAdmissionProbe = .{ .kind = .audio };
+    control.setAudioRunPreparation(.{ .context = &audio, .prepare_fn = JobAdmissionProbe.prepare });
+    defer control.setAudioRunPreparation(null);
+    var video: JobAdmissionProbe = .{ .kind = .video };
+    control.setVideoRunPreparation(.{ .context = &video, .prepare_fn = JobAdmissionProbe.prepare });
+    defer control.setVideoRunPreparation(null);
     try installControlExecution(&control);
 
     const schedule_id = try control.createScheduledTask(.{
@@ -8703,6 +8711,8 @@ test "a scheduled run waits on its approval, ends it unanswered at the limit, an
     try std.testing.expectEqual(@as(usize, 1), image.calls);
     try std.testing.expectEqual(@as(usize, 1), image.released);
     try std.testing.expect(task.durable.runs[0].?.image_execution == null);
+    try std.testing.expectEqual([4]usize{ 1, 1, 0, 0 }, [4]usize{ audio.calls, audio.released, video.calls, video.released });
+    try std.testing.expect(task.durable.runs[0].?.audio_execution == null);
 
     // The user goes on in the same Task: that Run is attended. Its request
     // waits with no limit and its card shows none.
@@ -18068,6 +18078,31 @@ const ImageAdmissionProbe = struct {
     }
 };
 
+/// Prepares a video's or an audio file's Run-owned effect, and counts both ends.
+const JobAdmissionProbe = struct {
+    kind: models_contract.MediaKind,
+    calls: usize = 0,
+    released: usize = 0,
+
+    fn prepare(context: *anyopaque, _: fixture.product_workspace.TaskAuthority) ?product_task.OwnedMediaJobExecution {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        self.calls += 1;
+        return .{
+            .candidate = models_contract.OwnedMediaCandidate.copy(std.testing.allocator, self.kind, "media-a", "run-media-secret-a", 7) catch unreachable,
+            .transport = .{ .perform_fn = ImageAdmissionProbe.imageHttp },
+            .output = .{ .context = self, .commit_fn = output },
+            .release_output_fn = release,
+        };
+    }
+    fn release(context: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        self.released += 1;
+    }
+    fn output(_: *anyopaque, _: *std.Io.Reader, _: ?u64, _: *const lifecycle.CompletionCancellation) lifecycle.MediaJobOutcome {
+        @panic("this Product lifecycle scenario must not execute media effects");
+    }
+};
+
 /// Every history candidate the writer captures, read for one value.
 const CapturedHistory = struct {
     secret: []const u8,
@@ -18541,7 +18576,8 @@ test "MCP applying between a pass's facts and its restore reaches Task as MCP's 
 }
 
 test "video permission review carries Host cost facts without trusting a same-named tool" {
-    // GenerateImage is routine and never reviewed; GenerateVideo still is.
+    // GenerateImage and GenerateAudio are routine and never reviewed;
+    // GenerateVideo still is.
     const cases = .{
         .{ "host", "GenerateVideo", true },
         .{ "builtin", "GenerateVideo", false },

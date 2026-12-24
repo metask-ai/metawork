@@ -90,6 +90,7 @@ export const commands = {
   listDirectory: "metawork.files.listDirectory",
   readPreviewImage: "metawork.files.preview.readImageChunk",
   readPreviewVideo: "metawork.files.preview.readVideoChunk",
+  readPreviewAudio: "metawork.files.preview.readAudioChunk",
   releasePreview: "metawork.files.preview.release",
   mediaThumbnail: "metawork.media.thumbnail",
   mediaPreview: "metawork.media.preview",

@@ -191,12 +191,13 @@ pub const ImageRunPreparation = struct {
     }
 };
 
-/// Main-thread preparation of one Run-owned video effect for the Workspace.
-pub const VideoRunPreparation = struct {
+/// Main-thread preparation of one Run-owned effect whose generation is a job
+/// of the gateway's, a video's or an audio file's, for the Workspace.
+pub const MediaJobPreparation = struct {
     context: *anyopaque,
-    prepare_fn: *const fn (*anyopaque, workspace.TaskAuthority) ?product_task.OwnedVideoExecution,
+    prepare_fn: *const fn (*anyopaque, workspace.TaskAuthority) ?product_task.OwnedMediaJobExecution,
 
-    pub fn prepare(self: VideoRunPreparation, authority: workspace.TaskAuthority) ?product_task.OwnedVideoExecution {
+    pub fn prepare(self: MediaJobPreparation, authority: workspace.TaskAuthority) ?product_task.OwnedMediaJobExecution {
         return self.prepare_fn(self.context, authority);
     }
 };

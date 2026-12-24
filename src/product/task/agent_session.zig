@@ -345,7 +345,7 @@ pub const Access = struct {
         image: ?agent.ImageGenerationRunInput,
         delivery: ?agent.FileDeliveryInput,
         mcp: ?agent.McpManageInput,
-        video: ?agent.VideoGenerationRunInput,
+        video: ?agent.MediaJobInput,
         vision: ?agent.view_image.Input,
         office: ?agent.read_office.Input,
     ) !u64 {
@@ -358,13 +358,14 @@ pub const Access = struct {
         image: ?agent.ImageGenerationRunInput,
         delivery: ?agent.FileDeliveryInput,
         mcp: ?agent.McpManageInput,
-        video: ?agent.VideoGenerationRunInput,
+        video: ?agent.MediaJobInput,
+        audio: ?agent.MediaJobInput,
         vision: ?agent.view_image.Input,
         office: ?agent.read_office.Input,
         scheduled: ?agent.ScheduledTasksInput,
         memory: ?agent.ManageMemoryInput,
     ) !u64 {
-        return self.get().prepareRunWithSchedule(input, image, delivery, mcp, video, vision, office, scheduled, memory);
+        return self.get().prepareRunWithSchedule(input, image, delivery, mcp, video, audio, vision, office, scheduled, memory);
     }
 
     pub fn answerScheduledTasks(self: *Access, run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8) !void {

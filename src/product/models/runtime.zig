@@ -1211,6 +1211,7 @@ pub const Runtime = struct {
         const selected = switch (kind) {
             .image => catalog.selectImageModel(contract.metask_default_image_model),
             .video => catalog.selectVideoModel(contract.metask_default_video_model),
+            .audio => catalog.selectAudioModel(contract.metask_default_audio_model),
         };
         var candidate = contract.OwnedMediaCandidate.copy(
             self.allocator,

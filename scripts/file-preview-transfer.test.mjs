@@ -87,6 +87,75 @@ test("generated MP4 shares file preview admission and revokes its source on secu
   await assert.rejects(fetch(secondSrc));
 });
 
+test("audio is read by its own command into a source of its own type, within the room videos share", async () => {
+  const fixture = JSON.parse(
+    await readFile(
+      new URL("../src/bridge/file_preview_audio.fixture", import.meta.url),
+      "utf8",
+    ),
+  );
+  const bytes = Buffer.alloc(Number(fixture.audio.sizeBytes), 7);
+  assert.equal(decodeFilePreview(fixture).audio.mediaType, "audio/mpeg");
+  for (const bad of [
+    { ...fixture, video: { ...fixture.audio, mediaType: "video/mp4" } },
+    { ...fixture, state: "restricted" },
+    { ...fixture, content: "text" },
+    { ...fixture, reason: "image_limit" },
+    { ...fixture, audio: { ...fixture.audio, mediaType: "audio/ogg" } },
+    { ...fixture, audio: { ...fixture.audio, sizeBytes: "67108865" } },
+    { ...fixture, audio: { ...fixture.audio, sizeBytes: "11" } },
+    { ...fixture, audio: { ...fixture.audio, url: "https://example.test" } },
+  ])
+    assert.throws(() => decodeFilePreview(bad));
+  for (const mediaType of [
+    "audio/mpeg",
+    "audio/wav",
+    "audio/mp4",
+    "audio/flac",
+  ]) {
+    const descriptor = { ...fixture, audio: { ...fixture.audio, mediaType } };
+    const calls = [];
+    const loader = new FilePreviewLoader(
+      async (command, payload) => {
+        calls.push(command);
+        if (command === commands.previewFile) return descriptor;
+        if (command === commands.releasePreview)
+          return { ...payload, released: true };
+        return {
+          state: "ready",
+          token: fixture.audio.token,
+          offset: "0",
+          bytes: String(bytes.length),
+          dataBase64: bytes.toString("base64"),
+        };
+      },
+      () => "1",
+    );
+    const results = [];
+    for (let index = 0; index < 4; index++)
+      results.push(await loader.load(referenceTarget("7", `file-${index}`)));
+    assert.deepEqual(calls.slice(0, 3), [
+      commands.previewFile,
+      commands.readPreviewAudio,
+      commands.releasePreview,
+    ]);
+    const media = await fetch(results[0].audio.src);
+    assert.equal(media.headers.get("content-type"), mediaType);
+    assert.deepEqual(Buffer.from(await media.arrayBuffer()), bytes);
+    assert.equal(results[0].video, undefined);
+    // A fifth finds no room until one is let go.
+    assert.equal(
+      (await loader.load(referenceTarget("7", "file-5"))).reason,
+      "capacity",
+    );
+    results[0].release();
+    const fifth = await loader.load(referenceTarget("7", "file-5"));
+    assert.equal(fifth.audio.valid(), true);
+    loader.reset();
+    assert.equal(fifth.audio.valid(), false);
+  }
+});
+
 function referenceTarget(runId, fileReferenceId) {
   return { kind: "reference", taskId: "3", runId, fileReferenceId };
 }
@@ -780,7 +849,7 @@ test("file descriptions decode the Host fixture exactly and carry no content", a
   );
   for (const value of Object.values(fixture))
     assert.deepEqual(decodeFileDescription(value), value);
-  const { image, video, text, missing, version, cleared } = fixture;
+  const { image, video, audio, text, missing, version, cleared } = fixture;
   for (const bad of [
     { ...missing, file: video.file },
     { ...video, file: null },
@@ -788,6 +857,7 @@ test("file descriptions decode the Host fixture exactly and carry no content", a
     { ...video, content: "" },
     { ...video, file: { ...video.file, sizeBytes: 1546 } },
     { ...video, file: { ...video.file, previewable: true } },
+    { ...audio, file: { ...audio.file, previewable: true } },
     { ...text, file: { ...text.file, previewable: "true" } },
     { ...text, file: { kind: "file", sizeBytes: "1" } },
     { ...text, file: { ...text.file, path: "C:/secret" } },

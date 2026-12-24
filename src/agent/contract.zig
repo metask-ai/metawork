@@ -26,7 +26,9 @@ pub const generate_image = @import("generate_image.zig");
 pub const read_office = @import("read_office.zig");
 pub const load_python_runtime = @import("load_python_runtime.zig");
 pub const view_image = @import("view_image.zig");
+pub const media_job = @import("media_job.zig");
 pub const generate_video = @import("generate_video.zig");
+pub const generate_audio = @import("generate_audio.zig");
 pub const mcp_manage = @import("mcp_manage.zig");
 pub const scheduled_tasks = @import("scheduled_tasks.zig");
 pub const manage_memory = @import("manage_memory.zig");
@@ -151,6 +153,13 @@ pub const ManageMemoryInput = manage_memory.Input;
 pub const McpRuntimeInput = mcp_runtime.Input;
 pub const McpSelection = mcp_catalog.Selection;
 pub const McpServerAllowlist = mcp_catalog.ServerAllowlist;
+/// The generations the gateway runs as jobs: GenerateVideo's and
+/// GenerateAudio's.
+pub const MediaJobInput = media_job.Input;
+pub const MediaJobOutput = media_job.Output;
+pub const MediaJobOutcome = media_job.Outcome;
+pub const MediaJobReceipt = media_job.Receipt;
+pub const max_media_job_file_bytes = media_job.max_file_bytes;
 pub const ModelBinding = model_binding.ModelBinding;
 pub const ModelDeclaration = model_binding.ModelDeclaration;
 pub const ModelError = control.ModelError;
@@ -192,14 +201,12 @@ pub const TerminalReceipts = control.TerminalReceipts;
 pub const TerminalResult = control.TerminalResult;
 pub const TerminationSignal = control.TerminationSignal;
 pub const TerminationRequestResult = control.TerminationRequestResult;
-pub const VideoGenerationOutput = generate_video.Output;
-pub const VideoGenerationRunInput = generate_video.Input;
 pub const core_manifest_sha256 = core_identity.manifest_sha256;
 pub const decodeCoreEvent = wire.decodeCoreEvent;
 pub const decodePermissionRequest = wire.decodePermissionRequest;
 pub const image_generation_limits = image_generation.production_limits;
 /// The most outputs one Run can have: the distinct files presented or added
-/// by the user, and what GenerateImage and GenerateVideo save besides.
+/// by the user, and what the generation tools save besides.
 pub const max_outputs_per_run = outputs.max_shown_per_run + outputs.max_generated_per_run;
 pub const max_shown_outputs_per_run = outputs.max_shown_per_run;
 pub const max_generated_outputs_per_run = outputs.max_generated_per_run;
@@ -213,9 +220,9 @@ pub fn outputTool(name: []const u8) bool {
 /// Whether this Host tool saves a new file: its file reference names what it
 /// saved.
 pub fn generationTool(name: []const u8) bool {
-    return std.mem.eql(u8, name, generate_image.name) or std.mem.eql(u8, name, generate_video.name);
+    return std.mem.eql(u8, name, generate_image.name) or std.mem.eql(u8, name, generate_video.name) or
+        std.mem.eql(u8, name, generate_audio.name);
 }
-pub const max_generated_video_bytes = generate_video.max_file_bytes;
 pub const max_submitted_input_bytes = surface.max_submitted_input_bytes;
 pub const max_submitted_inputs = surface.max_submitted_inputs;
 pub const multimodal_input_limits = multimodal.input_limits;
@@ -234,7 +241,9 @@ test {
     _ = capabilities;
     _ = image_generation;
     _ = generate_image;
+    _ = media_job;
     _ = generate_video;
+    _ = generate_audio;
     _ = mcp_manage;
     _ = scheduled_tasks;
     _ = manage_memory;
