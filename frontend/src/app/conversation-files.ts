@@ -7,9 +7,8 @@ import type {
 } from "../contracts/contracts.ts";
 import { unified } from "unified";
 import remarkParse from "remark-parse";
-import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
 import { referencePlugin } from "../components/ai/markdown-file-links.ts";
+import { markdownSyntax } from "../components/ai/markdown-syntax.ts";
 import { runFileReferenceLinks } from "../stores/run-file-references.ts";
 import { resolveWorkspaceFileLink } from "../stores/workspace-file-links.ts";
 import { deriveAssistantOutputParts } from "../features/tasks/assistant-output.ts";
@@ -48,10 +47,7 @@ export function conversationFileReferable(
   );
 }
 
-const replyParser = unified()
-  .use(remarkParse)
-  .use(remarkGfm)
-  .use(remarkMath, { singleDollarTextMath: false });
+const replyParser = unified().use(remarkParse).use(markdownSyntax);
 
 type Mention = readonly ["reference" | "workspace", string];
 

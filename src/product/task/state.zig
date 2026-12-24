@@ -15,6 +15,7 @@ const worker_lease = @import("product_task_worker_lease");
 const execution_credentials = @import("product_task_execution_binding").credential;
 const permission_decision = @import("product_permission_decision");
 pub const product_instructions = @import("metawork_product_instructions").source;
+pub const quote = @import("product_task_quote");
 
 pub const automatic_title_result_capacity: usize = 512;
 pub const ui_record_detail_capacity: usize = 512;
@@ -636,6 +637,7 @@ pub const RunInputRecord = union(enum) {
     retry,
     text: struct {
         value: []u8,
+        quotes: []quote.Record = &.{},
         redacted: bool = false,
     },
     skill: struct {
@@ -644,6 +646,7 @@ pub const RunInputRecord = union(enum) {
         invocation_name: []u8,
         display_name: []u8,
         argument_values: [][]u8,
+        quotes: []quote.Record = &.{},
         redacted: bool = false,
     },
     multimodal: struct {
@@ -651,8 +654,18 @@ pub const RunInputRecord = union(enum) {
         attachments: []AttachmentRecord,
         /// The Skill the user selected for this message (#201), as executed.
         skill: ?SelectedSkillRecord = null,
+        quotes: []quote.Record = &.{},
         redacted: bool = false,
     },
+
+    /// What the message quotes. Nobody reads it as the user's own words:
+    /// not a title, a search, a site the user wrote or an instruction.
+    pub fn quoted(self: *const RunInputRecord) []const quote.Record {
+        return switch (self.*) {
+            .retry => &.{},
+            inline else => |value| value.quotes,
+        };
+    }
 };
 
 pub const SelectedSkillRecord = struct {
@@ -689,23 +702,31 @@ pub const RunInput = union(enum) {
     /// Sends the last request to the model service again. Only a recovery
     /// command makes one (`input_queue.receiveRecovery`).
     retry,
+    /// A message without quotes.
     text: []const u8,
+    /// A message that quotes earlier text, or several merged into one turn
+    /// of which at least one does. Each keeps its own quotes; they become one
+    /// text only where Core takes it (`quote.render`).
+    quoted: []const quote.Message,
     skill: struct {
         skill_id: []const u8,
         catalog_revision: []const u8,
         selection_revision: u64,
         argument_values: []const []const u8,
+        /// Required, so nothing that rebuilds an input can drop them unseen.
+        quotes: []const quote.Quote,
     },
     multimodal: struct {
         text: []const u8,
         attachments: []const MultimodalAttachment,
         skill: ?SkillReference = null,
+        quotes: []const quote.Quote,
     },
 
     /// The exact Skill selection this input makes, if any.
     pub fn skillReference(self: RunInput) ?SkillReference {
         return switch (self) {
-            .text, .retry => null,
+            .text, .quoted, .retry => null,
             .skill => |skill| .{
                 .skill_id = skill.skill_id,
                 .catalog_revision = skill.catalog_revision,
@@ -740,6 +761,8 @@ pub const OwnedRunInput = struct {
     bytes: []u8,
     arguments: []([]const u8) = &.{},
     attachments: []MultimodalAttachment = &.{},
+    messages: []quote.Message = &.{},
+    quotes: []quote.Quote = &.{},
     skill_selection: ?SkillSelection = null,
 
     pub fn clone(allocator: std.mem.Allocator, input: RunInput, budget: usize) error{ OutOfMemory, ProjectionCapacity }!OwnedRunInput {
@@ -748,15 +771,26 @@ pub const OwnedRunInput = struct {
 
     pub fn cloneSelected(allocator: std.mem.Allocator, input: RunInput, budget: usize, selection: ?SkillSelection) error{ OutOfMemory, ProjectionCapacity }!OwnedRunInput {
         var length: usize = 0;
+        const quoted: []const quote.Quote = switch (input) {
+            .retry, .text, .quoted => &.{},
+            inline .skill, .multimodal => |value| value.quotes,
+        };
+        var quote_count = quoted.len;
+        for (quoted) |value| length = std.math.add(usize, length, value.text.len) catch return error.ProjectionCapacity;
         switch (input) {
             .retry => {},
             .text => |text| length = text.len,
+            .quoted => |messages| for (messages) |message| {
+                length = std.math.add(usize, length, message.text.len) catch return error.ProjectionCapacity;
+                for (message.quotes) |value| length = std.math.add(usize, length, value.text.len) catch return error.ProjectionCapacity;
+                quote_count += message.quotes.len;
+            },
             .skill => |skill| {
-                length = std.math.add(usize, skill.skill_id.len, skill.catalog_revision.len) catch return error.ProjectionCapacity;
+                for ([_][]const u8{ skill.skill_id, skill.catalog_revision }) |value| length = std.math.add(usize, length, value.len) catch return error.ProjectionCapacity;
                 for (skill.argument_values) |value| length = std.math.add(usize, length, value.len) catch return error.ProjectionCapacity;
             },
             .multimodal => |media| {
-                length = media.text.len;
+                length = std.math.add(usize, length, media.text.len) catch return error.ProjectionCapacity;
                 for (media.attachments) |part| {
                     for ([_][]const u8{ part.display_name, part.bytes, part.reference }) |value|
                         length = std.math.add(usize, length, value.len) catch return error.ProjectionCapacity;
@@ -772,15 +806,31 @@ pub const OwnedRunInput = struct {
         const arguments = try allocator.alloc([]const u8, if (input == .skill) input.skill.argument_values.len else 0);
         errdefer allocator.free(arguments);
         const attachments = try allocator.alloc(MultimodalAttachment, if (input == .multimodal) input.multimodal.attachments.len else 0);
+        errdefer allocator.free(attachments);
+        const messages = try allocator.alloc(quote.Message, if (input == .quoted) input.quoted.len else 0);
+        errdefer allocator.free(messages);
+        const quotes = try allocator.alloc(quote.Quote, quote_count);
         var offset: usize = 0;
+        for (quotes[0..quoted.len], quoted) |*target, value| target.* = .{ .source = value.source, .text = copy(bytes, &offset, value.text) };
         const owned: RunInput = switch (input) {
             .retry => .retry,
             .text => |text| .{ .text = copy(bytes, &offset, text) },
+            .quoted => |values| blk: {
+                var next: usize = 0;
+                for (messages, values) |*target, message| {
+                    const text = copy(bytes, &offset, message.text);
+                    const own = quotes[next..][0..message.quotes.len];
+                    next += own.len;
+                    for (own, message.quotes) |*kept, value| kept.* = .{ .source = value.source, .text = copy(bytes, &offset, value.text) };
+                    target.* = .{ .text = text, .quotes = own };
+                }
+                break :blk .{ .quoted = messages };
+            },
             .skill => |skill| blk: {
                 const id = copy(bytes, &offset, skill.skill_id);
                 const revision = copy(bytes, &offset, skill.catalog_revision);
                 for (arguments, skill.argument_values) |*target, value| target.* = copy(bytes, &offset, value);
-                break :blk .{ .skill = .{ .skill_id = id, .catalog_revision = revision, .selection_revision = skill.selection_revision, .argument_values = arguments } };
+                break :blk .{ .skill = .{ .skill_id = id, .catalog_revision = revision, .selection_revision = skill.selection_revision, .argument_values = arguments, .quotes = quotes } };
             },
             .multimodal => |media| blk: {
                 const text = copy(bytes, &offset, media.text);
@@ -795,7 +845,7 @@ pub const OwnedRunInput = struct {
                     .catalog_revision = copy(bytes, &offset, value.catalog_revision),
                     .selection_revision = value.selection_revision,
                 } else null;
-                break :blk .{ .multimodal = .{ .text = text, .attachments = attachments, .skill = skill } };
+                break :blk .{ .multimodal = .{ .text = text, .attachments = attachments, .skill = skill, .quotes = quotes } };
             },
         };
         return .{
@@ -803,6 +853,8 @@ pub const OwnedRunInput = struct {
             .bytes = bytes,
             .arguments = arguments,
             .attachments = attachments,
+            .messages = messages,
+            .quotes = quotes,
             .skill_selection = if (selection) |skill| .{
                 .policy_key = copy(bytes, &offset, skill.policy_key),
                 .argument_shape = skill.argument_shape,
@@ -822,6 +874,8 @@ pub const OwnedRunInput = struct {
         allocator.free(self.bytes);
         allocator.free(self.arguments);
         allocator.free(self.attachments);
+        allocator.free(self.messages);
+        allocator.free(self.quotes);
         self.* = undefined;
     }
 };
@@ -975,17 +1029,20 @@ pub const AdditionalInput = struct {
     operation_id: [64]u8 = @splat(0),
     operation_id_len: u8,
     text: []u8,
+    quotes: []quote.Record = &.{},
     redacted: bool,
     sequence: ?u32 = null,
     adopted_turn: ?u32 = null,
     order: ?u64 = null,
     state: AdditionalInputState = .pending,
     transferred_to_run_id: ?u64 = null,
-    /// Execution-only owned text; never serialized or reconstructed from history.
-    raw_text: ?[]u8 = null,
-    /// Text kept for one explicit resend after a mutation retired this batch.
-    /// Runtime-only, charged to the shared resend budget, never serialized.
-    retry_text: ?[]u8 = null,
+    /// The message as sent, `text` or `quoted`, owned for execution only;
+    /// never serialized or reconstructed from history.
+    raw_input: ?OwnedRunInput = null,
+    /// The same, kept for one explicit resend after a mutation retired this
+    /// batch. Runtime-only, charged to the shared resend budget, never
+    /// serialized.
+    retry_input: ?OwnedRunInput = null,
     retried_as: ?Submission = null,
     /// Cancellation belongs to this accepted input, not later sends in the Run.
     continuation_cancel_reason: ?SendInputReason = null,

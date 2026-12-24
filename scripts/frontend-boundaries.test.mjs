@@ -912,6 +912,7 @@ test("AI UI stays above Foundation UI and below product features", async () => {
       "Message.tsx",
       "index.ts",
       "markdown-file-links.ts",
+      "markdown-syntax.ts",
     ],
     "AI UI keeps one minimal public rendering vocabulary",
   );

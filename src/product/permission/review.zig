@@ -51,6 +51,9 @@ pub const Input = struct {
         authorization: []const u8,
     },
     user_intent: []const u8,
+    /// `user_intent` with what its messages quote, taken in its place only
+    /// where the whole request still fits; empty when nothing is quoted.
+    user_intent_quoted: []const u8 = "",
     /// Host-projected complete earlier Run groups, oldest first. Selection of
     /// the newest contiguous suffix happens after final credential scrubbing.
     user_history_json: []const u8 = "",
@@ -213,7 +216,15 @@ fn encodeInput(allocator: std.mem.Allocator, input: Input) EncodeError!EncodedIn
         start -= 1;
         omitted -= count;
     }
-    const len = try writeEncodedInput(bytes, input, arguments.value, groups[start..], omitted);
+    // What the user quoted comes last: it never takes the place of the user's
+    // words, nor makes a request too long to review.
+    var quoted = input;
+    quoted.user_intent = input.user_intent_quoted;
+    const len = if (input.user_intent_quoted.len == 0)
+        try writeEncodedInput(bytes, input, arguments.value, groups[start..], omitted)
+    else
+        writeEncodedInput(bytes, quoted, arguments.value, groups[start..], omitted) catch
+            try writeEncodedInput(bytes, input, arguments.value, groups[start..], omitted);
     return .{ .allocator = allocator, .bytes = bytes, .len = len };
 }
 

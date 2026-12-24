@@ -1,4 +1,5 @@
 import { referencePlugin } from "./markdown-file-links.ts";
+import { markdownSyntax } from "./markdown-syntax.ts";
 import {
   createContext,
   memo,
@@ -16,8 +17,6 @@ import {
 } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import rehypeKatex from "rehype-katex";
-import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
 import type { Element, ElementContent, Root as HastRoot } from "hast";
 import type { Code, Nodes as MdastNodes, Paragraph, Root, Text } from "mdast";
 
@@ -545,13 +544,6 @@ function clipboardHref(href: string | undefined): string | null {
   return value && /^(?:https?:|mailto:)/i.test(value) ? value : null;
 }
 
-// Only `$$…$$` is a formula. Single-dollar text math would read ordinary
-// prose such as "costs $5 and $7" as one, and swallow both amounts.
-const mathSyntax: [typeof remarkMath, { singleDollarTextMath: false }] = [
-  remarkMath,
-  { singleDollarTextMath: false },
-];
-
 const clipboardComponents: Components = {
   a: ({ href, children }) => {
     const value = clipboardHref(href);
@@ -573,7 +565,7 @@ export async function renderMarkdownForClipboard(
   return renderToStaticMarkup(
     <ReactMarkdown
       skipHtml
-      remarkPlugins={[remarkGfm, mathSyntax, remarkMathAsSource]}
+      remarkPlugins={[...markdownSyntax, remarkMathAsSource]}
       components={clipboardComponents}
     >
       {markdown}
@@ -620,8 +612,7 @@ const MarkdownBody = memo(
       <ReactMarkdown
         skipHtml
         remarkPlugins={[
-          remarkGfm,
-          mathSyntax,
+          ...markdownSyntax,
           ...(recordBlocks ? [recordBlocks] : []),
           ...(references?.size || localLinks
             ? [referencePlugin(references ?? noReferences, localLinks)]

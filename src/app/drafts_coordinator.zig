@@ -673,7 +673,7 @@ test "drafts store: slots survive a reopen and list by kind" {
             .{ .{ .new = .unscoped }, .{ .new = .{ .directory = .project_default, .draft = .{ .text = .{ .text = "u" } } } } },
             .{ .{ .new = .{ .workspace = 3 } }, .{ .new = .{ .directory = .{ .explicit = null }, .draft = .{ .text = .{ .text = "" } } } } },
             .{ .{ .handoff = test_op }, .{ .handoff = sample_record } },
-            .{ .{ .new = .{ .handoff = test_op } }, .{ .new = .{ .directory = .project_default, .draft = .{ .text = .{ .text = "h" } }, .original_message = .{ .quote = "> q", .included = false } } } },
+            .{ .{ .new = .{ .handoff = test_op } }, .{ .new = .{ .directory = .project_default, .draft = .{ .text = .{ .text = "h" } }, .original_message = .{ .text = "q", .included = false } } } },
         }) |case| {
             const bytes = try encoded(case[1]);
             defer testing.allocator.free(bytes);
@@ -835,7 +835,7 @@ test "legacy handoff import fills only what the store does not have" {
     const item: legacy.Item = .{
         .operation = test_op,
         .record = .{ .source = .{ .account = "b" ** 64, .referenced = "T-2", .canonical = "T-2" }, .title = null, .aliases = &.{"T-2"}, .model = null, .pending_workspace = 4 },
-        .content = .{ .directory = .project_default, .draft = .{ .text = .{ .text = "old" } }, .original_message = .{ .quote = "> q", .included = true } },
+        .content = .{ .directory = .project_default, .draft = .{ .text = .{ .text = "old" } }, .original_message = .{ .text = "q", .included = true } },
     };
     const prepared = (try legacy.prepare(testing.allocator, item)).?;
     defer {
@@ -850,7 +850,7 @@ test "legacy handoff import fills only what the store does not have" {
     try testing.expect((try legacy.prepare(testing.allocator, invalid)) == null);
     var quoting = item;
     quoting.operation = "ffffffffffffffffffffffffffffffff".*;
-    quoting.content.?.original_message = .{ .quote = "\xff", .included = false };
+    quoting.content.?.original_message = .{ .text = "\xff", .included = false };
     try testing.expect((try legacy.prepare(testing.allocator, quoting)) == null);
 }
 
@@ -951,7 +951,7 @@ test "drafts coordinator writes, reads and lists through its own thread" {
     try testing.expect(contains(fixture.last(), "{\"requestId\":\"1\",\"outcome\":\"saved\"}"));
     try testing.expect(fixture.coordinator.read(r, "r1", 2, .{ .task = 1 }));
     try fixture.await(2);
-    try testing.expect(contains(fixture.last(), "{\"requestId\":\"2\",\"state\":\"ready\",\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"hello\",\"attachmentsReloadRequired\":false}}}"));
+    try testing.expect(contains(fixture.last(), "{\"requestId\":\"2\",\"state\":\"ready\",\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"hello\",\"quotes\":[],\"attachmentsReloadRequired\":false}}}"));
     try testing.expect(fixture.coordinator.write(r, "w2", 3, .{ .handoff = test_op }, .{ .handoff = sample_record }));
     try fixture.await(3);
     var buffer: [4096]u8 = undefined;

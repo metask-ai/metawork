@@ -35,6 +35,7 @@ pub const TaskWorkspaceRequest = runtime_impl.TaskWorkspaceRequest;
 pub const instructions_file = runtime_impl.instructions_file;
 pub const memory = runtime_impl.memory;
 pub const TaskRunInput = runtime_impl.TaskRunInput;
+pub const quote = runtime_impl.quote;
 pub const AttachmentArchiveTool = product_attachment.ArchiveTool;
 pub const AttachmentFormat = product_attachment.Format;
 pub const AttachmentCandidate = product_attachment.Candidate;

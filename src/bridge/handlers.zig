@@ -700,10 +700,13 @@ pub const TaskRunSkillSelection = struct {
 };
 pub const ParsedTaskRunInput = struct {
     value: TaskRunInput,
+    /// What the message quotes, whatever its kind.
+    quotes: []const product_control.quote.Quote = &.{},
     owned_argument_values: ?[][]const u8 = null,
     owned_attachment_tokens: ?[][]const u8 = null,
 
     pub fn deinit(self: *ParsedTaskRunInput) void {
+        std.heap.c_allocator.free(self.quotes);
         if (self.owned_argument_values) |values|
             std.heap.c_allocator.free(values);
         if (self.owned_attachment_tokens) |values|
@@ -1022,18 +1025,55 @@ pub fn approvalMode(value: []const u8) ?product_control.ApprovalMode {
     return std.meta.stringToEnum(product_control.ApprovalMode, value);
 }
 
+/// Any kind of input may carry `quotes`, only when it quotes something.
 pub fn parseTaskRunInput(value: std.json.Value) !ParsedTaskRunInput {
     const object = switch (value) {
         .object => |object| object,
         else => return error.InvalidBridgePayload,
     };
+    const quotes = if (object.get("quotes")) |items| try parseQuotes(items) else &.{};
+    errdefer std.heap.c_allocator.free(quotes);
+    var parsed = try parseTaskRunInputKind(object, object.count() - @intFromBool(object.contains("quotes")));
+    parsed.quotes = quotes;
+    return parsed;
+}
+
+/// One or more `{ source, text }`, as many as a message may have.
+fn parseQuotes(value: std.json.Value) ![]const product_control.quote.Quote {
+    const quote = product_control.quote;
+    const items = switch (value) {
+        .array => |items| items.items,
+        else => return error.InvalidBridgePayload,
+    };
+    if (items.len == 0 or items.len > quote.max_per_message) return error.InvalidBridgePayload;
+    const quotes = try std.heap.c_allocator.alloc(quote.Quote, items.len);
+    errdefer std.heap.c_allocator.free(quotes);
+    for (items, quotes) |item, *target| {
+        const object = switch (item) {
+            .object => |object| object,
+            else => return error.InvalidBridgePayload,
+        };
+        if (object.count() != 2) return error.InvalidBridgePayload;
+        const source = object.get("source") orelse return error.InvalidBridgePayload;
+        const text = object.get("text") orelse return error.InvalidBridgePayload;
+        if (source != .string or text != .string) return error.InvalidBridgePayload;
+        target.* = .{
+            .source = std.meta.stringToEnum(quote.Source, source.string) orelse return error.InvalidBridgePayload,
+            .text = text.string,
+        };
+    }
+    if (!quote.valid(quotes)) return error.InvalidBridgePayload;
+    return quotes;
+}
+
+fn parseTaskRunInputKind(object: std.json.ObjectMap, count: usize) !ParsedTaskRunInput {
     const kind = object.get("kind") orelse return error.InvalidBridgePayload;
     const kind_text = switch (kind) {
         .string => |text| text,
         else => return error.InvalidBridgePayload,
     };
     if (std.mem.eql(u8, kind_text, "text")) {
-        if (object.count() != 2) return error.InvalidBridgePayload;
+        if (count != 2) return error.InvalidBridgePayload;
         const text_value = object.get("text") orelse
             return error.InvalidBridgePayload;
         const text = switch (text_value) {
@@ -1043,7 +1083,7 @@ pub fn parseTaskRunInput(value: std.json.Value) !ParsedTaskRunInput {
         return .{ .value = .{ .text = text } };
     }
     if (std.mem.eql(u8, kind_text, "multimodal")) {
-        if (object.count() != 4) return error.InvalidBridgePayload;
+        if (count != 4) return error.InvalidBridgePayload;
         const skill = try parseTaskRunSkillSelection(object.get("skill") orelse
             return error.InvalidBridgePayload);
         const text = switch (object.get("text") orelse return error.InvalidBridgePayload) {
@@ -1072,7 +1112,7 @@ pub fn parseTaskRunInput(value: std.json.Value) !ParsedTaskRunInput {
             .owned_attachment_tokens = tokens,
         };
     }
-    if (!std.mem.eql(u8, kind_text, "skill") or object.count() != 5)
+    if (!std.mem.eql(u8, kind_text, "skill") or count != 5)
         return error.InvalidBridgePayload;
     const skill_id = switch (object.get("skillId") orelse
         return error.InvalidBridgePayload) {
@@ -1396,6 +1436,40 @@ test "Task Run input is an exact text skill or multimodal tagged object" {
             error.InvalidBridgePayload,
             parseTaskRunInput(parsed.value),
         );
+    }
+}
+
+test "any kind of message may carry one to eight quotes, each a source and its text" {
+    const kinds = [_][]const u8{
+        \\"kind":"text","text":"a"
+        ,
+        \\"kind":"skill","skillId":"review","catalogRevision":"r","selectionRevision":"1","argumentValues":[]
+        ,
+        \\"kind":"multimodal","text":"","attachmentTokens":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"skill":null
+        ,
+    };
+    const one = "{\"source\":\"assistant\",\"text\":\"b\"}";
+    const check = struct {
+        fn parse(kind: []const u8, quotes: []const u8) !ParsedTaskRunInput {
+            const encoded = try std.mem.concat(std.testing.allocator, u8, &.{ "{", kind, ",\"quotes\":", quotes, "}" });
+            defer std.testing.allocator.free(encoded);
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, encoded, .{});
+            defer parsed.deinit();
+            return parseTaskRunInput(parsed.value);
+        }
+    }.parse;
+    for (kinds) |kind| {
+        for ([_]struct { []const u8, usize }{ .{ "[" ++ one ++ "]", 1 }, .{ "[" ++ one ++ ("," ++ one) ** 7 ++ "]", 8 } }) |case| {
+            var input = try check(kind, case[0]);
+            defer input.deinit();
+            try std.testing.expectEqual(case[1], input.quotes.len);
+            try std.testing.expectEqual(product_control.quote.Source.assistant, input.quotes[0].source);
+        }
+        for ([_][]const u8{
+            "[]",                                   "null",                                                "\"b\"",
+            "[" ++ one ++ ("," ++ one) ** 8 ++ "]", "[{\"source\":\"tool\",\"text\":\"b\"}]",              "[{\"source\":\"user\",\"text\":\" \"}]",
+            "[{\"text\":\"b\"}]",                   "[{\"source\":\"user\",\"text\":\"b\",\"id\":\"1\"}]",
+        }) |invalid| try std.testing.expectError(error.InvalidBridgePayload, check(kind, invalid));
     }
 }
 

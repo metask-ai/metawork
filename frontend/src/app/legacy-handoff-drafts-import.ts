@@ -80,6 +80,7 @@ function legacyDraft(value: unknown): WireDraft | null {
     return {
       kind: "text",
       text: draft.text,
+      quotes: [],
       attachmentsReloadRequired: reload,
     };
   }
@@ -124,8 +125,14 @@ function legacyDraft(value: unknown): WireDraft | null {
     argumentNames: draft.argumentNames as string[],
     argumentValues: draft.argumentValues as string[],
     maxValues: draft.maxValues as number,
+    quotes: [],
     attachmentsReloadRequired: reload,
   };
+}
+
+/** A quoted message was kept with `> ` before each of its lines. */
+function withoutQuoteMarks(marked: string) {
+  return marked.replace(/^> /gm, "");
 }
 
 /** One old handoff: its record and its slot, read as the release that wrote them did. */
@@ -220,10 +227,11 @@ function readLegacy(target: Storage, operationId: string): Legacy {
       draft: content?.draft ?? {
         kind: "text",
         text: "",
+        quotes: [],
         attachmentsReloadRequired: false,
       },
       originalMessage: {
-        quote: original.quote as string,
+        text: withoutQuoteMarks(original.quote as string),
         included: original.included as boolean,
       },
     };

@@ -2,6 +2,19 @@ import type { ReactNode } from "react";
 import { Message } from "../../components/ai/index.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
 
+/** The user's own words, as typed; a selection of them can be quoted. */
+export function MessageText({ children }: { children: string }) {
+  return (
+    <p
+      className="task-input-copy"
+      data-quote-source="user"
+      data-quote-verbatim=""
+    >
+      {children}
+    </p>
+  );
+}
+
 export function SkillMessageBody({
   skill,
 }: {
@@ -18,7 +31,7 @@ export function SkillMessageBody({
         {skill.displayName || skill.invocationName}
       </span>
       {skill.argumentValues.length > 0 && (
-        <p className="task-input-copy">{skill.argumentValues.join("\n")}</p>
+        <MessageText>{skill.argumentValues.join("\n")}</MessageText>
       )}
     </div>
   );

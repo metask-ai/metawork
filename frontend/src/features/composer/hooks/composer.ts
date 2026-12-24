@@ -77,6 +77,7 @@ import { automaticWorkspaceOptionId } from "../WorkspaceContextSelector.tsx";
 import { useComposerAttachments, type DraftAudience } from "./attachments.ts";
 import type { ComposerDrafts } from "./drafts.ts";
 import { handoffInput, useComposerHandoff } from "./handoff.ts";
+import { useComposerQuotes } from "./quotes.ts";
 import {
   useComposerSubmission,
   type ComposerNavigation,
@@ -727,7 +728,9 @@ export function useComposer(input: ComposerInput) {
     input: RunInputView,
   ): ComposerDraft | null {
     if (input.kind === "retry" || input.redacted) return null;
-    if (input.kind === "text") return { kind: "text", text: input.text };
+    const quotes = input.quotes ?? [];
+    if (input.kind === "text")
+      return { kind: "text", text: input.text, quotes };
     // The attachments were consumed by the Run: their files are chosen again,
     // and a selected Skill comes back as a Skill draft holding the text.
     if (input.kind === "multimodal")
@@ -736,17 +739,20 @@ export function useComposer(input: ComposerInput) {
             kind: "skill",
             ...skillSelectionFromRunInput(input.skill),
             argumentValues: input.text ? [input.text] : [],
+            quotes,
             attachmentsReloadRequired: true,
           }
         : {
             kind: "text",
             text: input.text ?? "",
+            quotes,
             attachmentsReloadRequired: true,
           };
     return {
       kind: "skill",
       ...skillSelectionFromRunInput(input),
       argumentValues: input.argumentValues,
+      quotes,
     };
   }
   function skillSelectionFromRunInput(
@@ -872,6 +878,22 @@ export function useComposer(input: ComposerInput) {
         return;
     }
   }
+  const composerLocked = Boolean(
+    handoffLocked ||
+    // The stored draft is still on its way: editing now would replace it.
+    !(newTaskDraftActive ? newTaskDrafts.ready : taskDrafts.ready) ||
+    (selectedTaskSummary &&
+      (selectedTaskSummary.archived ||
+        selectedTaskSummary.deletionStatus === "deleting" ||
+        selectedTaskSummary.lifecycle === "closing")),
+  );
+  /** Whether the shown Task's draft can be written, quotes included. */
+  const quotesAvailable =
+    taskCanCompose && !newTaskDraftActive && !composerLocked;
+  const quotes = useComposerQuotes({
+    drafts: input.drafts,
+    textarea: composer,
+  });
   const fileReferenceAudience = attachmentAudience.current;
   const fileReferenceAllowed =
     taskCanCompose &&
@@ -1114,15 +1136,6 @@ export function useComposer(input: ComposerInput) {
           },
         }
       : undefined;
-  const composerLocked = Boolean(
-    handoffLocked ||
-    // The stored draft is still on its way: editing now would replace it.
-    !(newTaskDraftActive ? newTaskDrafts.ready : taskDrafts.ready) ||
-    (selectedTaskSummary &&
-      (selectedTaskSummary.archived ||
-        selectedTaskSummary.deletionStatus === "deleting" ||
-        selectedTaskSummary.lifecycle === "closing")),
-  );
   return {
     projects,
     taskIdentityPending,
@@ -1186,6 +1199,9 @@ export function useComposer(input: ComposerInput) {
     applyStarterPrompt,
     startWithSkill,
     fileReferenceAllowed,
+    quotesAvailable,
+    addQuotes: quotes.add,
+    quoteNotice: quotes.notice,
     chooseConversationFile,
     prepareFileReferenceRef,
     slashCommands,

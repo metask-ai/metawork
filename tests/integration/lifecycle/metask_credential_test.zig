@@ -1350,7 +1350,7 @@ fn characterizeCredentialExpiryWithSchedule(scenario: Scenario, corrupt_schedule
                 try std.testing.expect(source.input_continuation_failure != null);
                 try std.testing.expect(!source.input_continuation_pending);
                 try std.testing.expectEqual(.unadopted, source.additional_inputs[0].?.state);
-                try std.testing.expect(source.additional_inputs[0].?.raw_text == null);
+                try std.testing.expect(source.additional_inputs[0].?.raw_input == null);
                 try std.testing.expectEqual(@as(usize, 0), control.task_runtime.pending_input_bytes);
                 for (0..10) |_| try wake_loop.drain(&control);
                 try std.testing.expectEqual(@as(usize, 2), runCalls());
@@ -1368,7 +1368,7 @@ fn characterizeCredentialExpiryWithSchedule(scenario: Scenario, corrupt_schedule
                 const additional = source.additional_inputs[0].?;
                 try std.testing.expectEqual(.transferred, additional.state);
                 try std.testing.expectEqual(old.durable.runs[2].?.id, additional.transferred_to_run_id.?);
-                try std.testing.expect(additional.raw_text == null);
+                try std.testing.expect(additional.raw_input == null);
                 try std.testing.expect(source.input_continuation_failure == null);
                 try std.testing.expectEqual(@as(usize, 0), control.task_runtime.pending_input_bytes);
                 for (0..5) |_| try wake_loop.drain(&control);
