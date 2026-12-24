@@ -287,6 +287,11 @@ pub fn inputAction(self: *Runtime, task_id: u64) InputAction {
         .compact => return wait(index, .compacting),
         .restore => return wait(index, .session_recovering),
         .none => {
+            // `close_requested` is over once the close has begun.
+            if (task.runtime.hasClosingSession()) {
+                if (task.runtime.close_overdue) return .{ .fail = .{ .index = index, .reason = .session_releasing } };
+                return wait(index, .session_closing);
+            }
             if (task.verifying_run_id != null) return wait(index, .approval_mode_change);
             if (task.runtime.worker_leases.hasLive()) return wait(index, .task_busy);
             // An edited message has to rewind the Conversation, and that
@@ -705,7 +710,9 @@ pub fn deleteStoppedInput(self: *Runtime, task_id: u64, operation_id: []const u8
 pub fn inputRetryBlockedByClose(self: *const Runtime, task_id: u64) bool {
     const task = findConst(self, task_id) orelse return true;
     return switch (runtime.sessionState(task)) {
-        .closing, .close_failed => true,
+        // Taken, it waits like any message.
+        .closing => task.runtime.close_overdue,
+        .close_failed => true,
         .none, .live => false,
     };
 }

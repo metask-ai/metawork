@@ -420,6 +420,7 @@ pub const task_port = [_]PortMethod{
     .{ .name = "startUnattendedWaits", .category = .other },
     .{ .name = "stopEventDelivery", .category = .other },
     .{ .name = "submitInput", .category = .other },
+    .{ .name = "timeCloses", .category = .other },
     .{ .name = "takeEventRejectionDiagnostic", .category = .other },
     .{ .name = "takeInputResourceSettlement", .category = .other },
     .{ .name = "takeShutdownRestoreWitness", .category = .other },

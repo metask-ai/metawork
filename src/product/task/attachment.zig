@@ -313,6 +313,10 @@ pub const State = struct {
     /// the active operation and its checkpoint transaction to settle.
     close_requested: bool = false,
     close_failed: bool = false,
+    /// Until when a message waits for the close under way, and whether that
+    /// has passed (`Runtime.timeCloses`).
+    close_due_unix_ms: ?u64 = null,
+    close_overdue: bool = false,
     /// A restore rejected before attachment publication still has a real
     /// Session owner. Even a reusable close failure cannot install it.
     discarding_restore: bool = false,

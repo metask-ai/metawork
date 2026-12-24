@@ -75,6 +75,8 @@ pub const parseSessionId = checkpoint_record.parseSessionId;
 /// it ends unanswered, by the wall clock. The plan being due again ends it
 /// sooner.
 pub const unattended_wait_limit_ms: u64 = 2 * std.time.ms_per_hour;
+/// How long a message waits for its Session's close.
+pub const close_wait_limit_ms: u64 = 30 * std.time.ms_per_s;
 pub const ContinuationCapability = task_state.ContinuationCapability;
 pub const ExecutionIdentity = struct {
     generation: u64,
@@ -4043,6 +4045,38 @@ pub const Runtime = struct {
             earliest = if (earliest) |value| @min(value, at) else at;
         }
         return earliest;
+    }
+
+    pub const CloseTimes = struct {
+        /// The earliest moment a close under way is past its limit.
+        due_unix_ms: ?u64 = null,
+        /// One is past it since this look: another pass gives back the
+        /// messages that wait for it, should this one be beyond that.
+        ran_out: bool = false,
+    };
+
+    /// Times each Session's close under way. One past its limit gives back the
+    /// messages that wait for it.
+    pub fn timeCloses(self: *Runtime, now_unix_ms: ?u64) CloseTimes {
+        var times: CloseTimes = .{};
+        for (self.tasks) |entry| {
+            const task = entry orelse continue;
+            const state = &task.runtime;
+            if (!state.hasClosingSession() or state.close_failed) {
+                state.close_due_unix_ms = null;
+                state.close_overdue = false;
+                continue;
+            }
+            const now = now_unix_ms orelse continue;
+            // Never further off than the limit, should the clock be set back.
+            const due = @min(state.close_due_unix_ms orelse std.math.maxInt(u64), now + close_wait_limit_ms);
+            state.close_due_unix_ms = due;
+            const overdue = now >= due;
+            if (overdue and !state.close_overdue) times.ran_out = true;
+            state.close_overdue = overdue;
+            if (!overdue) times.due_unix_ms = @min(times.due_unix_ms orelse due, due);
+        }
+        return times;
     }
 
     /// Starts the clock on each unattended request that waits on a person
@@ -11690,6 +11724,56 @@ test "Task known Session close failure ends the message instead of waiting forev
     try std.testing.expectEqual(.failed, task.input_submissions.items[0].state);
     try std.testing.expectEqual(InputAction.none, runtime.inputAction(1));
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_input_bytes);
+}
+
+test "a message waits for the close under way, for as long as a close may take" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    defer runtime.tasks[0] = null;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    const task = runtime.find(1).?;
+    _ = try runtime.receiveInput(1, "during-close", .{ .text = "new intent" }, projection.effects());
+    task.runtime.attachment = .{ .attached = .{
+        .binding = task_agent_session.Binding.testFixture(1),
+        .execution = undefined,
+        .pinned_catalog = null,
+    } };
+    try std.testing.expect(task.runtime.beginClosing());
+    defer task.runtime.attachment = .{ .detached = .cold_start };
+    const waits: InputAction = .{ .wait = .{ .index = 0, .reason = .session_closing } };
+    const given_back: InputAction = .{ .fail = .{ .index = 0, .reason = .session_releasing } };
+
+    // `close_requested` is over once the close's thread has started.
+    try std.testing.expect(!task.runtime.close_requested);
+    try std.testing.expectEqual(waits, runtime.inputAction(1));
+    try std.testing.expect(!runtime.inputRetryBlockedByClose(1));
+    // Without a clock nothing is timed.
+    try std.testing.expectEqual(Runtime.CloseTimes{}, runtime.timeCloses(null));
+    const due = 1_000 + close_wait_limit_ms;
+    try std.testing.expectEqual(Runtime.CloseTimes{ .due_unix_ms = due }, runtime.timeCloses(1_000));
+    try std.testing.expectEqual(Runtime.CloseTimes{ .due_unix_ms = due }, runtime.timeCloses(due - 1));
+    try std.testing.expectEqual(waits, runtime.inputAction(1));
+    // Said once.
+    try std.testing.expectEqual(Runtime.CloseTimes{ .ran_out = true }, runtime.timeCloses(due));
+    try std.testing.expectEqual(Runtime.CloseTimes{}, runtime.timeCloses(due + 1));
+    try std.testing.expectEqual(given_back, runtime.inputAction(1));
+    try std.testing.expect(runtime.inputRetryBlockedByClose(1));
+    // A clock set back leaves no more than the limit.
+    try std.testing.expectEqual(Runtime.CloseTimes{ .due_unix_ms = 500 + close_wait_limit_ms }, runtime.timeCloses(500));
+    try std.testing.expectEqual(waits, runtime.inputAction(1));
+
+    // A close that failed is what the message is told, and nothing is timed.
+    task.runtime.close_failed = true;
+    try std.testing.expectEqual(Runtime.CloseTimes{}, runtime.timeCloses(due));
+    try std.testing.expectEqual(.session_close_failed, runtime.inputAction(1).fail.reason);
+    try std.testing.expect(runtime.inputRetryBlockedByClose(1));
+    // Another close has a limit of its own.
+    task.runtime.close_failed = false;
+    try std.testing.expectEqual(Runtime.CloseTimes{ .due_unix_ms = due + close_wait_limit_ms }, runtime.timeCloses(due));
+    try std.testing.expectEqual(waits, runtime.inputAction(1));
 }
 
 test "image Run incremental projection keeps a credential prefix private across chunks" {

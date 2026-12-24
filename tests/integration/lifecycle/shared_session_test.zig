@@ -465,6 +465,16 @@ const Rig = struct {
     across_link: bool = false,
     /// What went wrong by the app's own account, for a test that fails.
     trouble: Trouble = .{},
+    /// While `slow`, the closing of a Session does not end before `close_goes`.
+    slow: bool = false,
+    close_goes: std.Io.Event = .unset,
+    /// The app's time, for a test that has some pass at once. Null leaves the
+    /// app without any.
+    ahead_ms: ?u64 = null,
+    /// After so many more looks at it, the time is this much further on.
+    leap: ?struct { looks: u32, ms: u64 } = null,
+    /// When the app asked to be woken, for what waits.
+    wake_at: ?u64 = null,
     /// The wakes that a pass has followed.
     passed: u32 = 0,
     host: Host = undefined,
@@ -509,6 +519,11 @@ const Rig = struct {
             configuration.checkpoint_store = .{ .file_store = &self.checkpoints };
             configuration.log_sink = rig.trouble.sink();
             configuration.end_execution = .{ .end_fn = Stuck.end, .patience_ms = 300 };
+            configuration.close_threads = .{ .context = rig, .start_fn = startClose };
+            if (rig.ahead_ms != null) {
+                configuration.run_clock = .{ .context = rig, .now_unix_ms_fn = nowUnixMs };
+                configuration.unattended_wait_timer = .{ .context = rig, .enabled = true, .arm_at = wakeAt, .cancel = wakeNever };
+            }
             configuration.shared_watch = .{ .root_context = rig, .root_fn = watchedRoot, .place_wait_ms = rig.place_wait_ms };
             self.control = try control_api.Runtime.init(allocator, io, stuck.around(switch (self.core) {
                 .here => |runtime| runtime.runtimePort(),
@@ -579,6 +594,40 @@ const Rig = struct {
         }
     };
 
+    const CloseWork = @typeInfo(@typeInfo(@FieldType(task_api.CloseThreads, "start_fn")).pointer.child).@"fn".params[1].type.?;
+
+    fn startClose(context: ?*anyopaque, work: CloseWork) std.Thread.SpawnError!std.Thread {
+        const self: *Rig = @ptrCast(@alignCast(context.?));
+        return std.Thread.spawn(.{}, closeSession, .{ self, work, self.slow });
+    }
+
+    fn closeSession(self: *Rig, work: CloseWork, slow: bool) void {
+        if (slow) self.close_goes.waitUncancelable(io);
+        work.run();
+    }
+
+    fn nowUnixMs(context: ?*anyopaque) ?u64 {
+        const self: *Rig = @ptrCast(@alignCast(context.?));
+        if (self.leap) |*leap| if (leap.looks == 0) {
+            self.ahead_ms.? += leap.ms;
+            self.leap = null;
+        } else {
+            leap.looks -= 1;
+        };
+        return @as(u64, @intCast(std.Io.Timestamp.now(io, .real).toMilliseconds())) + self.ahead_ms.?;
+    }
+
+    fn wakeAt(context: ?*anyopaque, at: u64) bool {
+        const self: *Rig = @ptrCast(@alignCast(context.?));
+        self.wake_at = at;
+        return true;
+    }
+
+    fn wakeNever(context: ?*anyopaque) void {
+        const self: *Rig = @ptrCast(@alignCast(context.?));
+        self.wake_at = null;
+    }
+
     fn sharedSessions(context: *anyopaque) ?execution_host.SharedSessions {
         const self: *Rig = @ptrCast(@alignCast(context));
         if (self.linked) |*linked| return .{ .given = linked.given, .closed = &linked.closed };
@@ -626,6 +675,7 @@ const Rig = struct {
     }
 
     fn close(self: *Rig) void {
+        self.close_goes.set(io);
         if (self.host_open) self.host.close();
         self.host_open = false;
     }
@@ -2209,6 +2259,233 @@ test "an edit that nobody can take loses nothing unsaid, in MetaWork alone" {
 
 test "an edit that loses the execution process loses nothing unsaid, in MetaWork alone" {
     try editInVain(false, .process);
+}
+
+/// The Task's Session is being closed, which does not end before `close_goes`.
+/// Three turns were said. With `failed_edit` an edit of the second one was given
+/// back and closed it, else the fourth was stopped and the Session let go of.
+fn closing(rig: *Rig, shared: bool, failed_edit: bool) !u64 {
+    rig.new_tasks_share = shared;
+    const task_id = try rig.create();
+    try std.testing.expectEqual(shared, rig.binding(task_id) != null);
+    for ([_][]const u8{ "Turn 01", "Turn 02", "Turn 03" }) |text| try rig.say(task_id, text);
+    const control = &rig.host.control;
+    const last = Rig.latestRun(rig.task(task_id));
+    if (failed_edit) {
+        var fault: Fault = .{ .at = .answer, .rig = rig, .task_id = task_id };
+        stuck.fault = &fault;
+        defer stuck.fault = null;
+        rig.slow = true;
+        try std.testing.expectEqual(.accepted, (try control.editTaskInput("edit-in-vain", task_id, last - 1, .{ .text = "Turn 12" })).outcome);
+        try std.testing.expect(!try rig.settled(task_id, "edit-in-vain", last));
+    } else {
+        try rig.provider.hold();
+        try std.testing.expectEqual(.accepted, (try control.sendInput("cut-short", task_id, .{ .text = "Turn 04" })).outcome);
+        for (0..3_000) |_| {
+            try rig.pass();
+            const report = try rig.provider.tell("turns");
+            defer allocator.free(report);
+            if (std.mem.indexOf(u8, report, "Turn 04") != null) break;
+        } else return error.ModelNotAsked;
+        try control.cancel(task_id, last + 1);
+        try rig.provider.release();
+        for (0..3_000) |_| {
+            try rig.pass();
+            const run = rig.runOf(task_id, last + 1);
+            if (state.productTerminalFacts(run) != null and run.event_stream_finalized and rig.task(task_id).runtime.active_operation == .none and !rig.task(task_id).runtime.worker_leases.hasLive()) break;
+        } else return error.TurnNotSettled;
+        rig.slow = true;
+        if (shared)
+            task_api.holding.requestLetGo(rig.task(task_id), .capacity, .{ .context = &rig.host.wakes, .notify_fn = f.ControlWakes.changed })
+        else
+            try std.testing.expect(try control_api.TestSupport.retryTaskSessionClose(control, task_id));
+    }
+    for (0..3_000) |_| {
+        const runtime = &rig.task(task_id).runtime;
+        if (runtime.hasClosingSession() and runtime.close_thread != null and !runtime.close_requested) return task_id;
+        try rig.pass();
+    }
+    rig.tellWhere(task_id, "closing");
+    return error.NotClosing;
+}
+
+fn messageOf(rig: *Rig, task_id: u64, operation_id: []const u8) !*@typeInfo(@FieldType(state.Task, "input_submissions").Slice).pointer.child {
+    for (rig.task(task_id).input_submissions.items) |*record| if (std.mem.eql(u8, record.submission.operationId(), operation_id)) return record;
+    return error.MessageGone;
+}
+
+/// What the user does while the Session is still being closed waits for that,
+/// and then takes place.
+fn whileClosing(shared: bool) !void {
+    var failed: ?anyerror = null;
+    for (std.enums.values(Meanwhile)) |what| oneWhileClosing(shared, what) catch |err| {
+        failed = err;
+    };
+    if (failed) |err| return err;
+}
+
+const Meanwhile = enum { send, edit, resend, go_on };
+
+fn ask(control: *control_api.Runtime, task_id: u64, what: Meanwhile, last: u64, given_back: []const u8, operation_id: []const u8) !void {
+    const result = switch (what) {
+        .send => try control.sendInput(operation_id, task_id, .{ .text = "Turn 09" }),
+        .edit => try control.editTaskInput(operation_id, task_id, last - 2, .{ .text = "Turn 09" }),
+        .resend => try control.retryTaskInput(task_id, given_back, operation_id),
+        .go_on => try control.recoverTaskRun(task_id, last, operation_id, .{ .@"continue" = "Turn 09" }),
+    };
+    if (result.outcome != .accepted) std.debug.print("refused: {?t}\n", .{result.reason});
+    try std.testing.expectEqual(.accepted, result.outcome);
+}
+
+fn oneWhileClosing(shared: bool, what: Meanwhile) !void {
+    errdefer |err| std.debug.print("while closing, {s}, {t}: {t}\n", .{ if (shared) "shared" else "alone", what, err });
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try closing(&rig, shared, what != .go_on);
+    const control = &rig.host.control;
+    const before = Rig.latestRun(rig.task(task_id));
+    try ask(control, task_id, what, before, "edit-in-vain", "meanwhile");
+    for (0..30) |_| {
+        try rig.pass();
+        const record = try messageOf(&rig, task_id, "meanwhile");
+        if (record.state != .waiting) std.debug.print("given back: {?t}\n", .{record.reason});
+        try std.testing.expectEqual(.waiting, record.state);
+    }
+    try std.testing.expect(rig.task(task_id).runtime.hasClosingSession());
+    rig.slow = false;
+    rig.close_goes.set(io);
+    // The failed edit left the shared conversation other than the user saw it:
+    // what was written then comes back, and is asked for again.
+    const unseen = shared and what != .go_on;
+    try std.testing.expectEqual(!unseen, try rig.settled(task_id, "meanwhile", before));
+    if (unseen) {
+        try std.testing.expect(!rig.task(task_id).runtime.hasClosingSession());
+        try std.testing.expectEqual(.conversation_moved_on, (try messageOf(&rig, task_id, "meanwhile")).reason.?);
+        // The message opened the conversation, and it stays open here.
+        _ = try rig.watch(task_id, struct {
+            fn known(shown: *const Shown) bool {
+                return shown.controls.send;
+            }
+        }.known);
+        try ask(control, task_id, what, before, "meanwhile", "again");
+        try std.testing.expect(try rig.settled(task_id, "again", before));
+    }
+    switch (what) {
+        .send => try rig.provider.expectTurns(if (shared) "Turn 01,Turn 09" else "Turn 01,Turn 02,Turn 03,Turn 09"),
+        .edit => try rig.provider.expectTurns("Turn 09"),
+        .resend => try rig.provider.expectTurns(if (shared) "Turn 01,Turn 12" else "Turn 01,Turn 02,Turn 03,Turn 12"),
+        .go_on => {
+            const report = try rig.provider.tell("turns");
+            defer allocator.free(report);
+            errdefer std.debug.print("the model got {s}\n", .{report});
+            for ([_][]const u8{ "Turn 01,Turn 02,Turn 03", "Turn 09" }) |text| try std.testing.expect(std.mem.indexOf(u8, report, text) != null);
+        },
+    }
+    std.debug.print("while closing, {s}, {t}: passed\n", .{ if (shared) "shared" else "alone", what });
+}
+
+test "what is asked for while the Session is still being closed takes place after that, in a shared conversation" {
+    try whileClosing(true);
+}
+
+test "what is asked for while the Session is still being closed takes place after that, in MetaWork alone" {
+    try whileClosing(false);
+}
+
+/// A Session whose closing does not end keeps a message for half a minute, and
+/// not for ever.
+fn neverClosed(shared: bool) !void {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.close();
+    rig.close_goes = .unset;
+    rig.ahead_ms = 0;
+    try rig.open();
+    const task_id = try closing(&rig, shared, true);
+    const control = &rig.host.control;
+    const before = Rig.latestRun(rig.task(task_id));
+    try std.testing.expectEqual(.accepted, (try control.sendInput("meanwhile", task_id, .{ .text = "Turn 09" })).outcome);
+    for (0..10) |_| try rig.pass();
+    try std.testing.expectEqual(.waiting, (try messageOf(&rig, task_id, "meanwhile")).state);
+    // Nothing else may wake the app then.
+    const left = (rig.wake_at orelse return error.NobodyWakesIt) -| Rig.nowUnixMs(&rig).?;
+    try std.testing.expect(left > 0 and left <= 30_000);
+    rig.ahead_ms = left + 1;
+    // It rings once.
+    rig.wake_at = null;
+    control.onUnattendedWaitTimer();
+    const back = try messageOf(&rig, task_id, "meanwhile");
+    try std.testing.expectEqual(.failed, back.state);
+    try std.testing.expectEqual(.session_releasing, back.reason.?);
+    try std.testing.expectEqual(before, Rig.latestRun(rig.task(task_id)));
+    // It is kept, and goes once the Session is closed after all.
+    const refused = try control.retryTaskInput(task_id, "meanwhile", "again");
+    try std.testing.expectEqual(.rejected, refused.outcome);
+    try std.testing.expectEqual(.session_releasing, refused.reason.?);
+    rig.slow = false;
+    rig.close_goes.set(io);
+    for (0..3_000) |_| {
+        try rig.pass();
+        if (!rig.task(task_id).runtime.hasClosingSession()) break;
+    } else return error.NotClosed;
+    try std.testing.expectEqual(null, rig.wake_at);
+    if (shared) _ = try rig.watch(task_id, Rig.canSend);
+    try std.testing.expectEqual(.accepted, (try control.retryTaskInput(task_id, "meanwhile", "again")).outcome);
+    try std.testing.expect(try rig.settled(task_id, "again", before));
+    try rig.provider.expectTurns(if (shared) "Turn 01,Turn 09" else "Turn 01,Turn 02,Turn 03,Turn 09");
+}
+
+test "a message is given back when the Session is not closed in time, in a shared conversation" {
+    try neverClosed(true);
+}
+
+test "a message is given back when the Session is not closed in time, in MetaWork alone" {
+    try neverClosed(false);
+}
+
+test "a message is given back also when its time runs out in the middle of a pass" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.close();
+    rig.close_goes = .unset;
+    rig.ahead_ms = std.time.ms_per_hour;
+    try rig.open();
+    const task_id = try closing(&rig, false, true);
+    const control = &rig.host.control;
+    var later: u32 = 0;
+    // The time runs out at each look a pass takes at it, one after the other.
+    for (0..32) |looks| {
+        errdefer std.debug.print("after {d} looks at the time\n", .{looks});
+        // Set back, the time a close may take begins anew.
+        rig.ahead_ms = std.time.ms_per_hour - (looks + 1) * std.time.ms_per_min;
+        for (0..10) |_| try rig.pass();
+        var name: [32]u8 = undefined;
+        const operation_id = try std.fmt.bufPrint(&name, "meanwhile-{d}", .{looks});
+        try std.testing.expectEqual(.accepted, (try control.sendInput(operation_id, task_id, .{ .text = "Turn 09" })).outcome);
+        for (0..10) |_| try rig.pass();
+        try std.testing.expectEqual(.waiting, (try messageOf(&rig, task_id, operation_id)).state);
+        const wakes = rig.host.wakes.count.load(.seq_cst);
+        rig.leap = .{ .looks = @intCast(looks), .ms = 30_000 };
+        control.syncLifecycle();
+        if (rig.leap != null) {
+            // The pass was over before.
+            rig.leap = null;
+            break;
+        }
+        if ((try messageOf(&rig, task_id, operation_id)).state == .waiting) {
+            later += 1;
+            // Somebody has to have another pass made.
+            if (rig.host.wakes.count.load(.seq_cst) == wakes and rig.wake_at == null) return error.NobodyWakesIt;
+            control.syncLifecycle();
+        }
+        const back = try messageOf(&rig, task_id, operation_id);
+        try std.testing.expectEqual(.failed, back.state);
+        try std.testing.expectEqual(.session_releasing, back.reason.?);
+    } else return error.PassWithoutEnd;
+    try std.testing.expect(later != 0);
 }
 
 test "an edit cut short takes what it was to replace out of the conversation, and says so" {

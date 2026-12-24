@@ -1496,7 +1496,8 @@ pub const SystemTimeZone = struct {
 
 /// A one-shot wall-clock timer for unattended approval waits, armed at a
 /// unix time in milliseconds. Not the schedule's timer: a wait still ends
-/// after its plan is paused or deleted.
+/// after its plan is paused or deleted. A message that waits for its Session's
+/// close is timed by it too.
 pub const UnattendedWaitTimer = struct {
     context: ?*anyopaque = null,
     enabled: bool = false,
@@ -6087,9 +6088,13 @@ pub const Runtime = struct {
     }
 
     pub fn rearmUnattendedWaitTimerNoFail(self: *Runtime) void {
+        const closes = self.task_runtime.timeCloses(self.run_clock.nowUnixMs());
+        // A pass that found out after its messages went on has no timer left.
+        if (closes.ran_out and !self.shutting_down) _ = self.change_notifier.notify();
         const timer = self.unattended_wait_timer;
         if (!timer.enabled) return;
-        const due = if (self.shutting_down) null else self.task_runtime.earliestUnattendedExpiry();
+        const wait_due = self.task_runtime.earliestUnattendedExpiry();
+        const due = if (self.shutting_down) null else if (wait_due) |at| @min(at, closes.due_unix_ms orelse at) else closes.due_unix_ms;
         if (due == self.unattended_wait_armed_at) return;
         if (due) |at| {
             // A timer the platform refused is tried again on every pass: the
