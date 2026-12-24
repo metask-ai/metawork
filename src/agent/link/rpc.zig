@@ -39,10 +39,12 @@ const error_code = @import("error_code.zig");
 
 const port = contract.port;
 const surface = contract.surface;
+const shared_access = contract.shared_access;
 const control = contract.control;
 const mcp_catalog = contract.mcp.catalog;
 const mcp_runtime = contract.mcp.runtime;
 const mcp_connector = contract.mcp.connector;
+const saved_change = contract.saved_change;
 
 pub const Method = enum(u16) {
     create_session = 1,
@@ -104,6 +106,25 @@ pub const Method = enum(u16) {
     /// The Host's result for a Run's ManageMemory call, which waits in the
     /// execution half until it comes. Since revision 21.
     answer_memory = 49,
+    /// Opens a saved Session for changes once what is on disk was shown.
+    confirm_synced = 85,
+    /// Where the turns of a saved Session's Conversation begin.
+    saved_turns = 86,
+    /// Changes to a saved Session, which name it by where it is saved: it
+    /// need not be open here.
+    shared_rename = 110,
+    shared_set_archived = 111,
+    shared_delete = 112,
+    /// Whether somebody waits for each of these idle shared Sessions.
+    shared_poll_handoff = 95,
+    /// Declines a request for a shared Session, prepares to let go of it, or
+    /// takes that back.
+    shared_answer_handoff = 96,
+    /// Who has saved Sessions this process may not hold, what one of them
+    /// says, and asking its holder to let go. The Runtime's.
+    shared_occupancy = 100,
+    shared_read_messages = 101,
+    shared_request_handoff = 102,
 
     /// Whether the call names a Session. The rest are the Runtime's.
     pub fn namesSession(self: Method) bool {
@@ -112,12 +133,19 @@ pub const Method = enum(u16) {
             .restore_session,
             .request_run_termination,
             .restore_admission,
+            .shared_poll_handoff,
             .activate_mcp,
             .create_mcp_admission_selection,
             .apply_mcp_configuration,
             .probe_mcp,
             .query_skill_catalog,
             .release_skill_catalog,
+            .shared_rename,
+            .shared_set_archived,
+            .shared_delete,
+            .shared_occupancy,
+            .shared_read_messages,
+            .shared_request_handoff,
             => false,
             else => true,
         };
@@ -376,6 +404,21 @@ pub const Control = union(enum) {
     /// allocating, and lost if it does not leave before the process ends.
     /// Since revision 22.
     resource_failure: ResourceFailure,
+    /// Execution half to UI half, as the last frame it sends: it will not run
+    /// as it was started, and the next one started the same way would not
+    /// either. Since revision 24.
+    start_refused: StartRefusal,
+};
+
+/// Why an execution process will not run as it was started.
+pub const StartRefusal = enum(u8) {
+    /// The arguments for the shared sessions do not belong together.
+    shared_sessions_arguments,
+    /// The shared sessions directory no longer leads where the window saw it
+    /// lead, so what closes it to the model would close another place.
+    shared_sessions_moved,
+    /// AgentCore would not get every rule that closes the directory.
+    shared_sessions_unprotected,
 };
 
 /// The machine's commit headroom when the execution half failed, in bytes;
@@ -396,6 +439,8 @@ pub const SessionRestoreRoute = struct {
     report: checkpoint_restore.Report,
 };
 
+const Expected = @FieldType(surface.SessionRestoreOptions, "expectation");
+
 pub const RestoreExpectation = struct {
     revoke_session_grants: bool = false,
     logical_session_id: []const u8,
@@ -403,6 +448,21 @@ pub const RestoreExpectation = struct {
     last_run_id: u64,
     last_compact_id: u64,
     model: []const u8,
+    told: ?checkpoint.OperationIds,
+    message_count: ?u64,
+
+    /// Every field, named by nobody: one more is one the compiler asks for.
+    pub fn from(value: Expected) RestoreExpectation {
+        var wire: RestoreExpectation = undefined;
+        inline for (@typeInfo(Expected).@"struct".fields) |field| @field(wire, field.name) = @field(value, field.name);
+        return wire;
+    }
+
+    pub fn into(self: RestoreExpectation) Expected {
+        var value: Expected = undefined;
+        inline for (@typeInfo(RestoreExpectation).@"struct".fields) |field| @field(value, field.name) = @field(self, field.name);
+        return value;
+    }
 };
 
 /// What a restore reads from, carried whole.
@@ -544,11 +604,15 @@ fn MethodRequest(comptime method: Method) type {
         => Empty,
         .request_run_termination => struct { session_id: u64, run_id: u64, signal: control.TerminationSignal },
         .restore_admission => struct { releasing_route_id: ?u64 },
+        .shared_poll_handoff => struct { route_ids: []const u64 },
+        .shared_answer_handoff => struct { answer: contract.handoff.Answer },
         .close => struct { interruption: control.ExternalInterruption },
         .set_model => struct { model: []const u8 },
         .set_reasoning_effort => struct { effort: ?surface.ReasoningEffort },
         .update_permission_mode => struct { expected: control.PermissionMode, target: control.PermissionMode },
         .rewind_to_user_message => struct { position: u64 },
+        .confirm_synced => struct { content_id: []const u8 },
+        .saved_turns => struct { session_id: []const u8, from: u64 },
         .set_instructions => surface.Instructions,
         .update_credential => struct { credential: []const u8 },
         .request_termination => struct { run_id: u64, signal: control.TerminationSignal },
@@ -584,8 +648,14 @@ fn MethodRequest(comptime method: Method) type {
         .apply_mcp_configuration, .probe_mcp => McpMembership,
         .query_skill_catalog => SkillQuery,
         .release_skill_catalog => Empty,
+        .shared_occupancy => shared_access.LookRequest,
+        .shared_read_messages => shared_access.ReadRequest,
+        .shared_request_handoff => shared_access.HandoffRequest,
         .refresh_skill_catalog, .skill_policy_matches => struct { lease: u64, policy: surface.SkillPolicyInput },
         .update_mcp_selection => struct { selection: ?mcp_catalog.SelectionWire },
+        .shared_rename => struct { target: saved_change.Target, title: []const u8 },
+        .shared_set_archived => struct { target: saved_change.Target, archived: bool },
+        .shared_delete => struct { target: saved_change.Target, expected: saved_change.Version },
     };
 }
 
@@ -611,11 +681,15 @@ fn MethodResponse(comptime method: Method) type {
         .fail_ui_request_identity_contract,
         => void,
         .restore_admission => port.RuntimePort.RestoreAdmission,
+        .shared_poll_handoff => []const contract.handoff.Polled,
+        .shared_answer_handoff => contract.handoff.Result,
         .close => shapes.CloseOutcome,
         .snapshot => surface.SessionSnapshot,
         .update_permission_mode => surface.PermissionModeUpdate,
         .conversation_bounds => surface.ConversationBounds,
         .rewind_to_user_message => surface.RewindOutcome,
+        .confirm_synced => surface.SyncConfirmation,
+        .saved_turns => ?surface.SavedTurns,
         .set_instructions => surface.InstructionsApplied,
         .prepare_run, .prepare_compact => u64,
         .begin_run => BeginRun,
@@ -635,6 +709,10 @@ fn MethodResponse(comptime method: Method) type {
         .query_skill_catalog => SkillAcquisition,
         .release_skill_catalog, .refresh_skill_catalog, .update_mcp_selection => void,
         .skill_policy_matches => bool,
+        .shared_rename, .shared_set_archived, .shared_delete => saved_change.Outcome,
+        .shared_occupancy => shared_access.LookAnswer,
+        .shared_read_messages => shared_access.ReadAnswer,
+        .shared_request_handoff => shared_access.HandoffAnswer,
     };
 }
 
@@ -799,6 +877,9 @@ pub fn openOptionsToWire(
             null,
         .durable_budget = value.durable_budget,
         .operation_id_floor = value.operation_id_floor,
+        .saved_session = value.saved_session,
+        .sync_gate = value.sync_gate,
+        .shared_directory_used = value.shared_directory_used,
     };
 }
 
@@ -840,6 +921,9 @@ pub fn openOptionsFromWire(
             .mcp_selection = selection,
             .durable_budget = value.durable_budget,
             .operation_id_floor = value.operation_id_floor,
+            .saved_session = value.saved_session,
+            .sync_gate = value.sync_gate,
+            .shared_directory_used = value.shared_directory_used,
         },
         .selection = selection,
     };
@@ -925,6 +1009,38 @@ test "a reasoning effort crosses to the execution half, and so does asking for t
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     _ = (try decodeResponse(.set_reasoning_effort, arena.allocator(), accepted)).ok;
+}
+
+test "looking at a shared Session crosses both ways" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const id = "0123456789abcdef01234567";
+    const asked = try encodeRequest(.shared_occupancy, arena.allocator(), 0, .{ .workspace = "/work", .session_ids = &.{ id, id } });
+    const received = try decodeRequestHeader(asked);
+    try testing.expect(!received.method.namesSession());
+    try testing.expectEqual(2, (try decodeRequest(.shared_occupancy, arena.allocator(), received.body)).session_ids.len);
+    const looked: shared_access.LookAnswer = &.{ .{ .absent = .{ .deleted = true } }, .{ .present = .{
+        .holder = .{ .self = false, .product = .metacodes, .pid = 7, .phase = .idle, .phase_since_ms = null, .wakeups = 0, .can_hand_over = true },
+        .request = .{ .id = "0123456789abcdef".*, .product = .metawork, .mine = true },
+        .reply = null,
+        .messages = 4,
+        .modified_ns = 9,
+        .bytes = 400,
+        .compact_boundary = 0,
+        .format_supported = true,
+        .archived = false,
+        .title = "t",
+        .writer = null,
+    } } };
+    const told = try encodeOk(.shared_occupancy, arena.allocator(), looked);
+    try testing.expectEqualDeep(looked, (try decodeResponse(.shared_occupancy, arena.allocator(), told)).ok);
+    const page: shared_access.ReadAnswer = .{ .page = .{ .content_id = "9:a:b", .total = 1, .next_offset = null, .compact_boundary = 0, .messages = &.{
+        .{ .index = 0, .role = .user, .digest = @splat(7), .starts_turn = true, .parts = &.{ .{ .text = "hi" }, .image }, .truncated = false },
+    } } };
+    const read = try encodeOk(.shared_read_messages, arena.allocator(), page);
+    try testing.expectEqualDeep(page, (try decodeResponse(.shared_read_messages, arena.allocator(), read)).ok);
+    const handoff = try encodeOk(.shared_request_handoff, arena.allocator(), .{ .refused = .awaiting_user });
+    try testing.expectEqualDeep(shared_access.HandoffAnswer{ .refused = .awaiting_user }, (try decodeResponse(.shared_request_handoff, arena.allocator(), handoff)).ok);
 }
 
 test "a Run's selected Skill crosses with its parts" {
@@ -1209,6 +1325,39 @@ test "events and credit round-trip" {
     try testing.expectEqual(credit, try payload.decodeExact(Credit, arena.allocator(), credit_bytes));
 }
 
+test "handing over crosses the link with its request, its version and its reasons" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const id = "0123456789abcdef".*;
+
+    const ask = try encodeRequest(.shared_poll_handoff, testing.allocator, 0, .{ .route_ids = &.{ 7, 9, 11 } });
+    defer testing.allocator.free(ask);
+    const asked = try decodeHeader(Method, ask);
+    try testing.expect(!asked.method.namesSession());
+    try testing.expectEqualSlices(u64, &.{ 7, 9, 11 }, (try decodeRequest(.shared_poll_handoff, arena.allocator(), asked.body)).route_ids);
+    const polled = [_]contract.handoff.Polled{
+        .{ .route_id = 7, .poll = .none },
+        .{ .route_id = 9, .poll = .{ .request = .{ .id = id, .product = .metacodes } } },
+        .{ .route_id = 11, .poll = .{ .failed = .in_use } },
+    };
+    const told = try encodeOk(.shared_poll_handoff, testing.allocator, &polled);
+    defer testing.allocator.free(told);
+    try testing.expectEqualDeep(@as([]const contract.handoff.Polled, &polled), (try decodeResponse(.shared_poll_handoff, arena.allocator(), told)).ok);
+
+    for ([_]contract.handoff.Answer{ .{ .decline = .{ .id = id, .reason = .host_busy } }, .{ .prepare_yield = id }, .{ .prepare_yield = null }, .abort_yield }) |answer| {
+        const bytes = try encodeRequest(.shared_answer_handoff, testing.allocator, 5, .{ .answer = answer });
+        defer testing.allocator.free(bytes);
+        const received = try decodeHeader(Method, bytes);
+        try testing.expect(received.method.namesSession());
+        try testing.expectEqualDeep(answer, (try decodeRequest(.shared_answer_handoff, arena.allocator(), received.body)).answer);
+    }
+    for ([_]contract.handoff.Result{ .done, .{ .ready = .{ .content_id = contract.handoff.ContentId.of("12:ab:cd").?, .wakeups = 1 } }, .{ .not_ready = .share_copy_unsaved }, .{ .failed = .handing_over } }) |result| {
+        const bytes = try encodeOk(.shared_answer_handoff, testing.allocator, result);
+        defer testing.allocator.free(bytes);
+        try testing.expectEqualDeep(result, (try decodeResponse(.shared_answer_handoff, arena.allocator(), bytes)).ok);
+    }
+}
+
 test "a callback is read with the callback set, and a control frame says which it is" {
     const bytes = try encodeRequest(Callback.mcp_request, testing.allocator, 9, .{ .bytes = "{}", .timeout_ms = 5, .tool = true });
     defer testing.allocator.free(bytes);
@@ -1261,9 +1410,55 @@ test "a callback is read with the callback set, and a control frame says which i
         .{ .credit = .{ .count = 1, .bytes = 2 } },
         .{ .resource_failure = .{ .available_bytes = 110 << 20, .limit_bytes = 74 << 30 } },
         .{ .resource_failure = .{ .available_bytes = null, .limit_bytes = null } },
+        .{ .start_refused = .shared_sessions_arguments },
+        .{ .start_refused = .shared_sessions_unprotected },
     }) |sent| {
         const encoded = try payload.encodeAlloc(Control, testing.allocator, sent);
         defer testing.allocator.free(encoded);
         try testing.expectEqualDeep(sent, try payload.decodeExact(Control, arena.allocator(), encoded));
     }
+}
+
+test "a change to a saved Session names it by its place, and its answer comes back whole" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const target: saved_change.Target = .{
+        .place = .{ .cwd = "/work", .id = "0123456789abcdef01234567".* },
+        .root = "/shared",
+    };
+    const bytes = try encodeRequest(.shared_delete, testing.allocator, 0, .{ .target = target, .expected = saved_change.Version.of("9:a:b").? });
+    defer testing.allocator.free(bytes);
+    const received = try decodeRequestHeader(bytes);
+    try testing.expectEqual(Method.shared_delete, received.method);
+    try testing.expect(!received.method.namesSession());
+    const request = try decodeRequest(.shared_delete, arena.allocator(), received.body);
+    try testing.expectEqualDeep(target, request.target);
+    try testing.expectEqualStrings("9:a:b", request.expected.slice());
+    for ([_]saved_change.Outcome{
+        .done,
+        .{ .missing = .{ .deleted = true } },
+        .{ .missing = .{ .deleted = false } },
+        .{ .content_changed = saved_change.Version.of("9:c:d").? },
+        .{ .content_changed = null },
+        .workspace_missing,
+        .unknown,
+    }) |outcome| {
+        const answer = try encodeOk(.shared_delete, testing.allocator, outcome);
+        defer testing.allocator.free(answer);
+        try testing.expectEqualDeep(outcome, (try decodeResponse(.shared_delete, arena.allocator(), answer)).ok);
+    }
+}
+
+test "what a restore expects crosses the link whole" {
+    const expected: Expected = .{
+        .revoke_session_grants = true,
+        .logical_session_id = "0123456789abcdef01234567",
+        .checkpoint_generation = 7,
+        .last_run_id = 5,
+        .last_compact_id = 2,
+        .model = "fixture-model",
+        .told = .{ .last_run_id = 5, .last_compact_id = 0 },
+        .message_count = 12,
+    };
+    try std.testing.expectEqualDeep(expected, RestoreExpectation.from(expected).into());
 }

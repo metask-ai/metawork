@@ -1565,6 +1565,11 @@ pub const EditUnavailable = enum {
     superseded,
     /// A retry: there is no message of its own to edit.
     no_message,
+    /// Another product continued the shared conversation after this turn. A
+    /// rewind would take what it wrote out as well.
+    continued_elsewhere,
+    /// The turn is not in the shared conversation.
+    not_in_conversation,
 };
 
 pub const EditablePosition = union(enum) {
@@ -1583,6 +1588,10 @@ pub fn editablePosition(
 ) EditablePosition {
     if (runSuperseded(task, run)) return .{ .unavailable = .superseded };
     if (run.input == .retry) return .{ .unavailable = .no_message };
+    if (task_state.sharing.adoption.editBlock(run.id, run.shared_copy, task.durable.foreign_segments.items)) |block| return .{ .unavailable = switch (block) {
+        .continued_elsewhere => .continued_elsewhere,
+        .not_in_conversation => .not_in_conversation,
+    } };
     const position = run.conversation_position orelse return .{ .unavailable = .no_position };
     if (position <= task.durable.compact_boundary) return .{ .unavailable = .compacted };
     return .{ .position = position };
@@ -1681,6 +1690,10 @@ pub fn recoveryTarget(task: *const task_state.Task, run: *const task_state.RunRe
 /// an edit replaced took the turn out of the Conversation with it.
 pub fn turnForgotten(task: *const task_state.Task, run: *const task_state.RunRecord) bool {
     if (run.coverage != .excluded) return false;
+    // No checkpoint had it, and the shared conversation does.
+    if (run.shared_copy == .saved) return false;
+    // It was interrupted, and what it had saved by then is shown under it.
+    for (task.durable.foreign_segments.items) |segment| if (segment.kind == .interrupted_run and segment.after_run_id == run.id) return false;
     const turn = recoveryTarget(task, run) orelse return true;
     for (task.input_submissions.items) |record| if (record.recovery) |recovery| {
         if (record.state == .waiting and recovery.source_run_id == turn.id) return false;
@@ -1692,6 +1705,34 @@ pub fn turnForgotten(task: *const task_state.Task, run: *const task_state.RunRec
         if (task_state.terminalPayload(other) == null or turnTakenIn(other)) return false;
     };
     return recoveryTarget(task, latest) != turn or turnRecovery(task, turn) == .none;
+}
+
+/// Why a turn that ended is not in the shared conversation, and so the model
+/// does not know it.
+pub const OutsideShared = enum {
+    /// It was there until another product rewound the conversation past it.
+    rewound,
+    /// It was never saved there, and another product went on without it.
+    not_saved,
+};
+
+/// Null for a turn that is there or may still get there, and for one the
+/// Conversation left out that a later turn took up, or still can.
+pub fn turnOutsideShared(task: *const task_state.Task, run: *const task_state.RunRecord) ?OutsideShared {
+    const why: OutsideShared = switch (run.shared_copy) {
+        .unknown, .saved, .unsaved => return null,
+        .rewound => .rewound,
+        .left_out => .not_saved,
+    };
+    if (run.coverage == .excluded and !turnForgotten(task, run)) return null;
+    if (task.durable.shared.bindingConst() != null) return why;
+    // Kept in MetaWork alone, the Task goes on from its checkpoint. That is
+    // without the turn only when it was made after the shared copy was taken
+    // over: by a later turn that was saved there.
+    for (task.durable.runs) |*entry| if (entry.*) |*other| {
+        if (other.id > run.id and other.shared_copy == .saved) return why;
+    };
+    return null;
 }
 
 /// Whether Core took this ended turn's input in: it was handed the input
@@ -3318,6 +3359,12 @@ test "a lost turn is forgotten only once nothing took it up and the latest turn 
     task.durable.runs = &edited;
     try std.testing.expect(turnForgotten(&task, &edited[0].?));
     try std.testing.expect(turnForgotten(&task, &edited[1].?));
+    // The shared conversation has what it saved before it was interrupted.
+    defer task.durable.foreign_segments.deinit(std.testing.allocator);
+    try task.durable.foreign_segments.append(std.testing.allocator, .{ .after_run_id = edited[0].?.id, .first_message = 2, .last_message = 3, .kind = .interrupted_run });
+    try std.testing.expect(!turnForgotten(&task, &edited[0].?));
+    try std.testing.expect(turnForgotten(&task, &edited[1].?));
+    task.durable.foreign_segments.clearRetainingCapacity();
     // The edit was lost itself, so that message is back.
     edited[3].?.coverage = .excluded;
     try std.testing.expect(!turnForgotten(&task, &edited[0].?));
@@ -3328,6 +3375,51 @@ test "a lost turn is forgotten only once nothing took it up and the latest turn 
     try std.testing.expect(turnForgotten(&task, &second.*.?));
     second.* = null;
     try std.testing.expect(turnForgotten(&task, lost));
+}
+
+test "a turn the shared copy does not have says why, unless a later turn took it up or can" {
+    const Copy = task_state.shared_session.RunCopy;
+    var runs = [_]?task_state.RunRecord{
+        endedRun(4, .covered, .completed, null, "release version 2"),
+        endedRun(5, .covered, .completed, null, "something else"),
+    };
+    var task = recoveryTask(&runs);
+    var binding = try task_state.shared_session.Binding.init(std.testing.allocator, "0123456789abcdef01234501".*, .metawork, "/shared/sessions");
+    defer binding.deinit(std.testing.allocator);
+    task.durable.shared = .{ .shared = binding };
+    const turn = &task.durable.runs[0].?;
+    const later = &task.durable.runs[1].?;
+    const Case = struct { Copy, ?OutsideShared };
+    const cases = [_]Case{
+        // Nothing to tell of these: it is there, or may still get there, or
+        // nothing says so.
+        .{ .unknown, null },
+        .{ .saved, null },
+        .{ .unsaved, null },
+        .{ .rewound, .rewound },
+        .{ .left_out, .not_saved },
+    };
+    for (cases) |case| {
+        turn.shared_copy = case[0];
+        try std.testing.expectEqual(case[1], turnOutsideShared(&task, turn));
+        try std.testing.expectEqual(null, turnOutsideShared(&task, later));
+    }
+    // Interrupted, and a later turn took it up: the model was told of it.
+    turn.* = endedRun(4, .excluded, .interrupted, .session_close, "release version 2");
+    turn.shared_copy = .left_out;
+    try std.testing.expectEqual(OutsideShared.not_saved, turnOutsideShared(&task, turn).?);
+    later.recovery_source_run_id = 4;
+    try std.testing.expectEqual(null, turnOutsideShared(&task, turn));
+    later.recovery_source_run_id = null;
+
+    // Kept in MetaWork alone, it goes on from its checkpoint: that has the
+    // turn, unless a later one was saved without it.
+    turn.* = endedRun(4, .covered, .completed, null, "release version 2");
+    turn.shared_copy = .rewound;
+    task.durable.shared = .detached_copy;
+    try std.testing.expectEqual(null, turnOutsideShared(&task, turn));
+    later.shared_copy = .saved;
+    try std.testing.expectEqual(OutsideShared.rewound, turnOutsideShared(&task, turn).?);
 }
 
 test "a lost turn that no continue is ever offered for is forgotten at once" {
@@ -3647,6 +3739,23 @@ test "a rewind leaves its turns in history and out of the Conversation" {
         editablePosition(&task, &task.durable.runs[0].?).unavailable,
     );
     task.durable.compact_boundary = 0;
+    // What another product wrote after a turn would go with it, and a turn
+    // that is not in the shared conversation has no place in it.
+    var segments = [_]task_state.shared_session.Segment{.{ .after_run_id = task.durable.runs[0].?.id, .first_message = 2, .last_message = 3, .kind = .metacodes }};
+    task.durable.foreign_segments = .fromOwnedSlice(&segments);
+    try std.testing.expectEqual(
+        EditUnavailable.continued_elsewhere,
+        editablePosition(&task, &task.durable.runs[0].?).unavailable,
+    );
+    task.durable.foreign_segments = .empty;
+    for ([_]task_state.shared_session.RunCopy{ .left_out, .rewound }) |copy| {
+        task.durable.runs[0].?.shared_copy = copy;
+        try std.testing.expectEqual(
+            EditUnavailable.not_in_conversation,
+            editablePosition(&task, &task.durable.runs[0].?).unavailable,
+        );
+    }
+    task.durable.runs[0].?.shared_copy = .unknown;
     // History written before positions were recorded. Product will not derive
     // one from its own Run list, because ABI numbering counts replies, tool
     // results and runtime text that have no records here.
@@ -3827,4 +3936,76 @@ test "UI request history high-water follows the bounded ring contents" {
     };
 
     try std.testing.expectEqual(@as(u64, 11), uiRequestHistoryHighWater(&task));
+}
+
+/// The way `sharing` opens the Task's shared conversation now. Null when it
+/// is not opening one: then no restore may start either.
+pub fn sharedWay(task: *const task_state.Task) ?task_state.sharing.opening.Way {
+    if (task.sharing != .viewer) return null;
+    const current = task.sharing.viewer.opening orelse return null;
+    return (current.attempt orelse return null).way;
+}
+
+/// What a restore opens for this Task, `none` for one that shares nothing.
+/// Null while the shared conversation is not to be opened.
+pub fn savedSessionToOpen(task: *const task_state.Task) ?agent.SavedSession {
+    const binding = task.durable.shared.bindingConst() orelse return .none;
+    return switch (sharedWay(task) orelse return null) {
+        .fresh => .{ .create = binding.session_id },
+        .transcript => .{ .open = binding.session_id },
+        .checkpoint => .{ .resume_checkpoint = if (binding.published) .saved_before else .never_saved },
+    };
+}
+
+/// The restore starts from what is saved, not from the Task's checkpoint.
+pub fn opensWithoutCheckpoint(task: *const task_state.Task) bool {
+    return if (sharedWay(task)) |way| way != .checkpoint else false;
+}
+
+/// Whether the message at the head of a shared Task's queue may go on. It
+/// waits while the conversation is looked at, opened, confirmed or let go.
+pub fn sharedInputWaits(task: *const task_state.Task) bool {
+    if (task.durable.shared.bindingConst() == null) return false;
+    return switch (task.sharing) {
+        .closed, .viewer => true,
+        .writer => |writer| switch (writer) {
+            .idle, .busy => false,
+            .syncing, .yielding => true,
+        },
+    };
+}
+
+/// Takes down what AgentCore said of the shared copy when an operation ended:
+/// `run`, or a compaction without one. Whether anything changed.
+pub fn noteSavedCopy(task: *task_state.Task, run: ?*task_state.RunRecord, saved: agent.control.SavedCopy) bool {
+    const binding = task.durable.shared.binding() orelse return false;
+    switch (saved) {
+        .none => return false,
+        // A save writes the whole Conversation, so what an earlier one missed
+        // is there now as well. What nothing says of a Run stays unsaid.
+        .written => {
+            binding.published = true;
+            for (task.durable.runs) |*entry| if (entry.*) |*other| {
+                if (other.shared_copy == .unsaved) other.shared_copy = .saved;
+            };
+            if (run) |ended| ended.shared_copy = .saved;
+            return true;
+        },
+        .failed => {
+            const ended = run orelse return false;
+            ended.shared_copy = .unsaved;
+            return true;
+        },
+    }
+}
+
+/// Takes down which version of the shared copy a checkpoint goes with. Not
+/// while a Run is missing from it: the copy is then older than the checkpoint.
+/// False, and nothing changed, then and when memory ran out.
+pub fn noteSharedCopy(allocator: std.mem.Allocator, task: *task_state.Task, reading: *const task_state.SharedCopyReading) bool {
+    const binding = task.durable.shared.binding() orelse return false;
+    if (!binding.published) return false;
+    for (task.durable.runs) |entry| if (entry) |run| if (run.shared_copy == .unsaved) return false;
+    binding.setOwn(allocator, reading.content_id, reading.count, reading.tail_digest) catch return false;
+    return true;
 }

@@ -1,0 +1,435 @@
+//! Reading what another application wrote into a shared conversation: from the
+//! last message on screen, every page of one version, and again from the start
+//! when it changes meanwhile. And reading again, by their places, the parts of
+//! it the history has taken in. Runs on the watching thread; holds no Task.
+
+const std = @import("std");
+const agent = @import("metawork_agent_contract");
+const access = agent.shared_access;
+
+const Allocator = std.mem.Allocator;
+
+/// How much of the end is read when nothing says where to begin.
+pub const tail_messages = access.max_page_messages;
+/// What one Task's messages may hold in memory. The earliest go first.
+pub const max_content_bytes = 4 * 1024 * 1024;
+/// How often a reading that finds the conversation changed starts over.
+pub const max_restarts = 3;
+
+/// A null digest was never recorded: the message is taken for the same one.
+pub const Known = struct { count: u64, tail: ?[32]u8 };
+
+pub const Plan = struct {
+    workspace: []const u8,
+    session_id: []const u8,
+    /// What is on screen of it now, from an earlier reading.
+    shown: ?Known = null,
+    /// What MetaWork confirmed last: its own Runs, up to here.
+    own: ?Known = null,
+    /// How many messages the last look saw. Only says where the end is.
+    messages: u64 = 0,
+};
+
+pub const Content = struct {
+    content_id: []const u8,
+    total: u64,
+    compact_boundary: u64,
+    /// The last message; null when there is none.
+    tail: ?[32]u8,
+    /// Follows what `Plan.shown` named. Otherwise it stands for everything
+    /// written elsewhere that was on screen before.
+    continues: bool,
+    /// What was there before is no longer: somebody went back in it.
+    rewritten: bool,
+    /// Where what was written elsewhere begins, and the first message held.
+    begins: u64,
+    first: u64,
+    messages: []const access.Message,
+};
+
+pub const Error = agent.Error || Allocator.Error || error{ SessionMissing, SessionUnreadable, KeepsChanging };
+
+/// `port` is the Agent Runtime's, or a test's. What is returned is `arena`'s.
+pub fn load(arena: Allocator, port: anytype, plan: Plan) Error!Content {
+    var known = plan.shown orelse plan.own;
+    var continues = plan.shown != null;
+    var rewritten = false;
+    var restarts: u8 = 0;
+    var total = plan.messages;
+    restart: while (true) {
+        const begins = if (rewritten) 0 else if (known) |value| (if (continues) value.count else plan.own.?.count) else 0;
+        const checked = if (known) |value| value.count > 0 else false;
+        const start = if (checked) known.?.count - 1 else if (known != null) 0 else total -| tail_messages;
+        var messages: std.ArrayList(access.Message) = .empty;
+        var dropped: usize = 0;
+        var bytes: usize = 0;
+        var offset = start;
+        var version: ?[]const u8 = null;
+        while (true) {
+            const page = switch (try port.readShared(arena, .{
+                .workspace = plan.workspace,
+                .session_id = plan.session_id,
+                .offset = offset,
+                .limit = access.max_page_messages,
+            })) {
+                .page => |page| page,
+                .missing => return error.SessionMissing,
+                .unreadable => return error.SessionUnreadable,
+            };
+            if (version) |first| {
+                if (!std.mem.eql(u8, first, page.content_id)) {
+                    // Somebody wrote between two pages: neither is to be shown.
+                    if (restarts == max_restarts) return error.KeepsChanging;
+                    restarts += 1;
+                    total = page.total;
+                    continue :restart;
+                }
+            } else {
+                version = page.content_id;
+                if (checked and (page.messages.len == 0 or !matches(page.messages[0].digest, known.?.tail))) {
+                    // The last message is another one. What was read
+                    // elsewhere is read again behind MetaWork's own, or, when
+                    // that is gone too, from the end.
+                    total = page.total;
+                    if (continues) {
+                        continues = false;
+                        known = plan.own;
+                        if (plan.own != null) continue :restart;
+                    }
+                    known = null;
+                    rewritten = true;
+                    continue :restart;
+                }
+            }
+            try messages.appendSlice(arena, page.messages);
+            for (page.messages) |message| bytes += weight(message);
+            while (bytes > max_content_bytes and messages.items.len - dropped > 1) : (dropped += 1)
+                bytes -= weight(messages.items[dropped]);
+            offset = page.next_offset orelse {
+                const all = messages.items[dropped..];
+                const tail = if (all.len > 0) all[all.len - 1].digest else null;
+                // The message that was checked is on screen already.
+                const new = if (checked and dropped == 0) all[1..] else all;
+                return .{
+                    .content_id = version.?,
+                    .total = page.total,
+                    .compact_boundary = page.compact_boundary,
+                    .tail = tail,
+                    .continues = continues,
+                    .rewritten = rewritten,
+                    .begins = begins,
+                    .first = if (new.len > 0) new[0].index else page.total,
+                    .messages = new,
+                };
+            };
+        }
+    }
+}
+
+fn matches(digest: [32]u8, recorded: ?[32]u8) bool {
+    return std.mem.eql(u8, &digest, &(recorded orelse return true));
+}
+
+/// Messages by their place, both ends included.
+pub const Range = struct { first: u64, last: u64 };
+
+pub const RangePlan = struct {
+    workspace: []const u8,
+    session_id: []const u8,
+    /// In order, none twice.
+    ranges: []const Range,
+    /// What MetaWork confirmed last. While its last message is where it was,
+    /// so is everything before it.
+    own: ?Known,
+};
+
+pub const RangeError = Error || error{
+    /// Somebody went back in the conversation: the places name other messages.
+    Rewound,
+};
+
+/// Reads the messages at places the history names, all of one version. Past
+/// `max_content_bytes` the earliest are left out. What is returned is
+/// `arena`'s; `gpa` holds what is only passed over.
+pub fn loadRanges(gpa: Allocator, arena: Allocator, port: anytype, plan: RangePlan) RangeError![]const access.Message {
+    var restarts: u8 = 0;
+    restart: while (true) {
+        var kept_memory: std.heap.ArenaAllocator = .init(gpa);
+        defer kept_memory.deinit();
+        const kept = kept_memory.allocator();
+        var messages: std.ArrayList(access.Message) = .empty;
+        var dropped: usize = 0;
+        var bytes: usize = 0;
+        var version: ?[]const u8 = null;
+        const own: ?Known = if (plan.own) |own| (if (own.count > 0 and own.tail != null) own else null) else null;
+        var own_seen = own == null;
+        var range: usize = 0;
+        var offset: u64 = 0;
+        while (true) {
+            while (range < plan.ranges.len and plan.ranges[range].last < offset) range += 1;
+            const wanted = if (range < plan.ranges.len)
+                @max(offset, plan.ranges[range].first)
+            else if (own_seen) break else own.?.count - 1;
+            var page_memory: std.heap.ArenaAllocator = .init(gpa);
+            defer page_memory.deinit();
+            const page = switch (try port.readShared(page_memory.allocator(), .{
+                .workspace = plan.workspace,
+                .session_id = plan.session_id,
+                .offset = wanted,
+                .limit = if (range < plan.ranges.len) access.max_page_messages else 1,
+            })) {
+                .page => |page| page,
+                .missing => return error.SessionMissing,
+                .unreadable => return error.SessionUnreadable,
+            };
+            if (version) |first| {
+                if (!std.mem.eql(u8, first, page.content_id)) {
+                    if (restarts == max_restarts) return error.KeepsChanging;
+                    restarts += 1;
+                    continue :restart;
+                }
+            } else version = try kept.dupe(u8, page.content_id);
+            // It is shorter than what the history knows of.
+            if (page.messages.len == 0) return error.Rewound;
+            var at = range;
+            for (page.messages) |message| {
+                if (own) |known| if (message.index == known.count - 1) {
+                    if (!matches(message.digest, known.tail)) return error.Rewound;
+                    own_seen = true;
+                };
+                while (at < plan.ranges.len and plan.ranges[at].last < message.index) at += 1;
+                if (at == plan.ranges.len or message.index < plan.ranges[at].first) continue;
+                try messages.append(kept, try copyMessage(kept, message));
+                bytes += weight(message);
+                while (bytes > max_content_bytes and messages.items.len - dropped > 1) : (dropped += 1)
+                    bytes -= weight(messages.items[dropped]);
+            }
+            const next = page.messages[page.messages.len - 1].index + 1;
+            // Every page moves on, so reading always ends.
+            if (page.messages[0].index != wanted or next <= wanted) return error.SessionUnreadable;
+            offset = next;
+        }
+        const all = messages.items[dropped..];
+        const owned = try arena.alloc(access.Message, all.len);
+        for (owned, all) |*target, message| target.* = try copyMessage(arena, message);
+        return owned;
+    }
+}
+
+fn copyMessage(arena: Allocator, message: access.Message) Allocator.Error!access.Message {
+    var copy = message;
+    const parts = try arena.alloc(access.Part, message.parts.len);
+    for (parts, message.parts) |*target, part| target.* = switch (part) {
+        .text => |text| .{ .text = try arena.dupe(u8, text) },
+        .tool_use => |use| .{ .tool_use = .{ .id = try arena.dupe(u8, use.id), .name = try arena.dupe(u8, use.name), .input = try arena.dupe(u8, use.input) } },
+        .tool_result => |result| .{ .tool_result = .{ .id = try arena.dupe(u8, result.id), .content = try arena.dupe(u8, result.content), .failed = result.failed } },
+        .image => .image,
+        .unknown => .unknown,
+    };
+    copy.parts = parts;
+    return copy;
+}
+
+pub fn weight(message: access.Message) usize {
+    var bytes: usize = @sizeOf(access.Message);
+    for (message.parts) |part| bytes += @sizeOf(access.Part) + switch (part) {
+        .text => |text| text.len,
+        .tool_use => |use| use.id.len + use.name.len + use.input.len,
+        .tool_result => |result| result.id.len + result.content.len,
+        .image, .unknown => 0,
+    };
+    return bytes;
+}
+
+const testing = std.testing;
+
+/// A conversation of numbered messages somebody else may change between calls.
+const Fake = struct {
+    messages: []const u8,
+    page: usize = access.max_page_messages,
+    calls: usize = 0,
+    /// Before this call, the conversation becomes this one.
+    change: ?struct { at: usize, to: []const u8 } = null,
+    text: []const u8 = "",
+
+    fn digest(byte: u8) [32]u8 {
+        return @splat(byte);
+    }
+
+    pub fn readShared(self: *Fake, arena: Allocator, request: access.ReadRequest) Error!access.ReadAnswer {
+        self.calls += 1;
+        if (self.change) |change| if (change.at == self.calls) {
+            self.messages = change.to;
+        };
+        const start = @min(request.offset, self.messages.len);
+        const end = @min(start + @min(request.limit, self.page), self.messages.len);
+        const messages = try arena.alloc(access.Message, end - start);
+        for (messages, self.messages[start..end], start..) |*message, byte, index| message.* = .{
+            .index = index,
+            .role = .user,
+            .digest = digest(byte),
+            .starts_turn = true,
+            .parts = if (self.text.len > 0) try arena.dupe(access.Part, &.{.{ .text = self.text }}) else &.{},
+            .truncated = false,
+        };
+        return .{ .page = .{
+            .content_id = self.messages,
+            .total = self.messages.len,
+            .next_offset = if (end < self.messages.len) end else null,
+            .compact_boundary = 0,
+            .messages = messages,
+        } };
+    }
+
+    fn known(self: *const Fake, count: u64) Known {
+        return .{ .count = count, .tail = digest(self.messages[count - 1]) };
+    }
+};
+
+fn expectRead(fake: *Fake, plan: Plan, calls: usize, expected: struct { continues: bool = false, rewritten: bool = false, begins: u64, first: u64, count: usize }) !void {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const content = try load(arena.allocator(), fake, plan);
+    try testing.expectEqual(calls, fake.calls);
+    try testing.expectEqual(expected.continues, content.continues);
+    try testing.expectEqual(expected.rewritten, content.rewritten);
+    try testing.expectEqual(expected.begins, content.begins);
+    try testing.expectEqual(expected.first, content.first);
+    try testing.expectEqual(expected.count, content.messages.len);
+    try testing.expectEqualStrings(fake.messages, content.content_id);
+    if (fake.messages.len > 0) try testing.expectEqual(Fake.digest(fake.messages[fake.messages.len - 1]), content.tail.?);
+    for (content.messages, content.first..) |message, index| try testing.expectEqual(index, message.index);
+}
+
+const plan_of: Plan = .{ .workspace = "/work", .session_id = "s" };
+
+fn planWith(shown: ?Known, own: ?Known, messages: u64) Plan {
+    var plan = plan_of;
+    plan.shown = shown;
+    plan.own = own;
+    plan.messages = messages;
+    return plan;
+}
+
+test "what is new is read behind what is there, in one call" {
+    var first: Fake = .{ .messages = "abcdef" };
+    try expectRead(&first, planWith(null, first.known(2), 6), 1, .{ .begins = 2, .first = 2, .count = 4 });
+    var more: Fake = .{ .messages = "abcdefgh" };
+    try expectRead(&more, planWith(more.known(6), more.known(2), 8), 1, .{ .continues = true, .begins = 6, .first = 6, .count = 2 });
+    // Nothing new: only the version is learned, as after a compaction.
+    var same: Fake = .{ .messages = "abcdef" };
+    try expectRead(&same, planWith(same.known(6), same.known(2), 6), 1, .{ .continues = true, .begins = 6, .first = 6, .count = 0 });
+    var unrecorded: Fake = .{ .messages = "abcdef" };
+    try expectRead(&unrecorded, planWith(null, .{ .count = 2, .tail = null }, 6), 1, .{ .begins = 2, .first = 2, .count = 4 });
+    // MetaWork confirmed it before anything was said.
+    var empty: Fake = .{ .messages = "ab" };
+    try expectRead(&empty, planWith(null, .{ .count = 0, .tail = @splat(0) }, 2), 1, .{ .begins = 0, .first = 0, .count = 2 });
+}
+
+test "a conversation nobody here knows is read from its end" {
+    var long: Fake = .{ .messages = "x" ** 5000 };
+    try expectRead(&long, planWith(null, null, 5000), 1, .{ .begins = 0, .first = 4800, .count = 200 });
+}
+
+test "pages of two versions are never put together" {
+    const longer = "abcdefghij";
+    var fake: Fake = .{ .messages = "abcdefgh", .page = 3, .change = .{ .at = 3, .to = longer } };
+    try expectRead(&fake, planWith(null, fake.known(1), 8), 7, .{ .begins = 1, .first = 1, .count = 9 });
+}
+
+test "a conversation that never stands still is given up" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const Restless = struct {
+        inner: Fake,
+        calls: usize = 0,
+        pub fn readShared(self: *@This(), allocator: Allocator, request: access.ReadRequest) Error!access.ReadAnswer {
+            self.calls += 1;
+            self.inner.messages = if (self.calls % 2 == 0) "abcdefgh" else "abcdefgi";
+            return self.inner.readShared(allocator, request);
+        }
+    };
+    var restless: Restless = .{ .inner = .{ .messages = "abcdefgh", .page = 3 } };
+    try testing.expectError(error.KeepsChanging, load(arena.allocator(), &restless, planWith(null, restless.inner.known(1), 8)));
+    try testing.expectEqual(2 * (max_restarts + 1), restless.calls);
+}
+
+test "going back in the conversation replaces what was read of it" {
+    // Behind MetaWork's own part: as long as before, and another conversation.
+    var changed: Fake = .{ .messages = "abXYZW" };
+    try expectRead(&changed, planWith(.{ .count = 6, .tail = Fake.digest('f') }, changed.known(2), 6), 2, .{ .begins = 2, .first = 2, .count = 4 });
+    // Shorter than what was on screen.
+    var shorter: Fake = .{ .messages = "abX" };
+    try expectRead(&shorter, planWith(.{ .count = 6, .tail = Fake.digest('f') }, shorter.known(2), 3), 2, .{ .begins = 2, .first = 2, .count = 1 });
+    // Into MetaWork's own part: all of it is another conversation now.
+    var gone: Fake = .{ .messages = "aX" };
+    try expectRead(&gone, planWith(.{ .count = 6, .tail = Fake.digest('f') }, .{ .count = 2, .tail = Fake.digest('b') }, 2), 3, .{ .rewritten = true, .begins = 0, .first = 0, .count = 2 });
+}
+
+test "only the end of a very long answer is held" {
+    var fake: Fake = .{ .messages = "x" ** 400, .text = "t" ** (64 * 1024) };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const content = try load(arena.allocator(), &fake, planWith(null, fake.known(1), 400));
+    try testing.expect(content.messages.len < 70 and content.messages.len > 50);
+    try testing.expectEqual(400, content.first + content.messages.len);
+    try testing.expectEqual(1, content.begins);
+}
+
+fn expectRanges(fake: anytype, ranges: []const Range, own: ?Known, calls: usize, expected: RangeError![]const u64) !void {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const found = loadRanges(testing.allocator, arena.allocator(), fake, .{ .workspace = "/work", .session_id = "s", .ranges = ranges, .own = own });
+    if (expected) |indexes| {
+        const messages = try found;
+        try testing.expectEqual(indexes.len, messages.len);
+        for (indexes, messages) |index, message| try testing.expectEqual(index, message.index);
+    } else |err| try testing.expectError(err, found);
+    try testing.expectEqual(calls, fake.calls);
+}
+
+test "what the history names is read back by its place" {
+    const ranges = [_]Range{ .{ .first = 1, .last = 2 }, .{ .first = 5, .last = 6 } };
+    // One page has all of it, and the last message MetaWork confirmed.
+    var short: Fake = .{ .messages = "abcdefgh" };
+    try expectRanges(&short, &ranges, short.known(8), 1, &.{ 1, 2, 5, 6 });
+    // Pages end anywhere; what lies between is passed over.
+    var paged: Fake = .{ .messages = "abcdefgh", .page = 2 };
+    try expectRanges(&paged, &ranges, paged.known(8), 3, &.{ 1, 2, 5, 6 });
+    var odd: Fake = .{ .messages = "abcdefgh", .page = 3 };
+    try expectRanges(&odd, &ranges, odd.known(7), 2, &.{ 1, 2, 5, 6 });
+    // A digest that was never recorded says nothing against it.
+    var unrecorded: Fake = .{ .messages = "abcdefgh", .page = 2 };
+    try expectRanges(&unrecorded, &ranges, .{ .count = 8, .tail = null }, 2, &.{ 1, 2, 5, 6 });
+    // Others may have gone on since.
+    var longer: Fake = .{ .messages = "abcdefghij" };
+    try expectRanges(&longer, &ranges, longer.known(8), 1, &.{ 1, 2, 5, 6 });
+}
+
+test "places in a conversation somebody went back in name nothing any more" {
+    const ranges = [_]Range{.{ .first = 1, .last = 2 }};
+    const own: Known = .{ .count = 6, .tail = Fake.digest('f') };
+    var replaced: Fake = .{ .messages = "abcdeX" };
+    try expectRanges(&replaced, &ranges, own, 1, error.Rewound);
+    var later: Fake = .{ .messages = "abcdeX", .page = 2 };
+    try expectRanges(&later, &ranges, own, 2, error.Rewound);
+    var shorter: Fake = .{ .messages = "abc" };
+    try expectRanges(&shorter, &ranges, own, 2, error.Rewound);
+    var gone: Fake = .{ .messages = "a" };
+    try expectRanges(&gone, &ranges, own, 1, error.Rewound);
+}
+
+test "places are read again when the conversation changes between two pages" {
+    const ranges = [_]Range{.{ .first = 0, .last = 5 }};
+    var grew: Fake = .{ .messages = "abcdef", .page = 3, .change = .{ .at = 2, .to = "abcdefgh" } };
+    try expectRanges(&grew, &ranges, grew.known(6), 4, &.{ 0, 1, 2, 3, 4, 5 });
+}
+
+test "only the latest of what the history names is held when it is very long" {
+    var fake: Fake = .{ .messages = "x" ** 400, .text = "t" ** (64 * 1024) };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const messages = try loadRanges(testing.allocator, arena.allocator(), &fake, .{ .workspace = "/work", .session_id = "s", .ranges = &.{ .{ .first = 0, .last = 9 }, .{ .first = 20, .last = 399 } }, .own = fake.known(400) });
+    try testing.expect(messages.len < 70 and messages.len > 50);
+    try testing.expectEqual(399, messages[messages.len - 1].index);
+}

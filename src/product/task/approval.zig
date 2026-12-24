@@ -484,6 +484,12 @@ pub fn advanceApprovalAttachment(self: *Runtime, task_id: u64) union(enum) { wai
         return .changed;
     }
     if (!task.runtime.hasAttachedSession()) return .detached;
+    // A shared conversation being opened or let go takes no change yet: also
+    // not between its Session being there and the conversation knowing of it.
+    if (task.durable.shared.bindingConst() != null) switch (task.sharing) {
+        .closed, .viewer => return .wait,
+        .writer => |writer| if (writer == .syncing or writer == .yielding) return .wait,
+    };
     if (change.phase == .recovering) {
         if (!approvalCoreIdle(self, task_id)) return .wait;
         if (change.recovery_attempt_id != null and task.runtime.active_operation == .none) {
@@ -581,7 +587,23 @@ pub fn detachedRecovery(self: *Runtime, task_id: u64, mcp_applying: bool) Detach
         }
     }
     change.recovery_wait = null;
-    return .start;
+    if (task.durable.shared.bindingConst() == null) return .start;
+    // A shared conversation is opened its own way, behind its gate; the change
+    // then goes on with the Session. What is only put back opens as it was
+    // before the change, whenever that is.
+    if (change.phase == .waiting) switch (task.sharing) {
+        .closed => {},
+        .viewer => |viewer| if (viewer.opening != null) return .unchanged,
+        .writer => return .unchanged,
+    };
+    if (change.phase == .waiting and task.sharing_open_wanted) return .unchanged;
+    if (change.phase == .waiting and !change.shared_open_asked) {
+        change.shared_open_asked = true;
+        task.sharing_open_wanted = true;
+        return .unchanged;
+    }
+    failApprovalChange(self, task_id, .recovery_failed, false, null);
+    return .changed;
 }
 
 /// What the change's restore came to: it started, it waits on what refused
@@ -1050,7 +1072,7 @@ fn releaseOutcome(outcome: protocol.Outcome) protocol.Settled {
             },
             .committed, .failed, .writer_busy => {},
         },
-        .skills, .mcp, .binding, .run_resources, .restore_inputs, .removal, .retirement, .initial_catalog => unreachable,
+        .skills, .mcp, .binding, .run_resources, .restore_inputs, .removal, .deletion_mark, .retirement, .initial_catalog => unreachable,
     }
     return .{};
 }

@@ -296,6 +296,7 @@ Product 主线程作答的 Host tool 调用（`ManageScheduledTasks`）同样在
   - **Agent Runtime**：给每个 Session 下发固定的 deny 规则，覆盖数据目录根下的文件，以及目录登记表（`src/app/data_directories.zig`）里除自动 Workspace 根目录外的每个目录。AgentCore 的规则里 `*` 只能是通配符、没有转义，路径里自带的 `*` 照原样下发：规则仍覆盖数据目录，也会拦下通配符能匹配到的其他路径的 Write/Edit。数据目录在网络路径上时，AgentCore 的规则表达不了：Agent 照常启动，日志记一条 `agent.write_rules_not_carried`；
   - **Product**：在回调里复核整个数据目录，去掉自动 Workspace 根目录，字面路径和最终路径都查。
   AgentCore 的规则只按字面比对路径，Windows 上不解析 8.3 短名、junction 和符号链接，这些写法可以绕过规则。非完全访问模式下，回调里的最终路径复核能补上；完全访问模式下 Write/Edit 不会回调，这一类写法和表达不了规则的数据目录都没有第二道复核。Bash 和其他工具也不在这条限制之内；
+- 和 MetaCodes [共用的会话目录](agentcore-integration.md#与-metacodes-共用的会话目录)对 built-in Write/Edit 关闭：Agent Runtime 的 deny 规则覆盖整个目录，按给出的路径和真实路径下发；规则按路径的写法比对，指向同一位置的其他写法不在规则之内；路径里自带的 `*` 也会多拦下它能匹配到的其他路径。这里没有 Product 的第二道复核，所以规则盖不住它时就不共享。读取不限制，因为它不是 MetaWork 独有的数据；
 - 外部依赖只从 canonical、已验证输入消费；source copy、可变版本、静默 fallback 和绕过 verifier 的替代路径均不构成有效能力；
 - Workspace、process tree、network、environment、审计、撤销或其他危险能力在各自安全 Gate 完成前，Product 与 UI 都不得声称它们可用或开放扩大 authority 的持久选择。
 

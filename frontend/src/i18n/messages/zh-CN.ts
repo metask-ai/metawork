@@ -1243,6 +1243,24 @@ export const zhCN: Record<MessageId, string> = {
   "task.delete_confirm_title": "删除任务“{title}”？",
   "task.delete_confirm_body":
     "任务及其对话、执行历史将被永久删除，工作目录中的文件会保留。如任务正在运行，将先停止运行。",
+  "task.shared_delete.in_use": "正在别处使用，没有删除。等那边放开后再删。",
+  "task.shared_delete.handing_over": "这条会话正在交给另一个应用，没有删除。",
+  "task.shared_delete.content_changed":
+    "这条会话在别处有新内容，还没有删除。再删一次就会连新内容一起删除。",
+  "task.shared_delete.copies_differ":
+    "另一处还有一份内容不同的记录，请在 MetaCodes 里处理。任务没有删除。",
+  "task.shared_delete.newer_format":
+    "这条会话由更新的版本写过，要先升级 MetaWork 才能删除。",
+  "task.shared_delete.busy": "这条会话正忙，没有删除。请稍后再试。",
+  "task.shared_delete.root_unavailable": "共享会话目录不可用，没有删除。",
+  "task.shared_delete.root_moved": "共享会话目录换了位置，没有删除。",
+  "task.shared_delete.root_emptied": "共享会话目录里的内容不见了，没有删除。",
+  "task.shared_delete.deleted": "这条会话已在别处删除。",
+  "task.shared_delete.workspace_missing":
+    "任务的工作目录不在了，没有删除。把文件夹放回原处再删。",
+  "task.shared_delete.no_answer": "还不知道共享的会话有没有删掉，请重试。",
+  "task.shared_delete.failed": "没能删除共享的会话，任务还在。",
+  "task.delete_confirm_shared": "这条会话在 MetaCodes 里也会消失。",
   "task.stop": "停止任务",
   "task.stop_confirm": "再次按 Esc 停止",
   "compact.stop": "停止压缩",
@@ -1353,6 +1371,9 @@ export const zhCN: Record<MessageId, string> = {
   "mutation.reason.rewind_failed": "对话回退失败，未作任何改动。",
   "mutation.reason.checkpoint_failed": "本轮收尾未成功，未继续处理消息。",
   "mutation.reason.schedule_failed": "定时执行结果未能确认，未继续处理消息。",
+  "mutation.reason.conversation_moved_on":
+    "另一个应用刚写了新内容，已载入。你的消息没有发出，看过后再发送。",
+  "mutation.reason.shared_conversation_unavailable": "消息没有发出，可以重发。",
   "mutation.reason.previous_run_ended":
     "上一轮没有正常结束，这条消息没有发送。",
   "mutation.reason.run_changed": "目标轮次已变化，请核对后重新发送。",
@@ -1587,6 +1608,13 @@ export const zhCN: Record<MessageId, string> = {
   "run.restart_execution": "重新启动",
   "run.restart_execution_help":
     "允许执行进程再次启动；下一条消息会启动它，不会自动继续任务。",
+  "run.execution_refused.shared_folder_moved":
+    "共享会话目录换了位置，和 MetaWork 启动时不同。所有任务暂时都不能运行。",
+  "run.execution_refused.shared_folder_moved_help":
+    "请重开 MetaWork；或者先改回原来的位置，再点“重新启动”。",
+  "run.execution_refused.shared_folder_unusable":
+    "MetaWork 没能保护好共享会话目录，所以没有使用它。所有任务暂时都不能运行。",
+  "run.execution_refused.shared_folder_unusable_help": "请重开 MetaWork。",
   "run.execution_loss.resource_exhaustion": "系统内存不足，执行进程已退出",
   "run.execution_loss.unexpected": "执行进程意外退出",
   "run.stopped_tools_may_have_run":
@@ -1599,6 +1627,10 @@ export const zhCN: Record<MessageId, string> = {
     "这一轮的内容太长或无法发送，无法自动继续。请重新发送你的要求。",
   "run.lost_turn.continue": "点「继续」接着做，会带上你的要求和已有进度。",
   "run.lost_turn.forgotten": "模型不记得这一轮的内容，需要时请重新说明。",
+  "run.lost_turn.rewound":
+    "这一轮在另一个应用里被回退了，模型不再记得它的内容，需要时请重新说明。",
+  "run.lost_turn.not_saved":
+    "这一轮没有存进共享会话，模型不记得它的内容，需要时请重新说明。",
   "input.resend": "重新发送",
   "input.delete": "删除",
   "queue.edit_kept_stopped":
@@ -2188,6 +2220,31 @@ export const zhCN: Record<MessageId, string> = {
     "无法保存位置。选择文件夹或恢复系统默认位置前，新自动工作区将暂停创建。",
   "settings.automatic_workspace.health.outcome_unknown":
     "MetaWork 无法确认位置是否已保存。新自动工作区已暂停；请选择文件夹或恢复系统默认位置。",
+  "settings.new_tasks_not_shared.title": "新建的任务没有与 MetaCodes 共享",
+  "settings.new_tasks_not_shared.metacodes_elsewhere":
+    "从 MetaWork 这里看到，MetaCodes 设置了用另一个文件夹保存会话：",
+  "settings.new_tasks_not_shared.metacodes_elsewhere_help":
+    "去掉这项设置（METACODES_SESSIONS_DIR 或 METACODES_HOME）并重新打开 MetaWork 后，新建的任务会共享；在那之前新建的任务不会。已经共享的任务不受影响。",
+  "settings.new_tasks_not_shared.metacodes_fell_back":
+    "从 MetaWork 这里看到，MetaCodes 写不进共享文件夹，已退回原来的文件夹。",
+  "settings.new_tasks_not_shared.metacodes_fell_back_help":
+    "等 MetaCodes 能写入共享文件夹，再重新打开 MetaWork 后，新建的任务会共享；在那之前新建的任务不会。已经共享的任务不受影响。",
+  "settings.new_tasks_not_shared.confirming":
+    "MetaWork 正在确认共享文件夹能不能用：",
+  "settings.new_tasks_not_shared.confirming_help":
+    "确认能用以后，新建的任务会共享；在那之前新建的任务不会。已经共享的任务也要等到那时才能继续。",
+  "settings.new_tasks_not_shared.unconfirmed":
+    "共享文件夹没有及时确认好，MetaWork 这次先不使用它：",
+  "settings.new_tasks_not_shared.unconfirmed_help":
+    "请重新打开 MetaWork。共享文件夹能用以后，新建的任务会共享；在那之前新建的任务不会。",
+  "settings.new_tasks_not_shared.network_path":
+    "共享文件夹在网络位置，MetaWork 不使用它：",
+  "settings.new_tasks_not_shared.network_path_help":
+    "共享文件夹改到这台电脑自己的磁盘上，并重新打开 MetaWork 后，新建的任务会共享；在那之前新建的任务不会。",
+  "settings.new_tasks_not_shared.directory_missing":
+    "共享文件夹现在不在，或者读不了：",
+  "settings.new_tasks_not_shared.directory_missing_help":
+    "现在发出第一条消息的任务只保存在 MetaWork。文件夹在外接磁盘上时，请接好磁盘；被删掉时，请重新建好它。之后新建的任务会共享，已经只保存在 MetaWork 的任务不会补上。",
   "account.avatar.edit": "在 Metask 官网修改头像",
   "settings.account_profile": "账户信息",
   "settings.account_usage": "账户用量",
@@ -2809,4 +2866,105 @@ export const zhCN: Record<MessageId, string> = {
   "scheduled.tool.refusal.unavailable": "暂时无法管理定时任务",
   "scheduled.tool.refusal.invalid": "参数不符合要求",
   "notification.run.needs_approval": "任务正在等待你的确认",
+  "shared.product.metacodes": "MetaCodes",
+  "shared.product.metawork": "另一个 MetaWork 窗口",
+  "shared.product.other": "另一个应用",
+  "shared.held": "这条会话正在 {product} 里使用。这里只能查看。",
+  "shared.continue_here": "在这里继续",
+  "shared.continue_here_note": "{product} 那边会变成只读",
+  "shared.busy.run":
+    "{product} 正在运行这条会话（{elapsed}）。运行结束后可以在这里继续。",
+  "shared.elapsed_now": "刚刚开始",
+  "shared.elapsed_seconds": "已 {count} 秒",
+  "shared.elapsed_minutes": "已 {count} 分钟",
+  "shared.busy.compact": "{product} 正在整理这条会话的上下文。",
+  "shared.busy.migrating": "这条会话正在整理搬迁，几秒后再试。",
+  "shared.busy.syncing": "{product} 正在载入这条会话。",
+  "shared.busy.awaiting_user": "{product} 在等你确认一个操作，请先到那边处理。",
+  "shared.busy.background_job":
+    "{product} 里这条会话还有后台任务在跑，请先到那边停掉。",
+  "shared.refused.host_queue": "{product} 里还有排队的消息没跑完。",
+  "shared.refused.host_busy": "{product} 正在保存这条会话，请稍后再试。",
+  "shared.refused.no_response":
+    "{product} 没有响应（进程 {pid}）。请到那边退出这条会话。",
+  "shared.refused.failed": "没能请 {product} 让出，请再试一次。",
+  "shared.requesting": "正在请 {product} 让出…",
+  "shared.unsupported":
+    "这条会话正在 {product} 里使用。那个版本不支持在这里继续，请先在那边退出这条会话。",
+  "shared.previous_execution": "上一个 MetaWork 后台进程还没有退出。",
+  "shared.handing_over": "这条会话正在交给另一个应用。",
+  "shared.now_free": "{product} 已让出，可以在这里继续。",
+  "shared.now_free_loaded": "{product} 已让出，已载入 {count} 条新消息。",
+  "shared.lost_race": "{product} 刚刚开始使用这条会话，消息没有发出。",
+  "shared.checking": "检查中…",
+  "shared.deleted": "这条会话已在 {product} 里删除。",
+  "shared.newer_format":
+    "这条会话是用更新的版本保存的。升级 MetaWork 后才能在这里继续。",
+  "shared.root.unavailable":
+    "共享会话目录不可用（{folder}）。这条任务暂时只能查看。",
+  "shared.root.unavailable_detail": "目录恢复后会自动接上，不需要任何操作。",
+  "shared.root.confirming":
+    "正在确认共享会话目录（{folder}）。这条任务暂时只能查看。",
+  "shared.root.confirming_detail": "确认后会自动接上，不需要任何操作。",
+  "shared.root.not_this_run":
+    "MetaWork 这次没有用上共享会话目录（{folder}）。这条任务暂时只能查看。",
+  "shared.root.not_this_run_detail": "请重开 MetaWork。",
+  "shared.root.moved": "共享会话目录换了位置。这条任务保存在 {folder}。",
+  "shared.root.moved_detail": "请改回原来的位置。",
+  "shared.root.emptied": "共享会话目录里的内容不见了。",
+  "shared.retry": "重试",
+  "shared.syncing": "正在载入最新内容…",
+  "shared.loading": "正在载入新内容…",
+  "shared.load_failed": "没能载入最新内容。这条任务暂时只能查看。",
+  "shared.copy_unwritable": "共享会话目录写不进去，消息没有发出，可以重发。",
+  "shared.message_returned":
+    "{product} 刚写了新内容，已载入。你的消息没有发出，看过后再发送。",
+  "shared.not_taken_over": "{product} 没有接手，可以在这里继续。",
+  "shared.already_free": "{product} 已经放开这条会话，可以直接在这里发送。",
+  "shared.checkpoint_unusable": "这条任务的会话没能恢复。",
+  "shared.open_from_copy": "从共享的对话记录打开",
+  "shared.open_from_copy_title": "从共享的对话记录打开？",
+  "shared.open_from_copy_body":
+    "还没有存进共享记录的那几轮，不会出现在接着聊的对话里，但在 MetaWork 里仍然看得到。之前“本会话允许”的授权要重新确认。",
+  "shared.open_from_copy_confirm": "打开",
+  "shared.wakeups_title": "在这里继续？",
+  "shared.wakeups_body":
+    "{product} 里这条会话开着 {count} 个定时循环。在这里继续会停掉它，接回 {product} 后也不会自动恢复。",
+  "shared.wakeups_confirm": "停掉循环并继续",
+  "shared.placeholder.held": "正在 {product} 里使用，这里只能查看",
+  "shared.placeholder.deleted": "这条会话已在 {product} 里删除",
+  "shared.placeholder.root": "共享会话目录不可用，暂时只能查看",
+  "shared.placeholder.syncing": "正在载入最新内容，暂时不能发送",
+  "shared.placeholder.load_failed": "没能载入最新内容，重试后再发送",
+  "shared.row.running": "正在 {product} 里运行",
+  "shared.row.open": "在 {product} 里打开着",
+  "shared.row.deleted": "已在 {product} 里删除",
+  "shared.row.folder": "共享目录不可用",
+  "shared.wakeups_ended": "定时循环已停止。",
+  "shared.blocked": "正在 {product} 里使用，请先在这里继续",
+  "shared.keep_unshared": "留作只在 MetaWork 的任务",
+  "shared.delete_too": "从 MetaWork 也删除",
+  "shared.from_copy":
+    "从共享的对话记录恢复，之前“本会话允许”的授权需要重新确认。",
+  "shared.archive_refused.in_use":
+    "没有归档：这条会话正在 {product} 里使用。等那边放开后再试。",
+  "shared.archive_refused.handing_over":
+    "没有归档：这条会话正在交给另一个应用。请稍后再试。",
+  "shared.archive_refused.newer_format":
+    "没有归档：这条会话是用更新的版本保存的。请先升级 MetaWork。",
+  "shared.archive_refused.busy": "没有归档：这条会话正忙。请稍后再试。",
+  "shared.archive_refused.folder":
+    "没有归档：共享会话目录不可用。目录恢复后再试。",
+  "shared.archive_refused.failed":
+    "没有归档：没能写进共享会话目录。请再试一次。",
+  "shared.messages.metacodes": "在 MetaCodes 里继续的内容",
+  "shared.messages.metawork": "上次退出前没有保存完的内容",
+  "shared.messages.other": "在其他应用里继续的内容",
+  "shared.messages.rewritten": "这条会话在别处回退过，下面是当前对话的内容。",
+  "shared.messages.earlier": "更早的内容没有载入。",
+  "shared.messages.unavailable": "这一段暂时无法显示。",
+  "shared.messages.gone": "这一段来自已删除的共享会话，无法显示。",
+  "shared.messages.image": "[图片]",
+  "shared.messages.unknown": "[这一段无法显示]",
+  "shared.messages.truncated": "内容较长，已截断",
 };

@@ -7295,6 +7295,113 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   opacity: 0;
 }
 
+.shared-task-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+  color: var(--ui-content-primary);
+  background: var(--ui-surface-panel);
+  font-size: var(--text-control);
+  line-height: 1.6;
+}
+
+.shared-task-banner > svg {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  color: var(--ui-content-muted);
+}
+
+.shared-task-banner[data-tone="warning"] > svg {
+  color: var(--ui-content-warning);
+}
+
+.shared-task-banner-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.shared-task-banner-note {
+  color: var(--ui-content-muted);
+}
+
+.task-menu-note {
+  max-width: 240px;
+  padding: 4px 12px;
+  color: var(--ui-content-warning);
+  font-size: var(--text-control);
+  overflow-wrap: anywhere;
+}
+
+.shared-messages {
+  display: grid;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--ui-border);
+}
+
+.shared-messages > h3 {
+  color: var(--ui-content-muted);
+  font-size: var(--text-control);
+}
+
+.shared-message {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.shared-message[data-role="user"] {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--ui-surface-panel);
+}
+
+.shared-message-text {
+  white-space: pre-wrap;
+}
+
+.shared-message-tool > summary {
+  overflow: hidden;
+  color: var(--ui-content-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shared-message-tool > pre {
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+.shared-task-mark {
+  display: grid;
+  width: 18px;
+  height: 18px;
+  place-items: center;
+  flex: 0 0 auto;
+  color: var(--ui-content-muted);
+  font-size: var(--text-body);
+}
+
+.shared-task-mark[data-mark="busy"] svg {
+  animation: task-signal-spin 900ms linear infinite;
+}
+
+.shared-task-mark[data-mark="folder"] {
+  color: var(--ui-content-warning);
+}
+
+.shared-task-ring {
+  width: 8px;
+  height: 8px;
+  border: 1.5px solid currentcolor;
+  border-radius: 999px;
+}
+
 .task-signal {
   display: grid;
   width: 18px;

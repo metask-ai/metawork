@@ -1,0 +1,409 @@
+//! Renaming, archiving and deleting what a Task shares with other products
+//! (docs/product-architecture.md, "共享会话"). `sharing.manage` decides; here
+//! the Task keeps what is under way, says what AgentCore is asked next, and
+//! takes the answer.
+//!
+//! AgentCore is asked on a thread of Product Control's. The job owns what it
+//! needs and names no Task; its answer is taken on the main thread, and only
+//! while it is still the one waited for.
+//!
+//! What may be interrupted, and what the next start then does:
+//! - a deletion, by its mark in the history: it goes on;
+//! - a title, by differing from the one both sides agreed on: it is written;
+//! - an archive mark the shared copy has and the Task has not: it is taken.
+
+const std = @import("std");
+const agent = @import("metawork_agent_contract");
+const task_state = @import("product_task_state");
+const task_deletion = @import("product_task_deletion");
+const sharing = @import("product_task_sharing");
+const runtime_module = @import("runtime.zig");
+const Runtime = runtime_module.Runtime;
+const find = runtime_module.findTask;
+const Task = task_state.Task;
+
+const manage = sharing.manage;
+const saved_change = agent.saved_change;
+const ContentId = sharing.ContentId;
+
+/// One change for AgentCore. Transferable: it names a Task by its number.
+pub const Prepared = struct {
+    arena: std.heap.ArenaAllocator.State,
+    allocator: std.mem.Allocator,
+    task_id: u64,
+    serial: u64,
+    published: bool,
+    target: saved_change.Target,
+    change: saved_change.Change,
+
+    pub fn deinit(self: *Prepared) void {
+        self.arena.promote(self.allocator).deinit();
+        self.* = undefined;
+    }
+};
+
+/// What an answer changed.
+pub const Settled = struct {
+    /// Something the history keeps.
+    durable: bool = false,
+    /// The deletion can take its next step.
+    deletion: bool = false,
+};
+
+// Asking for a change.
+
+/// Whether a deletion may begin or go on. A Task that shares nothing always
+/// may.
+pub fn mayDelete(task: *Task) bool {
+    const binding = task.durable.shared.bindingConst() orelse return true;
+    if (binding.deleting) return true;
+    // One change at a time; and the answer to it may be that somebody has it.
+    if (task.shared_progress.asking == null and manage.allowed(task.sharing, .delete, clock(task))) return true;
+    task.shared_progress.refused = .{ .change = .delete, .why = whyNow(task) };
+    return false;
+}
+
+/// The last look counts as fresh here: AgentCore judges again with the lock.
+fn clock(task: *const Task) i64 {
+    return switch (task.sharing) {
+        .viewer => |viewer| viewer.observed_at_ms orelse 0,
+        .closed, .writer => 0,
+    };
+}
+
+fn whyNow(task: *const Task) manage.Why {
+    return switch (task.sharing) {
+        .closed, .writer => .busy,
+        .viewer => |viewer| switch (viewer.remote) {
+            .held, .unobserved => .in_use,
+            .handing_over => .handing_over,
+            .deleted => .deleted,
+            .root => |problem| manage.whyRoot(problem),
+            .newer_format => .newer_format,
+            .free => .busy,
+        },
+    };
+}
+
+pub fn noteDeletionRequested(task: *Task) void {
+    const progress = &task.shared_progress;
+    progress.refused = null;
+    progress.archive = null;
+    // The user asks again about a copy nothing could be said of.
+    if (progress.deletion == .held) progress.deletion = .marked;
+}
+
+pub fn deletionFacts(task: *const Task) task_deletion.Shared {
+    if (task.durable.shared.bindingConst() == null) return .none;
+    return switch (task.shared_progress.deletion) {
+        .unmarked => .unmarked,
+        .marked, .held => .there,
+        .gone => .gone,
+    };
+}
+
+pub const ArchiveRequest = enum {
+    /// The Task shares nothing: its own mark is changed as ever.
+    not_shared,
+    /// It is changed once the shared copy has it.
+    asked,
+    refused,
+};
+
+/// Asks for the shared copy to be archived or brought back. The caller has
+/// checked what blocks the Task itself.
+pub fn requestArchive(task: *Task, archived: bool) ArchiveRequest {
+    if (task.durable.shared.bindingConst() == null) return .not_shared;
+    const progress = &task.shared_progress;
+    if (progress.asking != null and progress.asking.?.change == .archive or !manage.allowed(task.sharing, .archive, clock(task))) {
+        progress.refused = .{ .change = .archive, .why = whyNow(task) };
+        return .refused;
+    }
+    progress.refused = null;
+    progress.archive = archived;
+    return .asked;
+}
+
+/// Asks again about a shared copy nothing could be said of. True when there
+/// was something to ask.
+pub fn retry(task: *Task) bool {
+    const progress = &task.shared_progress;
+    if (progress.deletion != .held) return false;
+    progress.deletion = .marked;
+    progress.refused = null;
+    return true;
+}
+
+// Asking AgentCore.
+
+/// The next change AgentCore is to be asked for, at most one for each Task at
+/// a time. Null when there is none, or no memory for it now.
+pub fn prepareNext(self: *Runtime) ?Prepared {
+    for (self.tasks) |entry| {
+        const task = entry orelse continue;
+        const binding = task.durable.shared.bindingConst() orelse continue;
+        if (task.shared_progress.asking != null or task.read_only_history != null) continue;
+        const change = nextChange(task) orelse continue;
+        const prepared = prepare(self, task, binding, change) catch return null;
+        task.shared_progress.asking = .{ .serial = prepared.serial, .change = switch (change) {
+            .rename => .rename,
+            .set_archived => .archive,
+            .delete => .delete,
+        } };
+        return prepared;
+    }
+    return null;
+}
+
+fn nextChange(task: *Task) ?saved_change.Change {
+    const progress = &task.shared_progress;
+    const binding = task.durable.shared.bindingConst().?;
+    if (task.deletion == .deleting) {
+        if (progress.deletion != .marked) return null;
+        std.debug.assert(binding.deleting);
+        const expected = manage.expectedContent(binding, if (progress.resumed) null else seen(task));
+        return .{ .delete = saved_change.Version.of(expected.slice()).? };
+    }
+    if (binding.deleting) return null;
+    if (progress.archive) |archived| {
+        // Its Session is let go of first (`let_go.archive`), unless the Task
+        // went to work again instead.
+        if (task.runtime.hasAttachedSession() or task.runtime.hasClosingSession()) {
+            if (task.sharing != .writer or task.sharing.writer != .yielding) {
+                progress.archive = null;
+                progress.refused = .{ .change = .archive, .why = .busy };
+            }
+            return null;
+        }
+        return .{ .set_archived = archived };
+    }
+    const title = renameDue(task) orelse return null;
+    return .{ .rename = title };
+}
+
+/// The version the user has seen, whatever wrote it.
+fn seen(task: *const Task) ?ContentId {
+    if (task.shared_progress.found) |found| return found;
+    return switch (task.sharing) {
+        .viewer => |viewer| viewer.shown,
+        .closed, .writer => null,
+    };
+}
+
+/// The title the shared copy lacks, when it can be written now.
+fn renameDue(task: *const Task) ?[]const u8 {
+    const binding = task.durable.shared.bindingConst().?;
+    if (!binding.published) return null;
+    const title = manage.sharedTitle(task.durable.title);
+    if (binding.synced) |synced| if (std.mem.eql(u8, synced.title, title)) return null;
+    // One that is still being thought of is written once.
+    for (task.durable.runs) |*slot| if (slot.*) |*run| if (run.execution) |execution|
+        switch (execution.automatic_title.state.load(.acquire)) {
+            .pending, .running => return null,
+            else => {},
+        };
+    const free = switch (task.sharing) {
+        .closed => true,
+        .viewer => |viewer| viewer.remote == .free and viewer.opening == null and !viewer.format_refused,
+        .writer => |writer| writer == .idle,
+    };
+    if (!free) return null;
+    if (task.shared_progress.rename_tried) |tried|
+        if (tried.title == std.hash.Wyhash.hash(0, title) and tried.code == sharing.codeOf(task.sharing)) return null;
+    return title;
+}
+
+fn prepare(self: *Runtime, task: *const Task, binding: *const task_state.shared_session.Binding, change: saved_change.Change) std.mem.Allocator.Error!Prepared {
+    var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
+    errdefer arena_state.deinit();
+    const arena = arena_state.allocator();
+    self.shared_change_serial += 1;
+    const target: saved_change.Target = .{
+        .place = .{ .cwd = try arena.dupe(u8, task.durable.workspace_root), .id = binding.session_id },
+        .root = try arena.dupe(u8, binding.root),
+    };
+    const owned: saved_change.Change = switch (change) {
+        .rename => |title| .{ .rename = try arena.dupe(u8, title) },
+        else => change,
+    };
+    return .{
+        .arena = arena_state.state,
+        .allocator = self.allocator,
+        .task_id = task.durable.id,
+        .serial = self.shared_change_serial,
+        .published = binding.published,
+        .target = target,
+        .change = owned,
+    };
+}
+
+// Taking the answer.
+
+/// AgentCore's answer in Task's words.
+pub fn answerOf(outcome: saved_change.Outcome, published: bool) manage.Answer {
+    return switch (outcome) {
+        .done => .done,
+        .missing => |missing| .{ .missing = .{
+            .root = .usable,
+            .published = published,
+            .deleted = missing.deleted,
+        } },
+        .in_use => .in_use,
+        .handing_over => .handing_over,
+        .content_changed => |found| .{ .content_changed = if (found) |version| ContentId.of(version.slice()) else null },
+        .newer_format => .newer_format,
+        .busy => .busy,
+        .root_unavailable => .{ .root = .unavailable },
+        .root_moved => .{ .root = .moved },
+        .workspace_missing => .workspace_missing,
+        .failed => .failed,
+        .unknown => .unknown,
+    };
+}
+
+pub fn settle(self: *Runtime, prepared: *const Prepared, outcome: saved_change.Outcome) Settled {
+    const task = find(self, prepared.task_id) orelse return .{};
+    const progress = &task.shared_progress;
+    const asking = progress.asking orelse return .{};
+    if (asking.serial != prepared.serial) return .{};
+    progress.asking = null;
+    const binding = task.durable.shared.binding() orelse return .{};
+    const answer = answerOf(outcome, prepared.published);
+    switch (prepared.change) {
+        .delete => |*version| return settleDeletion(task, binding, answer, ContentId.of(version.slice()).?),
+        .set_archived => |archived| {
+            if (progress.archive != archived) return .{};
+            progress.archive = null;
+            switch (manage.afterArchive(answer)) {
+                .refuse => |why| {
+                    progress.refused = .{ .change = .archive, .why = why };
+                    return .{};
+                },
+                .commit => if (binding.synced) |*synced| {
+                    synced.archived = archived;
+                },
+                .commit_local => {},
+            }
+            // Only now, and in the same write as what both sides agree on.
+            self.applyArchived(task, archived);
+            return .{ .durable = true };
+        },
+        .rename => |title| switch (manage.afterRename(answer)) {
+            .record => {
+                const archived = if (binding.synced) |synced| synced.archived else task.durable.archived;
+                binding.setSynced(self.allocator, title, archived) catch return .{};
+                progress.rename_tried = null;
+                return .{ .durable = true };
+            },
+            .not_yet, .wait, .give_up => {
+                progress.rename_tried = .{ .title = std.hash.Wyhash.hash(0, title), .code = sharing.codeOf(task.sharing) };
+                return .{};
+            },
+        },
+    }
+}
+
+fn settleDeletion(task: *Task, binding: *task_state.shared_session.Binding, answer: manage.Answer, asked: ContentId) Settled {
+    const progress = &task.shared_progress;
+    if (task.deletion != .deleting or !binding.deleting) return .{};
+    switch (manage.afterDelete(answer, asked)) {
+        .remove_task => {
+            progress.deletion = .gone;
+            return .{ .deletion = true };
+        },
+        .take_back => |why| {
+            binding.deleting = false;
+            task.deletion = .idle;
+            progress.* = .{
+                .refused = .{ .change = .delete, .why = why },
+                .found = if (why == .content_changed) answer.content_changed else null,
+            };
+            return .{ .durable = true };
+        },
+        .hold => |why| hold(progress, why),
+        .again => hold(progress, .no_answer),
+    }
+    return .{};
+}
+
+fn hold(progress: *manage.Progress, why: manage.Why) void {
+    progress.deletion = .held;
+    progress.refused = .{ .change = .delete, .why = why };
+}
+
+/// The job never ran, or MetaWork is quitting. It may have happened: a
+/// deletion keeps its mark, and the rest is found by comparing.
+pub fn abandon(self: *Runtime, prepared: *const Prepared) void {
+    const task = find(self, prepared.task_id) orelse return;
+    const asking = task.shared_progress.asking orelse return;
+    if (asking.serial != prepared.serial) return;
+    _ = settle(self, prepared, .unknown);
+}
+
+// Following the other side.
+
+/// What a look at the shared copy says of its title and archive mark.
+pub const Told = struct {
+    /// Null when it has only the one AgentCore made up from the first message.
+    title: ?[]const u8,
+    archived: bool,
+};
+
+/// Takes over what the other side changed, and leaves what MetaWork changed to
+/// be written. True when the history has something to keep.
+pub fn follow(self: *Runtime, task_id: u64, told: Told, max_title_bytes: usize, text: runtime_module.TextProjection) bool {
+    const task = find(self, task_id) orelse return false;
+    const binding = task.durable.shared.binding() orelse return false;
+    const progress = &task.shared_progress;
+    // An answer on its way changes what is compared here.
+    if (binding.deleting or progress.asking != null or progress.archive != null or task.read_only_history != null) return false;
+    var changed = false;
+    const last_title: ?[]const u8 = if (binding.synced) |synced| synced.title else null;
+    switch (manage.mergeTitle(task.durable.title, last_title, told.title)) {
+        .none, .push => {},
+        .record => changed = record(self, binding, told.title.?, told.archived) or changed,
+        .take => {
+            // As a title the user gives: checked and masked the same.
+            const before = std.hash.Wyhash.hash(0, task.durable.title);
+            if (self.setTitle(task_id, told.title.?, max_title_bytes, text)) {
+                // One that is masked here reads as another every time.
+                if (std.hash.Wyhash.hash(0, task.durable.title) != before)
+                    changed = record(self, binding, manage.sharedTitle(task.durable.title), told.archived) or changed;
+            } else |_| {}
+        },
+    }
+    const synced = if (binding.synced) |*value| value else return changed;
+    switch (manage.mergeArchived(task.durable.archived, synced.archived, told.archived)) {
+        .none => {},
+        .record => {
+            synced.archived = told.archived;
+            changed = true;
+        },
+        .push => progress.archive = task.durable.archived,
+        .take => if (!runtime_module.archiveBlocked(task)) {
+            synced.archived = told.archived;
+            self.applyArchived(task, told.archived);
+            changed = true;
+        },
+    }
+    return changed;
+}
+
+/// The archive mark both sides last agreed on stays what it was: it is
+/// compared on its own.
+fn record(self: *Runtime, binding: *task_state.shared_session.Binding, title: []const u8, archived: bool) bool {
+    const agreed = if (binding.synced) |synced| synced.archived else archived;
+    binding.setSynced(self.allocator, title, agreed) catch return false;
+    return true;
+}
+
+/// The user keeps a Task whose shared copy was deleted elsewhere. False, and
+/// nothing changed, unless this one session is known to be gone.
+pub fn keepUnshared(self: *Runtime, task_id: u64) bool {
+    const task = find(self, task_id) orelse return false;
+    const gone = task.sharing == .viewer and task.sharing.viewer.remote == .deleted;
+    if (!gone or task.deletion != .idle or task.shared_progress.asking != null) return false;
+    if (!task.durable.shared.detach(self.allocator, .absent, true)) return false;
+    task.shared_progress = .{};
+    return true;
+}

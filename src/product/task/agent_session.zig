@@ -317,6 +317,14 @@ pub const Access = struct {
         return self.numbering.bounds(try self.get().conversationBounds());
     }
 
+    pub fn confirmSynced(self: *Access, content_id: []const u8) !agent.SyncConfirmation {
+        return self.get().confirmSynced(content_id);
+    }
+
+    pub fn savedTurns(self: *Access, allocator: std.mem.Allocator, session_id: []const u8, from: u64) !?agent.SavedTurns {
+        return self.get().savedTurns(allocator, session_id, from);
+    }
+
     pub fn rewindToUserMessage(self: *Access, position: u64) !agent.RewindOutcome {
         if (position != 0 and position <= self.numbering.boundary)
             return .{ .refused = .{ .refusal = .compacted, .source = .host } };
@@ -435,6 +443,10 @@ pub const Access = struct {
         allocator: std.mem.Allocator,
     ) !agent.PendingUiRequest {
         return self.get().copyPendingUiRequest(allocator);
+    }
+
+    pub fn answerHandoff(self: *Access, answer: agent.handoff.Answer) !agent.handoff.Result {
+        return self.get().answerHandoff(answer);
     }
 
     pub fn exportCheckpoint(

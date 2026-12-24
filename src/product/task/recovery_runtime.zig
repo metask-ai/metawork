@@ -23,6 +23,8 @@ const input_queue = @import("input_queue.zig");
 const approval = @import("approval.zig");
 const model_binding = @import("model_binding.zig");
 const runtime = @import("runtime.zig");
+const sharing_runtime = @import("sharing_runtime.zig");
+const holding = @import("holding.zig");
 const protocol = @import("protocol.zig");
 const Runtime = runtime.Runtime;
 const find = runtime.findTask;
@@ -87,6 +89,9 @@ pub const RecoveryStartInput = struct {
     /// Pending approval transaction identity for synchronous recovery admission.
     approval_revision: ?u64 = null,
     agent_runtime: agent.RuntimePort,
+    /// For the worker to look at the shared folder with. Null: it is taken to
+    /// have been there before, and none is made.
+    io: ?std.Io = null,
     checkpoint_store: ?*checkpoint_store.FileStore,
     checkpoint_limits: agent.CheckpointLimits,
     notifier: task_execution.Notifier,
@@ -341,8 +346,8 @@ fn startRecovery(
             change.revision != revision or change.recovery_attempt_id != null or
             (change.phase != .waiting and change.phase != .recovering))
             return error.RecoveryUnavailable;
-    } else if (task.approval_change != null) return error.RecoveryUnavailable;
-    const checkpoint = task.durable.checkpoint;
+    } else if (task.approval_change != null and task_policy.sharedWay(task) == null) return error.RecoveryUnavailable;
+    const checkpoint = if (task_policy.opensWithoutCheckpoint(task)) null else task.durable.checkpoint;
     const attached_rebind = input.rebind != null and task.runtime.hasAttachedSession();
     if (attached_rebind) _ = try taskExecutionInput(task);
     if (input.workspace_id != task.durable.workspace_id or
@@ -360,6 +365,7 @@ fn startRecovery(
         (attached_rebind and (input.checkpoint_store == null or input.rebind.?.capabilities == null)) or
         (input.rebind != null and input.checkpoint_store != null and input.checkpoint_store_health == null))
         return error.RecoveryUnavailable;
+    const saved_session = task_policy.savedSessionToOpen(task) orelse return error.RecoveryUnavailable;
     if (self.next_restore_attempt_id == 0 or
         self.next_restore_attempt_id == std.math.maxInt(u64))
         return error.RestoreAttemptExhausted;
@@ -385,6 +391,8 @@ fn startRecovery(
     );
     var workspace_live = true;
     errdefer if (workspace_live) workspace.deinit();
+    var folder_history = try sharing_runtime.folderHistory(self, task, input.io);
+    errdefer if (workspace_live) if (folder_history) |*history| history.deinit(self.allocator);
     var restored_execution = input.execution;
     if (input.rebind == null) restored_execution.target.model = task.durable.execution_model;
     var execution = try owned_task_execution.OwnedTaskExecution.clone(
@@ -436,6 +444,8 @@ fn startRecovery(
             .workspace_epoch = input.workspace_epoch,
             .workspace_kind = input.workspace_kind,
             .checkpoint = checkpoint_copy,
+            .saved_session = saved_session,
+            .folder_history = folder_history,
             .run_id_floor = task_policy.runHistoryHighWater(task),
             .last_live_profile_run_id = task.durable.last_live_profile_run_id,
             .compact_id_floor = task_policy.compactHistoryHighWater(task),
@@ -618,6 +628,7 @@ pub fn finishRecovery(self: *Runtime, task: *task_state.Task, job: *recovery_job
     const mode: RecoveryMode = if (job.attempt.checkpoint != null) .checkpoint else .fresh;
     const rebind_failure = if (job.rebind) |rebind| rebind.failure else null;
     const log_cause = job.log_cause;
+    const shared_answer: ?task_state.sharing.Answer = if (job.attempt.saved_session == .none) null else job.answered orelse .failed;
     const session_state: enum { target, original_restored, existing, detached, closing } = if (task.runtime.hasAttachedSession())
         if (job.rebind) |rebind| switch (rebind.phase) {
             .restoring_target => .target,
@@ -631,6 +642,7 @@ pub fn finishRecovery(self: *Runtime, task: *task_state.Task, job: *recovery_job
     const attempt_revision = if (job.rebind) |rebind| rebind.selection_revision else job.attempt.execution.model_intent_revision;
     task.runtime.restore_job = null;
     task.runtime.active_operation = .none;
+    if (shared_answer) |answer| task.sharing_answer = if (session_state == .target) .done else answer;
     if (!job.deinit()) {
         self.recovery_poisoned = true;
         task.runtime.last_restore_failure = .candidate_cleanup_failed;
@@ -1168,7 +1180,10 @@ fn settleAttempt(self: *Runtime, task: *task_state.Task, settling: *Settling) vo
                 if (adoptConversationNumbering(
                     task,
                     task.runtime.attached().?.binding.numbering,
-                    if (job.attempt.checkpoint) |record| record.session.last_run_id else 0,
+                    // Nothing of a saved Conversation was lost by opening it.
+                    // A checkpoint holds the turns up to its last one, saved
+                    // to the shared copy or not.
+                    if (job.attempt.saved_session == .open) std.math.maxInt(u64) else if (job.attempt.checkpoint) |record| record.session.last_run_id else 0,
                 )) settling.sync.durable_changed = true;
                 task.runtime.last_restore_failure = if (job.rebind) |rebind| if (rebind.phase == .restoring_original) rebind.failure else null else null;
             } else {
@@ -1765,6 +1780,10 @@ pub fn restoreStep(self: *Runtime, admission: *RestoreAdmission, facts: *const p
             if (admission.asksMcp() and admission.origin == .rebind and runtimeAdmission(facts.authority) == .busy)
                 return .{ .ended = .{ .refused = error.McpRestoreBusy } };
             const rebind = modelRebindFacts(self, task_id) catch |err| return .{ .ended = .{ .refused = admission.refusal(err) } };
+            if (rebind.attached) if (find(self, task_id)) |task| if (holding.holds(task)) {
+                published.* = true;
+                return .{ .ended = .{ .refused = holding.reopenForModel(task, leaves.operation.worker.notifier) } };
+            };
             if (!rebind.attached) {
                 _ = recoveryStartFacts(self, task_id, admission.binding_epoch, facts.authority) catch |err| return .{ .ended = .{
                     .refused = admission.refusal(if (err == error.McpRestoreBusy and admission.approvalRevision() == null) error.RecoveryUnavailable else err),
@@ -1843,6 +1862,7 @@ pub fn restoreSettle(self: *Runtime, admission: *RestoreAdmission, outcome: prot
                     },
                     .approval_revision = admission.approvalRevision(),
                     .agent_runtime = recovery.agent_runtime,
+                    .io = recovery.io,
                     .durable_budget = recovery.durable_budget,
                     .checkpoint_store = checkpoint.store,
                     .checkpoint_store_health = checkpoint.store_health,

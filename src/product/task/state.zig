@@ -7,6 +7,9 @@ const std = @import("std");
 const agent = @import("metawork_agent_contract");
 const models_contract = @import("metawork_product_models_contract");
 const checkpoint_record = @import("product_task_checkpoint_record");
+pub const shared_session = @import("product_task_shared_session");
+pub const sharing = @import("product_task_sharing");
+pub const sharing_job = @import("product_task_sharing_job");
 const output_store = @import("product_task_output_store");
 const task_attachment = @import("product_task_attachment");
 const task_deletion = @import("product_task_deletion");
@@ -1065,6 +1068,12 @@ pub const SendInputReason = enum {
     /// a later turn, queued work, or the facts changed since it was offered.
     /// Runtime-only (#701).
     continue_unavailable,
+    /// Another product continued the shared conversation before this message
+    /// was sent. The text goes back into the input, to be read against what is
+    /// there now. Runtime-only.
+    conversation_moved_on,
+    /// The shared conversation could not be opened or was in use. Runtime-only.
+    shared_conversation_unavailable,
 };
 
 pub const SendInputResult = struct {
@@ -1239,6 +1248,26 @@ pub const CheckpointPostprocessState = enum(u8) {
     settled,
 };
 
+pub const SharedCopyReading = struct {
+    /// Owned, and apart: every Run in memory has room for a candidate.
+    content_id: []u8,
+    count: u64,
+    tail_digest: ?[32]u8,
+
+    /// Null for a copy that holds nothing yet, or that cannot be named, and
+    /// without memory for it: the copy is then only read again.
+    pub fn from(allocator: std.mem.Allocator, content_id: ?[]const u8, count: u64, tail_digest: ?[32]u8) ?SharedCopyReading {
+        const text = content_id orelse return null;
+        if (!shared_session.validContentId(text) or std.mem.eql(u8, text, "none")) return null;
+        return .{ .content_id = allocator.dupe(u8, text) catch return null, .count = count, .tail_digest = tail_digest };
+    }
+
+    pub fn deinit(self: *SharedCopyReading, allocator: std.mem.Allocator) void {
+        allocator.free(self.content_id);
+        self.* = undefined;
+    }
+};
+
 pub const CheckpointCandidate = struct {
     record: checkpoint_record.Record,
     /// The context at the export, for the Task to observe.
@@ -1246,10 +1275,18 @@ pub const CheckpointCandidate = struct {
     /// The compact boundary at the export, for the Task to observe: a Run may
     /// have compacted by itself, which nothing else reports in time.
     compact_boundary: u64 = 0,
+    /// The shared copy at the export, for the Task to take down.
+    shared_copy: ?SharedCopyReading = null,
     metrics: struct {
         chunk_count: u64,
         export_duration_ns: i128,
     },
+
+    pub fn deinit(self: *CheckpointCandidate, allocator: std.mem.Allocator) void {
+        if (self.shared_copy) |*reading| reading.deinit(allocator);
+        self.record.deinit(allocator);
+        self.* = undefined;
+    }
 };
 
 pub const CheckpointPostprocessPayload = union(enum) {
@@ -1539,6 +1576,8 @@ pub const RunRecord = struct {
     /// What the last projection said of `task_policy.turnForgotten`; null
     /// before the first one. Never persisted.
     projected_forgotten: ?bool = null,
+    /// The same of `task_policy.turnOutsideShared`.
+    projected_outside_shared: ?bool = null,
     /// Advances whenever a Tool record of this Run is created or changes, so a
     /// paged read of the records can tell it is stale. Runtime-only.
     tool_revision: u64 = 0,
@@ -1612,6 +1651,9 @@ pub const RunRecord = struct {
     /// terminal arrives, and only `executionLoss` decides whether it is this
     /// Run's ending.
     execution_loss: ?ExecutionLoss = null,
+    shared_copy: shared_session.RunCopy = .unknown,
+    /// Worker writes before publishing terminal; readers require that publication.
+    saved_copy: agent.control.SavedCopy = .none,
     /// The route id of the Session this Run was prepared on, which a lost
     /// execution process names in its range. Runtime-only.
     route_id: ?u64 = null,
@@ -1833,6 +1875,8 @@ pub const CompactRecord = struct {
     event_stream_finalized: bool = false,
     terminal_diagnostic: []u8,
     redaction_secret: []const u8 = &.{},
+    /// As `RunRecord.saved_copy`.
+    saved_copy: agent.control.SavedCopy = .none,
     checkpoint_export_context: CheckpointExportContext = undefined,
     checkpoint: CheckpointPostprocess = .{},
 };
@@ -2153,6 +2197,10 @@ pub const DurableTaskRecord = struct {
     checkpoint: ?checkpoint_record.Record = null,
     checkpoint_anchor: CheckpointAnchor = .none,
     checkpoint_attempt: CheckpointAttempt = .none,
+    /// The saved session this Task shares with other products.
+    shared: shared_session.State = .none,
+    /// What other products wrote into it, by where it belongs among the Runs.
+    foreign_segments: std.ArrayList(shared_session.Segment) = .empty,
     pub fn takePresentationOrder(self: *DurableTaskRecord) error{ProjectionCapacity}!u64 {
         if (self.next_presentation_order == 0 or self.next_presentation_order == std.math.maxInt(u64)) return error.ProjectionCapacity;
         const order = self.next_presentation_order;
@@ -2188,6 +2236,8 @@ pub const ApprovalChange = struct {
     correcting_mode: bool = false,
     recovery_attempt_id: ?u64 = null,
     recovery_wait: ?struct { binding_epoch: u64, reason: ApprovalRecoveryWait } = null,
+    /// A shared Task's conversation was asked to be opened for it.
+    shared_open_asked: bool = false,
     unknown_history: ?struct { token: [32]u8, mode_commit: bool } = null,
     candidate: ?checkpoint_record.Record = null,
     failure: ?ApprovalFailureReason = null,
@@ -2271,6 +2321,36 @@ pub const Task = struct {
     /// The ManageScheduledTasks request waiting on a card or the reviewer,
     /// and what Control worked out for it. Runtime-only.
     scheduled_tasks_call: ?ScheduledTasksCall = null,
+    /// What the Task may do with the conversation it shares, and what is
+    /// under way. Runtime-only: a restart looks again. Changed only by
+    /// `Runtime.stepSharing`.
+    sharing: sharing.State = .closed,
+    /// Renaming, archiving and deleting what it shares (shared_changes.zig).
+    shared_progress: sharing.manage.Progress = .{},
+    /// How opening the shared conversation ended, until `sharing` is told.
+    sharing_answer: ?sharing.Answer = null,
+    /// When it is to be opened, by the clock of `sharing`.
+    sharing_open_at_ms: ?i64 = null,
+    /// Something other than a message needs the conversation open: an approval
+    /// change, or a Session that was let go for another model.
+    sharing_open_wanted: bool = false,
+    /// The one call on its Session that is under way.
+    sharing_job: ?*sharing_job.Job = null,
+    /// The adoption is applied, and history has not confirmed it.
+    sharing_commit_pending: bool = false,
+    /// Who wrote the shared copy last, as far as it was seen.
+    sharing_last_writer: sharing.adoption.Writer = .other,
+    /// The conversation went on from the shared copy instead of the
+    /// checkpoint: what was allowed for the session is asked for again.
+    sharing_from_copy: bool = false,
+    /// What a view tells of it: Control's, made anew after each event and
+    /// look. Null while nothing is known. Runtime-only.
+    shared_shown: ?sharing.shown.Shown = null,
+    /// Scheduled prompts that ended when the Session was let go; 0 once told.
+    shared_wakeups_ended: u32 = 0,
+    /// A message was not sent because somebody had just written. Told until it
+    /// is dismissed or something is sent.
+    shared_message_returned: bool = false,
 
     /// Its arguments wait for Control, which writes the card's
     /// presentation and the reviewer's Host facts from Schedule's own

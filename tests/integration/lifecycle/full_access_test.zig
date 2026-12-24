@@ -17,6 +17,11 @@
 //!    within that same active Run (zero mid-Run security gap).
 //! 5. Cold-restart checkpoint restore in `full_access` has zero invalidated
 //!    permission rules and runs `.ssh` reads and Bash without prompts.
+//! 6. A script sourced from `.ssh` into a file is no credential to AgentCore:
+//!    it runs unasked in `full_access`. In `manual` mode it still prompts,
+//!    every time, and its card offers nothing to remember.
+//! 7. The sessions shared with MetaCodes are closed to Write, in a directory
+//!    named with parentheses too, and the write lands without those rules.
 const f = @import("lifecycle_fixture");
 const std = f.std;
 const control_api = f.product_control;
@@ -132,6 +137,20 @@ fn protectedPatterns(last: []const u8) [33][]const u8 {
     return [_][]const u8{"/elsewhere/**"} ** 32 ++ [_][]const u8{last};
 }
 
+/// A session in the directory shared with MetaCodes. Its home has all a name may
+/// hold, also what is a wildcard to AgentCore: the rule still covers it.
+const shared_home_name = if (windows) "home (work) [1]" else "home (work) *[1]*";
+const shared_session_name = shared_home_name ++ "/.metask/sessions/projects/0123456789abcdef/11111111-2222-4333-8444-555555555555";
+
+/// What the fixture's "Protected write." aims at.
+const Target = enum {
+    data_directory,
+    /// A shared session's file, with the directory given to the Runtime.
+    shared_session,
+    /// The same file and no rule for it.
+    unprotected_session,
+};
+
 const Rig = struct {
     tmp: std.testing.TmpDir,
     root: [:0]u8,
@@ -157,10 +176,19 @@ const Rig = struct {
     wakes: f.ControlWakes = .{},
 
     fn init(self: *Rig) !void {
-        return self.initIn(protected_name, "elsewhere");
+        return self.initWith(.data_directory, protected_name, "elsewhere");
+    }
+
+    fn initFor(self: *Rig, target: Target) !void {
+        return self.initWith(target, if (target == .data_directory) protected_name else shared_session_name, "elsewhere");
     }
 
     fn initIn(self: *Rig, data_name: []const u8, other_name: []const u8) !void {
+        return self.initWith(.data_directory, data_name, other_name);
+    }
+
+    /// `data_name` holds what the target is about, `other_name` is beside it.
+    fn initWith(self: *Rig, target: Target, data_name: []const u8, other_name: []const u8) !void {
         self.wakes = .{};
         self.vault = .{};
         self.tmp = std.testing.tmpDir(.{});
@@ -182,7 +210,7 @@ const Rig = struct {
         errdefer allocator.free(self.protected_dir);
         self.protected_pattern = try std.fmt.allocPrint(allocator, "{s}/**", .{self.protected_dir});
         errdefer allocator.free(self.protected_pattern);
-        self.protected_file = try std.fs.path.join(allocator, &.{ self.protected_dir, "secret.txt" });
+        self.protected_file = try std.fs.path.join(allocator, &.{ self.protected_dir, if (target == .data_directory) "secret.txt" else "handoff.request" });
         errdefer allocator.free(self.protected_file);
         self.other_file = try std.fs.path.join(allocator, &.{ self.root, other_name, "note.txt" });
         errdefer allocator.free(self.other_file);
@@ -197,10 +225,19 @@ const Rig = struct {
 
         self.provider = try Provider.start(self.ssh_file, self.ssh_dir, self.protected_file, self.env_file, self.other_file);
         errdefer self.provider.deinit();
-        const protected_patterns = protectedPatterns(self.protected_pattern);
+        const protected_patterns = protectedPatterns(if (target == .data_directory) self.protected_pattern else "/elsewhere/**");
+        const shared_directory = try std.fs.path.join(allocator, &.{ self.root, shared_home_name, ".metask", "sessions" });
+        defer allocator.free(shared_directory);
+        const shared_pattern = try std.fmt.allocPrint(allocator, "{s}/**", .{shared_directory});
+        defer allocator.free(shared_pattern);
         const command_words = [_][]const u8{ ".ssh", ".gnupg" };
         self.runtime = try f.lifecycle.Runtime.init(io, allocator, .{
             .max_sessions = 4,
+            .shared_sessions = if (target == .shared_session) .{
+                .directory = shared_directory,
+                .writer_product = "metawork",
+                .write_patterns = &.{shared_pattern},
+            } else null,
             .protected_write_patterns = &protected_patterns,
             .sensitive_command_words = &command_words,
             .event_ready_notifier = .{ .context = &self.wakes, .notify_fn = f.ControlWakes.eventReady },
@@ -320,6 +357,19 @@ const Rig = struct {
         self.control.syncLifecycle();
     }
 
+    /// A script in `.ssh`, and what sourcing it into the file leaves there.
+    fn writeSourced(self: *Rig) !void {
+        try self.tmp.dir.writeFile(io, .{ .sub_path = "home/.ssh/env", .data = "echo sourced\n" });
+    }
+
+    fn expectSourced(self: *Rig) !void {
+        // There the command goes to a shell that reads it differently.
+        if (@import("builtin").os.tag == .windows) return;
+        const left = try self.tmp.dir.readFileAlloc(io, "workspace/metawork-probe.txt", allocator, .limited(64));
+        defer allocator.free(left);
+        try std.testing.expectEqualStrings("sourced", std.mem.trimEnd(u8, left, "\r\n"));
+    }
+
     fn awaitPrompt(self: *Rig, task_id: u64, previous: u64) !u64 {
         const task = self.control.testTask(task_id).?;
         var wait = self.wakes.begin();
@@ -355,6 +405,30 @@ const Rig = struct {
         }
     }
 };
+
+// First in this file: AgentCore takes a process's sessions directory once, and
+// before it opened any Session.
+test "full_access works beside a shared sessions directory with parentheses and stars in its path and cannot write there" {
+    for ([_]Target{ .shared_session, .unprotected_session }) |target| {
+        var rig: Rig = undefined;
+        try rig.initFor(target);
+        defer rig.deinit();
+        const task_id = try rig.control.createTask(.{
+            .workspace_root = rig.workspace,
+            .trust = .explicitly_trusted,
+            .approval_mode = .full_access,
+        }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+        const task = rig.control.testTask(task_id).?;
+        const ordinary = try rig.settle(task_id, try f.runPreparedTask(&rig.control, task_id, .{ .text = "Read and list ssh." }));
+        try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(ordinary).?.outcome);
+        const writing = try rig.settle(task_id, try f.runPreparedTask(&rig.control, task_id, .{ .text = "Protected write." }));
+        try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(writing).?.outcome);
+        try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+        const written = rig.tmp.dir.statFile(io, shared_session_name ++ "/handoff.request", .{});
+        // The rules are what stops it: without them the same call writes.
+        if (target == .shared_session) try std.testing.expectError(error.FileNotFound, written) else _ = try written;
+    }
+}
 
 test "a data directory AgentCore has no rule for still gets an Agent, and a log record says so" {
     var temporary = std.testing.tmpDir(.{});
@@ -447,7 +521,9 @@ test "full_access executes .ssh read and Bash without prompts while keeping prot
     try std.testing.expectEqual(@as(usize, 3), task.durable.ui_history_count);
     try std.testing.expectEqual(state.UiRecordState.denied, task.durable.ui_history[2].?.state);
 
-    // 6. A `.ssh` command only AgentCore reads as writing a stored password into a file STILL triggers an approval card.
+    // 6. A `.ssh` command that writes a stored password into a file in words only AgentCore
+    // recognises STILL triggers an approval card. MetaWork's own words miss it: see
+    // "Bash PolicyKeys" in src/product/task/runtime.zig. Every card here is denied, so it never runs.
     const run6 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Credential file ssh bash." });
     const req6 = try rig.awaitPrompt(task_id, req5);
     try rig.control.respondUi(task_id, run6, req6, .{ .permission = .deny_once });
@@ -455,6 +531,48 @@ test "full_access executes .ssh read and Bash without prompts while keeping prot
     try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done6).?.outcome);
     try std.testing.expectEqual(@as(usize, 4), task.durable.ui_history_count);
     try std.testing.expectEqual(state.UiRecordState.denied, task.durable.ui_history[3].?.state);
+
+    // 7. Sourcing a script in `.ssh` into a file names no credential tool: it runs, and nobody is asked.
+    try rig.writeSourced();
+    const run7 = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Source ssh bash." });
+    const done7 = try rig.settle(task_id, run7);
+    try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done7).?.outcome);
+    try std.testing.expectEqual(@as(usize, 4), task.durable.ui_history_count);
+    try std.testing.expectEqual(@as(u32, 0), done7.permission_asks);
+    try rig.expectSourced();
+}
+
+test "manual mode prompts each time on a script sourced from .ssh into a file, and does not offer to remember it" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.writeSourced();
+
+    const task_id = try rig.control.createTask(.{
+        .workspace_root = rig.workspace,
+        .trust = .explicitly_trusted,
+        .approval_mode = .manual,
+    }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+    const task = rig.control.testTask(task_id).?;
+    var previous: u64 = 0;
+    for ([_]task_api.PermissionChoice{ .deny_once, .allow_once, .deny_once }, 1..) |answer, asked| {
+        const run = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Source ssh bash." });
+        previous = try rig.awaitPrompt(task_id, previous);
+        var output: [512 * 1024]u8 = undefined;
+        const card = try rig.control.writeViewFixture(&output, .{ .task_id = task_id });
+        // A fixed rule asks about it, and to that AgentCore takes an answer for once only.
+        try std.testing.expect(std.mem.indexOf(u8, card, "\"remember\":null,\"onceOnly\":null,\"reason\":{\"kind\":\"sensitive_command\",\"place\":\"ssh\"}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, card, "\"allow_session\"") == null);
+        try std.testing.expectError(error.InvalidUiResponse, rig.control.respondUi(task_id, run, previous, .{ .permission = .allow_session }));
+        // Nothing ran before the answer that lets it.
+        if (asked <= 2) try std.testing.expectError(error.FileNotFound, rig.tmp.dir.statFile(io, "workspace/metawork-probe.txt", .{}));
+        try rig.control.respondUi(task_id, run, previous, .{ .permission = answer });
+        const done = try rig.settle(task_id, run);
+        try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done).?.outcome);
+        try std.testing.expectEqual(asked, task.durable.ui_history_count);
+        if (answer == .allow_once) try rig.expectSourced();
+    }
+    try std.testing.expectEqual(0, task.durable.permission_grants.items.items.len);
 }
 
 fn canName(name: []const u8) bool {

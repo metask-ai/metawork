@@ -715,6 +715,14 @@ pub const TaskCatalogRefresh = struct {
     taskId: []const u8,
     expectedBindingEpoch: []const u8,
 };
+/// AgentCore looks at this many at once.
+pub const max_shared_rows = 200;
+pub const SharedAttention = struct { taskId: ?[]const u8, rows: []const []const u8 };
+pub const SharedTaskAction = struct {
+    taskId: []const u8,
+    action: enum { take_over, confirm, cancel, retry, open_from_copy, dismiss },
+};
+
 pub const TaskIdentity = struct { taskId: []const u8, runId: []const u8 };
 pub const FilePreviewKey = struct { generation: []const u8, previewId: []const u8 };
 pub const ListDirectoryRequest = struct {
@@ -896,6 +904,14 @@ pub const ThumbnailTarget = union(enum) {
 pub const MediaThumbnailRequest = struct { generation: []const u8, previewId: []const u8, target: ThumbnailTarget };
 pub const MediaPreviewRequest = struct { generation: []const u8, previewId: []const u8, target: MediaTarget };
 pub const FilePreviewChunkRequest = struct { generation: []const u8, previewId: []const u8, token: []const u8, offset: []const u8, securityEpoch: []const u8 };
+pub const SharedMessagesRequest = struct {
+    generation: []const u8,
+    requestId: []const u8,
+    taskId: []const u8,
+    /// The content version the Task's view names, and the first message.
+    version: u64,
+    from: u64,
+};
 pub const RunProcessRequest = struct {
     generation: []const u8,
     requestId: []const u8,

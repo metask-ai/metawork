@@ -106,6 +106,13 @@ pub const entries = [_]Entry{
     .{ .name = "DependencyUnreachable", .code = 73 },
     .{ .name = "InvalidInstructions", .code = 74 },
     .{ .name = "InstructionsUpdateFailed", .code = 75 },
+    .{ .name = "SessionHandoffInProgress", .code = 76 },
+    .{ .name = "CheckpointSuperseded", .code = 77 },
+    .{ .name = "TranscriptFormatUnsupported", .code = 78 },
+    .{ .name = "SavedSessionUnavailable", .code = 79 },
+    .{ .name = "SavedSessionRefused", .code = 80 },
+    .{ .name = "SavedSessionDeleted", .code = 81 },
+    .{ .name = "SharedDirectoryMissing", .code = 82 },
 };
 
 /// The error set every link call can produce: the contract set plus the

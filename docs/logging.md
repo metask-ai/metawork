@@ -95,8 +95,8 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 
 | owner | 必须记录 |
 |---|---|
-| Application | 启动，包括未成为主实例时的结果、阶段和 Native SDK 的交接结果（§7.2）；退出及退出原因（用户退出、单实例交接、系统会话结束、安装器关闭、启动失败），用户退出只指 MetaWork 自己的退出入口（托盘、界面恢复对话框和更新重启），macOS 应用菜单的「退出」（⌘Q）由 SDK 作为一般关闭送达，同其他关闭一样记为 `unknown`；收到系统或安装器的关闭请求（Windows 的会话结束与 Restart Manager 关闭请求、macOS 的系统关机或注销）及其处理结果；后来的启动交到时激活主窗口及其失败，收不到后来的启动（SDK 未取得 ownership 或启动通道没有打开）时记一条警告；Runtime 启动后记一条 `app.webview_engine`，含 SDK 报告的 WebView 引擎名和版本号（WebView2 预览渠道附带的渠道名不记），SDK 说不出时记一条警告；托盘操作；窗口创建与关闭。关闭来源（系统会话结束、安装器关闭、关机或注销）需要 Native SDK 提供分类型通知；在此之前记为 `unknown`。 |
-| 执行进程管理 | 启动、就绪、心跳超时、重启及退避、按证据暂缓启动及其结束、防崩溃循环暂停自动启动与用户要求的重新启动、退出码；链路上一段资源不足期的汇总（见 §8）；执行进程自报的资源失败及其读到的整机可提交余量、界面判定失联的原因、界面失联时读到的整机余量与据此判定的原因，各自作为独立事实记录 |
+| Application | 启动，包括未成为主实例时的结果、阶段和 Native SDK 的交接结果（§7.2）；每次启动时共享会话是否打开、目录的来源和不能用的原因，不记路径，时限内没有结论、后来采用了晚到的结论时再记一次；退出及退出原因（用户退出、单实例交接、系统会话结束、安装器关闭、启动失败），用户退出只指 MetaWork 自己的退出入口（托盘、界面恢复对话框和更新重启），macOS 应用菜单的「退出」（⌘Q）由 SDK 作为一般关闭送达，同其他关闭一样记为 `unknown`；收到系统或安装器的关闭请求（Windows 的会话结束与 Restart Manager 关闭请求、macOS 的系统关机或注销）及其处理结果；后来的启动交到时激活主窗口及其失败，收不到后来的启动（SDK 未取得 ownership 或启动通道没有打开）时记一条警告；Runtime 启动后记一条 `app.webview_engine`，含 SDK 报告的 WebView 引擎名和版本号（WebView2 预览渠道附带的渠道名不记），SDK 说不出时记一条警告；托盘操作；窗口创建与关闭。关闭来源（系统会话结束、安装器关闭、关机或注销）需要 Native SDK 提供分类型通知；在此之前记为 `unknown`。 |
+| 执行进程管理 | 启动、就绪、心跳超时、重启及退避、按证据暂缓启动及其结束、防崩溃循环暂停自动启动与用户要求的重新启动、退出码；链路上一段资源不足期的汇总（见 §8）；执行进程自报的资源失败及其读到的整机可提交余量、界面判定失联的原因、界面失联时读到的整机余量与据此判定的原因，各自作为独立事实记录；执行进程拒绝按当前参数启动时的原因 |
 | Account | 状态切换、续期结果；凭据被拒绝时记录（见 §5 的请求标识）；充值页打不开、后台刷新余额摘要失败时记录 |
 | Models | 目录刷新结果、来源变更、解析失败；用户要求的 Provider 与模型变更和推理强度保存失败时，记录操作、阶段、界面原因、错误名和 `origin`；读取模型当前负载或消耗倍率失败 |
 | Task 与 Run | Run 的开始与终态（结果、原因、耗时）、恢复、压缩、终止请求 |
@@ -125,6 +125,8 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 产品代码通过 Foundation 的有类型 Sink 写入注册事件。代码守卫检查产品源码中的旧日志 scope。标准库和依赖的 `std.log` 使用 Zig 默认输出。
 
 会话限额事件 `run.budget_limit` 标记宿主输入、追加、准入或执行阶段，用 Task/Run 身份关联，记录该阶段可获得的宿主输入字节数、单轮上限、Core status、stop reason、checkpoint outcome 及持久用量和所需字节数。准入的 required 可为占位值。Core 未发布序列化请求大小和 Skill 展开大小。checkpoint 导出超限使用 `task.checkpoint_limit`，记录上次成功保存的 Run。
+
+共享任务没有完整进入共享会话目录时记 `task.shared_copy_degraded`（warn），任务照常使用：`task_id`、`run_id`、`kind`（`not_saved` 是这一轮或这次压缩没存进去，`details_behind` 是对话已经存下、只有标题等信息还没更新，`not_shared` 是新任务建不了共享会话、改为只在 MetaWork 保存，`tail_unread` 是存好以后没能读回最后一条消息），这两种带 `failure`。不带路径、会话编号和内容。
 
 ## 5. 隐私
 
@@ -294,6 +296,8 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 - Product 通过 Application 提供的可选日志 Sink 记录 Run 的生命周期。提交、自动压缩、首次请求停止和最终结果可按 Task 与 Run 关联。停止请求的 `reason` 记录触发原因。恢复历史时，上次退出前未结束的 Run 标为 `previous_exit`，并汇总中断数。Run 的失败归属及模型错误分类已接入。
 - 自动审核结束时记录决定、转人工原因、HTTP 状态和耗时。Run 终态汇总升级到 Host 的审批请求数和自动放行数。模型错误明细以相同的 Task、Run 标识单独记录，包含分类、服务端错误码和类型、脱敏说明（§5.2）、HTTP 状态、请求标识、重试建议与等待时间、尝试次数和来源。
 - 审批模式切换在一次推进里连走的步数超过阶段数时（只有某一步回退才会发生），停在当前阶段留给下一轮，并以 error 记 `task.approval_steps_exhausted`，带 Task 编号、当前阶段和步数。
+- 共享会话的状态要求做一个动作、但没有接手它的实现时，Product Control 以 error 记 `task.sharing_action_unhandled`，带 `task_id`、`action` 和 `origin`，并按没有做成回答状态机，Task 保持只读。没有启用共享时不会出现。
+- 退出时最后一轮没能写进共享目录，Product Control 以 warn 记 `task.shared_copy_unsaved`，带 `task_id` 和 `origin`，并在历史库里标出这一轮；退出照常进行。
 - Host 记录审批最终选项及回应方。用户停止 Run 使审核作废，或排队消息使自动审核转交用户时，分别以 info 记录放弃或跳过。Product 记录任务创建与输入操作被拒的原因、排队输入失败的原因，以及手动压缩和恢复的结果与耗时。排队输入开始等待或等待原因改变时各记一次，带 Task 编号、该输入在 Task 内的展示序号和封闭的原因；同一原因持续期间不重复记，输入开始运行、失败或取消后不再记。恢复开始时记录 Task 编号、尝试序号与方式，恢复迟迟不返回时也能看出它开始于何时。输入准入拒绝和排队失败按同一原因定级，Run 终态导致排队消息批量失败时，每条消息各记一次，携带同一 `run_id`，沿用 `run.finished` 的级别和 `origin`。恢复终态用 `session_state` 标明接回目标、回退到原 Session、保留已有 Session、正在关闭或已脱离。此前没有真实故障时，用户停止或授权变化记 info。真实失败后的停止或授权变化保留先前失败的原因。原 Session 一直可用或回退后仍可用记 warn，Task 已脱离、Session 已损坏或恢复清理失败记 error。
 - 界面进程通过 `process_number` 关联执行进程的启动、丢失、回收和子进程启动头。回收时记录原始退出类型、状态值（Windows 为完整退出码，macOS 异常终止为信号编号）及是否由宿主强制结束。心跳观察间隔过长时记 `app.timer_gap` 并重新计时。
 - 执行进程记录服务就绪、异常退出、Runtime 失败以及宿主工具失败。工具事件用同一 Task 和 Run 编号关联，原因取自工具的类型化结果。同一原因有多个来源时，按具体失败处判定 `origin`。例如 ViewImage 的 `size_limit` 在文件过大时归为 `user`，在分配内存失败时归为 `internal`。GenerateVideo 和 GenerateAudio 发出过下载请求时，失败记录还带三项：最后一次下载请求的 HTTP 状态码 `http_status`（没有收到响应为 null）、传输错误类型 `transport_error`（`dns`、`connect`、`tls`、`write`、`read` 或 `other`），以及下载请求次数 `attempts`；不记 URL。对方回了错误状态码导致的 `download_failed` 归为 `external_service`。GenerateImage 的请求收到响应或在传输中失败时，失败记录同样带 `http_status` 和 `transport_error`，取自最后一次请求；另带 `answered_with`（图片怎样返回：`b64_json`、`data_url`、`https_url`，或被拒绝的 `http_url`、`refused_url`；没有取得图片应答为 null）和下载次数 `attempts`（0 表示最后一次请求是生成请求）。图片保存成功时以 info 记 `host_tool.image_saved`，带同样的 `answered_with` 和 `attempts`。两条都不记网址和主机名。ViewImage 的 `completion_failed` 带服务商的 `http_status` 和拒绝类别 `category`，传输失败时带 `transport_error`（取自补全的传输阶段）。图片结果写不进 Host 自己的结果缓冲时，模型看到的仍是 `outcome_unknown`，记录的原因是 `capacity`、`origin=internal`。用户取消记为 info。

@@ -308,6 +308,7 @@ Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两
 - Host 或 AgentCore 进程退出时，当前同步 Run 标记 `interrupted`，不得伪装完成；
 - 崩溃后不得自动重放可能产生副作用的工具；
 - AgentCore checkpoint export/restore 已接入 Application 重启后的 Conversation 恢复；它不是 transcript 重放，不恢复 checkpoint 之后未完成的 Run，不自动重放工具、permission 或结果不确定的 mutation；
+- 共享任务的对话以共享会话为准：checkpoint 只在没有别人写过时使用，否则从共享会话打开，另一个应用续写、回退或压缩的结果照样生效，被回退的内容不会回来。先看到、再发送：消息发出前共享会话里出现了没显示过的内容时，先载入，消息退回输入框，一字不少。没能进入共享会话的一轮仍然看得到，并写明原因。checkpoint 读不了时，只有确认每一轮都在共享会话里才自动改用它，并提示“本会话允许”的授权需要重新确认；拿不准时由用户选择；
 - async pending、可恢复 suspend/resume 和执行进程崩溃后的 in-flight Run 恢复仍属于后续 capability；
 - 成本预算、轮数上限或工具循环熔断后，Task 进入等待用户状态，只有用户明确继续后才创建新 Run。
 

@@ -26,7 +26,8 @@
 //! Three things, checked in this order:
 //!
 //!   * a pause, after `loop_losses` losses within `loop_window_ms`, failed
-//!     starts included and orderly stops not. Only `restart` ends it: a
+//!     starts included and orderly stops not, or at once when a process says
+//!     it will not run as it was started. Only `restart` ends it: a
 //!     process that keeps being lost is not started again until someone asks
 //!     for it in so many words;
 //!   * a deferral, after a loss judged `resource_exhaustion`. It ends at the
@@ -228,6 +229,12 @@ pub const Policy = struct {
         return .available;
     }
 
+    /// A process said that the next one started the same way would not run
+    /// either: none is until someone asks.
+    pub fn pause(self: *Policy) void {
+        self.paused = true;
+    }
+
     /// Someone asked for the process in so many words: every count starts
     /// over, and nothing holds the next start back.
     pub fn restart(self: *Policy) void {
@@ -277,6 +284,16 @@ test "low and recovered leave a band between them" {
     try testing.expect(recovered(.{ .available_bytes = 5_000, .limit_bytes = 100_000 }));
     // No overflow at the largest readings.
     try testing.expect(recovered(.{ .available_bytes = std.math.maxInt(u64), .limit_bytes = std.math.maxInt(u64) }));
+}
+
+test "a process that will not run as it was started is not started again until someone asks" {
+    var policy: Policy = .{};
+    policy.pause();
+    try testing.expectEqual(Availability.paused, policy.availability(0));
+    // No time passing ends it.
+    try testing.expectEqual(Admission.paused, policy.admit(loop_window_ms * 1_000, null).admission);
+    policy.restart();
+    try testing.expectEqual(Admission.start, policy.admit(1, null).admission);
 }
 
 test "a deferral answers at once and ends when the machine has room again" {

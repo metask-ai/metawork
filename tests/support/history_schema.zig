@@ -47,6 +47,20 @@ pub fn parameterBytes(items: []const sql.Mutation) usize {
 /// out, exactly as the build that wrote that store would have. A migration
 /// that only changes a constraint adds nothing here.
 const added_columns = [_]struct { column: []const u8, version: usize }{
+    .{ .column = "share_state", .version = 37 },
+    .{ .column = "shared_session_id", .version = 37 },
+    .{ .column = "share_origin", .version = 37 },
+    .{ .column = "share_root", .version = 37 },
+    .{ .column = "share_published", .version = 37 },
+    .{ .column = "share_deleting", .version = 37 },
+    .{ .column = "synced_title", .version = 37 },
+    .{ .column = "synced_archived", .version = 37 },
+    .{ .column = "own_content_id", .version = 37 },
+    .{ .column = "own_count", .version = 37 },
+    .{ .column = "own_tail_digest", .version = 37 },
+    .{ .column = "checkpoint_told_run_id", .version = 37 },
+    .{ .column = "checkpoint_told_compact_id", .version = 37 },
+    .{ .column = "shared_copy", .version = 37 },
     .{ .column = "updated_output_contents_json", .version = 35 },
     .{ .column = "mcp_tool_name", .version = 34 },
     .{ .column = "checkpoint_context_source_id", .version = 33 },

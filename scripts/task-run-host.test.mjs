@@ -692,6 +692,31 @@ test("Restart lets the execution process start again and continues nothing; shut
   assert.equal(notices(t("feedback.unconfirmed")), 0);
 });
 
+for (const [refusal, restarts] of [
+  ["shared_folder_moved", 1],
+  ["shared_folder_unusable", 0],
+])
+  test(`${refusal}: why nothing runs is said over the conversation, with what helps`, async (ctx) => {
+    const app = await renderApp(ctx, {
+      setup: (task, snapshot) => {
+        lostTask(task, snapshot);
+        snapshot.execution.refusal = refusal;
+      },
+    });
+    await screen.findByText(t(`run.execution_refused.${refusal}`));
+    screen.getByText(t(`run.execution_refused.${refusal}_help`));
+    const buttons = screen.queryAllByRole("button", {
+      name: t("run.restart_execution"),
+    });
+    assert.equal(buttons.length, restarts);
+    if (restarts === 0) return;
+    fireEvent.click(buttons[0]);
+    await waitFor(() =>
+      assert.equal(app.named(command.restartExecution).length, 1),
+    );
+    await app.answer(command.restartExecution, { outcome: "resumed" });
+  });
+
 test("an edit whose answer is lost says it is unconfirmed and leaves the draft", async (ctx) => {
   const app = await renderApp(ctx, { setup: editableTask });
   const before = app.refreshes.length;

@@ -30,6 +30,23 @@ pub const Expectation = struct {
     last_run_id: u64,
     last_compact_id: u64,
     model: []const u8,
+    /// What AgentCore named at the export, where that is not the last Run and
+    /// compaction above: a Session opened from the shared copy counts from none.
+    told: ?checkpoint.OperationIds = null,
+    /// How many messages the Host's record says it holds. Asked for where
+    /// AgentCore names no Run or compaction to go by.
+    message_count: ?u64 = null,
+
+    /// Whether the restored Session has as much as the record says.
+    /// `described` has the record's Run and compaction already. `whole`: the
+    /// checkpoint of a saved Session holds every message. Any other may hold
+    /// only what the last compaction kept, and never more than there was.
+    fn holds(self: *const Expectation, described: *const checkpoint.Description, whole: bool) bool {
+        const named = described.told.last_run_id == self.last_run_id and described.told.last_compact_id == self.last_compact_id;
+        if (named) return true;
+        const recorded = self.message_count orelse return false;
+        return if (whole) described.message_count == recorded else described.message_count <= recorded;
+    }
 };
 
 pub const Stage = enum {
@@ -50,6 +67,11 @@ pub const FailureReason = enum {
     checkpoint_unsupported,
     checkpoint_incompatible,
     logical_session_conflict,
+    session_handoff_in_progress,
+    checkpoint_superseded,
+    transcript_format_unsupported,
+    /// The checkpoint was read, and the saved copy could not be written.
+    saved_copy_io,
     mcp_not_refreshed,
     cancelled,
     io_failed,
@@ -177,6 +199,9 @@ const SourceAdapter = struct {
     }
 };
 
+/// The restored Session goes on saving to the saved Session it came from.
+pub const Saved = struct { sync_gate: bool };
+
 pub fn restore(
     allocator: std.mem.Allocator,
     api: sdk.Api,
@@ -186,6 +211,7 @@ pub fn restore(
     limits: checkpoint.Limits,
     source: Source,
     expectation: Expectation,
+    saved: ?Saved,
 ) Outcome {
     checkpoint.validateLimits(limits) catch
         return .{ .failure = dependencyFailure(.restore) };
@@ -210,7 +236,15 @@ pub fn restore(
     var raw_session: ?*wire.SessionHandle = null;
     var encoded_report = emptyOwnedBytes();
     var diagnostic = emptyOwnedBytes();
-    const status_code = api.sessionControl().restore()(
+    const status_code = if (saved) |how| initialized: {
+        const initialize = api.sessionControl().initialize() orelse return .{ .failure = dependencyFailure(.restore) };
+        var outer = std.mem.zeroes(wire.SessionInitializeConfigV1);
+        outer.struct_size = @sizeOf(wire.SessionInitializeConfigV1);
+        outer.restore_config = &config;
+        outer.restore_transcript = 1;
+        outer.sync_gate_code = if (how.sync_gate) wire.SYNC_GATE_ON else wire.SYNC_GATE_OFF;
+        break :initialized initialize(runtime, &outer, callbacks, &raw_session, &encoded_report, &diagnostic);
+    } else api.sessionControl().restore()(
         runtime,
         &config,
         callbacks,
@@ -222,6 +256,8 @@ pub fn restore(
     releaseOwned(api, &diagnostic);
     const status = sdk.Status.fromCode(status_code) catch {
         releaseOwned(api, &encoded_report);
+        // One this build does not know: somebody else has the saved Session.
+        if (saved != null and raw_session == null) return .{ .failure = reusableFailure(.restore, .logical_session_conflict) };
         return failWithCandidate(api, raw_session, dependencyFailure(.restore));
     };
     if (!diagnostic_valid) {
@@ -242,6 +278,8 @@ pub fn restore(
             }
             return .{ .failure = failure };
         }
+        if (saved != null and status == .checkpoint_io and adapter.failure == .none)
+            return .{ .failure = reusableFailure(.restore, .saved_copy_io) };
         return .{ .failure = failureForStatus(status, adapter.failure) };
     }
     const candidate = raw_session orelse {
@@ -283,6 +321,7 @@ pub fn restore(
         .last_run_id = expectation.last_run_id,
         .last_compact_id = expectation.last_compact_id,
         .model = expectation.model,
+        .told = expectation.told orelse .{ .last_run_id = expectation.last_run_id, .last_compact_id = expectation.last_compact_id },
     };
     var description = switch (checkpoint.describe(allocator, api, candidate, expected_description)) {
         .success => |value| value,
@@ -290,6 +329,10 @@ pub fn restore(
             return failWithCandidate(api, candidate, mapDescriptionFailure(failure));
         },
     };
+    if (!expectation.holds(&description, saved != null)) {
+        description.deinit();
+        return failWithCandidate(api, candidate, reusableFailure(.describe, .checkpoint_incompatible));
+    }
     if (!std.mem.eql(u8, description.session_id, expectation.logical_session_id) or
         description.origin != .restored or
         description.lifecycle != .idle or
@@ -381,6 +424,9 @@ fn failureForStatus(status: sdk.Status, local: LocalSourceFailure) Failure {
         .checkpoint_unsupported => reusableFailure(.restore, .checkpoint_unsupported),
         .checkpoint_incompatible => reusableFailure(.restore, .checkpoint_incompatible),
         .logical_session_conflict => reusableFailure(.restore, .logical_session_conflict),
+        .session_handoff_in_progress => reusableFailure(.restore, .session_handoff_in_progress),
+        .checkpoint_superseded => reusableFailure(.restore, .checkpoint_superseded),
+        .transcript_format_unsupported => reusableFailure(.restore, .transcript_format_unsupported),
         .mcp_not_refreshed => reusableFailure(.restore, .mcp_not_refreshed),
         .checkpoint_io => switch (local) {
             .cancelled => reusableFailure(.restore, .cancelled),
@@ -408,8 +454,6 @@ fn failureForStatus(status: sdk.Status, local: LocalSourceFailure) Failure {
         .message_position_out_of_range,
         .not_user_message,
         .message_position_compacted,
-        .checkpoint_superseded,
-        .transcript_format_unsupported,
         .ok,
         => dependencyFailure(.restore),
     };
@@ -518,6 +562,9 @@ test "restore status mapping keeps checkpoint failures retryable" {
         .{ .status = .checkpoint_unsupported, .reason = .checkpoint_unsupported },
         .{ .status = .checkpoint_incompatible, .reason = .checkpoint_incompatible },
         .{ .status = .logical_session_conflict, .reason = .logical_session_conflict },
+        .{ .status = .session_handoff_in_progress, .reason = .session_handoff_in_progress },
+        .{ .status = .checkpoint_superseded, .reason = .checkpoint_superseded },
+        .{ .status = .transcript_format_unsupported, .reason = .transcript_format_unsupported },
         .{ .status = .mcp_not_refreshed, .reason = .mcp_not_refreshed },
     };
     for (cases) |case| {
@@ -562,6 +609,7 @@ test "restore rejects an oversized expected model before touching AgentCore" {
             .last_compact_id = 0,
             .model = &oversized_model,
         },
+        null,
     );
     switch (outcome) {
         .failure => |failure| {
@@ -572,5 +620,29 @@ test "restore rejects an oversized expected model before touching AgentCore" {
             );
         },
         .success => return error.TestUnexpectedResult,
+    }
+}
+
+test "a checkpoint that names no Run or compaction has the messages its record says" {
+    const Case = struct { told: checkpoint.OperationIds, recorded: ?u64, whole: bool = true, held: bool };
+    for ([_]Case{
+        .{ .told = .{ .last_run_id = 5, .last_compact_id = 2 }, .recorded = null, .held = true },
+        .{ .told = .{ .last_run_id = 5, .last_compact_id = 2 }, .recorded = 9, .held = true },
+        .{ .told = .{ .last_run_id = 5, .last_compact_id = 0 }, .recorded = 12, .held = true },
+        .{ .told = .{ .last_run_id = 5, .last_compact_id = 0 }, .recorded = 11, .held = false },
+        .{ .told = .{ .last_run_id = 5, .last_compact_id = 0 }, .recorded = 13, .held = false },
+        .{ .told = .{ .last_run_id = 0, .last_compact_id = 2 }, .recorded = 11, .held = false },
+        .{ .told = .{ .last_run_id = 0, .last_compact_id = 0 }, .recorded = null, .held = false },
+        // No longer shared, it is without what a compaction summed up.
+        .{ .told = .{ .last_run_id = 5, .last_compact_id = 0 }, .recorded = 30, .whole = false, .held = true },
+        .{ .told = .{ .last_run_id = 5, .last_compact_id = 0 }, .recorded = 12, .whole = false, .held = true },
+        .{ .told = .{ .last_run_id = 5, .last_compact_id = 0 }, .recorded = 11, .whole = false, .held = false },
+        .{ .told = .{ .last_run_id = 5, .last_compact_id = 0 }, .recorded = null, .whole = false, .held = false },
+    }) |case| {
+        const expectation: Expectation = .{ .logical_session_id = "s", .checkpoint_generation = 1, .last_run_id = 5, .last_compact_id = 2, .model = "m", .message_count = case.recorded };
+        var described: checkpoint.Description = undefined;
+        described.told = case.told;
+        described.message_count = 12;
+        try std.testing.expectEqual(case.held, expectation.holds(&described, case.whole));
     }
 }

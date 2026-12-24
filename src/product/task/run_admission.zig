@@ -11,6 +11,7 @@ const task_state = @import("product_task_state");
 const task_policy = @import("product_task_policy");
 const task_execution = @import("product_task_execution");
 const task_agent_session = @import("product_task_agent_session");
+const holding = @import("holding.zig");
 const input_queue = @import("input_queue.zig");
 const model_binding = @import("model_binding.zig");
 const recovery_runtime = @import("recovery_runtime.zig");
@@ -183,6 +184,9 @@ pub fn prepareRun(
         .position => |position| position,
         .unavailable => |reason| return switch (reason) {
             .compacted => error.RewindCompacted,
+            // The shared conversation was opened for this edit, and there it
+            // turned out that the turn can no longer be replaced.
+            .continued_elsewhere, .not_in_conversation => error.RewindPositionRejected,
             .no_position, .superseded, .no_message => error.RewindPositionRejected,
         },
     } else null;
@@ -1446,17 +1450,22 @@ fn refuse(self: *Runtime, admission: *Admission, err: anyerror, out: *Out) void 
     switch (admission.origin) {
         .queued => {
             const index = queuedIndex(self, admission) orelse return finishEnding(self, admission, .{ .published = false, .pass_done = false }, out);
-            const unit: task_policy.InputUnit = if (admission.stage == .restore) .queued_restore else .queued_run;
+            // A shared Session being let go for this message is made anew soon.
+            const reopening = refusal == error.RestoreBusy and if (find(self, admission.task_id)) |task| holding.lettingGo(task) else false;
+            const unit: task_policy.InputUnit = if (admission.stage == .restore and !reopening) .queued_restore else .queued_run;
             switch (task_policy.dispose(unit, refusal)) {
                 .wait => |reason| {
                     input_queue.recordInputWaiting(self, admission.task_id, index, reason.?);
                     finishEnding(self, admission, .{ .published = false, .pass_done = true }, out);
                 },
                 .fail => |failure| {
+                    const blocking = if (failure.reason == .session_close_failed) self.sessionCloseBlockers().close_failed else null;
                     input_queue.failWaitingInput(self, admission.task_id, index, .{
-                        .reason = failure.reason,
+                        // No close failed: a shared conversation was not let go
+                        // of, and there is nothing to retry but the message.
+                        .reason = if (failure.reason == .session_close_failed and blocking == null) .shared_conversation_unavailable else failure.reason,
                         .cause = err,
-                        .blocking_task_id = if (failure.reason == .session_close_failed) self.sessionCloseBlockers().close_failed else null,
+                        .blocking_task_id = blocking,
                     });
                     finishEnding(self, admission, .{ .published = true, .pass_done = false }, out);
                 },
@@ -1934,6 +1943,6 @@ pub fn releaseOutcome(outcome: protocol.Outcome, port: ?agent.RuntimePort, out: 
         .restore_inputs => |result| recovery_runtime.releaseRestoreInputs(result, port),
         .persist => |result| if (result == .capture) recovery_runtime.releaseAttemptOutcome(outcome, port),
         // None holds anything to release: a catalog offer is lent.
-        .skills, .removal, .retirement, .initial_catalog => {},
+        .skills, .removal, .deletion_mark, .retirement, .initial_catalog => {},
     }
 }

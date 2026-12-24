@@ -4470,10 +4470,11 @@ fn expectToolCallAfterLostResponse(version: []const u8, framing: []const u8) !vo
 
 /// AgentCore's extended observations a Session opens and never queues.
 const extended_event_prefixes = [_][]const u8{
-    "{\"stream_begin\"",       "{\"set_current_tool\"",    "{\"clear_current_tool\"",
-    "{\"ui_request_pending\"", "{\"ui_request_resolved\"", "{\"policy_decision\"",
-    "{\"context_projection\"", "{\"config_changed\"",      "{\"session_lifecycle\"",
-    "{\"agent_lifecycle\"",    "{\"tasks_changed\"",       "{\"environment_fault\"",
+    "{\"stream_begin\"",          "{\"set_current_tool\"",    "{\"clear_current_tool\"",
+    "{\"ui_request_pending\"",    "{\"ui_request_resolved\"", "{\"policy_decision\"",
+    "{\"context_projection\"",    "{\"config_changed\"",      "{\"session_lifecycle\"",
+    "{\"agent_lifecycle\"",       "{\"tasks_changed\"",       "{\"environment_fault\"",
+    "{\"session_title_updated\"", "{\"notification\"",
 };
 
 const ScriptedRun = struct {

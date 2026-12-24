@@ -106,6 +106,9 @@ const TASK_INTERNAL_MODULES = [
   "product_task_view",
   "product_task_terminal",
   "product_task_checkpoint_record",
+  "product_task_shared_session",
+  "product_task_sharing",
+  "product_task_sharing_job",
   "product_task_checkpoint_store",
 ];
 
@@ -181,6 +184,13 @@ const TASK_EXPORTS = [
   "ApprovalRequest",
   "CreateEntry",
   "CreateReport",
+  // Sharing a Task's saved session (docs/product-architecture.md §4.10):
+  // the id and directory Control creates the Task with, and the sessions a
+  // crash may have kept from being made, which Application looks for.
+  "SharedCreate",
+  "newSharedSessionId",
+  "UnmadeSession",
+  "SharedSessionPresence",
   "scrubPreservedHistory",
   "HandoffLink",
   "PreparedModelIntent",
@@ -293,6 +303,7 @@ const TASK_EXPORTS = [
   "FileReferenceRange",
   "ProjectionError",
   "max_permission_presentation_bytes",
+  "max_shared_path_bytes",
   "ProjectionText",
   "FileOpenKind",
   "FileOpen",
@@ -301,6 +312,16 @@ const TASK_EXPORTS = [
   "writeSendInputResult",
   "writeInputAcceptance",
   "ModelSelectionAvailability",
+  // A shared conversation's events and actions, which Control sends to
+  // `stepSharing` and carries out (control/shared_tasks.zig). Pure values.
+  "sharing",
+  // A change of the shared copy, which Control asks AgentCore for on a thread
+  // of its own (task/shared_changes.zig), and what a look at the copy says.
+  "PreparedSharedChange",
+  "SharedTold",
+  // The side that has the Session: what Control borrows to ask AgentCore
+  // (control/shared_holder.zig).
+  "holding",
   "history",
   "checkpoint_store",
   // The id that names what AgentCore keeps for a Session, and its check:

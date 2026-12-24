@@ -11,9 +11,11 @@ const std = @import("std");
 const root = @import("../session.zig");
 const binding = @import("binding.zig");
 const contract = @import("agent_contract");
+const handoff = contract.handoff;
 const port = contract.port;
 const surface = contract.surface;
 const session_control = contract.control;
+const saved_change = contract.saved_change;
 const catalog = @import("agent_catalog");
 const mcp_catalog = @import("agent_mcp_catalog");
 const mcp_runtime = @import("agent_mcp_runtime");
@@ -23,6 +25,7 @@ const delivery = @import("agent_present_files");
 const sdk = @import("metask_agentcore");
 const media_job = contract.media_job;
 const mcp_manage = contract.mcp_manage;
+const shared_access = contract.shared_access;
 
 fn sessionOf(context: ?*anyopaque) *root.Session {
     return @ptrCast(@alignCast(context.?));
@@ -209,6 +212,16 @@ const session_vtable: port.SessionPort.VTable = .{
             return sessionOf(context).conversationBounds();
         }
     }.call,
+    .confirm_synced = struct {
+        fn call(context: ?*anyopaque, content_id: []const u8) (surface.Error || std.mem.Allocator.Error)!surface.SyncConfirmation {
+            return sessionOf(context).confirmSynced(content_id);
+        }
+    }.call,
+    .saved_turns = struct {
+        fn call(context: ?*anyopaque, allocator: std.mem.Allocator, session_id: []const u8, from: u64) (surface.Error || std.mem.Allocator.Error)!?surface.SavedTurns {
+            return sessionOf(context).savedTurns(allocator, session_id, from);
+        }
+    }.call,
     .rewind_to_user_message = struct {
         fn call(context: ?*anyopaque, position: u64) surface.Error!surface.RewindOutcome {
             return sessionOf(context).rewindToUserMessage(position);
@@ -319,6 +332,11 @@ const session_vtable: port.SessionPort.VTable = .{
             return sessionOf(context).copyPendingUiRequest(allocator);
         }
     }.call,
+    .answer_handoff = struct {
+        fn call(context: ?*anyopaque, answer: handoff.Answer) surface.Error!handoff.Result {
+            return sessionOf(context).answerHandoff(answer);
+        }
+    }.call,
     .export_checkpoint = struct {
         fn call(
             context: ?*anyopaque,
@@ -392,6 +410,11 @@ const runtime_vtable: port.RuntimePort.VTable = .{
             };
         }
     }.call,
+    .poll_handoffs = struct {
+        fn call(context: ?*anyopaque, route_ids: []const u64, allocator: std.mem.Allocator) (surface.Error || std.mem.Allocator.Error)![]handoff.Polled {
+            return runtimeOf(context).pollHandoffs(route_ids, allocator);
+        }
+    }.call,
     .activate_mcp = struct {
         fn call(context: ?*anyopaque) (surface.Error || std.mem.Allocator.Error)!surface.McpActivationOutcome {
             return runtimeOf(context).activateMcp();
@@ -424,6 +447,30 @@ const runtime_vtable: port.RuntimePort.VTable = .{
     .probe_mcp = struct {
         fn call(context: ?*anyopaque, input: *mcp_runtime.Input) (surface.Error || std.mem.Allocator.Error)!surface.McpActivationOutcome {
             return runtimeOf(context).probeMcp(input);
+        }
+    }.call,
+    .look_at_shared = struct {
+        fn call(context: ?*anyopaque, arena: std.mem.Allocator, request: shared_access.LookRequest) (surface.Error || std.mem.Allocator.Error)!shared_access.LookAnswer {
+            const runtime = runtimeOf(context);
+            const raw = try runtime.beginSharedCall();
+            defer runtime.endSharedCall();
+            return shared_access.look(arena, runtime.api, raw, request);
+        }
+    }.call,
+    .read_shared = struct {
+        fn call(context: ?*anyopaque, arena: std.mem.Allocator, request: shared_access.ReadRequest) (surface.Error || std.mem.Allocator.Error)!shared_access.ReadAnswer {
+            const runtime = runtimeOf(context);
+            const raw = try runtime.beginSharedCall();
+            defer runtime.endSharedCall();
+            return shared_access.read(arena, runtime.api, raw, request);
+        }
+    }.call,
+    .request_shared_handoff = struct {
+        fn call(context: ?*anyopaque, arena: std.mem.Allocator, request: shared_access.HandoffRequest) (surface.Error || std.mem.Allocator.Error)!shared_access.HandoffAnswer {
+            const runtime = runtimeOf(context);
+            const raw = try runtime.beginSharedCall();
+            defer runtime.endSharedCall();
+            return shared_access.requestHandoff(arena, runtime.api, raw, request);
         }
     }.call,
     .query_skill_catalog = struct {
@@ -477,6 +524,11 @@ const runtime_vtable: port.RuntimePort.VTable = .{
             var owned = restoreInputsOwned(inputs);
             defer inputs.* = undefined;
             return owned.deinit();
+        }
+    }.call,
+    .change_saved = struct {
+        fn call(context: ?*anyopaque, target: saved_change.Target, change: saved_change.Change) saved_change.Outcome {
+            return runtimeOf(context).changeSaved(target, change);
         }
     }.call,
 };

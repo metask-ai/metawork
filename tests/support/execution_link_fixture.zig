@@ -54,6 +54,9 @@
 //!   * `--data-root=<path>` -- as the application passes it: fault capture
 //!     is installed with the execution role, and executing Runs leave
 //!     breadcrumbs, the way the application's execution half does it.
+//!   * `--sessions-root=<path>`, `--sessions-closed=<pattern>` -- as the
+//!     application passes them: this process refuses to run, as the
+//!     application's execution half does, when they do not belong together.
 //!   * `--crash-in-run` -- a Run traps while it executes, on the worker
 //!     thread executing it.
 //!   * `--spawn-grandchild=<path>` -- once the link is served, start this
@@ -232,14 +235,21 @@ const FakeRuntime = struct {
     io: std.Io,
     runtime: ?*agent.Runtime = null,
     shutdown_error: ?agent.Error = null,
+    refusal: ?agent_link.rpc.StartRefusal = null,
+    shared: ?@import("app_execution_host").SharedSessions = null,
 
     fn factory(self: *FakeRuntime) execution_server.Factory {
-        return .{ .context = self, .create_fn = create };
+        return .{ .context = self, .create_fn = create, .refusal_fn = whyRefused };
+    }
+
+    fn whyRefused(context: ?*anyopaque) ?agent_link.rpc.StartRefusal {
+        const self: *FakeRuntime = @ptrCast(@alignCast(context.?));
+        return self.refusal;
     }
 
     fn create(context: ?*anyopaque, notifier: agent.EventReadyNotifier) ?execution_server.Runtime {
         const self: *FakeRuntime = @ptrCast(@alignCast(context.?));
-        if (self.flags.no_runtime) return null;
+        if (self.flags.no_runtime or self.refusal != null) return null;
         const callbacks = execution_server.callbackTableForTesting(notifier);
         switch (self.flags.callback_state) {
             .open => {},
@@ -277,11 +287,15 @@ const FakeRuntime = struct {
             for (bytes, 0..) |*byte, index| byte.* = @truncate(index % 251);
             lifecycle_fixture.fake_core.checkpoint_payload = bytes;
         }
-        const limits: agent.Limits = .{
+        var limits: agent.Limits = .{
             .log_sink = logging.sink(),
             .max_sessions = 8,
             .event_ready_notifier = notifier,
             .session_id_floor = self.flags.session_id_floor,
+        };
+        if (self.flags.canonical_core) if (self.shared) |shared| {
+            limits.state_dir = std.fs.path.join(std.heap.c_allocator, &.{ self.flags.data_root orelse return null, "agentcore" }) catch return null;
+            limits.shared_sessions = .{ .directory = shared.place(), .writer_product = "metawork", .write_patterns = shared.closed };
         };
         const runtime = if (self.flags.canonical_core)
             agent.Runtime.init(self.io, std.heap.c_allocator, limits) catch return null
@@ -707,6 +721,12 @@ pub fn main(init: std.process.Init) !void {
 
     lifecycle_fixture.use(std.heap.c_allocator, init.io);
     var fake: FakeRuntime = .{ .flags = flags, .io = init.io };
+    if (@import("app_execution_host").sharedSessions(init.minimal.args, init.arena.allocator())) |shared| {
+        fake.shared = shared;
+    } else |err| switch (err) {
+        error.InvalidSharedSessions => fake.refusal = .shared_sessions_arguments,
+        error.OutOfMemory => return err,
+    }
     // The link's allocations go through the window; the fake Core's do not.
     var window: starvation.Starvation = .{ .child = std.heap.c_allocator };
     if (flags.starve_trigger) |trigger| {

@@ -35,7 +35,12 @@ const file_target = @import("product_control_file_target");
 const media_source = @import("product_control_media_source");
 const file_action = @import("file_action.zig");
 const permission_job = @import("permission_job.zig");
+pub const shared_tasks = @import("shared_tasks.zig");
+pub const shared_watch = @import("shared_watch.zig");
+const shared_holder = @import("shared_holder.zig");
+const shared_page = @import("shared_page.zig");
 const title_job = @import("title_job.zig");
+const shared_change_job = @import("shared_change_job.zig");
 const permission_review = @import("product_permission_review");
 const agent_protocol = @import("product_agent_protocol_adapter");
 const attachment_staging = @import("product_attachment_staging");
@@ -245,6 +250,12 @@ const input_admission_dispositions = struct {
 
 test {
     _ = task_rejection;
+    _ = shared_tasks;
+    _ = shared_watch;
+    _ = shared_page;
+    _ = @import("shared_reading.zig");
+    _ = shared_change_job;
+    _ = shared_holder;
 }
 test "Product ownership: input admission dispositions are pinned (S0 table a)" {
     for (input_admission_dispositions.rows) |row| {
@@ -761,6 +772,15 @@ pub const ExecutionStatus = struct {
     /// Whether `restartExecution` would let an ask start a process that it
     /// would not start now.
     restart_available: bool,
+    /// Why the process will not run as this window starts it, while starts are
+    /// paused for that.
+    refusal: ?ExecutionRefusal = null,
+};
+pub const ExecutionRefusal = enum {
+    /// The shared folder is no longer where it was when the window started.
+    shared_folder_moved,
+    /// It cannot be used with what this window decided about it.
+    shared_folder_unusable,
 };
 pub const ExecutionRestart = enum { resumed, not_held, shutting_down };
 pub const ExecutionStatusPort = struct {
@@ -992,7 +1012,12 @@ pub const Configuration = struct {
     unattended_wait_timer: UnattendedWaitTimer = .{},
     /// The history writer's readback backoff (history_writer.zig).
     history_readback_timer: history_writer.ReadbackTimer = .{},
+    /// Once a second while a Task has a shared Session (shared_holder.zig).
+    shared_session_timer: shared_holder.Timer = .{},
+    /// For quitting while a call about a shared conversation does not end.
+    end_execution: shared_holder.EndExecution = .{},
     mcp_refresh_timer: McpRefreshTimer = .{},
+    shared_watch: shared_watch.Configuration = .{},
     mcp_catalog: ?product_mcp.Catalog = null,
     schedule_persistence: SchedulePersistence = .{},
     task_persistence: TaskPersistence = .{},
@@ -1938,6 +1963,58 @@ pub const CleanupPort = struct {
     remove_workspace_fn: *const fn (*anyopaque, []const u8) void,
 };
 
+/// Application's answer whether a Task created now is shared with other
+/// products. Not whether the shared directory is in use at all: Tasks already
+/// in it stay there either way.
+pub const SharingPort = struct {
+    context: *anyopaque,
+    /// The shared directory's real path, borrowed for the call that asked.
+    /// Null keeps the new Task in MetaWork alone.
+    new_task_root_fn: *const fn (*anyopaque) ?[]const u8,
+    /// Why it does, for Settings. Null while that is not known, and when
+    /// nothing shows it. Never `directory_missing`: that is found out here.
+    not_shared: ?NewTasksNotShared = null,
+    folder: SharedFolder = .usable,
+};
+
+/// The shared directory, to someone whose Task is in it.
+pub const SharedFolder = enum {
+    /// Also when nothing is known of it yet.
+    usable,
+    /// Whether it can be used is still being found out.
+    confirming,
+    /// It cannot, for as long as this window runs.
+    not_this_run,
+};
+
+/// What there is to show for new Tasks not being shared.
+pub const NewTasksNotShared = struct {
+    reason: Reason,
+    /// The directory MetaCodes uses, or else the shared one. As long-lived as
+    /// the port. Null when there is none to show.
+    path: ?[]const u8,
+
+    pub const Reason = enum {
+        /// MetaCodes is set up to keep its sessions in another directory.
+        metacodes_elsewhere,
+        /// MetaCodes cannot write the shared directory and went back to its
+        /// earlier one.
+        metacodes_fell_back,
+        /// The shared directory is not on this machine's own disk.
+        network_path,
+        /// Whether the shared directory can be used is still being found out.
+        confirming,
+        /// That was not found out in time for this run of the window.
+        unconfirmed,
+        /// The shared directory was used and is not there now, as when its
+        /// drive is not connected.
+        directory_missing,
+    };
+};
+
+pub const UnmadeSession = task_runtime.UnmadeSession;
+pub const SharedSessionPresence = task_runtime.SharedSessionPresence;
+
 /// What the cleaner leaves alone when it goes through the directories at start.
 pub const CleanupKeeps = struct {
     session_ids: []product_task.SessionId,
@@ -1986,6 +2063,8 @@ pub const Runtime = struct {
     drafts_port: ?DraftsPort = null,
     /// Set by Application while its cleaner runs.
     cleanup_port: ?CleanupPort = null,
+    /// Set by Application while sharing is switched on.
+    sharing_port: ?SharingPort = null,
     /// Set by Application when an execution link supervises the process
     /// Runs execute in; null means nothing holds starts back (#701 P3).
     execution_status: ?ExecutionStatusPort = null,
@@ -2004,6 +2083,8 @@ pub const Runtime = struct {
     change_notifier: ChangeNotifier,
     run_notifier: RunNotifier,
     system_time_zone: SystemTimeZone = .{},
+    /// The shared Sessions this process has, and giving them up.
+    shared_holder: shared_holder.Holder = .{},
     unattended_wait_timer: UnattendedWaitTimer = .{},
     /// What the timer is armed at, so a pass that changes nothing re-arms
     /// nothing. Cleared when it fires.
@@ -2037,6 +2118,8 @@ pub const Runtime = struct {
     output_store: ?*product_task.output_store.Store,
     file_change_executor: ?*executor_impl.Executor,
     file_change_lane: ?*file_change_io.Lane,
+    /// Who has the conversations Tasks share, and what was written there.
+    shared_watch: shared_watch.Watch = .{},
     shutting_down: bool = false,
     executor_shutdown: bool = false,
     attachment_executor_shutdown: bool = false,
@@ -2081,6 +2164,7 @@ pub const Runtime = struct {
     pending_file_saves: [file_action.max_in_flight]?struct { id: u64, input: file_action.Input } = @splat(null),
     permission_jobs: permission_job.Jobs = .{},
     automatic_title_jobs: title_job.Jobs = .{},
+    shared_change_jobs: shared_change_job.Jobs = .{},
     mcp: ?mcp_runtime.Runtime = null,
 
     pub fn init(
@@ -2348,6 +2432,7 @@ pub const Runtime = struct {
             .run_notifier = configuration.run_notifier,
             .unattended_wait_timer = configuration.unattended_wait_timer,
             .history_writer = .{ .timer = configuration.history_readback_timer, .health = task_persistence_health },
+            .shared_holder = .{ .timer = configuration.shared_session_timer, .end_execution = configuration.end_execution },
             .run_clock = configuration.run_clock,
             .run_trace = configuration.run_trace,
             .inbox = .init(allocator),
@@ -2373,6 +2458,7 @@ pub const Runtime = struct {
         };
         io.random(&control.office_cursor_secret);
         control.inbox.log_sink = configuration.log_sink;
+        control.shared_watch.configuration = configuration.shared_watch;
         skill_owned = false;
         executor_owned = false;
         approval_executor_owned = false;
@@ -4171,7 +4257,14 @@ pub const Runtime = struct {
             .workspace => workspace_id,
         };
         _ = self.task_runtime.setProject(prepared.id(), project_id) catch unreachable;
-        try self.history_writer.commitBestEffort();
+        if (self.task_runtime.sharesSession(prepared.id())) {
+            // A session is made only under an id the history is known to hold.
+            // Otherwise the Task is created all the same, sharing nothing.
+            self.history_writer.commitIfConfigured(.projection) catch {
+                self.task_runtime.giveUpSharing(prepared.id());
+                try self.history_writer.commitBestEffort();
+            };
+        } else try self.history_writer.commitBestEffort();
         const task_id = prepared.complete(self);
         if (permission == .interactive) self.rememberTaskModelPreference(task_id);
         self.bumpRevision();
@@ -4239,6 +4332,60 @@ pub const Runtime = struct {
 
     pub fn setCleanupPort(self: *Runtime, port: ?CleanupPort) void {
         self.cleanup_port = port;
+    }
+
+    pub fn setSharingPort(self: *Runtime, port: ?SharingPort) void {
+        self.sharing_port = port;
+    }
+
+    /// Main thread: what Application has to say of the shared directory now.
+    pub fn setSharedFolder(self: *Runtime, not_shared: ?NewTasksNotShared, folder: SharedFolder) void {
+        const port = if (self.sharing_port) |*port| port else return;
+        const same = if (port.not_shared) |before| if (not_shared) |after|
+            before.reason == after.reason and std.mem.eql(u8, before.path orelse "", after.path orelse "")
+        else
+            false else not_shared == null;
+        if (same and port.folder == folder) return;
+        port.not_shared = not_shared;
+        port.folder = folder;
+        self.bumpRevision();
+    }
+
+    /// Why a Task created now is not shared, while there is something to show.
+    /// What Application says goes before what was found out in the directory.
+    pub fn newTasksNotShared(self: *const Runtime) ?NewTasksNotShared {
+        const port = self.sharing_port orelse return null;
+        if (port.not_shared) |reason| return reason;
+        return .{ .reason = .directory_missing, .path = self.shared_watch.folder_gone orelse return null };
+    }
+
+    /// Whether a Task is being opened or worked on. A Task that merely is open
+    /// is not.
+    pub fn hasActiveTaskOperation(self: *const Runtime) bool {
+        return self.task_runtime.hasActiveOperation(null);
+    }
+
+    /// The sessions a crash may have kept from being made, for Application to
+    /// look for. The caller's, each `root` too.
+    pub fn unmadeSharedSessions(self: *const Runtime, allocator: std.mem.Allocator) std.mem.Allocator.Error![]UnmadeSession {
+        return self.task_runtime.unmadeSharedSessions(allocator);
+    }
+
+    /// Main thread: what looking for one of them found.
+    pub fn settleUnmadeSharedSession(self: *Runtime, session: *const UnmadeSession, presence: SharedSessionPresence) void {
+        if (!self.task_runtime.settleUnmadeSharedSession(session, presence)) return;
+        self.history_writer.commitProjection();
+        self.bumpRevision();
+    }
+
+    /// The saved session a Task created now shares. Only a person's Task: a
+    /// schedule makes one every time it is due. And only while the history can
+    /// take the session's id before anything is made under it.
+    fn sharedForNewTask(self: *Runtime, permission: TaskPermissionRequest) ?task_runtime.SharedCreate {
+        const port = self.sharing_port orelse return null;
+        if (permission != .interactive or !self.task_persistence.enabled or self.history_writer.gate(.handoff) != .open) return null;
+        const root = port.new_task_root_fn(port.context) orelse return null;
+        return .{ .session_id = task_runtime.newSharedSessionId(self.io), .root = root };
     }
 
     /// Asked at start, before any Session opens. Null while the history was
@@ -4420,7 +4567,9 @@ pub const Runtime = struct {
         };
         const mcp_admission = try self.taskMcpTarget();
         try self.checkMetaskAuthorization(execution_input.target.provider_id);
+        const shared = self.sharedForNewTask(permission);
         const task_input: task_runtime.CreateTaskInput = .{
+            .shared = shared,
             .agent_runtime = self.agent_runtime.*,
             .durable_budget = durable_budget,
             .execution = execution_input,
@@ -4441,7 +4590,9 @@ pub const Runtime = struct {
             .canonical_user_home = self.canonical_user_home orelse "",
             .skill_catalog = catalog_lease,
             .granted_skill_ids = granted_skill_ids.items,
-            .mcp_selection = mcp_admission.selection,
+            // Without a Session there is nothing to select for: its first Run
+            // brings the selection, as after a restart.
+            .mcp_selection = if (shared == null) mcp_admission.selection else null,
             .mcp_authority = taskMcpAuthorityFor(mcp_admission),
             .mcp_digest = mcp_admission.digest,
             .empty_mcp_digest = mcp_runtime.emptyMembershipDigest(),
@@ -5504,6 +5655,10 @@ pub const Runtime = struct {
             return error.UnknownTask;
         if (expected_binding_epoch == 0 or expected_binding_epoch != binding_epoch)
             return error.BindingEpochMismatch;
+        if (self.task_runtime.openSharedForCompact(task_id)) {
+            self.syncLifecycle();
+            return error.RestoreBusy;
+        }
         // Compaction declares that it calls the model, so the Task must hold
         // the current login's credential before it starts. It is admitted
         // through the same plan as every other model entry, including the
@@ -5723,6 +5878,8 @@ pub const Runtime = struct {
             self.taskRuntimeTextProjection(),
         );
         self.history_writer.commitProjection();
+        // The shared copy gets it now, or once it can be written again.
+        _ = self.syncSharedChanges();
         self.bumpRevision();
     }
 
@@ -5846,6 +6003,48 @@ pub const Runtime = struct {
         self.syncLifecycle();
     }
 
+    /// The timer behind watching shared conversations fired.
+    pub fn onSharedWatchTimer(self: *Runtime) void {
+        shared_watch.onTimer(self);
+    }
+
+    /// What the window shows of shared conversations: the open Task and the
+    /// rows in sight. Task ids that share nothing are passed over.
+    pub fn watchShared(self: *Runtime, screen: ?u64, rows: []const u64) Error!void {
+        try shared_watch.attend(self, screen, rows);
+    }
+
+    pub const SharedAction = enum { take_over, confirm, cancel, retry, open_from_copy, dismiss };
+
+    /// What the user did about a conversation another application has. False
+    /// when the Task shares none.
+    pub fn actOnShared(self: *Runtime, task_id: u64, action: SharedAction) bool {
+        if (self.shutting_down) return false;
+        return shared_tasks.send(self, task_id, switch (action) {
+            .take_over => .takeover_pressed,
+            .confirm => .takeover_confirmed,
+            .cancel => .takeover_cancelled,
+            .retry => return shared_watch.retry(self, task_id),
+            .open_from_copy => .open_from_copy,
+            .dismiss => {
+                if (self.task_runtime.dismissSharedNote(task_id)) self.bumpRevision();
+                return self.task_runtime.sharedTarget(task_id) != null;
+            },
+        });
+    }
+
+    /// MetaWork came to the front, or went behind another application.
+    pub fn setInFront(self: *Runtime, in_front: bool) void {
+        shared_watch.setInFront(self, in_front);
+    }
+
+    /// The shared Session timer fired.
+    pub fn onSharedSessionTimer(self: *Runtime) void {
+        if (self.shutting_down) return;
+        self.shared_holder.onTimer(self);
+        self.syncLifecycle();
+    }
+
     /// The history writer's readback timer fired.
     pub fn onHistoryReadbackTimer(self: *Runtime) void {
         self.history_writer.onTimer();
@@ -5890,6 +6089,10 @@ pub const Runtime = struct {
             self.history_writer.commitProjection();
             self.bumpRevision();
         }
+        // A shared Task's Session is let go of, its copy archived, and only
+        // then the Task.
+        if (self.task_runtime.archiveWaitsForSession(task_id)) _ = shared_tasks.send(self, task_id, .{ .let_go = .archive });
+        if (self.syncSharedChanges()) self.bumpRevision();
     }
 
     pub fn markTaskCompletionSeen(
@@ -5908,7 +6111,12 @@ pub const Runtime = struct {
         const mcp_refresh_needed = self.syncLifecycleFacts();
         defer if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();
         defer self.reconcileMcpInstallation(null);
-        const requested = switch (try self.task_runtime.beginDeletion(task_id, self.taskRuntimeOperationEffects())) {
+        const began = self.task_runtime.beginDeletion(task_id, self.taskRuntimeOperationEffects()) catch |err| {
+            // The Task then says why, when it is the shared copy.
+            self.bumpRevision();
+            return err;
+        };
+        const requested = switch (began) {
             .unchanged => false,
             .requested => true,
             .stop_failed => |err| {
@@ -5924,7 +6132,8 @@ pub const Runtime = struct {
         }
 
         const deletion = task_driver.driveDeletions(self);
-        if (requested or deletion.changed) self.bumpRevision();
+        const shared = self.syncSharedChanges();
+        if (requested or shared or deletion.changed) self.bumpRevision();
         if (deletion.failed) |failure| if (failure.task_id == task_id) {
             if (failure.write == .outcome_unknown)
                 return error.TaskPersistenceOutcomeUnknown;
@@ -6208,6 +6417,87 @@ pub const Runtime = struct {
             self.task_runtime.abandonAutomaticTitle(job.work.prepared.identity);
             title_job.Jobs.destroy(job);
         }
+    }
+
+    /// Takes what AgentCore answered about shared copies, and asks for the next
+    /// changes. True when what is shown changed.
+    // guard: reentry-root
+    pub fn syncSharedChanges(self: *Runtime) bool {
+        var changed = false;
+        var durable = false;
+        while (self.shared_change_jobs.reap()) |job| {
+            defer shared_change_job.Jobs.destroy(job);
+            const task_id = job.work.prepared.task_id;
+            const settled = self.task_runtime.settleSharedChange(&job.work.prepared, job.work.outcome);
+            changed = true;
+            durable = durable or settled.durable;
+            // The copy is gone; the Task goes in the deletion pass.
+            if (settled.deletion) _ = shared_tasks.send(self, task_id, .unshared);
+        }
+        if (durable) {
+            self.reapTaskInputResources();
+            self.history_writer.noteDurableChange();
+            self.history_writer.commitProjection();
+        }
+        while (!self.shutting_down and !self.shared_change_jobs.full()) {
+            const prepared = self.task_runtime.prepareNextSharedChange() orelse break;
+            changed = true;
+            _ = self.shared_change_jobs.start(self.allocator, .{
+                .io = self.io,
+                .prepared = prepared,
+                .agent_runtime = self.agent_runtime.*,
+            }, .{}, self.auxiliaryWake()) catch {
+                self.task_runtime.abandonSharedChange(&prepared);
+                var owned = prepared;
+                owned.deinit();
+                break;
+            };
+        }
+        return changed;
+    }
+
+    /// A deletion that was under way keeps its mark in the history, and the
+    /// next start goes on with it.
+    fn shutdownSharedChangeJobs(self: *Runtime) void {
+        while (self.shared_change_jobs.stop()) |job| {
+            defer shared_change_job.Jobs.destroy(job);
+            if (self.task_runtime.settleSharedChange(&job.work.prepared, job.work.outcome).durable) {
+                self.history_writer.noteDurableChange();
+                self.history_writer.commitProjection();
+            }
+        }
+    }
+
+    /// Asks again about a shared copy a deletion could not find anything out
+    /// about.
+    pub fn retrySharedDeletion(self: *Runtime, task_id: u64) Error!void {
+        self.syncLifecycle();
+        if (!try self.task_runtime.retrySharedDeletion(task_id)) return;
+        _ = self.syncSharedChanges();
+        self.bumpRevision();
+    }
+
+    /// Goes on in MetaWork alone with a Task whose shared copy was deleted
+    /// elsewhere.
+    pub fn keepTaskUnshared(self: *Runtime, task_id: u64) Error!void {
+        self.syncLifecycle();
+        if (!self.task_runtime.keepTaskUnshared(task_id)) return error.TaskBusy;
+        _ = shared_tasks.send(self, task_id, .unshared);
+        self.history_writer.noteDurableChange();
+        self.history_writer.commitProjection();
+        self.bumpRevision();
+    }
+
+    /// What a look at a Task's shared copy says of its title and archive mark.
+    pub fn followShared(self: *Runtime, task_id: u64, told: product_task.SharedTold) void {
+        if (self.shutting_down) return;
+        if (self.task_runtime.followShared(task_id, told, self.limits.max_task_title_bytes, self.taskRuntimeTextProjection())) {
+            self.reapTaskInputResources();
+            self.history_writer.noteDurableChange();
+            self.history_writer.commitProjection();
+            self.bumpRevision();
+        }
+        if (self.syncSharedChanges()) self.bumpRevision();
     }
 
     pub fn checkpointStoreHealth(self: *const Runtime) checkpoint_store.Health {
@@ -7141,7 +7431,9 @@ pub const Runtime = struct {
         writer.writeByte('{') catch return error.SnapshotTooLarge;
         if (include_revision) writer.print("\"revision\":\"{d}\",", .{self.revision}) catch return error.SnapshotTooLarge;
         const execution = self.executionStatus();
-        writer.print("\"execution\":{{\"availability\":\"{s}\",\"restartAvailable\":{}}},", .{ @tagName(execution.availability), execution.restart_available }) catch return error.SnapshotTooLarge;
+        writer.print("\"execution\":{{\"availability\":\"{s}\",\"restartAvailable\":{}", .{ @tagName(execution.availability), execution.restart_available }) catch return error.SnapshotTooLarge;
+        if (execution.refusal) |refusal| writer.print(",\"refusal\":\"{t}\"", .{refusal}) catch return error.SnapshotTooLarge;
+        writer.writeAll("},") catch return error.SnapshotTooLarge;
         writer.print("\"capabilities\":{{\"taskHistoryPersistence\":{},\"taskHistoryPersistenceHealth\":\"{s}\",\"taskHistoryRecoveryAvailable\":{},\"retainedTaskHistoryCount\":\"{d}\",\"conversationRecovery\":true,\"executionRebind\":true,\"structuredPlan\":false,\"typedOutputs\":true,\"typedFileChanges\":true,\"persistentWorkspacePermissions\":false,\"permissionProfiles\":{},\"automaticWorkspaces\":{},\"scheduledTasks\":{},\"scheduledTaskPersistence\":{},\"scheduledTaskPersistenceHealth\":\"{s}\",\"scheduledTaskRecoveryAvailable\":{},\"backgroundScheduleWake\":{},\"localSkillManagement\":{},\"skillManagementHealth\":\"{s}\",\"composerSkillVersion\":\"{d}\",\"managementSkillVersion\":\"{d}\",\"customProviderManagement\":{},\"customProviderSecretCapture\":{},\"customModelTest\":{},\"mcpManagement\":{},\"mcpConnectionApproval\":{},\"mcpSecretCapture\":{},\"mcpSecretMaxBytes\":{d},\"mcpOAuth\":{},\"attachments\":{{\"enabled\":{},\"imageFormats\":{s},\"maxFiles\":\"{d}\",\"maxFileBytes\":\"{d}\",\"maxStagedBytes\":\"{d}\"}}}},\"permissions\":{{\"availableProfiles\":", .{
             task_persistence_ready,
             @tagName(self.history_writer.health),
@@ -7194,6 +7486,7 @@ pub const Runtime = struct {
         writer.writeAll(",\"automaticWorkspaceRoot\":") catch
             return error.SnapshotTooLarge;
         try self.writeAutomaticWorkspaceRootConfiguration(writer, text);
+        try snapshot_view.writeSharedFolder(self, writer, text);
         writer.writeAll(",\"mcpConnectors\":") catch return error.SnapshotTooLarge;
         if (self.mcp) |*runtime| try runtime.writeConnectors(writer, .{ .context = text, .contains_sensitive_fn = view_read.Text.containsCallback, .write_json_fn = view_read.Text.writeCallback }) else writer.writeAll("[]") catch return error.SnapshotTooLarge;
         writer.writeAll(",\"mcpInstallation\":") catch return error.SnapshotTooLarge;
@@ -7273,6 +7566,7 @@ pub const Runtime = struct {
         if (self.memory_store) |*store| store.deinit();
         self.scheduled_task_requests.deinit();
         self.memory_requests.deinit();
+        self.shared_watch.deinit(self.allocator);
         self.history_writer.releaseHandoff();
         self.task_runtime.deinitTasks(self.taskRuntimeReleaseEffects());
         self.task_runtime.deinitStorage();
@@ -7297,6 +7591,7 @@ pub const Runtime = struct {
         self.file_actions.deinit();
         self.executor.deinit();
         self.approval_executor.deinit();
+        self.shared_holder.deinit(self.allocator);
         if (self.mcp_executor) |lane| lane.deinit();
         for (&self.preview_media) |*slot| if (slot.*) |image| {
             self.preview_lane.release(image.taken);
@@ -7371,12 +7666,23 @@ pub const Runtime = struct {
         // a Run's terminal is sent only after the events its Session already
         // queued, and only this thread makes room for them: stopping delivery
         // stops the producers waiting, not the terminal.
-        self.executor.shutdownConsuming(.{
-            .context = self,
-            .consume_fn = consumeAgentEventsWhileJoining,
-        });
+        //
+        // A Run is waited for however long it takes: what it did is saved by
+        // the end of it. Once only shared conversations are still being
+        // opened, nothing is lost with the execution process but answers that
+        // do not come.
+        var guard: shared_holder.QuitGuard = .{ .io = self.io, .end = self.shared_holder.end_execution };
+        defer guard.finish();
+        const shares = self.task_runtime.nextSharedTask(0) != null;
+        var joining: Joining = .{ .control = self, .guard = if (shares) &guard else null };
+        self.executor.shutdownConsuming(.{ .context = &joining, .consume_fn = consumeAgentEventsWhileJoining });
+        // A mode being changed is not saved work: cut off, it stays what it was.
+        if (shares) guard.start();
         self.approval_executor.shutdown();
         self.executor_shutdown = true;
+        shared_watch.quit(self);
+        self.shutdownSharedChangeJobs();
+        self.shared_holder.stop(self);
         // Adopt confirmed history and release approval leases after join,
         // before the final event/checkpoint barrier. No new work is admitted.
         _ = task_driver.driveApproval(self);
@@ -7393,10 +7699,19 @@ pub const Runtime = struct {
             if (!self.agent_runtime.hasPendingEvents()) break;
         }
         self.settleCheckpointTransactionsForShutdown();
+        self.task_runtime.dropSharingJobs();
         self.task_runtime.excludePendingConversationTailAfterShutdown();
+        self.shared_holder.quit(self);
         self.history_writer.readBackAtShutdown();
         self.history_writer.commitProjection();
     }
+
+    /// What `shutdownExecutor` goes on with while it waits for the workers.
+    const Joining = struct {
+        control: *Runtime,
+        /// Null where no Task is shared.
+        guard: ?*shared_holder.QuitGuard,
+    };
 
     /// The same drain as the barrier after the join, run while the join
     /// waits. A projection error is the Run's own and is recorded there, as
@@ -7404,8 +7719,11 @@ pub const Runtime = struct {
     /// Control's own shutdown, on this thread.
     // guard: control-internal
     fn consumeAgentEventsWhileJoining(context: *anyopaque) void {
-        const self: *Runtime = @ptrCast(@alignCast(context));
+        const joining: *Joining = @ptrCast(@alignCast(context));
+        const self: *Runtime = joining.control;
         self.drainAgentEvents() catch {};
+        const guard = joining.guard orelse return;
+        if (self.task_runtime.onlyOpensShared(self.executor.running())) guard.start();
     }
 
     /// The Sessions with route ids in `[first, end)` lived in an execution
@@ -9919,6 +10237,22 @@ pub const Runtime = struct {
 
     pub fn projectionSecurityEpoch(self: *const Runtime) u64 {
         return self.projection_security_epoch;
+    }
+
+    pub const SharedPage = shared_page.Page;
+
+    /// Messages others wrote into the conversation a Task shares, from the
+    /// version its view names. Main-thread only; the output is borrowed.
+    pub fn writeSharedPage(self: *Runtime, output: []u8, task_id: u64, version: u64, from: u64) (Error || error{InvalidViewRequest})!SharedPage {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        if (self.projection_security_epoch == 0) return error.InvalidViewRequest;
+        const pieces = self.shared_watch.piecesOf(task_id, version) orelse return .{ .state = .stale };
+        var credentials: ProjectionCredentials = .{ .allocator = self.allocator };
+        defer credentials.deinit();
+        try self.visitOwnerCredentials(&credentials, ProjectionCredentials.visit);
+        try self.task_runtime.visitExecutionCredentials(&credentials, ProjectionCredentials.visit);
+        const text = credentials.text(self.allocator);
+        return shared_page.write(output, text, credentials.values.items, pieces, from) catch |err| return @errorCast(err);
     }
 
     /// One page of a Run's Tool records for the Renderer, sanitized with the
@@ -12950,6 +13284,99 @@ test "Product Control snapshot serializer matches the Renderer contract fixture"
     );
 }
 
+test "a snapshot says why the execution process will not run, and nothing of it otherwise" {
+    const Port = struct {
+        refusal: ?ExecutionRefusal,
+
+        fn status(context: *anyopaque) ExecutionStatus {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return .{ .availability = .paused, .restart_available = true, .refusal = self.refusal };
+        }
+        fn restart(_: *anyopaque) ExecutionRestart {
+            return .resumed;
+        }
+    };
+    var control = try testRuntime();
+    defer control.deinit();
+    var storage: [16 * 1024]u8 = undefined;
+    for ([_]struct { ?ExecutionRefusal, []const u8 }{
+        .{ null, "\"execution\":{\"availability\":\"paused\",\"restartAvailable\":true}," },
+        .{ .shared_folder_moved, "\"execution\":{\"availability\":\"paused\",\"restartAvailable\":true,\"refusal\":\"shared_folder_moved\"}," },
+        .{ .shared_folder_unusable, "\"execution\":{\"availability\":\"paused\",\"restartAvailable\":true,\"refusal\":\"shared_folder_unusable\"}," },
+    }) |case| {
+        var port: Port = .{ .refusal = case[0] };
+        control.setExecutionStatusPort(.{ .context = &port, .status_fn = Port.status, .restart_fn = Port.restart });
+        try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), case[1]) != null);
+    }
+    control.setExecutionStatusPort(null);
+}
+
+test "a snapshot says why new Tasks are not shared only while there is something to show" {
+    const Shared = struct {
+        fn root(_: *anyopaque) ?[]const u8 {
+            return null;
+        }
+    };
+    const field = "newTasksNotShared";
+    var control = try testRuntime();
+    defer control.deinit();
+    var storage: [16 * 1024]u8 = undefined;
+    const without = try std.testing.allocator.dupe(u8, try control.writeAggregateFixture(&storage));
+    defer std.testing.allocator.free(without);
+    try std.testing.expect(std.mem.indexOf(u8, without, field) == null);
+    // With sharing off there is nobody to have a reason.
+    control.setSharedFolder(.{ .reason = .metacodes_elsewhere, .path = "/other" }, .not_this_run);
+    try std.testing.expectEqualStrings(without, try control.writeAggregateFixture(&storage));
+
+    var context: u8 = 0;
+    for ([_]struct { NewTasksNotShared, []const u8 }{
+        .{ .{ .reason = .metacodes_elsewhere, .path = "/other \"place\"" }, "{\"reason\":\"metacodes_elsewhere\",\"path\":\"/other \\\"place\\\"\"}" },
+        .{ .{ .reason = .metacodes_fell_back, .path = null }, "{\"reason\":\"metacodes_fell_back\",\"path\":null}" },
+        // The reason is told also when the path cannot be.
+        .{ .{ .reason = .confirming, .path = "/slow" }, "{\"reason\":\"confirming\",\"path\":\"/slow\"}" },
+        .{ .{ .reason = .unconfirmed, .path = "/slow" }, "{\"reason\":\"unconfirmed\",\"path\":\"/slow\"}" },
+        .{ .{ .reason = .network_path, .path = "/share/SECRET-KEY" }, "{\"reason\":\"network_path\",\"path\":null}" },
+        .{ .{ .reason = .network_path, .path = "/" ++ "n" ** product_task.max_shared_path_bytes }, "{\"reason\":\"network_path\",\"path\":null}" },
+    }) |case| {
+        control.setSharingPort(.{ .context = &context, .new_task_root_fn = Shared.root });
+        try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), field) == null);
+        const revision = control.revision;
+        control.setSharedFolder(case[0], .usable);
+        try std.testing.expectEqual(revision + 1, control.revision);
+        const snapshot = try control.writeAggregateFixture(&storage);
+        try std.testing.expect(std.mem.indexOf(u8, snapshot, case[1]) != null);
+        // The same again is not news.
+        control.setSharedFolder(case[0], .usable);
+        try std.testing.expectEqual(revision + 1, control.revision);
+        // An answer that came later takes it back.
+        control.setSharedFolder(null, .usable);
+        try std.testing.expectEqual(revision + 2, control.revision);
+        try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), field) == null);
+    }
+    // The directory was found to be gone. Application's reason goes first: with
+    // that, a directory that came back changes nothing.
+    control.setSharingPort(.{ .context = &context, .new_task_root_fn = Shared.root });
+    control.shared_watch.folder_gone = "/drive/sessions";
+    const missing = "{\"reason\":\"directory_missing\",\"path\":\"/drive/sessions\"}";
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), missing) != null);
+    control.setSharedFolder(.{ .reason = .metacodes_elsewhere, .path = "/other" }, .usable);
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), missing) == null);
+    control.shared_watch.folder_gone = null;
+    // What a Task in the folder is told is there only while there is something.
+    for ([_]struct { SharedFolder, []const u8 }{
+        .{ .confirming, "\"sharedFolder\":\"confirming\"" },
+        .{ .not_this_run, "\"sharedFolder\":\"not_this_run\"" },
+    }) |case| {
+        const revision = control.revision;
+        control.setSharedFolder(null, case[0]);
+        try std.testing.expectEqual(revision + 1, control.revision);
+        try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), case[1]) != null);
+    }
+    control.setSharedFolder(null, .usable);
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), "sharedFolder") == null);
+    control.setSharingPort(null);
+}
+
 test "Product Control snapshot serializer keeps model intent independent of installed execution" {
     var control = try testRuntime();
     defer control.deinit();
@@ -13798,6 +14225,33 @@ test "ordinary unknown retains its token, backs off, and backfills newer memory 
     var restored = try task_persistence.decode(std.testing.allocator, persistence.storage[0..persistence.len], control.taskPersistenceLimits());
     defer restored.deinit();
     try std.testing.expectEqualStrings("newer memory", restored.value.tasks[0].title);
+}
+
+test "the shared Session timer and thread exist only while a Task has a shared Session" {
+    const Timer = struct {
+        armed: usize = 0,
+        cancels: usize = 0,
+        fn arm(context: ?*anyopaque, delay_ms: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            std.debug.assert(delay_ms == shared_holder.poll_interval_ms);
+            self.armed += 1;
+            return true;
+        }
+        fn cancel(context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.cancels += 1;
+        }
+    };
+    var timer: Timer = .{};
+    var control = try testRuntimeWith(.{ .shared_session_timer = .{ .context = &timer, .enabled = true, .arm_after = Timer.arm, .cancel = Timer.cancel } });
+    defer control.deinit();
+    control.syncLifecycle();
+    control.onSharedSessionTimer();
+    try std.testing.expectEqual(@as(usize, 0), timer.armed);
+    try std.testing.expect(control.shared_holder.lane == null);
+    try std.testing.expectEqual(@as(usize, 0), control.shared_holder.jobs.items.len);
+    // An event for a Task that shares nothing changes nothing.
+    try std.testing.expect(!shared_tasks.send(&control, 1, .tick));
 }
 
 test "a history readback that stays unknown backs off from one second to one minute on the writer's timer" {
@@ -20137,6 +20591,7 @@ test "the longest entry of a Run's output fits its snapshot allowance beside its
 test "production pending UI concurrency fits the snapshot store with file changes" {
     var limits = Limits{};
     limits.max_pending_ui_requests = 16;
+    errdefer std.debug.print("the budget is {d} bytes of {d}\n", .{ admittedSnapshotBudgetBytes(limits).?, limits.max_snapshot_bytes });
     try std.testing.expect(admittedSnapshotBudgetBytes(limits).? <= limits.max_snapshot_bytes);
 }
 

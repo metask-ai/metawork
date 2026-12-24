@@ -2,7 +2,10 @@ import { useRef } from "react";
 import { AlertDialog } from "../../components/ui/alert-dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { useI18n } from "../../i18n/context.ts";
-import { taskActionBlockerMessageId } from "../../i18n/formatters.ts";
+import {
+  sharedDeletionRefusalMessageId,
+  taskActionBlockerMessageId,
+} from "../../i18n/formatters.ts";
 import { useHostSession } from "../../services/react/host.tsx";
 import { useTaskListContext } from "./hooks/task-list.ts";
 
@@ -17,6 +20,7 @@ export function TaskDeleteDialog() {
   const deleteCancel = useRef<HTMLButtonElement>(null);
   const deleteTarget = deletion.target;
   if (!deleteTarget) return null;
+  const refusal = deleteTarget.sharedCopy?.refused;
   return (
     <AlertDialog.Root
       open={deletion.open}
@@ -30,8 +34,14 @@ export function TaskDeleteDialog() {
           </AlertDialog.Title>
           <AlertDialog.Description id="task-delete-description">
             {t("task.delete_confirm_body")}
+            {deleteTarget.sharedCopy?.published &&
+              ` ${t("task.delete_confirm_shared")}`}
           </AlertDialog.Description>
-          {deletion.error && <p role="alert">{t(deletion.error)}</p>}
+          {refusal?.change === "delete" ? (
+            <p role="alert">{t(sharedDeletionRefusalMessageId(refusal.why))}</p>
+          ) : (
+            deletion.error && <p role="alert">{t(deletion.error)}</p>
+          )}
           <div className="delete-confirmation-actions">
             <Button
               autoFocus

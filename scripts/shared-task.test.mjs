@@ -1,0 +1,296 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  placeAmongRuns,
+  sharedArchiveRefusal,
+  sharedBanner,
+  sharedElsewhere,
+  sharedNotes,
+  sharedPlaceholder,
+  sharedRowMark,
+  sharedSegmentShown,
+} from "../frontend/src/features/tasks/shared-task.ts";
+import { sharedChangeRefusals } from "../frontend/src/contracts/contracts.ts";
+
+const sharing = (overrides = {}, controls = {}) => ({
+  state: "free",
+  product: "metacodes",
+  pid: 4821,
+  reason: null,
+  sinceMs: null,
+  wakeups: 0,
+  previousExecution: false,
+  checking: false,
+  loading: false,
+  loadFailed: false,
+  newerFormat: false,
+  root: null,
+  takeover: "none",
+  refusal: null,
+  notice: "none",
+  fromCopy: false,
+  wakeupsEnded: 0,
+  messageReturned: false,
+  loaded: 0,
+  content: null,
+  folder: null,
+  ...overrides,
+  controls: {
+    send: false,
+    takeOver: null,
+    rename: false,
+    archive: false,
+    delete: false,
+    change: false,
+    copy: false,
+    ...controls,
+  },
+});
+const says = (value, folder) => {
+  const banner = sharedBanner(value, folder);
+  return (
+    banner && [
+      banner.id,
+      banner.actions.map(({ action, disabled }) =>
+        disabled ? `(${action})` : action,
+      ),
+    ]
+  );
+};
+
+test("each state of a shared conversation says who has it and what can be done", () => {
+  const can = { takeOver: true };
+  const cannot = { takeOver: false };
+  for (const [value, expected] of [
+    [sharing({}, { send: true }), null],
+    [sharing({ state: "idle" }, { send: true }), null],
+    [sharing({ state: "yielding" }), null],
+    [sharing({ state: "held_idle" }, can), ["shared.held", ["take_over"]]],
+    [
+      sharing({ state: "held_busy", reason: "run", sinceMs: 5 }, cannot),
+      ["shared.busy.run", ["(take_over)"]],
+    ],
+    [
+      sharing({ state: "held_busy", reason: "awaiting_user" }, cannot),
+      ["shared.busy.awaiting_user", ["(take_over)"]],
+    ],
+    [
+      sharing(
+        { state: "held_idle", takeover: "refused", refusal: "no_response" },
+        can,
+      ),
+      ["shared.refused.no_response", ["take_over"]],
+    ],
+    [sharing({ state: "held_unsupported" }), ["shared.unsupported", []]],
+    [
+      sharing({ state: "held_unsupported", newerFormat: true }),
+      ["shared.newer_format", []],
+    ],
+    [sharing({ state: "handing_over" }), ["shared.handing_over", []]],
+    [
+      sharing({ state: "requesting", takeover: "requesting" }, cannot),
+      ["shared.requesting", ["cancel"]],
+    ],
+    [sharing({ state: "syncing" }), ["shared.syncing", []]],
+    [sharing({ loading: true }), ["shared.loading", []]],
+    [sharing({ loadFailed: true }), ["shared.load_failed", ["retry"]]],
+    [
+      sharing({ notice: "now_free", loaded: 2 }, { send: true }),
+      ["shared.now_free_loaded", []],
+    ],
+    [
+      sharing({ notice: "checkpoint_unusable" }),
+      ["shared.checkpoint_unusable", ["open_from_copy"]],
+    ],
+    // What was seen too long ago is not repeated.
+    [sharing({ state: "held_idle", checking: true }), ["shared.checking", []]],
+  ])
+    assert.deepEqual(says(value), expected);
+});
+
+test("letting go of the shared copy is offered for a deleted one, never for a broken folder", () => {
+  assert.deepEqual(says(sharing({ state: "deleted" })), [
+    "shared.deleted",
+    ["keep_unshared", "delete"],
+  ]);
+  for (const [root, actions] of [
+    ["unavailable", ["retry"]],
+    ["emptied", ["retry"]],
+    ["moved", []],
+  ])
+    assert.deepEqual(
+      says(sharing({ state: "unavailable", root, folder: "/home/.metask" })),
+      [`shared.root.${root}`, actions],
+    );
+});
+
+test("a folder MetaWork is not using is not tried again: it comes by itself, or after reopening", () => {
+  const value = sharing({
+    state: "unavailable",
+    root: "unavailable",
+    folder: "/home/.metask",
+  });
+  for (const folder of ["confirming", "not_this_run"])
+    assert.deepEqual(says(value, folder), [`shared.root.${folder}`, []]);
+  // Not about a folder that was found elsewhere or empty, nor about a Task
+  // that has nothing wrong with it.
+  for (const root of ["moved", "emptied"])
+    assert.equal(
+      says({ ...value, root }, "not_this_run")[0],
+      `shared.root.${root}`,
+    );
+  assert.equal(says(sharing({ state: "idle" }), "not_this_run"), null);
+});
+
+test("the input says why sending waits, and nothing once it does not", () => {
+  assert.equal(sharedPlaceholder(sharing({}, { send: true })), null);
+  assert.equal(
+    sharedPlaceholder(sharing({ state: "held_idle" })),
+    "shared.placeholder.held",
+  );
+  assert.equal(
+    sharedPlaceholder(sharing({ state: "unavailable", root: "moved" })),
+    "shared.placeholder.root",
+  );
+  assert.equal(sharedPlaceholder(sharing({ loading: true })), "shared.loading");
+});
+
+test("a row is marked only while something is to be said", () => {
+  const row = (state) => ({ state, product: "metacodes" });
+  assert.equal(sharedRowMark(undefined), null);
+  for (const state of [null, "free", "closed", "idle", "busy"])
+    assert.equal(sharedRowMark(row(state)), null);
+  assert.equal(sharedRowMark(row("held_busy")).mark, "busy");
+  assert.equal(sharedRowMark(row("held_idle")).mark, "open");
+  assert.equal(sharedRowMark(row("deleted")).mark, "deleted");
+  assert.equal(sharedRowMark(row("unavailable")).mark, "folder");
+});
+
+test("every reason an archive came to nothing is said, and only an archive's", () => {
+  const copy = (change, why) => ({ refused: { change, why } });
+  assert.equal(sharedArchiveRefusal(undefined), null);
+  assert.equal(sharedArchiveRefusal({ refused: null }), null);
+  assert.equal(sharedArchiveRefusal(copy("delete", "in_use")), null);
+  for (const why of sharedChangeRefusals)
+    assert.match(
+      sharedArchiveRefusal(copy("archive", why)),
+      /^shared\.archive_refused\./,
+    );
+  assert.equal(
+    sharedArchiveRefusal(copy("archive", "in_use")),
+    "shared.archive_refused.in_use",
+  );
+});
+
+test("going on from the shared copy is told until it is dismissed", () => {
+  assert.deepEqual(sharedNotes(sharing()), []);
+  assert.deepEqual(sharedNotes(sharing({ fromCopy: true, wakeupsEnded: 2 })), [
+    "shared.from_copy",
+    "shared.wakeups_ended",
+  ]);
+  assert.deepEqual(sharedNotes(sharing({ messageReturned: true })), [
+    "shared.message_returned",
+  ]);
+});
+
+const segments = (overrides = {}) => ({
+  state: "ready",
+  version: 3,
+  omitted: 0,
+  items: [
+    { first: 2, last: 3, kind: "metacodes", afterRunId: "1" },
+    { first: 6, last: 9, kind: "interrupted_run", afterRunId: "2" },
+  ],
+  ...overrides,
+});
+const text = (...indexes) => ({
+  messages: indexes.map((index) => ({
+    index,
+    role: "user",
+    truncated: false,
+    parts: [],
+  })),
+});
+
+test("what others wrote is still there after a restart, each part with its own messages", () => {
+  const shown = (index, value, held, arrived = true) => {
+    const part = sharedSegmentShown(value, index, held, arrived);
+    return (
+      part && [
+        part.heading,
+        part.note ?? null,
+        part.messages.map((message) => message.index),
+      ]
+    );
+  };
+  const held = text(2, 3, 6, 7, 8, 9);
+  const theirs = "shared.messages.metacodes";
+  const cut = "shared.messages.metawork";
+  assert.deepEqual(shown(0, segments(), held), [theirs, null, [2, 3]]);
+  assert.deepEqual(shown(1, segments(), held), [cut, null, [6, 7, 8, 9]]);
+  // The Host let go of the earliest.
+  assert.deepEqual(shown(1, segments(), text(8, 9)), [
+    cut,
+    "shared.messages.earlier",
+    [8, 9],
+  ]);
+  assert.deepEqual(shown(0, segments({ omitted: 4 }), held), [
+    theirs,
+    "shared.messages.earlier",
+    [2, 3],
+  ]);
+  // Nothing is said while it may still come, and the truth once it will not.
+  assert.equal(shown(0, segments({ state: "loading" }), null, false), null);
+  assert.equal(shown(1, segments({ version: 4 }), text(2, 3), false), null);
+  for (const value of [segments(), segments({ state: "failed" })])
+    assert.deepEqual(shown(0, value, text(8, 9)), [
+      theirs,
+      "shared.messages.unavailable",
+      [],
+    ]);
+  assert.deepEqual(
+    shown(0, segments({ state: "gone", version: null }), held, false),
+    [theirs, "shared.messages.gone", []],
+  );
+});
+
+test("each part goes behind the Run it follows, and waits for Runs that are not loaded", () => {
+  const parts = [null, "2", "2", "9", "12"].map((afterRunId, at) => ({
+    at,
+    afterRunId,
+  }));
+  const placed = (runs, hasEarlier) =>
+    [...placeAmongRuns(parts, runs, hasEarlier)].map(([run, found]) => [
+      run,
+      found.map(({ at }) => at),
+    ]);
+  // Run 9 is not shown: the part follows the one before it. Ids are numbers.
+  assert.deepEqual(placed(["1", "2", "3", "10"], false), [
+    [null, [0]],
+    ["2", [1, 2]],
+    ["3", [3]],
+    ["10", [4]],
+  ]);
+  assert.deepEqual(placed(["10"], true), [["10", [4]]]);
+  assert.deepEqual(placed([], false), [[null, [0, 1, 2, 3, 4]]]);
+});
+
+test("a Task another application has can be neither renamed nor archived in the list", () => {
+  for (const [state, blocked] of [
+    ["held_busy", true],
+    ["held_idle", true],
+    ["held_unsupported", true],
+    ["handing_over", true],
+    ["free", false],
+    ["deleted", false],
+    ["unavailable", false],
+    [null, false],
+  ])
+    assert.equal(
+      sharedElsewhere({ state, product: "metacodes" }),
+      blocked,
+      String(state),
+    );
+  assert.equal(sharedElsewhere(undefined), false);
+});

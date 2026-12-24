@@ -657,6 +657,7 @@ fn commitAgentTerminal(projector: TextProjector, run: *state.RunRecord, result: 
     }
     run.completed_input_counts = result.input_counts;
     run.permission_verification = result.permission_verification;
+    run.saved_copy = result.saved_copy;
     if (result.file_changes_lost and run.file_change_observation != null) {
         run.file_changes_known_loss = true;
         run.file_change_observation = .incomplete;
@@ -771,6 +772,7 @@ fn commitCompactTerminal(
     result: *const agent.CompactTerminalResult,
 ) void {
     const decision = policy.classifyCompactTerminal(result);
+    compact.saved_copy = result.saved_copy;
     _ = commitCompactProductTerminal(
         projector,
         compact,
@@ -910,6 +912,7 @@ fn postprocessCheckpoint(
             const compact_boundary = success.description.compact_boundary;
             var candidate = state.CheckpointCandidate{
                 .context = context_usage,
+                .shared_copy = .from(resources.allocator, success.description.content_id, success.description.message_count, success.description.tail_digest),
                 .record = takeCheckpointRecord(
                     success,
                     context.task_id,
@@ -928,11 +931,11 @@ fn postprocessCheckpoint(
             ) catch |err| {
                 if (err == error.PersistenceOutcomeUnknown) {
                     resources.store_health.store(.outcome_unknown, .release);
-                    candidate.record.deinit(resources.allocator);
+                    candidate.deinit(resources.allocator);
                     publishCheckpointFailure(postprocess, .outcome_unknown);
                     return true;
                 }
-                candidate.record.deinit(resources.allocator);
+                candidate.deinit(resources.allocator);
                 publishCheckpointFailure(postprocess, .io_failed);
                 return true;
             };
@@ -959,6 +962,7 @@ fn takeCheckpointRecord(
     const description = &success.description;
     if (description.skill_catalog_revision) |value| description.allocator.free(value);
     description.allocator.free(description.mcp_selection_fingerprint);
+    if (description.content_id) |value| description.allocator.free(value);
     const terminal: checkpoint_record.Terminal = switch (terminal_kind) {
         .run => .{ .run = terminal_id },
         .compact => .{ .compact = terminal_id },
@@ -977,6 +981,7 @@ fn takeCheckpointRecord(
             .last_compact_id = description.last_compact_id,
             .model = description.model,
             .message_count = description.message_count,
+            .told = .of(description.told.last_run_id, description.told.last_compact_id, description.last_run_id, description.last_compact_id),
         },
         .anchor = .{ .terminal = terminal, .binding_epoch = binding_epoch },
     };

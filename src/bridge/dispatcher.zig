@@ -26,7 +26,7 @@ const attachment_grant = @import("attachment_grant.zig");
 const notification_text = @import("notification_text.zig");
 
 const product_handler_count = commands.product.len;
-const async_product_handler_count = 35;
+const async_product_handler_count = 36;
 const file_action_timer_id: u64 = 0x4d574f55;
 const renderer_errors_timer_id: u64 = 0x4d575245;
 const preview_timer_id: u64 = 0x4d574950;
@@ -828,7 +828,11 @@ pub const Dispatcher = struct {
             .{ .name = commands.set_task_pinned, .function = setTaskPinned },
             .{ .name = commands.archive_task, .function = archiveTask },
             .{ .name = commands.mark_task_completion_seen, .function = markTaskCompletionSeen },
+            .{ .name = commands.watch_shared_tasks, .function = watchSharedTasks },
+            .{ .name = commands.act_on_shared_task, .function = actOnSharedTask },
             .{ .name = commands.delete_task, .function = deleteTask },
+            .{ .name = commands.retry_shared_deletion, .function = retrySharedDeletion },
+            .{ .name = commands.keep_task_unshared, .function = keepTaskUnshared },
             .{ .name = commands.recover_task_history, .function = recoverTaskHistory },
             .{ .name = commands.create_scheduled_task, .function = createScheduledTask },
             .{ .name = commands.update_scheduled_task, .function = updateScheduledTask },
@@ -889,6 +893,7 @@ pub const Dispatcher = struct {
         self.registered_async_handlers[31] = self.asyncHandler(commands.drafts_import_legacy, beginDraftImport, "Drafts are unavailable");
         self.registered_async_handlers[32] = self.asyncHandler(commands.media_thumbnail, beginMediaThumbnail, "Thumbnail rejected");
         self.registered_async_handlers[33] = self.asyncHandler(commands.models_read_load, MenuReader(.load).begin, "Model load is unavailable");
+        self.registered_async_handlers[35] = self.asyncHandler(commands.read_shared_messages, respondSharedMessages, "Shared messages are unavailable");
         self.registered_async_handlers[34] = self.asyncHandler(commands.models_read_ratios, MenuReader(.ratio).begin, "Model ratios are unavailable");
         return .{
             .policy = policy,
@@ -2200,6 +2205,32 @@ pub const Dispatcher = struct {
             try writer.print(",\"nextAfterOrder\":\"{d}\"}}", .{order})
         else
             try writer.writeAll(",\"nextAfterOrder\":null}");
+        try responder.success(invocation.request.id, writer.buffered());
+    }
+
+    fn respondSharedMessages(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        var parsed = try handlers.parsePayload(handlers.SharedMessagesRequest, invocation.request.payload);
+        defer parsed.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        if (!self.platform.on_main_thread_fn(self.platform.context)) return error.InvalidBridgeThread;
+        const generation = try handlers.parseWireId(parsed.value.generation);
+        const request_id = try handlers.parseWireId(parsed.value.requestId);
+        const task_id = try handlers.parseWireId(parsed.value.taskId);
+        if (request_id == 0 or task_id == 0) return error.InvalidBridgePayload;
+        try self.delivery.validateConnection(generation, invocation.source.window_id);
+        const control = try self.requireProductControl();
+        const page_buffer = try self.allocator.alloc(u8, run_process_page_bytes);
+        defer self.allocator.free(page_buffer);
+        const page = try control.writeSharedPage(page_buffer, task_id, parsed.value.version, parsed.value.from);
+        const result = try self.allocator.alloc(u8, native_sdk.bridge.max_result_bytes);
+        defer self.allocator.free(result);
+        var writer = std.Io.Writer.fixed(result);
+        try writer.print("{{\"generation\":\"{d}\",\"requestId\":\"{d}\",\"state\":\"{s}\",\"securityEpoch\":\"{d}\",\"first\":{d},\"messages\":{s},\"next\":", .{
+            generation, request_id, @tagName(page.state), control.projectionSecurityEpoch(), page.first, page.json,
+        });
+        if (page.next) |next| try writer.print("{d}}}", .{next}) else try writer.writeAll("null}");
         try responder.success(invocation.request.id, writer.buffered());
     }
 
@@ -6964,6 +6995,7 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.TaskArchive, invocation.request.payload);
         defer parsed.deinit();
         const task_id = try handlers.parseWireId(parsed.value.taskId);
+        // A shared Task follows its copy, in a later view.
         try (try self.requireProductControl()).setTaskArchived(task_id, parsed.value.archived);
         self.notifyCommitted();
         return std.fmt.bufPrint(
@@ -6992,6 +7024,49 @@ pub const Dispatcher = struct {
         );
     }
 
+    fn watchSharedTasks(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayloadWithLimit(handlers.SharedAttention, invocation.request.payload, 8 * 1024);
+        defer parsed.deinit();
+        const screen: ?u64 = if (parsed.value.taskId) |text| try handlers.parseWireId(text) else null;
+        if (screen == 0) return error.InvalidBridgeId;
+        var rows: [handlers.max_shared_rows]u64 = undefined;
+        if (parsed.value.rows.len > rows.len) return error.InvalidBridgePayload;
+        for (parsed.value.rows, rows[0..parsed.value.rows.len]) |text, *row| {
+            row.* = try handlers.parseWireId(text);
+            if (row.* == 0) return error.InvalidBridgeId;
+        }
+        const control = try self.requireProductControl();
+        const revision = control.revision;
+        try control.watchShared(screen, rows[0..parsed.value.rows.len]);
+        if (control.revision != revision) self.notifyCommitted();
+        return std.fmt.bufPrint(output, "{{\"watching\":true}}", .{});
+    }
+
+    fn actOnSharedTask(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.SharedTaskAction, invocation.request.payload);
+        defer parsed.deinit();
+        const task_id = try handlers.parseWireId(parsed.value.taskId);
+        if (task_id == 0) return error.InvalidBridgeId;
+        const accepted = (try self.requireProductControl()).actOnShared(task_id, switch (parsed.value.action) {
+            .take_over => .take_over,
+            .confirm => .confirm,
+            .cancel => .cancel,
+            .retry => .retry,
+            .open_from_copy => .open_from_copy,
+            .dismiss => .dismiss,
+        });
+        if (accepted) self.notifyCommitted();
+        return std.fmt.bufPrint(output, "{{\"taskId\":\"{d}\",\"accepted\":{}}}", .{ task_id, accepted });
+    }
+
     fn deleteTask(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
         var callback = try self.callbacks.enter();
@@ -7003,6 +7078,32 @@ pub const Dispatcher = struct {
         try (try self.requireProductControl()).deleteTask(task_id);
         self.notifyCommitted();
         return std.fmt.bufPrint(output, "{{\"taskId\":\"{d}\",\"deleting\":true}}", .{task_id});
+    }
+
+    fn retrySharedDeletion(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.TaskDelete, invocation.request.payload);
+        defer parsed.deinit();
+        const task_id = try handlers.parseWireId(parsed.value.taskId);
+        try (try self.requireProductControl()).retrySharedDeletion(task_id);
+        self.notifyCommitted();
+        return std.fmt.bufPrint(output, "{{\"taskId\":\"{d}\",\"retried\":true}}", .{task_id});
+    }
+
+    fn keepTaskUnshared(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.TaskDelete, invocation.request.payload);
+        defer parsed.deinit();
+        const task_id = try handlers.parseWireId(parsed.value.taskId);
+        try (try self.requireProductControl()).keepTaskUnshared(task_id);
+        self.notifyCommitted();
+        return std.fmt.bufPrint(output, "{{\"taskId\":\"{d}\",\"kept\":true}}", .{task_id});
     }
 
     fn recoverTaskHistory(
@@ -7532,7 +7633,7 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
             error.StaleWindowChromeDocument => null,
             else => .internal,
         },
-        @field(commands.Name, commands.read_run_process), @field(commands.Name, commands.snapshot) => switch (err) {
+        @field(commands.Name, commands.read_run_process), @field(commands.Name, commands.read_shared_messages), @field(commands.Name, commands.snapshot) => switch (err) {
             // Read before the first projection was published.
             error.InvalidViewRequest => null,
             else => .internal,

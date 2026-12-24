@@ -33,6 +33,44 @@ test("Product view decodes the exact Host fixture without reconstructing missing
   assert.equal(view.scheduledTasks, null);
 });
 
+test("Product view says why new Tasks are not shared only when the Host does", () => {
+  assert.equal("newTasksNotShared" in decodeAppSnapshot(fixture), false);
+  const told = (value) =>
+    decodeAppSnapshot({
+      ...fixture,
+      context: { ...fixture.context, newTasksNotShared: value },
+    }).newTasksNotShared;
+  for (const value of [
+    { reason: "metacodes_elsewhere", path: "/other/sessions" },
+    { reason: "metacodes_fell_back", path: null },
+    { reason: "network_path", path: "/share/sessions" },
+    { reason: "confirming", path: "/slow/sessions" },
+    { reason: "unconfirmed", path: null },
+    { reason: "directory_missing", path: "/drive/sessions" },
+  ])
+    assert.deepEqual(told(value), value);
+  for (const value of [
+    null,
+    { reason: "unresolved", path: null },
+    { reason: "network_path", path: "" },
+    { reason: "network_path" },
+  ])
+    assert.throws(() => told(value), /newTasksNotShared/);
+});
+
+test("Product view says of the shared folder only that it may come, or not in this run", () => {
+  assert.equal("sharedFolder" in decodeAppSnapshot(fixture), false);
+  const told = (value) =>
+    decodeAppSnapshot({
+      ...fixture,
+      context: { ...fixture.context, sharedFolder: value },
+    }).sharedFolder;
+  for (const value of ["confirming", "not_this_run"])
+    assert.equal(told(value), value);
+  for (const value of [null, "usable", ""])
+    assert.throws(() => told(value), /sharedFolder/);
+});
+
 test("process groups accept every Host tool kind, including ManageMcp in flight", () => {
   const { kinds, segment } = processToolsFixture;
   const view = structuredClone(fixture);

@@ -291,11 +291,135 @@ pub fn writeSummary(writer: *std.Io.Writer, task: *const task_state.Task, text: 
     } else writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.writeAll(",\"unreadCompletionRunId\":") catch return error.SnapshotTooLarge;
     if (task_policy.unreadCompletionRunId(task)) |id| writer.print("\"{d}\"", .{id}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    try writeSharingRow(writer, task);
     if (task.durable.archived) {
         if (lastReplyTime(task)) |timestamp|
             writer.print(",\"lastReplyAtUnixMs\":\"{d}\"", .{timestamp}) catch return error.SnapshotTooLarge;
     }
+    try writeSharedCopy(writer, task);
     writer.writeByte('}') catch return error.SnapshotTooLarge;
+}
+
+/// Only a Task that shares a conversation has this field: the list is as it
+/// was for every other one. Fixed in size, for the list holds every Task.
+fn writeSharingRow(writer: *std.Io.Writer, task: *const task_state.Task) Error!void {
+    if (task.durable.shared.bindingConst() == null) return;
+    const shown = task.shared_shown;
+    std.json.Stringify.value(.{
+        // Not looked at yet is no trouble with the folder.
+        .state = if (shown) |value| (if (value.state == .unavailable and value.root == null) null else value.state) else null,
+        .product = if (shown) |value| value.product else .other,
+    }, .{}, prefixed(writer, ",\"sharing\":") catch return error.SnapshotTooLarge) catch return error.SnapshotTooLarge;
+}
+
+fn prefixed(writer: *std.Io.Writer, prefix: []const u8) std.Io.Writer.Error!*std.Io.Writer {
+    try writer.writeAll(prefix);
+    return writer;
+}
+
+/// The longest path of a shared folder a view tells, as JSON.
+pub const max_shared_path_bytes: usize = 1024;
+
+/// What the open Task tells of the conversation it shares. What was written
+/// there is not in it: `content` names what can be read, page by page.
+fn writeSharing(writer: *std.Io.Writer, text: TextProjection, task: *const task_state.Task) Error!void {
+    const binding = task.durable.shared.bindingConst() orelse return;
+    const shown = task.shared_shown orelse task_state.sharing.shown.Shown{ .state = .unavailable, .checking = true };
+    std.json.Stringify.value(.{
+        .state = shown.state,
+        .product = shown.product,
+        .pid = shown.pid,
+        .reason = shown.reason,
+        .sinceMs = shown.since_ms,
+        .wakeups = shown.wakeups,
+        .previousExecution = shown.previous_execution,
+        .checking = shown.checking,
+        .loading = shown.loading,
+        .loadFailed = shown.load_failed,
+        .newerFormat = shown.newer_format,
+        .root = shown.root,
+        .takeover = shown.takeover,
+        .refusal = shown.refusal,
+        .notice = shown.notice,
+        .fromCopy = task.sharing_from_copy,
+        .wakeupsEnded = task.shared_wakeups_ended,
+        .messageReturned = task.shared_message_returned,
+        .loaded = shown.loaded,
+        .controls = .{
+            .send = shown.controls.send,
+            .takeOver = shown.controls.take_over,
+            .rename = shown.controls.rename,
+            .archive = shown.controls.archive,
+            .delete = shown.controls.delete,
+            .change = shown.controls.change,
+            .copy = shown.controls.copy,
+        },
+        .content = if (shown.content) |content| .{
+            .version = content.version,
+            .total = content.total,
+            .begins = content.begins,
+            .rewritten = content.rewritten,
+            .compactBoundary = content.compact_boundary,
+            .writer = content.writer,
+            .afterRunId = content.after_run,
+        } else null,
+    }, .{}, prefixed(writer, ",\"sharing\":") catch return error.SnapshotTooLarge) catch return error.SnapshotTooLarge;
+    // Inside the object just written.
+    writer.undo(1);
+    writer.writeAll(",\"folder\":") catch return error.SnapshotTooLarge;
+    if (shown.root != null and jsonTextBytes(binding.root) <= max_shared_path_bytes)
+        try text.writeJson(writer, binding.root)
+    else
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeByte('}') catch return error.SnapshotTooLarge;
+}
+
+/// At most what `text` takes inside a JSON string.
+fn jsonTextBytes(text: []const u8) usize {
+    var bytes: usize = 0;
+    for (text) |byte| bytes += switch (byte) {
+        0...0x1f => 6,
+        '"', '\\' => 2,
+        else => 1,
+    };
+    return bytes;
+}
+
+/// Where in the Task's history others wrote. The text is in the shared copy:
+/// `version` names what of it can be read, page by page. A Task that shares
+/// nothing any more still has the places, and nothing to read there.
+fn writeSharedSegments(writer: *std.Io.Writer, task: *const task_state.Task) Error!void {
+    const all = task.durable.foreign_segments.items;
+    if (all.len == 0) return;
+    const shared = task.durable.shared.bindingConst() != null;
+    const adopted: task_state.sharing.shown.Adopted = if (task.shared_shown) |shown| shown.adopted else .{};
+    const omitted = all.len -| task_state.sharing.shown.max_segments;
+    writer.print(",\"sharedSegments\":{{\"state\":\"{s}\",\"version\":", .{if (shared) @tagName(adopted.state) else "gone"}) catch return error.SnapshotTooLarge;
+    if (shared and adopted.version != null)
+        writer.print("{d}", .{adopted.version.?}) catch return error.SnapshotTooLarge
+    else
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.print(",\"omitted\":{d},\"items\":[", .{omitted}) catch return error.SnapshotTooLarge;
+    for (all[omitted..], 0..) |segment, index| {
+        if (index != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
+        writer.print("{{\"first\":{d},\"last\":{d},\"kind\":\"{s}\",\"afterRunId\":", .{ segment.first_message, segment.last_message, @tagName(segment.kind) }) catch return error.SnapshotTooLarge;
+        try writeInputId(writer, segment.after_run_id);
+        writer.writeByte('}') catch return error.SnapshotTooLarge;
+    }
+    writer.writeAll("]}") catch return error.SnapshotTooLarge;
+}
+
+/// What the user can do about, and is told of, the copy a Task shares: left
+/// out of a Task that shares nothing.
+fn writeSharedCopy(writer: *std.Io.Writer, task: *const task_state.Task) Error!void {
+    const binding = task.durable.shared.bindingConst() orelse return;
+    const progress = &task.shared_progress;
+    writer.print(",\"sharedCopy\":{{\"published\":{},\"archiving\":{},\"deletionHeld\":{},\"refused\":", .{
+        binding.published, progress.archive != null, progress.deletion == .held,
+    }) catch return error.SnapshotTooLarge;
+    if (progress.refused) |refused| {
+        writer.print("{{\"change\":\"{s}\",\"why\":\"{s}\"}}}}", .{ @tagName(refused.change), @tagName(refused.why) }) catch return error.SnapshotTooLarge;
+    } else writer.writeAll("null}") catch return error.SnapshotTooLarge;
 }
 
 fn lastReplyTime(task: *const task_state.Task) ?u64 {
@@ -779,6 +903,8 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
             .{attempt.id},
         ) catch return error.SnapshotTooLarge,
     }
+    try writeSharing(writer, input.text, task);
+    try writeSharedSegments(writer, task);
     writer.print(",\"currentRunId\":\"{d}\",\"currentRunPhase\":", .{
         if (current_run_phase == null) 0 else task.runtime.active_run_id,
     }) catch return error.SnapshotTooLarge;
@@ -1323,6 +1449,8 @@ pub fn writeRun(
     writer.writeByte('}') catch return error.SnapshotTooLarge;
     try writeRecovery(writer, task, run, recovery_facts);
     writer.print(",\"forgotten\":{}", .{task_policy.turnForgotten(task, run)}) catch return error.SnapshotTooLarge;
+    if (task_policy.turnOutsideShared(task, run)) |why|
+        writer.print(",\"leftConversation\":\"{t}\"", .{why}) catch return error.SnapshotTooLarge;
     writer.writeAll(",\"elapsedMs\":") catch return error.SnapshotTooLarge;
     if (task_state.runElapsedMs(run, now_ms)) |elapsed|
         writer.print("\"{d}\"", .{elapsed}) catch return error.SnapshotTooLarge
@@ -2765,6 +2893,62 @@ test "interrupted Compact serializer matches the independent Renderer fixture" {
     try std.testing.expectEqualStrings(std.mem.trim(u8, @import("task_view_fixture").interrupted_compact, "\r\n"), writer.buffered());
     writer = std.Io.Writer.fixed(storage[0..8]);
     try std.testing.expectError(error.SnapshotTooLarge, writeCompact(&writer, &compact));
+}
+
+test "where others wrote matches the independent Renderer fixture, also when nothing is shared any more" {
+    const allocator = std.testing.allocator;
+    var task: task_state.Task = undefined;
+    task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/shared") };
+    defer task.durable.shared.deinit(allocator);
+    task.durable.foreign_segments = .empty;
+    defer task.durable.foreign_segments.deinit(allocator);
+    task.shared_shown = null;
+    var storage: [16 * 1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    try writeSharedSegments(&writer, &task);
+    try std.testing.expectEqualStrings("", writer.buffered());
+
+    try task.durable.foreign_segments.appendSlice(allocator, &.{
+        .{ .after_run_id = null, .first_message = 0, .last_message = 3, .kind = .metacodes },
+        .{ .after_run_id = 18446744073709551615, .first_message = 8, .last_message = 8, .kind = .interrupted_run },
+    });
+    task.shared_shown = .{ .state = .free, .adopted = .{ .state = .ready, .version = 5 } };
+    try writeSharedSegments(&writer, &task);
+    const prefix = ",\"sharedSegments\":";
+    try std.testing.expectEqualStrings(prefix, writer.buffered()[0..prefix.len]);
+    try std.testing.expectEqualStrings(std.mem.trim(u8, @import("task_view_fixture").shared_segments, "\r\n"), writer.buffered()[prefix.len..]);
+
+    task.shared_shown = null;
+    writer = std.Io.Writer.fixed(&storage);
+    try writeSharedSegments(&writer, &task);
+    try std.testing.expect(std.mem.startsWith(u8, writer.buffered(), prefix ++ "{\"state\":\"loading\",\"version\":null,"));
+    try std.testing.expect(task.durable.shared.detach(allocator, .absent, true));
+    writer = std.Io.Writer.fixed(&storage);
+    try writeSharedSegments(&writer, &task);
+    try std.testing.expect(std.mem.startsWith(u8, writer.buffered(), prefix ++ "{\"state\":\"gone\",\"version\":null,"));
+
+    // A row says nothing until its conversation was looked at: that is no
+    // trouble with the folder, which has a reason.
+    task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+    for ([_]struct { ?task_state.sharing.shown.Shown, []const u8 }{
+        .{ null, ",\"sharing\":{\"state\":null,\"product\":\"other\"}" },
+        .{ .{ .state = .unavailable }, ",\"sharing\":{\"state\":null,\"product\":\"other\"}" },
+        .{ .{ .state = .unavailable, .root = .unavailable }, ",\"sharing\":{\"state\":\"unavailable\",\"product\":\"other\"}" },
+        .{ .{ .state = .held_idle, .product = .metacodes }, ",\"sharing\":{\"state\":\"held_idle\",\"product\":\"metacodes\"}" },
+    }) |case| {
+        task.shared_shown = case[0];
+        writer = std.Io.Writer.fixed(&storage);
+        try writeSharingRow(&writer, &task);
+        try std.testing.expectEqualStrings(case[1], writer.buffered());
+    }
+
+    // Only the latest are listed, and how many are not is said.
+    task.durable.foreign_segments.clearRetainingCapacity();
+    for (0..task_state.sharing.shown.max_segments + 2) |index|
+        try task.durable.foreign_segments.append(allocator, .{ .after_run_id = null, .first_message = index, .last_message = index, .kind = .other });
+    writer = std.Io.Writer.fixed(&storage);
+    try writeSharedSegments(&writer, &task);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"omitted\":2,\"items\":[{\"first\":2,") != null);
 }
 
 test "a policy answer names its basis and no other answer does, as the Renderer fixture reads them" {

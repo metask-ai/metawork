@@ -10,6 +10,12 @@ import {
 
 import type { TaskSummary, WorkspaceView } from "../../contracts/contracts.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
+import {
+  sharedArchiveRefusal,
+  sharedElsewhere,
+  sharedProductMessage,
+  sharedRowMark,
+} from "./shared-task.ts";
 import { ProjectSelector } from "./ProjectSelector.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
 import { Button } from "../../components/ui/button.tsx";
@@ -80,6 +86,7 @@ export function TaskList({
   onTaskAction,
   onSetProject,
   onSetTaskPinned,
+  onRetryShared,
   renderProjectFeedback,
   onAddProject,
   addProjectDisabled = false,
@@ -99,6 +106,8 @@ export function TaskList({
   onTaskAction: (task: TaskSummary, action: TaskMenuAction) => void;
   onSetProject?: (task: TaskSummary, projectId: string | null) => void;
   onSetTaskPinned?: (task: TaskSummary, pinned: boolean) => void;
+  /** Asks again about a shared conversation nothing could be said of. */
+  onRetryShared?: (task: TaskSummary) => void;
   renderProjectFeedback?: (task: TaskSummary) => ReactNode;
   onAddProject?: () => void;
   /**
@@ -210,8 +219,20 @@ export function TaskList({
 
   function archiveDisabled(task: TaskSummary) {
     return (
-      taskMutationDisabled || task.archiveBlocker !== null || taskHeld(task.id)
+      taskMutationDisabled ||
+      task.archiveBlocker !== null ||
+      taskHeld(task.id) ||
+      sharedElsewhere(task.sharing)
     );
+  }
+
+  /** Why a Task another application has can be neither renamed, archived nor deleted. */
+  function heldElsewhere(task: TaskSummary) {
+    return sharedElsewhere(task.sharing)
+      ? t("shared.blocked", {
+          product: t(sharedProductMessage[task.sharing!.product]),
+        })
+      : undefined;
   }
 
   function openTaskMenu(
@@ -316,6 +337,7 @@ export function TaskList({
               {task.title || t("task.item", { id: task.id })}
             </span>
           </span>
+          <SharedTaskMark task={task} />
           <TaskSignals
             task={task}
             synchronized={synchronized}
@@ -328,11 +350,19 @@ export function TaskList({
           aria-label={t("task.archive_for", {
             title: task.title || t("task.item", { id: task.id }),
           })}
-          title={t(
-            task.archiveBlocker
-              ? taskActionBlockerMessageId(task.archiveBlocker)
-              : "task.archive",
-          )}
+          title={
+            (task.archiveBlocker === null && heldElsewhere(task)) ||
+            t(
+              task.archiveBlocker
+                ? taskActionBlockerMessageId(task.archiveBlocker)
+                : (sharedArchiveRefusal(task.sharedCopy) ?? "task.archive"),
+              {
+                product: t(
+                  sharedProductMessage[task.sharing?.product ?? "other"],
+                ),
+              },
+            )
+          }
           disabled={archiveDisabled(task)}
           onClick={() => onTaskAction(task, "archive")}
           onContextMenu={(event) => openTaskMenu(event, row)}
@@ -702,8 +732,10 @@ export function TaskList({
                       taskMutationDisabled ||
                       menuTaskReadOnly ||
                       menuTask.deletionStatus === "deleting" ||
-                      taskHeld(menuTask.id)
+                      taskHeld(menuTask.id) ||
+                      sharedElsewhere(menuTask.sharing)
                     }
+                    title={heldElsewhere(menuTask)}
                     onClick={() => {
                       openingDialog.current = true;
                       onTaskAction(menuTask, "rename");
@@ -734,13 +766,37 @@ export function TaskList({
                     title={
                       menuTask.archiveBlocker
                         ? t(taskActionBlockerMessageId(menuTask.archiveBlocker))
-                        : undefined
+                        : heldElsewhere(menuTask)
                     }
                     onClick={() => onTaskAction(menuTask, "archive")}
                   >
                     <Icon name="archive" />
                     {menuTask.archived ? t("task.restore") : t("task.archive")}
                   </Menu.Item>
+                  {sharedArchiveRefusal(menuTask.sharedCopy) && (
+                    <p className="task-menu-note" role="status">
+                      {t(sharedArchiveRefusal(menuTask.sharedCopy)!, {
+                        product: t(
+                          sharedProductMessage[
+                            menuTask.sharing?.product ?? "other"
+                          ],
+                        ),
+                      })}
+                    </p>
+                  )}
+                  {(menuTask.sharing?.state === "unavailable" ||
+                    menuTask.sharedCopy?.deletionHeld) && (
+                    <Menu.Item
+                      disabled={taskMutationDisabled}
+                      onClick={() => {
+                        // What comes of it shows in the row itself.
+                        onRetryShared?.(menuTask);
+                      }}
+                    >
+                      <Icon name="refresh" />
+                      {t("shared.retry")}
+                    </Menu.Item>
+                  )}
                   {onSetProject && (
                     <Menu.Item
                       disabled={
@@ -770,12 +826,13 @@ export function TaskList({
                     disabled={
                       taskMutationDisabled ||
                       menuTask.deleteBlocker !== null ||
-                      taskHeld(menuTask.id)
+                      taskHeld(menuTask.id) ||
+                      sharedElsewhere(menuTask.sharing)
                     }
                     title={
                       menuTask.deleteBlocker
                         ? t(taskActionBlockerMessageId(menuTask.deleteBlocker))
-                        : undefined
+                        : heldElsewhere(menuTask)
                     }
                     onClick={() => {
                       // The confirmation owns focus after the menu closes.
@@ -797,6 +854,35 @@ export function TaskList({
         </Menu.Portal>
       </Menu.Root>
     </nav>
+  );
+}
+
+/** Who has the conversation a Task shares, when it is not this window. */
+export function SharedTaskMark({ task }: { task: TaskSummary }) {
+  const { t } = useI18n();
+  const mark = sharedRowMark(task.sharing);
+  if (!mark || !task.sharing) return null;
+  const label = t(mark.label, {
+    product: t(sharedProductMessage[task.sharing.product]),
+  });
+  return (
+    <span
+      className="shared-task-mark"
+      data-mark={mark.mark}
+      role="img"
+      aria-label={label}
+      title={label}
+    >
+      {mark.mark === "busy" ? (
+        <Icon name="loading" />
+      ) : mark.mark === "folder" ? (
+        <Icon name="warning" />
+      ) : mark.mark === "deleted" ? (
+        <Icon name="trash" />
+      ) : (
+        <span className="shared-task-ring" aria-hidden="true" />
+      )}
+    </span>
   );
 }
 

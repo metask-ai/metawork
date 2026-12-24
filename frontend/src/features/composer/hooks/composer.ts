@@ -51,6 +51,7 @@ import {
 import { newComposerOperationId, unscopedNewTaskDraftId } from "../drafts.ts";
 import { createTaskInputHistoryReader } from "../input-history.ts";
 import { queuedMessageEdit, type QueuedMessage } from "../message-queue.ts";
+import { draftWithReturned, returnedMessages } from "../returned-messages.ts";
 import {
   composerDraftHasContent,
   composerDraftText,
@@ -415,6 +416,9 @@ export function useComposer(input: ComposerInput) {
     );
   const canSubmit =
     taskCanCompose &&
+    // Another application has the conversation, or its news is not here yet:
+    // writing goes on, only sending waits.
+    (newTaskDraftActive || activeTask?.sharing?.controls.send !== false) &&
     !handoffBlocksSubmission &&
     !checkingReferences &&
     composerContentReady &&
@@ -722,6 +726,46 @@ export function useComposer(input: ComposerInput) {
     // message the user can delete; nothing is lost either way.
     await client.tasks.deleteInput(taskId, operationId).catch(() => undefined);
   }
+
+  /**
+   * Messages the Host gave back because another application had written
+   * meanwhile go back into the input, before what was typed since. As with a
+   * stopped message, the copy in the conversation goes only once the Host has
+   * recorded the draft: a failure in between leaves the text twice, never not
+   * at all.
+   */
+  const returnedToDraft = useRef(new Set<string>());
+  const returned = newTaskDraftActive ? [] : returnedMessages(activeTask);
+  const returnedKey = returned
+    .map((record) => record.submission.operationId)
+    .join(",");
+  const returnedReady =
+    returnedKey !== "" && taskDrafts.ready && !bridgeUnavailable;
+  useEffect(() => {
+    const taskId = activeTask?.id;
+    if (!returnedReady || !taskId) return;
+    const held = returnedToDraft.current;
+    const mark = (operationId: string) => `${taskId}:${operationId}`;
+    const waiting = returned.filter(
+      (record) => !held.has(mark(record.submission.operationId)),
+    );
+    const next = draftWithReturned(waiting, taskDrafts.getDraft(taskId));
+    if (!next) return;
+    for (const operationId of next.operationIds) held.add(mark(operationId));
+    void (async () => {
+      const recorded = await taskDrafts
+        .persistDraft(taskId, next.draft)
+        .catch(() => false);
+      if (!recorded) return;
+      for (const operationId of next.operationIds)
+        await client.tasks
+          .deleteInput(taskId, operationId)
+          .catch(() => undefined);
+      await refreshSnapshot().catch(() => undefined);
+    })();
+    // The key names the messages; the rest of them follows the key.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [client, activeTask?.id, returnedKey, returnedReady]);
 
   function composerDraftFromRunInput(
     input: RunInputView,

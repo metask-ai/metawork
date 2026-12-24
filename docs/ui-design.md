@@ -1309,6 +1309,8 @@ About
 
 `path_unavailable`、`persistence_unavailable`、`read_failed`、`corrupt`、`write_failed` 和 `outcome_unknown` 都使用该行下方的局部错误文案，只展示 Host 明确发布的 Choose/Reset/Retry 动作。不可用路径仍显示已保存值，不伪装成系统默认；不可信配置则不显示猜测路径。错误不离开 Settings、不触发 New task、不改变底层 draft；原生 picker 关闭后恢复到发起按钮。
 
+新建的任务不与 MetaCodes 共享、而且 Host 给出原因时，这一组末尾多一行说明，没有动作：标题写明新建的任务没有共享，下面依次是原因、相关的文件夹路径，以及怎样之后新建的任务才会共享、这之前新建的不会。MetaCodes 用的是别的文件夹时，原因写成“从 MetaWork 这里看到”，因为只在某个终端里设过的变量这里看不到。过了时限还没确认共享目录能不能用时写“正在确认”，本次运行用不上它了写请重新打开 MetaWork；正常启动很快就能确认，这一行不会闪一下。Host 没有给出原因时不显示这一行，也不写“未知”。
+
 `Account`规则：
 
 - 只显示 Metask identity、授权状态、登录/取消、token refresh恢复、账户用量摘要和退出；不得把 API/model catalog、默认模型、Models错误或连接状态显示成 Account字段；

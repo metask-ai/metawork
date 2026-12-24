@@ -1394,6 +1394,34 @@ export const enUS = {
   "task.delete_confirm_title": "Delete task “{title}”?",
   "task.delete_confirm_body":
     "This permanently deletes the task and its conversation and execution history. Files in the working folder will be kept. Any running operation will be stopped first.",
+  "task.shared_delete.in_use":
+    "It is in use elsewhere, so nothing was deleted. Try again when it is free.",
+  "task.shared_delete.handing_over":
+    "This conversation is being handed over to another app, so nothing was deleted.",
+  "task.shared_delete.content_changed":
+    "This conversation has new content from elsewhere and was not deleted. Delete it again to remove the new content too.",
+  "task.shared_delete.copies_differ":
+    "Another copy of this conversation has different content. Resolve it in MetaCodes. The task was not deleted.",
+  "task.shared_delete.newer_format":
+    "A newer version wrote this conversation. Update MetaWork to delete it.",
+  "task.shared_delete.busy":
+    "This conversation is busy, so nothing was deleted. Try again later.",
+  "task.shared_delete.root_unavailable":
+    "The shared conversations folder is unavailable, so nothing was deleted.",
+  "task.shared_delete.root_moved":
+    "The shared conversations folder has moved, so nothing was deleted.",
+  "task.shared_delete.root_emptied":
+    "The contents of the shared conversations folder are gone, so nothing was deleted.",
+  "task.shared_delete.deleted":
+    "This conversation was already deleted elsewhere.",
+  "task.shared_delete.workspace_missing":
+    "The task’s working folder is gone, so nothing was deleted. Put the folder back, then delete the task.",
+  "task.shared_delete.no_answer":
+    "It is not known yet whether the shared conversation was deleted. Try again.",
+  "task.shared_delete.failed":
+    "The shared conversation could not be deleted. The task is still here.",
+  "task.delete_confirm_shared":
+    "This conversation will disappear from MetaCodes too.",
   "task.stop": "Stop task",
   "task.stop_confirm": "Press Esc again to stop",
   "compact.stop": "Stop compacting",
@@ -1523,6 +1551,10 @@ export const enUS = {
     "Run cleanup failed; messages were not continued.",
   "mutation.reason.schedule_failed":
     "The scheduled result could not be confirmed; messages were not continued.",
+  "mutation.reason.conversation_moved_on":
+    "Another app just wrote new content and it is loaded. Your message was not sent; read it, then send.",
+  "mutation.reason.shared_conversation_unavailable":
+    "The message was not sent; you can resend it.",
   "mutation.reason.previous_run_ended":
     "The previous run did not finish normally, so this message was not sent.",
   "mutation.reason.run_changed":
@@ -1784,6 +1816,13 @@ export const enUS = {
   "run.restart_execution": "Restart",
   "run.restart_execution_help":
     "Lets the execution process start again. The next message starts it; nothing continues on its own.",
+  "run.execution_refused.shared_folder_moved":
+    "The shared conversation folder is no longer where it was when MetaWork started. No task can run for now.",
+  "run.execution_refused.shared_folder_moved_help":
+    "Reopen MetaWork, or move the folder back first and then choose Restart.",
+  "run.execution_refused.shared_folder_unusable":
+    "MetaWork could not protect the shared conversation folder, so it did not use it. No task can run for now.",
+  "run.execution_refused.shared_folder_unusable_help": "Reopen MetaWork.",
   "run.execution_loss.resource_exhaustion":
     "The system ran out of memory, and the execution process exited",
   "run.execution_loss.unexpected": "The execution process exited unexpectedly",
@@ -1799,6 +1838,10 @@ export const enUS = {
     "Choose Continue to pick this up with your request and the progress so far.",
   "run.lost_turn.forgotten":
     "The model does not remember this turn. If it still matters, describe it again.",
+  "run.lost_turn.rewound":
+    "This turn was rewound in another app. The model does not remember it. If it still matters, describe it again.",
+  "run.lost_turn.not_saved":
+    "This turn was never saved to the shared conversation. The model does not remember it. If it still matters, describe it again.",
   "input.resend": "Resend",
   "input.delete": "Delete",
   "queue.edit_kept_stopped":
@@ -2463,6 +2506,32 @@ export const enUS = {
     "The location could not be saved. New automatic workspaces are paused until you choose a folder or restore the system default.",
   "settings.automatic_workspace.health.outcome_unknown":
     "MetaWork cannot confirm whether the location was saved. New automatic workspaces are paused; choose a folder or restore the system default.",
+  "settings.new_tasks_not_shared.title":
+    "New tasks are not shared with MetaCodes",
+  "settings.new_tasks_not_shared.metacodes_elsewhere":
+    "As far as MetaWork can see, MetaCodes is set to keep its sessions in another folder:",
+  "settings.new_tasks_not_shared.metacodes_elsewhere_help":
+    "Remove that setting (METACODES_SESSIONS_DIR or METACODES_HOME) and reopen MetaWork, and the tasks you create from then on are shared. Those created before that are not. Tasks that are already shared stay shared.",
+  "settings.new_tasks_not_shared.metacodes_fell_back":
+    "As far as MetaWork can see, MetaCodes cannot write to the shared folder and went back to its earlier one.",
+  "settings.new_tasks_not_shared.metacodes_fell_back_help":
+    "Once MetaCodes can write to the shared folder and you reopen MetaWork, the tasks you create from then on are shared. Those created before that are not. Tasks that are already shared stay shared.",
+  "settings.new_tasks_not_shared.confirming":
+    "MetaWork is still checking whether the shared folder can be used:",
+  "settings.new_tasks_not_shared.confirming_help":
+    "Once it can, the tasks you create from then on are shared. Those created before that are not. Tasks that are already shared can go on from then too.",
+  "settings.new_tasks_not_shared.unconfirmed":
+    "The shared folder could not be checked in time. MetaWork is not using it for now:",
+  "settings.new_tasks_not_shared.unconfirmed_help":
+    "Reopen MetaWork. Once the shared folder can be used, the tasks you create from then on are shared. Those created before that are not.",
+  "settings.new_tasks_not_shared.network_path":
+    "The shared folder is on a network location. MetaWork does not use it:",
+  "settings.new_tasks_not_shared.network_path_help":
+    "Move the shared folder to this computer's own disk and reopen MetaWork, and the tasks you create from then on are shared. Those created before that are not.",
+  "settings.new_tasks_not_shared.directory_missing":
+    "The shared folder is not there now, or cannot be read:",
+  "settings.new_tasks_not_shared.directory_missing_help":
+    "Tasks whose first message you send now are kept in MetaWork alone. If the folder is on a drive, connect it; if it was deleted, create it again. The tasks you create after that are shared. Those kept in MetaWork alone stay so.",
   "account.avatar.edit": "Change avatar on the Metask website",
   "settings.account_profile": "Account information",
   "settings.account_usage": "Account usage",
@@ -3178,5 +3247,128 @@ export const enUS = {
     "Scheduled tasks can't be managed right now",
   "scheduled.tool.refusal.invalid": "The request's details aren't valid",
   "notification.run.needs_approval": "Task is waiting for your approval",
+  "shared.product.metacodes": "MetaCodes",
+  "shared.product.metawork": "another MetaWork window",
+  "shared.product.other": "another app",
+  "shared.held":
+    "This conversation is in use in {product}. It is read-only here.",
+  "shared.continue_here": "Continue here",
+  "shared.continue_here_note": "It becomes read-only in {product}",
+  "shared.busy.run":
+    "This conversation is running in {product} ({elapsed}). You can continue here when it finishes.",
+  "shared.elapsed_now": "just started",
+  "shared.elapsed_seconds": "{count}s",
+  "shared.elapsed_minutes": "{count} min",
+  "shared.busy.compact": "This conversation is being compacted in {product}.",
+  "shared.busy.migrating":
+    "This conversation is being migrated. Try again in a few seconds.",
+  "shared.busy.syncing": "This conversation is loading in {product}.",
+  "shared.busy.awaiting_user":
+    "This conversation is waiting for your answer in {product}. Answer it there first.",
+  "shared.busy.background_job":
+    "This conversation still has background tasks in {product}. Stop them there first.",
+  "shared.refused.host_queue":
+    "This conversation still has queued messages in {product}.",
+  "shared.refused.host_busy":
+    "This conversation is being saved in {product}. Try again in a moment.",
+  "shared.refused.no_response":
+    "No response from {product} (process {pid}). Close the conversation there.",
+  "shared.refused.failed": "Could not ask {product} to release it. Try again.",
+  "shared.requesting": "Asking {product} to release it…",
+  "shared.unsupported":
+    "This conversation is in use in {product}. That version cannot hand over; close the conversation there first.",
+  "shared.previous_execution":
+    "The previous MetaWork background process has not exited yet.",
+  "shared.handing_over": "This conversation is being handed to another app.",
+  "shared.now_free": "Released by {product}. You can continue here.",
+  "shared.now_free_loaded":
+    "Released by {product}. New messages loaded: {count}.",
+  "shared.lost_race":
+    "This conversation was just opened in {product}. Your message was not sent.",
+  "shared.checking": "Checking…",
+  "shared.deleted": "This conversation was deleted in {product}.",
+  "shared.newer_format":
+    "A newer version saved this conversation. Update MetaWork to continue it here.",
+  "shared.root.unavailable":
+    "The shared conversation folder is unavailable ({folder}). This task is read-only for now.",
+  "shared.root.unavailable_detail":
+    "It reconnects on its own when the folder is back.",
+  "shared.root.confirming":
+    "Checking the shared conversation folder ({folder}). This task is read-only for now.",
+  "shared.root.confirming_detail":
+    "It reconnects on its own once that is done.",
+  "shared.root.not_this_run":
+    "MetaWork is not using the shared conversation folder this time ({folder}). This task is read-only for now.",
+  "shared.root.not_this_run_detail": "Reopen MetaWork.",
+  "shared.root.moved":
+    "The shared conversation folder has moved. This task was saved in {folder}.",
+  "shared.root.moved_detail": "Move it back to where it was.",
+  "shared.root.emptied":
+    "The contents of the shared conversation folder are gone.",
+  "shared.retry": "Try again",
+  "shared.syncing": "Loading the latest content…",
+  "shared.loading": "Loading new content…",
+  "shared.load_failed":
+    "Could not load the latest content. This task is read-only for now.",
+  "shared.copy_unwritable":
+    "The shared conversation folder cannot be written. The message was not sent; you can resend it.",
+  "shared.message_returned":
+    "New content was just written in {product} and it is loaded. Your message was not sent; read it, then send.",
+  "shared.not_taken_over":
+    "Not taken over by {product}. You can continue here.",
+  "shared.already_free": "Already released by {product}; you can send here.",
+  "shared.checkpoint_unusable":
+    "This task's conversation could not be restored.",
+  "shared.open_from_copy": "Open from the shared conversation",
+  "shared.open_from_copy_title": "Open from the shared conversation?",
+  "shared.open_from_copy_body":
+    "Turns that were not saved to the shared conversation will not be part of what you continue, but you can still see them in MetaWork. Anything you allowed for this conversation has to be allowed again.",
+  "shared.open_from_copy_confirm": "Open",
+  "shared.wakeups_title": "Continue here?",
+  "shared.wakeups_body":
+    "Timed loops running for this conversation in {product}: {count}. Continuing here stops them, and they do not come back when {product} takes it back.",
+  "shared.wakeups_confirm": "Stop the loop and continue",
+  "shared.placeholder.held": "In use in {product}; read-only here",
+  "shared.placeholder.deleted": "This conversation was deleted in {product}",
+  "shared.placeholder.root":
+    "Shared conversation folder unavailable; read-only for now",
+  "shared.placeholder.syncing": "Loading the latest content; sending is paused",
+  "shared.placeholder.load_failed":
+    "Could not load the latest content; retry before sending",
+  "shared.row.running": "Running in {product}",
+  "shared.row.open": "Open in {product}",
+  "shared.row.deleted": "Deleted in {product}",
+  "shared.row.folder": "Shared folder unavailable",
+  "shared.wakeups_ended": "The timed loop has stopped.",
+  "shared.blocked": "In use in {product}. Continue here first.",
+  "shared.keep_unshared": "Keep as a MetaWork-only task",
+  "shared.delete_too": "Also delete from MetaWork",
+  "shared.from_copy":
+    "Restored from the shared conversation. Anything you allowed for this conversation has to be allowed again.",
+  "shared.archive_refused.in_use":
+    "Not archived: this conversation is in use in {product}. Try again once it is released there.",
+  "shared.archive_refused.handing_over":
+    "Not archived: this conversation is being handed to another app. Try again in a moment.",
+  "shared.archive_refused.newer_format":
+    "Not archived: a newer version saved this conversation. Update MetaWork first.",
+  "shared.archive_refused.busy":
+    "Not archived: this conversation is busy. Try again in a moment.",
+  "shared.archive_refused.folder":
+    "Not archived: the shared conversation folder is unavailable. Try again when it is back.",
+  "shared.archive_refused.failed":
+    "Not archived: the shared conversation folder could not be written. Try again.",
+  "shared.messages.metacodes": "Continued in MetaCodes",
+  "shared.messages.metawork":
+    "Content that was not fully saved before the last exit",
+  "shared.messages.other": "Continued in another app",
+  "shared.messages.rewritten":
+    "Someone went back in this conversation elsewhere. This is what it holds now.",
+  "shared.messages.earlier": "Earlier content is not loaded.",
+  "shared.messages.unavailable": "This part cannot be shown right now.",
+  "shared.messages.gone":
+    "This part is from a shared conversation that was deleted. It cannot be shown.",
+  "shared.messages.image": "[Image]",
+  "shared.messages.unknown": "[This part cannot be shown]",
+  "shared.messages.truncated": "Long content, cut short",
 } as const;
 export type MessageId = keyof typeof enUS;

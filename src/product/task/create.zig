@@ -39,11 +39,17 @@ pub const CreateCandidate = struct {
     workspace_epoch: u64,
     workspace_root: []u8,
     title: []u8,
-    binding: task_agent_session.Binding,
-    execution: owned_task_execution.OwnedTaskExecution,
-    pinned_catalog: ?product_skill.catalog.Snapshot,
-    mcp_authority: task_attachment.McpAuthority,
-    mcp_digest: [32]u8,
+    /// Null for a shared Task: its Session is made by its first message.
+    session: ?NewSession,
+    shared: task_state.shared_session.State = .none,
+
+    pub const NewSession = struct {
+        binding: task_agent_session.Binding,
+        execution: owned_task_execution.OwnedTaskExecution,
+        pinned_catalog: ?product_skill.catalog.Snapshot,
+        mcp_authority: task_attachment.McpAuthority,
+        mcp_digest: [32]u8,
+    };
 };
 
 /// What a creation request asks of the Task's approval mode.
@@ -103,6 +109,11 @@ pub const CreateTaskInput = struct {
     /// What a released Session's close worker wakes.
     close_notifier: ?task_execution.Notifier = null,
     pinned_catalog: *?product_skill.catalog.Snapshot,
+    /// The saved session the Task is to share. The history has to hold its id
+    /// before AgentCore is asked for the session, so the Task is created
+    /// without one, as a restart would find it, and its first message opens
+    /// the session through the ordinary restore.
+    shared: ?SharedCreate = null,
     max_workspace_bytes: usize,
     max_title_bytes: usize,
     max_model_id_bytes: usize,
@@ -112,6 +123,12 @@ pub const CreateTaskInput = struct {
     workspace_order: WorkspaceOrderEffect,
     text: TextProjection,
     release: ReleaseEffects,
+};
+
+pub const SharedCreate = struct {
+    session_id: task_state.shared_session.SessionId,
+    /// The shared directory's real path.
+    root: []const u8,
 };
 
 pub const CreateTaskError = CreateError || agent.Error || std.Thread.SpawnError || error{
@@ -280,6 +297,38 @@ pub fn openTask(
     var model_declarations: [models_contract.max_model_declarations]agent.ModelDeclaration = undefined;
     std.debug.assert(input.execution.target.model_declarations.len <= model_declarations.len);
     for (input.execution.target.model_declarations, 0..) |entry, index| model_declarations[index] = .{ .model = entry.model, .image_input = entry.facts.image_input, .max_input_tokens = entry.facts.max_input_tokens, .max_output_tokens = entry.facts.max_output_tokens };
+    if (input.shared) |shared| {
+        const binding: task_state.shared_session.Binding = try .init(self.allocator, shared.session_id, .metawork, shared.root);
+        // Nothing fails from here on: the candidate takes everything.
+        var unused = execution.take();
+        self.retireCredential(input.release, unused.projectedSecret());
+        unused.deinit();
+        if (input.pinned_catalog.*) |*snapshot| {
+            input.release.releaseProjectionBytes(snapshot.projected_bytes);
+            snapshot.deinit();
+            input.pinned_catalog.* = null;
+        }
+        var candidate: CreateCandidate = .{
+            .execution_generation = input.execution.execution_generation,
+            .execution_protocol = input.protocol,
+            .execution_model = execution_model,
+            .model_intent = model_intent,
+            .permission_profile = mode.profile(),
+            .permission_review_delegated = mode == .auto_review,
+            .permission_interaction = .interactive,
+            .workspace_id = input.workspace_id,
+            .workspace_epoch = input.workspace_epoch,
+            .workspace_root = projected_workspace.value,
+            .title = title,
+            .session = null,
+            .shared = .{ .shared = binding },
+        };
+        model_live = false;
+        intent_live = false;
+        workspace_live = false;
+        title_live = false;
+        return install(self, &input, &candidate, task_id, mode);
+    }
     // An MCP-bearing candidate whose selection MCP refuses opens once more
     // without it: the membership is optional authority. A refusal of a
     // create that carries no selection is not recoverable here.
@@ -350,21 +399,28 @@ pub fn openTask(
         .workspace_epoch = input.workspace_epoch,
         .workspace_root = projected_workspace.value,
         .title = title,
-        .binding = binding.take(),
-        .execution = execution.take(),
-        .pinned_catalog = pinned,
-        .mcp_authority = mcp_authority,
-        .mcp_digest = mcp_digest,
+        .session = .{
+            .binding = binding.take(),
+            .execution = execution.take(),
+            .pinned_catalog = pinned,
+            .mcp_authority = mcp_authority,
+            .mcp_digest = mcp_digest,
+        },
     };
     model_live = false;
     intent_live = false;
     workspace_live = false;
     title_live = false;
     pinned = null;
+    return install(self, &input, &candidate, task_id, mode);
+}
+
+/// Puts the candidate, which this takes, among the Tasks.
+fn install(self: *Runtime, input: *const CreateTaskInput, candidate: *CreateCandidate, task_id: u64, mode: task_state.ApprovalMode) CreateError!PreparedCreate {
     input.workspace_order.apply();
     var result = create(
         self,
-        &candidate,
+        candidate,
         task_id,
         input.max_runs,
         input.max_compacts,
@@ -374,7 +430,7 @@ pub fn openTask(
         input.workspace_order.rollback();
         return err;
     };
-    if (remembersMode(&input)) {
+    if (remembersMode(input)) {
         result.previous_default_approval_mode = self.default_approval_mode;
         self.default_approval_mode = mode;
     }
@@ -436,16 +492,17 @@ pub fn create(
             .runs = runs,
             .compacts = compacts,
             .ui_history = ui_history,
+            .shared = owned.shared,
         },
-        .runtime = .{
-            .mcp_authority = owned.mcp_authority,
-            .mcp_digest = owned.mcp_digest,
+        .runtime = if (owned.session) |*session| .{
+            .mcp_authority = session.mcp_authority,
+            .mcp_digest = session.mcp_digest,
             .attachment = .{ .attached = .{
-                .binding = owned.binding.take(),
-                .execution = owned.execution.take(),
-                .pinned_catalog = owned.pinned_catalog,
+                .binding = session.binding.take(),
+                .execution = session.execution.take(),
+                .pinned_catalog = session.pinned_catalog,
             } },
-        },
+        } else .{},
     };
     self.tasks[slot] = record;
     runs_owned = false;
@@ -467,31 +524,34 @@ fn deinitCreateCandidate(
     candidate: *CreateCandidate,
     effects: ReleaseEffects,
 ) void {
-    switch (candidate.binding.state()) {
-        .owned => {
-            switch (candidate.binding.closeOutcome(.session_close)) {
-                .closed => {},
-                .failure => @panic("fresh Task Session close failed during create rollback"),
-            }
-            candidate.binding.releaseClosed() catch |err| {
-                if (err == error.RuntimeShuttingDown)
-                    candidate.binding.abandonForRuntimeDeinit()
-                else
-                    @panic("fresh Task Session release failed during create rollback");
-            };
-        },
-        .closed => candidate.binding.releaseClosed() catch
-            candidate.binding.abandonForRuntimeDeinit(),
-        .released, .relinquished, .moved, .fixture, .abandoned => {},
+    if (candidate.session) |*session| {
+        switch (session.binding.state()) {
+            .owned => {
+                switch (session.binding.closeOutcome(.session_close)) {
+                    .closed => {},
+                    .failure => @panic("fresh Task Session close failed during create rollback"),
+                }
+                session.binding.releaseClosed() catch |err| {
+                    if (err == error.RuntimeShuttingDown)
+                        session.binding.abandonForRuntimeDeinit()
+                    else
+                        @panic("fresh Task Session release failed during create rollback");
+                };
+            },
+            .closed => session.binding.releaseClosed() catch
+                session.binding.abandonForRuntimeDeinit(),
+            .released, .relinquished, .moved, .fixture, .abandoned => {},
+        }
+        const credential = session.execution.projectedSecret();
+        self.retireCredential(effects, credential);
+        session.execution.deinit();
+        if (session.pinned_catalog) |*catalog| {
+            effects.releaseProjectionBytes(catalog.projected_bytes);
+            catalog.deinit();
+        }
     }
-    const credential = candidate.execution.projectedSecret();
-    self.retireCredential(effects, credential);
-    candidate.execution.deinit();
+    candidate.shared.deinit(self.allocator);
     if (candidate.model_intent) |*intent| intent.deinit(self.allocator);
-    if (candidate.pinned_catalog) |*catalog| {
-        effects.releaseProjectionBytes(catalog.projected_bytes);
-        catalog.deinit();
-    }
     releaseProjectedSlice(self, effects, candidate.execution_model);
     releaseProjectedSlice(self, effects, candidate.workspace_root);
     releaseProjectedSlice(self, effects, candidate.title);

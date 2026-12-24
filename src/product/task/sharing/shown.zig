@@ -1,0 +1,177 @@
+//! What of a shared conversation the user is told: one value, made from the
+//! state and the clock, that says everything a view shows. It holds no text,
+//! so two of them can be compared to see whether anything changed.
+
+const std = @import("std");
+const facts = @import("facts.zig");
+const machine = @import("machine.zig");
+
+/// The other application. A name MetaWork does not know is never shown.
+pub const Product = enum {
+    metacodes,
+    metawork,
+    other,
+
+    pub fn of(name: ?facts.ProductName) Product {
+        const text = if (name) |*value| value.slice() else return .other;
+        return std.meta.stringToEnum(Product, text) orelse .other;
+    }
+};
+
+/// Messages of the shared copy that can be read page by page. The text stays
+/// where it is.
+pub const Content = struct {
+    /// Another number, another content: what was read before is read again.
+    version: u64,
+    /// Messages in the conversation, and where what others wrote begins.
+    total: u64,
+    begins: u64,
+    /// Somebody went back in it: MetaWork's own Runs are not all in it.
+    rewritten: bool,
+    compact_boundary: u64,
+    writer: Product,
+    /// The Run it follows; null before the first one. MetaWork's later Runs
+    /// come after it.
+    after_run: ?u64,
+};
+
+/// The most places of what others wrote a view names: the latest ones.
+pub const max_segments: usize = 64;
+
+/// What was written elsewhere and is part of the Task's history: the history
+/// names where it is, and Control reads it back while the Task is open.
+pub const Adopted = struct {
+    state: enum { loading, ready, failed } = .loading,
+    /// What can be read page by page, as in `Content`. Null: nothing yet.
+    version: ?u64 = null,
+};
+
+pub const Takeover = enum { none, confirming, asking, requesting, refused };
+
+pub const Shown = struct {
+    state: machine.Code,
+    product: Product = .other,
+    pid: ?u32 = null,
+    /// Null unless the holder is busy.
+    reason: ?facts.BusyReason = null,
+    /// Since when, by the wall clock.
+    since_ms: ?i64 = null,
+    wakeups: u32 = 0,
+    previous_execution: bool = false,
+    /// The last look is too old to be believed.
+    checking: bool = false,
+    /// Nobody has it, and what is new is not on screen yet.
+    loading: bool = false,
+    load_failed: bool = false,
+    newer_format: bool = false,
+    root: ?facts.RootProblem = null,
+    takeover: Takeover = .none,
+    refusal: ?facts.Refusal = null,
+    notice: machine.Notice = .none,
+    /// How many messages the last reading brought.
+    loaded: u64 = 0,
+    controls: machine.Controls = .{},
+    content: ?Content = null,
+    adopted: Adopted = .{},
+};
+
+pub fn of(state: machine.State, now_ms: i64, content: ?Content, loaded: u64) Shown {
+    var shown: Shown = .{
+        .state = machine.codeOf(state),
+        .controls = machine.controlsOf(state, now_ms),
+        .content = content,
+        .loaded = loaded,
+    };
+    const viewer = switch (state) {
+        .viewer => |*viewer| viewer,
+        .closed, .writer => return shown,
+    };
+    addRemote(&shown, viewer.remote);
+    shown.checking = machine.isStale(viewer, now_ms);
+    shown.load_failed = viewer.read_failed;
+    shown.loading = viewer.remote == .free and !viewer.read_failed and !machine.isCurrent(viewer);
+    shown.notice = viewer.notice;
+    switch (viewer.takeover) {
+        .none => {},
+        .confirming => |wakeups| {
+            shown.takeover = .confirming;
+            shown.wakeups = wakeups;
+        },
+        .asking => shown.takeover = .asking,
+        .requesting => shown.takeover = .requesting,
+        .refused => |reason| {
+            shown.takeover = .refused;
+            shown.refusal = reason;
+        },
+    }
+    return shown;
+}
+
+/// A row of the list whose Task is not open.
+pub fn ofRow(remote: machine.Remote) Shown {
+    var shown: Shown = .{ .state = machine.codeOfRemote(remote) };
+    addRemote(&shown, remote);
+    return shown;
+}
+
+fn addRemote(shown: *Shown, remote: machine.Remote) void {
+    switch (remote) {
+        .held => |holder| {
+            shown.product = .of(holder.product);
+            shown.pid = holder.pid;
+            shown.since_ms = holder.phase_since_ms;
+            shown.wakeups = holder.wakeups;
+            shown.previous_execution = holder.previous_execution;
+            if (holder.phase == .busy) shown.reason = holder.phase.busy;
+        },
+        .handing_over => |product| shown.product = .of(product),
+        .root => |problem| shown.root = problem,
+        .newer_format => shown.newer_format = true,
+        .unobserved, .free, .deleted => {},
+    }
+}
+
+const testing = std.testing;
+
+fn seen(holder: ?facts.Holder, messages: u64) facts.Observation {
+    return .{ .present = .{ .holder = holder, .hint = .{ .messages = messages, .bytes = messages * 100 } } };
+}
+
+test "what is shown follows the conversation from one holder to the next" {
+    const metacodes: facts.Holder = .{ .product = facts.ProductName.of("metacodes").?, .pid = 7, .phase = .{ .busy = .run }, .phase_since_ms = 50, .can_hand_over = true };
+    var state: machine.State = .closed;
+    _ = machine.step(&state, .viewed, 0);
+    try testing.expect(of(state, 0, null, 0).checking);
+    _ = machine.step(&state, .{ .observed = seen(metacodes, 2) }, 0);
+    var shown = of(state, 0, null, 0);
+    try testing.expectEqual(machine.Code.held_busy, shown.state);
+    try testing.expectEqual(Product.metacodes, shown.product);
+    try testing.expectEqual(facts.BusyReason.run, shown.reason.?);
+    try testing.expect(!shown.checking and !shown.controls.send);
+    try testing.expectEqual(false, shown.controls.take_over.?);
+    // Nothing was heard for a while: what was seen is not believed.
+    try testing.expect(of(state, machine.observation_fresh_ms + 1, null, 0).checking);
+    // It let go, and wrote before: first the new content, then sending.
+    _ = machine.step(&state, .{ .observed = seen(null, 4) }, 10);
+    shown = of(state, 10, null, 0);
+    try testing.expect(shown.loading and !shown.controls.send);
+    try testing.expectEqual(machine.Notice.now_free, shown.notice);
+    _ = machine.step(&state, .{ .read = .{ .shown = facts.ContentId.of("4:a:b").?, .hint = .{ .messages = 4, .bytes = 400 }, .unseen = true } }, 20);
+    shown = of(state, 20, null, 2);
+    try testing.expect(!shown.loading and shown.controls.send);
+    try testing.expectEqual(2, shown.loaded);
+}
+
+test "a name nobody knows is another application" {
+    try testing.expectEqual(Product.other, Product.of(null));
+    try testing.expectEqual(Product.other, Product.of(facts.ProductName.of("evil\n\x1b[31m").?));
+    try testing.expectEqual(Product.metawork, Product.of(facts.ProductName.of("metawork").?));
+}
+
+test "a row tells who has it, and a broken folder is never a deleted conversation" {
+    try testing.expectEqual(machine.Code.free, ofRow(.free).state);
+    try testing.expectEqual(machine.Code.deleted, ofRow(.deleted).state);
+    const root = ofRow(.{ .root = .emptied });
+    try testing.expectEqual(machine.Code.unavailable, root.state);
+    try testing.expectEqual(facts.RootProblem.emptied, root.root.?);
+}

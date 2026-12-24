@@ -7773,6 +7773,61 @@ test("a lost turn says at most one thing: how to continue it, or that the model 
   }
 });
 
+test("a turn the shared conversation does not have says why, and the two reasons are told apart", () => {
+  const notes = {
+    rewound: {
+      "zh-CN":
+        "这一轮在另一个应用里被回退了，模型不再记得它的内容，需要时请重新说明。",
+      "en-US":
+        "This turn was rewound in another app. The model does not remember it. If it still matters, describe it again.",
+    },
+    not_saved: {
+      "zh-CN": "这一轮没有存进共享会话，模型不记得它的内容，需要时请重新说明。",
+      "en-US":
+        "This turn was never saved to the shared conversation. The model does not remember it. If it still matters, describe it again.",
+    },
+  };
+  const ended = (overrides) =>
+    run({
+      phase: "completed",
+      terminal: terminal("completed"),
+      ...overrides,
+    });
+  for (const locale of ["en-US", "zh-CN"])
+    for (const [leftConversation, note] of Object.entries(notes)) {
+      const view = render(
+        taskContentElement(
+          task({
+            runs: [ended({ leftConversation }), ended({ id: "10" })],
+          }),
+          "1",
+          {},
+          locale,
+        ),
+      );
+      // Said once, of that turn only, and in place of the general sentence.
+      assert.deepEqual(runNotes(view), [note[locale]]);
+      view.rerender(
+        taskContentElement(
+          task({
+            runs: [
+              ended({
+                leftConversation,
+                conversationCoverage: "excluded",
+                forgotten: true,
+              }),
+            ],
+          }),
+          "1",
+          {},
+          locale,
+        ),
+      );
+      assert.deepEqual(runNotes(view), [note[locale]]);
+      view.unmount();
+    }
+});
+
 test("a compaction that did not take effect puts no notice over the conversation", () => {
   const value = task({
     compacts: [

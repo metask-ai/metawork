@@ -8,6 +8,7 @@ const owned_execution = @import("product_task_execution_binding");
 const recovery_job = @import("product_task_recovery_job");
 const worker_lease = @import("product_task_worker_lease");
 const instructions = @import("metawork_product_instructions").source;
+const sharing = @import("product_task_sharing");
 
 pub const DetachmentCause = enum {
     cold_start,
@@ -316,6 +317,14 @@ pub const State = struct {
     /// Session owner. Even a reusable close failure cannot install it.
     discarding_restore: bool = false,
     cancel_requested: bool = false,
+    /// A shared Session is wanted for something else. It is let go first
+    /// (holding.zig), and only then closed. Always null for a Task that
+    /// shares nothing, like the two beside it.
+    let_go: ?sharing.machine.LetGo = null,
+    /// `let_go` was told to the shared conversation; its answer is awaited.
+    let_go_sent: bool = false,
+    /// AgentCore would not let go of the Session as it is now.
+    let_go_refused: bool = false,
     pub fn attached(self: *State) ?*LiveAttachment {
         return switch (self.attachment) {
             .attached => |*value| value,

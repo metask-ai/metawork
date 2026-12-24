@@ -407,6 +407,68 @@ pub fn build(b: *std.Build) void {
     const edit_after_restore_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-edit-after-restore", .root_module = edit_after_restore_cases }));
     b.step("test-edit-after-restore", "Run canonical Core and Product edit of an earlier message after a compaction and a restore against a local provider").dependOn(&edit_after_restore_tests.step);
     artifacts.tests.step.dependOn(&edit_after_restore_tests.step);
+    const saved_checkpoint_options = b.addOptions();
+    saved_checkpoint_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the saved checkpoint provider fixture"));
+    saved_checkpoint_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/edit_after_restore_provider.mjs"));
+    const saved_checkpoint_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/saved_checkpoint_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    saved_checkpoint_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    saved_checkpoint_cases.addOptions("saved_checkpoint_options", saved_checkpoint_options);
+    const saved_checkpoint_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-saved-checkpoint", .root_module = saved_checkpoint_cases }));
+    b.step("test-saved-checkpoint", "Run canonical Core's whole export of a saved Session back into its saved conversation against a local provider").dependOn(&saved_checkpoint_tests.step);
+    artifacts.tests.step.dependOn(&saved_checkpoint_tests.step);
+    // Another product that shares saved sessions. AgentCore's settings belong
+    // to a process, so it is one of its own.
+    const shared_peer_module = b.createModule(.{
+        .root_source_file = b.path("tests/support/shared_session_peer.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    shared_peer_module.addImport("lifecycle_fixture", lifecycle_fixture);
+    const shared_peer = b.addExecutable(.{ .name = "metawork-shared-session-peer", .root_module = shared_peer_module });
+    const shared_sessions = b.createModule(.{
+        .root_source_file = b.path("tests/support/shared_sessions.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    shared_sessions.addImport("lifecycle_fixture", lifecycle_fixture);
+    const shared_restore_options = b.addOptions();
+    shared_restore_options.addOptionPath("peer_path", shared_peer.getEmittedBin());
+    shared_restore_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the shared restore provider fixture"));
+    shared_restore_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/edit_after_restore_provider.mjs"));
+    const shared_restore_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/shared_restore_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    shared_restore_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    shared_restore_cases.addImport("shared_sessions", shared_sessions);
+    shared_restore_cases.addOptions("shared_restore_options", shared_restore_options);
+    const shared_restore_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-shared-restore", .root_module = shared_restore_cases }));
+    b.step("test-shared-restore", "Run canonical Core's answers to opening a conversation two products share against a local provider").dependOn(&shared_restore_tests.step);
+    artifacts.tests.step.dependOn(&shared_restore_tests.step);
+    const shared_session_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/shared_session_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    shared_session_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    shared_session_cases.addImport("shared_sessions", shared_sessions);
+    shared_session_cases.addImport("metawork_log_contract", existingImport(test_modules.agent_contract, "metawork_log_contract"));
+    shared_session_cases.addOptions("shared_session_options", shared_restore_options);
+    shared_session_cases.addImport("app_execution_client", test_modules.app_execution_client);
+    shared_session_cases.addImport("app_execution_host", test_modules.app_execution_host);
+    const shared_session_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-shared-session", .root_module = shared_session_cases }));
+    b.step("test-shared-session", "Run canonical Core, Product and a real history over Tasks kept in the shared sessions directory against a local provider").dependOn(&shared_session_tests.step);
+    artifacts.tests.step.dependOn(&shared_session_tests.step);
     const storage_cleanup = b.createModule(.{
         .root_source_file = b.path("src/app/storage_cleanup.zig"),
         .target = test_modules.app.resolved_target,
@@ -703,6 +765,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-product-task-checkpoint-store", .root_module = test_modules.product_task_checkpoint_store },
         .{ .name = "metawork-product-task-file-change-store", .root_module = test_modules.product_task_file_change_store },
         .{ .name = "metawork-product-task-checkpoint-record", .root_module = test_modules.product_task_checkpoint_record },
+        .{ .name = "metawork-product-task-shared-session", .root_module = test_modules.product_task_shared_session },
+        .{ .name = "metawork-product-task-sharing", .root_module = test_modules.product_task_sharing },
         .{ .name = "metawork-product-task-worker-lease", .root_module = test_modules.product_task_worker_lease },
         .{ .name = "metawork-product-task-agent-session", .root_module = test_modules.product_task_agent_session },
         .{ .name = "metawork-product-task-attachment", .root_module = test_modules.product_task_attachment },
@@ -749,6 +813,8 @@ pub fn build(b: *std.Build) void {
             b.step("test-product-task-runtime", "Run Product Task runtime kernel tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_agent_session)
             b.step("test-product-task-agent-session", "Run Product Task Session binding and Conversation numbering tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == test_modules.product_task_sharing)
+            b.step("test-product-task-sharing", "Run the rules of a conversation shared with other products").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_policy)
             b.step("test-product-task-policy", "Run Product Task outcome and feedback policy tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_terminal)
@@ -963,7 +1029,7 @@ pub fn build(b: *std.Build) void {
     identity_migration_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-models-credential-accounts", .root_module = test_modules.models_providers, .filters = &.{"credential accounts"} })).step);
     identity_migration_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-mcp-credential-locators", .root_module = test_modules.product_mcp_configuration, .filters = &.{"credential locators are read"} })).step);
     b.step("test-app-paths", "Verify Application canonical path allocation, artifact isolation and the data directory registry")
-        .dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.app, .filters = &.{ "Application canonical paths test roots", "canonical user home", "product and automation data roots", "registered directory", "protected data directory", "folders in the data directory" } })).step);
+        .dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.app, .filters = &.{ "Application canonical paths test roots", "canonical user home", "product and automation data roots", "registered directory", "protected data directory", "folders in the data directory", "shared sessions", "late sharing", "volume:", "the shared directory follows", "a home AgentCore would use" } })).step);
     b.step("test-permission-review", "Run the independent permission reviewer tests")
         .dependOn(&b.addRunArtifact(permission_review_tests).step);
     // The evaluation entries build into the executable, so its modules carry
@@ -1269,6 +1335,7 @@ pub fn build(b: *std.Build) void {
     artifacts.tests.step.dependOn(addImageGenerationTests(b, test_modules, bundle.link_libc, execution_link_fixture.getEmittedBin()));
     artifacts.tests.step.dependOn(addMcpInteropTests(b, test_modules, bundle.link_libc, execution_link_fixture.getEmittedBin()));
     const install_execution_link_fixture = b.addInstallArtifact(execution_link_fixture, .{});
+    shared_restore_options.addOptionPath("execution_path", execution_link_fixture.getEmittedBin());
     const execution_link_module = b.createModule(.{
         .root_source_file = b.path("tests/integration/execution_link_test.zig"),
         .target = test_modules.app_execution_host.resolved_target,
@@ -1531,8 +1598,8 @@ pub fn build(b: *std.Build) void {
     ));
     single_instance_step.dependOn(&instance_launch_tests.step);
     artifacts.tests.step.dependOn(&instance_launch_tests.step);
-    if (app_target.os.tag == .windows)
-        agentcore_bundle.useBundledUbsan(b, &.{ modules.agent_session, test_modules.agent_session });
+    // TEMPORARY, NOT FOR MERGE: AgentCore's development bundle carries no UBSan
+    // runtime, so Windows keeps Zig's own (agentcore_bundle.useBundledUbsan).
 }
 
 fn addRendererWireGenerator(b: *std.Build) void {
@@ -1616,6 +1683,7 @@ fn addLifecycleTests(
         // Control's memory cases open the store over the engine Application
         // composes.
         cases.addImport("metawork_fs_engine", existingImport(modules.app, "metawork_fs_engine"));
+        cases.addImport("metawork_log_contract", existingImport(modules.agent_contract, "metawork_log_contract"));
         cases.addOptions("review_audit_fixture", review_audit_fixture);
         const artifact = b.addTest(.{
             .root_module = cases,
@@ -1761,6 +1829,8 @@ const WiredModules = struct {
     product_task_checkpoint_store: *std.Build.Module,
     product_task_file_change_store: *std.Build.Module,
     product_task_checkpoint_record: *std.Build.Module,
+    product_task_shared_session: *std.Build.Module,
+    product_task_sharing: *std.Build.Module,
     product_task_worker_lease: *std.Build.Module,
     product_task_execution_binding: *std.Build.Module,
     product_task_agent_session: *std.Build.Module,
@@ -3305,6 +3375,18 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     checkpoint_record.addImport("product_task_checkpoint_store", checkpoint_store);
+    const shared_session = b.createModule(.{
+        .root_source_file = b.path("src/product/task/shared_session.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    shared_session.addImport("product_task_checkpoint_record", checkpoint_record);
+    const task_sharing = b.createModule(.{
+        .root_source_file = b.path("src/product/task/sharing.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    task_sharing.addImport("product_task_shared_session", shared_session);
     const catalog_snapshot = b.createModule(.{
         .root_source_file = b.path("src/product/skill/catalog.zig"),
         .target = target,
@@ -3455,6 +3537,16 @@ fn wireAgentCore(
     task_recovery_job.addImport("product_task_checkpoint_store", checkpoint_store);
     task_recovery_job.addImport("product_task_execution_binding", owned_task_execution);
     task_recovery_job.addImport("product_task_worker_lease", task_worker_lease);
+    task_recovery_job.addImport("product_task_sharing", task_sharing);
+    const task_sharing_job = b.createModule(.{
+        .root_source_file = b.path("src/product/task/sharing_job.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    task_sharing_job.addImport("metawork_agent_contract", agent_contract);
+    task_sharing_job.addImport("product_task_agent_session", task_agent_session);
+    task_sharing_job.addImport("product_task_worker_lease", task_worker_lease);
+    task_sharing_job.addImport("product_task_sharing", task_sharing);
     task_recovery_job.addImport(
         "product_agent_protocol_adapter",
         product_agent_protocol_adapter,
@@ -3474,7 +3566,11 @@ fn wireAgentCore(
     task_state.addImport("metawork_product_instructions", product_instructions);
     task_state.addImport("metawork_product_models_contract", models_contract);
     task_state.addImport("product_task_checkpoint_record", checkpoint_record);
+    task_state.addImport("product_task_shared_session", shared_session);
+    task_state.addImport("product_task_sharing", task_sharing);
+    task_state.addImport("product_task_sharing_job", task_sharing_job);
     task_state.addImport("product_task_output_store", output_store);
+    task_attachment.addImport("product_task_sharing", task_sharing);
     task_state.addImport("product_task_attachment", task_attachment);
     task_state.addImport("product_task_deletion", task_deletion);
     task_state.addImport("product_task_recovery", task_recovery);
@@ -3493,6 +3589,7 @@ fn wireAgentCore(
     task_persistence.addImport("product_task_terminal", task_terminal);
     task_persistence.addImport("metawork_agent_contract", agent_contract);
     task_persistence.addImport("product_task_checkpoint_record", checkpoint_record);
+    task_persistence.addImport("product_task_shared_session", shared_session);
     task_persistence.addImport("product_task_checkpoint_store", checkpoint_store);
     task_persistence.addImport("product_task_state", task_state);
     product_control_history_schema.addImport("product_task_persistence", task_persistence);
@@ -3505,6 +3602,7 @@ fn wireAgentCore(
     task_policy.addImport("product_task_state", task_state);
     task_policy.addImport("product_task_attachment", task_attachment);
     task_policy.addImport("product_task_recovery", task_recovery);
+    task_policy.addImport("product_task_sharing", task_sharing);
     task_policy.addImport("product_task_checkpoint_record", checkpoint_record);
     const task_approval_job = b.createModule(.{
         .root_source_file = b.path("src/product/task/approval_job.zig"),
@@ -3548,6 +3646,7 @@ fn wireAgentCore(
     task_runtime.addImport("product_task_attachment", task_attachment);
     task_runtime.addImport("product_task_deletion", task_deletion);
     task_runtime.addImport("product_task_recovery", task_recovery);
+    task_runtime.addImport("product_task_sharing", task_sharing);
     task_runtime.addImport("product_task_agent_session", task_agent_session);
     task_runtime.addImport("product_task_execution_binding", owned_task_execution);
     task_runtime.addImport("product_task_worker_lease", task_worker_lease);
@@ -3579,6 +3678,7 @@ fn wireAgentCore(
     task_view.addImport("product_task_view_contract", task_view_contract);
     const task_view_fixture = b.addOptions();
     task_view_fixture.addOption([]const u8, "interrupted_compact", @embedFile("frontend/src/contracts/__fixtures__/compact-interrupted.fixture"));
+    task_view_fixture.addOption([]const u8, "shared_segments", @embedFile("frontend/src/contracts/__fixtures__/shared-segments.fixture"));
     task_view_fixture.addOption([]const u8, "multimodal_skill_input", @embedFile("frontend/src/contracts/__fixtures__/multimodal-skill-input.fixture"));
     task_view_fixture.addOption([]const u8, "permission_sensitive_read", @embedFile("frontend/src/contracts/__fixtures__/permission-sensitive-read.fixture"));
     task_view_fixture.addOption([]const u8, "permission_policy_records", @embedFile("frontend/src/contracts/__fixtures__/permission-policy-records.fixture"));
@@ -3595,6 +3695,7 @@ fn wireAgentCore(
     task_view.addImport("product_task_policy", task_policy);
     task_view.addImport("product_task_terminal", task_terminal);
     task_view.addImport("product_task_recovery", task_recovery);
+    task_view.addImport("product_task_sharing", task_sharing);
     task_runtime.addImport("product_task_view", task_view);
     const product_task = b.createModule(.{
         .root_source_file = b.path("src/product/task.zig"),
@@ -3603,6 +3704,7 @@ fn wireAgentCore(
     });
     product_task.addImport("product_task_persistence", task_persistence);
     product_task.addImport("product_task_checkpoint_store", checkpoint_store);
+    product_task.addImport("product_task_sharing", task_sharing);
     product_task.addImport("product_task_file_change_store", file_change_store);
     product_task.addImport("product_task_output_store", output_store);
     product_task.addImport("product_task_execution_binding", owned_task_execution);
@@ -4264,6 +4366,8 @@ fn wireAgentCore(
         .product_task_checkpoint_store = checkpoint_store,
         .product_task_file_change_store = file_change_store,
         .product_task_checkpoint_record = checkpoint_record,
+        .product_task_shared_session = shared_session,
+        .product_task_sharing = task_sharing,
         .product_task_worker_lease = task_worker_lease,
         .product_task_execution_binding = owned_task_execution,
         .product_task_agent_session = task_agent_session,

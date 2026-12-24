@@ -35,7 +35,7 @@ Product 不建立统一事务引擎、通用 command bus 或 Product event bus�
 协议的类型在 `src/product/task/protocol.zig`，不 import Product Control、Agent Runtime 或任何 Runtime。Task 的入口只有 `unitsWithWork`（所有未结束的单元，含在等的）、`step` 与 `settle`：
 
 - `step(task_id, facts, leaves)` 返回 `idle`（本轮无可做）、`progressed`（Task 自己完成了一次转换）或 `need`（需要外部作业；单元等在 ticket 上，不借出任何指针）。单元有 `input`、`continuation`、`approval`、`model_intent`、`recovery`、`deletion`、`credential_retirement`、`initial_catalog`。
-- `Work` 是封闭集合：`prepare_skills`、`prepare_mcp_reference`、`resolve_binding`、`gather_run_resources`、`gather_restore_inputs`、`persist`、`commit_removal`、`retire_credential`、`prepare_initial_catalog`；每个 `Work` 一个只含事实的 `Outcome`。
+- `Work` 是封闭集合：`prepare_skills`、`prepare_mcp_reference`、`resolve_binding`、`gather_run_resources`、`gather_restore_inputs`、`persist`、`commit_removal`、`commit_deletion_mark`、`retire_credential`、`prepare_initial_catalog`；每个 `Work` 一个只含事实的 `Outcome`。
 - `settle(ticket, outcome, leaves)` 是 Product Control 执行的需求唯一的交回入口，返回 `Settled{ changes, effects }`：`changes` 报告 durable 变化，`effects` 是封闭的叶子 effect 集合（安装或丢弃 MCP 引用、目录装入后的投影字节、提交或释放 Run 资源、立即提交历史、Task 已移除、删除 Task 存储、凭据已退休等），由 Product Control 在 `settle` 返回后执行，不回到 Task。`Ticket` 带 Task、单元、binding epoch 与序号；任何一项变了，`settle` 只释放资源、不转换状态。
 - `TaskFacts` 在每次 `step` 前由 Product Control 为这一个 Task 按值计算：Workspace、绑定、历史、MCP 应用、目录、移除、评审与初始目录等事实。投影用同一份事实，所以「界面上能不能发」与「命令能不能接」是同一条规则。处置在 Task 的纯表里（`policy.zig` 的 `dispose`，对封闭结果穷举）。
 
@@ -564,6 +564,8 @@ Schedule 的落盘前置条件只对 Task 取得和释放的 credential 成立�
 
 用户要求在对话里添加 MCP 服务时，模型交给 `ManageMcp` 的带 key 的完整 HTTP 地址，以及用户已贴在对话里的请求头与环境变量值，随这次工具调用进入对话、工具记录、审批卡片与 checkpoint，暴露范围与用户原消息相同；Host 收下后只存入系统凭据库，不写进日志、公开投影或持久化 metadata。
 
+共享任务的对话原文由 AgentCore 写进[共享会话](#410-共享会话)的 transcript，不经过 Product 的清洗：用户贴在对话里的密钥会以明文留在共享目录，MetaCodes 打开这条会话就会显示在终端里。Product 自己的历史、投影、日志和 checkpoint record 仍按上面的规则清洗，清洗不改动共享副本。
+
 Credential 是 opaque bytes。redaction 必须覆盖流式跨 chunk 与 UTF-8 codepoint 边界；多个 credential 前缀重叠时采用最长匹配，不能因替换 secret 产生非法 UTF-8 产品事实。除 Custom Provider create/replace 与 MCP captureSecret command 的调用期手动凭据外，credential 不进入 Bridge 或 Renderer；credential、locator、Authorization header 和可重建 secret 的 metadata 永远不进入 projection、result、event、日志、产品历史或 checkpoint record。
 
 ### 2.8 应用内更新
@@ -942,7 +944,7 @@ AgentCore 把一个 Session 的长输出放在以 Session 编号命名的目录�
 
 ### 4.6 Conversation attachment recovery
 
-Conversation recovery 是 detached Task 的 attachment 重建事务，不是 transcript 重放、Task 克隆或新的 Product owner。Product 分别维护 Product history 高水位、Conversation covered 前沿和 checkpoint 前沿，三者不得混为“最新终态”。checkpoint restore 资格必须同时证明：
+共享任务从哪里恢复、什么时候可以恢复另由 [§4.10](#410-共享会话) 规定；下面关于恢复来源的条件只约束不共享的任务。Conversation recovery 是 detached Task 的 attachment 重建事务，不是 transcript 重放、Task 克隆或新的 Product owner。Product 分别维护 Product history 高水位、Conversation covered 前沿和 checkpoint 前沿，三者不得混为“最新终态”。checkpoint restore 资格必须同时证明：
 
 - source Task、binding、checkpoint 与 terminal anchor 未变化；
 - Workspace identity、kind、epoch、root、authorization 与 Automatic owner 精确；
@@ -1069,6 +1071,42 @@ Run 的 `memory` 是运行期事实，不持久化：`off`、`applied`（全局�
 4. 副本就是成果原来的字节，没有自己的格式，也就没有版本号和旧文件样本。大小和摘要记在任务历史里，随历史的迁移走。
 5. 目录打不开、副本缺失或没有存成时，以前的版本写明「当时没有保存」，交付、最新版和任务本身不受影响。预览副本时不再核对摘要，磁盘上损坏的副本按预览自己的失败呈现；另存为会核对。
 6. Task 删除提交后删掉它的子目录。超过上限时在 Run 收尾时清理。启动时删掉没有任何 Run 记录提到的副本和中断的临时文件；有一个 Task 读不出来就不清，也不碰更早历史的 Task 编号和认不出的名字。
+
+### 4.10 共享会话
+
+任务可以把对话保存成一条 AgentCore 已保存会话，放在与 MetaCodes 共用的目录里，两边接着写同一条。这项能力由一个开关关着，关着时没有任务有绑定，下面各条都不发生。目录怎么定、什么时候不可用，见 [AgentCore 集成契约](agentcore-integration.md#与-metacodes-共用的会话目录)。
+
+- **哪些任务共享**：用户新建的任务，在“新任务要共享”成立时。它和“共享目录能不能用”是两件事：目录能用、但有证据说明 MetaCodes 用的是别的目录时，新任务不共享，已经共享的照常。定时任务建的、共享之前的任务不共享，也不转换。
+- **绑定**：每个任务最多一条，一条会话只属于一个任务。记录会话编号、谁建的、目录的真实路径、有没有确认过共享副本里有对话（`share_published`）、是不是正在删除、两边上次一致的标题和归档、上次确认时共享副本的内容标识、消息数和最后一条消息的摘要。对方有没有占着会话每次现查，不存。
+- **先存编号再建会话**：共享任务创建时不打开 Session，编号随任务一起提交；提交没有确认，任务就不共享。第一条消息走 Conversation recovery 里没有恢复点的那一支，用这个编号建会话。共享目录建不了会话时，同一次恢复改为不保存，任务变成不共享；以前用过的目录现在不在时也这样，但只限从没跑过的任务。
+- **没有建成不等于被删**：`share_published` 为假的会话可能从来没有建过，不能说成“已被删除”。绑定只在读到共享目录、并且确认里面没有这条会话时才清掉，任务和草稿保留；目录读不了就不清。曾经确认过、现在不在的会话，只有 AgentCore 明确说它被删了，才算被删；AgentCore 没有说就算没有，别的会话还在不在不作为依据。
+- **一轮有没有进共享副本**：每个 Run 记 `shared_copy`，默认是“未知”，AgentCore 确认落盘后才是“已存”。没存进去记“还没保存”，不改变这一轮自己的结果，AgentCore 下一次落盘会补上。“未知”不能当成“已存”。
+- **checkpoint**：共享任务导出含全部历史的格式，AgentCore 在里面带上共享副本的内容标识；其他任务仍用原来的格式。有 Run 还没存进共享副本时，不更新绑定里的内容标识。最后一条消息的摘要读不到时留空，留空时不能把那段内容当成 MetaWork 自己写的。
+
+- **能不能写只有一个状态**：每个共享任务在内存里有一个状态（`src/product/task/sharing/machine.zig`），事件进去，新状态和要做的动作出来。执行进程里有这条会话的 Session 才能写；没有就是只读，重启后重新看。Product Control 照动作去做（`src/product/control/shared_tasks.zig`），结果再作为事件送回。
+- **怎么打开**：没建成的用存好的编号新建；有 checkpoint 的先用它恢复，由 AgentCore 判断有没有别人写过；写过、没有 checkpoint，或历史已经知道版本不同，就从共享副本打开。都走 §4.6 的同一个恢复事务，只是恢复的来源由上面的状态指定；状态没有在打开时，共享任务不能开始恢复。被占用、正在交接和不认识的状态码都按“别人在用”处理：保持只读，不重试写。格式比自己新的一直只读。
+- **先看到，再发送**：每次打开都带同步闸门。界面显示的那一版经 AgentCore 确认和磁盘一致，才算打开；在这之前磁盘上的对话不变，任务不开始新的 operation。新建的会话在第一轮结束时才写进磁盘，确认时磁盘上还没有它；这时不去读，按空对话采纳。确认连续 3 次不通过、读不出来、写不进去或超过 30 秒，就销毁 Session 放开会话，回到只读。历史提交结果未知时不计时，等读回。退出时还没确认的直接销毁。
+- **采纳**：确认之后、发送之前，在一次历史提交里记下别处写的内容排在哪一轮之后，以及每一轮在不在共享副本里。是不是 MetaWork 自己的一轮，要位置和输入都对得上，并且记录过已存；对不上的按别处写的显示，不会漏掉。中断的一轮留下的内容单独成段，和之后别处续写的分开。上次确认的最后一条消息变了，说明被回退过，以前记的段作废，当前对话整段显示。checkpoint 被 AgentCore 接受时，没有别人写过，不判断回退。
+- **退回的消息**：打开没有成功、或消息写在别人的新内容之前时，排着的消息全部退回，原文保留，不自动发送。
+- **编辑重发**：一轮之后有别处写的段，或它不在共享副本里，就不能编辑重发；最后一段之后的照常。
+- **谁去改共享副本**：改名、归档、删除由 Task 准备（`src/product/task/shared_changes.zig`），Product Control 在自己的工作线程上请 AgentCore 做，每个任务同时只有一件。结果回到主线程，只认还在等的那一件。左栏里没打开的任务也可以发起，有没有被占用由 AgentCore 拿锁时判断；其他任务按状态给出的可用操作。
+- **删除**：停下操作、放开 Session 之后，先把“正在删除”和当时的内容标识提交进历史，确认提交了才请 AgentCore 删共享副本，副本没了才删任务。只要有绑定就请求一次，不看有没有确认过副本里有对话。中途退出，下次启动按标记接着删。
+  - 请求必须带内容标识：用户看过的那一版，没有就用绑定里上次确认的，再没有就用“从没存过”。启动接着删时只用绑定里的。所以没人看过的新内容不会被删；AgentCore 不支持比对时不发请求。
+  - 会话被占用、正在交接、有新内容、工作目录不在了，或 AgentCore 说没删成：撤掉标记，任务回到原状并说明原因。有新内容时用户再删一次，就按刚才看到的那一版删。返回的标识和请求的一样，说明不同的是另一处的副本，重试没有用，要在 MetaCodes 里处理。
+  - “没有这条会话”在共享目录读得到、位置没变时就算删成：用户要的就是它不在，不问是谁删的。否则，或者一直问不出结果，标记、任务和绑定都留着，等用户重试或下次启动。
+- **归档**：先归档共享副本，成功后在一次历史提交里改任务和两边上次一致的标记。有 Session 时先放开它。中途退出时副本已改、任务没改，下次看到副本时按“对方改过”补上。
+- **标题**：先改任务，和上次一致的标题不同就是还没写到副本，能写时再写；自动标题定下来之后才写。副本保存的标题更短，超出的按字符截断后再比较。只有对方改过就跟随对方，两边都改过用 MetaWork 的。AgentCore 从第一句话猜的标题不算谁改的。
+- **对方删了会话**：任务不自动删。只有 AgentCore 明确说它被删了，用户才可以把它留作只在 MetaWork 的任务，或连任务一起删。其余不在的情况，包括目录出问题，只提供重试，也不能解除绑定。
+
+按[数据存储规范](data-storage.md#8-新增一份数据之前)的六个问题：绑定和别处内容的位置归 Task，属于用户内容，和任务历史存在同一个数据库，由历史迁移 37 加入；随任务历史一起损坏、一起恢复；随任务一起删。共享副本的文件归 AgentCore，MetaWork 只通过 AgentCore 删除，启动补删不碰它。
+
+**观察别处的会话。** 只观察用户看得见的共享 Task。所有查询都在一条专用线程上依次进行，经执行链路调用 AgentCore，不占窗口主线程；这条线程和它的定时器在第一次需要时才启动，没有共享任务时都不存在。
+
+- 占用探测的间隔：正在显示的 2 秒，MetaWork 在后台时 10 秒，正在请对方让出时 0.5 秒，列表里看得见的 5 秒（同一工作目录合成一次）。结果超过 5 秒没有更新就不再相信，界面显示“检查中”，发送保持禁用。
+- 只有探测到内容变了才读正文，并且从已显示的最后一条读起、先核对这一条没有变。同一次读取的各页必须属于同一个版本，否则从头重读。读取占用的时间不超过总时间的十分之一。
+- 结果回到主线程后，先确认 Task 还在、会话没换，再送进状态机。别处写的正文只在内存里，每个 Task 最多 4 MiB，离开 Task 就释放，不写入历史。
+- 历史记下的段（采纳过的内容）只有起止位置。Task 显示时按位置从共享副本读回正文，重启后也一样；读回时核对上次确认的最后一条消息还在原处，不在就说明被回退过，这些位置不再可信，不显示正文。刚采纳的内容沿用已经读到的正文，直到整份读回。读不到时界面写明这一段无法显示，10 秒后再试；被回退的不再重试。读回的正文同样最多 4 MiB，超出时先放弃最早的。
+- 只有 AgentCore 明确说会话已被删除，才算被删除。共享目录读不到、换了位置，或找不到会话而没有删除记录，都按共享目录有问题处理：不解除绑定，也不删除任何内容。
 
 ## 5. `.skill` 交换 artifact
 

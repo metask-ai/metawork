@@ -59,6 +59,7 @@ export function TaskComposer({
   reasoningEffort,
   conversationFiles,
   earlierFiles,
+  sharedInputPlaceholder,
   onRetrySessionClose,
   onRetryModelsCatalog,
   onOpenAttachment,
@@ -92,6 +93,8 @@ export function TaskComposer({
   conversationFiles: () => ConversationFile[];
   /** The Run's earlier history, for the files it holds. */
   earlierFiles: { load?: () => void; loading: boolean };
+  /** What the input says while another application has the conversation. */
+  sharedInputPlaceholder?: (task: TaskView | null) => string | undefined;
   onRetrySessionClose(taskId: string, bindingEpoch: string): void;
   onRetryModelsCatalog(): void;
   onOpenAttachment(
@@ -367,6 +370,9 @@ export function TaskComposer({
         approvalModeControl={approvalModeControl}
         contextUsage={
           activeTask && <ContextUsage context={activeTask.context} />
+        }
+        placeholder={
+          newTaskDraftActive ? undefined : sharedInputPlaceholder?.(activeTask)
         }
         archived={Boolean(activeTask?.archived)}
         closing={activeTask?.lifecycle === "closing"}

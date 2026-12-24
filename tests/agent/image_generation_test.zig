@@ -561,10 +561,28 @@ const RestoreBytes = struct {
     }
 };
 
-fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, changed_image_schema, added_video, added_audio }) !void {
+const RestoreTarget = enum { current, changed_image_schema, added_video, added_audio };
+
+fn checkpointTools(old_host_count: usize, grant: bool, target: RestoreTarget) !void {
+    return checkpointToolsUnder(old_host_count, grant, target, .{});
+}
+
+/// The write rules the checkpoint's Runtime had, and those the restoring one
+/// has.
+const WriteRules = struct {
+    before: []const []const u8 = &.{},
+    after: []const []const u8 = &.{},
+};
+
+fn checkpointToolsUnder(old_host_count: usize, grant: bool, target: RestoreTarget, write_rules: WriteRules) !void {
     var h: Harness = undefined;
     try h.init("restore", .{});
     defer h.deinit();
+    if (write_rules.before.len != 0) {
+        try h.runtime.shutdown();
+        h.runtime.deinit();
+        h.runtime = try agent.Runtime.initImageGenerationForTesting(std.testing.io, std.testing.allocator, .{ .max_sessions = 2, .protected_write_patterns = write_rules.before }, .{ .transport = h.network.transport() });
+    }
     var legacy_probe: CoreProbe = undefined;
     if (old_host_count < current_host_tools) {
         try h.runtime.shutdown();
@@ -601,7 +619,7 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
     h.runtime.deinit();
     var probe: CoreProbe = undefined;
     try probe.init(target == .changed_image_schema);
-    h.runtime = try agent.Runtime.initImageGenerationWithApiForTesting(std.testing.io, std.testing.allocator, &probe.api, .{ .max_sessions = 2 }, .{ .transport = h.network.transport() });
+    h.runtime = try agent.Runtime.initImageGenerationWithApiForTesting(std.testing.io, std.testing.allocator, &probe.api, .{ .max_sessions = 2, .protected_write_patterns = write_rules.after }, .{ .transport = h.network.transport() });
     const restored = try h.runtime.restoreSessionRoute(.{
         .session = .{
             .task_id = test_task_id,
@@ -623,7 +641,9 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
     defer described.deinit();
     // Changing only GenerateImage's schema does not invalidate an unrelated
     // built-in Write grant. Host tools cannot have persisted Session grants.
-    const changed = old_host_count < current_host_tools and grant;
+    // Other write rules are another policy, which invalidates every grant.
+    const same_rules = write_rules.before.len == write_rules.after.len;
+    const changed = (old_host_count < current_host_tools or !same_rules) and grant;
     try std.testing.expectEqual(if (changed) agent.CheckpointRestoreHealth.degraded else .complete, restored.report.health);
     try std.testing.expectEqual(@as(u32, if (changed) 1 else 0), restored.report.invalidated_permission_rules);
     try std.testing.expectEqual(@as(u32, if (grant and !changed) 1 else 0), restored.report.restored_permission_rules);
@@ -657,6 +677,19 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
         defer std.testing.allocator.free(trace);
         try std.testing.expect(std.mem.indexOf(u8, trace, "\"maxLength\":1000") != null);
     }
+}
+
+test "a checkpoint's Session grant survives the same write rules and lapses once when the shared sessions join them" {
+    // The rules of a data directory, and with a shared sessions directory
+    // named both ways (src/app/shared_sessions.zig).
+    const data = [_][]const u8{ "/fixture-data/*", "/fixture-data/agentcore/**", "/fixture-data/workbench/**" };
+    const shared = data ++ [_][]const u8{ "/fixture-home/.metask/sessions/**", "/fixture-moved/sessions/**" };
+    // Not shared: the policy is the one the checkpoint was made under.
+    try checkpointToolsUnder(current_host_tools, true, .current, .{ .before = &data, .after = &data });
+    // Shared from now on: the grant is asked for again.
+    try checkpointToolsUnder(current_host_tools, true, .current, .{ .before = &data, .after = &shared });
+    // And kept from then on.
+    try checkpointToolsUnder(current_host_tools, true, .current, .{ .before = &shared, .after = &shared });
 }
 
 test "a checkpoint whose Session called InstallMcpServer restores and its next Run is offered ManageMcp" {

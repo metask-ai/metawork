@@ -520,6 +520,34 @@ test("an automatic workspace root command stays in flight while another section 
   );
 });
 
+test("the General section says why new Tasks are not shared, and nothing when the Host does not", async (ctx) => {
+  const title = text("settings.new_tasks_not_shared.title");
+  const app = await renderSettings(ctx);
+  assert.equal(shown(title), false);
+  for (const reason of [
+    "metacodes_elsewhere",
+    "metacodes_fell_back",
+    "network_path",
+    "confirming",
+    "unconfirmed",
+    "directory_missing",
+  ]) {
+    app.rerender({ newTasksNotShared: { reason, path: "/other/sessions" } });
+    const row = within(screen.getByText(title).closest(".settings-row"));
+    row.getByText(text(`settings.new_tasks_not_shared.${reason}`));
+    row.getByText(text(`settings.new_tasks_not_shared.${reason}_help`));
+    row.getByText("/other/sessions");
+    assert.equal(row.queryByRole("button"), null);
+  }
+  app.rerender({
+    newTasksNotShared: { reason: "metacodes_fell_back", path: null },
+  });
+  const row = screen.getByText(title).closest(".settings-row");
+  assert.equal(row.querySelector("code"), null);
+  app.rerender({});
+  assert.equal(shown(title), false);
+});
+
 test("the Instructions section reads and saves the global instructions through the Host", async (ctx) => {
   const app = await renderSettings(ctx);
   // Nothing is read until the section opens.

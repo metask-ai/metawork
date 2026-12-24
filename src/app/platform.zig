@@ -19,7 +19,9 @@ pub const unattended_wait_timer_id: u64 = 0x4d57_5541_5741_4954;
 pub const mcp_oauth_timer_id: u64 = 0x4d57_4d43_504f_4155;
 pub const mcp_catalog_timer_id: u64 = 0x4d57_4d43_5043_4154;
 pub const history_readback_timer_id: u64 = 0x4d57_4853_5452_4442;
+pub const shared_watch_timer_id: u64 = 0x4d57_5348_5754_4348;
 pub const close_retry_timer_id: u64 = 0x4d57_434c_5352_5459;
+pub const shared_session_timer_id: u64 = 0x4d57_5348_5253_4e54;
 
 // The Windows host takes its lifetime lock in wake(), and WebView2 handlers
 // hold that lock across synchronous Bridge callbacks. A worker that wakes
@@ -556,6 +558,39 @@ pub const Adapter = struct {
             false,
         ) catch return false;
         return true;
+    }
+
+    /// Arms the timer behind watching shared conversations, `delay_ms` from
+    /// now; Product Control picks the pace.
+    pub fn armSharedWatchTimer(context: ?*anyopaque, delay_ms: u64) bool {
+        const self: *Adapter = @ptrCast(@alignCast(context orelse return false));
+        const delay_ns = std.math.mul(u64, @max(delay_ms, 1), std.time.ns_per_ms) catch return false;
+        (self.native_runtime orelse return false).startTimer(shared_watch_timer_id, delay_ns, false) catch return false;
+        return true;
+    }
+
+    pub fn cancelSharedWatchTimer(context: ?*anyopaque) void {
+        const self: *Adapter = @ptrCast(@alignCast(context orelse return));
+        if (self.native_runtime) |runtime| runtime.cancelTimer(shared_watch_timer_id) catch {};
+    }
+
+    /// Arms the look at the shared Sessions, `delay_ms` from now.
+    pub fn armSharedSessionTimer(context: ?*anyopaque, delay_ms: u64) bool {
+        const self: *Adapter = @ptrCast(@alignCast(context orelse return false));
+        const delay_ns = std.math.mul(u64, @max(delay_ms, 1), std.time.ns_per_ms) catch
+            return false;
+        (self.native_runtime orelse return false).startTimer(
+            shared_session_timer_id,
+            delay_ns,
+            false,
+        ) catch return false;
+        return true;
+    }
+
+    pub fn cancelSharedSessionTimer(context: ?*anyopaque) void {
+        const self: *Adapter = @ptrCast(@alignCast(context orelse return));
+        if (self.native_runtime) |runtime|
+            runtime.cancelTimer(shared_session_timer_id) catch {};
     }
 
     /// Arms the timer that starts again a Session close whose thread the

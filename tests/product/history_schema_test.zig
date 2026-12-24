@@ -96,6 +96,7 @@ const merged_migrations = [_]struct { []const u8, []const u8 }{
     .{ "run_tool_mcp_name", "e180ecf43e4819a1a2fe1f92eb27cc975a10d5eed14052ad92a4a6c83331f6d6" },
     .{ "run_updated_output_contents", "41985c19cd61c97388d9de0cc7a3b18feba7ad8299eadf435e2a0a22a533efca" },
     .{ "audio_outputs", "c2e8c9c2867e1ad7ffbb20f526fb4a4939c61178ca46b5690deacf29541cded4" },
+    .{ "task_shared_session", "4c069cb86676fb58773b70635e294f2648817466eb92c19d03e7f3be669c95f3" },
 };
 
 test "a merged history migration never changes" {
@@ -3233,4 +3234,145 @@ test "environment faults migrate from 0021 unset, round trip with their Run, and
 
     // An older build cannot open the store once the breaker's cause is part of it.
     try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..21]));
+}
+
+test "a history from before sharing upgrades with nothing shared, and a binding round trips whole and with one Task" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    const state = try history.fixture(a);
+    try std.testing.expectEqualStrings("task_shared_session", schema.migrations[36].name);
+    {
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..36]);
+        defer old.destroy() catch unreachable;
+        try insertAtVersion(a, old.capability(), state, 36);
+    }
+    const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer db.destroy() catch unreachable;
+    try expectSame(a, db.capability(), state);
+    {
+        const upgraded = try history.load(a, db.capability());
+        for (upgraded.tasks) |task| {
+            try std.testing.expectEqualStrings("none", task.share_state);
+            try std.testing.expect(task.shared == null and task.foreign_segments.len == 0);
+            // Neither in the shared copy nor waiting to be saved there.
+            try std.testing.expect(task.runs.len != 0);
+            for (task.runs) |run| {
+                try std.testing.expectEqualStrings("unknown", run.shared_copy);
+                try std.testing.expect(!std.meta.stringToEnum(history.wire.RunCopy, run.shared_copy).?.awaitsSave());
+            }
+        }
+    }
+
+    var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+    defer repo.deinit();
+    try repo.seed(state, .{});
+    const task = &state.tasks[0];
+    const id = "0123456789abcdef01234567";
+    const saved: history.wire.SharedSessionWire = .{ .session_id = id, .origin = "metawork", .root = "/home/person (work)/.metask/sessions" };
+    var published = saved;
+    published.published = true;
+    published.synced = .{ .title = "", .archived = false };
+    published.own = .{ .content_id = "120:ab:cd", .count = std.math.maxInt(u64) };
+    var deleting = published;
+    deleting.deleting = true;
+    deleting.origin = "metacodes";
+    deleting.synced = .{ .title = "renamed", .archived = true };
+    deleting.own.?.tail_digest = "ab" ** 32;
+    // Saved before the session is made, confirmed, on its way out, and given
+    // up with what others wrote still in its place.
+    for ([_]struct { []const u8, ?history.wire.SharedSessionWire, []const u8, usize }{
+        .{ "shared", saved, "unknown", 0 },
+        .{ "shared", published, "saved", 0 },
+        .{ "shared", published, "unsaved", 0 },
+        .{ "shared", deleting, "left_out", 2 },
+        .{ "detached_copy", null, "rewound", 1 },
+        .{ "none", null, "unknown", 0 },
+    }) |case| {
+        var segments = [_]history.wire.ForeignSegmentWire{
+            .{ .after_run_id = null, .first_message = 0, .last_message = 3, .kind = "metacodes" },
+            .{ .after_run_id = task.runs[0].id, .first_message = 6, .last_message = std.math.maxInt(u64), .kind = "interrupted_run" },
+        };
+        task.share_state, task.shared, task.runs[0].shared_copy, const count = case;
+        task.foreign_segments = segments[0..count];
+        // What its checkpoint says itself, while there is a shared copy and after.
+        task.checkpoint.?.session.told = if (count == 0) null else .{ .last_run_id = 0, .last_compact_id = std.math.maxInt(u64) };
+        var tx = try repo.prepare(state, .{}, @splat(1));
+        defer tx.deinit();
+        try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+        try expectSame(a, db.capability(), state);
+    }
+    // An older build cannot open the store any more.
+    try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..36]));
+
+    const bound = "UPDATE tasks SET share_state='shared',shared_session_id='" ++ id ++ "',share_origin='metawork',share_root=X'2F72',share_published=0,share_deleting=0";
+    for ([_][]const u8{
+        "UPDATE tasks SET share_state='other'",
+        "UPDATE tasks SET share_state='shared'",
+        "UPDATE tasks SET shared_session_id='" ++ id ++ "'",
+        "UPDATE tasks SET synced_title=X'',synced_archived=0",
+        "UPDATE tasks SET own_content_id='none',own_count=X'0000000000000000'",
+        bound ++ ",shared_session_id='0123456789ABCDEF01234567'",
+        bound ++ ",share_root=X''",
+        bound ++ ",share_root=NULL",
+        bound ++ ",share_published=NULL",
+        bound ++ ",synced_archived=1",
+        bound ++ ",own_count=X'0000000000000001'",
+        bound ++ ",own_content_id='none',own_count=1",
+        "UPDATE tasks SET checkpoint_told_run_id=X'0000000000000000'",
+        "UPDATE tasks SET checkpoint_told_run_id=0,checkpoint_told_compact_id=X'0000000000000000'",
+        "UPDATE tasks SET checkpoint_told_run_id=X'00',checkpoint_told_compact_id=X'0000000000000000'",
+        "UPDATE runs SET shared_copy='kept'",
+        "UPDATE runs SET shared_copy=NULL",
+        "INSERT INTO task_foreign_segments VALUES((SELECT MIN(id) FROM tasks),0,NULL,X'0000000000000002',X'0000000000000001','other')",
+        "INSERT INTO task_foreign_segments VALUES((SELECT MIN(id) FROM tasks),0,NULL,X'0000000000000001',X'0000000000000001','mine')",
+    }) |text| {
+        errdefer std.debug.print("accepted: {s}\n", .{text});
+        const mutation: sql.Mutation = .{ .statement = .{ .sql = text } };
+        try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{mutation}));
+    }
+    const whole: sql.Mutation = .{ .statement = .{ .sql = bound } };
+    try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{whole}));
+}
+
+test "history refuses a binding that is not one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const buffer = try a.alloc(u8, history.wire.max_store_bytes);
+    const good: history.wire.SharedSessionWire = .{ .session_id = "0123456789abcdef01234567", .origin = "metawork", .root = "/r", .own = .{ .content_id = "none", .count = 0 } };
+    const Change = enum { none, state, missing, extra, id, origin, root, content_id, digest, copy, segment_order, segment_kind };
+    for (std.enums.values(Change)) |change| {
+        errdefer std.debug.print("change: {t}\n", .{change});
+        const state = try history.fixture(a);
+        const task = &state.tasks[0];
+        task.share_state = "shared";
+        task.shared = good;
+        var segments = [_]history.wire.ForeignSegmentWire{
+            .{ .first_message = 0, .last_message = 1, .kind = "metacodes" },
+            .{ .first_message = 2, .last_message = 3, .kind = "other" },
+        };
+        task.foreign_segments = &segments;
+        switch (change) {
+            .none => {},
+            .state => task.share_state = "sharing",
+            .missing => task.shared = null,
+            .extra => task.share_state = "detached_copy",
+            .id => task.shared.?.session_id = "../3456789abcdef01234567",
+            .origin => task.shared.?.origin = "someone",
+            .root => task.shared.?.root = "",
+            .content_id => task.shared.?.own.?.content_id = "a b",
+            .digest => task.shared.?.own.?.tail_digest = "AB" ** 32,
+            .copy => task.runs[0].shared_copy = "kept",
+            .segment_order => segments[1].first_message = 1,
+            .segment_kind => segments[1].kind = "mine",
+        }
+        if (change == .none)
+            _ = try history.wire.encode(buffer, state, history.limits)
+        else
+            try std.testing.expectError(error.TaskStoreEncodeFailed, history.wire.encode(buffer, state, history.limits));
+    }
 }

@@ -2,7 +2,8 @@
 // answers every turn with one short reply and reports whatever input usage
 // the test last asked for, which is what Core decides a compaction by. After
 // `steps <count> <at> <tokens>` the next turn first makes that many Bash
-// calls, and only the call numbered <at> reports <tokens>.
+// calls, and only the call numbered <at> reports <tokens>. After `hold` a turn
+// is reported at once and answered only by `release`.
 // Each line on stdin is answered with one line: the turns the last turn
 // request carried, in order, and how many summaries were asked for so far.
 import { createServer } from "node:http";
@@ -16,6 +17,7 @@ let step = 0;
 let calls = 0;
 let turns = [];
 let summaries = 0;
+let held = null;
 
 const server = createServer((request, response) => {
   const chunks = [];
@@ -38,12 +40,15 @@ const server = createServer((request, response) => {
           command: `echo step ${calls}`,
         })
       : protocolTextSse("anthropic", "Answered.");
-    response.end(
-      reply.replace(
-        '"input_tokens":1',
-        `"input_tokens":${reported ? steps.tokens : inputTokens}`,
-      ),
-    );
+    const answer = () =>
+      response.end(
+        reply.replace(
+          '"input_tokens":1',
+          `"input_tokens":${reported ? steps.tokens : inputTokens}`,
+        ),
+      );
+    if (held) held.push(answer);
+    else answer();
   });
 });
 
@@ -51,6 +56,11 @@ const commands = createInterface({ input: process.stdin });
 commands.on("line", (line) => {
   const [command, ...values] = line.split(" ");
   if (command === "usage") inputTokens = Number(values[0]);
+  if (command === "hold") held = [];
+  if (command === "release") {
+    for (const answer of held ?? []) answer();
+    held = null;
+  }
   if (command === "steps") {
     const [count, at, tokens] = values.map(Number);
     steps = { count, at, tokens };

@@ -114,6 +114,7 @@ import {
   modelErrorMessageVisible,
 } from "./run-presentation.ts";
 import { DeniedStep, HandledSteps } from "./PermissionSteps.tsx";
+import { placeAmongRuns } from "./shared-task.ts";
 import {
   copyCodeText,
   copyResponseMarkdown,
@@ -712,6 +713,12 @@ type TaskContentProps = {
     onRelease?: (taskId: string, runId: string) => void;
   };
   localSubmissions?: readonly (LocalReadingInput & { content: ReactNode })[];
+  /** What other applications wrote, in order, and the Run each part follows. */
+  writtenElsewhere?: readonly {
+    key: string;
+    afterRunId: string | null;
+    content: ReactNode;
+  }[];
   snapshotReceivedAt: number | null;
   synchronized: boolean;
   requestingStop: boolean;
@@ -840,6 +847,7 @@ export function TaskContent({
   onRetryRun: onRetryRunProp,
   onContinueRun: onContinueRunProp,
   onRestartExecution: onRestartExecutionProp,
+  writtenElsewhere,
   onRetryInput: onRetryInputProp,
   onDiscardInputRetry: onDiscardInputRetryProp,
   onDeleteInput: onDeleteInputProp,
@@ -1919,6 +1927,15 @@ export function TaskContent({
     return () => observer.disconnect();
   }, [task?.id, reading]);
   useEffect(() => () => cancelReaderScroll(), []);
+  const elsewhere = placeAmongRuns(
+    task ? (writtenElsewhere ?? []) : [],
+    plan?.runs.map(({ run }) => run.id) ?? [],
+    Boolean(history?.available),
+  );
+  const renderElsewhere = (afterRunId: string | null) =>
+    elsewhere
+      .get(afterRunId)
+      ?.map(({ key, content }) => <Fragment key={key}>{content}</Fragment>);
   return (
     <Conversation
       aria-label={task?.title}
@@ -2044,11 +2061,12 @@ export function TaskContent({
         </p>
       )}
       {plan?.before.map(renderOutside)}
+      {renderElsewhere(null)}
       {task &&
         plan?.runs.map((runPlan) => {
           const { run } = runPlan;
           const isCurrent = run.id === currentRun?.id;
-          return (
+          const exchange = (
             <RunExchange
               key={`${task.id}:${run.id}`}
               taskId={task.id}
@@ -2126,9 +2144,18 @@ export function TaskContent({
               onRecordsShown={onRecordsShown}
             />
           );
+          return elsewhere.has(run.id) ? (
+            <Fragment key={`${task.id}:${run.id}`}>
+              {exchange}
+              {renderElsewhere(run.id)}
+            </Fragment>
+          ) : (
+            exchange
+          );
         })}
       {task &&
         task.runs.length === 0 &&
+        elsewhere.size === 0 &&
         (plan?.before.length ?? 0) === 0 &&
         (plan?.after.length ?? 0) === 0 &&
         !localSubmissions?.length && (
@@ -2374,16 +2401,19 @@ const RunExchange = memo(function RunExchange({
   const recoveryInMenu = primarySettingsAction ? recovery : null;
   const recoveryBlocker = isCurrent ? (run.recovery?.blocker ?? null) : null;
   // At most one sentence about a turn the Conversation left out (#694): why it
-  // cannot go on, how it can, or that the model has lost it.
+  // cannot go on, how it can, or that the model has lost it, with how it left
+  // the shared conversation when that is why.
   const lostTurnNote: MessageId | null = recoveryBlocker
     ? `run.recovery_blocker.${recoveryBlocker}`
     : run.conversationCoverage === "excluded" &&
         recovery &&
         offered === "continue"
       ? "run.lost_turn.continue"
-      : run.forgotten
-        ? "run.lost_turn.forgotten"
-        : null;
+      : run.leftConversation
+        ? `run.lost_turn.${run.leftConversation}`
+        : run.forgotten
+          ? "run.lost_turn.forgotten"
+          : null;
   // The turn's own record of why its process went; a paused start policy
   // is lifted from here, which starts nothing by itself.
   const restartExecution =
@@ -2391,6 +2421,8 @@ const RunExchange = memo(function RunExchange({
     terminal?.executionLoss != null &&
     execution?.availability === "paused" &&
     execution.restartAvailable &&
+    // Said over the conversation, with what has to be put right first.
+    execution.refusal === undefined &&
     onRestartExecution !== undefined;
   // Stop does not hold back the tools of a batch that had not started yet:
   // they may still have run, so the card says to look before continuing.

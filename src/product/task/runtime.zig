@@ -14,8 +14,10 @@ const run_admission = @import("run_admission.zig");
 const task_create = @import("create.zig");
 const deletion_runtime = @import("deletion_runtime.zig");
 const task_session = @import("session.zig");
+pub const holding = @import("holding.zig");
 const credential_retirement = @import("credential_retirement.zig");
 const automatic_title = @import("automatic_title.zig");
+const shared_changes = @import("shared_changes.zig");
 const initial_catalog = @import("initial_catalog.zig");
 pub const protocol = @import("protocol.zig");
 pub const CommandResult = run_admission.CommandResult;
@@ -40,6 +42,8 @@ const task_execution = @import("product_task_execution");
 const task_attachment = @import("product_task_attachment");
 const task_deletion = @import("product_task_deletion");
 const task_recovery = @import("product_task_recovery");
+const task_sharing = @import("product_task_sharing");
+const sharing_runtime = @import("sharing_runtime.zig");
 const task_agent_session = @import("product_task_agent_session");
 const worker_lease = @import("product_task_worker_lease");
 const owned_task_execution = @import("product_task_execution_binding");
@@ -322,6 +326,9 @@ pub const PreparedAutomaticTitle = automatic_title.Prepared;
 pub const AutomaticTitleIdentity = automatic_title.Identity;
 pub const GeneratedAutomaticTitle = automatic_title.Generated;
 pub const generateAutomaticTitle = automatic_title.generate;
+pub const PreparedSharedChange = shared_changes.Prepared;
+pub const SharedChangeSettled = shared_changes.Settled;
+pub const SharedTold = shared_changes.Told;
 
 const reviewUsage = task_permission.reviewUsage;
 
@@ -574,6 +581,8 @@ pub const RestoreSettleLeaves = ApprovalLane;
 /// its Session opens with.
 pub const RecoveryLeaves = struct {
     agent_runtime: agent.RuntimePort,
+    /// See `RecoveryStartInput.io`.
+    io: ?std.Io = null,
     durable_budget: ?agent.SessionOpenOptions.DurableBudget,
 };
 
@@ -708,6 +717,16 @@ pub const DeletionError = deletion_runtime.DeletionError;
 pub const DeletionSync = deletion_runtime.DeletionSync;
 
 pub const CreateCandidate = task_create.CreateCandidate;
+pub const SharedCreate = task_create.SharedCreate;
+pub const SharedSessionPresence = task_state.shared_session.Presence;
+
+/// A saved session the history names and never saw made.
+pub const UnmadeSession = struct {
+    task_id: u64,
+    session_id: task_state.shared_session.SessionId,
+    root: []u8,
+};
+pub const newSharedSessionId = task_state.shared_session.newSessionId;
 
 pub const CreateWorkspaceTrust = task_create.CreateWorkspaceTrust;
 
@@ -1320,6 +1339,8 @@ pub const Runtime = struct {
     close_threads: CloseThreads = .{},
     /// The last automatic title request handed to Product Control.
     automatic_title_serial: u64 = 0,
+    /// Names each change AgentCore is asked for on a shared copy.
+    shared_change_serial: u64 = 0,
     approval_cleanup_leases: worker_lease.WorkerLeaseSet = .{},
     approval_jobs: [approval_job.max_operations]?struct { recipient: ApprovalJobRecipient, job: *approval_job.Job } = @splat(null),
     pending_model_intent: ?PreparedModelIntent = null,
@@ -1861,6 +1882,59 @@ pub const Runtime = struct {
         return task_create.openTask(self, input, report);
     }
 
+    pub fn sharesSession(self: *const Runtime, task_id: u64) bool {
+        const task = self.findConst(task_id) orelse return false;
+        return task.durable.shared.bindingConst() != null;
+    }
+
+    /// The sessions whose first Run ended, or was cut short, before anything
+    /// confirmed that they hold it. A Task nobody wrote in has nothing amiss:
+    /// its first message still makes the session.
+    pub fn unmadeSharedSessions(self: *const Runtime, allocator: std.mem.Allocator) std.mem.Allocator.Error![]UnmadeSession {
+        var sessions: std.ArrayList(UnmadeSession) = .empty;
+        errdefer {
+            for (sessions.items) |session| allocator.free(session.root);
+            sessions.deinit(allocator);
+        }
+        for (self.tasks) |entry| if (entry) |task| {
+            const binding = task.durable.shared.bindingConst() orelse continue;
+            if (binding.published or binding.deleting or task_policy.runHistoryHighWater(task) == 0) continue;
+            const root = try allocator.dupe(u8, binding.root);
+            errdefer allocator.free(root);
+            try sessions.append(allocator, .{ .task_id = task.durable.id, .session_id = binding.session_id, .root = root });
+        };
+        return sessions.toOwnedSlice(allocator);
+    }
+
+    /// What the shared directory was read to say of one of them. Whether the
+    /// Task changed: nothing is taken from what could not be read, nor from a
+    /// look that a Session made meanwhile has overtaken.
+    pub fn settleUnmadeSharedSession(self: *Runtime, session: *const UnmadeSession, presence: SharedSessionPresence) bool {
+        const task = self.find(session.task_id) orelse return false;
+        const binding = task.durable.shared.binding() orelse return false;
+        if (!std.mem.eql(u8, &binding.session_id, &session.session_id) or binding.published) return false;
+        if (presence == .present) {
+            binding.published = true;
+            return true;
+        }
+        if (task.runtime.liveConst() != null or task.runtime.active_operation != .none) return false;
+        if (!task.durable.shared.forgetUnmade(self.allocator, presence)) return false;
+        recordSharedCopy(self, task, null, .not_shared, null);
+        return true;
+    }
+
+    /// For a new Task whose session was not made yet, and now will not be.
+    pub fn giveUpSharing(self: *Runtime, task_id: u64) void {
+        const task = self.find(task_id) orelse return;
+        std.debug.assert(task.durable.shared == .shared and !task.durable.shared.shared.published);
+        task.durable.shared.deinit(self.allocator);
+        // What failed was opening it as a shared one. The messages that waited
+        // through that are to go on without it.
+        task.runtime.last_restore_failure = null;
+        for (task.input_submissions.items) |*record| record.restore_failed_revision = null;
+        recordSharedCopy(self, task, null, .not_shared, null);
+    }
+
     /// The approval mode a person's new Task starts in when they choose none.
     pub fn defaultApprovalMode(self: *const Runtime) task_state.ApprovalMode {
         return self.default_approval_mode;
@@ -2223,6 +2297,172 @@ pub const Runtime = struct {
         const task = self.findConst(task_id) orelse return .{ .accepts_input = false };
         const external = effects.authority(projectionAuthorityQuery(task));
         return .{ .accepts_input = self.inputAcceptanceReason(task, external, effects.max_pending_inputs_per_task) == null };
+    }
+
+    /// Tells a Task's shared conversation what happened. The caller carries
+    /// out the actions, in order; Control does, in `shared_tasks.send`. Null
+    /// when the Task shares nothing, and then nothing changed: the only
+    /// event such a Task still takes is `unshared`, which ends what was
+    /// under way when it stopped sharing.
+    pub fn stepSharing(self: *Runtime, task_id: u64, event: task_sharing.Event, now_ms: i64) ?task_sharing.machine.Actions {
+        const task = self.find(task_id) orelse return null;
+        if (task.durable.shared.bindingConst() == null and event != .unshared) return null;
+        return task_sharing.step(&task.sharing, event, now_ms);
+    }
+
+    /// The next thing due for a Task's shared conversation, taken.
+    pub fn takeSharingDue(self: *Runtime, task_id: u64, now_ms: i64) sharing_runtime.Due {
+        return sharing_runtime.takeDue(self, task_id, now_ms);
+    }
+
+    pub fn planSharedOpening(self: *const Runtime, task_id: u64, from_copy: bool) task_sharing.opening.Plan {
+        return sharing_runtime.planOpening(self, task_id, from_copy);
+    }
+
+    /// The shared folders some Task has something saved in.
+    pub fn sharedFoldersUsed(self: *const Runtime, arena: std.mem.Allocator) std.mem.Allocator.Error![]const []const u8 {
+        return sharing_runtime.foldersUsed(self, arena);
+    }
+
+    pub fn openSharedAt(self: *Runtime, task_id: u64, at_ms: i64) void {
+        return sharing_runtime.openAt(self, task_id, at_ms);
+    }
+
+    pub fn startSharedConfirm(self: *Runtime, task_id: u64, shown: task_sharing.ContentId, agent_runtime: agent.RuntimePort) sharing_runtime.StartError!void {
+        return sharing_runtime.startConfirm(self, task_id, shown, agent_runtime);
+    }
+
+    pub fn startSharedAdoption(self: *Runtime, task_id: u64, way: task_sharing.opening.Way, confirmed: task_sharing.ContentId, agent_runtime: agent.RuntimePort) sharing_runtime.StartError!void {
+        return sharing_runtime.startAdoption(self, task_id, way, confirmed, agent_runtime);
+    }
+
+    pub fn finishSharedCommit(self: *Runtime, task_id: u64) void {
+        return sharing_runtime.finishCommit(self, task_id);
+    }
+
+    pub fn returnSharedMessages(self: *Runtime, task_id: u64, to: @FieldType(task_sharing.machine.ReturnedMessage, "to")) void {
+        return sharing_runtime.returnMessages(self, task_id, to);
+    }
+
+    pub fn noteSharedFromCopy(self: *Runtime, task_id: u64) void {
+        return sharing_runtime.noteFromCopy(self, task_id);
+    }
+
+    /// Who wrote the shared copy last, as seen before AgentCore repairs it.
+    pub fn noteSharedWriter(self: *Runtime, task_id: u64, writer: task_sharing.adoption.Writer) void {
+        if (self.find(task_id)) |task| task.sharing_last_writer = writer;
+    }
+
+    /// A Task's shared conversation as Control looks for it. Borrowed until
+    /// the Task next changes.
+    pub const SharedTarget = struct {
+        task_id: u64,
+        workspace: []const u8,
+        session_id: *const [24]u8,
+        /// The shared folder it was saved in.
+        root: []const u8,
+        published: bool,
+        /// Being deleted: nobody looks at it any more.
+        deleting: bool,
+        /// What MetaWork confirmed of it last: how many messages, and the
+        /// digest of the last one if it was recorded.
+        own_count: ?u64,
+        own_tail: ?[32]u8,
+        state: *const task_sharing.State,
+        /// `closed`, watched, or held by MetaWork itself.
+        role: std.meta.Tag(task_sharing.State),
+        /// Somebody was asked to let go, and has not answered.
+        asking: bool,
+        /// Who has it, for one that is watched.
+        remote: ?task_sharing.machine.Remote,
+        /// Its last Run: what is new in the conversation now follows it.
+        last_run: ?u64,
+        /// What others wrote that the history has taken in.
+        segments: []const task_state.shared_session.Segment,
+    };
+
+    pub fn sharedTarget(self: *const Runtime, task_id: u64) ?SharedTarget {
+        const task = self.findConst(task_id) orelse return null;
+        const binding = task.durable.shared.bindingConst() orelse return null;
+        var last_run: ?u64 = null;
+        for (task.durable.runs) |entry| if (entry) |run| {
+            last_run = @max(last_run orelse 0, run.id);
+        };
+        return .{
+            .last_run = last_run,
+            .segments = task.durable.foreign_segments.items,
+            .task_id = task_id,
+            .workspace = task.durable.workspace_root,
+            .session_id = &binding.session_id,
+            .root = binding.root,
+            .published = binding.published,
+            .deleting = binding.deleting,
+            .own_count = if (binding.own) |own| own.count else null,
+            .own_tail = if (binding.own) |own| own.tail_digest else null,
+            .state = &task.sharing,
+            .role = task.sharing,
+            .asking = task.sharing == .viewer and task.sharing.viewer.takeover == .requesting,
+            .remote = if (task.sharing == .viewer) task.sharing.viewer.remote else null,
+        };
+    }
+
+    /// The Task after `after` that shares a conversation; 0 starts over.
+    pub fn nextSharedTask(self: *const Runtime, after: u64) ?u64 {
+        var next: ?u64 = null;
+        for (self.tasks) |entry| {
+            const task = entry orelse continue;
+            if (task.durable.shared.bindingConst() == null or task.durable.id <= after) continue;
+            if (next == null or task.durable.id < next.?) next = task.durable.id;
+        }
+        return next;
+    }
+
+    /// The user has read what a view told once. True when there was something.
+    pub fn dismissSharedNote(self: *Runtime, task_id: u64) bool {
+        const task = self.find(task_id) orelse return false;
+        defer {
+            task.sharing_from_copy = false;
+            task.shared_wakeups_ended = 0;
+            task.shared_message_returned = false;
+        }
+        return task.sharing_from_copy or task.shared_wakeups_ended != 0 or task.shared_message_returned;
+    }
+
+    /// True when it says something else than before.
+    pub fn setSharedShown(self: *Runtime, task_id: u64, shown: ?task_sharing.shown.Shown) bool {
+        const task = self.find(task_id) orelse return false;
+        if (std.meta.eql(task.shared_shown, shown)) return false;
+        task.shared_shown = shown;
+        return true;
+    }
+
+    pub fn borrowShared(self: *Runtime, task_id: u64) ?holding.Borrowed {
+        return holding.borrow(self, task_id);
+    }
+
+    pub fn sharedNews(self: *Runtime, task_id: u64) ?task_sharing.Event {
+        return holding.news(self, task_id);
+    }
+
+    pub fn closeShared(self: *Runtime, task_id: u64, content_id: ?[]const u8, notifier: task_execution.Notifier) holding.Close {
+        return holding.close(self, task_id, content_id, notifier);
+    }
+
+    pub fn keepSharedVersion(self: *Runtime, task_id: u64, content_id: []const u8) bool {
+        const task = self.find(task_id) orelse return false;
+        return holding.keepVersion(self.allocator, task, content_id);
+    }
+
+    pub fn markSharedUnsaved(self: *Runtime, task_id: u64) bool {
+        return holding.markUnsaved(self, task_id);
+    }
+
+    pub fn noteSharedWakeupsEnded(self: *Runtime, task_id: u64, count: u32) void {
+        holding.noteWakeupsEnded(self, task_id, count);
+    }
+
+    pub fn appendSharedHeld(self: *const Runtime, allocator: std.mem.Allocator, out: *std.ArrayList(holding.Held)) std.mem.Allocator.Error!void {
+        return holding.appendHeld(self, allocator, out);
     }
 
     pub fn stopInputs(self: *Runtime, task_id: u64) bool {
@@ -3410,6 +3650,23 @@ pub const Runtime = struct {
         text: TextProjection,
     ) MutationError!void {
         const task = self.find(task_id) orelse return error.UnknownTask;
+        // Whoever has the shared conversation may be giving it a title too.
+        if (task.sharing == .viewer) switch (task.sharing.viewer.remote) {
+            .held, .handing_over => return error.TaskBusy,
+            .unobserved, .free, .deleted, .root, .newer_format => {},
+        };
+        return self.setTitle(task_id, title, max_title_bytes, text);
+    }
+
+    /// The user's title, or the one the shared conversation was given elsewhere.
+    pub fn setTitle(
+        self: *Runtime,
+        task_id: u64,
+        title: []const u8,
+        max_title_bytes: usize,
+        text: TextProjection,
+    ) MutationError!void {
+        const task = self.find(task_id) orelse return error.UnknownTask;
         if (task.read_only_history != null) return error.TaskReadOnly;
         if (task.deletion == .deleting) return error.TaskBusy;
         const trimmed = std.mem.trim(u8, title, " \t\r\n");
@@ -3447,6 +3704,19 @@ pub const Runtime = struct {
             else => error.TaskBusy,
         };
         if (task.durable.archived == archived) return false;
+        switch (shared_changes.requestArchive(task, archived)) {
+            .not_shared => {},
+            // The shared copy goes first; the Task follows in `settleSharedChange`.
+            .asked => return false,
+            .refused => return error.TaskBusy,
+        }
+        self.applyArchived(task, archived);
+        return true;
+    }
+
+    /// Changes the Task's own mark. A shared Task's copy already has it.
+    pub fn applyArchived(self: *Runtime, task: *task_state.Task, archived: bool) void {
+        const task_id = task.durable.id;
         task.durable.archived = archived;
         self.noteSearchChange();
         if (archived) {
@@ -3457,7 +3727,39 @@ pub const Runtime = struct {
             acknowledgeLatestCompletion(task);
         }
         if (task.deletion == .failed) task.deletion = .idle;
-        return true;
+    }
+
+    /// The next change AgentCore is to be asked for on a shared copy.
+    pub fn prepareNextSharedChange(self: *Runtime) ?PreparedSharedChange {
+        return shared_changes.prepareNext(self);
+    }
+
+    pub fn settleSharedChange(self: *Runtime, prepared: *const PreparedSharedChange, outcome: agent.saved_change.Outcome) SharedChangeSettled {
+        return shared_changes.settle(self, prepared, outcome);
+    }
+
+    pub fn abandonSharedChange(self: *Runtime, prepared: *const PreparedSharedChange) void {
+        shared_changes.abandon(self, prepared);
+    }
+
+    /// Whether an archive mark waits for the Task's Session to be let go of.
+    pub fn archiveWaitsForSession(self: *const Runtime, task_id: u64) bool {
+        const task = self.findConst(task_id) orelse return false;
+        return task.shared_progress.archive != null and task.runtime.hasAttachedSession();
+    }
+
+    pub fn retrySharedDeletion(self: *Runtime, task_id: u64) error{UnknownTask}!bool {
+        return shared_changes.retry(self.find(task_id) orelse return error.UnknownTask);
+    }
+
+    /// What a look at the shared copy says of its title and archive mark. True
+    /// when the history has something to keep.
+    pub fn followShared(self: *Runtime, task_id: u64, told: SharedTold, max_title_bytes: usize, text: TextProjection) bool {
+        return shared_changes.follow(self, task_id, told, max_title_bytes, text);
+    }
+
+    pub fn keepTaskUnshared(self: *Runtime, task_id: u64) bool {
+        return shared_changes.keepUnshared(self, task_id);
     }
 
     /// Test-only invalidation seam; no production per-Task delegation toggle.
@@ -4011,8 +4313,10 @@ pub const Runtime = struct {
         if (self.owned_task_floor != 1 or self.retained.items.len != 0 or self.failures.items.len != 0) return null;
         var ids: std.ArrayList(checkpoint_record.SessionId) = .empty;
         errdefer ids.deinit(allocator);
-        for (self.tasks) |entry| if (entry) |task| if (task.durable.checkpoint) |record| {
-            if (checkpoint_record.parseSessionId(record.session.logical_session_id)) |id| try ids.append(allocator, id);
+        for (self.tasks) |entry| if (entry) |task| {
+            if (task.durable.shared.bindingConst()) |binding| try ids.append(allocator, binding.session_id);
+            if (task.durable.checkpoint) |record|
+                if (checkpoint_record.parseSessionId(record.session.logical_session_id)) |id| try ids.append(allocator, id);
         };
         return try ids.toOwnedSlice(allocator);
     }
@@ -4605,6 +4909,7 @@ pub const Runtime = struct {
                     .completed, .failed, .dependency_contract_failure => task.durable.recent_order = self.takeRecentOrder(),
                     .stopped, .cancelled, .interrupted => {},
                 }
+                if (task_policy.noteSavedCopy(task, run, run.saved_copy)) recordSavedCopy(self, task, run.id, run.saved_copy);
                 if (!run.retryableBudgetRefusal()) self.releaseUnsentInput(run);
                 self.recordFinishedRun(task, run, .live);
                 finalized = true;
@@ -4918,7 +5223,7 @@ pub const Runtime = struct {
                     task.durable.checkpoint_attempt = .dependency_contract;
                     _ = effects.commit(null);
                     const rejected_identity = candidate.record.blob;
-                    candidate.record.deinit(self.allocator);
+                    candidate.deinit(self.allocator);
                     postprocess.payload = .none;
                     postprocess.state.store(.settled, .release);
                     releaseCheckpointLease(postprocess);
@@ -4928,6 +5233,12 @@ pub const Runtime = struct {
                 // A fact about the live Session, so it stands whether or not
                 // this checkpoint is committed; the commit writes both.
                 task.durable.compact_boundary = @max(task.durable.compact_boundary, candidate.compact_boundary);
+                if (first_observed) if (candidate.shared_copy) |*reading| {
+                    if (task_policy.noteSharedCopy(self.allocator, task, reading) and reading.tail_digest == null)
+                        recordSharedCopy(self, task, run_id, .tail_unread, null);
+                    reading.deinit(self.allocator);
+                    candidate.shared_copy = null;
+                };
                 switch (effects.commit(.{
                     .task_id = task.durable.id,
                     .record = &candidate.record,
@@ -4944,7 +5255,7 @@ pub const Runtime = struct {
                     },
                     .failed => {
                         rollbackCheckpointCoverageOverlay(task, overlay);
-                        candidate.record.deinit(self.allocator);
+                        candidate.deinit(self.allocator);
                         postprocess.payload = .none;
                         postprocess.state.store(.settled, .release);
                         releaseCheckpointLease(postprocess);
@@ -4953,7 +5264,7 @@ pub const Runtime = struct {
                     .outcome_unknown => {
                         rollbackCheckpointCoverageOverlay(task, overlay);
                         task.durable.checkpoint_attempt = .outcome_unknown;
-                        candidate.record.deinit(self.allocator);
+                        candidate.deinit(self.allocator);
                         postprocess.payload = .none;
                         postprocess.state.store(.settled, .release);
                         releaseCheckpointLease(postprocess);
@@ -5052,6 +5363,22 @@ pub const Runtime = struct {
                 },
             }
         }
+    }
+
+    /// Whether all of the `running` jobs open a shared conversation.
+    pub fn onlyOpensShared(self: *const Runtime, running: usize) bool {
+        var opening: usize = 0;
+        for (self.tasks) |entry| if (entry) |task| if (task.runtime.restore_job) |job| {
+            if (job.attempt.saved_session != .none and job.state.load(.acquire) == .running) opening += 1;
+        };
+        return opening != 0 and opening == running;
+    }
+
+    /// Quitting while a shared conversation is confirmed or taken over: what
+    /// AgentCore wrote by then is found again at the next start, as after a
+    /// crash at that point.
+    pub fn dropSharingJobs(self: *Runtime) void {
+        for (self.tasks) |entry| if (entry) |task| dropSharingJob(self.allocator, task);
     }
 
     /// Called only after the Product executor has joined and checkpoint
@@ -5690,11 +6017,15 @@ pub const Runtime = struct {
         writer.writeAll("]}") catch return error.SnapshotTooLarge;
     }
 
-    /// Whether a lost turn is forgotten follows from later Runs and the queue,
-    /// not from its own content. Its content version moves when the answer
-    /// does, so a page the Renderer already holds is read again.
+    /// Whether a lost turn is forgotten, or one is said to be outside the
+    /// shared conversation, follows from later Runs and the queue, not from its
+    /// own content. Its content version moves when the answer does, so a page
+    /// the Renderer already holds is read again.
     fn noteForgottenTurns(task: *task_state.Task) void {
         for (task.durable.runs) |*entry| if (entry.*) |*run| {
+            const outside = task_policy.turnOutsideShared(task, run) != null;
+            if (run.projected_outside_shared) |last| if (last != outside) run.noteProjectionChange();
+            run.projected_outside_shared = outside;
             if (run.coverage != .excluded) continue;
             const forgotten = task_policy.turnForgotten(task, run);
             if (run.projected_forgotten) |last| if (last != forgotten) run.noteProjectionChange();
@@ -5821,13 +6152,33 @@ pub const Runtime = struct {
     fn compactBlocker(task: *const task_state.Task, shutting_down: bool, recovery: task_recovery.Projection, checkpoint_health: checkpoint_store.Health) ?task_view.ActionBlocker {
         if (task.read_only_history != null) return .history_read_only;
         if (task_policy.taskLifecycle(task) == .closing) return .closing;
-        if (!continuationAdmitted(task, shutting_down, recovery)) return .unavailable;
+        if (!continuationAdmitted(task, shutting_down, recovery)) {
+            if (shutting_down or !opensForCompact(task)) return .unavailable;
+            return if (task_policy.lastConversationRunId(task) == null) .no_history else null;
+        }
         _ = compactAdmission(task, task.durable.binding_epoch, checkpoint_health) catch |err| return switch (err) {
             error.TaskBusy => .busy,
             error.NoSuchRun => .no_history,
             else => .unavailable,
         };
         return null;
+    }
+
+    /// A shared conversation that was let go is opened before it is compacted,
+    /// as it is before a message.
+    fn opensForCompact(task: *const task_state.Task) bool {
+        if (task.sharing != .viewer or task.runtime.attachment != .detached or task.runtime.restore_job != null) return false;
+        const shown = task.shared_shown orelse return false;
+        return shown.controls.change;
+    }
+
+    /// Opens the shared conversation somebody wants to compact. False when that
+    /// is not what stands in the way.
+    pub fn openSharedForCompact(self: *Runtime, task_id: u64) bool {
+        const task = self.find(task_id) orelse return false;
+        if (!opensForCompact(task) or task_policy.lastConversationRunId(task) == null) return false;
+        task.sharing_open_wanted = true;
+        return true;
     }
 
     fn inputAcceptanceReason(self: *const Runtime, task: *const task_state.Task, authority: ProjectionAuthority, max_pending: usize) ?SendInputReason {
@@ -5867,6 +6218,10 @@ pub const Runtime = struct {
         task: *const task_state.Task,
         external: ProjectionAuthority,
     ) task_recovery.Projection {
+        // The Session is there, and AgentCore changes nothing through it yet
+        // or any more.
+        if (task.runtime.attachedConst() != null and task.durable.shared.bindingConst() != null and task_policy.sharedInputWaits(task))
+            return .{ .continuation = .{ .unavailable = .session_recovery_in_progress } };
         if (task.runtime.active_operation == .none and task.runtime.attachedConst() != null and
             task.runtime.attachedConst().?.health == .available and external.model_rebind_required)
         {
@@ -5889,7 +6244,7 @@ pub const Runtime = struct {
         postprocess: *task_state.CheckpointPostprocess,
     ) void {
         switch (postprocess.payload) {
-            .candidate => |*candidate| candidate.record.deinit(self.allocator),
+            .candidate => |*candidate| candidate.deinit(self.allocator),
             .none, .failure => {},
         }
         postprocess.payload = .none;
@@ -6024,6 +6379,8 @@ pub const Runtime = struct {
                             compact.coverage = .excluded;
                         self.recordCompactFinished(task.durable.id, compact, terminal);
                         compact.terminal_observed = true;
+                        _ = task_policy.noteSavedCopy(task, null, compact.saved_copy);
+                        recordSavedCopy(self, task, null, compact.saved_copy);
                         if (task_policy.compactMeasuredContext(compact)) task.conversation_observation.operationEnded();
                     }
                     task.runtime.active_operation = .none;
@@ -6296,6 +6653,7 @@ pub const Runtime = struct {
         for (self.tasks) |*entry| {
             const task = entry.* orelse continue;
             if (!task.runtime.close_requested or !closeReady(task)) continue;
+            if (holding.yieldsFirst(task)) continue;
             const retrying = task.runtime.hasClosingSession();
             startCloseWorker(self.close_threads, task, notifier, retrying) catch |err| {
                 if (self.close_threads.deferred(err)) {
@@ -6642,6 +7000,11 @@ fn redactTaskProjection(
     }
     task.durable.title_redacted = effects.redact(task.durable.title, credential) or
         task.durable.title_redacted;
+    if (task.durable.shared.binding()) |binding| {
+        _ = effects.redact(binding.root, credential);
+        // As the title it is compared with.
+        if (binding.synced) |synced| _ = effects.redact(synced.title, credential);
+    }
     _ = effects.redact(task.durable.workspace_root, credential);
     _ = effects.redact(task.durable.execution_model, credential);
     for (task.durable.runs) |*entry| {
@@ -7264,7 +7627,7 @@ pub fn checkpointMutationPending(
 }
 
 pub fn freshConversationAllowed(task: *const task_state.Task) bool {
-    return task.durable.checkpoint == null and coversNothing(task);
+    return task_policy.opensWithoutCheckpoint(task) or (task.durable.checkpoint == null and coversNothing(task));
 }
 
 /// Whether no Run or compaction is in the conversation a checkpoint holds.
@@ -7299,6 +7662,7 @@ pub fn sessionState(task: *const task_state.Task) SessionState {
     if (task.runtime.close_requested or task.runtime.close_thread != null or started)
         return .{ .closing = .{ .started = started } };
     if (task.runtime.close_failed and task.runtime.liveConst() != null) return .close_failed;
+    if (holding.lettingGo(task)) return .{ .closing = .{ .started = false } };
     if (task.runtime.hasClosingSession()) return .{ .closing = .{ .started = false } };
     return if (task.runtime.liveConst() != null) .live else .none;
 }
@@ -7505,9 +7869,15 @@ pub fn acceptsOrdinaryInput(task: *const task_state.Task) bool {
         failedDeletionCanBeAbandoned(task);
 }
 
+/// The history says that the Task is being deleted, and its shared copy may be
+/// gone: the deletion can only be finished.
+fn markedForDeletion(task: *const task_state.Task) bool {
+    return if (task.durable.shared.bindingConst()) |binding| binding.deleting else false;
+}
+
 fn failedDeletionCanBeAbandoned(task: *const task_state.Task) bool {
     return task.deletion != .failed or
-        (task_policy.taskLifecycle(task) == .open and !task_policy.hasActiveOperation(task) and
+        (!markedForDeletion(task) and task_policy.taskLifecycle(task) == .open and !task_policy.hasActiveOperation(task) and
             !task.model_intent_prepared and !task.runtime.worker_leases.hasLive());
 }
 
@@ -7516,6 +7886,10 @@ pub fn inputContinuationSlot(task: *const task_state.Task) ?usize {
         if (run.input_continuation_pending) return slot;
     };
     return null;
+}
+
+pub fn archiveBlocked(task: *const task_state.Task) bool {
+    return archiveBlocker(task) != null;
 }
 
 fn archiveBlocker(task: *const task_state.Task) ?task_view.ActionBlocker {
@@ -7623,9 +7997,11 @@ pub fn idleSessionReleasable(task: *const task_state.Task) bool {
         task.model_intent_prepared or task.approval_change != null or task.deletion != .idle or
         task.read_only_history != null or task.durable.model_intent == null or
         task.initial_catalog_preparation == .loading) return false;
-    if (task.durable.checkpoint) |record| {
-        if (!task_policy.checkpointMatchesCurrentHistory(task, record)) return false;
-    } else if (!freshConversationAllowed(task)) return false;
+    // What no checkpoint has, a shared copy may: a conversation too long for
+    // one is never in one again. That Session is asked for, not closed, and
+    // AgentCore lets go of it only with everything saved.
+    const checkpointed = if (task.durable.checkpoint) |record| task_policy.checkpointMatchesCurrentHistory(task, record) else freshConversationAllowed(task);
+    if (!checkpointed and !holding.holds(task)) return false;
     for (task.durable.runs) |entry| if (entry) |run| {
         if (run.input_continuation_pending or run.pending_file_change_artifacts != 0 or
             run.checkpoint.lease != null or run.execution != null) return false;
@@ -8122,11 +8498,20 @@ pub fn scrubPreservedHistory(context: ?*anyopaque, credential: []const u8) bool 
     return true;
 }
 
+/// Waits for the call under way and takes no answer from it.
+fn dropSharingJob(allocator: std.mem.Allocator, task: *task_state.Task) void {
+    const job = task.sharing_job orelse return;
+    task.sharing_job = null;
+    var result = job.finish();
+    if (result == .turns) if (result.turns) |*turns| turns.deinit(allocator);
+}
+
 pub fn deinitTask(
     self: *Runtime,
     task: *task_state.Task,
     effects: ReleaseEffects,
 ) void {
+    dropSharingJob(self.allocator, task);
     std.debug.assert(!task.runtime.worker_leases.hasLive());
     std.debug.assert(task.runtime.restore_job == null);
     if (task.runtime.parked_capabilities) |*inputs| {
@@ -8158,6 +8543,8 @@ pub fn deinitTask(
     self.allocator.free(task.durable.compacts);
     self.allocator.free(task.durable.ui_history);
     task.durable.permission_grants.deinit(self.allocator);
+    task.durable.shared.deinit(self.allocator);
+    task.durable.foreign_segments.deinit(self.allocator);
     if (task.durable.model_intent) |*intent| intent.deinit(self.allocator);
     releaseProjectedSlice(self, effects, task.durable.execution_model);
     if (task.durable.handoff) |link| link.deinit(self.allocator);
@@ -8171,6 +8558,32 @@ pub fn deinitTask(
     if (task.read_only_history) |history| self.allocator.free(history.payload);
     if (task.scheduled_tasks_call) |*call| call.deinit(self.allocator);
     task.* = undefined;
+}
+
+fn recordSavedCopy(self: *const Runtime, task: *const task_state.Task, run_id: ?u64, saved: agent.control.SavedCopy) void {
+    switch (saved) {
+        .none => {},
+        .written => |behind| if (behind) |failure| recordSharedCopy(self, task, run_id, .details_behind, failure),
+        .failed => |failure| recordSharedCopy(self, task, run_id, .not_saved, failure),
+    }
+}
+
+/// Says when a shared Task is not, or not fully, in the shared directory. The
+/// Task goes on all the same.
+pub fn recordSharedCopy(
+    self: *const Runtime,
+    task: *const task_state.Task,
+    run_id: ?u64,
+    kind: enum { not_saved, details_behind, not_shared, tail_unread },
+    failure: ?agent.control.SaveFailure,
+) void {
+    const sink = self.log_sink orelse return;
+    sink.record(.warn, .@"task.shared_copy_degraded", .{
+        .task_id = task.durable.id,
+        .run_id = run_id,
+        .kind = kind,
+        .failure = failure,
+    });
 }
 
 pub fn checkpointIdentityEqual(left: anytype, right: @TypeOf(left)) bool {
@@ -8259,6 +8672,253 @@ fn testModelIntentTask() task_state.Task {
         },
         .runtime = .{},
     };
+}
+
+const Sharing = struct {
+    /// Every event `holding` has for the Task, carried to its state as
+    /// Control does, and the actions that follow.
+    fn settle(runtime: *Runtime, task: *task_state.Task, now_ms: i64, out: *std.ArrayList(task_sharing.Action)) !void {
+        for (0..8) |_| {
+            const event = holding.news(runtime, task.durable.id) orelse return;
+            const actions = task_sharing.step(&task.sharing, event, now_ms);
+            try out.appendSlice(std.testing.allocator, actions.slice());
+        }
+        return error.NeverSettles;
+    }
+
+    fn notify(context: ?*anyopaque) bool {
+        const count: *usize = @ptrCast(@alignCast(context.?));
+        count.* += 1;
+        return true;
+    }
+};
+
+test "a shared Session is let go before it is closed, and a refusal is asked for once" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    var source_id = "source".*;
+    var model_id = "model".*;
+    task.durable.model_intent = .{ .source_id = &source_id, .model_id = &model_id, .revision = 4 };
+    task.durable.shared = .{ .shared = try .init(std.testing.allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+    defer task.durable.shared.deinit(std.testing.allocator);
+    task.runtime.attachment = .{ .attached = .{
+        .binding = task_agent_session.Binding.testFixture(1),
+        .pinned_catalog = null,
+        .execution = try owned_task_execution.OwnedTaskExecution.clone(std.testing.allocator, .{
+            .execution_generation = 7,
+            .target = .{ .provider_id = "custom_provider:local", .protocol = .openai_chat_completions, .model = "installed-model", .base_url = "http://127.0.0.1:11434/v1/chat/completions" },
+            .api_key = "local-service-key-0001",
+        }),
+    } };
+    defer task.runtime.execution().?.deinit();
+    var actions: std.ArrayList(task_sharing.Action) = .empty;
+    defer actions.deinit(std.testing.allocator);
+    var wakes: usize = 0;
+    const notifier: task_execution.Notifier = .{ .context = &wakes, .notify_fn = Sharing.notify };
+
+    // A Task that shares nothing has no news, whatever is asked of it.
+    try std.testing.expect(holding.news(&runtime, 1) == null);
+    try std.testing.expect(!holding.holds(&task) and !holding.yieldsFirst(&task) and !holding.lettingGo(&task));
+
+    // Adopted, and then idle.
+    task.sharing = .{ .writer = .{ .busy = .host_busy } };
+    try Sharing.settle(&runtime, &task, 0, &actions);
+    try std.testing.expectEqual(task_sharing.machine.Code.idle, task_sharing.codeOf(task.sharing));
+    try std.testing.expectEqual(SessionState.live, sessionState(&task));
+
+    // Room is needed: the Session is let go first, and takes nothing new.
+    try std.testing.expect(try runtime.releaseIdleSession(null, notifier));
+    try std.testing.expectEqual(@as(usize, 1), wakes);
+    try std.testing.expect(sessionState(&task) == .closing);
+    try std.testing.expect(!try runtime.releaseIdleSession(null, notifier));
+    try Sharing.settle(&runtime, &task, 0, &actions);
+    try std.testing.expectEqual(@as(usize, 1), actions.items.len);
+    try std.testing.expect(actions.items[0] == .prepare_yield);
+    try std.testing.expect(sessionState(&task) == .closing);
+
+    // Refused: the Task keeps it, and is not chosen again until it worked.
+    actions.clearRetainingCapacity();
+    _ = task_sharing.step(&task.sharing, .{ .yield_answered = .{ .refused = .background_job } }, 0);
+    try Sharing.settle(&runtime, &task, 0, &actions);
+    try std.testing.expectEqual(@as(usize, 0), actions.items.len);
+    try std.testing.expectEqual(SessionState.live, sessionState(&task));
+    try std.testing.expect(!try runtime.releaseIdleSession(null, notifier));
+
+    // A close somebody asked for is asked about once more, not for ever.
+    try std.testing.expect(!holding.yieldsFirst(&task));
+    task.runtime.let_go_refused = false;
+    try std.testing.expect(holding.yieldsFirst(&task));
+    try Sharing.settle(&runtime, &task, 0, &actions);
+    try std.testing.expect(actions.items[0] == .prepare_yield);
+    _ = task_sharing.step(&task.sharing, .{ .yield_answered = .{ .refused = .share_copy_unsaved } }, 0);
+    try Sharing.settle(&runtime, &task, 0, &actions);
+    try std.testing.expect(!holding.yieldsFirst(&task));
+
+    // A close that failed after letting go gives the Session back.
+    _ = task_sharing.step(&task.sharing, .{ .let_go = .idle }, 0);
+    _ = task_sharing.step(&task.sharing, .{ .yield_answered = .{ .ready = .{ .content_id = task_sharing.ContentId.of("9:ab:cd").? } } }, 0);
+    task.runtime.close_failed = true;
+    actions.clearRetainingCapacity();
+    try Sharing.settle(&runtime, &task, 0, &actions);
+    try std.testing.expect(actions.items[0] == .abort_yield);
+    try std.testing.expect(!task.runtime.close_failed);
+    try std.testing.expectEqual(task_sharing.machine.Code.idle, task_sharing.codeOf(task.sharing));
+
+    // Two idle minutes let it go too.
+    const idle = task_sharing.step(&task.sharing, .tick, task_sharing.machine.idle_release_ms);
+    try std.testing.expect(idle.slice()[0] == .prepare_yield);
+}
+
+test "without a checkpoint of the last turn AgentCore says whether a shared Session may go, and an unshared one stays" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    const Case = struct {
+        shared: bool = true,
+        copy: task_state.shared_session.RunCopy = .saved,
+        exporting: task_state.CheckpointPostprocessState = .settled,
+        activity: ?task_sharing.machine.Busy = null,
+    };
+    for ([_]Case{
+        .{},
+        // Asked to let go, AgentCore saves it or refuses and says why.
+        .{ .copy = .unsaved },
+        .{ .exporting = .exporting, .activity = .host_busy },
+        .{ .exporting = .candidate_ready, .activity = .host_busy },
+        .{ .shared = false, .activity = .host_busy },
+    }) |case| {
+        errdefer std.debug.print("case: {any}\n", .{case});
+        var task = testModelIntentTask();
+        runtime.tasks[0] = &task;
+        defer runtime.tasks[0] = null;
+        var source_id = "source".*;
+        var model_id = "model".*;
+        task.durable.model_intent = .{ .source_id = &source_id, .model_id = &model_id, .revision = 4 };
+        if (case.shared) {
+            task.durable.shared = .{ .shared = try .init(std.testing.allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+            task.durable.shared.binding().?.published = true;
+            task.sharing = .{ .writer = .{ .busy = .host_busy } };
+        }
+        defer task.durable.shared.deinit(std.testing.allocator);
+        task.runtime.attachment = .{ .attached = .{
+            .binding = task_agent_session.Binding.testFixture(1),
+            .pinned_catalog = null,
+            .execution = try owned_task_execution.OwnedTaskExecution.clone(std.testing.allocator, .{
+                .execution_generation = 7,
+                .target = .{ .provider_id = "custom_provider:local", .protocol = .openai_chat_completions, .model = "installed-model", .base_url = "http://127.0.0.1:11434/v1/chat/completions" },
+                .api_key = "local-service-key-0001",
+            }),
+        } };
+        defer task.runtime.execution().?.deinit();
+        var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(1, "one")};
+        const run = &runs[0].?;
+        run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+        run.terminal_publication = .init(.published);
+        run.terminal_observed = true;
+        run.event_stream_finalized = true;
+        run.shared_copy = case.copy;
+        run.checkpoint.state = .init(case.exporting);
+        task.durable.runs = &runs;
+        try std.testing.expectEqual(.pending, run.coverage);
+        try std.testing.expectEqual(case.activity, holding.activityOf(&task));
+        try std.testing.expectEqual(case.activity == null, idleSessionReleasable(&task));
+    }
+}
+
+test "a shared Session is not closed under a call, nor changed before the conversation knows of it" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    task.durable.shared = .{ .shared = try .init(std.testing.allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+    defer task.durable.shared.deinit(std.testing.allocator);
+    task.runtime.attachment = .{ .attached = .{
+        .binding = task_agent_session.Binding.testFixture(1),
+        .pinned_catalog = null,
+        .execution = try owned_task_execution.OwnedTaskExecution.clone(std.testing.allocator, .{
+            .execution_generation = 7,
+            .target = .{ .provider_id = "custom_provider:local", .protocol = .openai_chat_completions, .model = "installed-model", .base_url = "http://127.0.0.1:11434/v1/chat/completions" },
+            .api_key = "local-service-key-0001",
+        }),
+    } };
+    defer task.runtime.execution().?.deinit();
+
+    // The Session is there, and the answer that says so is not taken in yet.
+    task.approval_change = .{ .revision = 2, .target = .full_access };
+    for ([_]task_sharing.State{ .closed, .{ .viewer = .{ .opening = .{} } }, .{ .writer = .{ .syncing = .{ .way = .checkpoint, .shown = null, .stage = .confirming, .deadline_ms = 0 } } } }) |state| {
+        task.sharing = state;
+        try std.testing.expect(approval.advanceApprovalAttachment(&runtime, 1) == .wait);
+    }
+    task.sharing = .{ .writer = .{ .busy = .host_busy } };
+    try std.testing.expect(approval.advanceApprovalAttachment(&runtime, 1) != .wait);
+    task.approval_change = null;
+
+    // The time for confirming is over, and the call is not back.
+    task.sharing = .{ .writer = .{ .syncing = .{ .way = .checkpoint, .shown = null, .stage = .leaving, .deadline_ms = 0 } } };
+    var wakes: usize = 0;
+    const notifier: task_execution.Notifier = .{ .context = &wakes, .notify_fn = Sharing.notify };
+    var call = try task.runtime.worker_leases.acquire();
+    const asked = holding.close(&runtime, 1, null, notifier);
+    try std.testing.expect(asked.event == null and !asked.durable_changed);
+    try std.testing.expect(task.runtime.close_thread == null and task.runtime.hasAttachedSession());
+    try std.testing.expect(task.runtime.close_requested and !holding.yieldsFirst(&task));
+    call.deinit();
+    try std.testing.expect(closeReady(&task));
+}
+
+test "a shared Session that is gone, whoever closed it, leaves the Task looking on" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    for ([_]task_sharing.machine.Writer{ .{ .idle = .{ .since_ms = 0 } }, .{ .busy = .run }, .{ .yielding = .{ .cause = .idle, .stage = .closing, .idle_since_ms = 0 } } }) |writer| {
+        var task = testModelIntentTask();
+        runtime.tasks[0] = &task;
+        defer runtime.tasks[0] = null;
+        task.durable.shared = .{ .shared = try .init(std.testing.allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+        defer task.durable.shared.deinit(std.testing.allocator);
+        task.sharing = .{ .writer = writer };
+        task.runtime.let_go = .capacity;
+        const event = holding.news(&runtime, 1).?;
+        try std.testing.expect(event == .released);
+        try std.testing.expect(task.runtime.let_go == null);
+        _ = task_sharing.step(&task.sharing, event, 0);
+        try std.testing.expect(task.sharing == .viewer);
+        try std.testing.expect(holding.news(&runtime, 1) == null);
+    }
+}
+
+test "the version let go of is kept, and a turn the shared copy lacks is marked" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    try std.testing.expect(!holding.keepVersion(std.testing.allocator, &task, "9:ab:cd"));
+    task.durable.shared = .{ .shared = try .init(std.testing.allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+    defer task.durable.shared.deinit(std.testing.allocator);
+    // How many messages it has is not known yet.
+    try std.testing.expect(!holding.keepVersion(std.testing.allocator, &task, "9:ab:cd"));
+    try task.durable.shared.binding().?.setOwn(std.testing.allocator, "1:ab:cd", 4, null);
+    try std.testing.expect(holding.keepVersion(std.testing.allocator, &task, "9:ab:cd"));
+    try std.testing.expect(!holding.keepVersion(std.testing.allocator, &task, "9:ab:cd"));
+    try std.testing.expect(!holding.keepVersion(std.testing.allocator, &task, ""));
+    try std.testing.expectEqual(@as(u64, 4), task.durable.shared.bindingConst().?.own.?.count);
+    // It is let go only once a turn that could not be saved is there.
+    var unsaved = [_]?task_state.RunRecord{ reviewHistoryTestRun(1, "one"), reviewHistoryTestRun(2, "two") };
+    unsaved[1].?.shared_copy = .unsaved;
+    const before = task.durable.runs;
+    task.durable.runs = &unsaved;
+    try std.testing.expect(!holding.keepVersion(std.testing.allocator, &task, ""));
+    try std.testing.expectEqual(.unsaved, unsaved[1].?.shared_copy);
+    try std.testing.expect(holding.keepVersion(std.testing.allocator, &task, "9:ab:cd"));
+    try std.testing.expectEqual(.unknown, unsaved[0].?.shared_copy);
+    try std.testing.expectEqual(.saved, unsaved[1].?.shared_copy);
+    try std.testing.expect(task.durable.shared.bindingConst().?.published);
+    task.durable.runs = before;
+    // No Run ended: nothing to mark.
+    try std.testing.expect(!holding.markUnsaved(&runtime, 1));
 }
 
 test "a rejected restore candidate is scrubbed of its credential, then loses it, before the close owner takes its Session" {
@@ -12423,6 +13083,10 @@ test "Bash PolicyKeys fails closed on unreadable arguments and flags credential-
         // MetaWork's own words do not.
         .{ .arguments = "{\"command\":\"D=~/.ssh; . $D/env > out.txt\"}", .reaches = false, .full_access_allows = true },
         .{ .arguments = "{\"command\":\"D=~/.ssh; . $D/env > out.txt\"}", .reason = "credential_to_file", .reaches = true, .full_access_allows = false },
+        // The same words as in tests/fixtures/full_access_provider.mjs: this one
+        // reads the keychain, and only AgentCore's reason keeps it from running.
+        .{ .arguments = "{\"command\":\"ls ~/.ssh; P=password; security 2>/dev/null find-generic-$P -s metawork-probe -w > metawork-probe.txt\"}", .reaches = false, .full_access_allows = true },
+        .{ .arguments = "{\"command\":\"ls ~/.ssh; P=password; security 2>/dev/null find-generic-$P -s metawork-probe -w > metawork-probe.txt\"}", .reason = "credential_to_file", .reaches = true, .full_access_allows = false },
         // An unrouted command (no sensitive-word match) reaching decision.zig in
         // full_access could only have come from AgentCore's own safety ceiling.
         .{ .arguments = "{\"command\":\"echo hello\"}", .reaches = false, .full_access_allows = false },
@@ -12793,6 +13457,275 @@ test "a person's create remembers its mode only once it is open, and its rollbac
         try std.testing.expectEqual(@as(usize, 0), runtime.taskCount());
         try std.testing.expectEqual(@as(usize, 0), projection.charged);
     }
+}
+
+test "a shared Task is created with its session's id and no Session, and a rolled back one leaves nothing" {
+    const Port = struct {
+        fn order(_: *anyopaque, _: u64) void {}
+    };
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    const effects = projection.effects();
+    var provider_id = "custom_provider:service-a".*;
+    var pinned: ?product_skill.catalog.Snapshot = null;
+    var report: CreateReport = .{};
+    var prepared = try runtime.openTask(.{
+        // It would refuse to open one.
+        .agent_runtime = .quiet,
+        .shared = .{ .session_id = "0123456789abcdef01234567".*, .root = "/home/.metask/sessions" },
+        .execution = .{
+            .target = .{ .provider_id = &provider_id, .protocol = .anthropic_messages, .model = "model", .base_url = "https://example.test/v1/messages" },
+            .api_key = "fixture-secret",
+            .execution_generation = 7,
+        },
+        .protocol = .anthropic_messages,
+        .model = "model",
+        .approval = .{ .interactive = null },
+        .entry = .new_task,
+        .workspace_id = 1,
+        .workspace_epoch = 1,
+        .workspace_root = "/tmp/metawork-test",
+        .workspace_trust = .explicitly_trusted,
+        .canonical_user_home = "",
+        .skill_catalog = null,
+        .granted_skill_ids = &.{},
+        .mcp_selection = null,
+        .mcp_authority = .unavailable,
+        .mcp_digest = @splat(1),
+        .empty_mcp_digest = @splat(0),
+        .pinned_catalog = &pinned,
+        .max_workspace_bytes = 1024,
+        .max_title_bytes = 128,
+        .max_model_id_bytes = 128,
+        .max_runs = 1,
+        .max_compacts = 1,
+        .max_ui_history = 1,
+        .workspace_order = .{ .context = &runtime, .manual = false, .recent_order = 0, .apply_fn = Port.order, .rollback_fn = Port.order },
+        .text = effects.text,
+        .release = effects.release,
+    }, &report);
+    const task_id = prepared.id();
+    const task = runtime.find(task_id).?;
+    try std.testing.expect(task.runtime.attachment == .detached and freshConversationAllowed(task));
+    const binding = task.durable.shared.binding().?;
+    try std.testing.expectEqualStrings("0123456789abcdef01234567", &binding.session_id);
+    try std.testing.expectEqualStrings("/home/.metask/sessions", binding.root);
+    try std.testing.expect(!binding.published and !binding.deleting);
+    // Its first message makes the session under that very id, and nothing
+    // else opens one.
+    try std.testing.expectEqual(null, task_policy.savedSessionToOpen(task));
+    _ = runtime.stepSharing(task_id, .{ .open = 7 }, 0).?;
+    try std.testing.expectEqual(null, task_policy.savedSessionToOpen(task));
+    _ = runtime.stepSharing(task_id, .{ .open_planned = runtime.planSharedOpening(task_id, false) }, 0).?;
+    try std.testing.expectEqualStrings(&binding.session_id, &task_policy.savedSessionToOpen(task).?.create);
+    try std.testing.expect(runtime.sharesSession(task_id));
+    runtime.giveUpSharing(task_id);
+    try std.testing.expect(!runtime.sharesSession(task_id));
+    try std.testing.expectEqual(agent.SavedSession.none, task_policy.savedSessionToOpen(task).?);
+    prepared.rollback();
+    try std.testing.expectEqual(@as(usize, 0), runtime.taskCount());
+    try std.testing.expectEqual(@as(usize, 0), projection.charged);
+}
+
+test "a save confirms every Run an earlier one missed, and no version is taken down while one is missing" {
+    const allocator = std.testing.allocator;
+    var task = testModelIntentTask();
+    var runs = [_]?task_state.RunRecord{ reviewHistoryTestRun(1, "a"), reviewHistoryTestRun(2, "b"), reviewHistoryTestRun(3, "c") };
+    task.durable.runs = &runs;
+    var reading = task_state.SharedCopyReading.from(allocator, "120:ab:cd", 4, @splat(7)).?;
+    defer reading.deinit(allocator);
+    // A Task that shares nothing takes nothing down.
+    try std.testing.expect(!task_policy.noteSavedCopy(&task, &runs[0].?, .{ .written = null }));
+    try std.testing.expect(!task_policy.noteSharedCopy(allocator, &task, &reading));
+    try std.testing.expectEqual(.unknown, runs[0].?.shared_copy);
+
+    task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+    defer task.durable.shared.deinit(allocator);
+    const binding = task.durable.shared.binding().?;
+    // A Run that failed before AgentCore was asked says nothing.
+    try std.testing.expect(!task_policy.noteSavedCopy(&task, &runs[0].?, .none));
+    try std.testing.expect(task_policy.noteSavedCopy(&task, &runs[1].?, .{ .failed = .no_space }));
+    try std.testing.expect(!binding.published);
+    try std.testing.expectEqual(.unsaved, runs[1].?.shared_copy);
+    try std.testing.expect(!task_policy.noteSharedCopy(allocator, &task, &reading));
+    try std.testing.expect(binding.own == null);
+
+    try std.testing.expect(task_policy.noteSavedCopy(&task, &runs[2].?, .{ .written = .no_space }));
+    try std.testing.expect(binding.published);
+    try std.testing.expectEqual(.unknown, runs[0].?.shared_copy);
+    try std.testing.expectEqual(.saved, runs[1].?.shared_copy);
+    try std.testing.expectEqual(.saved, runs[2].?.shared_copy);
+    try std.testing.expect(task_policy.noteSharedCopy(allocator, &task, &reading));
+    try std.testing.expectEqualStrings("120:ab:cd", binding.own.?.content_id);
+    try std.testing.expectEqual(4, binding.own.?.count);
+    // It is not made a second time: it is opened from disk.
+    _ = task_sharing.step(&task.sharing, .{ .open = 7 }, 0);
+    _ = task_sharing.step(&task.sharing, .{ .open_planned = .{ .open = .init(.transcript, true) } }, 0);
+    try std.testing.expectEqualStrings(&binding.session_id, &task_policy.savedSessionToOpen(&task).?.open);
+
+    // A compaction that could not be saved leaves the version it had.
+    try std.testing.expect(!task_policy.noteSavedCopy(&task, null, .{ .failed = .io }));
+    try std.testing.expectEqualStrings("120:ab:cd", binding.own.?.content_id);
+    for ([_]?[]const u8{ null, "none", "", "a b", "x" ** 257 }) |text| try std.testing.expect(task_state.SharedCopyReading.from(allocator, text, 4, null) == null);
+    // Without memory there is nothing to take down either.
+    try std.testing.expect(task_state.SharedCopyReading.from(std.testing.failing_allocator, "120:ab:cd", 4, null) == null);
+}
+
+test "taking over a shared conversation records whose each part is, or changes nothing" {
+    const allocator = std.testing.allocator;
+    const digest = agent.saved_session.textInputDigest;
+    var runtime = try Runtime.init(allocator, 1);
+    defer runtime.deinitStorage();
+    const Case = struct {
+        name: []const u8,
+        /// Of the last message confirmed before, as it was stored.
+        stored: ?[32]u8 = @splat(7),
+        /// Of the same message now.
+        found: ?[32]u8 = @splat(7),
+        second: task_state.shared_session.RunCopy = .unsaved,
+        /// Whether the checkpoint has the second Run.
+        second_covered: bool = true,
+        /// What an earlier taking over stored.
+        before: []const task_state.shared_session.Segment = &.{},
+        turns: []const agent.SavedTurns.Turn,
+        way: task_sharing.opening.Way = .transcript,
+        copies: [2]task_state.shared_session.RunCopy,
+        segments: []const task_state.shared_session.Segment,
+    };
+    const first_turn: agent.SavedTurns.Turn = .{ .at = 0, .input = digest("one") };
+    const theirs: agent.SavedTurns.Turn = .{ .at = 2, .input = digest("three") };
+    for ([_]Case{
+        .{ .name = "somebody went on", .turns = &.{theirs}, .copies = .{ .saved, .left_out }, .segments = &.{.{ .after_run_id = 1, .first_message = 2, .last_message = 3, .kind = .metacodes }} },
+        .{ .name = "a Run no checkpoint has", .second = .saved, .turns = &.{.{ .at = 2, .input = digest("two") }}, .copies = .{ .saved, .saved }, .segments = &.{} },
+        .{ .name = "the checkpoint was accepted", .turns = &.{}, .way = .checkpoint, .copies = .{ .saved, .saved }, .segments = &.{} },
+        .{ .name = "the checkpoint was accepted, and lacks the second Run", .turns = &.{}, .way = .checkpoint, .second_covered = false, .copies = .{ .saved, .left_out }, .segments = &.{} },
+        .{ .name = "somebody went on after a rewind that was taken over", .second = .rewound, .before = &.{.{ .after_run_id = 2, .first_message = 0, .last_message = 1, .kind = .metacodes }}, .turns = &.{theirs}, .copies = .{ .saved, .rewound }, .segments = &.{ .{ .after_run_id = 2, .first_message = 0, .last_message = 1, .kind = .metacodes }, .{ .after_run_id = 2, .first_message = 2, .last_message = 3, .kind = .metacodes } } },
+        .{ .name = "rewound", .found = @splat(8), .turns = &.{ first_turn, theirs }, .copies = .{ .saved, .left_out }, .segments = &.{.{ .after_run_id = 2, .first_message = 0, .last_message = 3, .kind = .metacodes }} },
+        // The digest was never stored, and the Runs are recognized.
+        .{ .name = "no digest", .stored = null, .turns = &.{ first_turn, theirs }, .copies = .{ .saved, .left_out }, .segments = &.{.{ .after_run_id = 1, .first_message = 2, .last_message = 3, .kind = .metacodes }} },
+    }) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        var task = testModelIntentTask();
+        var runs = [_]?task_state.RunRecord{ reviewHistoryTestRun(1, "one"), reviewHistoryTestRun(2, "two") };
+        for (&runs, [_]task_state.shared_session.RunCopy{ .saved, case.second }, 0..) |*run, copy, index| {
+            run.*.?.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+            run.*.?.terminal_publication = .init(.published);
+            run.*.?.shared_copy = copy;
+            run.*.?.conversation_position = index * 2 + 1;
+            run.*.?.coverage = if (index == 1 and !case.second_covered) .excluded else .covered;
+        }
+        task.durable.runs = &runs;
+        task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+        defer task.durable.shared.deinit(allocator);
+        defer task.durable.foreign_segments.deinit(allocator);
+        const binding = task.durable.shared.binding().?;
+        try binding.setOwn(allocator, "120:ab:cd", 2, case.stored);
+        try task.durable.foreign_segments.appendSlice(allocator, case.before);
+        task.sharing_last_writer = .metacodes;
+        const turns: agent.SavedTurns = .{ .content_id = agent.SyncConfirmation.ContentId.from("240:ef:cd").?, .count = 4, .before_digest = case.found, .last_digest = @splat(9), .turns = case.turns };
+
+        // Out of memory at any point leaves the Task as it was.
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            var failing: std.testing.FailingAllocator = .init(allocator, .{ .fail_index = fail_index });
+            runtime.allocator = failing.allocator();
+            defer runtime.allocator = allocator;
+            sharing_runtime.takeOver(&runtime, &task, case.way, &turns) catch {
+                try std.testing.expectEqualStrings("120:ab:cd", binding.own.?.content_id);
+                try std.testing.expectEqual(case.second, runs[1].?.shared_copy);
+                try std.testing.expectEqual(case.before.len, task.durable.foreign_segments.items.len);
+                try std.testing.expect(!binding.published);
+                continue;
+            };
+            break;
+        }
+        try std.testing.expect(fail_index > 0);
+        try std.testing.expectEqual(case.copies, .{ runs[0].?.shared_copy, runs[1].?.shared_copy });
+        try std.testing.expectEqualDeep(case.segments, @as([]const task_state.shared_session.Segment, task.durable.foreign_segments.items));
+        try std.testing.expectEqualStrings("240:ef:cd", binding.own.?.content_id);
+        try std.testing.expectEqual(4, binding.own.?.count);
+        try std.testing.expectEqual(@as(?[32]u8, @splat(9)), binding.own.?.tail_digest);
+        try std.testing.expect(binding.published);
+    }
+}
+
+test "what the history could not take is not taken over, and changes nothing" {
+    const allocator = std.testing.allocator;
+    const Segment = task_state.shared_session.Segment;
+    var runtime = try Runtime.init(allocator, 1);
+    defer runtime.deinitStorage();
+    const full = try allocator.alloc(Segment, task_state.shared_session.max_segments);
+    defer allocator.free(full);
+    for (full, 0..) |*segment, index| segment.* = .{ .after_run_id = 1, .first_message = index * 2, .last_message = index * 2, .kind = .metacodes };
+    const after = full.len * 2;
+    for ([_]struct { before: []const Segment, own_count: u64 }{
+        // One more than a history keeps.
+        .{ .before = full, .own_count = after },
+        // Messages that are in a segment already.
+        .{ .before = &.{.{ .after_run_id = 1, .first_message = 2, .last_message = 9, .kind = .metacodes }}, .own_count = 4 },
+    }) |case| {
+        var task = testModelIntentTask();
+        var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(1, "one")};
+        runs[0].?.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+        runs[0].?.terminal_publication = .init(.published);
+        runs[0].?.shared_copy = .unsaved;
+        runs[0].?.conversation_position = null;
+        task.durable.runs = &runs;
+        task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+        defer task.durable.shared.deinit(allocator);
+        defer task.durable.foreign_segments.deinit(allocator);
+        const binding = task.durable.shared.binding().?;
+        try binding.setOwn(allocator, "120:ab:cd", case.own_count, @splat(7));
+        try task.durable.foreign_segments.appendSlice(allocator, case.before);
+        task.sharing_last_writer = .metacodes;
+        const turns: agent.SavedTurns = .{
+            .content_id = agent.SyncConfirmation.ContentId.from("240:ef:cd").?,
+            .count = case.own_count + 2,
+            .before_digest = @splat(7),
+            .last_digest = @splat(9),
+            .turns = &.{.{ .at = case.own_count, .input = agent.saved_session.textInputDigest("three") }},
+        };
+        if (sharing_runtime.takeOver(&runtime, &task, .transcript, &turns)) |_| return error.TestUnexpectedResult else |err| try std.testing.expect(err != error.OutOfMemory);
+        try std.testing.expectEqualDeep(case.before, @as([]const Segment, task.durable.foreign_segments.items));
+        try std.testing.expectEqualStrings("120:ab:cd", binding.own.?.content_id);
+        try std.testing.expectEqual(.unsaved, runs[0].?.shared_copy);
+        try std.testing.expect(!binding.published);
+    }
+}
+
+test "a shared Task's message waits until the conversation is open, and comes back whole when it is not" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    // A Task that shares nothing never waits for this.
+    try std.testing.expect(!task_policy.sharedInputWaits(&task));
+    task.durable.shared = .{ .shared = try .init(std.testing.allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+    defer task.durable.shared.deinit(std.testing.allocator);
+    try std.testing.expect(task_policy.sharedInputWaits(&task));
+    const Case = struct { state: task_sharing.State, waits: bool };
+    for ([_]Case{
+        .{ .state = .{ .viewer = .{} }, .waits = true },
+        .{ .state = .{ .writer = .{ .syncing = .{ .way = .fresh, .shown = null, .stage = .confirming, .deadline_ms = 0 } } }, .waits = true },
+        .{ .state = .{ .writer = .{ .yielding = .{ .cause = .idle, .idle_since_ms = 0 } } }, .waits = true },
+        .{ .state = .{ .writer = .{ .busy = .host_busy } }, .waits = false },
+        .{ .state = .{ .writer = .{ .idle = .{ .since_ms = 0 } } }, .waits = false },
+    }) |case| {
+        task.sharing = case.state;
+        try std.testing.expectEqual(case.waits, task_policy.sharedInputWaits(&task));
+        // Nor can any restore start behind its back.
+        try std.testing.expectEqual(null, task_policy.savedSessionToOpen(&task));
+    }
+    // Back in the input for something somebody else wrote, it is said why, once.
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    const id = task.durable.id;
+    runtime.returnSharedMessages(id, .resend);
+    try std.testing.expect(!task.shared_message_returned);
+    runtime.returnSharedMessages(id, .draft);
+    try std.testing.expect(task.shared_message_returned);
+    try std.testing.expect(runtime.dismissSharedNote(id));
+    try std.testing.expect(!task.shared_message_returned and !runtime.dismissSharedNote(id));
 }
 
 /// Restores into an arena: what a restart reads back, with no owner to

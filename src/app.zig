@@ -34,6 +34,9 @@ const mcp_management_coordinator = @import("app/mcp_management_coordinator.zig")
 const app_paths = @import("app/paths.zig");
 const data_directories = @import("app/data_directories.zig");
 const sensitive_places = @import("app/sensitive_places.zig");
+const late_sharing = @import("app/late_sharing.zig");
+const shared_sessions = @import("app/shared_sessions.zig");
+const unmade_sessions = @import("app/unmade_sessions.zig");
 const office_skill_root = @import("app/office_skill_root.zig");
 const app_platform = @import("app/platform.zig");
 const web_site = @import("app/web_site.zig");
@@ -340,6 +343,10 @@ const App = struct {
     /// Where the cleaner works once Product Control has read the history.
     cleanup_places: ?storage_cleanup.Places = null,
     cleaner: ?storage_cleanup.Cleaner = null,
+    /// Null while sharing is switched off. Outlives `control`.
+    sharing: ?*shared_sessions.Decision = null,
+    unmade_check: ?unmade_sessions.Check = null,
+    late_sharing: ?late_sharing.LateSharing = null,
     /// The previous launch's crash summary, handed to feedback at start.
     crash_summary: []const u8 = "",
     /// Whether the previous launch ended in a recorded fault.
@@ -645,6 +652,12 @@ const App = struct {
         if (comptime legacy_credentials_enabled)
             self.dispatcher.?.setLegacyCredentialsHost(.{ .context = self, .run_fn = runLegacyCredentials });
         self.startCleaner(control_storage);
+        if (self.sharing) |decision| {
+            decision.notify(self.agent_events.notifier());
+            control_storage.setSharingPort(.{ .context = decision, .new_task_root_fn = shared_sessions.Decision.newTaskRoot, .not_shared = decision.shownReason(), .folder = decision.folder() });
+            unmade_sessions.Check.start(&self.unmade_check, std.heap.c_allocator, self.io, decision, control_storage, self.agent_events.notifier());
+            if (self.execution) |owner| self.late_sharing = .{ .io = self.io, .decision = decision, .execution = .of(owner), .wake = self.agent_events.notifier() };
+        }
         self.startDrafts(control_storage);
         self.startMemory(control_storage);
 
@@ -1022,6 +1035,9 @@ const App = struct {
         // before the Bridge proves quiescence.
         if (self.control) |control| control.setDraftsPort(null);
         if (self.drafts) |*coordinator| coordinator.shutdown(drafts_coordinator.shutdown_ms);
+        if (self.sharing) |decision| decision.notify(null);
+        if (self.control) |control| control.setSharingPort(null);
+        unmade_sessions.Check.stop(&self.unmade_check);
         if (self.control) |control| control.setCleanupPort(null);
         if (self.cleaner) |*cleaner| cleaner.shutdown();
         self.cleaner = null;
@@ -1077,6 +1093,7 @@ const App = struct {
             owner.shutdown();
             self.agent_shutdown = true;
         }
+        if (self.late_sharing) |*late| late.shutdown();
         self.drainAgentEvents();
         if (self.control) |control| {
             control.syncLifecycle();
@@ -1094,6 +1111,12 @@ const App = struct {
         self.control = null;
         self.account_started = false;
         self.models_started = false;
+    }
+
+    /// Quitting waited long enough for a call. `stop` ends it again, in turn.
+    fn endExecution(context: ?*anyopaque) void {
+        const self: *App = @ptrCast(@alignCast(context.?));
+        if (self.execution) |owner| owner.shutdown();
     }
 
     /// What is left to close once the runner returns, in the one order every
@@ -1116,6 +1139,7 @@ const App = struct {
         // fail: whatever Sessions the process held end with it.
         if (!self.agent_shutdown) {
             if (self.execution) |owner| owner.shutdown();
+            if (self.late_sharing) |*late| late.shutdown();
             self.agent_shutdown = true;
         }
         if (control) |initialized| {
@@ -1367,9 +1391,25 @@ const App = struct {
                     }
                     return;
                 }
+                if (timer.id == app_platform.shared_watch_timer_id) {
+                    if (self.control) |control| {
+                        control.onSharedWatchTimer();
+                        if (self.dispatcher) |dispatcher|
+                            try dispatcher.emitProductChanged();
+                    }
+                    return;
+                }
                 if (timer.id == app_platform.history_readback_timer_id) {
                     if (self.control) |control| {
                         control.onHistoryReadbackTimer();
+                        if (self.dispatcher) |dispatcher|
+                            try dispatcher.emitProductChanged();
+                    }
+                    return;
+                }
+                if (timer.id == app_platform.shared_session_timer_id) {
+                    if (self.control) |control| {
+                        control.onSharedSessionTimer();
                         if (self.dispatcher) |dispatcher|
                             try dispatcher.emitProductChanged();
                     }
@@ -1422,6 +1462,7 @@ const App = struct {
                     self.promptRecovery(native_runtime);
                 }
                 if (self.inbox) |*coordinator| coordinator.setActive(phase == .activate);
+                if (self.control) |control| control.setInFront(phase == .activate);
                 if (self.models_started) if (self.models_coordinator) |coordinator| coordinator.setActive(phase == .activate);
                 if (phase == .activate) if (self.account_coordinator) |coordinator| coordinator.activate();
                 if (self.dispatcher) |dispatcher| if (dispatcher.connectedWindow() != null) try dispatcher.emitProductChanged();
@@ -1438,6 +1479,13 @@ const App = struct {
 
     fn drainAgentEvents(self: *@This()) void {
         const control = self.control orelse return;
+        unmade_sessions.Check.finish(&self.unmade_check, control);
+        if (self.late_sharing) |*late| if (late.step(control.hasActiveTaskOperation()) == .replaced) {
+            // What the process before said of them went with it.
+            control.expireMcpCatalog();
+            control.expireSkillCatalogs();
+        };
+        if (self.sharing) |decision| control.setSharedFolder(decision.shownReason(), decision.folder());
         self.agent_events.drain(control.agentEventConsumer());
         // After the drain, so whatever a dead process sent is applied before
         // its Sessions are given up.
@@ -1506,14 +1554,16 @@ fn createAgentRuntime(
     io: std.Io,
     notifier: agent.EventReadyNotifier,
     state_dir: []const u8,
+    sessions: ?agent.SharedSessions,
     protected_write_patterns: []const []const u8,
     session_id_floor: u64,
 ) !*agent.Runtime {
-    comptime agent.checkPermissionRules(data_directories.deny_pattern_count, sensitiveCommandWords());
+    comptime agent.checkPermissionRules(data_directories.deny_pattern_count + execution_host.max_sessions_closed, sensitiveCommandWords());
     return agent.Runtime.init(io, std.heap.c_allocator, .{
         .log_sink = logging.sink(),
         .max_sessions = 50,
         .state_dir = state_dir,
+        .shared_sessions = sessions,
         .protected_write_patterns = protected_write_patterns,
         .sensitive_command_words = sensitiveCommandWords(),
         .max_ui_request_bytes = pending_ui_json_capacity,
@@ -1571,12 +1621,35 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
         io: std.Io,
         floor: u64,
         state_dir: []const u8,
+        shared: ?execution_host.SharedSessions,
         protected_write_patterns: []const []const u8,
+        /// Set when a process started the same way would not run either.
+        refusal: ?agent_link.rpc.StartRefusal = null,
         runtime: ?*agent.Runtime = null,
+
+        fn whyRefused(context: ?*anyopaque) ?agent_link.rpc.StartRefusal {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            return self.refusal;
+        }
 
         fn create(context: ?*anyopaque, notifier: agent.EventReadyNotifier) ?execution_server.Runtime {
             const self: *@This() = @ptrCast(@alignCast(context.?));
-            const runtime = createAgentRuntime(self.io, notifier, self.state_dir, self.protected_write_patterns, self.floor) catch return null;
+            if (self.refusal != null) return null;
+            const sessions: ?agent.SharedSessions = if (self.shared) |shared| found: {
+                const same = shared_sessions.stillLeads(self.io, std.heap.c_allocator, shared) catch return null;
+                if (!same) {
+                    self.refusal = .shared_sessions_moved;
+                    return null;
+                }
+                break :found .{ .directory = shared.place(), .writer_product = shared_sessions.writer_product, .write_patterns = shared.closed };
+            } else null;
+            const runtime = createAgentRuntime(self.io, notifier, self.state_dir, sessions, self.protected_write_patterns, self.floor) catch |err| {
+                switch (err) {
+                    error.SharedSessionsUncovered, error.SharedSessionsRulesTooLarge => self.refusal = .shared_sessions_unprotected,
+                    else => {},
+                }
+                return null;
+            };
             self.runtime = runtime;
             return .{ .port = runtime.runtimePort(), .context = self, .shutdown_fn = shutdown };
         }
@@ -1599,6 +1672,17 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
     // MetaWork's own data, closed to built-in Write and Edit in every mode.
     const protected_write_patterns = data_directories.agentDenyPatterns(init.gpa, data_root) catch
         execution_server.hardExit(@intFromEnum(execution_mode.Exit.resource_unavailable));
+    // Only the window decides whether sessions are shared, where, and what
+    // closes them. This process uses that as it came, or does not run: it says
+    // so once the link is up.
+    var refusal: ?agent_link.rpc.StartRefusal = null;
+    const shared = execution_host.sharedSessions(init.minimal.args, init.arena.allocator()) catch |err| switch (err) {
+        error.InvalidSharedSessions => refused: {
+            refusal = .shared_sessions_arguments;
+            break :refused null;
+        },
+        error.OutOfMemory => execution_server.hardExit(@intFromEnum(execution_mode.Exit.resource_unavailable)),
+    };
     const capturing = installed: {
         fault.install(init.io, .{
             .role = .execution,
@@ -1614,11 +1698,13 @@ fn runExecutionHalf(init: std.process.Init) noreturn {
         .io = init.io,
         .floor = floor,
         .state_dir = state_dir,
+        .shared = shared,
         .protected_write_patterns = protected_write_patterns,
+        .refusal = refusal,
     };
     const options: execution_server.Options = .{
         .log_sink = logging.sink(),
-        .factory = .{ .context = &factory, .create_fn = Factory.create },
+        .factory = .{ .context = &factory, .create_fn = Factory.create, .refusal_fn = Factory.whyRefused },
         .run_breadcrumbs = if (capturing) .{ .begin_fn = fault.beginRun, .finish_fn = fault.finishRun } else null,
         .commit_headroom = link_commit_headroom,
     };
@@ -1889,6 +1975,17 @@ pub fn run(init: std.process.Init) !void {
     app.crash_fault = previous_run.faultOfLastExit() != null;
     app.faults_directory = fault_options.directory;
 
+    const sharing = shared_sessions.Decision.begin(shared_sessions.switched_on, std.heap.c_allocator, init.io, .{
+        .kind = app_identity.artifact_kind,
+        .environment = init.environ_map,
+        .core_directory = paths_state.directory(.agentcore),
+        .data_root = paths_state.dataDir(),
+        .command_words = sensitiveCommandWords(),
+        .sink = logging.sink(),
+    });
+    defer if (sharing) |decision| decision.release();
+    app.sharing = sharing;
+
     // AgentCore runs in a process of its own. Nothing is started here: the
     // first call that needs the execution process starts it.
     const execution_owner = try std.heap.c_allocator.create(execution_client.Owner);
@@ -1902,6 +1999,7 @@ pub fn run(init: std.process.Init) !void {
         .log_sink = logging.sink(),
         .wake = app.agent_events.notifier(),
         .data_root = paths_state.dataDir(),
+        .shared_sessions = if (sharing) |decision| .{ .context = decision, .settle_fn = shared_sessions.Decision.settleShared } else null,
         .commit_headroom = link_commit_headroom,
     });
     // After Product has let go of every Session, which the teardown below
@@ -2033,11 +2131,28 @@ pub fn run(init: std.process.Init) !void {
             .arm_at = app_platform.Adapter.armUnattendedWaitTimer,
             .cancel = app_platform.Adapter.cancelUnattendedWaitTimer,
         },
+        .shared_watch = .{
+            .timer = .{
+                .context = &app.platform,
+                .enabled = sharing != null,
+                .arm_after = app_platform.Adapter.armSharedWatchTimer,
+                .cancel = app_platform.Adapter.cancelSharedWatchTimer,
+            },
+            .root_context = if (sharing) |decision| decision else null,
+            .root_fn = shared_sessions.Decision.watchedRoot,
+        },
         .history_readback_timer = .{
             .context = &app.platform,
             .enabled = true,
             .arm_after = app_platform.Adapter.armHistoryReadbackTimer,
             .cancel = app_platform.Adapter.cancelHistoryReadbackTimer,
+        },
+        .end_execution = .{ .context = &app, .end_fn = App.endExecution },
+        .shared_session_timer = .{
+            .context = &app.platform,
+            .enabled = true,
+            .arm_after = app_platform.Adapter.armSharedSessionTimer,
+            .cancel = app_platform.Adapter.cancelSharedSessionTimer,
         },
         .run_clock = .{
             .context = &app.platform,
@@ -2591,6 +2706,7 @@ test {
     std.testing.refAllDecls(fs_clients);
     std.testing.refAllDecls(drafts_coordinator);
     std.testing.refAllDecls(storage_cleanup);
+    _ = @import("app/shared_change_recovery.zig");
     std.testing.refAllDecls(office_skill_root);
     std.testing.refAllDecls(account_coordinator);
     std.testing.refAllDecls(metask_http_transport);
@@ -2695,6 +2811,10 @@ pub fn runMemoryEvaluation(init: std.process.Init) !void {
 test {
     _ = app_stores;
     _ = sensitive_places;
+    _ = shared_sessions;
+    _ = late_sharing;
+    _ = unmade_sessions;
+    _ = @import("app/volume.zig");
     _ = @import("app/history_store.zig");
     _ = @import("app/message_cache.zig");
     _ = @import("app/system_time_zone.zig");
@@ -3294,6 +3414,69 @@ test "SDK consumption app activation restores the main window only on macOS" {
     try std.testing.expect(harness.null_platform.window_minimized[0]);
 }
 
+test "shared sessions: the rules the window checked are the ones the execution process gives, and off they are main's" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "data (work)", "home (work)", "home" }) |name| try tmp.dir.createDirPath(std.testing.io, name);
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
+    const data_root = try std.fs.path.join(arena, &.{ root, "data (work)" });
+    var environment = std.process.Environ.Map.init(arena);
+    try environment.put("HOME", try std.fs.path.join(arena, &.{ root, "home (work)" }));
+    for ([_]bool{ true, false }) |on| {
+        // The window: what run() hands the decision.
+        const decision = shared_sessions.Decision.begin(on, std.testing.allocator, std.testing.io, .{
+            .kind = .release,
+            .environment = &environment,
+            .describe = shared_sessions.answerFrom(&environment),
+            .core_directory = try data_directories.path(arena, data_root, .agentcore),
+            .data_root = data_root,
+            .command_words = sensitiveCommandWords(),
+            .sink = null,
+            .limit_ms = 60_000,
+        });
+        defer if (decision) |value| value.release();
+        const settled = if (decision) |value| shared_sessions.Decision.settleShared(value) else null;
+        try std.testing.expectEqual(on, settled != null);
+        const window = try agent.permissionRuleTextsForTesting(arena, .{
+            .max_sessions = 1,
+            .protected_write_patterns = try data_directories.agentDenyPatterns(arena, data_root),
+            .shared_sessions = if (settled) |shared| .{ .directory = shared.place(), .writer_product = shared_sessions.writer_product, .write_patterns = shared.closed } else null,
+            .sensitive_command_words = sensitiveCommandWords(),
+        });
+        // The start arguments, and the execution process's reading of them.
+        var roots: execution_client.RootArguments = .{};
+        var storage: [execution_host.Host.max_extra_arguments][]const u8 = undefined;
+        var arguments: std.ArrayList([]const u8) = .initBuffer(&storage);
+        roots.append(&arguments, data_root, settled);
+        try std.testing.expectEqual(@as(usize, if (on) 3 else 1), arguments.items.len);
+        const Reading = struct {
+            items: []const []const u8,
+            pub fn next(self: *@This()) ?[]const u8 {
+                if (self.items.len == 0) return null;
+                defer self.items = self.items[1..];
+                return self.items[0];
+            }
+        };
+        var reading: Reading = .{ .items = arguments.items };
+        const shared = try execution_host.readSharedSessions(&reading, arena);
+        const received_root = arguments.items[0][execution_host.data_root_flag.len..];
+        const execution = try agent.permissionRuleTextsForTesting(arena, .{
+            .max_sessions = 1,
+            .protected_write_patterns = try data_directories.agentDenyPatterns(arena, received_root),
+            .shared_sessions = if (shared) |value| .{ .directory = value.place(), .writer_product = shared_sessions.writer_product, .write_patterns = value.closed } else null,
+            .sensitive_command_words = sensitiveCommandWords(),
+        });
+        try std.testing.expectEqual(window.len, execution.len);
+        for (window, execution) |left, right| try std.testing.expectEqualStrings(left, right);
+        // Every data directory pattern made its rules, and off nothing else did.
+        const own = data_directories.deny_pattern_count * 2 + sensitiveCommandWords().len + 7;
+        try std.testing.expectEqual(own + @as(usize, if (on) 2 else 0), execution.len);
+    }
+}
+
 test "single-instance secondary file contains only header and result" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -3598,6 +3781,10 @@ fn executionStatus(context: *anyopaque) product_control.ExecutionStatus {
             .paused => .paused,
         },
         .restart_available = status.restart_available,
+        .refusal = if (status.refusal) |refusal| switch (refusal) {
+            .shared_sessions_moved => .shared_folder_moved,
+            .shared_sessions_arguments, .shared_sessions_unprotected => .shared_folder_unusable,
+        } else null,
     };
 }
 

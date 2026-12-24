@@ -2159,6 +2159,317 @@ test "status and a restart answer while a start is under way" {
     _ = try waitForLoss(&owner);
 }
 
+/// What `shared_sessions.zig` hands the owner, without its disk.
+const SharedAnswer = struct {
+    asked: usize = 0,
+
+    fn settle(context: *anyopaque) ?execution_host.SharedSessions {
+        const self: *SharedAnswer = @ptrCast(@alignCast(context));
+        self.asked += 1;
+        return .{ .given = "/home/u (work)/.metask/sessions", .closed = &.{ "/home/u (work)/.metask/sessions/**", "/moved/sessions/**" } };
+    }
+};
+
+test "a process that will not run with the shared sessions it was given says why and is not started again on its own" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    for ([_][]const []const u8{
+        // As the window passes them: it runs.
+        &.{ fixture, "--with-runtime" },
+        // One pattern more than belongs to them: it does not.
+        &.{ fixture, "--with-runtime", "--sessions-closed=/another/**" },
+    }, [_]bool{ true, false }) |argv, runs| {
+        var wake: Wake = .{};
+        var clock: ManualClock = .{};
+        var answer: SharedAnswer = .{};
+        var refusals: EventRecorder = .{ .event = .@"execution.start_refused" };
+        var owner: execution_client.Owner = undefined;
+        try startOwner(&owner, &wake, argv, fixture_message_limits, null);
+        owner.options.shared_sessions = .{ .context = &answer, .settle_fn = SharedAnswer.settle };
+        owner.options.log_sink = log.testing.sink(&refusals, EventRecorder.collect);
+        owner.options.restart_clock = clock.restartClock();
+        defer owner.deinit();
+        const port = owner.runtimePort();
+        if (runs) {
+            const route = try port.createSessionRoute(plainSessionOptions(root));
+            try std.testing.expect(route.session.closeOutcome(.session_close) == .closed);
+            try port.releaseClosedSession(route.session);
+            try std.testing.expectEqual(@as(usize, 0), refusals.snapshot().count);
+            continue;
+        }
+        const starts: DyingStarts = .{ .owner = &owner, .root = root };
+        const refused: execution_client.Owner.Status = .{ .availability = .paused, .restart_available = true, .last_loss = .unexpected, .refusal = .shared_sessions_arguments };
+        try starts.askAndLose();
+        try std.testing.expectEqual(@as(u32, 1), owner.started);
+        try std.testing.expectEqual(refused, owner.status());
+        const observed = refusals.snapshot();
+        try std.testing.expectEqual(@as(usize, 1), observed.count);
+        try std.testing.expectEqual(log.Level.@"error", observed.level);
+        try std.testing.expect(std.mem.indexOf(u8, observed.fields.json(), "\"reason\":\"shared_sessions_arguments\"") != null);
+        // However often and however much later something asks.
+        clock.advance(24 * 60 * 60 * 1_000);
+        try starts.askHeld(20);
+        try std.testing.expectEqual(@as(u32, 1), owner.started);
+        // Someone asking for it gets one more, given the same, and no other.
+        try std.testing.expectEqual(execution_client.Owner.RestartOutcome.resumed, owner.restart());
+        try std.testing.expect(owner.status().refusal == null);
+        try starts.askAndLose();
+        try std.testing.expectEqual(@as(u32, 2), owner.started);
+        try std.testing.expectEqual(refused, owner.status());
+        try std.testing.expectEqual(@as(usize, 2), answer.asked);
+    }
+}
+
+const late_sessions: execution_host.SharedSessions = .{
+    .given = "/home/u/.metask/sessions",
+    .closed = &.{"/home/u/.metask/sessions/**"},
+};
+
+/// What the window changes together with the process, and who asks meanwhile.
+const Taking = struct {
+    owner: *execution_client.Owner,
+    root: []const u8,
+    adopted: u32 = 0,
+    /// A Session asked for while the process is being replaced.
+    during: ?std.Thread = null,
+    during_done: std.atomic.Value(bool) = .init(false),
+    during_process: std.atomic.Value(u32) = .init(0),
+    asks_during: bool = false,
+
+    fn adopt(context: *anyopaque) void {
+        const self: *Taking = @ptrCast(@alignCast(context));
+        self.adopted += 1;
+        if (!self.asks_during) return;
+        self.during = std.Thread.spawn(.{}, ask, .{self}) catch return;
+        // Long enough for it to be opened, were it not kept waiting.
+        std.Io.sleep(io, .fromMilliseconds(100), .awake) catch {};
+        if (self.during_done.load(.acquire)) self.during_process.store(0, .release);
+    }
+
+    fn ask(self: *Taking) void {
+        const number = openAndClose(self.owner, self.root) catch 0;
+        self.during_process.store(number, .release);
+        self.during_done.store(true, .release);
+    }
+
+    fn take(self: *Taking) execution_client.Owner.Taken {
+        return self.owner.takePrepared(self, adopt);
+    }
+};
+
+/// Opens a Session and closes it; the number of the process it was in.
+fn openAndClose(owner: *execution_client.Owner, root: []const u8) !u32 {
+    const port = owner.runtimePort();
+    const route = try port.createSessionRoute(plainSessionOptions(root));
+    const number = execution_client.processNumberForSession(route.id).?;
+    if (route.session.closeOutcome(.session_close) != .closed) return error.SessionNotClosed;
+    try port.releaseClosedSession(route.session);
+    return number;
+}
+
+test "another process takes the place of an idle one, and nothing is lost with it" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    var wake: Wake = .{};
+    var losses: EventRecorder = .{ .event = .@"execution.lost" };
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime" }, fixture_message_limits, null);
+    owner.options.log_sink = log.testing.sink(&losses, EventRecorder.collect);
+    defer owner.deinit();
+    const port = owner.runtimePort();
+    var taking: Taking = .{ .owner = &owner, .root = root, .asks_during = true };
+    // There is none to take yet.
+    try std.testing.expectEqual(.gone, taking.take());
+
+    const open = try port.createSessionRoute(plainSessionOptions(root));
+    try std.testing.expectEqual(@as(?u32, 1), owner.currentProcess());
+    try std.testing.expect(owner.prepare(late_sessions));
+    // Beside the first, which stays the one in use for as long as a Session
+    // lives there.
+    try std.testing.expectEqual(@as(?u32, 1), owner.currentProcess());
+    try std.testing.expect(owner.occupied());
+    try std.testing.expectEqual(.occupied, taking.take());
+    try std.testing.expectEqual(@as(u32, 0), taking.adopted);
+    try std.testing.expect(open.session.closeOutcome(.session_close) == .closed);
+    try port.releaseClosedSession(open.session);
+    owner.sweep();
+    try std.testing.expect(!owner.occupied());
+
+    try std.testing.expectEqual(.taken, taking.take());
+    // Whoever asked while it was replaced waited, and was given the new one.
+    taking.during.?.join();
+    try std.testing.expectEqual(@as(u32, 2), taking.during_process.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), taking.adopted);
+    try std.testing.expectEqual(@as(?u32, 2), owner.currentProcess());
+    try std.testing.expectEqual(@as(u32, 2), try openAndClose(&owner, root));
+    // The first is not a loss: nothing was in it and nothing is held back.
+    try std.testing.expect(owner.takeLoss() == null);
+    try std.testing.expectEqual(execution_client.Owner.Status{ .availability = .available, .restart_available = false, .last_loss = null }, owner.status());
+    try std.testing.expectEqual(@as(usize, 1), losses.snapshot().count);
+    try std.testing.expectEqual(log.Level.info, losses.snapshot().level);
+    try std.testing.expectEqual(.gone, taking.take());
+}
+
+test "a process that will not run with a directory that came late changes nothing" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    var wake: Wake = .{};
+    var refusals: EventRecorder = .{ .event = .@"execution.start_refused" };
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime" }, fixture_message_limits, null);
+    owner.options.log_sink = log.testing.sink(&refusals, EventRecorder.collect);
+    defer owner.deinit();
+    const port = owner.runtimePort();
+    const open = try port.createSessionRoute(plainSessionOptions(root));
+    var taking: Taking = .{ .owner = &owner, .root = root };
+    for (1..4) |count| {
+        try std.testing.expect(!owner.prepare(.{ .given = late_sessions.given, .closed = &.{""} }));
+        try std.testing.expectEqual(count, refusals.snapshot().count);
+        try std.testing.expectEqual(.gone, taking.take());
+    }
+    // Starts are not paused, and what is open goes on.
+    try std.testing.expect(owner.takeLoss() == null);
+    try std.testing.expectEqual(execution_client.Owner.Status{ .availability = .available, .restart_available = false, .last_loss = null }, owner.status());
+    try std.testing.expectEqual(@as(?u32, 1), owner.currentProcess());
+    try std.testing.expect(open.session.closeOutcome(.session_close) == .closed);
+    try port.releaseClosedSession(open.session);
+    try std.testing.expectEqual(@as(u32, 1), try openAndClose(&owner, root));
+    try std.testing.expectEqual(@as(u32, 0), taking.adopted);
+}
+
+test "Sessions asked for while another process takes over are opened, each in the process of its time" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const Asking = struct {
+        owner: *execution_client.Owner,
+        root: []const u8,
+        stop: *std.atomic.Value(bool),
+        opened: std.atomic.Value(u32) = .init(0),
+        failure: ?anyerror = null,
+        backwards: bool = false,
+
+        /// The fixture's Core keeps a place for every Session it ever made, and
+        /// has 128 in a process: two of these and the test itself fit.
+        const most_in_one = 50;
+
+        fn run(self: *@This()) void {
+            var last: u32 = 0;
+            var here: u32 = 0;
+            while (!self.stop.load(.acquire)) {
+                // Now and then nobody has one open, as in the application.
+                std.Io.sleep(io, .fromMilliseconds(2), .awake) catch {};
+                if (here == most_in_one and self.owner.currentProcess() == last) continue;
+                const number = openAndClose(self.owner, self.root) catch |err| {
+                    self.failure = err;
+                    return;
+                };
+                if (number < last) self.backwards = true;
+                here = if (number == last) here + 1 else 1;
+                last = number;
+                _ = self.opened.fetchAdd(1, .acq_rel);
+            }
+        }
+    };
+    var wake: Wake = .{};
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime" }, fixture_message_limits, null);
+    defer owner.deinit();
+    var taking: Taking = .{ .owner = &owner, .root = root };
+    // The process to be replaced is the first.
+    try std.testing.expectEqual(@as(u32, 1), try openAndClose(&owner, root));
+    var stop: std.atomic.Value(bool) = .init(false);
+    var asking: [2]Asking = @splat(.{ .owner = &owner, .root = root, .stop = &stop });
+    var threads: [asking.len]std.Thread = undefined;
+    const prepared = owner.prepare(late_sessions);
+    for (&threads, &asking) |*thread, *each| thread.* = try std.Thread.spawn(.{}, Asking.run, .{each});
+    var waited: u64 = 0;
+    while (asking[0].opened.load(.acquire) == 0 and waited < wait_limit_ms) : (waited += 1)
+        std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+    waited = 0;
+    var taken = false;
+    while (prepared and !taken and waited < wait_limit_ms) switch (taking.take()) {
+        .taken => taken = true,
+        .occupied, .underway => {
+            owner.sweep();
+            std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+            waited += 1;
+        },
+        .stale, .gone => break,
+    };
+    // Some more in the new one.
+    const before = asking[0].opened.load(.acquire);
+    waited = 0;
+    while (taken and asking[0].failure == null and asking[0].opened.load(.acquire) < before + 3 and waited < wait_limit_ms) : (waited += 1)
+        std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+    stop.store(true, .release);
+    for (threads) |thread| thread.join();
+    try std.testing.expect(prepared);
+    for (&asking) |*each| {
+        if (each.failure) |failure| {
+            std.debug.print("after {d} Sessions: {t}, taken {}\n", .{ each.opened.load(.acquire), failure, taken });
+            return failure;
+        }
+        try std.testing.expect(!each.backwards);
+    }
+    try std.testing.expect(taken);
+    try std.testing.expectEqual(@as(u32, 2), try openAndClose(&owner, root));
+}
+
+test "a process prepared before the MCP servers changed is not used" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var recorder: RecordingTransport = .{};
+    defer recorder.deinit();
+    var wake: Wake = .{};
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime" }, fixture_message_limits, null);
+    defer owner.deinit();
+    const port = owner.runtimePort();
+    var taking: Taking = .{ .owner = &owner, .root = "" };
+    try std.testing.expect(owner.prepare(late_sessions));
+
+    var transport_owner = recorder.owner();
+    var additions = try agent.McpRuntimeInput.init(allocator, 1, &.{.{
+        .id = "fixture-server",
+        .transport_owner = &transport_owner,
+        .secrets = &.{},
+        .transport = .stdio,
+        .namespace = "fixture",
+        .client_name = "MetaWork",
+        .client_version = "1",
+        .timeout_ms = 1_000,
+        .configuration_fingerprint = @splat(1),
+        .allowed_tools = &.{"echo"},
+    }});
+    defer additions.deinit();
+    var membership = try port.prepareMcpMembership(1, &additions, &.{"fixture-server"});
+    defer membership.deinit();
+    try std.testing.expectEqual(agent.McpConfigurationApplyOutcome.applied, try port.applyMcpConfiguration(&membership));
+    try std.testing.expectEqual(.stale, taking.take());
+    owner.discardPrepared();
+    owner.sweep();
+    // One prepared since has them.
+    try std.testing.expect(owner.prepare(late_sessions));
+    try std.testing.expectEqual(.taken, taking.take());
+    try std.testing.expectEqual(@as(?u32, 3), owner.currentProcess());
+}
+
 test "a deferral ends at its cap while the machine stays low" {
     const fixture = try fixturePath();
     defer allocator.free(fixture);
