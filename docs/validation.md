@@ -231,7 +231,7 @@ macOS 附件容量与 Host 内存观察使用 `METAWORK_ATTACHMENT_CAPACITY_ONLY
 
 File Preview 的定向入口为 `zig build test-file-preview` 与 `node --test scripts/file-preview-transfer.test.mjs scripts/app-contract.test.mjs scripts/task-panel.test.mjs`。必须覆盖容器事实与调用方策略、图片容量不阻塞文本、原件尾部凭据、连续分块身份与字节一致、实际解码前 loading、取消/过期/连接及安全代次回收。预览两档另须覆盖：与超限壁纸同尺寸的合成图（3840×2160 的 12.9 MiB PNG，6016×6016 的 853 KiB 与 7.8 MiB JPEG）各派生出缩小版和适配版，尺寸、像素与字节都在规格内，交给解码器的像素预算不超过规格，缩小版不占原图名额、适配版计入原图名额；凭据只扫描交付的派生字节（原件尾部的已知凭据不拦缩小版和适配版）；超过派生上限、动图、非图片与平台解不出的图片原地说明原因且不解码；派生额度不够时为 busy 并归还全部额度；Host 写出的缩小版与适配版应答与 Renderer 解码共用 fixture；Renderer 的缩小版请求有界退避 busy、随调用方取消并释放 Host 端派生。派生的峰值内存与耗时只在 macOS 开发机或 CI 上实测，不在开发者主力机上测。Renderer 侧由 `node --test scripts/reply-files.test.mjs scripts/task-panel.test.mjs scripts/output-action-ui.test.mjs` 固定：回复格子、右栏行与灯箱缩略条只请求缩小版，超过派生上限与动图的格子成为写明原因的文件卡片；预览标签与灯箱对适配版写明原图尺寸与“已缩小显示”，缩放到适配版 1:1 为止；复制图片对适配版置灰并说明原因，缩小版格子的复制在点击内读取原图，读到适配版时提示且不写入。附件来源的两档交付同属该入口：缩略图档的单响应交付、派生字节凭据扫描、不占原图槽位、独立准入排队，以及查看器档在交付前与每次分块对目标的复核；草稿与已发送 chip 的 Renderer 行为由 `node --test scripts/composer-render.test.mjs` 承担。已发送图片的持久化标识由 `zig build test-product-task-persistence`（严格解码与 restore 往返）、`zig build test-product-history-schema`（SQL 往返与标识出现前的旧存储）与 `zig build test-product-views`（chip 的媒体事实投影）共同固定。重启后仍可预览必须另由目标平台桌面验收取证：发送带图片的消息、确认历史 chip 可预览、完全退出并重启应用、再次确认同一 chip 可预览；运行期关联在重启后失效，这一步是唯一能证明标识真正持久化的证据。真实目标平台验证必须另测历史页、大小图、多个标签、反复开闭后的耗时和进程内存；逻辑额度不等于物理内存保证，合成尾部 fixture 不等于真实相机/手机样本兼容验收，独立 SDK probe 不等于最终 Product 验收。
 
-成果版本的定向入口：`zig build test-output-store` 在真实目录上测副本存储（同内容一份、内容不符不留、三种没有副本的原因、上限清理、启动清理不碰更早历史和认不出的名字）；`test-product-task-policy` 固定什么算一版和清理顺序；`tests/product/control_lifecycle_test.zig` 用真实 worker 跑「交付、改动、用户停止、超过上限、删除任务」整条链路，经预览读回副本，并核对版本列表和另存为的来源与建议文件名；副本损坏时不写出由 `src/app/output_file.zig` 的测试覆盖；`test-product-history-schema` 带有数据的库从 34 升级；`test-app-history` 覆盖有 Task 读不出来时不清理；`test-generate-image-product` 由 canonical Core 呈现文件后核对副本。Renderer 由 `node --test scripts/reply-files.test.mjs scripts/task-panel.test.mjs scripts/file-preview-transfer.test.mjs scripts/output-action-ui.test.mjs` 覆盖。
+成果内容的定向入口：`test-product-task-policy` 固定哪个 Run 留下的内容是最新的；`test-product-views` 核对回复与会话列表各自发布的内容版本；`tests/product/control_lifecycle_test.zig` 用真实 worker 跑「交付、只改动不再交付、改到一半被用户停止」，核对会话列表给出最新内容，以及只有应用退出才中断轮末检查；`test-product-history-schema` 带有数据的库从 34 升级。Renderer 由 `node --test scripts/task-panel.test.mjs scripts/reply-files.test.mjs` 固定：后来的轮次改了文件后，之前回复里的卡片、图片、视频和音频重新读取，没变的不读，菜单完整，打开的是当前文件。
 
 生成视频预览沿用该入口，覆盖可信生成引用及 owning Run、容器识别与缺失、严格视频描述符、分块回读、授权变化与 URL 释放。桌面验收核对所属 Run 的助手回复直接显示 MP4 首帧，支持播放与跳转，离开保留区域后暂停并释放，同时验证窄窗布局。
 
@@ -331,7 +331,7 @@ Windows 的审批专用真实 Core/桌面链路入口为设置 `METAWORK_APPROVA
 
 `zig build test-generate-audio` 用同样的组成和 Metask 音频 HTTP fixture 验证 `GenerateAudio`；`zig build test-generate-audio-unit` 用脚本化 transport 覆盖每一种失败的唯一结果。fixture 只接受合同规定的四个请求字段，文件由另一个服务器提供，并断言下载请求不带任何凭据。覆盖提交、查询（含瞬时失败）、下载、读到一半断开后重新下载、网址过期、内容不是 MP3、超过大小上限、写入目录不可用、查询和下载期间停止、结果未知后同 Run 的重复调用，每种情况都断言工作区只有一个完整文件或没有文件，日志和工具结果不出现文件网址；文件名覆盖本机时间、读不到时区时用 UTC、名字已被文件或文件夹占用、同一秒多个和并发保存，已有文件内容不变，视频仍是随机名；另覆盖停止和超限经执行进程的路径，以及旧 Host Tool 集合 checkpoint 有或无 Write grant 的恢复。Product 入口在人工审批模式下接纳 Run，断言不出审批卡、成果类型是音频、历史里没有执行配置。
 
-播放器由 `scripts/reply-audio.test.mjs` 覆盖读取时机、播放、拖动、键盘、互相暂停、失败重试、额度不足、旧版本副本与右栏预览。jsdom 不解码，四种格式能否播放须在真实 WebView2 与 WKWebView 中各播放一次，并检查点击后才读取的那一段能否直接出声。真实服务验收须使用实际 Metask 模型和账号授权，观察生成终态、文件字节和成果记录。
+播放器由 `scripts/reply-audio.test.mjs` 覆盖读取时机、播放、拖动、键盘、互相暂停、失败重试、额度不足与右栏预览。jsdom 不解码，四种格式能否播放须在真实 WebView2 与 WKWebView 中各播放一次，并检查点击后才读取的那一段能否直接出声。真实服务验收须使用实际 Metask 模型和账号授权，观察生成终态、文件字节和成果记录。
 
 ### GenerateImage 输出格式验证
 

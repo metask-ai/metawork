@@ -195,17 +195,7 @@ const FrozenFileDelivery = struct {
             return null;
         };
         self.* = .{ .io = io, .main_thread_id = main_thread_id, .root = owned };
-        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .last_error_fn = lastError, .stamp_fn = stamp, .copy_fn = copy };
-    }
-
-    fn copy(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool), destination: std.Io.File) anyerror!product_task.output_store.Content {
-        const self: *FrozenFileDelivery = @ptrCast(@alignCast(context));
-        const value = try output_file.copyInto(self.io, .{
-            .workspace_root = self.root,
-            .relative_path = path,
-            .main_thread_id = self.main_thread_id,
-        }, cancelled, destination);
-        return .{ .size_bytes = value.size_bytes, .sha256 = value.sha256 };
+        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .last_error_fn = lastError, .stamp_fn = stamp };
     }
 
     fn stamp(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) ?product_task.OwnedFileDelivery.OutputStamp {
@@ -1944,10 +1934,7 @@ pub fn run(init: std.process.Init) !void {
             relocating = migration;
         }
     };
-    stores_state.initRelocating(init.io, std.heap.c_allocator, &paths_state, log_sink, .{
-        .configs = &configs,
-        .outputs = fs_engine_state.files(@intFromEnum(fs_clients.Client.outputs)),
-    }, history_relocation);
+    stores_state.initRelocating(init.io, std.heap.c_allocator, &paths_state, log_sink, &configs, history_relocation);
     defer stores_state.deinit();
     if (relocating) |migration| if (migration.after_history) |step| step(.{
         .io = init.io,
@@ -2094,7 +2081,6 @@ pub fn run(init: std.process.Init) !void {
         .file_change_store = .{
             .file_store = if (stores_state.file_change) |*store| store else null,
         },
-        .output_store = if (stores_state.outputs) |*store| store else null,
         .schedule_notifier = .{
             .context = &app.platform,
             .enabled = true,
