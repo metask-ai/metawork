@@ -53,7 +53,7 @@ const base = {
   closing: false,
   unavailable: false,
   unavailableReason: null,
-  draft: { kind: "text", text: "" },
+  draft: { kind: "text", quotes: [], text: "" },
   attachmentsEnabled: false,
   attachmentMaxFileBytes: "3750000",
   attachmentBusy: false,
@@ -112,7 +112,7 @@ test("detached Conversation recovery stays invisible until normal send", () => {
   const required = render({
     unavailable: true,
     unavailableReason: "session_recovery_required",
-    draft: { kind: "text", text: "Continue" },
+    draft: { kind: "text", quotes: [], text: "Continue" },
     canSubmit: true,
   });
   assert.doesNotMatch(required, /conversation-recovery/);
@@ -132,7 +132,11 @@ test("detached Conversation recovery stays invisible until normal send", () => {
   const failed = render({
     unavailable: true,
     unavailableReason: "session_recovery_failed",
-    draft: { kind: "text", text: "Retry without a recovery control" },
+    draft: {
+      kind: "text",
+      quotes: [],
+      text: "Retry without a recovery control",
+    },
     canSubmit: true,
   });
   assert.doesNotMatch(failed, /Try again|Restore conversation/);
@@ -1074,7 +1078,7 @@ test("App semantic text colors meet WCAG AA contrast", async () => {
 
 test("a new Task draft is editable before its first send", () => {
   const markup = render({
-    draft: { kind: "text", text: "Ship the release" },
+    draft: { kind: "text", quotes: [], text: "Ship the release" },
     canSubmit: true,
     workspaceLabel: "alpha",
     workspaceTitle: "/repo/alpha",
@@ -1098,7 +1102,7 @@ test("a new Task draft is editable before its first send", () => {
 
 test("an active Run with content shows only Send", () => {
   const markup = render({
-    draft: { kind: "text", text: "Keep working" },
+    draft: { kind: "text", quotes: [], text: "Keep working" },
     stopAction: "run",
   });
   assert.doesNotMatch(markup, /aria-label="Stop task"|composer-stop/);
@@ -1106,7 +1110,7 @@ test("an active Run with content shows only Send", () => {
 });
 
 test("a whitespace-only draft shows Stop when running and disabled Send when idle", () => {
-  const draft = { kind: "text", text: " \n" };
+  const draft = { kind: "text", quotes: [], text: " \n" };
   for (const stopAction of ["run", "compact"]) {
     const markup = render({ draft, stopAction });
     assert.match(markup, /composer-stop/);
@@ -1124,6 +1128,7 @@ test("drafts with content that is not yet sendable keep disabled Send", () => {
   const drafts = [
     {
       kind: "multimodal",
+      quotes: [],
       text: "",
       attachments: [
         {
@@ -1136,6 +1141,7 @@ test("drafts with content that is not yet sendable keep disabled Send", () => {
     },
     {
       kind: "skill",
+      quotes: [],
       skillId: "review",
       invocationName: "review",
       displayName: "Review",
@@ -1161,6 +1167,7 @@ test("drafts with content that is not yet sendable keep disabled Send", () => {
 test("image chips reserve a thumbnail box and only offer a viewer within the Host ceiling", () => {
   const draft = {
     kind: "multimodal",
+    quotes: [],
     text: "Check these",
     attachments: [
       {
@@ -1218,6 +1225,7 @@ test("image chips fall back to the format label with no thumbnail loader", () =>
   const markup = render({
     draft: {
       kind: "multimodal",
+      quotes: [],
       text: "",
       attachments: [
         {
@@ -1236,7 +1244,7 @@ test("image chips fall back to the format label with no thumbnail loader", () =>
 
 test("an unavailable workspace preserves editable text and offers folder reselection", () => {
   const markup = render({
-    draft: { kind: "text", text: "Keep this draft" },
+    draft: { kind: "text", quotes: [], text: "Keep this draft" },
     accessRequired: true,
     workspaceLabel: "/repo/alpha",
     workspaceTitle: "/repo/alpha",
@@ -1817,7 +1825,7 @@ test("Task completion dot consumes only the canonical unread receipt", () => {
 
 test("the primary action follows draft presence independently of send readiness", () => {
   const markup = render({
-    draft: { kind: "text", text: "follow up" },
+    draft: { kind: "text", quotes: [], text: "follow up" },
     stopAction: "run",
     runInFlight: true,
     canSubmit: true,
@@ -1826,7 +1834,7 @@ test("the primary action follows draft presence independently of send readiness"
   assert.match(markup, /aria-label="Send"/);
   assert.doesNotMatch(markup, /composer-draft-note|await adoption/);
   const stopping = render({
-    draft: { kind: "text", text: "follow up" },
+    draft: { kind: "text", quotes: [], text: "follow up" },
     stopAction: "run",
     stopDisabled: true,
     runInFlight: true,
@@ -1839,7 +1847,7 @@ test("the primary action follows draft presence independently of send readiness"
     /<button(?=[^>]*aria-label="Send")(?=[^>]*disabled)[^>]*>/,
   );
   const empty = render({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     stopAction: "run",
     runInFlight: true,
   });
@@ -1913,7 +1921,7 @@ test("a waiting retry reads as Retry in the queue and can only be removed", () =
               },
             },
           ],
-          draft: { kind: "text", text: "" },
+          draft: { kind: "text", quotes: [], text: "" },
           draftOf: () => null,
           onAction() {},
         }),

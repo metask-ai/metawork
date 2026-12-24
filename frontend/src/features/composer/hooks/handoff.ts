@@ -27,7 +27,7 @@ import {
   type HandoffDraft,
 } from "../../../stores/handoff-drafts.ts";
 import { snapshotStore } from "../../../stores/snapshot.ts";
-import { appendHandoffQuote, newComposerOperationId } from "../drafts.ts";
+import { newComposerOperationId } from "../drafts.ts";
 import type { HostDraftStore } from "../host-drafts.ts";
 import {
   composerDraftUnsent,
@@ -48,14 +48,23 @@ function mutationReasonMessageId(reason: TaskCreateReason): MessageId {
   return `mutation.reason.${reason}`;
 }
 
-/** The text a draft sends, with a handoff's quote when the person keeps it. */
+/**
+ * What a handoff's draft sends: its own content, with the inbox message
+ * quoted when the person keeps it. Null when the two are too long together.
+ */
 export function handoffInput(
   draft: ComposerDraft,
   originalMessage?: WireOriginalMessage,
 ) {
   if (!originalMessage?.included) return draft;
-  const result = appendHandoffQuote(draft, originalMessage.quote);
-  return result.kind === "prepared" ? result.draft : null;
+  const quoting = {
+    ...draft,
+    quotes: [
+      { source: "inbox" as const, text: originalMessage.text },
+      ...draft.quotes,
+    ],
+  };
+  return composerDraftWithinLimits(quoting) ? quoting : null;
 }
 
 export type HandoffDraftInput = {
@@ -253,6 +262,7 @@ export function useComposerHandoff(input: ComposerHandoffInput) {
       const initial = {
         kind: "text" as const,
         text: t("handoff.task_prompt", { id: source.canonical }),
+        quotes: [],
       };
       if (!composerDraftWithinLimits(initial)) {
         setHandoffNotice("handoff.prompt_too_long");
@@ -288,9 +298,13 @@ export function useComposerHandoff(input: ComposerHandoffInput) {
     const keepSource =
       recovered &&
       (!recoveredInput || composerDraftUnsent(taskDrafts.getDraft(id)));
-    if (!keepSource) {
-      // The Task's draft first, then the handoff's slot and its record.
-      if (recoveredInput) taskDrafts.setDraft(id, recoveredInput);
+    // The Task's draft is on disk before the handoff's slot and its record
+    // go: until then they are the only copy that outlives this window.
+    const saved =
+      keepSource ||
+      !recoveredInput ||
+      (await taskDrafts.persistDraft(id, recoveredInput).catch(() => false));
+    if (!keepSource && saved) {
       newTaskDrafts.discardDraft(key);
       draftStore.set({ kind: "handoff", operationId: draft.operationId }, null);
     }
@@ -300,9 +314,11 @@ export function useComposerHandoff(input: ComposerHandoffInput) {
         ? "handoff.quote_failed"
         : keepSource
           ? "handoff.both_drafts"
-          : recovered
-            ? "handoff.recovered"
-            : null,
+          : !saved
+            ? "handoff.store_failed"
+            : recovered
+              ? "handoff.recovered"
+              : null,
     );
     submission.retainTask(id);
     submission.forgetDraftSource();

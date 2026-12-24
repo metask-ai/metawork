@@ -64,6 +64,7 @@
 | [定时任务计时边界补建](#定时任务计时边界补建) | 过渡 | 0.1.7–0.2.11 |
 | [用户设置的一次性导入](#用户设置的一次性导入) | 过渡 | 0.1.0–0.3.7 |
 | [交接草稿的一次性导入](#交接草稿的一次性导入)         | 过渡 | 0.3.0–0.3.7 |
+| [草稿 schema 1 的读取](#草稿-schema-1-的读取) | 过渡 | 0.3.8–0.3.11 |
 | [正式版身份迁移](#正式版身份迁移) | 过渡 | 0.1.0 至 0.3.9 的前一个版本 |
 | [正式版身份：安装器退役旧安装](#正式版身份安装器退役旧安装) | 过渡 | Windows 0.3.5 至 0.3.9 的前一个版本 |
 | [旧版本留下的程序目录](#旧版本留下的程序目录) | 过渡 | 0.2.7–0.3.8 |
@@ -147,18 +148,27 @@
 
 ### 交接草稿的一次性导入
 
-- **做什么**：Composer 草稿由 Host 保存以前，收件箱交接的草稿存在 WebView 的 localStorage 里：交接记录和它的 New task 槽位各一个键，引用的原文在记录里。Renderer 每次连上 Host 时先看这两类旧键：读得懂、属于当前历史库的，按当前形状交给 Host 一次（引用的原文改放到内容槽位），Host 只填补它还没有的交接；Host 记录了或已经有了，Renderer 删除旧键。读不懂的、属于别的历史库的（今天也永远匹配不上），直接删除。行为见 [Renderer Bridge 合同](renderer-bridge-contract.md#composer-草稿)和 [Product 草稿合同](product-architecture.md#47-composer-草稿)。普通 Task 草稿和 New task 草稿过去存在 sessionStorage，升级所需的重启会清掉它们，不需要导入。
+- **做什么**：Composer 草稿由 Host 保存以前，收件箱交接的草稿存在 WebView 的 localStorage 里：交接记录和它的 New task 槽位各一个键，引用的原文在记录里。Renderer 每次连上 Host 时先看这两类旧键：读得懂、属于当前历史库的，按当前形状交给 Host 一次（引用的原文改放到内容槽位，每行开头的 `> ` 去掉），Host 只填补它还没有的交接；Host 记录了或已经有了，Renderer 删除旧键。读不懂的、属于别的历史库的（今天也永远匹配不上），直接删除。行为见 [Renderer Bridge 合同](renderer-bridge-contract.md#composer-草稿)和 [Product 草稿合同](product-architecture.md#47-composer-草稿)。普通 Task 草稿和 New task 草稿过去存在 sessionStorage，升级所需的重启会清掉它们，不需要导入。
 - **代码**：
   - Renderer：`frontend/src/app/legacy-handoff-drafts-import.ts` 的 `importLegacyHandoffDrafts`，入口是 `frontend/src/app/host-drafts.ts` 的 `useHostDrafts`。旧键前缀只出现在这个模块里。
   - Host：`src/product/drafts/legacy_handoff_import.zig` 的 `prepare` 与 `import`，只由 `src/product/drafts.zig` 引入，经 `src/app/drafts_coordinator.zig` 的 `Coordinator.importLegacy` 接到 `metawork.drafts.importLegacy`。这条命令登记在 `src/bridge/commands.zig`、`app.zon` 和 `frontend/src/contracts/commands.ts`，由 `src/bridge/dispatcher.zig` 的 `beginDraftImport` 处理，Renderer 经 `frontend/src/services/client.ts` 的 `importLegacyDrafts` 调用。
   - guard：`scripts/frontend-boundaries.test.mjs` 的 `the handoff drafts import keeps the old draft keys and its call in one module`，以及 `scripts/architecture-boundaries.test.mjs` 的 `the handoff drafts import is reached only through its command`，都用违规样本证明生效。
-  - 测试：`src/app/drafts_coordinator.zig` 的 `legacy handoff import fills only what the store does not have` 与 `drafts coordinator imports old handoffs and lists them`；`src/bridge/dispatcher.zig` 里 `metawork.drafts.importLegacy` 的断言。
+  - 测试：`src/app/drafts_coordinator.zig` 的 `legacy handoff import fills only what the store does not have` 与 `drafts coordinator imports old handoffs and lists them`；`src/bridge/dispatcher.zig` 里 `metawork.drafts.importLegacy` 的断言；`scripts/host-drafts.test.mjs` 的 `an old handoff's quoted message is imported as plain text, and stays chosen`。
 - **owner**：Product Control（Composer 草稿，`src/product/drafts.zig`）。
 - **为什么需要**：
   - 交接草稿从 0.3.0 起写在 localStorage（`c1fb5d99`）。从 0.3.8 起，所有草稿由 Host 保存。
   - 正式版身份切换以后，Windows 安装器会把旧身份的 WebView2 profile 复制到新身份，所以跳过 0.3.8 直接装上切换后版本的用户，也要靠这一项把交接草稿带进 Host。macOS 的 WebView 存储按 bundle id 分开，只有在旧身份下运行过 0.3.8 及以后版本的用户能带过来。
 - **删除条件**：与[用户设置的一次性导入](#用户设置的一次性导入)相同，0.3.9 发出满 90 天，并且之后至少又发出两个对外版本，可以在同一个变更里一起删除。
 - **删除后旧版本用户怎么升级**：先安装删除之前的最后一个对外版本，并打开一次，再升级。直接升级会失去还没完成的交接草稿，包括「已发出创建、结果未知」的标记：创建如果已经在 Host 成功，Task 本身还在，只是收件箱里不再显示「继续草稿」。旧的 localStorage 键留在 WebView profile 里。
+
+### 草稿 schema 1 的读取
+
+- **做什么**：读 schema 1 的 Composer 草稿文件，草稿按没有引用处理；交接内容槽位里的收件箱原文以前每行带 `> `，读时各去掉一个，是否引用保持不变。只读不写，这个槽位下次写入时就是 schema 2。
+- **代码**：`src/product/drafts/format.zig` 的 `legacy_schema`，以及 `decodeValue`、`decodeDraft`、`exactDraftKeys`、`decodeQuotes` 的 `legacy` 分支和 `withoutQuoteMarks`。没有 guard。测试是同文件的 `an inbox message of schema 1 loses one mark on each line` 与 `tests/product/stored_formats_test.zig` 的 `released drafts are kept`，样本是 `tests/product/stored_formats/draft-*-1.json`。
+- **owner**：Product Control（Composer 草稿，`src/product/drafts.zig`）。
+- **为什么需要**：0.3.8 至 0.3.11 写 schema 1，之后的版本写 schema 2，草稿里多了引用的内容，收件箱原文改存纯文字。
+- **删除条件**：待定。草稿是用户还没发出去的内容，建议在写 schema 2 的第一个对外版本发出满 90 天、并且之后至少又发出两个对外版本时删除，和[交接草稿的一次性导入](#交接草稿的一次性导入)的条件写法一致。
+- **删除后旧版本用户怎么升级**：先安装删除之前的最后一个对外版本，打开一次有草稿的任务并改动草稿，再升级。直接升级时，schema 1 的草稿按解不开处理：文件改名保留，输入框是空的。
 
 ### 正式版身份迁移
 

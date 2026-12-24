@@ -186,6 +186,37 @@ test("a retry's turn in a transcript has its reply and no user line", async () =
   assert.deepEqual(excerpt.turns[1], [{ role: "assistant", text: "answer 2" }]);
 });
 
+test("a transcript keeps what each message quoted apart from its words", async () => {
+  const runs = ["1"].map(run);
+  runs[0].input.quotes = [
+    { source: "assistant", text: "use port 3000" },
+    { source: "user", text: "ship it" },
+  ];
+  runs[0].additionalInputs.push({
+    state: "adopted",
+    text: "follow-up",
+    quotes: [{ source: "inbox", text: "a report" }],
+  });
+  const read = async () => ({
+    taskPage: { task: { id: "9", runs }, runManifest: runs },
+  });
+  const { text } = await buildTranscript("9", read, async () => {
+    throw new Error("no tools");
+  });
+  assert.deepEqual(
+    text
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((message) => message.role === "user")
+      .map((message) => message.blocks.map((block) => block.text)),
+    [
+      ["[quote: assistant]\nuse port 3000", "[quote: user]\nship it", "ask 1"],
+      ["[quote: inbox]\na report", "follow-up"],
+    ],
+  );
+});
+
 test("historical previews count Runs, including additional inputs and tools, and preserve the full transcript", async () => {
   const runs = ["1", "2", "3", "4", "5", "6", "7", "8"].map(run);
   runs[5].additionalInputs.push({ state: "adopted", text: "follow-up" });

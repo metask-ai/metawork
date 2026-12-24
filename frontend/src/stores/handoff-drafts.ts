@@ -42,7 +42,7 @@ export function newHandoffDraft(
       pendingWorkspace: null,
     },
     originalMessage: message
-      ? { quote: quoteMessage(message, source.canonical), included: false }
+      ? { text: inboxMessageText(message, source.canonical), included: false }
       : undefined,
   };
 }
@@ -93,7 +93,11 @@ export function matchingDrafts(
   );
 }
 
-export function quoteMessage(message: InboxMessage, taskId: string) {
+/**
+ * What a handoff quotes of its message: a line of who wrote it, when and for
+ * which task, then the text.
+ */
+export function inboxMessageText(message: InboxMessage, taskId: string) {
   const clean = (s: string) =>
     s.replace(/[\r\n\v\f\u001c-\u001e\u0085\u2028\u2029]+/g, " ");
   const sender = clean(message.fromName || message.fromPeerId || "");
@@ -109,7 +113,14 @@ export function quoteMessage(message: InboxMessage, taskId: string) {
   return [
     header,
     ...message.text.split(/\r\n|[\r\n\v\f\u001c-\u001e\u0085\u2028\u2029]/),
-  ]
-    .map((line) => "> " + line)
-    .join("\n");
+  ].join("\n");
+}
+
+/**
+ * The message alone, for the two lines of the draft's card: beside the
+ * handoff's task, its first line would fill them.
+ */
+export function inboxMessageBody(text: string) {
+  const body = text.slice(text.indexOf("\n") + 1);
+  return body.trim() ? body : text;
 }

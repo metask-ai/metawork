@@ -136,7 +136,7 @@ pub fn prepareRun(
     defer input_arena.deinit();
     const image_input = models_contract.declaredFacts(execution.target.model_declarations, execution.target.model).image_input;
     const recovery: ?task_state.SubmittedRecovery = if (origin == .queued) task.input_submissions.items[origin.queued].recovery else null;
-    var agent_input = try validateRunInput(task, input, effects.limits, &input_parts, null, if (image_input == false) input_arena.allocator() else null);
+    var agent_input = try validateRunInput(task, input, effects.limits, &input_parts, null, input_arena.allocator(), image_input == false);
     // A continuation of a lost turn carries Product's account of it as the
     // Run's one context block (#701 §4). The Task has stayed idle since the
     // command was accepted, so the account is the one it was offered on;
@@ -496,7 +496,7 @@ pub fn compileSkillInput(input: RunInput, selection: ?task_state.SkillSelection,
     if (!skill.enabled) return error.SkillUnavailable;
     const selection_revision = current.selection_revision orelse return error.CatalogUnavailable;
     return switch (input) {
-        .text, .retry => unreachable,
+        .text, .quoted, .retry => unreachable,
         .skill => |value| {
             if (!std.mem.eql(u8, &intent.argument_shape, &product_skill.catalog.argumentShape(skill)))
                 return error.InvalidSkillArguments;
@@ -505,6 +505,7 @@ pub fn compileSkillInput(input: RunInput, selection: ?task_state.SkillSelection,
                 .catalog_revision = current.revision,
                 .selection_revision = selection_revision,
                 .argument_values = value.argument_values,
+                .quotes = value.quotes,
             } };
         },
         // A message with attachments sends no Skill arguments, so a changed
@@ -517,6 +518,7 @@ pub fn compileSkillInput(input: RunInput, selection: ?task_state.SkillSelection,
                 .catalog_revision = current.revision,
                 .selection_revision = selection_revision,
             },
+            .quotes = value.quotes,
         } },
     };
 }
@@ -557,7 +559,7 @@ pub fn checkInputBudget(sink: ?log.Sink, task_id: u64, run_id: ?u64, input: agen
             break :blk size;
         },
         .multimodal => |multi| blk: {
-            var size: u64 = if (multi.selected_skill) |skill| try agent.multimodal.selectedSkillTextSize(skill) + agent.multimodal.selected_skill_block_label.len else 0;
+            var size: u64 = if (multi.selected_skill) |skill| try agent.multimodal.selectedSkillTextSize(skill, multi.parts) + agent.multimodal.selected_skill_block_label.len else 0;
             for (multi.parts) |part| size += switch (part) {
                 .text => |text| text.len,
                 .text_attachment => |item| try agent.multimodal.textAttachmentEncodedSize(item.display_name, item.bytes),
@@ -581,21 +583,29 @@ pub fn checkInputBudget(sink: ?log.Sink, task_id: u64, run_id: ?u64, input: agen
     return bytes;
 }
 
+/// The input as Core takes it. `arena` holds what is written for the model
+/// until Core has taken the input: a message with its quotes, and with
+/// `reference_images` how to look at each image.
 pub fn validateRunInput(
     task: *const task_state.Task,
     input: RunInput,
     limits: OperationLimits,
     parts: *[agent.multimodal_input_limits.max_parts]agent.InputPart,
     input_catalog: ?product_skill.catalog.CatalogProjection,
-    image_reference_allocator: ?std.mem.Allocator,
+    arena: std.mem.Allocator,
+    reference_images: bool,
 ) RunError!agent.RunInput {
     return switch (input) {
         .retry => .continue_history,
         .text => |value| .{ .text = value },
+        .quoted => |messages| .{ .text = try task_state.quote.render(arena, messages) },
         .multimodal => |multimodal| blk: {
             if (multimodal.attachments.len == 0) return error.InvalidRunInput;
             var part_count: usize = 0;
-            if (multimodal.text.len != 0) {
+            if (multimodal.quotes.len != 0) {
+                parts[part_count] = .{ .text = try task_state.quote.render(arena, &.{.{ .text = multimodal.text, .quotes = multimodal.quotes }}) };
+                part_count += 1;
+            } else if (multimodal.text.len != 0) {
                 parts[part_count] = .{ .text = multimodal.text };
                 part_count += 1;
             }
@@ -604,9 +614,9 @@ pub fn validateRunInput(
             for (multimodal.attachments) |item| {
                 if (part_count >= parts.len) return error.RunInputTooLarge;
                 if (item.kind == .image) {
-                    if (image_reference_allocator) |allocator| {
+                    if (reference_images) {
                         const reference = if (item.reference.len != 0)
-                            try std.mem.concat(allocator, u8, &.{ item.reference, "\n这是一张图片，你无法直接查看；需要时用 ViewImage 查看，传入上面的路径和你的问题。" })
+                            try std.mem.concat(arena, u8, &.{ item.reference, "\n这是一张图片，你无法直接查看；需要时用 ViewImage 查看，传入上面的路径和你的问题。" })
                         else
                             "这是一张图片，缺少原件路径。";
                         parts[part_count] = .{ .text_attachment = .{ .display_name = item.display_name, .bytes = reference } };
@@ -672,6 +682,17 @@ pub fn validateRunInput(
                 if (bytes > @min(limits.max_user_message_bytes, 64 * 1024))
                     return error.ProjectionCapacity;
             }
+            // Core's Skill input holds only the Skill's arguments. With quotes
+            // the values are the user's message instead, as they are with
+            // attachments (#201), and the model invokes the Skill itself.
+            if (skill_input.quotes.len != 0) {
+                const text = try std.mem.join(arena, "\n", skill_input.argument_values);
+                parts[0] = .{ .text = try task_state.quote.render(arena, &.{.{ .text = text, .quotes = skill_input.quotes }}) };
+                break :blk .{ .multimodal = .{ .parts = parts[0..1], .selected_skill = .{
+                    .skill_id = skill.skill_id,
+                    .invocation_name = skill.invocation_name,
+                } } };
+            }
             break :blk .{ .skill = .{
                 .skill_id = skill.skill_id,
                 .catalog_revision = pinned.revision,
@@ -702,6 +723,29 @@ pub fn copyRunInput(
             break :blk .{ .text = .{
                 .value = projected.value,
                 .redacted = projected.redacted,
+            } };
+        },
+        // Messages merged into one turn read there as one text; each is still
+        // shown where it was sent.
+        .quoted => |messages| blk: {
+            var scratch = std.heap.ArenaAllocator.init(self.allocator);
+            defer scratch.deinit();
+            const texts = try scratch.allocator().alloc([]const u8, messages.len);
+            var quotes: std.ArrayList(task_state.quote.Quote) = .empty;
+            for (messages, texts) |message, *text| {
+                text.* = message.text;
+                try quotes.appendSlice(scratch.allocator(), message.quotes);
+            }
+            const value = try std.mem.join(scratch.allocator(), "\n\n", texts);
+            defer std.crypto.secureZero(u8, value);
+            if (value.len > effects.limits.max_user_message_bytes) return error.ProjectionCapacity;
+            const kept = try copyQuotes(self, quotes.items, credentials, effects);
+            errdefer discardQuotes(self, effects, kept.records);
+            const projected = try effects.text.project(value, effects.limits.max_user_message_bytes, credentials, 0);
+            break :blk .{ .text = .{
+                .value = projected.value,
+                .quotes = kept.records,
+                .redacted = projected.redacted or kept.redacted,
             } };
         },
         .multimodal => |multimodal| blk: {
@@ -755,11 +799,14 @@ pub fn copyRunInput(
                 redacted = redacted or projected.redacted;
                 break :selected projected.record;
             } else null;
+            errdefer if (skill) |record| discardSelectedSkill(effects, record);
+            const quotes = try copyQuotes(self, multimodal.quotes, credentials, effects);
             break :blk .{ .multimodal = .{
                 .text = text,
                 .attachments = records,
                 .skill = skill,
-                .redacted = redacted,
+                .quotes = quotes.records,
+                .redacted = redacted or quotes.redacted,
             } };
         },
         .skill => |skill_input| blk: {
@@ -786,16 +833,40 @@ pub fn copyRunInput(
                 initialized += 1;
                 redacted = redacted or projected.redacted;
             }
+            const quotes = try copyQuotes(self, skill_input.quotes, credentials, effects);
             break :blk .{ .skill = .{
                 .skill_id = selected.record.skill_id,
                 .catalog_revision = selected.record.catalog_revision,
                 .invocation_name = selected.record.invocation_name,
                 .display_name = selected.record.display_name,
                 .argument_values = values,
-                .redacted = redacted,
+                .quotes = quotes.records,
+                .redacted = redacted or quotes.redacted,
             } };
         },
     };
+}
+
+/// The safe history form of what a message quotes, redacted like its text.
+fn copyQuotes(self: *Runtime, quotes: []const task_state.quote.Quote, credentials: []const []const u8, effects: OperationEffects) RunError!struct { records: []task_state.quote.Record, redacted: bool } {
+    const records = try self.allocator.alloc(task_state.quote.Record, quotes.len);
+    errdefer self.allocator.free(records);
+    var initialized: usize = 0;
+    var redacted = false;
+    errdefer for (records[0..initialized]) |record| effects.text.discardCandidate(record.text);
+    for (quotes, records) |value, *record| {
+        if (value.text.len > effects.limits.max_user_message_bytes) return error.ProjectionCapacity;
+        const projected = try effects.text.project(value.text, effects.limits.max_user_message_bytes, credentials, 0);
+        record.* = .{ .source = value.source, .text = projected.value };
+        initialized += 1;
+        redacted = redacted or projected.redacted;
+    }
+    return .{ .records = records, .redacted = redacted };
+}
+
+fn discardQuotes(self: *Runtime, effects: OperationEffects, records: []task_state.quote.Record) void {
+    for (records) |record| effects.text.discardCandidate(record.text);
+    self.allocator.free(records);
 }
 
 /// The safe history form of a pinned Skill: its identity as Core minted it,
@@ -870,7 +941,7 @@ pub fn supersedeFrom(self: *Runtime, task: *task_state.Task, position: u64, edit
         // turn's card, and this turn no longer has one. Nothing can reach that
         // text again, so it is released here instead of being held for a
         // resend that can never be offered.
-        for (run.additional_inputs) |*input| if (input.*) |*record| self.releaseAdditionalRetryText(record);
+        for (run.additional_inputs) |*input| if (input.*) |*record| self.releaseAdditionalRetryInput(record);
     }
 }
 
@@ -1339,7 +1410,7 @@ pub const Admission = struct {
     /// catalog that preparation installed instead of preparing it again.
     continuation_skills_epoch: ?u64 = null,
     /// A continuation's merged batch, owned.
-    text: ?[]u8 = null,
+    input: ?task_state.OwnedRunInput = null,
     /// The Skill an explicit command names, borrowed for the command, and
     /// what it selects in the Workspace catalog.
     command_skill: ?task_state.SkillReference = null,
@@ -1376,10 +1447,7 @@ fn endAdmission(self: *Runtime, admission: *Admission) void {
     std.debug.assert(admission.prepared == null);
     if (admission.candidate) |*candidate| candidate.deinit();
     if (admission.restore) |*restore| restore.deinit();
-    if (admission.text) |text| {
-        std.crypto.secureZero(u8, text);
-        self.allocator.free(text);
-    }
+    if (admission.input) |*input| input.deinit(self.allocator);
     if (admission.skill_scope) if (find(self, admission.task_id)) |task| {
         task.skill_preparation = null;
     };
@@ -1573,7 +1641,7 @@ pub fn admissionStep(self: *Runtime, admission: *Admission, facts: *const protoc
                     return null;
                 },
                 .ready => |batch| {
-                    admission.text = batch.text;
+                    admission.input = batch.input;
                     admission.binding_epoch = batch.binding_epoch;
                     admission.stage = .entry;
                 },
@@ -1852,7 +1920,7 @@ fn openRun(self: *Runtime, admission: *Admission, resources: protocol.RunResourc
             const index = queuedIndex(self, admission) orelse return releaseAndRefuse(self, admission, error.InvalidInput, out);
             break :blk input_queue.borrowWaitingInput(self, task_id, index) orelse return releaseAndRefuse(self, admission, error.InvalidInput, out);
         },
-        .continuation => .{ .input = .{ .text = admission.text.? }, .skill_selection = null },
+        .continuation => .{ .input = admission.input.?.input, .skill_selection = null },
         .command => .{ .input = resources.command_input.?, .skill_selection = admission.command_selection },
         .mcp_step => unreachable,
     };

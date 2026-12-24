@@ -1,4 +1,5 @@
-import { UserInputMessage } from "./UserInputMessage.tsx";
+import { MessageQuotes } from "../../components/QuoteCard.tsx";
+import { MessageText, UserInputMessage } from "./UserInputMessage.tsx";
 import type {
   AdditionalInputView,
   RunInputView,
@@ -78,7 +79,8 @@ export function AdditionalInput({
         ) : undefined
       }
     >
-      <p className="task-input-copy">{input.text}</p>
+      <MessageQuotes quotes={input.quotes} />
+      <MessageText>{input.text}</MessageText>
       {input.redacted && (
         <p className="projection-note">{t("privacy.sensitive_hidden")}</p>
       )}
