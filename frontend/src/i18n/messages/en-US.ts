@@ -1358,7 +1358,7 @@ export const enUS = {
   "run.activity.starting": "Getting started",
   "run.activity.executing_tools": "Processing tool calls",
   "run.activity.retrying_provider": "Retrying the model request",
-  "run.activity.compacting_context": "Organizing context",
+  "run.activity.compacting_context": "Compacting context",
   "run.activity.finishing": "Finishing",
   "run.activity.waiting_model": "Working",
   "run.activity.thinking": "Thinking",
@@ -1399,23 +1399,12 @@ export const enUS = {
   "compact.stop": "Stop compacting",
   "compact.started": "Context compaction started.",
   "compact.start_failed": "Context compaction could not be started.",
+  "compact.line.compacting": "Compacting context…",
+  "compact.line.compacted": "Context compacted",
+  "compact.line.failed": "Context compaction failed",
   "compact.stop_requested": "Stopping context compaction…",
   "compact.stop_failed":
     "The stop request could not be confirmed. Refresh and try again.",
-  "compact.timeline.queued": "Context compaction queued",
-  "compact.timeline.compacting": "Compacting context…",
-  "compact.timeline.stopping": "Stopping context compaction…",
-  "compact.timeline.compacted":
-    "Context compacted · about {before} → {after} tokens",
-  "compact.timeline.no_change": "Context was already compact",
-  "compact.timeline.degraded":
-    "Context compacted with reduced fidelity · about {before} → {after} tokens",
-  "compact.timeline.aborted": "Context compaction stopped",
-  "compact.timeline.interrupted": "Context compaction was interrupted",
-  "compact.timeline.failed": "Context compaction failed",
-  "compact.phase.queued": "Compaction queued",
-  "compact.phase.compacting": "Compacting context",
-  "compact.phase.stopping": "Stopping compaction",
   "recovery.start_failed":
     "This conversation cannot continue yet. Your message is saved; send it again to retry.",
   "task.create_failed":

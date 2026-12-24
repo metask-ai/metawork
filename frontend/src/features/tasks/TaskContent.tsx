@@ -116,6 +116,7 @@ import {
   type RunReadingEntry,
   hasVisibleFileChanges,
 } from "./assistant-output.ts";
+import { compactionLine, type CompactionLine } from "./compaction-line.ts";
 import {
   formatRunTimestamp,
   modelErrorMessageVisible,
@@ -2142,6 +2143,7 @@ export function TaskContent({
                 metaskPageFailed={metaskPages?.failedRunId === run.id}
                 onReport={report}
                 localNodes={runPlan.local.length ? localNodes : undefined}
+                compaction={compactionLine(task.compacts, run)}
                 synchronized={synchronized}
                 requestingStop={requestingStop}
                 execution={execution}
@@ -2275,6 +2277,8 @@ type RunExchangeProps = Pick<
   renderRunInput: (run: ReturnType<typeof readingInputRun>) => ReactNode;
   renderSubmission: (record: ReadingSubmission) => ReactNode;
   localNodes?: ReadonlyMap<string, ReactNode>;
+  /** What the line under this turn says of a compaction. */
+  compaction: CompactionLine | null;
   toolsCache: RunToolsCache;
   processDisclosure: TaskReadingMemory["processDisclosure"];
   toolDisclosure: TaskReadingMemory["toolDisclosure"];
@@ -2367,6 +2371,7 @@ const RunExchange = memo(function RunExchange({
   renderRunInput,
   renderSubmission,
   localNodes,
+  compaction,
   toolsCache,
   processDisclosure,
   toolDisclosure,
@@ -2671,9 +2676,24 @@ const RunExchange = memo(function RunExchange({
       )}
     </span>
   );
-  const supplement = (
-    <>
-      {supplementSlot}
+  const compactionRow = compaction && (
+    <p
+      key="compaction"
+      className="conversation-compaction"
+      data-state={compaction}
+      role={isCurrent ? "status" : undefined}
+    >
+      <Icon name={compaction === "failed" ? "warning" : "compact"} />
+      <span>{t(`compact.line.${compaction}`)}</span>
+    </p>
+  );
+  // The line reads right after the reply: above what the Run does now while
+  // it works, and the last of its turn once it ended. It is the same element
+  // in both places.
+  const supplement = [
+    <Fragment key="slot">{supplementSlot}</Fragment>,
+    presentation.active && compactionRow,
+    <Fragment key="run">
       {presentation.active && (
         <RunStage
           presentation={presentation}
@@ -2851,8 +2871,9 @@ const RunExchange = memo(function RunExchange({
         </p>
       )}
       {!footerAt && responseFooter}
-    </>
-  );
+    </Fragment>,
+    !presentation.active && compactionRow,
+  ];
   function renderEntry(entry: DisplayEntry): ReactNode {
     if (entry.kind === "fold") {
       const open =

@@ -229,6 +229,7 @@ function run(overrides = {}) {
     editAdmitted: false,
     recovery: null,
     forgotten: false,
+    contextCompacted: false,
     phase: "completed",
     execution: {
       generation: "7",
@@ -841,7 +842,7 @@ function task(overrides = {}) {
     approvalChange: null,
     currentRunId: "0",
     currentRunPhase: null,
-    context: { usage: null, pressure: null, lastAutoCompact: null },
+    context: { usage: null, pressure: null },
     inputSubmissions: [],
     runs: [],
     compacts: [],
@@ -7956,7 +7957,7 @@ test("a compaction that did not take effect puts no notice over the conversation
         operationId: "11",
         afterRunId: "9",
         conversationCoverage: "excluded",
-        phase: "completed",
+        phase: "compacted",
         cause: null,
         beforeContextTokens: "900",
         afterContextTokens: "300",
@@ -7971,6 +7972,42 @@ test("a compaction that did not take effect puts no notice over the conversation
   });
   const view = render(taskContentElement(value));
   assert.deepEqual(runNotes(view), []);
+  assert.equal(
+    view.container.querySelectorAll(".conversation-compaction").length,
+    0,
+  );
+  view.unmount();
+});
+
+test("the line a compaction left stays under the reply as the Run ends, and is the last of its turn then", () => {
+  const value = (overrides) =>
+    task({
+      ...(overrides.terminal === null && {
+        currentRunId: "9",
+        currentRunPhase: "running",
+      }),
+      runs: [run({ contextCompacted: true, ...overrides })],
+    });
+  const line = (view, below) => {
+    const lines = view.container.querySelectorAll(".conversation-compaction");
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].nextElementSibling?.className ?? null, below);
+    return lines[0];
+  };
+  const view = render(
+    taskContentElement(
+      value({
+        phase: "running",
+        terminal: null,
+        activity: { kind: "waiting_model" },
+      }),
+    ),
+  );
+  // What the Run does now stays the line at the bottom.
+  const shown = line(view, "run-process run-stage");
+  view.rerender(taskContentElement(value({}), "2"));
+  assert.ok(line(view, null) === shown, "the line was made again");
+  assert.equal(shown.textContent, "Context compacted");
   view.unmount();
 });
 
@@ -8246,7 +8283,7 @@ test("typed Run activity uses safe localized labels", () => {
       { kind: "retrying_provider", attempt: "1", max: "2", delayMs: "50" },
       "正在重试模型请求",
     ],
-    [{ kind: "compacting_context" }, "正在整理上下文"],
+    [{ kind: "compacting_context" }, "正在压缩上下文"],
     [{ kind: "finalizing" }, "正在收尾"],
   ]) {
     const activityTask = task({
