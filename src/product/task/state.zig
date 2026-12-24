@@ -1664,6 +1664,8 @@ pub const RunRecord = struct {
     /// more. Durable, so the reply still says so after a restart; false for
     /// history written before migration 38, which did not keep it.
     context_compacted: bool = false,
+    /// Runtime-only, for the log: when Core last said it began compacting.
+    compacting_since_ms: ?u64 = null,
     /// The route id of the Session this Run was prepared on, which a lost
     /// execution process names in its range. Runtime-only.
     route_id: ?u64 = null,
