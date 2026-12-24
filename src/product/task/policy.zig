@@ -1169,11 +1169,47 @@ pub fn currentRunPhase(task: *const task_state.Task) ?task_state.RunPhase {
     return projection.phase;
 }
 
+/// Whether the automatic reviewer takes this Task's permission requests
+/// now. One it does not take waits on a person.
+pub fn reviewTaskEligible(task: *const task_state.Task) bool {
+    if (task.approval_change != null) return false;
+    const attached = task.runtime.attachedConst() orelse return false;
+    return task.durable.permission_review_delegated and
+        task.durable.permission_profile == .approval_required and
+        !task.durable.archived and task.deletion == .idle and
+        !task.runtime.close_requested and !task.runtime.cancel_requested and
+        task.runtime.active_operation == .run and task.runtime.active_run_id != 0 and
+        task.runtime.active_operation.run == task.runtime.active_run_id and
+        !task.runtime.permission_review.exhausted and
+        attached.health == .available;
+}
+
+/// The pending request that waits on a person now, if any. The one answer
+/// to whom a Task waits for: its system notification, its place in the
+/// list, its `attention` signal and the clock of an unattended wait all ask
+/// here, so none of them can say so while another does not.
+///
+/// A request adopted in a lifecycle pass reaches the reviewer later in that
+/// same pass. Until then its review is `.idle`, and it already waits on the
+/// reviewer, not on a person.
+pub fn requestWaitingOnUser(task: *const task_state.Task) ?u64 {
+    const request_id = task.runtime.pending_ui_request_id;
+    if (request_id == 0 or task.runtime.cancel_requested or
+        task.runtime.close_requested or task.deletion == .deleting) return null;
+    const run = task_state.findRunConst(task.durable.runs, task.runtime.active_run_id) orelse return null;
+    if (task_state.terminalPayload(run) != null or run.pending_termination.load(.acquire) != .none) return null;
+    return switch (task.permissionReviewPhase()) {
+        .needs_user => request_id,
+        .reviewing => null,
+        .idle => if (reviewTaskEligible(task)) null else request_id,
+    };
+}
+
 pub const NavigationSignal = enum { attention, running, failed, interrupted };
 
 pub fn navigationSignal(task: *const task_state.Task) ?NavigationSignal {
     if (currentRunPhase(task)) |phase| return switch (phase) {
-        .waiting_ui => if (task.permissionReviewPhase() == .reviewing) .running else .attention,
+        .waiting_ui => if (requestWaitingOnUser(task) != null) .attention else .running,
         .queued, .running, .stopping => .running,
         else => unreachable,
     };

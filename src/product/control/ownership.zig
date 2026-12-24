@@ -349,6 +349,7 @@ pub const task_port = [_]PortMethod{
     .{ .name = "notePlanDues", .category = .other },
     .{ .name = "noteReviewedUserWaits", .category = .other },
     .{ .name = "notifyRunAttention", .category = .other },
+    .{ .name = "notifyUserWaits", .category = .other },
     .{ .name = "prepareNextPermissionReview", .category = .other },
     .{ .name = "prepareNextAutomaticTitle", .category = .other },
     .{ .name = "prepareShutdown", .category = .other },

@@ -677,6 +677,8 @@ Run 准入时预留固定容量的独立 owned 错误存储，Product 在 Agent 
 
 Task policy 为正文、索引和 Workspace 聚合派生同一个导航信号。需要用户处理的等待优先，其次为执行、自动评审、Compact 或恢复进行中，再次为删除失败，最后为最近正式 Run 的失败或中断。Run 停止、取消和历史 Compact 失败各归所属操作。归档 Task 不参与 Workspace 计数，完成未读独立于导航信号。
 
+一个待答请求是否在等用户，由 Task policy 一处判断；系统通知、Task 排序、无人值守的计时和上面的导航信号都用它。审核器将要接手（哪怕评审还没开始）或正在评审的请求不算，转给人以后才算；正在停止或已经结束的 Run 的请求不算。Control 在每轮生命周期收完评审结果之后再看一次，所以转给人的请求在同一轮里就通知并开始计时，不等下一次唤醒。
+
 Product aggregate 独占产品事实、局部事务和执行资格。Product Control 投影只读取已经提交的事实，生成用于展示的摘要、页面上下文、当前 Task 和有界历史，不接纳 Run、不推进 lifecycle、不提交历史。Bridge 可达的版本、Workspace、Task、catalog、permission 与视图查询适用同一约束。Application 按明确 command、Agent event、worker completion 和 lifecycle wake 安排业务推进；有无 Renderer、读频率、分块和重试不得改变必要的推进路径。
 
 投影按稳定产品 identity 和内容版本维护有界编码缓存。无关 Task 的正文不参与局部展示更新；terminal Run 的脱敏、coverage 或关联事实变化仍须使对应块失效。缓存只保存可重建的产品视图，不成为产品事实或持久化的第二 owner。容量不足时淘汰可重建块，不能缩小产品限制、丢失历史访问能力或把合格数据永久变成不可显示。
