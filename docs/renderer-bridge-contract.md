@@ -209,9 +209,9 @@ Tool 的 `name` 是模型调用时用的名称；调用连接器的工具时它�
 
 `output`、`activity`、`toolLog`、`process`、`fileReferences`、过程明细页与 `context` 只定义 Renderer 可消费的产品事实和 fail-closed 边界，不规定最终组件、布局、展开策略或更新节奏。当前 Agent 对话的 owner 链、Run exchange 槽位与 active→terminal 呈现收口由 [UI 设计规范](ui-design.md#72-agent-对话渲染机制)定义；wire 字段存在、scripted Provider vertical 或静态 DOM 通过都不能替代真实 Provider cadence 与长任务阅读体验的独立验收。后续纯呈现调整仍可在不改变 revision 1 wire 语义的前提下进行。
 
-每个 Run 另精确发布必需的 `outputs` 数组，每项为 `{ id, displayPath, kind, anchor, sizeBytes, contentVersion, redacted }`，对监测到本轮期间内容变化、且本轮没有再次出现的成果追加 `updated: true`，对当前可以打开的成果追加 `open: "browser" | "default_app"`。无论成果由模型呈现、Host 生成还是用户加入，都是这一种形状，wire 不携带来路：输出相关的合同类型中不得出现 `generated` 字段，Renderer 只按 `kind` 与 `anchor` 呈现。`kind` 为 `"image" | "video" | "audio" | "file"`，是 Host 按内容判断的类型；`anchor` 为 `{ afterOutputCount, presentationOrder }`，语义同消息锚点，表示成果在本轮回复中的位置。`kind`、`anchor`、`sizeBytes` 可为 null，只出现在历史中的旧记录上：`kind` 为 null 时必有 `sizeBytes`，`sizeBytes` 为 null 时 `kind` 必为图片或视频；`anchor` 为 null 表示回复末尾。`open` 与 `metawork.files.action` 的 `open` 在 Host 用同一处判定：路径已隐藏、类型不在名单、平台没有对应能力、工作区身份不再精确或正在关闭时省略。单轮自己的成果至多 128 项（64 个呈现或加入的不同文件，另加生成工具保存的图片与视频合计 64 个），更新可以另行列出会话中其他 Run 的成果，这些项没有 `anchor`。id 是非零、32 位小写十六进制的 opaque Task 成果身份，同一路径在会话中只有一个身份，同一 Run 内只发布一次；sizeBytes 是该轮结束时读到的大小（读不到时为该轮最后一次出现时的大小），可为零的 canonical decimal `u64` string。contentVersion 是 sizeBytes 所述那份内容的版本，为 16 位小写十六进制；没有 sizeBytes 或 redacted 为 true 时为 null，其余必有。它是 opaque 值，内容变了就变，内容没变（包括原样再次出现）就不变；Renderer 只用它判断缩略图、封面和文件描述要不要重新读取，以及某一轮的成果是不是以前的版本（与 `conversationOutputs` 里同一 `id` 的值不同），不以大小或位置推断。它不是权限依据，也不能用来校验文件。displayPath 只包含用于展示及下述普通指令引用的相对文本，必须是容量不超过 512 UTF-8 bytes 的 Workspace 相对路径，不能包含路径逃逸、绝对路径或控制字符；redacted 为 true 时必须为空。Host 还须在投影时防御性检查已知 credential，不能因旧 redacted flag 不一致而泄露路径。除 contentVersion 外，协议不运输 locator authority、摘要或组件路径，Renderer 不从 Tool 文本构建成果。`capabilities.typedOutputs` 表示可信交付记录的呈现能力；记录不证明当前文件可用，文件操作须按自己的 Host 授权与文件校验收口。该字段与严格 decoder、scoped/history Run projection 和 fixture 在 revision 1 原位同步替换，不接纳缺失字段的旧 wire。
+每个 Run 另精确发布必需的 `outputs` 数组，每项为 `{ id, displayPath, kind, anchor, sizeBytes, contentVersion, redacted }`，对监测到本轮期间内容变化、且本轮没有再次出现的成果追加 `updated: true`，对当前可以打开的成果追加 `open: "browser" | "default_app"`。无论成果由模型呈现、Host 生成还是用户加入，都是这一种形状，wire 不携带来路：输出相关的合同类型中不得出现 `generated` 字段，Renderer 只按 `kind` 与 `anchor` 呈现。`kind` 为 `"image" | "video" | "audio" | "file"`，是 Host 按内容判断的类型；`anchor` 为 `{ afterOutputCount, presentationOrder }`，语义同消息锚点，表示成果在本轮回复中的位置。`kind`、`anchor`、`sizeBytes` 可为 null，只出现在历史中的旧记录上：`kind` 为 null 时必有 `sizeBytes`，`sizeBytes` 为 null 时 `kind` 必为图片或视频；`anchor` 为 null 表示回复末尾。`open` 与 `metawork.files.action` 的 `open` 在 Host 用同一处判定：路径已隐藏、类型不在名单、平台没有对应能力、工作区身份不再精确或正在关闭时省略。单轮自己的成果至多 128 项（64 个呈现或加入的不同文件，另加生成工具保存的图片与视频合计 64 个），更新可以另行列出会话中其他 Run 的成果，这些项没有 `anchor`。id 是非零、32 位小写十六进制的 opaque Task 成果身份，同一路径在会话中只有一个身份，同一 Run 内只发布一次；sizeBytes 是该轮结束时读到的大小（读不到时为该轮最后一次出现时的大小），可为零的 canonical decimal `u64` string。contentVersion 是 sizeBytes 所述那份内容的版本，为 16 位小写十六进制；没有 sizeBytes 或 redacted 为 true 时为 null，其余必有。它是 opaque 值，内容变了就变，内容没变（包括原样再次出现）就不变；Renderer 只用它判断缩略图、封面、音频和文件描述要不要重新读取，不以大小或位置推断。某一轮的 `outputs` 是该轮留下的事实，后来的轮次改了文件也不变；文件却只有一份，所以回复里的成果按 `conversationOutputs` 里同一 `id` 的值判断。它不是权限依据，也不能用来校验文件。displayPath 只包含用于展示及下述普通指令引用的相对文本，必须是容量不超过 512 UTF-8 bytes 的 Workspace 相对路径，不能包含路径逃逸、绝对路径或控制字符；redacted 为 true 时必须为空。Host 还须在投影时防御性检查已知 credential，不能因旧 redacted flag 不一致而泄露路径。除 contentVersion 外，协议不运输 locator authority、摘要或组件路径，Renderer 不从 Tool 文本构建成果。`capabilities.typedOutputs` 表示可信交付记录的呈现能力；记录不证明当前文件可用，文件操作须按自己的 Host 授权与文件校验收口。该字段与严格 decoder、scoped/history Run projection 和 fixture 在 revision 1 原位同步替换，不接纳缺失字段的旧 wire。
 
-非空时 Task 投影追加 `conversationOutputs`。每项为 Run 成果的同一形状加 `runId`，由该路径首个可见记录的 Run 提供 action scope，覆盖未加载正文的历史轮次。`id`、`anchor` 和顺序同样取首个可见记录；`kind` 取该路径最后一个可见记录，也是“检查文件”比对的那一条；`sizeBytes` 与 `contentVersion` 一起取最后一个可见 Run 留下的内容，包括只被改动、没有再次出现的更新。同一路径只出现一次，所以 `id` 与非脱敏的 `displayPath` 都唯一。顺序按 Run，同一 Run 内按记录顺序。脱敏规则相同：`displayPath` 为空且不带 `open`。有两个以上版本时追加 `versionCount`（大于 1 的整数），脱敏的不带；是哪些版本不在快照里，由 `metawork.outputs.versions` 回答。
+非空时 Task 投影追加 `conversationOutputs`。每项为 Run 成果的同一形状加 `runId`，由该路径首个可见记录的 Run 提供 action scope，覆盖未加载正文的历史轮次。`id`、`anchor` 和顺序同样取首个可见记录；`kind` 取该路径最后一个可见记录，也是“检查文件”比对的那一条；`sizeBytes` 与 `contentVersion` 一起取最后一个可见 Run 留下的内容，包括只被改动、没有再次出现的更新。同一路径只出现一次，所以 `id` 与非脱敏的 `displayPath` 都唯一。顺序按 Run，同一 Run 内按记录顺序。脱敏规则相同：`displayPath` 为空且不带 `open`。
 
 ### 输入、停止与上下文整理
 
@@ -378,20 +378,17 @@ Scheduled Task projection 每项另带 `admission`，精确取 `runnable | waiti
 
 ### File target
 
-工作区文件在 Bridge 上只有一种身份 `FileTarget`，按 `kind` 精确取下列四种形状之一：
+工作区文件在 Bridge 上只有一种身份 `FileTarget`，按 `kind` 精确取下列三种形状之一：
 
 ```json
 { "kind": "reference", "taskId": "17", "runId": "23", "fileReferenceId": "file-17-1-1-1" }
 { "kind": "output", "taskId": "17", "runId": "23", "outputId": "03030303030303030303030303030303" }
-{ "kind": "outputVersion", "taskId": "17", "runId": "23", "outputId": "03030303030303030303030303030303" }
 { "kind": "workspace", "taskId": "17", "workspaceId": "2", "workspaceEpoch": "3", "path": "docs/说明.md" }
 ```
 
-每种形状的字段均不可省略、为 null 或增加替代字段，未知 `kind` 直接拒绝；各 id 与 epoch 是非零 canonical decimal `u64` string，`fileReferenceId` 是 1–128 bytes 的 opaque identity，`outputId` 是非零、32 位小写十六进制的成果 ID。`reference` 是该 Run 的文件引用，`output` 是该 Run 呈现的成果，Host 都只在精确 Task + Run 内解析，不做全局扫描。`workspace` 是该 Task 所属工作区内的一个文件，`path` 只接受 UTF-8、最多 4096 bytes、最多 64 段的 `/` 分隔工作区相对路径，不接受空路径、空段、`.`、`..`、反斜杠、冒号、控制字符或绝对路径。Renderer 永不提交物理根路径、绝对路径、URI、shell command、range、Tool name 或 AgentCore handle。
+每种形状的字段均不可省略、为 null 或增加替代字段，未知 `kind` 直接拒绝；各 id 与 epoch 是非零 canonical decimal `u64` string，`fileReferenceId` 是 1–128 bytes 的 opaque identity，`outputId` 是非零、32 位小写十六进制的成果 ID。`reference` 是该 Run 的文件引用，`output` 是该 Run 呈现的成果，指工作区里现在的那个文件，不是当时的内容；Host 都只在精确 Task + Run 内解析，不做全局扫描。`workspace` 是该 Task 所属工作区内的一个文件，`path` 只接受 UTF-8、最多 4096 bytes、最多 64 段的 `/` 分隔工作区相对路径，不接受空路径、空段、`.`、`..`、反斜杠、冒号、控制字符或绝对路径。Renderer 永不提交物理根路径、绝对路径、URI、shell command、range、Tool name 或 AgentCore handle。
 
-`outputVersion` 是该成果在这个 Run 结束时的那一版，读的是 Host 存下的副本（见 [Product 架构](product-architecture.md#49-成果版本)）。它先按 `output` 完整判定一次，结果相同；之后该 Run 没有留下这个成果，或没有副本，为 `missing`。它用于描述、预览和缩小版；`metawork.files.action` 只接受 `save`，其他动作与引用一律拒绝。另存时写出的内容必须与历史记录的摘要一致，副本已损坏则为 `save_failed`，不写到所选位置；对话框建议的文件名在扩展名前加 `-v` 和版本号，如 `报告-v2.docx`，避免与同一目录里的当前文件重名。
-
-四种形状由 Product Control 在一处解析成工作区 id、epoch、根与相对路径，解析在主线程进行且不读文件。引用先把记录的定位写成根内的相对路径：Windows 上 `/` 与反斜杠都是分隔符并统一成 `/`，其他平台反斜杠是文件名字符；`.` 段和重复的分隔符去掉，`..` 保留并由路径规则拒绝，以分隔符开头的相对定位和以目录结尾的定位不是文件；之后各形状适用上面同一路径规则，worker 都逐段 no-follow 打开，文件或它的任一上级目录不存在为 `missing`。各身份按下表判定：
+三种形状由 Product Control 在一处解析成工作区 id、epoch、根与相对路径，解析在主线程进行且不读文件。引用先把记录的定位写成根内的相对路径：Windows 上 `/` 与反斜杠都是分隔符并统一成 `/`，其他平台反斜杠是文件名字符；`.` 段和重复的分隔符去掉，`..` 保留并由路径规则拒绝，以分隔符开头的相对定位和以目录结尾的定位不是文件；之后各形状适用上面同一路径规则，worker 都逐段 no-follow 打开，文件或它的任一上级目录不存在为 `missing`。各身份按下表判定：
 
 | 事实 | reference | output | workspace |
 | --- | --- | --- | --- |
@@ -420,11 +417,9 @@ worker 完成后以同一身份再解析一次，结果与接纳时不同即 `re
 | `open` | ✓ | ✓ | ✓ | 定位，Office 另核 OOXML | 再解析，按名字复核是同一文件，交给浏览器或默认应用 |
 | `check` | — | ✓ | — | 整文件摘要，与交付时比对 | 再解析 |
 
-`outputVersion` 只接受 `save`，复制的是副本。表中没有的组合是格式错误，直接拒绝且不消耗 operationId。**定位**指逐段 no-follow 打开、确认是普通文件、再按名字重新打开确认是同一文件：不读内容，也没有大小上限。`save` 只复制 256 MiB 以内的文件，超出为 `too_large`。
+表中没有的组合是格式错误，直接拒绝且不消耗 operationId。**定位**指逐段 no-follow 打开、确认是普通文件、再按名字重新打开确认是同一文件：不读内容，也没有大小上限。`save` 只复制 256 MiB 以内的文件，超出为 `too_large`。
 
 文件操作接受预览接受的路径，只拒绝本平台不能有的名字：Windows 不接受含 `<>"|?*`、以点或空格结尾、或是保留设备名的段，段长最多 255 个 UTF-16 单元；其他平台段长最多 255 字节。不满足时立即返回 `restricted`，`save` 不弹保存对话框；另存的目标文件名适用同一规则。成果登记的路径仍受回执规则约束，两个平台相同。
-
-`metawork.outputs.versions` 是同步请求，精确输入 `{ taskId, runId, outputId }`，三者取自 `conversationOutputs` 的同一项；结果精确为 `{ "versions": [{ "runId": "7", "sizeBytes": "51712", "version": { "number": 1, "unavailable": null } }] }`，从第 1 版起按编号连续排列。`runId` 是留下这一版的 Run，与 `outputId` 合起来就是这一版的 `outputVersion` 目标；`sizeBytes` 在当时没有记录内容时为 null；`version` 与文件描述里的同名字段相同，最后一项是当前文件，它的 `unavailable` 只说有没有副本。Host 只看副本文件在不在，不读内容。成果已不存在、任务正在删除或当前无权访问时 `versions` 为空，不是错误。
 
 `metawork.outputs.register` 是异步请求，精确输入 `{ generation, operationId, taskId, runId, changeId }`，与 `metawork.files.action` 共用 operationId 空间和在途名额。changeId 是所属 Run 的 File Change 身份，长度 1–128 bytes。Host 对可提交登记的记录追加 `outputRegistrationAdmitted: true`，其余记录省略该字段。登记成功只返回 `registered`，不运输成果字节或新的文件 authority；通过正常 Task 投影返回成果。
 
@@ -489,7 +484,7 @@ Renderer 通过同一个 `metawork.files.preview` 以 `output` 身份请求视�
 
 #### Audio preview
 
-同一个 `metawork.files.preview` 对任何工作区文件身份（`reference`、`output`、`outputVersion`、`workspace`）识别音频：12 字节至 64 MiB，文件头是带 ID3v2 标签或直接以 MPEG Layer III 帧开始的 MP3、`RIFF`/`WAVE`、主品牌为 `M4A ` 的 `ftyp`，或 `fLaC`。这四种是 WebView2 与最低支持版本的 WKWebView 都能播放的；Ogg、WebM、AIFF、CAF 和裸 ADTS AAC 不是两边都能播放，走文本判定。只看文件头，不保证其中的编码能解。附件身份不识别音频。
+同一个 `metawork.files.preview` 对任何工作区文件身份（`reference`、`output`、`workspace`）识别音频：12 字节至 64 MiB，文件头是带 ID3v2 标签或直接以 MPEG Layer III 帧开始的 MP3、`RIFF`/`WAVE`、主品牌为 `M4A ` 的 `ftyp`，或 `fLaC`。这四种是 WebView2 与最低支持版本的 WKWebView 都能播放的；Ogg、WebM、AIFF、CAF 和裸 ADTS AAC 不是两边都能播放，走文本判定。只看文件头，不保证其中的编码能解。附件身份不识别音频。
 
 成功响应沿用空正文的 `ready` shape，额外且精确携带 `audio: { token, mediaType, sizeBytes, chunkBytes, securityEpoch }`，mediaType 为 `audio/mpeg | audio/wav | audio/mp4 | audio/flac`。`image`、`video`、`audio` 至多出现一个。`metawork.files.preview.readAudioChunk` 只接受音频 grant，其余与 `readVideoChunk` 相同。凭据检查、期限、安全代次与释放规则与视频相同；Host 的一份名额和 Renderer 的四份、64 MiB 额度由视频和音频共用。
 
@@ -509,8 +504,6 @@ Renderer 通过同一个 `metawork.files.preview` 以 `output` 身份请求视�
 { "kind": "audio", "sizeBytes": "417" }
 { "kind": "file", "sizeBytes": "51712", "previewable": true }
 ```
-
-target 为 `outputVersion` 时，任何 `state` 的结果都可以追加 `version`，精确为 `{ "number": 2, "unavailable": null }`：`number` 是从 1 起的版本号；`unavailable` 为 null 表示有副本，否则是没有副本的原因 `"too_large" | "cleared" | "not_kept"`，此时 `state` 为 `missing`。其他 target 不带这个字段。
 
 描述就是不交付正文的预览：同一个 lane、同一次读取、同一段判定，读完只留下结论，正文和图片字节在 worker 上清零释放。图片是能内联显示的那些，包括超过 WebView 上限、但在派生上限内的图片，尺寸是原图头部声明的尺寸；视频按 [MP4 preview](#mp4-preview) 的规则，只看头部，不读正文、不占视频资源；音频按 [Audio preview](#audio-preview) 的规则，同样只看头部；其余都是文件，`previewable` 表示同一文件的 `workspace` 预览能不能显示内容，超过派生上限的图片、动图和不合格的文本为 false。不是普通文件、路径或授权不符为 `restricted`。判断只看当前内容，不看扩展名；结果不携带正文、路径、摘要，也不携带能否在默认应用打开。描述不做正文凭据扫描，因为没有正文离开 Host；真正预览时的脱敏与拒绝不变。描述图片读取的源文件占用派生额度直到 worker 判完，不占原图名额；额度不够时为 `busy`，Renderer 退避重试。
 

@@ -10,7 +10,6 @@ const checkpoint_record = @import("product_task_checkpoint_record");
 pub const shared_session = @import("product_task_shared_session");
 pub const sharing = @import("product_task_sharing");
 pub const sharing_job = @import("product_task_sharing_job");
-const output_store = @import("product_task_output_store");
 const task_attachment = @import("product_task_attachment");
 const task_deletion = @import("product_task_deletion");
 const task_recovery = @import("product_task_recovery");
@@ -1488,7 +1487,7 @@ pub const OutputRecord = struct {
     digest: ?Digest,
     redacted: bool = false,
 
-    pub const Digest = output_store.Content;
+    pub const Digest = struct { size_bytes: u64, sha256: [32]u8 };
 };
 
 /// A file an earlier Run delivered, as this Run left it after changing it
@@ -1539,18 +1538,7 @@ pub const OwnedFileDelivery = struct {
     /// since the Run last read it. Null when the file cannot be located.
     stamp_fn: ?*const fn (*anyopaque, []const u8, *const std.atomic.Value(bool)) ?OutputStamp = null,
 
-    /// Writes the file into a new empty file, from one stable read, and says
-    /// what it wrote. Null when nothing keeps copies.
-    copy_fn: ?@FieldType(output_store.Source, "copy_fn") = null,
-
     pub const OutputStamp = struct { size_bytes: u64, modified_ns: i96 };
-
-    /// Keeps the file at `path` as one of the Task's versions, if it still
-    /// holds `content`. Worker threads only.
-    pub fn keepCopy(self: *const OwnedFileDelivery, store: *output_store.Store, task_id: u64, path: []const u8, content: OutputRecord.Digest) void {
-        const copy = self.copy_fn orelse return;
-        store.keep(task_id, content, .{ .context = self.input.context, .path = path, .copy_fn = copy });
-    }
 
     pub fn lastError(self: *const OwnedFileDelivery) ?anyerror {
         const read = self.last_error_fn orelse return null;
@@ -1605,8 +1593,6 @@ pub const RunExecution = struct {
     /// bounded trusted tail before finalization, without borrowing Agent state.
     terminal_receipts: agent.TerminalReceipts = .{},
     tracked_outputs: []TrackedOutput = &.{},
-    /// The worker's last word on the Task's copies: they hold too much.
-    copies_over_limit: bool = false,
 };
 
 pub const TrackedOutput = struct {

@@ -88,7 +88,6 @@ pub const snapshot_chunk = "metawork.app.snapshot.chunk";
 pub const file_action = "metawork.files.action";
 pub const cancel_file_action = "metawork.files.cancelAction";
 pub const register_output = "metawork.outputs.register";
-pub const output_versions = "metawork.outputs.versions";
 pub const read_run_process = "metawork.tasks.process";
 /// What others wrote into the conversation a Task shares, page by page.
 pub const read_shared_messages = "metawork.tasks.sharedMessages";
@@ -261,7 +260,6 @@ pub const product = [_][]const u8{
     file_action,
     cancel_file_action,
     register_output,
-    output_versions,
     read_run_process,
     read_shared_messages,
     preview_file,

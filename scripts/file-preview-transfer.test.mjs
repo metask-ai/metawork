@@ -849,7 +849,7 @@ test("file descriptions decode the Host fixture exactly and carry no content", a
   );
   for (const value of Object.values(fixture))
     assert.deepEqual(decodeFileDescription(value), value);
-  const { image, video, audio, text, missing, version, cleared } = fixture;
+  const { image, video, audio, text, missing } = fixture;
   for (const bad of [
     { ...missing, file: video.file },
     { ...video, file: null },
@@ -866,11 +866,6 @@ test("file descriptions decode the Host fixture exactly and carry no content", a
     { ...image, file: { ...image.file, height: 16385 } },
     { ...image, file: { ...image.file, sizeBytes: "01" } },
     { ...image, file: { ...image.file, kind: "audio" } },
-    { ...version, version: null },
-    { ...version, version: { number: 0, unavailable: null } },
-    { ...version, version: { number: 2 } },
-    { ...cleared, version: { number: 1, unavailable: "lost" } },
-    { ...cleared, version: { ...cleared.version, path: "C:/secret" } },
   ])
     assert.throws(() => decodeFileDescription(bad));
 });

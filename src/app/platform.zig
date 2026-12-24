@@ -193,7 +193,6 @@ pub const Adapter = struct {
                     completion.complete_fn(completion.context, operation, .{ .failed = err });
                     return;
                 } };
-                if (source.expected) |content| owned.value.expected_sha256 = content.sha256;
                 completion.complete_fn(completion.context, operation, .{ .selected = .{ .context = owned, .stage_fn = OwnedSave.stage, .publish_fn = OwnedSave.publish, .discard_fn = OwnedSave.discard, .release_fn = OwnedSave.release } });
             },
         }
@@ -1731,16 +1730,6 @@ test "SDK consumption Output Save picker freezes selected path for worker public
     const after = try tmp.dir.readFileAlloc(std.testing.io, "selected.txt", std.testing.allocator, .limited(32));
     defer std.testing.allocator.free(after);
     try std.testing.expectEqualStrings("abc", after);
-
-    // A source that must hold one content is held to it.
-    probe.source.expected = .{ .size_bytes = 3, .sha256 = @splat(7) };
-    const damaged = try port.begin_fn(port.context, 3, 1, "source-v1.txt", &completion);
-    try harness.null_platform.finishDialog(damaged, .selected, selected, .primary);
-    while (harness.null_platform.takeWake()) |event| try harness.runtime.dispatchPlatformEvent(app, event);
-    var refused = probe.effect.?;
-    defer refused.deinit();
-    worker = .{ .effect = &refused, .operation = .stage };
-    try std.testing.expectError(error.KeptCopyDamaged, worker.execute());
 }
 
 test "SDK consumption async dialogs check capability before request and deliver typed outcomes later" {

@@ -15,8 +15,6 @@ type Props = {
   onFailure?: () => void;
   children?: ReactNode;
   fileActions?: ReactNode;
-  /** What is to be known of the file beside its name, always in view. */
-  note?: ReactNode;
   navigation?: ReactNode;
   finalFocus?: React.RefObject<HTMLElement | null>;
   motion?: "open" | "close";
@@ -60,7 +58,6 @@ function MediaLightboxContent({
   onFailure,
   children,
   fileActions,
-  note,
   navigation,
   finalFocus,
   motion,
@@ -375,7 +372,6 @@ function MediaLightboxContent({
       >
         <Icon name="close" />
       </Dialog.Close>
-      {note && <div className="media-lightbox-note">{note}</div>}
       {navigation && (
         <div className="media-lightbox-navigation">{navigation}</div>
       )}

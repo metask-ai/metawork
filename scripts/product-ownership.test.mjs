@@ -158,8 +158,6 @@ const TASK_CAPABILITIES = [
   "task/state.zig:OwnedMediaJobExecution",
   "task/state.zig:OwnedFileDelivery",
   "task/state.zig:OwnedFileReaders",
-  // OwnedFileDelivery's copy of one file, as the copies store is handed it.
-  "task/output_store.zig:Source",
   "task/view.zig:TextProjection",
   "task/view.zig:CatalogProjection",
   "task/view.zig:PendingUiProjection",
@@ -331,7 +329,6 @@ const TASK_EXPORTS = [
   "SessionId",
   "parseSessionId",
   "file_change_store",
-  "output_store",
   "testing",
   "SendInputResult",
   "InputAcceptance",

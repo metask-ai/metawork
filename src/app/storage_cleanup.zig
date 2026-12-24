@@ -181,6 +181,18 @@ pub const Cleaner = struct {
         }
     }
 
+    /// Stops the cleaner once it has taken everything it was asked to delete.
+    pub fn finishForTest(self: *Cleaner) !void {
+        while (true) {
+            self.mutex.lockUncancelable(self.io);
+            const left = self.pending.items.len;
+            self.mutex.unlock(self.io);
+            if (left == 0) break;
+            try self.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        self.shutdown();
+    }
+
     fn failed(self: *Cleaner, leftover: Leftover, err: anyerror) void {
         if (self.log_sink) |sink| sink.record(.warn, .@"storage.cleanup_failed", .{
             .leftover = leftover,
@@ -246,17 +258,9 @@ const Site = struct {
         control.setCleanupPort(self.cleaner.port());
     }
 
-    /// Stops the cleaner once it has taken everything it was asked to delete.
     fn stopCleaner(self: *Site, control: *product_control.Runtime) !void {
         control.setCleanupPort(null);
-        while (true) {
-            self.cleaner.mutex.lockUncancelable(io);
-            const left = self.cleaner.pending.items.len;
-            self.cleaner.mutex.unlock(io);
-            if (left == 0) break;
-            try io.sleep(.fromMilliseconds(1), .awake);
-        }
-        self.cleaner.shutdown();
+        try self.cleaner.finishForTest();
     }
 
     /// One start that does nothing but clean up.
@@ -357,19 +361,19 @@ const Site = struct {
         };
         return true;
     }
-
-    /// A link to a directory. Windows needs no privilege for a junction.
-    fn link(target: []const u8, path: []const u8) !void {
-        if (builtin.os.tag != .windows) return std.Io.Dir.symLinkAbsolute(io, target, path, .{ .is_directory = true });
-        const result = try std.process.run(testing.allocator, io, .{
-            .argv = &.{ "cmd.exe", "/d", "/c", "mklink", "/J", path, target },
-            .create_no_window = true,
-        });
-        defer testing.allocator.free(result.stdout);
-        defer testing.allocator.free(result.stderr);
-        try testing.expect(result.term == .exited and result.term.exited == 0);
-    }
 };
+
+/// A link to a directory. Windows needs no privilege for a junction.
+pub fn linkForTest(target: []const u8, path: []const u8) !void {
+    if (builtin.os.tag != .windows) return std.Io.Dir.symLinkAbsolute(io, target, path, .{ .is_directory = true });
+    const result = try std.process.run(testing.allocator, io, .{
+        .argv = &.{ "cmd.exe", "/d", "/c", "mklink", "/J", path, target },
+        .create_no_window = true,
+    });
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+    try testing.expect(result.term == .exited and result.term.exited == 0);
+}
 
 test "storage cleanup deletes with a Task its long results and its empty Workspace, and nothing of another's" {
     var site: Site = undefined;
@@ -502,7 +506,7 @@ test "storage cleanup leaves the shared sessions alone, wherever sharing may put
     // never shared. The first of these would share the very directory that is
     // cleaned up.
     const linked = try std.fs.path.join(arena, &.{ root, "linked" });
-    try Site.link(core, linked);
+    try linkForTest(core, linked);
     var inside: std.ArrayList([]const u8) = .empty;
     try inside.appendSlice(arena, &.{ try std.fs.path.join(arena, &.{ core, sessions_directory[0] }), std.fs.path.dirname(core).?, linked, try std.fs.path.join(arena, &.{ linked, sessions_directory[0] }) });
     for (site.fixture.paths.directories.values) |path| try inside.append(arena, path);
@@ -519,6 +523,13 @@ test "storage cleanup leaves the shared sessions alone, wherever sharing may put
         const name = try std.mem.concat(arena, u8, &.{ place, id });
         for ([_][]const u8{ "transcript.jsonl", "tool-results/sha256/0011.blob" }) |file| try Site.makeFile(directory, name, file);
     };
+    // The copies 0.3.11 kept of delivered files go whole, and a link among
+    // them to the shared sessions leads the cleaner nowhere.
+    const copies = site.fixture.paths.directory(.outputs);
+    site.retired[0] = copies;
+    try Site.makeFile(copies, "1", "01" ** 32);
+    for (shared.items, 0..) |directory, index|
+        try linkForTest(directory, try std.fmt.allocPrint(arena, "{s}{c}1{c}linked-{d}", .{ copies, std.fs.path.sep, std.fs.path.sep, index }));
     // The long results of Sessions that are not shared go as before: one at
     // this start, one with its Task.
     for ([_][]const u8{ session_1, orphan_session }) |id| try site.makeSession(id);
@@ -529,6 +540,7 @@ test "storage cleanup leaves the shared sessions alone, wherever sharing may put
     try start.control.deleteTask(1);
     try site.stopCleaner(start.control);
     for ([_][]const u8{ session_1, orphan_session }) |id| try testing.expect(!try site.hasSession(id));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, copies, .{}));
     for (shared.items) |directory| for (ids) |id| for ([_][]const u8{ project, "" }) |place| {
         for ([_][]const u8{ "transcript.jsonl", "tool-results/sha256/0011.blob" }) |file| {
             const name = try std.fs.path.join(arena, &.{ place, id, file });
@@ -617,8 +629,8 @@ test "storage cleanup deletes what earlier releases left, and only the links in 
     try Site.makeFile(updates, "0.3.8", "MetaWork-setup.exe");
     const inner = try std.fs.path.join(testing.allocator, &.{ updates, "0.3.8", "linked" });
     defer testing.allocator.free(inner);
-    try Site.link(outside, inner);
-    try Site.link(outside, site.fixture.paths.directory(.@"builtin-office"));
+    try linkForTest(outside, inner);
+    try linkForTest(outside, site.fixture.paths.directory(.@"builtin-office"));
     // Twice: nothing left to delete is no failure.
     for (0..2) |_| {
         try site.cleanOnce();
