@@ -97,6 +97,7 @@ const merged_migrations = [_]struct { []const u8, []const u8 }{
     .{ "run_updated_output_contents", "41985c19cd61c97388d9de0cc7a3b18feba7ad8299eadf435e2a0a22a533efca" },
     .{ "audio_outputs", "c2e8c9c2867e1ad7ffbb20f526fb4a4939c61178ca46b5690deacf29541cded4" },
     .{ "message_quotes", "6aa31ee209495fa0847ddd5670b7c53b966786491f34fa735ba7144aeca107a1" },
+    .{ "run_context_compacted", "09b12307d5425eeaf5f97ae953f216f8c562d3fd6f6756dd03fa0e28aab08cf2" },
 };
 
 test "a merged history migration never changes" {
@@ -3270,7 +3271,7 @@ test "messages written at 0035, by 0.3.11, and at 0036 read without quotes, and 
         {
             const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
             defer db.destroy() catch unreachable;
-            try std.testing.expectEqual(@as(u32, 37), db.schemaVersion());
+            try std.testing.expectEqual(@as(u32, schema.migrations.len), db.schemaVersion());
             try expectSame(a, db.capability(), state);
 
             var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
@@ -3286,6 +3287,56 @@ test "messages written at 0035, by 0.3.11, and at 0036 read without quotes, and 
                 try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
             }
             try expectSame(a, db.capability(), state);
+        }
+        // The version before refuses the store and leaves it as it is.
+        try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]));
+    }
+}
+
+test "Runs written by 0.3.11, at 0035, and at 0037 never say they compacted, and new ones keep it" {
+    try std.testing.expectEqualStrings("run_context_compacted", schema.migrations[37].name);
+    for ([_]usize{ 35, 37 }) |version| {
+        var temporary = std.testing.tmpDir(.{});
+        defer temporary.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try temporaryPath(a, temporary.dir);
+        const state = try history.fixture(a);
+        {
+            const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]);
+            defer old.destroy() catch unreachable;
+            try insertAtVersion(a, old.capability(), state, version);
+        }
+        {
+            const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+            defer db.destroy() catch unreachable;
+            try std.testing.expectEqual(@as(u32, 38), db.schemaVersion());
+            try expectSame(a, db.capability(), state);
+            const upgraded = try history.load(a, db.capability());
+            for (upgraded.tasks) |task| for (task.runs) |run| try std.testing.expect(!run.context_compacted);
+            // The compactions the user asked for were kept all along.
+            try std.testing.expect(upgraded.tasks[0].compacts.len != 0);
+
+            var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+            defer repo.deinit();
+            try repo.seed(state, .{});
+            state.tasks[0].runs[0].context_compacted = true;
+            {
+                var tx = try repo.prepare(state, .{}, @splat(1));
+                defer tx.deinit();
+                try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+            }
+            try expectSame(a, db.capability(), state);
+            try std.testing.expect((try history.load(a, db.capability())).tasks[0].runs[0].context_compacted);
+            for ([_][]const u8{
+                "UPDATE runs SET context_compacted=2",
+                "UPDATE runs SET context_compacted='yes'",
+                "UPDATE runs SET context_compacted=NULL",
+            }) |text| {
+                const mutation: sql.Mutation = .{ .statement = .{ .sql = text } };
+                try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{mutation}));
+            }
         }
         // The version before refuses the store and leaves it as it is.
         try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]));

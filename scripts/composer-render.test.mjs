@@ -254,6 +254,7 @@ function renderCompletedSurface(
     uiHistory = [],
     conversationCoverage = "included",
     forgotten = false,
+    contextCompacted = false,
     outputs = [],
     outputsEnabled = false,
     loadAttachmentThumbnail,
@@ -270,6 +271,7 @@ function renderCompletedSurface(
         editAdmitted: false,
         recovery: null,
         forgotten,
+        contextCompacted,
         phase: pendingUi ? "waiting_ui" : "completed",
         execution: {
           generation: "1",
@@ -917,23 +919,52 @@ test("Task content marks redacted Text and Skill inputs consistently", () => {
   assert.match(skill, /Sensitive values were hidden/);
 });
 
-test("Task content does not project manual Compact history", () => {
-  const markup = renderCompletedSurface("Release is ready", undefined, [
-    {
-      operationId: "11",
-      afterRunId: "9",
-      conversationCoverage: "included",
-      phase: "compacted",
-      cause: null,
-      beforeContextTokens: "100",
-      afterContextTokens: "40",
-      usage: { input: "5", output: "2", cacheRead: "0", cacheCreation: "0" },
-    },
-  ]);
-  assert.doesNotMatch(
-    markup,
-    /conversation-compaction|Context compacted|100|40/,
+test("a compaction leaves one line that closes its turn, with no size and nothing to press", () => {
+  const manual = (phase, cause = null) => ({
+    operationId: "11",
+    afterRunId: "9",
+    conversationCoverage: "included",
+    phase,
+    cause,
+    beforeContextTokens: "10000",
+    afterContextTokens: "4000",
+    usage: { input: "5", output: "2", cacheRead: "0", cacheCreation: "0" },
+  });
+  const line =
+    /<p class="conversation-compaction" data-state="([a-z]+)" role="status">(.*?)<\/p>/g;
+  const lines = (compacts, options) => {
+    const markup = renderCompletedSurface(
+      "Release is ready",
+      undefined,
+      compacts,
+      options,
+    );
+    assert.doesNotMatch(markup, /10000|4000|10K|4K/);
+    const found = [...markup.matchAll(line)];
+    for (const match of found) {
+      assert.doesNotMatch(match[2], /<button|<a /);
+      assert.ok(match.index > markup.indexOf("Release is ready"));
+    }
+    return found.map((match) => [
+      match[1],
+      match[2].match(/<span>(.*?)<\/span>/)[1],
+    ]);
+  };
+  const done = [["compacted", "Context compacted"]];
+  assert.deepEqual(lines([]), []);
+  assert.deepEqual(lines([manual("compacted")]), done);
+  assert.deepEqual(lines([], { contextCompacted: true }), done);
+  assert.deepEqual(
+    lines([manual("compacted")], { contextCompacted: true }),
+    done,
   );
+  assert.deepEqual(lines([manual("compacting")]), [
+    ["compacting", "Compacting context…"],
+  ]);
+  assert.deepEqual(lines([manual("failed", "agent_failure")]), [
+    ["failed", "Context compaction failed"],
+  ]);
+  assert.deepEqual(lines([manual("no_change")]), []);
 });
 
 test("new Task places the Composer after the outcome prompt", () => {
