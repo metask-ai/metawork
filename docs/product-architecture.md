@@ -205,6 +205,8 @@ Workspace owner 以 `<MetaWork data dir>/settings/workspace-location.json` 作�
 
 启动时文件缺失则原子初始化 system default；文件坏了时按[数据存储规范](data-storage.md#5-读不了怎么办)另存后同样从 system default 开始，另存失败发布 `corrupt`；读失败保留 canonical、发布 `read_failed`，choose/reset 都不开放，下次启动再读。提交结果不确定时禁止新 Automatic admission。普通 choose/reset 交易按 `expectedGeneration`校验，由 Host 取得候选路径并 canonicalize/stat，Workspace 再校验路径长度和 registry 冲突、打开候选 Root、原子提交配置，最后以不失败的内存交换安装新 allocator 并推进 generation/Product revision。明确写失败保留旧设置与 allocator；outcome unknown 禁止后续 automatic allocation；picker cancel 无副作用。
 
+启动恢复不打开用户选的目录。手动目录和 custom root 都只确认还在、是目录、规范路径没变：这一步在主窗口出现之前的主线程上，而 macOS 打开受保护的文件夹时会停下来等用户授权。目录能不能读，用到时才知道；custom root 由第一次 allocation 打开，打不开时发布 `path_unavailable`。
+
 custom root 必须为随机 child 预留路径容量，且不得等于 Manual record、不得等于或位于已存在的 Automatic record 内；它可以是既有 Automatic record 的祖先。路径比较在 Windows 语义下大小写不敏感，其他平台按 byte-exact canonical path。任一历史 Automatic record 的精确 root 始终拒绝 Manual open，不得因当前 allocator 已切换而把该 record 重解释为 Manual。
 
 Task 创建在产生外部 effect 前必须证明：

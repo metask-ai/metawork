@@ -330,7 +330,7 @@ pub const Runtime = struct {
     /// asking, for Product Control to record once.
     root_failure: ?RootFailure = null,
 
-    /// Opening the root at start, or checking it against the restored
+    /// Finding or opening the root, or checking it against the restored
     /// Workspaces, and the error that stopped it.
     pub const RootFailure = struct { stage: enum { open, validate }, err: anyerror };
 
@@ -423,7 +423,14 @@ pub const Runtime = struct {
             return;
         };
         var cause: ?anyerror = null;
-        var root = self.openAutomaticRoot(path, settings.configuration.?.mode, &cause) catch |err| {
+        var root = switch (settings.configuration.?.mode) {
+            .system_default => self.openAutomaticRoot(path, .system_default, &cause),
+            // The first Task that needs a directory in it opens it.
+            .custom => if (self.findChosenDirectory(path)) |canonical|
+                AutomaticRoot.unopened(self.io, self.allocator, canonical)
+            else |err|
+                err,
+        } catch |err| {
             settings.health = .path_unavailable;
             self.root_failure = .{ .stage = .open, .err = cause orelse err };
             return;
@@ -1195,6 +1202,15 @@ pub const Runtime = struct {
     ) Error!PreparedAutomaticWorkspace {
         if (!allocation_allowed) return error.WorkspaceIdentityUntrusted;
         const allocator = if (self.automatic_allocator) |*value| value else return error.WorkspaceUnavailable;
+        var cause: ?anyerror = null;
+        allocator.open(&cause) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                self.root_failure = .{ .stage = .open, .err = cause orelse err };
+                self.markAutomaticRootUnavailable();
+                return error.WorkspaceUnavailable;
+            },
+        };
         const target = try self.reserveSlot();
         std.debug.assert(self.pending_automatic[target] == null);
         var allocation = allocator.allocate() catch |err| switch (err) {
@@ -1861,7 +1877,7 @@ test "automatic Workspace preparation owns capacity and settles its private allo
     try std.testing.expect(runtime.automaticCapacityAvailable());
     try std.testing.expectError(
         error.FileNotFound,
-        runtime.automatic_allocator.?.root.dir.openDir(
+        runtime.automatic_allocator.?.root.dir.?.openDir(
             std.testing.io,
             rolled_back_key,
             .{},
@@ -1876,7 +1892,7 @@ test "automatic Workspace preparation owns capacity and settles its private allo
     );
     defer std.testing.allocator.free(abandoned_key);
     runtime.abandonPreparedAutomatic(&abandoned, storage);
-    const abandoned_dir = try runtime.automatic_allocator.?.root.dir.openDir(
+    const abandoned_dir = try runtime.automatic_allocator.?.root.dir.?.openDir(
         std.testing.io,
         abandoned_key,
         .{},
