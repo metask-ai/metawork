@@ -1399,7 +1399,7 @@ export const enUS = {
   "compact.stop": "Stop compacting",
   "compact.started": "Context compaction started.",
   "compact.start_failed": "Context compaction could not be started.",
-  "compact.no_change": "No need to compact yet.",
+  "compact.no_change": "Nothing to compact right now.",
   "compact.line.compacting": "Compacting context…",
   "compact.line.compacted": "Context compacted",
   "compact.line.failed": "Context compaction failed",

@@ -1248,7 +1248,7 @@ export const zhCN: Record<MessageId, string> = {
   "compact.stop": "停止压缩",
   "compact.started": "已开始压缩上下文。",
   "compact.start_failed": "未能开始压缩上下文。",
-  "compact.no_change": "暂时不用压缩。",
+  "compact.no_change": "暂时没有可压缩的内容。",
   "compact.line.compacting": "正在压缩上下文…",
   "compact.line.compacted": "上下文已压缩",
   "compact.line.failed": "上下文压缩失败",

@@ -221,7 +221,7 @@ Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两
 - Run 有可审查记录时显示唯一文件数量和“审查更改”入口，零条记录时隐藏整个文件更改区块。入口和审查均不展示整轮观测完整性提示。“审查更改”在右侧 Task Panel 打开绑定明确 Task + Run 的连续差异文档：首个文件的首条记录立即读取并展示，后续文件及同文件记录在对应区块接近可见区域时按稳定 `order` 逐条读取；同一 `displayPath` 的多条记录汇入单一文件区块，不显示记录序号，底层记录身份、顺序和失败仍保持独立。这是 recorded diff 的呈现聚合，不从 Workspace 或 Git 伪造当前净差异。文件区块完整区分 create/modify/delete/move/partial、脱敏与缺失/损坏状态。第一版不提供跨次打开的 diff cache、Accept/Reject、Git 净 diff、Run 级增删行汇总、当前文件重读或 Output 推断；
 - 用户可以在已有 finalized Run 且 Task 可继续时显式压缩当前 Conversation；manual compact 是 Task maintenance operation，不创建 Turn/Run，不产生用户消息，也不把 `/compact` 原文送入 Bridge 或模型；它调用模型，因此开始前必须确认 Task 持有当前登录的凭证，与 Run 和 Conversation 恢复适用同一条准入；
 - manual compact 必须发布真实的 queued/compacting/stopping 与 terminal outcome；`compacted / no_change / degraded / aborted` 保持各自语义，before/after context token 只是估算，不在界面显示，compact provider usage 与 Run usage 分开记录；
-- 手动压缩和 AgentCore 在一轮里自己做的压缩，都在对话里所属那一轮的末尾说明已压缩；手动压缩失败或中断也在那里说明，没有需要压缩的内容时在输入框旁提示。这些说明在重启后仍在，旧历史没有记录的自动压缩不补；
+- 手动压缩和 AgentCore 在一轮里自己做的压缩，都在对话里所属那一轮的末尾说明已压缩；手动压缩失败或中断也在那里说明，没有可压缩的内容时在输入框旁提示。这些说明在重启后仍在，旧历史没有记录的自动压缩不补；
 - 用户可以取消当前 Run；
 - 用户可以取消 active compact；Run 或 compact 的取消都必须等待 AgentCore 给出真实终止结果，不能只在 UI 中停止渲染。
 - Application 重启后，点击左栏 Task 只负责导航和阅读历史，不得隐式恢复 Session、启动 Run 或重放任何输入；当用户发送下一条消息时，Renderer 可以先请求 Host 重建 attachment，必须等 canonical Snapshot 确认可继续后才能提交新 Run；
