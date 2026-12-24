@@ -635,4 +635,11 @@ test("the panel's button opens an empty page tab in its address field", async (c
   await act(async () => fireEvent.submit(addressField().form));
   assert.ok(document.querySelector(".web-page-notice") === null);
   assert.equal(addressField().value, "http://localhost:3000/");
+  // All the interface sees of a press on the page is the keyboard leaving.
+  const menu = () =>
+    document.querySelector('[role="menu"][data-open]') !== null;
+  await press(t("composer.add"));
+  await waitFor(() => assert.ok(menu()));
+  await act(async () => window.dispatchEvent(new dom.window.Event("blur")));
+  await waitFor(() => assert.ok(!menu()));
 });

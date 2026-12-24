@@ -1,10 +1,17 @@
 import { Combobox as BaseCombobox } from "@base-ui/react/combobox";
 import type { ComponentProps } from "react";
 
+import { useSelectOpen } from "./open-menus.ts";
 import { cn, controlBase, controlFocus, focusRing } from "./utils.ts";
 
+function ComboboxRoot<Value, Multiple extends boolean | undefined = false>(
+  props: BaseCombobox.Root.Props<Value, Multiple>,
+) {
+  return <BaseCombobox.Root {...props} {...useSelectOpen(props)} />;
+}
+
 export const Combobox = {
-  Root: BaseCombobox.Root,
+  Root: ComboboxRoot,
   Label: ({
     className,
     ...props

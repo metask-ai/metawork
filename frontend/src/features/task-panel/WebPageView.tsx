@@ -8,6 +8,7 @@ import {
 import { Button } from "../../components/ui/button.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Input } from "../../components/ui/input.tsx";
+import { closeOpenMenus } from "../../components/ui/open-menus.ts";
 import { Tooltip } from "../../components/ui/tooltip.tsx";
 import type { MessageId } from "../../i18n/context.ts";
 import { useI18n } from "../../i18n/context.ts";
@@ -97,6 +98,14 @@ export function WebPageView({
       pages.hide(pageId);
     };
   }, [pages, pageId]);
+
+  // A press on the page never reaches the interface: all it notices is that
+  // the keyboard has left. A menu beside the page closes then, as on any
+  // other press outside it.
+  useEffect(() => {
+    window.addEventListener("blur", closeOpenMenus);
+    return () => window.removeEventListener("blur", closeOpenMenus);
+  }, []);
 
   // A new tab starts in its address field.
   const startsEmpty = useRef(page?.address === null && !page.loading);
