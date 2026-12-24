@@ -256,3 +256,23 @@ test("a reply is parsed for file mentions again only when its text or names chan
   assert.deepEqual(other, first);
   assert.notEqual(other, first);
 });
+
+test("a file named after a bare URL in a Chinese sentence is a mention of it", () => {
+  const reply = {
+    id: "8",
+    output: {
+      commentary: [],
+      response:
+        "说明见https://example.com/a，reports/q.xlsx。[https://example.com/b，“（终稿，已审）.docx”",
+      responseKind: "final",
+    },
+  };
+  const aliases = new Map([
+    ["reports/q.xlsx", { id: "r" }],
+    ["（终稿，已审）.docx", { id: "s" }],
+  ]);
+  assert.deepEqual(replyMentions("5", reply, aliases, true), [
+    ["reference", "reports/q.xlsx"],
+    ["reference", "（终稿，已审）.docx"],
+  ]);
+});
