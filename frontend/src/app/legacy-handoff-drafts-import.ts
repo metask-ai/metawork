@@ -80,6 +80,7 @@ function legacyDraft(value: unknown): WireDraft | null {
     return {
       kind: "text",
       text: draft.text,
+      quotes: [],
       attachmentsReloadRequired: reload,
     };
   }
@@ -124,6 +125,7 @@ function legacyDraft(value: unknown): WireDraft | null {
     argumentNames: draft.argumentNames as string[],
     argumentValues: draft.argumentValues as string[],
     maxValues: draft.maxValues as number,
+    quotes: [],
     attachmentsReloadRequired: reload,
   };
 }
@@ -220,6 +222,7 @@ function readLegacy(target: Storage, operationId: string): Legacy {
       draft: content?.draft ?? {
         kind: "text",
         text: "",
+        quotes: [],
         attachmentsReloadRequired: false,
       },
       originalMessage: {

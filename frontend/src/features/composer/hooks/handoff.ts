@@ -253,6 +253,7 @@ export function useComposerHandoff(input: ComposerHandoffInput) {
       const initial = {
         kind: "text" as const,
         text: t("handoff.task_prompt", { id: source.canonical }),
+        quotes: [],
       };
       if (!composerDraftWithinLimits(initial)) {
         setHandoffNotice("handoff.prompt_too_long");

@@ -9,7 +9,7 @@ import {
   sendingSummary,
   type QueuedMessage,
 } from "./message-queue.ts";
-import { composerDraftHasContent, type ComposerDraft } from "./slash.ts";
+import { composerInsertsQueued, type ComposerDraft } from "./slash.ts";
 
 export type QueueAction = "insert" | "edit" | "remove";
 
@@ -40,7 +40,7 @@ export function MessageQueue({
   const { t } = useI18n();
   if (messages.length === 0 && sending.length === 0) return null;
   const firstInsertableId =
-    shortcutEnabled && !composerDraftHasContent(draft)
+    shortcutEnabled && composerInsertsQueued(draft)
       ? (firstInsertableQueuedMessage(messages)?.submission.operationId ?? null)
       : null;
   return (

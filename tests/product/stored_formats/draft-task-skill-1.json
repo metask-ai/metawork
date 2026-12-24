@@ -1,0 +1,1 @@
+{"schema":1,"draft":{"kind":"skill","skill_policy_key":"user:pdf","skill_id":"pdf@1","invocation_name":"pdf","display_name":"PDF","catalog_revision":"7","selection_revision":"3","argument_names":["file"],"argument_values":["report.pdf"],"max_values":1,"attachments_reload_required":true}}

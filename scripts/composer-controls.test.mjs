@@ -2467,6 +2467,7 @@ function renderComposer(overrides = {}, afterDraftCommit) {
   let setDraftFromTest = null;
   const initialDraft = overrides.draft ?? {
     kind: "text",
+    quotes: [],
     text: "请检查当前实现",
   };
   const externalOnDraftChange = overrides.onDraftChange;
@@ -2653,6 +2654,7 @@ test("a staged image asks for its thumbnail again in place under a newer securit
   const composer = renderComposer({
     draft: {
       kind: "multimodal",
+      quotes: [],
       text: "",
       attachments: [
         {
@@ -2682,6 +2684,7 @@ test("a staged image whose thumbnail failed still opens the viewer", async () =>
   renderComposer({
     draft: {
       kind: "multimodal",
+      quotes: [],
       text: "",
       attachments: [
         {
@@ -2928,7 +2931,7 @@ test("the viewer shows no loading text while it reads and decodes the original, 
 
 test("Composer browses a frozen multiline input history and restores the empty draft", async () => {
   const entries = ["A", "B\nsecond line", "C"];
-  const empty = { kind: "text", text: "" };
+  const empty = { kind: "text", quotes: [], text: "" };
   const composer = renderComposer({
     draft: empty,
     inputHistory: { load: async () => entries },
@@ -2955,7 +2958,7 @@ test("Composer browses a frozen multiline input history and restores the empty d
 test("Composer keeps browsing when another arrow arrives before draft effects run", async () => {
   const composer = renderComposer(
     {
-      draft: { kind: "text", text: "" },
+      draft: { kind: "text", quotes: [], text: "" },
       inputHistory: { load: async () => ["first", "second", "third"] },
     },
     (draft, editor) => {
@@ -2976,13 +2979,15 @@ test("Composer keeps browsing when another arrow arrives before draft effects ru
 
 test("Composer history requires a completely empty text draft", async () => {
   for (const draft of [
-    { kind: "text", text: "edited" },
-    { kind: "text", text: " " },
-    { kind: "text", text: "\n" },
-    { kind: "text", text: "", attachmentsReloadRequired: true },
-    { kind: "multimodal", text: "", attachments: [] },
+    { kind: "text", quotes: [], text: "edited" },
+    { kind: "text", quotes: [], text: " " },
+    { kind: "text", quotes: [], text: "\n" },
+    { kind: "text", quotes: [], text: "", attachmentsReloadRequired: true },
+    { kind: "text", quotes: [{ source: "user", text: "a" }], text: "" },
+    { kind: "multimodal", quotes: [], text: "", attachments: [] },
     {
       kind: "multimodal",
+      quotes: [],
       text: "",
       attachments: [
         {
@@ -3015,10 +3020,11 @@ test("Composer history requires a completely empty text draft", async () => {
 
 test("Composer history exits on editing and external draft commits before React renders", async () => {
   for (const external of [
-    { kind: "text", text: "Reference\nB" },
-    { kind: "multimodal", text: "B", attachments: [] },
+    { kind: "text", quotes: [], text: "Reference\nB" },
+    { kind: "multimodal", quotes: [], text: "B", attachments: [] },
     {
       kind: "multimodal",
+      quotes: [],
       text: "B",
       attachments: [
         {
@@ -3030,11 +3036,11 @@ test("Composer history exits on editing and external draft commits before React 
         },
       ],
     },
-    { kind: "text", text: "B", attachmentsReloadRequired: true },
-    { kind: "text", text: "B" },
+    { kind: "text", quotes: [], text: "B", attachmentsReloadRequired: true },
+    { kind: "text", quotes: [], text: "B" },
   ]) {
     const composer = renderComposer({
-      draft: { kind: "text", text: "" },
+      draft: { kind: "text", quotes: [], text: "" },
       inputHistory: { load: async () => ["A", "B"] },
     });
     fireEvent.keyDown(composer.textarea, { key: "ArrowUp" });
@@ -3049,7 +3055,7 @@ test("Composer history exits on editing and external draft commits before React 
     cleanup();
   }
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     inputHistory: { load: async () => ["A", "B"] },
   });
   fireEvent.keyDown(composer.textarea, { key: "ArrowUp" });
@@ -3061,7 +3067,7 @@ test("Composer history exits on editing and external draft commits before React 
 
 test("Composer keeps Slash navigation ahead of history and resumes after dismissing its menu", async () => {
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     slashCommands: [{ name: "new", enabled: true, disabledReason: null }],
     inputHistory: { load: async () => ["A", "/new"] },
   });
@@ -3079,7 +3085,7 @@ test("Composer keeps Slash navigation ahead of history and resumes after dismiss
 
 test("Composer retains history while moving the caret, selecting or copying text", async () => {
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     inputHistory: { load: async () => ["A", "B"] },
   });
   fireEvent.keyDown(composer.textarea, { key: "ArrowUp" });
@@ -3096,7 +3102,7 @@ test("Composer ignores a history response after unmount", async () => {
   let resolve;
   let writes = 0;
   renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     inputHistory: {
       load: () =>
         new Promise((done) => {
@@ -3136,7 +3142,7 @@ test("Composer can start history from an uncached empty Task draft", async () =>
 
 test("Composer leaves history when its source becomes unavailable", async () => {
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     inputHistory: { load: async () => ["A", "B"] },
   });
   fireEvent.keyDown(composer.textarea, { key: "ArrowUp" });
@@ -3149,7 +3155,7 @@ test("Composer leaves history when its source becomes unavailable", async () => 
 
 test("Composer recall and clearing preserve the ordinary Send and Stop rules", async () => {
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     stopAction: "run",
     inputHistory: { load: async () => ["previous"] },
   });
@@ -3167,7 +3173,7 @@ test("Composer protects modified arrows, IME, scope changes and pending history 
   let resolve;
   let reads = 0;
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     inputHistory: {
       load: () => {
         reads++;
@@ -3208,7 +3214,7 @@ test("Composer protects modified arrows, IME, scope changes and pending history 
 test("Composer reports failed history reads and permits an explicit retry", async () => {
   let reads = 0;
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     inputHistory: {
       load: async () => {
         if (++reads === 1) throw new Error("read failed");
@@ -3657,7 +3663,7 @@ test("Composer Enter handling does not submit an active IME composition", () => 
 
 test("Enter keeps the running task's empty draft and Shift+Enter inserts a newline", async () => {
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     stopAction: "run",
     canSubmit: false,
   });
@@ -3691,6 +3697,7 @@ function renderSkillComposer(overrides = {}) {
       catalogRevision: "4",
       selectionRevision: "1",
       argumentValues: ["就是这个情况"],
+      quotes: [],
     },
     skillCatalog: {
       availability: "ready",
@@ -3808,6 +3815,28 @@ for (const kind of ["text", "skill"]) {
   });
 }
 
+test("a draft that only quotes is unsent content: it cannot be sent, inserts nothing from the queue and offers no command", () => {
+  let inserts = 0;
+  const composer = renderComposer({
+    draft: {
+      kind: "text",
+      quotes: [{ source: "assistant", text: "a" }],
+      text: "",
+    },
+    canSubmit: false,
+    onInsertQueued: () => inserts++,
+    slashCommands: [{ name: "new", enabled: true, disabledReason: null }],
+  });
+  fireEvent.keyDown(composer.textarea, { key: "Enter", ctrlKey: true });
+  assert.equal(inserts, 0);
+  assert.equal(composer.submissions(), 0);
+  // A command would act on the Task and leave the quote behind.
+  fireEvent.change(composer.textarea, { target: { value: "/new" } });
+  assert.equal(composer.currentDraft().text, "/new");
+  assert.equal(composer.currentDraft().quotes.length, 1);
+  assert.equal(screen.queryAllByRole("option").length, 0);
+});
+
 test("Empty-draft Ctrl+Enter / macOS Cmd+Enter invokes onInsertQueued exactly once and honors IME, repeat, popup, queue-action, draft, and disabled gates", () => {
   const saved = Object.getOwnPropertyDescriptor(navigator, "platform");
   try {
@@ -3822,7 +3851,7 @@ test("Empty-draft Ctrl+Enter / macOS Cmd+Enter invokes onInsertQueued exactly on
       });
       let insertCount = 0;
       const composer = renderComposer({
-        draft: { kind: "text", text: "" },
+        draft: { kind: "text", quotes: [], text: "" },
         stopAction: "run",
         stopDisabled: false,
         queue: createElement(
@@ -3952,7 +3981,7 @@ test("Empty-draft Ctrl+Enter / macOS Cmd+Enter invokes onInsertQueued exactly on
       ]) {
         let disabledInserts = 0;
         const gated = renderComposer({
-          draft: { kind: "text", text: "" },
+          draft: { kind: "text", quotes: [], text: "" },
           stopAction: "run",
           stopDisabled: false,
           ...disabledProps,
@@ -3977,7 +4006,7 @@ test("Empty-draft Ctrl+Enter / macOS Cmd+Enter invokes onInsertQueued exactly on
 
 test("Slash preserves multiline editing, modified arrows and reverse focus navigation", async () => {
   const composer = renderComposer({
-    draft: { kind: "text", text: "/" },
+    draft: { kind: "text", quotes: [], text: "/" },
     slashCommands: [{ name: "new", enabled: true, disabledReason: null }],
     onSlashCommand: () => assert.fail("editing must not select a command"),
   });
@@ -4012,7 +4041,7 @@ test("Slash Tab leaves an unknown or disabled candidate instead of trapping focu
     [{ name: "new", enabled: false, disabledReason: "already_new_task" }],
   ]) {
     const composer = renderComposer({
-      draft: { kind: "text", text: "/" },
+      draft: { kind: "text", quotes: [], text: "/" },
       slashCommands,
     });
     const after = document.createElement("button");
@@ -4038,7 +4067,7 @@ test("Slash Tab leaves an unknown or disabled candidate instead of trapping focu
 
 test("Slash Tab releases focus when its highlighted command becomes disabled", async () => {
   const composer = renderComposer({
-    draft: { kind: "text", text: "/" },
+    draft: { kind: "text", quotes: [], text: "/" },
     slashCommands: [{ name: "new", enabled: true, disabledReason: null }],
     onSlashCommand: () => assert.fail("disabled command must not run"),
   });
@@ -4070,7 +4099,7 @@ test("Slash Tab releases focus when its highlighted command becomes disabled", a
 test("Slash ignores the confirming IME key after compositionend", () => {
   const chosen = [];
   const composer = renderComposer({
-    draft: { kind: "text", text: "/" },
+    draft: { kind: "text", quotes: [], text: "/" },
     slashCommands: [{ name: "new", enabled: true, disabledReason: null }],
     onSlashCommand: (name) => chosen.push(name),
   });
@@ -4096,7 +4125,11 @@ for (const kind of ["empty", "text", "skill"]) {
         ? renderSkillComposer(overrides)
         : renderComposer({
             ...overrides,
-            draft: { kind: "text", text: kind === "empty" ? "" : "keep draft" },
+            draft: {
+              kind: "text",
+              quotes: [],
+              text: kind === "empty" ? "" : "keep draft",
+            },
           });
     const input = composer.input ?? composer.textarea;
     const original = input.value;
@@ -4133,7 +4166,7 @@ test("Composer Escape cannot arm without stop eligibility or from an auto-repeat
     ["run", true],
   ]) {
     const composer = renderComposer({
-      draft: { kind: "text", text: "" },
+      draft: { kind: "text", quotes: [], text: "" },
       stopAction: action,
       stopDisabled: disabled,
       onStop: () => assert.fail("unavailable stop must not run"),
@@ -4148,7 +4181,7 @@ test("Composer Escape cannot arm without stop eligibility or from an auto-repeat
   }
   let stops = 0;
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     stopAction: "run",
     onStop: () => stops++,
   });
@@ -4164,7 +4197,7 @@ test("Composer Escape uses its deadline even before the timeout callback can run
   ctx.mock.method(performance, "now", () => now);
   let stops = 0;
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     stopAction: "run",
     onStop: () => stops++,
   });
@@ -4181,7 +4214,7 @@ test("Composer Escape uses its deadline even before the timeout callback can run
 test("Composer restores the Stop icon when confirmation times out", (ctx) => {
   ctx.mock.timers.enable({ apis: ["setTimeout"] });
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     stopAction: "run",
   });
   composer.textarea.focus();
@@ -4235,7 +4268,7 @@ test("Composer Escape confirmation resets on edits, other actions, scope and sto
 test("Composer Escape retains confirmation across internal focus and clears it on leaving", () => {
   let stops = 0;
   const composer = renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     stopAction: "run",
     onStop: () => stops++,
   });
@@ -4264,7 +4297,7 @@ test("Composer leaves IME Escape and modified Escape alone and gives Slash first
   const composer = renderComposer({
     stopAction: "run",
     onStop: () => stops++,
-    draft: { kind: "text", text: "/" },
+    draft: { kind: "text", quotes: [], text: "/" },
     slashCommands: [{ name: "new", enabled: true, disabledReason: null }],
   });
   for (const props of [
@@ -4290,7 +4323,7 @@ test("Composer leaves IME Escape and modified Escape alone and gives Slash first
 test("Composer menu Escape closes only the menu before stopping can be armed", async () => {
   let stops = 0;
   renderComposer({
-    draft: { kind: "text", text: "" },
+    draft: { kind: "text", quotes: [], text: "" },
     stopAction: "run",
     onStop: () => stops++,
     modelEditable: true,
@@ -4321,7 +4354,9 @@ test("changing draft kind in the same editor keeps IME protected before submit",
   const composer = renderSkillComposer({ shell: composerShell() });
   composer.input.focus();
   fireEvent.compositionStart(composer.input);
-  act(() => composer.setDraft({ kind: "text", text: "next draft" }));
+  act(() =>
+    composer.setDraft({ kind: "text", quotes: [], text: "next draft" }),
+  );
   const input = screen.getByRole("combobox", { name: "" });
   assert.equal(composer.input, input);
   assert.equal(document.activeElement, input);
@@ -4431,7 +4466,7 @@ test("Slash menu is an IME-safe combobox and consumes Command Enter locally", ()
   const commands = [{ name: "new", enabled: true, disabledReason: null }];
   const chosen = [];
   const composer = renderComposer({
-    draft: { kind: "text", text: "/" },
+    draft: { kind: "text", quotes: [], text: "/" },
     slashCommands: commands,
     canSubmit: true,
     onSlashCommand: (command) => chosen.push(command),
@@ -4464,7 +4499,7 @@ for (const [scenario, from, action, to, before, after] of [
 ]) {
   test(`Slash menu ${scenario}`, (t) => {
     const { textarea } = renderSkillComposer({
-      draft: { kind: "text", text: "/" },
+      draft: { kind: "text", quotes: [], text: "/" },
       slashCommands: [
         { name: "new", enabled: true, disabledReason: null },
         { name: "compact", enabled: true, disabledReason: null },
@@ -4525,7 +4560,7 @@ for (const [scenario, from, action, to, before, after] of [
 
 test("Slash menu keeps keyboard selection under a stationary pointer until it moves", (t) => {
   const { textarea } = renderSkillComposer({
-    draft: { kind: "text", text: "/" },
+    draft: { kind: "text", quotes: [], text: "/" },
     slashCommands: [
       { name: "new", enabled: true, disabledReason: null },
       { name: "compact", enabled: true, disabledReason: null },
@@ -4570,7 +4605,7 @@ test("Slash menu keeps keyboard selection under a stationary pointer until it mo
 
 test("Slash dismisses on pointer down in the Composer gutter and preserves the draft", () => {
   const { textarea, submissions } = renderComposer({
-    draft: { kind: "text", text: "/" },
+    draft: { kind: "text", quotes: [], text: "/" },
     slashCommands: [{ name: "new", enabled: true, disabledReason: null }],
   });
   const menu = screen.getByRole("listbox");
@@ -4591,7 +4626,7 @@ test("Slash dismisses on pointer down in the Composer gutter and preserves the d
 
 test("Slash menu translates command-specific disabled reasons without repeating its group label", () => {
   renderComposer({
-    draft: { kind: "text", text: "/" },
+    draft: { kind: "text", quotes: [], text: "/" },
     slashCommands: [
       {
         name: "new",
@@ -4615,16 +4650,16 @@ test("Slash menu translates command-specific disabled reasons without repeating 
 test("opening the chooser queries once per opening rather than per edit or render", () => {
   let refreshes = 0;
   const composer = renderComposer({
-    draft: { kind: "text", text: "/" },
+    draft: { kind: "text", quotes: [], text: "/" },
     onRefreshSkillCatalog() {
       refreshes += 1;
     },
   });
   assert.equal(refreshes, 1);
-  act(() => composer.setDraft({ kind: "text", text: "/review" }));
+  act(() => composer.setDraft({ kind: "text", quotes: [], text: "/review" }));
   assert.equal(refreshes, 1);
-  act(() => composer.setDraft({ kind: "text", text: "ordinary" }));
-  act(() => composer.setDraft({ kind: "text", text: "/" }));
+  act(() => composer.setDraft({ kind: "text", quotes: [], text: "ordinary" }));
+  act(() => composer.setDraft({ kind: "text", quotes: [], text: "/" }));
   assert.equal(refreshes, 2);
 });
 
@@ -4633,6 +4668,7 @@ test("a changed Skill requires review and keeps the message editable", async () 
   const { textarea } = renderComposer({
     draft: {
       kind: "skill",
+      quotes: [],
       skillId: "old",
       skillPolicyKey: "review",
       invocationName: "review",
@@ -4676,12 +4712,12 @@ test("a changed Skill requires review and keeps the message editable", async () 
   await user.click(
     screen.getByRole("button", { name: "Remove selected Skill" }),
   );
-  assert.deepEqual(latest, { kind: "text", text: "keep this" });
+  assert.deepEqual(latest, { kind: "text", quotes: [], text: "keep this" });
 });
 
 test("Slash selection and Backspace use the same editor and preserve the message", () => {
   const composer = renderComposer({
-    draft: { kind: "text", text: "/review keep this" },
+    draft: { kind: "text", quotes: [], text: "/review keep this" },
     skillCatalog: {
       availability: "ready",
       redacted: false,
@@ -4731,13 +4767,14 @@ test("Slash selection and Backspace use the same editor and preserve the message
   assert.equal(textarea.value, "keep this");
   assert.deepEqual(composer.currentDraft(), {
     kind: "text",
+    quotes: [],
     text: "keep this",
   });
 });
 
 test("a Skill that cannot accept a message keeps the same editor and explains the conflict", () => {
   const composer = renderComposer({
-    draft: { kind: "text", text: "/review" },
+    draft: { kind: "text", quotes: [], text: "/review" },
     skillCatalog: {
       availability: "ready",
       redacted: false,
@@ -4775,7 +4812,7 @@ test("a Skill that cannot accept a message keeps the same editor and explains th
 
 test("unknown leading Slash text cannot leak through ordinary submit", () => {
   const composer = renderComposer({
-    draft: { kind: "text", text: "/not-a-command" },
+    draft: { kind: "text", quotes: [], text: "/not-a-command" },
     slashCommands: [],
     canSubmit: true,
   });
@@ -4797,6 +4834,7 @@ test("a restored Skill message remains visible as ordinary text", () => {
   const { textarea } = renderComposer({
     draft: {
       kind: "skill",
+      quotes: [],
       skillId: "builtin.review",
       invocationName: "review",
       displayName: "Review",
@@ -4834,6 +4872,7 @@ test("editing a legacy Skill draft combines its contents into the message", () =
   const { textarea } = renderComposer({
     draft: {
       kind: "skill",
+      quotes: [],
       skillId: "builtin.review",
       invocationName: "review",
       displayName: "Review",
@@ -4870,6 +4909,7 @@ test("editing a legacy Skill draft combines its contents into the message", () =
   assert.deepEqual(changes, [
     {
       kind: "skill",
+      quotes: [],
       skillId: "builtin.review",
       invocationName: "review",
       displayName: "Review",
@@ -4890,6 +4930,7 @@ test("multimodal drafts expose ordered removable chips and preserve keyboard foc
     attachmentModelWarning: "image",
     draft: {
       kind: "multimodal",
+      quotes: [],
       text: "Compare these files",
       attachments: [
         {
@@ -4929,6 +4970,7 @@ test("multimodal drafts expose ordered removable chips and preserve keyboard foc
   act(() =>
     composer.setDraft({
       kind: "multimodal",
+      quotes: [],
       text: "Compare these files",
       attachments: [
         {
@@ -5097,6 +5139,7 @@ test("removing the last attachment returns keyboard focus to the Add menu", asyn
     attachmentsEnabled: true,
     draft: {
       kind: "multimodal",
+      quotes: [],
       text: "",
       attachments: [
         {
@@ -5115,7 +5158,7 @@ test("removing the last attachment returns keyboard focus to the Add menu", asyn
 
   fireEvent.click(screen.getByRole("button", { name: "Remove diagram.png" }));
   assert.deepEqual(removed, ["a".repeat(48)]);
-  act(() => composer.setDraft({ kind: "text", text: "" }));
+  act(() => composer.setDraft({ kind: "text", quotes: [], text: "" }));
   await new Promise((resolve) => window.requestAnimationFrame(resolve));
   assert.equal(
     document.activeElement,
@@ -5129,6 +5172,7 @@ test("Office file drafts are sendable with an explicit instruction", () => {
     canSubmit: true,
     draft: {
       kind: "multimodal",
+      quotes: [],
       text: "Use this file",
       attachments: [
         {
@@ -5151,6 +5195,7 @@ test("file size rejection displays the Host limit and preserves ready chips", ()
     attachmentError: "file_too_large",
     draft: {
       kind: "multimodal",
+      quotes: [],
       text: "keep draft",
       attachments: [
         {
@@ -5368,6 +5413,7 @@ test("attachment draft handoff is synchronous and rejects changed or missing tar
   const oldCommit = drafts.commitDraft;
   const first = {
     kind: "multimodal",
+    quotes: [],
     text: "instruction",
     attachments: [
       {
@@ -5411,6 +5457,7 @@ test("attachment draft handoff is synchronous and rejects changed or missing tar
     drafts.invalidateAttachments();
     assert.deepEqual(drafts.currentDraft("attachment-handoff-one"), {
       kind: "text",
+      quotes: [],
       text: "instruction",
       attachmentsReloadRequired: true,
     });
@@ -5927,6 +5974,7 @@ test("Composer draft kind changes do not reclaim focus from another control", as
     act(() =>
       composer.setDraft({
         kind: "skill",
+        quotes: [],
         skillId: "review",
         invocationName: "review",
         displayName: "Review",
@@ -5961,6 +6009,7 @@ test("send acknowledgement preserves newer text and unsubmitted attachments", ()
   const unsent = { ...sent, token: "b".repeat(48), displayName: "unsent.txt" };
   const submitted = {
     kind: "multimodal",
+    quotes: [],
     text: "read notes",
     attachments: [sent],
   };
@@ -5975,6 +6024,7 @@ test("send acknowledgement preserves newer text and unsubmitted attachments", ()
   });
   assert.deepEqual(drafts.draft, {
     kind: "multimodal",
+    quotes: [],
     text: "new text",
     attachments: [unsent],
   });
@@ -5982,7 +6032,11 @@ test("send acknowledgement preserves newer text and unsubmitted attachments", ()
     drafts.updateDraft({ ...submitted, text: "newer text" });
     drafts.acknowledgeDraft("send-acknowledgement", submitted);
   });
-  assert.deepEqual(drafts.draft, { kind: "text", text: "newer text" });
+  assert.deepEqual(drafts.draft, {
+    kind: "text",
+    quotes: [],
+    text: "newer text",
+  });
 });
 
 test("Global search distinguishes a pending work page and exposes bounded continuation controls", () => {

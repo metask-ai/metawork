@@ -7,6 +7,11 @@ import {
   record,
   stringValue,
 } from "./wire-codec.ts";
+import {
+  decodeMessageQuotes,
+  maxMessageQuotes,
+  type MessageQuote,
+} from "./message-quotes.ts";
 
 /**
  * Where a draft belongs. Product Control keeps every draft of one history
@@ -21,7 +26,13 @@ export type DraftSlot =
 
 /** A Composer draft as the Host keeps it: never with attachments. */
 export type WireDraft =
-  | { kind: "text"; text: string; attachmentsReloadRequired: boolean }
+  | {
+      kind: "text";
+      text: string;
+      /** What the draft quotes, empty when nothing. */
+      quotes: MessageQuote[];
+      attachmentsReloadRequired: boolean;
+    }
   | {
       kind: "skill";
       /** Null when the selection must be chosen again. */
@@ -34,6 +45,7 @@ export type WireDraft =
       argumentNames: string[];
       argumentValues: string[];
       maxValues: number;
+      quotes: MessageQuote[];
       attachmentsReloadRequired: boolean;
     };
 
@@ -121,17 +133,25 @@ function strings(value: unknown, path: string) {
   return arrayValue(value, path, (item, at) => stringValue(item, at));
 }
 
+function draftQuotes(value: unknown, path: string) {
+  const quotes = decodeMessageQuotes(value, path);
+  if (quotes.length > maxMessageQuotes) fail(path, "too many quotes");
+  return quotes;
+}
+
 export function decodeWireDraft(value: unknown, path: string): WireDraft {
   const kind = record(value, path).kind;
   if (kind === "text") {
     const item = object(value, path, [
       "kind",
       "text",
+      "quotes",
       "attachmentsReloadRequired",
     ]);
     return {
       kind: "text",
       text: stringValue(item.text, `${path}.text`),
+      quotes: draftQuotes(item.quotes, `${path}.quotes`),
       attachmentsReloadRequired: booleanValue(
         item.attachmentsReloadRequired,
         `${path}.attachmentsReloadRequired`,
@@ -150,6 +170,7 @@ export function decodeWireDraft(value: unknown, path: string): WireDraft {
     "argumentNames",
     "argumentValues",
     "maxValues",
+    "quotes",
     "attachmentsReloadRequired",
   ]);
   const maxValues = item.maxValues;
@@ -179,6 +200,7 @@ export function decodeWireDraft(value: unknown, path: string): WireDraft {
     argumentNames: strings(item.argumentNames, `${path}.argumentNames`),
     argumentValues: strings(item.argumentValues, `${path}.argumentValues`),
     maxValues: maxValues as number,
+    quotes: draftQuotes(item.quotes, `${path}.quotes`),
     attachmentsReloadRequired: booleanValue(
       item.attachmentsReloadRequired,
       `${path}.attachmentsReloadRequired`,

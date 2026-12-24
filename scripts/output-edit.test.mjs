@@ -123,7 +123,7 @@ test("referencing a file adds the same attachment input as picking one and prese
     reference: { key: "stable", detail: "reports/quote.xlsx" },
   };
   const draft = draftWithAttachments(
-    { kind: "text", text: "Calculate the tax" },
+    { kind: "text", quotes: [], text: "Calculate the tax" },
     [file],
   );
   assert.deepEqual(composerDraftToRunInput(draft), {
@@ -134,17 +134,18 @@ test("referencing a file adds the same attachment input as picking one and prese
   });
 });
 test("Inbox handoff appends its quote once and retains conflicting or over-budget drafts", () => {
-  const base = { kind: "text", text: "reply" };
+  const base = { kind: "text", quotes: [], text: "reply" };
   const first = appendHandoffQuote(base, "Original message");
   assert.equal(first.draft.text, "reply\n\nOriginal message");
   assert.deepEqual(appendHandoffQuote(first.draft, "Original message"), first);
   assert.equal(
-    appendHandoffQuote({ kind: "text", text: "/review" }, "quote").kind,
+    appendHandoffQuote({ kind: "text", quotes: [], text: "/review" }, "quote")
+      .kind,
     "preserved",
   );
   assert.equal(
     appendHandoffQuote(
-      { kind: "text", text: "x".repeat(maxComposerTextBytes) },
+      { kind: "text", quotes: [], text: "x".repeat(maxComposerTextBytes) },
       "quote",
     ).kind,
     "too_long",

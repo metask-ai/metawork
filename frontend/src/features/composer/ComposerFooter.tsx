@@ -44,6 +44,7 @@ import { SlashMenu, slashOptionId } from "./SlashMenu.tsx";
 import {
   composerDraftHasContent,
   composerDraftText,
+  composerInsertsQueued,
   composerDraftWithinLimits,
   draftSkillProblem,
   draftSkillSelection,
@@ -73,6 +74,7 @@ function canEnterInputHistory(draft: ComposerDraft) {
   return (
     draft.kind === "text" &&
     draft.text === "" &&
+    draft.quotes.length === 0 &&
     !draft.attachmentsReloadRequired
   );
 }
@@ -389,9 +391,10 @@ export function ComposerFooter({
         (skill) => skill.skillId === selectedSkill.skillId,
       )?.description
     : undefined;
-  // An attachment draft discovers only Skills: a Command acts on the Task and
-  // would leave the attachments behind.
-  const skillsOnlySlash = draft.kind === "multimodal";
+  // A draft with attachments or quotes discovers only Skills: a Command acts
+  // on the Task and would leave them behind.
+  const skillsOnlySlash =
+    draft.kind === "multimodal" || draft.quotes.length > 0;
   const slashInput = useMemo(
     () =>
       draft.kind === "text" || (draft.kind === "multimodal" && !draft.skill)
@@ -453,7 +456,7 @@ export function ComposerFooter({
     },
     onSubmit: submitPrimary,
     onInsertQueued:
-      !hasDraft && !composeDisabled && !actionDisabled
+      composerInsertsQueued(draft) && !composeDisabled && !actionDisabled
         ? onInsertQueued
         : undefined,
     onNavigateHistory: navigateInputHistory,
@@ -648,6 +651,7 @@ export function ComposerFooter({
           const next: ComposerDraft = {
             kind: "text",
             text: entries[request.index]!,
+            quotes: [],
           };
           request.draft = next;
           if (!inputHistory.commitDraft(next)) historyBrowse.current = null;
@@ -668,7 +672,7 @@ export function ComposerFooter({
     const finished = index === browse.entries.length;
     const next: ComposerDraft = finished
       ? browse.initialDraft
-      : { kind: "text", text: browse.entries[index]! };
+      : { kind: "text", text: browse.entries[index]!, quotes: [] };
     browse.index = index;
     browse.draft = next;
     if (!inputHistory.commitDraft(next) || finished)
@@ -690,6 +694,7 @@ export function ComposerFooter({
     onDraftChange({
       kind: "text",
       text: value,
+      quotes: draft.quotes,
       ...(draft.kind === "text" && draft.attachmentsReloadRequired
         ? { attachmentsReloadRequired: true as const }
         : {}),

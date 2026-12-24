@@ -1,12 +1,22 @@
 //! The drafts' own types, limits and the two encodings Product Control owns
 //! for them: the files under `<data>/drafts/<store>/` (snake_case, `schema`
-//! 1) and the Renderer Bridge values (camelCase). Both decode strictly: an
+//! 2) and the Renderer Bridge values (camelCase). Both decode strictly: an
 //! unknown or missing key, a duplicate key, another type or a value past its
 //! limit is not understood, and nothing in it is trusted.
+//!
+//! Transition, registered as 草稿 schema 1 的读取 in
+//! docs/transition-compatibility.md: a file of schema 1, which releases
+//! 0.3.8 to 0.3.11 wrote, reads as a draft that quotes nothing. It is never
+//! written; the next write of its slot is of schema 2.
 
 const std = @import("std");
+const quote = @import("product_task_quote");
 
-pub const schema: u32 = 1;
+pub const Quote = quote.Quote;
+
+pub const schema: u32 = 2;
+/// The schema only read; see the transition above.
+const legacy_schema: u32 = 1;
 
 /// The text of a text draft, in UTF-8 bytes: twice the send limit, so an
 /// oversized draft can still be kept for editing.
@@ -17,6 +27,9 @@ pub const max_skill_field_bytes: usize = 64 * 1024;
 pub const max_skill_arguments: usize = 64;
 /// The quoted inbox message a handoff may add to its first input.
 pub const max_quote_bytes: usize = 256 * 1024;
+/// The passages a draft quotes, together. The Composer holds a message, its
+/// quotes included, to the same.
+pub const max_quotes_bytes: usize = 256 * 1024;
 /// One file on disk.
 pub const max_file_bytes: usize = 1024 * 1024;
 /// One value as the Renderer sends and reads it: it must fit one Bridge
@@ -96,6 +109,8 @@ pub const StoreIdentity = [32]u8;
 
 pub const Text = struct {
     text: []const u8,
+    /// What the draft quotes, apart from its text (src/product/task/quote.zig).
+    quotes: []const Quote = &.{},
     attachments_reload_required: bool = false,
 };
 
@@ -111,6 +126,7 @@ pub const Skill = struct {
     argument_names: []const []const u8,
     argument_values: []const []const u8,
     max_values: u32,
+    quotes: []const Quote = &.{},
     attachments_reload_required: bool = false,
 };
 
@@ -179,6 +195,13 @@ pub fn validate(slot: Slot, value: Value) Error!void {
 }
 
 fn validateDraft(draft: Draft) Error!void {
+    const quotes = switch (draft) {
+        inline else => |value| value.quotes,
+    };
+    if (!quote.valid(quotes)) return error.InvalidDraft;
+    var quoted: usize = 0;
+    for (quotes) |value| quoted += value.text.len;
+    if (quoted > max_quotes_bytes) return error.InvalidDraft;
     switch (draft) {
         .text => |text| if (text.text.len > max_text_bytes or !std.unicode.utf8ValidateSlice(text.text)) return error.InvalidDraft,
         .skill => |skill| {
@@ -360,14 +383,16 @@ fn strings(arena: std.mem.Allocator, value: std.json.Value) ![]const []const u8 
 }
 
 fn decodeValue(arena: std.mem.Allocator, comptime case: Case, kind: std.meta.Tag(Slot), object: std.json.ObjectMap, comptime file: bool) !Value {
+    var legacy = false;
     if (file) {
         const version = try member(object, "schema");
-        if (version != .integer or version.integer != schema) return error.InvalidDraft;
+        if (version != .integer or (version.integer != schema and version.integer != legacy_schema)) return error.InvalidDraft;
+        legacy = version.integer == legacy_schema;
     }
     switch (kind) {
         .task => {
             try exactKeysWith(object, &.{"draft"}, file);
-            return .{ .task = try decodeDraft(arena, case, try objectOf(try member(object, "draft"))) };
+            return .{ .task = try decodeDraft(arena, case, try objectOf(try member(object, "draft")), legacy) };
         },
         .new => {
             try exactKeysWith(object, &.{ "directory", "draft", comptime keyName(case, "original_message") }, file);
@@ -388,7 +413,7 @@ fn decodeValue(arena: std.mem.Allocator, comptime case: Case, kind: std.meta.Tag
             };
             return .{ .new = .{
                 .directory = decoded_directory,
-                .draft = try decodeDraft(arena, case, try objectOf(try member(object, "draft"))),
+                .draft = try decodeDraft(arena, case, try objectOf(try member(object, "draft")), legacy),
                 .original_message = message,
             } };
         },
@@ -420,12 +445,41 @@ fn decodeValue(arena: std.mem.Allocator, comptime case: Case, kind: std.meta.Tag
     }
 }
 
-fn decodeDraft(arena: std.mem.Allocator, comptime case: Case, object: std.json.ObjectMap) !Draft {
+/// The object has exactly `keys` and, unless it is `legacy`, `quotes`.
+fn exactDraftKeys(object: std.json.ObjectMap, keys: []const []const u8, legacy: bool) !void {
+    if (object.count() != keys.len + @intFromBool(!legacy) or (!legacy and !object.contains("quotes"))) return error.InvalidDraft;
+    for (keys) |name| if (!object.contains(name)) return error.InvalidDraft;
+}
+
+fn decodeQuotes(arena: std.mem.Allocator, object: std.json.ObjectMap, legacy: bool) ![]const Quote {
+    if (legacy) return &.{};
+    const items = switch (try member(object, "quotes")) {
+        .array => |array| array.items,
+        else => return error.InvalidDraft,
+    };
+    if (items.len > quote.max_per_message) return error.InvalidDraft;
+    const quotes = try arena.alloc(Quote, items.len);
+    for (items, quotes) |item, *target| {
+        const value = try objectOf(item);
+        try exactKeys(value, &.{ "source", "text" });
+        target.* = .{
+            .source = std.meta.stringToEnum(quote.Source, try string(try member(value, "source"))) orelse return error.InvalidDraft,
+            .text = try string(try member(value, "text")),
+        };
+    }
+    return quotes;
+}
+
+fn decodeDraft(arena: std.mem.Allocator, comptime case: Case, object: std.json.ObjectMap, legacy: bool) !Draft {
     const kind = try string(try member(object, "kind"));
     const reload = comptime keyName(case, "attachments_reload_required");
     if (std.mem.eql(u8, kind, "text")) {
-        try exactKeys(object, &.{ "kind", "text", reload });
-        return .{ .text = .{ .text = try string(try member(object, "text")), .attachments_reload_required = try boolean(try member(object, reload)) } };
+        try exactDraftKeys(object, &.{ "kind", "text", reload }, legacy);
+        return .{ .text = .{
+            .text = try string(try member(object, "text")),
+            .quotes = try decodeQuotes(arena, object, legacy),
+            .attachments_reload_required = try boolean(try member(object, reload)),
+        } };
     }
     if (!std.mem.eql(u8, kind, "skill")) return error.InvalidDraft;
     const names = comptime [_][]const u8{
@@ -436,7 +490,7 @@ fn decodeDraft(arena: std.mem.Allocator, comptime case: Case, object: std.json.O
         keyName(case, "argument_values"),    keyName(case, "max_values"),
         reload,
     };
-    try exactKeys(object, &names);
+    try exactDraftKeys(object, &names, legacy);
     const max_values = try member(object, comptime keyName(case, "max_values"));
     if (max_values != .integer or max_values.integer < 0 or max_values.integer > max_skill_arguments) return error.InvalidDraft;
     return .{ .skill = .{
@@ -449,6 +503,7 @@ fn decodeDraft(arena: std.mem.Allocator, comptime case: Case, object: std.json.O
         .argument_names = try strings(arena, try member(object, comptime keyName(case, "argument_names"))),
         .argument_values = try strings(arena, try member(object, comptime keyName(case, "argument_values"))),
         .max_values = @intCast(max_values.integer),
+        .quotes = try decodeQuotes(arena, object, legacy),
         .attachments_reload_required = try boolean(try member(object, reload)),
     } };
 }
@@ -560,13 +615,15 @@ fn writeDraft(comptime case: Case, stream: *std.json.Stringify, draft: Draft) st
             try stream.write("text");
             try stream.objectField("text");
             try stream.write(text.text);
+            try stream.objectField("quotes");
+            try stream.write(text.quotes);
             try stream.objectField(comptime keyName(case, "attachments_reload_required"));
             try stream.write(text.attachments_reload_required);
         },
         .skill => |skill| {
             try stream.objectField("kind");
             try stream.write("skill");
-            inline for (.{ "skill_policy_key", "skill_id", "invocation_name", "display_name", "catalog_revision", "selection_revision", "argument_names", "argument_values", "max_values", "attachments_reload_required" }) |name| {
+            inline for (.{ "skill_policy_key", "skill_id", "invocation_name", "display_name", "catalog_revision", "selection_revision", "argument_names", "argument_values", "max_values", "quotes", "attachments_reload_required" }) |name| {
                 try stream.objectField(comptime keyName(case, name));
                 try stream.write(@field(skill, name));
             }
@@ -608,11 +665,12 @@ const sample_skill: Draft = .{ .skill = .{
     .argument_names = &.{"file"},
     .argument_values = &.{"report.pdf"},
     .max_values = 1,
+    .quotes = &.{.{ .source = .assistant, .text = "1. open it\n2. read it" }},
     .attachments_reload_required = true,
 } };
 
 test "drafts format: every slot kind round-trips through the file and the wire" {
-    try roundTrip(.{ .task = 12 }, .{ .task = .{ .text = .{ .text = "你好 \"draft\"\n" } } });
+    try roundTrip(.{ .task = 12 }, .{ .task = .{ .text = .{ .text = "你好 \"draft\"\n", .quotes = &.{ .{ .source = .user, .text = "引用\n" }, .{ .source = .inbox, .text = "Ana" } } } } });
     try roundTrip(.{ .task = 12 }, .{ .task = sample_skill });
     try roundTrip(.{ .new = .unscoped }, .{ .new = .{ .directory = .{ .explicit = null }, .draft = .{ .text = .{ .text = "x", .attachments_reload_required = true } } } });
     try roundTrip(.{ .new = .{ .workspace = 3 } }, .{ .new = .{ .directory = .project_default, .draft = sample_skill } });
@@ -632,12 +690,12 @@ test "drafts format: every slot kind round-trips through the file and the wire" 
 }
 
 test "drafts format: the file encoding is fixed" {
-    const bytes = try encodeFile(testing.allocator, .{ .task = .{ .text = .{ .text = "hi" } } });
+    const bytes = try encodeFile(testing.allocator, .{ .task = .{ .text = .{ .text = "hi", .quotes = &.{.{ .source = .assistant, .text = "a" }} } } });
     defer testing.allocator.free(bytes);
-    try testing.expectEqualStrings("{\"schema\":1,\"draft\":{\"kind\":\"text\",\"text\":\"hi\",\"attachments_reload_required\":false}}", bytes);
+    try testing.expectEqualStrings("{\"schema\":2,\"draft\":{\"kind\":\"text\",\"text\":\"hi\",\"quotes\":[{\"source\":\"assistant\",\"text\":\"a\"}],\"attachments_reload_required\":false}}", bytes);
     const wire = try encodeWire(testing.allocator, .{ .new = .{ .directory = .{ .explicit = 4 }, .draft = .{ .text = .{ .text = "" } } } });
     defer testing.allocator.free(wire);
-    try testing.expectEqualStrings("{\"directory\":{\"kind\":\"explicit\",\"workspaceId\":\"4\"},\"draft\":{\"kind\":\"text\",\"text\":\"\",\"attachmentsReloadRequired\":false},\"originalMessage\":null}", wire);
+    try testing.expectEqualStrings("{\"directory\":{\"kind\":\"explicit\",\"workspaceId\":\"4\"},\"draft\":{\"kind\":\"text\",\"text\":\"\",\"quotes\":[],\"attachmentsReloadRequired\":false},\"originalMessage\":null}", wire);
 }
 
 test "drafts format: anything not understood is refused" {
@@ -646,7 +704,14 @@ test "drafts format: anything not understood is refused" {
     const arena = arena_state.allocator();
     const op = "0123456789abcdef0123456789abcdef".*;
     for ([_]struct { Slot, []const u8 }{
+        .{ .{ .task = 1 }, "{\"schema\":3,\"draft\":{\"kind\":\"text\",\"text\":\"\",\"quotes\":[],\"attachments_reload_required\":false}}" },
+        // Each schema has its own keys: quotes came with the second.
         .{ .{ .task = 1 }, "{\"schema\":2,\"draft\":{\"kind\":\"text\",\"text\":\"\",\"attachments_reload_required\":false}}" },
+        .{ .{ .task = 1 }, "{\"schema\":1,\"draft\":{\"kind\":\"text\",\"text\":\"\",\"quotes\":[],\"attachments_reload_required\":false}}" },
+        .{ .{ .task = 1 }, "{\"schema\":2,\"draft\":{\"kind\":\"text\",\"text\":\"\",\"quotes\":null,\"attachments_reload_required\":false}}" },
+        .{ .{ .task = 1 }, "{\"schema\":2,\"draft\":{\"kind\":\"text\",\"text\":\"\",\"quotes\":[{\"source\":\"tool\",\"text\":\"a\"}],\"attachments_reload_required\":false}}" },
+        .{ .{ .task = 1 }, "{\"schema\":2,\"draft\":{\"kind\":\"text\",\"text\":\"\",\"quotes\":[{\"source\":\"user\",\"text\":\" \"}],\"attachments_reload_required\":false}}" },
+        .{ .{ .task = 1 }, "{\"schema\":2,\"draft\":{\"kind\":\"text\",\"text\":\"\",\"quotes\":[{\"source\":\"user\"}],\"attachments_reload_required\":false}}" },
         .{ .{ .task = 1 }, "{\"draft\":{\"kind\":\"text\",\"text\":\"\",\"attachments_reload_required\":false}}" },
         .{ .{ .task = 1 }, "{\"schema\":1,\"draft\":{\"kind\":\"text\",\"text\":\"\",\"attachments_reload_required\":false},\"extra\":1}" },
         .{ .{ .task = 1 }, "{\"schema\":1,\"draft\":{\"kind\":\"text\",\"text\":\"\"}}" },
@@ -682,6 +747,9 @@ test "drafts format: limits hold at their edge" {
     @memset(past, 'a');
     try testing.expectError(error.InvalidDraft, validate(.{ .task = 1 }, .{ .task = .{ .text = .{ .text = past } } }));
     try testing.expectError(error.InvalidDraft, validate(.{ .task = 1 }, .{ .task = .{ .text = .{ .text = "\xff" } } }));
+    const quoted: Quote = .{ .source = .assistant, .text = at[0 .. max_quotes_bytes / 2] };
+    try validate(.{ .task = 1 }, .{ .task = .{ .text = .{ .text = "", .quotes = &.{ quoted, quoted } } } });
+    try testing.expectError(error.InvalidDraft, validate(.{ .task = 1 }, .{ .task = .{ .text = .{ .text = "", .quotes = &.{ quoted, quoted, .{ .source = .user, .text = "a" } } } } }));
     var skill = sample_skill.skill;
     skill.max_values = 0;
     try testing.expectError(error.InvalidDraft, validate(.{ .task = 1 }, .{ .task = .{ .skill = skill } }));

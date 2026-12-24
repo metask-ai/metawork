@@ -64,7 +64,12 @@ function key(slot) {
 
 const task = (taskId) => ({ kind: "task", taskId });
 const text = (value) => ({
-  draft: { kind: "text", text: value, attachmentsReloadRequired: false },
+  draft: {
+    kind: "text",
+    quotes: [],
+    text: value,
+    attachmentsReloadRequired: false,
+  },
 });
 
 async function settle() {

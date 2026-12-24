@@ -10532,11 +10532,11 @@ test "Dispatcher validates authority before domain calls and preserves committed
         }
         try std.testing.expectEqual(@as(usize, 3), drafts_harness.reads);
         for ([_]struct { []const u8, bool }{
-            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"hello\",\"attachmentsReloadRequired\":false}}}", true },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"hello\",\"quotes\":[],\"attachmentsReloadRequired\":false}}}", true },
             .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":null}", true },
             // A New task value in a Task slot, an unknown key, a missing flag.
-            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"directory\":{\"kind\":\"project_default\"},\"draft\":{\"kind\":\"text\",\"text\":\"\",\"attachmentsReloadRequired\":false},\"originalMessage\":null}}", false },
-            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"x\",\"attachmentsReloadRequired\":false,\"attachments\":[]}}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"directory\":{\"kind\":\"project_default\"},\"draft\":{\"kind\":\"text\",\"text\":\"\",\"quotes\":[],\"attachmentsReloadRequired\":false},\"originalMessage\":null}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"x\",\"quotes\":[],\"attachmentsReloadRequired\":false,\"attachments\":[]}}}", false },
             .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"x\"}}}", false },
             .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"}}", false },
         }) |case| {

@@ -727,7 +727,9 @@ export function useComposer(input: ComposerInput) {
     input: RunInputView,
   ): ComposerDraft | null {
     if (input.kind === "retry" || input.redacted) return null;
-    if (input.kind === "text") return { kind: "text", text: input.text };
+    const quotes = input.quotes ?? [];
+    if (input.kind === "text")
+      return { kind: "text", text: input.text, quotes };
     // The attachments were consumed by the Run: their files are chosen again,
     // and a selected Skill comes back as a Skill draft holding the text.
     if (input.kind === "multimodal")
@@ -736,17 +738,20 @@ export function useComposer(input: ComposerInput) {
             kind: "skill",
             ...skillSelectionFromRunInput(input.skill),
             argumentValues: input.text ? [input.text] : [],
+            quotes,
             attachmentsReloadRequired: true,
           }
         : {
             kind: "text",
             text: input.text ?? "",
+            quotes,
             attachmentsReloadRequired: true,
           };
     return {
       kind: "skill",
       ...skillSelectionFromRunInput(input),
       argumentValues: input.argumentValues,
+      quotes,
     };
   }
   function skillSelectionFromRunInput(

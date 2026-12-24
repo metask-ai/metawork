@@ -996,7 +996,7 @@ Agent terminal fact 将当前 attachment 标记为 poisoned 后，Product 必须
 
 Composer 草稿是用户写下还没发送的内容，由 Product 的草稿存储（`src/product/drafts.zig`）保存，Application 的草稿协调器持有它；Product Control 只在 Task 删除提交后经 `DraftsPort` 让它删除该 Task 的草稿，并回答启动清理要用的 Task 与 Workspace 集合（`draftsLive`）。草稿与 Task 历史分开：不进入历史库，不加历史迁移，坏掉的草稿只影响它自己。草稿按历史库身份分目录，存在 `<data>/drafts/<store>/`，`<store>` 是历史库的身份（32 位小写十六进制）。Task 与 Workspace id 只在它们所属的历史中有意义，所以换了历史库就换目录；其他历史的目录不读、不删。
 
-每个槽位一个文件，`schema` 为 1，严格解码：未知或缺少的键、重复的键、类型不符或超过上限都算解不开。
+每个槽位一个文件，`schema` 为 2，严格解码：未知或缺少的键、重复的键、类型不符或超过上限都算解不开。0.3.8 至 0.3.11 写的 schema 1 照样读，没有 `quotes`，读成没有引用，下次写入时换成 schema 2（见[过渡兼容](transition-compatibility.md#草稿-schema-1-的读取)）。
 
 | 槽位           | 文件                                          | 内容                                                           |
 | -------------- | --------------------------------------------- | -------------------------------------------------------------- |
@@ -1005,9 +1005,9 @@ Composer 草稿是用户写下还没发送的内容，由 Product 的草稿存�
 | 交接的内容槽位 | `new-handoff-<operationId>.json`              | 同上，`original_message` 可为 `{ quote, included }`            |
 | 交接记录       | `handoff-<operationId>.json`                  | `{ schema, source, title, aliases, model, pending_workspace }` |
 
-`draft` 是 `{ kind: "text", text, attachments_reload_required }` 或带 Skill 身份、双 revision、参数名与参数值的 Skill 草稿；`skill_policy_key` 为 null 表示这个选择需要重选。附件从不保存：带附件的草稿只保存文字或 Skill 草稿，并记下附件需要重新选择。
+`draft` 是 `{ kind: "text", text, quotes, attachments_reload_required }` 或带 Skill 身份、双 revision、参数名、参数值与 `quotes` 的 Skill 草稿；`quotes` 是草稿引用的内容，每项 `{ source, text }`，没有时是空数组；`skill_policy_key` 为 null 表示这个选择需要重选。附件从不保存：带附件的草稿只保存文字或 Skill 草稿，并记下附件需要重新选择。
 
-上限：文字 512 KiB（UTF-8 字节），Skill 草稿的身份与参数合计 128 KiB，交接引用的原文 256 KiB；单个文件 1 MiB，交接记录 4 KiB，最多 128 条交接，一个目录最多 4096 个文件、合计 64 MiB。Renderer 读写的值还要放得进一条 Bridge 消息。到了上限一律拒绝新写入，已有内容不动，不按条数淘汰旧草稿。
+上限：文字 512 KiB（UTF-8 字节），引用至多 8 段、合计 256 KiB，Skill 草稿的身份与参数合计 128 KiB，交接引用的原文 256 KiB；单个文件 1 MiB，交接记录 4 KiB，最多 128 条交接，一个目录最多 4096 个文件、合计 64 MiB。Renderer 读写的值还要放得进一条 Bridge 消息。到了上限一律拒绝新写入，已有内容不动，不按条数淘汰旧草稿。
 
 读写由 Application 的草稿 I/O 线程经 Foundation fs 端口执行（`src/app/drafts_coordinator.zig`，客户端编号 `drafts`），主线程只做解码、校验和编码。同一槽位排队中的写入被新写入取代。写入是 `replace`，删除是 `remove`。解不开的文件改名为 `.<原名>.<16 位十六进制>.quarantine`，该槽位按空处理并记日志；副本不限个数，任务（或 Workspace）不在了才随启动时的清理一起删；物理读失败时只回答 `unavailable`，不改文件。退出时排队的写入最多等 1 s。
 

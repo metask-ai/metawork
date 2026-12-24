@@ -951,7 +951,7 @@ test "drafts coordinator writes, reads and lists through its own thread" {
     try testing.expect(contains(fixture.last(), "{\"requestId\":\"1\",\"outcome\":\"saved\"}"));
     try testing.expect(fixture.coordinator.read(r, "r1", 2, .{ .task = 1 }));
     try fixture.await(2);
-    try testing.expect(contains(fixture.last(), "{\"requestId\":\"2\",\"state\":\"ready\",\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"hello\",\"attachmentsReloadRequired\":false}}}"));
+    try testing.expect(contains(fixture.last(), "{\"requestId\":\"2\",\"state\":\"ready\",\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"hello\",\"quotes\":[],\"attachmentsReloadRequired\":false}}}"));
     try testing.expect(fixture.coordinator.write(r, "w2", 3, .{ .handoff = test_op }, .{ .handoff = sample_record }));
     try fixture.await(3);
     var buffer: [4096]u8 = undefined;

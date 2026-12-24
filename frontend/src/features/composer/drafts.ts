@@ -137,6 +137,7 @@ export function persistedDraft(draft: ComposerDraft): WireDraft | null {
       ? {
           kind: "text",
           text: value.text,
+          quotes: [...value.quotes],
           attachmentsReloadRequired: value.attachmentsReloadRequired === true,
         }
       : null;
@@ -152,6 +153,7 @@ export function persistedDraft(draft: ComposerDraft): WireDraft | null {
     argumentNames: [...value.argumentNames],
     argumentValues: [...value.argumentValues],
     maxValues: value.maxValues,
+    quotes: [...value.quotes],
     attachmentsReloadRequired: value.attachmentsReloadRequired === true,
   };
 }
@@ -161,7 +163,8 @@ export function restoredDraft(wire: WireDraft): ComposerDraft {
   const marker = wire.attachmentsReloadRequired
     ? { attachmentsReloadRequired: true as const }
     : {};
-  if (wire.kind === "text") return { kind: "text", text: wire.text, ...marker };
+  if (wire.kind === "text")
+    return { kind: "text", text: wire.text, quotes: wire.quotes, ...marker };
   const draft: ComposerSkillDraft = {
     kind: "skill",
     ...(wire.skillPolicyKey === null
@@ -175,10 +178,13 @@ export function restoredDraft(wire: WireDraft): ComposerDraft {
     argumentNames: wire.argumentNames,
     argumentValues: wire.argumentValues,
     maxValues: wire.maxValues,
+    quotes: wire.quotes,
     ...marker,
   };
   // The Composer's own limits decide what it can edit.
-  return skillDraftPersistable(draft) ? draft : emptyComposerDraft();
+  return skillDraftPersistable(draft)
+    ? draft
+    : { ...emptyComposerDraft(), quotes: wire.quotes };
 }
 
 export function newComposerOperationId(): string {
@@ -215,7 +221,12 @@ export function persistedNewTaskDraft(
 ): WireNewDraft | null | undefined {
   const draft = composerDraftUnsent(record.content)
     ? persistedDraft(record.content)
-    : ({ kind: "text", text: "", attachmentsReloadRequired: false } as const);
+    : {
+        kind: "text" as const,
+        text: "",
+        quotes: [],
+        attachmentsReloadRequired: false,
+      };
   if (!draft) return undefined;
   if (
     !composerDraftUnsent(record.content) &&

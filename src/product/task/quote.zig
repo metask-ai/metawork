@@ -346,6 +346,16 @@ test "a review's quotes are cut to their room and never past it" {
     try std.testing.expect(writer.end > max_review_bytes - 64);
 }
 
+test "the Composer's allowances cover how a message is worded" {
+    // `composerMessageBytes` in frontend/src/features/composer/slash.ts: 256
+    // bytes for the message, 64 for each quote and 3 for each of its lines.
+    try std.testing.expect(opening.len + 2 + message_heading.len + 1 + no_text.len <= 256);
+    for (std.enums.values(Source)) |source|
+        try std.testing.expect("\n\n[Quote 8 - ]".len + source.label().len <= 64);
+    const message: Message = .{ .text = "a", .quotes = &.{.{ .source = .user, .text = "b\nc\u{2028}d" }} };
+    try std.testing.expect(renderedLen(&.{message}) <= 1 + 256 + 64 + message.quotes[0].text.len + 3 * 3);
+}
+
 test "quotes a message may have" {
     const quote: Quote = .{ .source = .user, .text = "a" };
     try std.testing.expect(valid(&.{}));

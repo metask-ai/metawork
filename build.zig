@@ -1437,9 +1437,10 @@ pub fn build(b: *std.Build) void {
     stored_formats_module.addImport("product_skill_enablement", test_modules.product_skill_enablement);
     stored_formats_module.addImport("product_skill_management", test_modules.product_skill_management);
     stored_formats_module.addImport("product_workspace_configuration", test_modules.product_workspace_configuration);
+    stored_formats_module.addImport("metawork_product_drafts", test_modules.product_drafts);
     const stored_formats_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-stored-formats", .root_module = stored_formats_module }));
     artifacts.tests.step.dependOn(&stored_formats_run.step);
-    b.step("test-stored-formats", "Read, save and reopen a sample of every configuration format a release wrote").dependOn(&stored_formats_run.step);
+    b.step("test-stored-formats", "Read, save and reopen a sample of every configuration and draft format a release wrote").dependOn(&stored_formats_run.step);
     const config_recovery_module = b.createModule(.{
         .root_source_file = b.path("tests/product/config_recovery_test.zig"),
         .target = test_modules.app.resolved_target,
@@ -4021,6 +4022,7 @@ fn wireAgentCore(
         .target = target,
         .optimize = root_module.optimize,
     });
+    product_drafts.addImport("product_task_quote", task_quote);
     product_drafts.addImport("metawork_fs_contract", app_fs_contract);
     product_drafts.addImport("metawork_log_contract", metawork_log_contract);
     app.addImport("metawork_product_drafts", product_drafts);

@@ -859,7 +859,12 @@ test("a queued message taken back to edit keeps its stopped copy until the Host 
 
 const reloadNote =
   "Unsent attachments are not kept after reload. Add them again before sending.";
-const noteDraft = { kind: "text", text: "", attachmentsReloadRequired: true };
+const noteDraft = {
+  kind: "text",
+  quotes: [],
+  text: "",
+  attachmentsReloadRequired: true,
+};
 /** How many times the Composer asks for its files again. */
 const reloadNotes = () => screen.queryAllByText(reloadNote).length;
 
@@ -3948,7 +3953,10 @@ test("a lost submission reply resolves to Not executed once the Host answers its
   fireEvent.click(screen.getByRole("button", { name: "Resend" }));
   await waitFor(() => assert.equal(fixture.inputs.length, 2));
   assert.equal(fixture.inputs[1][0], fixture.task.id);
-  assert.deepEqual(fixture.inputs[1][2], { kind: "text", text: "lost reply" });
+  assert.deepEqual(fixture.inputs[1][2], {
+    kind: "text",
+    text: "lost reply",
+  });
   assert.notEqual(fixture.operationIds[1], fixture.operationIds[0]);
   assert.equal(fixture.textarea.value, "newer draft");
 });
@@ -4537,7 +4545,12 @@ test("opening a project preserves the unscoped draft when the project draft alre
       "new:2",
       {
         directory: { kind: "explicit", workspaceId: null },
-        draft: { kind: "text", text: "", attachmentsReloadRequired: false },
+        draft: {
+          kind: "text",
+          quotes: [],
+          text: "",
+          attachmentsReloadRequired: false,
+        },
         originalMessage: null,
       },
     ],
