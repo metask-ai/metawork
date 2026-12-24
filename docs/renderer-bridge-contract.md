@@ -101,7 +101,7 @@ Windows 窗口按钮执行前读取 SDK 当前窗口事实：connect/refresh 要
 
 `metawork:web-page` event 带 `generation`、`pageId` 与 `kind`，字段随 `kind` 精确变化：
 
-- `state`：`{ address, title, loading, canGoBack, canGoForward, problem }`，是这个网页的完整状态。`address` 是正在显示的网页的网址；没能打开或进程退出时是那个网址；还没有内容时是正在打开的网址。拿不到时为 null，不用旧网址代替。`title` 放不下时为空。`problem = null | network | host_not_found | timeout | certificate | other | ended`，`ended` 表示进程已退出。
+- `state`：`{ address, title, loading, canGoBack, canGoForward, problem }`，是这个网页的完整状态。`address` 按顺序取：没能打开或进程退出时是那个网址；`open` 或重试要求的网址还在加载时是目标网址；否则是正在显示的网页的网址，网页自己跳转时等新网页打开后才变。拿不到时为 null，不用旧网址代替。`title` 放不下时为空。`problem = null | network | host_not_found | timeout | certificate | other | ended`，`ended` 表示进程已退出。
 - `new_window`：`{ address }`，网页要开新窗口，网址已按 `open` 的规则检查。
 - `download_refused`：网页要下载文件，已拒绝。Application 只在能确认属于这个网页时发出。
 - `released`：Application 为别的网页腾出位置，已关闭这个网页；Renderer 在再次显示它的标签时重新 `open`。

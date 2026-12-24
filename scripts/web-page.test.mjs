@@ -192,7 +192,7 @@ test("a page that moves sends its latest place, and hiding never waits", async (
   assert.deepEqual(fake.take(), [["place", id, null]]);
 });
 
-test("the address shown is the Host's, and the one asked for until the Host holds the page", async () => {
+test("the address asked for shows while it loads, and the Host's from then on", async () => {
   const fake = fakeHost({ open: "wait" });
   const pages = new WebPages(fake.host);
   const id = pages.create(null);
@@ -213,12 +213,18 @@ test("the address shown is the Host's, and the one asked for until the Host hold
     state(id, { address: "https://c.example/login", title: "Bank" }),
   );
   assert.equal(pages.get()[id].address, "https://c.example/login");
-  // Asking for another leaves the page shown its own address.
+  // Asking for another shows it at once. An event sent before the Host took
+  // the request does not bring the page before back.
   pages.navigate(id, "https://d.example/");
-  assert.equal(pages.get()[id].address, "https://c.example/login");
-  pages.receive(
-    state(id, { address: "https://c.example/login", loading: true }),
-  );
+  assert.equal(pages.get()[id].address, "https://d.example/");
+  pages.receive(state(id, { address: "https://c.example/login" }));
+  assert.equal(pages.get()[id].address, "https://d.example/");
+  pages.receive(state(id, { address: "https://d.example/", loading: true }));
+  fake.waiting.shift()("accepted");
+  await settle();
+  assert.equal(pages.get()[id].address, "https://d.example/");
+  // The user stopped it: the page before is the one shown.
+  pages.receive(state(id, { address: "https://c.example/login" }));
   assert.equal(pages.get()[id].address, "https://c.example/login");
   pages.receive(state(id, { address: null }));
   assert.equal(pages.get()[id].address, null);

@@ -81,8 +81,11 @@ const Page = struct {
     reported: bool = false,
     /// The user stopped a load that had nothing to show yet.
     stopped: bool = false,
-    /// The address asked for and not reached yet.
+    /// The address the user asked for and the view has not reached yet.
     requested: Address = .{},
+    /// The view has reported a load since that was asked for. A report
+    /// already on its way then is of the page before.
+    started: bool = false,
     /// The address of the page the view shows, empty when it is too long to
     /// report.
     committed: Address = .{},
@@ -96,16 +99,17 @@ const Page = struct {
     can_go_forward: bool = false,
     problem: ?web_page.Problem = null,
 
-    /// Whose address this is follows what is in the page's place: the page
-    /// shown, what could not be opened, or what is being opened. None of
-    /// them stands in for another, so an address the SDK left out is null.
+    /// What could not be opened, else what the user asked for while it
+    /// loads, else the page shown. A page that goes elsewhere by itself
+    /// keeps its own address until it has. None stands in for another, so
+    /// an address the SDK left out is null.
     fn address(self: *const Page) ?[]const u8 {
         const text = if (self.problem != null)
             &self.failed
-        else if (self.presentable)
-            &self.committed
+        else if (self.requested.len != 0 or !self.presentable)
+            &self.requested
         else
-            &self.requested;
+            &self.committed;
         return if (text.len != 0) text.slice() else null;
     }
 
@@ -114,6 +118,7 @@ const Page = struct {
         self.requested.set(url);
         self.failed.len = 0;
         self.problem = null;
+        self.started = false;
         self.stopped = false;
         self.loading = true;
     }
@@ -269,13 +274,15 @@ pub const Pages = struct {
             // its place, and no address when that is too long to report.
             if (event.url.len != 0 or event.title.len != 0) page.has_committed = true;
             const same = std.mem.eql(u8, event.url, page.committed.slice());
-            // A stopped load leaves the engine's error page in the view.
-            const arrived = page.has_committed and if (event.loading) !same else !(same and page.stopped);
-            if (page.has_committed) page.committed.set(event.url);
-            if (arrived) {
-                page.requested.len = 0;
-                page.presentable = true;
+            if (page.has_committed) {
+                page.committed.set(event.url);
+                // Another page took over, or the load ended on the one
+                // before: stopped, or nothing to show.
+                if (!same or (!event.loading and page.started)) page.requested.len = 0;
+                // A stopped load leaves the engine's error page in the view.
+                if (!same or (!event.loading and !page.stopped)) page.presentable = true;
             }
+            page.started = page.started or event.loading;
         }
         self.settle(page, index);
     }
@@ -542,13 +549,16 @@ test "web pages hide a load that failed and show the next one that arrives" {
     const view = f.view(1).?;
     try std.testing.expect(view.visible);
 
-    // The page shown keeps its own address until the next one takes over.
+    // What the user asked for shows while it loads, over the page before.
     _ = try f.open(1, "https://missing.example/");
-    try std.testing.expectEqualStrings("https://example.com/", f.last().address.?);
+    try std.testing.expectEqualStrings("https://missing.example/", f.last().address.?);
     try std.testing.expect(f.last().loading);
+    // This one was on its way before the user asked.
+    f.report(1, "https://example.com/", false, null);
+    try std.testing.expectEqualStrings("https://missing.example/", f.last().address.?);
     f.report(1, "https://example.com/", true, null);
     try std.testing.expect(view.visible);
-    try std.testing.expectEqualStrings("https://example.com/", f.last().address.?);
+    try std.testing.expectEqualStrings("https://missing.example/", f.last().address.?);
     f.report(1, "https://example.com/", false, .{ .url = "https://missing.example/", .reason = .host_not_found });
     try std.testing.expect(!view.visible);
     try std.testing.expectEqual(web_page.Problem.host_not_found, f.last().problem.?);
@@ -577,6 +587,20 @@ test "web pages hide a load that failed and show the next one that arrives" {
     // A link followed in the page keeps the real address until it arrives.
     f.report(1, "https://missing.example/", true, null);
     try std.testing.expectEqualStrings("https://missing.example/", f.last().address.?);
+    // One the user stops gives its place back to the page shown.
+    f.report(1, "https://missing.example/", false, null);
+    _ = try f.open(1, "https://slow.example/");
+    f.report(1, "https://missing.example/", true, null);
+    try std.testing.expectEqualStrings("https://slow.example/", f.last().address.?);
+    _ = try f.act(1, .stop);
+    f.report(1, "https://missing.example/", false, null);
+    try std.testing.expectEqualStrings("https://missing.example/", f.last().address.?);
+    try std.testing.expect(view.visible);
+    // One that sends the user on shows where it led.
+    _ = try f.open(1, "https://short.example/");
+    f.report(1, "https://missing.example/", true, null);
+    f.report(1, "https://long.example/", true, null);
+    try std.testing.expectEqualStrings("https://long.example/", f.last().address.?);
     // An address too long to report is not replaced by the one before it.
     f.report(1, "", false, null);
     try std.testing.expect(f.last().address == null);

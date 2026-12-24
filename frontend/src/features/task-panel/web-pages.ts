@@ -21,8 +21,8 @@ export type WebPageHost = {
 /** One page as its tab shows it: what the Host said last. */
 export type WebPage = {
   /**
-   * The address of the page shown, or of the one that could not be; the one
-   * asked for before there is either. Null in a new tab, and when the
+   * What the user asked for while it loads, else the address of the page
+   * shown or of the one that could not be. Null in a new tab, and when the
    * address is too long to report.
    */
   readonly address: string | null;
@@ -45,12 +45,17 @@ export type WebPageStage = {
 
 type Entry = {
   page: WebPage;
-  /** The address to ask the Host for once the page has a place. */
+  /**
+   * The address to ask the Host for once the page has a place, until the
+   * Host has answered. It is the one shown meanwhile.
+   */
   wanted: string | null;
   /** The address asked for now, until the Host answers. */
   asking: string | null;
   /** The Host holds the page. */
   held: boolean;
+  /** What the Host said of the address while another was wanted. */
+  told?: string | null;
 };
 
 const blank: WebPage = {
@@ -124,8 +129,7 @@ export class WebPages {
     const entry = this.#entries.get(pageId);
     if (!entry) return;
     entry.wanted = address;
-    // A page the Host holds keeps its own address until the Host says so.
-    if (!entry.held) this.#update(entry, { address, problem: null });
+    this.#update(entry, { address, problem: null });
     this.#ask(pageId);
   }
 
@@ -189,11 +193,11 @@ export class WebPages {
     if (!entry) return;
     switch (event.kind) {
       case "state": {
-        // Another address asked for before the page was first held.
+        // One sent before the Host took the request speaks of the page
+        // before; the last one before its answer is of this request.
+        if (entry.wanted !== null) entry.told = event.state.address;
         const address =
-          entry.held || entry.wanted === entry.asking
-            ? event.state.address
-            : entry.page.address;
+          entry.wanted === null ? event.state.address : entry.page.address;
         const starts = event.state.loading && !entry.page.loading;
         this.#update(entry, {
           ...event.state,
@@ -236,13 +240,17 @@ export class WebPages {
       return;
     const wanted = entry.wanted;
     entry.asking = wanted;
+    delete entry.told;
     const settle = (outcome: WebPageOutcome) => {
       entry.asking = null;
       if (this.#entries.get(pageId) !== entry) return;
       if (outcome === "accepted") entry.held = true;
       if (entry.wanted === wanted) {
         entry.wanted = null;
-        if (outcome !== "accepted") {
+        if (outcome === "accepted") {
+          if (entry.told !== undefined)
+            this.#update(entry, { address: entry.told });
+        } else {
           // The page it was to replace does not stay under another address.
           if (entry.held) void this.#host.close(pageId).catch(() => {});
           entry.held = false;
