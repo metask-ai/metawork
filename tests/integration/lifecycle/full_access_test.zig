@@ -25,6 +25,7 @@ const state = task_api.testing.state_module;
 const options = @import("full_access_options");
 
 const allocator = std.testing.allocator;
+const windows = @import("builtin").os.tag == .windows;
 const io = std.testing.io;
 
 const Provider = struct {
@@ -164,8 +165,9 @@ const Rig = struct {
         self.vault = .{};
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
-        for ([_][]const u8{ "home/.ssh", "workspace", data_name, other_name, "automatic", "store" }) |name|
+        for ([_][]const u8{ "home/.ssh", "workspace", other_name, "automatic", "store" }) |name|
             try self.tmp.dir.createDirPath(io, name);
+        if (canName(data_name)) try self.tmp.dir.createDirPath(io, data_name);
         try self.tmp.dir.writeFile(io, .{
             .sub_path = "home/.ssh/config",
             .data = "Host example\n",
@@ -176,7 +178,7 @@ const Rig = struct {
         errdefer allocator.free(self.home);
         self.workspace = try self.tmp.dir.realPathFileAlloc(io, "workspace", allocator);
         errdefer allocator.free(self.workspace);
-        self.protected_dir = try self.tmp.dir.realPathFileAlloc(io, data_name, allocator);
+        self.protected_dir = try std.fs.path.joinZ(allocator, &.{ self.root, data_name });
         errdefer allocator.free(self.protected_dir);
         self.protected_pattern = try std.fmt.allocPrint(allocator, "{s}/**", .{self.protected_dir});
         errdefer allocator.free(self.protected_pattern);
@@ -455,6 +457,10 @@ test "full_access executes .ssh read and Bash without prompts while keeping prot
     try std.testing.expectEqual(state.UiRecordState.denied, task.durable.ui_history[3].?.state);
 }
 
+fn canName(name: []const u8) bool {
+    return !windows or std.mem.indexOfAny(u8, name, "*?") == null;
+}
+
 const data_names = [_][]const u8{
     "paren (x)",
     "中文 目录",
@@ -493,6 +499,7 @@ fn writtenIntoDataDirectory(data_name: []const u8, mode: control_api.ApprovalMod
 fn expectNoneWritten(mode: control_api.ApprovalMode, workspace_holds_data: bool) !void {
     var written: usize = 0;
     for (data_names) |name| {
+        if (!canName(name)) continue;
         if (try writtenIntoDataDirectory(name, mode, workspace_holds_data)) written += 1;
     }
     try std.testing.expectEqual(@as(usize, 0), written);
@@ -537,6 +544,7 @@ test "a data directory named with `*` closes only the paths its wildcard reaches
     try std.testing.expect(!try writtenBeside("star *x", "star Zx"));
     try std.testing.expect(try writtenBeside("trail*", "trai"));
     try std.testing.expect(!try writtenBeside("trail*", "trailer"));
+    try std.testing.expect(try writtenBeside("what?", "whatX"));
 }
 
 test "manual mode still prompts on .ssh read and Bash, and idle switches work both ways" {
