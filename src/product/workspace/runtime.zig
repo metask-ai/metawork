@@ -1349,22 +1349,27 @@ pub const Runtime = struct {
         if (fact.kind == .automatic) return .available;
         if (!fact.visible or !std.fs.path.isAbsolute(fact.canonical_root))
             return .reauthorization_required;
-        const canonical = std.Io.Dir.realPathFileAbsoluteAlloc(
-            self.io,
-            fact.canonical_root,
-            self.allocator,
-        ) catch |err| switch (err) {
+        const canonical = self.findChosenDirectory(fact.canonical_root) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return .reauthorization_required,
         };
-        defer self.allocator.free(canonical);
-        // A saved selection authorizes its exact directory, not a new symlink target.
-        if (!automaticPathEqual(canonical, fact.canonical_root))
-            return .reauthorization_required;
-        var directory = std.Io.Dir.openDirAbsolute(self.io, canonical, .{ .iterate = true }) catch
-            return .reauthorization_required;
-        directory.close(self.io);
+        self.allocator.free(canonical);
         return .available;
+    }
+
+    /// Finds a directory the person chose in an earlier launch, for the
+    /// caller to free: still there, still a directory, still at its own path.
+    /// It is not opened. The main thread asks this before the main window
+    /// exists, and macOS can hold an open until the person answers whether
+    /// MetaWork may use the folder. Whether it can be read shows on use.
+    fn findChosenDirectory(self: *const Runtime, path: []const u8) ![:0]u8 {
+        const canonical = try std.Io.Dir.realPathFileAbsoluteAlloc(self.io, path, self.allocator);
+        errdefer self.allocator.free(canonical);
+        // A saved selection authorizes its exact directory, not a new symlink target.
+        if (!automaticPathEqual(canonical, path)) return error.InvalidWorkspace;
+        const stat = try std.Io.Dir.cwd().statFile(self.io, canonical, .{});
+        if (stat.kind != .directory) return error.NotDir;
+        return canonical;
     }
 
     pub fn restore(
@@ -1942,4 +1947,105 @@ test "typed authorities invalidate stale Workspace consumers" {
         error.WorkspaceRemovalInProgress,
         runtime.taskRunAuthority(1, 1),
     );
+}
+
+/// `std.testing.io`, except that opening a directory is refused and counted.
+const NoDirectoryOpens = struct {
+    var opens: usize = 0;
+    var table: std.Io.VTable = undefined;
+
+    fn start() std.Io {
+        opens = 0;
+        table = std.testing.io.vtable.*;
+        table.dirOpenDir = refuse;
+        return .{ .userdata = std.testing.io.userdata, .vtable = &table };
+    }
+
+    fn refuse(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
+        opens += 1;
+        return error.AccessDenied;
+    }
+};
+
+fn testRestoredAuthorization(io: std.Io, canonical_root: []const u8) !Authorization {
+    var context: u8 = 0;
+    const storage: Storage = .{
+        .context = &context,
+        .copy_fn = testStorageCopy,
+        .project_fn = testStorageProject,
+        .free_fn = testStorageFree,
+        .redact_fn = testStorageRedact,
+    };
+    var runtime = try Runtime.init(std.testing.allocator, io, 1, std.Io.Dir.max_path_bytes, .{});
+    defer runtime.deinit(storage);
+    try runtime.restore(.{
+        .id = 7,
+        .epoch = 1,
+        .kind = .manual,
+        .canonical_root = canonical_root,
+        .display_name = "chosen",
+        .visible = true,
+        .project_entry = true,
+        .recent_order = 1,
+    }, storage);
+    return runtime.facts(7).?.authorization;
+}
+
+/// As above, with every directory refused and none asked for.
+fn testRestoredUnopened(canonical_root: []const u8) !Authorization {
+    const authorization = try testRestoredAuthorization(NoDirectoryOpens.start(), canonical_root);
+    try std.testing.expectEqual(@as(usize, 0), NoDirectoryOpens.opens);
+    return authorization;
+}
+
+test "a restored directory is found again without being opened" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDir(io, "chosen", .default_dir);
+    const chosen = try tmp.dir.realPathFileAlloc(io, "chosen", std.testing.allocator);
+    defer std.testing.allocator.free(chosen);
+    try std.testing.expectEqual(Authorization.available, try testRestoredUnopened(chosen));
+
+    try tmp.dir.deleteDir(io, "chosen");
+    try std.testing.expectEqual(Authorization.reauthorization_required, try testRestoredUnopened(chosen));
+    try tmp.dir.writeFile(io, .{ .sub_path = "chosen", .data = "" });
+    try std.testing.expectEqual(Authorization.reauthorization_required, try testRestoredUnopened(chosen));
+}
+
+test "a restored directory replaced by a link is not followed to another one" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDir(io, "chosen", .default_dir);
+    try tmp.dir.createDir(io, "other", .default_dir);
+    const chosen = try tmp.dir.realPathFileAlloc(io, "chosen", std.testing.allocator);
+    defer std.testing.allocator.free(chosen);
+    try tmp.dir.deleteDir(io, "chosen");
+    tmp.dir.symLink(io, "other", "chosen", .{ .is_directory = true }) catch |err| {
+        // Windows makes links only for administrators or in Developer Mode.
+        if (builtin.os.tag == .windows) return error.SkipZigTest;
+        return err;
+    };
+    try std.testing.expectEqual(Authorization.reauthorization_required, try testRestoredUnopened(chosen));
+}
+
+test "a restored directory nobody may read stays available" {
+    // Windows opens a directory for reading to resolve its path.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDir(io, "chosen", .default_dir);
+    const chosen = try tmp.dir.realPathFileAlloc(io, "chosen", std.testing.allocator);
+    defer std.testing.allocator.free(chosen);
+    try tmp.dir.setFilePermissions(io, "chosen", .fromMode(0), .{});
+    defer tmp.dir.setFilePermissions(io, "chosen", .fromMode(0o700), .{}) catch {};
+    // The superuser reads it all the same.
+    if (std.Io.Dir.openDirAbsolute(io, chosen, .{ .iterate = true })) |opened| {
+        opened.close(io);
+        return error.SkipZigTest;
+    } else |err| try std.testing.expectEqual(error.AccessDenied, err);
+
+    try std.testing.expectEqual(Authorization.available, try testRestoredAuthorization(io, chosen));
 }
