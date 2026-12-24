@@ -673,7 +673,7 @@ test "drafts store: slots survive a reopen and list by kind" {
             .{ .{ .new = .unscoped }, .{ .new = .{ .directory = .project_default, .draft = .{ .text = .{ .text = "u" } } } } },
             .{ .{ .new = .{ .workspace = 3 } }, .{ .new = .{ .directory = .{ .explicit = null }, .draft = .{ .text = .{ .text = "" } } } } },
             .{ .{ .handoff = test_op }, .{ .handoff = sample_record } },
-            .{ .{ .new = .{ .handoff = test_op } }, .{ .new = .{ .directory = .project_default, .draft = .{ .text = .{ .text = "h" } }, .original_message = .{ .quote = "> q", .included = false } } } },
+            .{ .{ .new = .{ .handoff = test_op } }, .{ .new = .{ .directory = .project_default, .draft = .{ .text = .{ .text = "h" } }, .original_message = .{ .text = "q", .included = false } } } },
         }) |case| {
             const bytes = try encoded(case[1]);
             defer testing.allocator.free(bytes);
@@ -835,7 +835,7 @@ test "legacy handoff import fills only what the store does not have" {
     const item: legacy.Item = .{
         .operation = test_op,
         .record = .{ .source = .{ .account = "b" ** 64, .referenced = "T-2", .canonical = "T-2" }, .title = null, .aliases = &.{"T-2"}, .model = null, .pending_workspace = 4 },
-        .content = .{ .directory = .project_default, .draft = .{ .text = .{ .text = "old" } }, .original_message = .{ .quote = "> q", .included = true } },
+        .content = .{ .directory = .project_default, .draft = .{ .text = .{ .text = "old" } }, .original_message = .{ .text = "q", .included = true } },
     };
     const prepared = (try legacy.prepare(testing.allocator, item)).?;
     defer {
@@ -850,7 +850,7 @@ test "legacy handoff import fills only what the store does not have" {
     try testing.expect((try legacy.prepare(testing.allocator, invalid)) == null);
     var quoting = item;
     quoting.operation = "ffffffffffffffffffffffffffffffff".*;
-    quoting.content.?.original_message = .{ .quote = "\xff", .included = false };
+    quoting.content.?.original_message = .{ .text = "\xff", .included = false };
     try testing.expect((try legacy.prepare(testing.allocator, quoting)) == null);
 }
 

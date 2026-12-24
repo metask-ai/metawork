@@ -8,8 +8,6 @@ import {
   composerDraftUnsent,
   draftWithoutAttachments,
   emptyComposerDraft,
-  parseSlashInput,
-  composerDraftWithinLimits,
   maxComposerCharacters,
   maxSkillArguments,
   maxSkillRunInputBytes,
@@ -55,28 +53,6 @@ export function newTaskDraftMoveDecision(
   if (composerDraftUnsent(target) || targetHasDirectory)
     return "preserve_both" as const;
   return "move" as const;
-}
-
-// Preserve an Inbox message quote alongside the handoff instruction.
-export function appendHandoffQuote(
-  currentDraft: ComposerDraft,
-  referenceLine: string,
-): {
-  draft: ComposerDraft;
-  kind: "prepared" | "preserved" | "too_long";
-} {
-  if (
-    currentDraft.kind === "skill" ||
-    (currentDraft.kind === "text" && parseSlashInput(currentDraft.text))
-  )
-    return { draft: currentDraft, kind: "preserved" };
-  let text = currentDraft.text;
-  if (text !== referenceLine && !text.endsWith("\n" + referenceLine))
-    text = text ? text + "\n\n" + referenceLine : referenceLine;
-  const draft = { ...currentDraft, text };
-  if (!composerDraftWithinLimits(draft))
-    return { draft: currentDraft, kind: "too_long" };
-  return { draft, kind: "prepared" };
 }
 
 function utf8ByteLength(value: string) {

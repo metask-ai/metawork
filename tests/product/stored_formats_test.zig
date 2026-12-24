@@ -117,13 +117,21 @@ test "the released automatic Workspace place is kept" {
 }
 
 test "released drafts are kept" {
-    // Schema 2 says what a draft quotes; a draft of schema 1 quotes nothing
+    // Schema 2 says what a draft quotes; a draft of schema 1 quotes nothing,
+    // and a handoff's message is kept without the `> ` before its lines
     // (docs/transition-compatibility.md, "草稿 schema 1 的读取").
     const operation: drafts.OperationId = ("0123456789abcdef" ** 2).*;
     try expectKept("draft-task-1.json", saveDraft(.{ .task = 12 }), &.{"schema"});
     try expectKept("draft-task-skill-1.json", saveDraft(.{ .task = 12 }), &.{"schema"});
     try expectKept("draft-new-1.json", saveDraft(.{ .new = .{ .workspace = 3 } }), &.{"schema"});
-    try expectKept("draft-new-handoff-1.json", saveDraft(.{ .new = .{ .handoff = operation } }), &.{"schema"});
+    try expectKept("draft-new-handoff-1.json", saveDraft(.{ .new = .{ .handoff = operation } }), &.{ "schema", "original_message" });
+    {
+        var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena_state.deinit();
+        const kept = try drafts.decodeFile(arena_state.allocator(), .{ .new = .{ .handoff = operation } }, @embedFile("stored_formats/draft-new-handoff-1.json"));
+        try std.testing.expectEqualStrings("Ana · #T-1\nhi", kept.new.original_message.?.text);
+        try std.testing.expect(kept.new.original_message.?.included);
+    }
     try expectKept("draft-handoff-1.json", saveDraft(.{ .handoff = operation }), &.{"schema"});
 }
 

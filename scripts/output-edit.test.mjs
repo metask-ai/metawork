@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendHandoffQuote } from "../frontend/src/features/composer/drafts.ts";
 import {
   conversationFileReferable,
   conversationFiles,
@@ -9,7 +8,6 @@ import {
 import {
   composerDraftToRunInput,
   draftWithAttachments,
-  maxComposerTextBytes,
 } from "../frontend/src/features/composer/slash.ts";
 
 test("conversation file choices keep same-name uploads distinct and deduplicate a workspace output", () => {
@@ -132,24 +130,6 @@ test("referencing a file adds the same attachment input as picking one and prese
     skill: null,
     text: "Calculate the tax",
   });
-});
-test("Inbox handoff appends its quote once and retains conflicting or over-budget drafts", () => {
-  const base = { kind: "text", quotes: [], text: "reply" };
-  const first = appendHandoffQuote(base, "Original message");
-  assert.equal(first.draft.text, "reply\n\nOriginal message");
-  assert.deepEqual(appendHandoffQuote(first.draft, "Original message"), first);
-  assert.equal(
-    appendHandoffQuote({ kind: "text", quotes: [], text: "/review" }, "quote")
-      .kind,
-    "preserved",
-  );
-  assert.equal(
-    appendHandoffQuote(
-      { kind: "text", quotes: [], text: "x".repeat(maxComposerTextBytes) },
-      "quote",
-    ).kind,
-    "too_long",
-  );
 });
 
 test("only reply links inside the task workspace enter the picker", () => {

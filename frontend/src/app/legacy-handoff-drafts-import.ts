@@ -130,6 +130,11 @@ function legacyDraft(value: unknown): WireDraft | null {
   };
 }
 
+/** A quoted message was kept with `> ` before each of its lines. */
+function withoutQuoteMarks(marked: string) {
+  return marked.replace(/^> /gm, "");
+}
+
 /** One old handoff: its record and its slot, read as the release that wrote them did. */
 function readLegacy(target: Storage, operationId: string): Legacy {
   const keys = [recordPrefix + operationId, slotPrefix + operationId];
@@ -226,7 +231,7 @@ function readLegacy(target: Storage, operationId: string): Legacy {
         attachmentsReloadRequired: false,
       },
       originalMessage: {
-        quote: original.quote as string,
+        text: withoutQuoteMarks(original.quote as string),
         included: original.included as boolean,
       },
     };

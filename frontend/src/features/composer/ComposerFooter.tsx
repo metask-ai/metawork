@@ -130,6 +130,7 @@ function attachmentErrorMessage(reason: string): MessageId {
 
 export function ComposerFooter({
   contextHeader,
+  sourceQuote = null,
   textareaRef,
   approvalModeControl,
   contextUsage,
@@ -209,6 +210,8 @@ export function ComposerFooter({
   onSelectReasoningEffort,
 }: {
   contextHeader?: ReactNode;
+  /** The inbox message a handoff quotes, shown as the draft's first quote. */
+  sourceQuote?: { text: string; onRemove: () => void } | null;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   approvalModeControl?: ReactNode;
   /** The Task's context usage, shown beside the model it is measured by. */
@@ -819,7 +822,8 @@ export function ComposerFooter({
                 textareaRef={textareaRef}
               />
             )}
-          {(draft.quotes.length > 0 ||
+          {(sourceQuote !== null ||
+            draft.quotes.length > 0 ||
             readyAttachments.length > 0 ||
             pendingFiles.length > 0) && (
             <div
@@ -831,6 +835,16 @@ export function ComposerFooter({
                   : "quote.list",
               )}
             >
+              {sourceQuote && (
+                <DraftQuoteCard
+                  quote={{ source: "inbox", text: sourceQuote.text }}
+                  disabled={composeDisabled}
+                  onRemove={() => {
+                    sourceQuote.onRemove();
+                    textareaRef.current?.focus({ preventScroll: true });
+                  }}
+                />
+              )}
               {draft.quotes.map((quote, index) => (
                 <DraftQuoteCard
                   key={index}

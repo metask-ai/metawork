@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { importLegacyHandoffDrafts } from "../frontend/src/app/legacy-handoff-drafts-import.ts";
 import { HostDraftStore } from "../frontend/src/features/composer/host-drafts.ts";
 
 const timing = {
@@ -286,4 +287,57 @@ test("a stored draft is not editable until it was read, and a new connection res
   ctx.mock.timers.tick(0);
   await settle();
   assert.deepEqual(host.stored.get("task:1"), text("unsent"));
+});
+
+test("an old handoff's quoted message is imported as plain text, and stays chosen", async (ctx) => {
+  const operationId = "1".repeat(32);
+  const storeId = "c".repeat(32);
+  const old = new Map([
+    [
+      "metawork.handoff.v1." + operationId,
+      JSON.stringify({
+        operationId,
+        storeId,
+        source: {
+          binding: "1",
+          account: "a".repeat(64),
+          referenced: "T-1",
+          canonical: "T-1",
+        },
+        title: "Review",
+        aliases: ["T-1"],
+        model: null,
+        pendingWorkspace: null,
+        originalMessage: {
+          quote: "> Ana · #T-1\n> \n> > nested\n> end",
+          included: true,
+        },
+      }),
+    ],
+  ]);
+  ctx.after(() => delete globalThis.window);
+  globalThis.window = {
+    localStorage: {
+      get length() {
+        return old.size;
+      },
+      key: (index) => [...old.keys()][index] ?? null,
+      getItem: (key) => old.get(key) ?? null,
+      removeItem: (key) => old.delete(key),
+    },
+  };
+  let imported = [];
+  await importLegacyHandoffDrafts({
+    describeDrafts: async () => ({ available: true, store: storeId }),
+    importLegacyDrafts: async (items) => {
+      imported = items;
+      return new Map(items.map((item) => [item.operationId, "imported"]));
+    },
+  });
+  assert.equal(imported.length, 1);
+  assert.deepEqual(imported[0].content.originalMessage, {
+    text: "Ana · #T-1\n\n> nested\nend",
+    included: true,
+  });
+  assert.equal(old.size, 0);
 });

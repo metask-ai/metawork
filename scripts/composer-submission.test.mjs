@@ -4764,6 +4764,10 @@ for (const path of ["fresh", "lost", "not-created"]) {
       );
       const quoteCheckbox = () =>
         screen.getByRole("checkbox", { name: "Quote original message" });
+      const quoteCards = () =>
+        [...document.querySelectorAll(".composer-quote .quote-card-text")].map(
+          (card) => card.textContent,
+        );
       function assertSessionComposer() {
         assert.equal(screen.queryByText("Source task"), null);
         assert.equal(
@@ -4779,13 +4783,16 @@ for (const path of ["fresh", "lost", "not-created"]) {
         await user.click(quoteCheckbox());
         const edited = "Review the examples I selected.";
         fireEvent.change(area, { target: { value: edited } });
-        assert.match(
-          screen.getByRole("blockquote").textContent,
-          /> Ann · Agent Writer · .*#new\n> First\n> \n> Second$/,
-        );
+        assert.deepEqual(quoteCards(), ["First\n\nSecond"]);
         await user.click(quoteCheckbox());
-        assert.equal(screen.queryByRole("blockquote"), null);
+        assert.deepEqual(quoteCards(), []);
         assert.equal(area.value, edited);
+        // The card's own button takes the choice back too.
+        await user.click(quoteCheckbox());
+        await user.click(screen.getByRole("button", { name: "Remove quote" }));
+        assert.deepEqual(quoteCards(), []);
+        assert.equal(quoteCheckbox().checked, false);
+        assert.ok(document.activeElement === area);
         await user.click(quoteCheckbox());
         assert.equal(fixture.creations(), 0);
         // Reopening the same draft through another card keeps the original reference.
@@ -4796,7 +4803,7 @@ for (const path of ["fresh", "lost", "not-created"]) {
         );
         area = document.querySelector(".composer-bar textarea");
         assert.equal(quoteCheckbox().checked, true);
-        assert.match(screen.getByRole("blockquote").textContent, /> Second$/);
+        assert.deepEqual(quoteCards(), ["First\n\nSecond"]);
         assert.equal(area.value, edited);
         await user.click(screen.getByRole("button", { name: /^Messages/ }));
         await user.click(await screen.findByRole("button", { name: /^Ann/ }));
@@ -4819,22 +4826,26 @@ for (const path of ["fresh", "lost", "not-created"]) {
         assert.equal(area.value, prompt);
         assert.equal(quoteCheckbox().checked, false);
         await user.click(quoteCheckbox());
-        assert.match(
-          screen.getByRole("blockquote").textContent,
-          /\n> A different handover message$/,
-        );
-        assert.doesNotMatch(
-          screen.getByRole("blockquote").textContent,
-          /> First/,
-        );
+        assert.deepEqual(quoteCards(), ["A different handover message"]);
       } else if (path === "lost") {
         await user.click(quoteCheckbox());
       }
-      const submitted =
-        area.value +
-        (quoteCheckbox().checked
-          ? "\n\n" + screen.getByRole("blockquote").textContent
-          : "");
+      // The quote says who wrote the message and when, before its words.
+      const sentAt = path === "fresh" ? 1700000001000 : 1700000000000;
+      const submitted = {
+        kind: "text",
+        text: area.value,
+        ...(quoteCheckbox().checked
+          ? {
+              quotes: [
+                {
+                  source: "inbox",
+                  text: `Ann · Agent Writer · ${new Date(sentAt).toISOString()} · #new\n${quoteCards()[0]}`,
+                },
+              ],
+            }
+          : {}),
+      };
       assert.equal(fixture.creations(), 0);
       await selectManualSubmissionWorkspace(user);
       fireEvent.keyDown(area, { key: "Enter", code: "Enter" });
@@ -4851,10 +4862,19 @@ for (const path of ["fresh", "lost", "not-created"]) {
       if (path === "fresh") {
         await fixture.created();
         await waitFor(() => assert.equal(fixture.inputs.length, 1));
-        assert.equal(fixture.inputs[0][2].text, submitted);
+        assert.deepEqual(fixture.inputs[0][2], submitted);
         fixture.snapshot.tasks = [fixture.task];
         await fixture.publish();
         assertSessionComposer();
+        // The view now asked for has the Task's page, and in it the message
+        // with its card.
+        await fixture.publish();
+        await until(
+          () =>
+            document.querySelector(".message-quote .quote-card-text")
+              ?.textContent === submitted.quotes[0].text,
+          "the sent message's card",
+        );
         await fixture.settle();
         await user.click(screen.getByRole("button", { name: /^Messages/ }));
         await user.click(await screen.findByRole("button", { name: /^Ann/ }));
@@ -4934,12 +4954,16 @@ for (const path of ["fresh", "lost", "not-created"]) {
         await waitFor(() =>
           assert.equal(
             document.querySelector(".composer-bar textarea").value,
-            submitted,
+            submitted.text,
           ),
         );
         assertSessionComposer();
         const recovered = document.querySelector(".composer-bar textarea");
-        assert.match(recovered.value, /> First\n> \n> Second$/);
+        assert.deepEqual(
+          quoteCards(),
+          submitted.quotes.map((quote) => quote.text),
+        );
+        assert.match(quoteCards()[0], /\nFirst\n\nSecond$/);
         assert.equal(fixture.inputs.length, 0);
         fireEvent.keyDown(recovered, { key: "Enter", code: "Enter" });
         await waitFor(() => assert.equal(fixture.inputs.length, 1));
@@ -5213,6 +5237,71 @@ test("a lost handoff creation the Host made moves its draft to the Task, even wh
     "the Task's Composer holds the handoff's message",
   );
   assert.equal(fixture.inputs.length, 0);
+});
+
+test("a recovered handoff keeps its own draft until the Task's is on disk", async (ctx) => {
+  const drafts = new Map();
+  const fixture = await renderSubmissionApp(ctx, { newTask: true, drafts });
+  ctx.mock.method(
+    TaskRequests.prototype,
+    "reconcileHandoff",
+    async () => fixture.task.id,
+  );
+  const user = await openInboxHandoff(ctx, fixture);
+  await user.click(
+    screen.getByRole("checkbox", { name: "Quote original message" }),
+  );
+  const area = document.querySelector(".composer-bar textarea");
+  const prompt = area.value;
+  await selectManualSubmissionWorkspace(user);
+  fireEvent.keyDown(area, { key: "Enter", code: "Enter" });
+  await until(() => fixture.creations() === 1, "the Task is created");
+  await fixture.loseCreationReply();
+  fixture.snapshot.tasks = [fixture.task];
+  const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
+  const write = BridgeClient.prototype.writeDraft;
+  const written = [];
+  ctx.mock.method(BridgeClient.prototype, "writeDraft", (slot, value) => {
+    written.push([slot.kind, value === null]);
+    // Full: the Host keeps what it had.
+    return slot.kind === "task" ? "quota_exceeded" : write(slot, value);
+  });
+  await user.click(
+    await screen.findByRole("button", { name: "Check creation result" }),
+  );
+  await fixture.publish();
+  await screen.findByText("The draft could not be saved. Check local storage.");
+  assert.equal(document.querySelector(".composer-bar textarea").value, prompt);
+  assert.equal(document.querySelectorAll(".composer-quote").length, 1);
+  const kept = (kind) =>
+    [...drafts.keys()].filter((key) => key.startsWith(kind + ":")).length;
+  assert.equal(kept("task"), 0);
+  assert.equal(kept("new_handoff"), 1);
+  assert.equal(kept("handoff"), 1);
+  assert.equal(
+    written.some(([kind, removed]) => kind !== "task" && removed),
+    false,
+  );
+});
+
+test("a handoff quotes its message beside a Skill or files, and not past the limit", async () => {
+  const { handoffInput } = await vite.ssrLoadModule(
+    "/src/features/composer/hooks/handoff.ts",
+  );
+  const message = { text: "Ann\nFirst", included: true };
+  const draft = { kind: "text", quotes: [], text: "reply" };
+  assert.equal(handoffInput(draft, { ...message, included: false }), draft);
+  assert.equal(handoffInput(draft, undefined), draft);
+  assert.deepEqual(handoffInput(draft, message), {
+    ...draft,
+    quotes: [{ source: "inbox", text: "Ann\nFirst" }],
+  });
+  const files = { ...draft, kind: "multimodal", attachments: [], skill: null };
+  assert.equal(handoffInput(files, message).quotes.length, 1);
+  assert.equal(
+    handoffInput({ ...draft, text: "x".repeat(256 * 1024) }, message),
+    null,
+  );
 });
 
 test("a lost handoff creation leaves a Task's draft that asks for its files again, and says both are kept", async (ctx) => {

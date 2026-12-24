@@ -609,10 +609,10 @@ test("project draft records retain an explicit directory with empty content", ()
   const quoted = persistedNewTaskDraft({
     directory: { kind: "project_default" },
     content: { kind: "text", quotes: [], text: "Continue #T-1" },
-    originalMessage: { quote: "> hi", included: true },
+    originalMessage: { text: "hi", included: true },
   });
   assert.deepEqual(restoredNewTaskDraft(quoted).originalMessage, {
-    quote: "> hi",
+    text: "hi",
     included: true,
   });
 });

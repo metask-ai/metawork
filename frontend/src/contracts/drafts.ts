@@ -53,7 +53,8 @@ export type WireDirectory =
   | { kind: "project_default" }
   | { kind: "explicit"; workspaceId: string | null };
 
-export type WireOriginalMessage = { quote: string; included: boolean };
+/** The inbox message as plain text, and whether the first input quotes it. */
+export type WireOriginalMessage = { text: string; included: boolean };
 
 export type WireTaskDraft = { draft: WireDraft };
 
@@ -241,11 +242,11 @@ function decodeNewDraft(
     if (!handoff)
       fail(`${path}.originalMessage`, "only a handoff quotes its message");
     const message = object(item.originalMessage, `${path}.originalMessage`, [
-      "quote",
+      "text",
       "included",
     ]);
     originalMessage = {
-      quote: stringValue(message.quote, `${path}.originalMessage.quote`),
+      text: stringValue(message.text, `${path}.originalMessage.text`),
       included: booleanValue(
         message.included,
         `${path}.originalMessage.included`,

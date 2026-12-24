@@ -9453,17 +9453,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .composer-source-quote input {
   accent-color: var(--ui-content-primary);
 }
-.composer-source-preview {
-  margin: 6px 12px 0;
-  padding-inline-start: 8px;
-  border-inline-start: 2px solid var(--ui-border);
-  max-height: 5em;
-  overflow: auto;
-  overflow-wrap: anywhere;
-  white-space: pre-wrap;
-  color: var(--ui-content-muted);
-  font-size: var(--text-label);
-}
 
 .ai-composer textarea {
   display: block;

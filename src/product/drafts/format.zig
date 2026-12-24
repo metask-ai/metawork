@@ -6,8 +6,9 @@
 //!
 //! Transition, registered as 草稿 schema 1 的读取 in
 //! docs/transition-compatibility.md: a file of schema 1, which releases
-//! 0.3.8 to 0.3.11 wrote, reads as a draft that quotes nothing. It is never
-//! written; the next write of its slot is of schema 2.
+//! 0.3.8 to 0.3.11 wrote, reads as a draft that quotes nothing, and an inbox
+//! message it kept with `> ` before each line reads without them. It is
+//! never written; the next write of its slot is of schema 2.
 
 const std = @import("std");
 const quote = @import("product_task_quote");
@@ -25,7 +26,7 @@ pub const max_text_bytes: usize = 512 * 1024;
 pub const max_skill_bytes: usize = 128 * 1024;
 pub const max_skill_field_bytes: usize = 64 * 1024;
 pub const max_skill_arguments: usize = 64;
-/// The quoted inbox message a handoff may add to its first input.
+/// The inbox message a handoff may quote in its first input.
 pub const max_quote_bytes: usize = 256 * 1024;
 /// The passages a draft quotes, together. The Composer holds a message, its
 /// quotes included, to the same.
@@ -138,7 +139,8 @@ pub const Draft = union(enum) { text: Text, skill: Skill };
 /// user chose (null is the Automatic Workspace).
 pub const Directory = union(enum) { project_default, explicit: ?u64 };
 
-pub const OriginalMessage = struct { quote: []const u8, included: bool };
+/// The inbox message as plain text, and whether the first input quotes it.
+pub const OriginalMessage = struct { text: []const u8, included: bool };
 
 pub const NewDraft = struct {
     directory: Directory,
@@ -187,7 +189,7 @@ pub fn validate(slot: Slot, value: Value) Error!void {
             try validateDraft(new.draft);
             if (new.directory == .explicit) if (new.directory.explicit) |id| if (id == 0) return error.InvalidDraft;
             if (new.original_message) |message| {
-                if (slot.new != .handoff or message.quote.len > max_quote_bytes or !std.unicode.utf8ValidateSlice(message.quote)) return error.InvalidDraft;
+                if (slot.new != .handoff or message.text.len > max_quote_bytes or !std.unicode.utf8ValidateSlice(message.text)) return error.InvalidDraft;
             }
         },
         .handoff => |record| try validateHandoff(record),
@@ -372,6 +374,17 @@ fn optionalId(value: std.json.Value) !?u64 {
     return if (value == .null) null else try idText(value);
 }
 
+/// Schema 1 only: a quoted message had `> ` before each of its lines.
+fn withoutQuoteMarks(arena: std.mem.Allocator, marked: []const u8) ![]const u8 {
+    var text: std.ArrayList(u8) = try .initCapacity(arena, marked.len);
+    var lines = std.mem.splitScalar(u8, marked, '\n');
+    while (lines.next()) |line| {
+        text.appendSliceAssumeCapacity(if (std.mem.startsWith(u8, line, "> ")) line["> ".len..] else line);
+        if (lines.index != null) text.appendAssumeCapacity('\n');
+    }
+    return text.items;
+}
+
 fn strings(arena: std.mem.Allocator, value: std.json.Value) ![]const []const u8 {
     const items = switch (value) {
         .array => |array| array.items,
@@ -408,8 +421,13 @@ fn decodeValue(arena: std.mem.Allocator, comptime case: Case, kind: std.meta.Tag
             const message_value = try member(object, comptime keyName(case, "original_message"));
             const message: ?OriginalMessage = if (message_value == .null) null else message: {
                 const message = try objectOf(message_value);
-                try exactKeys(message, &.{ "quote", "included" });
-                break :message .{ .quote = try string(try member(message, "quote")), .included = try boolean(try member(message, "included")) };
+                const text_key = if (legacy) "quote" else "text";
+                try exactKeys(message, &.{ text_key, "included" });
+                const text = try string(try member(message, text_key));
+                break :message .{
+                    .text = if (legacy) try withoutQuoteMarks(arena, text) else text,
+                    .included = try boolean(try member(message, "included")),
+                };
             };
             return .{ .new = .{
                 .directory = decoded_directory,
@@ -560,8 +578,8 @@ pub fn writeValue(comptime case: Case, stream: *std.json.Stringify, value: Value
             try stream.objectField(comptime keyName(case, "original_message"));
             if (new.original_message) |message| {
                 try stream.beginObject();
-                try stream.objectField("quote");
-                try stream.write(message.quote);
+                try stream.objectField("text");
+                try stream.write(message.text);
                 try stream.objectField("included");
                 try stream.write(message.included);
                 try stream.endObject();
@@ -678,7 +696,7 @@ test "drafts format: every slot kind round-trips through the file and the wire" 
     try roundTrip(.{ .new = .{ .handoff = op } }, .{ .new = .{
         .directory = .{ .explicit = 5 },
         .draft = .{ .text = .{ .text = "继续 #T-1" } },
-        .original_message = .{ .quote = "> Ana · #T-1\n> hi", .included = true },
+        .original_message = .{ .text = "Ana · #T-1\nhi", .included = true },
     } });
     try roundTrip(.{ .handoff = op }, .{ .handoff = .{
         .source = .{ .account = "a" ** 64, .referenced = "T-1", .canonical = "T-1" },
@@ -720,6 +738,9 @@ test "drafts format: anything not understood is refused" {
         .{ .{ .task = 1 }, "{\"schema\":1,\"draft\":{\"kind\":\"text\",\"text\":1,\"attachments_reload_required\":false}}" },
         .{ .{ .new = .unscoped }, "{\"schema\":1,\"directory\":{\"kind\":\"explicit\",\"workspace_id\":\"0\"},\"draft\":{\"kind\":\"text\",\"text\":\"\",\"attachments_reload_required\":false},\"original_message\":null}" },
         .{ .{ .new = .unscoped }, "{\"schema\":1,\"directory\":{\"kind\":\"explicit\",\"workspace_id\":\"07\"},\"draft\":{\"kind\":\"text\",\"text\":\"\",\"attachments_reload_required\":false},\"original_message\":null}" },
+        // The message lost its marks with the second schema.
+        .{ .{ .new = .{ .handoff = op } }, "{\"schema\":2,\"directory\":{\"kind\":\"project_default\"},\"draft\":{\"kind\":\"text\",\"text\":\"\",\"quotes\":[],\"attachments_reload_required\":false},\"original_message\":{\"quote\":\"q\",\"included\":true}}" },
+        .{ .{ .new = .{ .handoff = op } }, "{\"schema\":1,\"directory\":{\"kind\":\"project_default\"},\"draft\":{\"kind\":\"text\",\"text\":\"\",\"attachments_reload_required\":false},\"original_message\":{\"text\":\"q\",\"included\":true}}" },
         // Only a handoff's slot quotes the inbox message.
         .{ .{ .new = .unscoped }, "{\"schema\":1,\"directory\":{\"kind\":\"project_default\"},\"draft\":{\"kind\":\"text\",\"text\":\"\",\"attachments_reload_required\":false},\"original_message\":{\"quote\":\"q\",\"included\":true}}" },
         .{ .{ .handoff = op }, "{\"schema\":1,\"source\":{\"account\":\"ab\",\"referenced\":\"T\",\"canonical\":\"T\"},\"title\":null,\"aliases\":[],\"model\":null,\"pending_workspace\":null}" },
@@ -735,6 +756,22 @@ test "drafts format: anything not understood is refused" {
     const task_bytes = try encodeFile(testing.allocator, .{ .task = .{ .text = .{ .text = "x" } } });
     defer testing.allocator.free(task_bytes);
     try testing.expectError(error.InvalidDraft, decodeFile(arena, .{ .new = .unscoped }, task_bytes));
+}
+
+test "drafts format: an inbox message of schema 1 loses one mark on each line" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    for ([_][2][]const u8{
+        .{ "> Ana · #T-1\\n> \\n> > nested\\n> end", "Ana · #T-1\n\n> nested\nend" },
+        // Never written so, and still kept whole.
+        .{ "Ana\\n>x\\n", "Ana\n>x\n" },
+        .{ "", "" },
+    }) |case| {
+        const bytes = try std.fmt.allocPrint(arena_state.allocator(), "{{\"schema\":1,\"directory\":{{\"kind\":\"project_default\"}},\"draft\":{{\"kind\":\"text\",\"text\":\"\",\"attachments_reload_required\":false}},\"original_message\":{{\"quote\":\"{s}\",\"included\":true}}}}", .{case[0]});
+        const value = try decodeFile(arena_state.allocator(), .{ .new = .{ .handoff = "0123456789abcdef0123456789abcdef".* } }, bytes);
+        try testing.expectEqualStrings(case[1], value.new.original_message.?.text);
+        try testing.expect(value.new.original_message.?.included);
+    }
 }
 
 test "drafts format: limits hold at their edge" {
