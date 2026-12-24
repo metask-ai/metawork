@@ -1,8 +1,8 @@
 //! Application settings the user decides: the display language, whether
 //! automatic error reports go out, and whether the model setup introduction
-//! was handled. The Host keeps them in `<data>/settings/settings.json`
-//! (schema 1) through the Foundation fs port; the Renderer keeps none of
-//! them. A field that is absent is one the user has not decided.
+//! was handled. The Host keeps them in `settings.json` (schema 1); the
+//! Renderer keeps none of them. A field that is absent is one the user has
+//! not decided.
 //!
 //! Automatic error reports are off whenever the user's choice cannot be
 //! known: when the store is unavailable, and after an undecodable file was
@@ -14,14 +14,9 @@ const std = @import("std");
 const fs = @import("metawork_fs_contract");
 const config_file = @import("config_file");
 const log = @import("metawork_log_contract");
-const data_directories = @import("data_directories.zig");
 
-pub const directory_name = data_directories.Directory.settings.name();
-pub const file_name = "settings.json";
 pub const schema: u32 = 1;
 pub const max_file_bytes = 4096;
-
-const prefix = fs.Prefix.init("settings");
 
 pub const Language = enum { @"en-US", @"zh-CN", pseudo };
 
@@ -38,8 +33,8 @@ pub const View = struct {
     display_language: ?Language,
     automatic_error_reports: bool,
     model_setup_introduced: bool,
-    /// False when the settings directory or file cannot be used: changes
-    /// are then refused rather than written over a file not understood.
+    /// False when the settings file cannot be used: changes are then refused
+    /// rather than written over a file not understood.
     available: bool,
 };
 
@@ -65,38 +60,23 @@ fn commitOrigin(err: CommitError) log.Origin {
 
 pub const Store = struct {
     allocator: std.mem.Allocator,
-    io: std.Io,
-    files: fs.Files,
     log_sink: ?log.Sink,
-    /// The settings directory; null while the store is unavailable.
-    dir: ?std.Io.Dir = null,
+    /// Null while the store is unavailable.
+    file: ?config_file.File = null,
     values: Values = .{},
     /// Where the last failed write stopped, for the caller's log record.
     last_failure: ?fs.Diagnostic = null,
 
-    /// Opens or creates the settings directory at the absolute `directory`
-    /// and reads the file. Never fails: an unusable store is reported and
-    /// stays unavailable.
-    pub fn open(
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        files: fs.Files,
-        directory: []const u8,
-        log_sink: ?log.Sink,
-    ) Store {
-        var store: Store = .{ .allocator = allocator, .io = io, .files = files, .log_sink = log_sink };
-        store.load(directory) catch |err| {
-            if (store.dir) |dir| dir.close(io);
-            store.dir = null;
+    /// Reads `file`, or takes why it cannot be used in this launch. Never
+    /// fails: an unusable store is reported and stays unavailable.
+    pub fn open(allocator: std.mem.Allocator, file: anyerror!config_file.File, log_sink: ?log.Sink) Store {
+        var store: Store = .{ .allocator = allocator, .log_sink = log_sink };
+        store.load(file) catch |err| {
+            store.file = null;
             store.values = .{};
             log.storageOpenFailed(log_sink, .settings, err);
         };
         return store;
-    }
-
-    pub fn deinit(self: *Store) void {
-        if (self.dir) |dir| dir.close(self.io);
-        self.* = undefined;
     }
 
     pub fn view(self: *const Store) View {
@@ -104,25 +84,25 @@ pub const Store = struct {
             .display_language = self.values.display_language,
             .automatic_error_reports = self.automaticReportsAllowed(),
             .model_setup_introduced = self.values.model_setup_introduced orelse false,
-            .available = self.dir != null,
+            .available = self.file != null,
         };
     }
 
     /// Whether an automatic report may go out now. Unknown is no.
     pub fn automaticReportsAllowed(self: *const Store) bool {
-        if (self.dir == null) return false;
+        if (self.file == null) return false;
         return self.values.automatic_error_reports orelse true;
     }
 
-    /// Writes `candidate` durably, then adopts it. A failed write changes
-    /// nothing in memory.
+    /// Writes `candidate`, then adopts it. A write that failed, or that
+    /// nobody can say happened, changes nothing in memory.
     pub fn commit(self: *Store, candidate: Values) CommitError!void {
         self.last_failure = null;
-        const dir = self.dir orelse return error.Unavailable;
+        const file = self.file orelse return error.Unavailable;
         const bytes = try encode(self.allocator, candidate);
         defer self.allocator.free(bytes);
         var diagnostic: fs.Diagnostic = undefined;
-        self.files.replace(self.io, dir, file_name, prefix, bytes, &diagnostic) catch |err| {
+        file.save(self.allocator, bytes, &diagnostic).check() catch |err| {
             self.last_failure = diagnostic;
             return err;
         };
@@ -147,7 +127,7 @@ pub const Store = struct {
     /// over from somewhere the user decided before (an older release's
     /// storage). Unavailable when nothing can be recorded.
     pub fn fillUndecided(self: *Store, values: Values) CommitError!void {
-        if (self.dir == null) return error.Unavailable;
+        if (self.file == null) return error.Unavailable;
         var candidate = self.values;
         var changed = false;
         inline for (.{ "display_language", "automatic_error_reports", "model_setup_introduced" }) |field| {
@@ -159,19 +139,10 @@ pub const Store = struct {
         if (changed) try self.commit(candidate);
     }
 
-    fn load(self: *Store, directory: []const u8) !void {
-        self.dir = try data_directories.open(self.io, self.files, directory, .{ .iterate = true });
-        const dir = self.dir.?;
-        _ = self.files.sweep(self.io, dir, prefix);
-        const file: config_file.File = .{
-            .config = .settings,
-            .io = self.io,
-            .dir = dir,
-            .name = file_name,
-            .max_bytes = max_file_bytes,
-            .recovery = .{ .files = self.files, .log_sink = self.log_sink },
-        };
-        const bytes = try file.load(self.allocator) orelse return self.startWithoutFile();
+    fn load(self: *Store, available: anyerror!config_file.File) !void {
+        const file = try available;
+        self.file = file;
+        const bytes = try file.load(self.allocator, max_file_bytes) orelse return self.startWithoutFile();
         defer self.allocator.free(bytes);
         self.values = decode(self.allocator, bytes) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -185,7 +156,7 @@ pub const Store = struct {
     /// A new user, or one whose file was set aside. The latter may have
     /// turned automatic reports off in the file just lost, so they are off.
     fn startWithoutFile(self: *Store) !void {
-        if (!try config_file.hasCopy(self.io, self.dir.?, .settings)) return;
+        if (!try self.file.?.hasCopy()) return;
         self.values = .{ .automatic_error_reports = false };
         // Best effort: if this write fails, the copy keeps the next launch
         // from taking the user for a new one.
@@ -219,23 +190,25 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !Values {
 
 const testing = std.testing;
 const fs_engine = @import("metawork_fs_engine");
+const file_name = config_file.Config.settings.fileName();
 
-/// The store of a test whose data directory is `data_root`.
-pub fn openForTest(files: fs.Files, data_root: std.Io.Dir, log_sink: ?log.Sink) Store {
-    const root = data_root.realPathFileAlloc(testing.io, ".", testing.allocator) catch unreachable;
-    defer testing.allocator.free(root);
-    const directory = data_directories.path(testing.allocator, root, .settings) catch unreachable;
-    defer testing.allocator.free(directory);
-    return Store.open(testing.allocator, testing.io, files, directory, log_sink);
+/// The store of a test whose settings file is in `directory`, borrowed.
+pub fn openForTest(files: fs.Files, directory: []const u8, log_sink: ?log.Sink) Store {
+    var file = config_file.testing.file(.settings, directory);
+    file.files = files;
+    file.log_sink = log_sink;
+    return Store.open(testing.allocator, file, log_sink);
 }
 
 const Fixture = struct {
     tmp: testing.TmpDir,
     engine: fs_engine.Engine,
+    directory: config_file.testing.Directory,
 
     fn init(self: *Fixture) void {
-        self.tmp = testing.tmpDir(.{});
+        self.tmp = testing.tmpDir(.{ .iterate = true });
         self.engine.init(testing.io);
+        self.directory = config_file.testing.Directory.of(self.tmp.dir) catch unreachable;
     }
 
     fn deinit(self: *Fixture) void {
@@ -244,20 +217,20 @@ const Fixture = struct {
     }
 
     fn open(self: *Fixture) Store {
-        return openForTest(self.engine.files(0), self.tmp.dir, null);
+        return openForTest(self.engine.files(0), self.directory.path(), null);
     }
 
     fn writeSettings(self: *Fixture, bytes: []const u8) !void {
-        try self.tmp.dir.createDirPath(testing.io, directory_name);
-        var dir = try self.tmp.dir.openDir(testing.io, directory_name, .{});
-        defer dir.close(testing.io);
-        try dir.writeFile(testing.io, .{ .sub_path = file_name, .data = bytes });
+        try self.tmp.dir.writeFile(testing.io, .{ .sub_path = file_name, .data = bytes });
+    }
+
+    /// Something is in the file's place that no store can read.
+    fn block(self: *Fixture) !void {
+        try self.tmp.dir.createDir(testing.io, file_name, .default_dir);
     }
 
     fn quarantineCount(self: *Fixture) !usize {
-        var dir = try self.tmp.dir.openDir(testing.io, directory_name, .{ .iterate = true });
-        defer dir.close(testing.io);
-        var it = dir.iterate();
+        var it = self.tmp.dir.iterate();
         var count: usize = 0;
         while (try it.next(testing.io)) |entry| {
             if (std.mem.endsWith(u8, entry.name, ".unseen.quarantine")) count += 1;
@@ -271,7 +244,6 @@ test "settings: a user who never had a settings file sends automatic reports" {
     fixture.init();
     defer fixture.deinit();
     var store = fixture.open();
-    defer store.deinit();
     const view = store.view();
     try testing.expect(view.available);
     try testing.expect(view.automatic_error_reports);
@@ -285,15 +257,13 @@ test "settings: decisions survive a reopen and absent fields stay undecided" {
     defer fixture.deinit();
     {
         var store = fixture.open();
-        defer store.deinit();
         try store.commit(.{ .display_language = .@"zh-CN", .automatic_error_reports = false });
     }
     var store = fixture.open();
-    defer store.deinit();
     try testing.expectEqual(Language.@"zh-CN", store.view().display_language.?);
     try testing.expect(!store.automaticReportsAllowed());
     try testing.expect(store.values.model_setup_introduced == null);
-    const bytes = try fixture.tmp.dir.readFileAlloc(testing.io, directory_name ++ "/" ++ file_name, testing.allocator, .limited(max_file_bytes));
+    const bytes = try fixture.tmp.dir.readFileAlloc(testing.io, file_name, testing.allocator, .limited(max_file_bytes));
     defer testing.allocator.free(bytes);
     try testing.expectEqualStrings("{\"schema\":1,\"display_language\":\"zh-CN\",\"automatic_error_reports\":false}", bytes);
 }
@@ -310,15 +280,13 @@ test "settings: a damaged file is set aside and automatic reports turn off" {
         try fixture.writeSettings(damaged);
         {
             var store = fixture.open();
-            defer store.deinit();
             try testing.expect(store.view().available);
             try testing.expect(!store.automaticReportsAllowed());
             try testing.expect(!store.view().automatic_error_reports);
         }
         try testing.expectEqual(@as(usize, 1), try fixture.quarantineCount());
         // The off decision was written, so it holds on the next launch.
-        var store = fixture.open();
-        defer store.deinit();
+        const store = fixture.open();
         try testing.expectEqual(false, store.values.automatic_error_reports.?);
     }
 }
@@ -329,13 +297,11 @@ test "settings: a file that cannot be read is never written over" {
     defer fixture.deinit();
     const saved = "{\"schema\":1,\"automatic_error_reports\":false}";
     try fixture.writeSettings(saved);
-    var dir = try fixture.tmp.dir.openDir(testing.io, directory_name, .{});
-    defer dir.close(testing.io);
+    const dir = fixture.tmp.dir;
     {
         var unreadable = try config_file.testing.Unreadable.hold(dir, file_name);
         defer unreadable.release();
         var store = fixture.open();
-        defer store.deinit();
         try testing.expect(!store.view().available);
         try testing.expect(!store.automaticReportsAllowed());
         try testing.expectError(error.Unavailable, store.commit(.{ .automatic_error_reports = true }));
@@ -351,14 +317,10 @@ test "settings: a set-aside file keeps automatic reports off even when the rewri
     fixture.init();
     defer fixture.deinit();
     try fixture.writeSettings("not json");
-    {
-        var store = fixture.open();
-        defer store.deinit();
-    }
+    _ = fixture.open();
     // As if the rewrite after setting it aside had failed.
-    try fixture.tmp.dir.deleteFile(testing.io, directory_name ++ "/" ++ file_name);
+    try fixture.tmp.dir.deleteFile(testing.io, file_name);
     var store = fixture.open();
-    defer store.deinit();
     try testing.expect(!store.automaticReportsAllowed());
     // A choice the user makes again is kept.
     try store.commit(.{ .automatic_error_reports = true });
@@ -380,10 +342,8 @@ test "settings: an unavailable store refuses changes and sends no automatic repo
     var fixture: Fixture = undefined;
     fixture.init();
     defer fixture.deinit();
-    // A file where the settings directory belongs.
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = directory_name, .data = "" });
+    try fixture.block();
     var store = fixture.open();
-    defer store.deinit();
     try testing.expect(!store.view().available);
     try testing.expect(!store.automaticReportsAllowed());
     try testing.expectError(error.Unavailable, store.commit(.{ .model_setup_introduced = true }));
@@ -394,8 +354,7 @@ test "settings: a change that cannot be written is recorded once with where it s
     fixture.init();
     defer fixture.deinit();
     var records: log.testing.Records = .{ .only = .@"settings.operation_failed" };
-    var store = openForTest(fixture.engine.files(0), fixture.tmp.dir, records.sink());
-    defer store.deinit();
+    var store = openForTest(fixture.engine.files(0), fixture.directory.path(), records.sink());
     {
         fs_engine.testing.arm(.{ .step = .write, .action = .{ .fail = error.NoSpace } });
         defer fs_engine.testing.disarm();
@@ -414,11 +373,37 @@ test "settings: a change that cannot be written is recorded once with where it s
     var blocked: Fixture = undefined;
     blocked.init();
     defer blocked.deinit();
-    try blocked.tmp.dir.writeFile(testing.io, .{ .sub_path = directory_name, .data = "" });
-    var unavailable = openForTest(blocked.engine.files(0), blocked.tmp.dir, records.sink());
-    defer unavailable.deinit();
+    try blocked.block();
+    var unavailable = openForTest(blocked.engine.files(0), blocked.directory.path(), records.sink());
     unavailable.recordCommitFailure(.update, error.Unavailable);
     try testing.expectEqual(@as(usize, 1), records.count);
+}
+
+test "settings: a change nobody could confirm is kept by the next one when the file holds it" {
+    var fixture: Fixture = undefined;
+    fixture.init();
+    defer fixture.deinit();
+    var store = fixture.open();
+    {
+        // Replaced, and then not confirmed.
+        fs_engine.testing.arm(.{ .step = .sync_parent, .action = .{ .fail = error.InUse } });
+        defer fs_engine.testing.disarm();
+        try store.commit(.{ .automatic_error_reports = false });
+    }
+    try testing.expect(!store.automaticReportsAllowed());
+    var next = store.values;
+    next.display_language = .@"zh-CN";
+    try store.commit(next);
+    // The file holds something else: not saved, and nothing is adopted.
+    const file = store.file.?;
+    store.file = config_file.testing.unwritten(file);
+    next.automatic_error_reports = true;
+    try testing.expectError(error.OutcomeUnknown, store.commit(next));
+    try testing.expectEqual(fs.Step.sync_parent, store.last_failure.?.step);
+    try testing.expect(!store.automaticReportsAllowed());
+    const reopened = fixture.open();
+    try testing.expectEqual(false, reopened.values.automatic_error_reports.?);
+    try testing.expectEqual(Language.@"zh-CN", reopened.values.display_language.?);
 }
 
 test "settings: values carried over fill only what the user has not decided" {
@@ -426,7 +411,6 @@ test "settings: values carried over fill only what the user has not decided" {
     fixture.init();
     defer fixture.deinit();
     var store = fixture.open();
-    defer store.deinit();
     try store.commit(.{ .display_language = .@"en-US" });
     try store.fillUndecided(.{ .display_language = .@"zh-CN", .automatic_error_reports = false, .model_setup_introduced = true });
     try testing.expectEqual(Language.@"en-US", store.values.display_language.?);
@@ -437,7 +421,6 @@ test "settings: values carried over fill only what the user has not decided" {
     try store.fillUndecided(.{ .automatic_error_reports = false });
     try testing.expect(store.automaticReportsAllowed());
     var reopened = fixture.open();
-    defer reopened.deinit();
     try testing.expect(reopened.automaticReportsAllowed());
 }
 
@@ -445,8 +428,7 @@ test "settings: values carried over are refused while nothing can be recorded" {
     var fixture: Fixture = undefined;
     fixture.init();
     defer fixture.deinit();
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = directory_name, .data = "" });
+    try fixture.block();
     var store = fixture.open();
-    defer store.deinit();
     try testing.expectError(error.Unavailable, store.fillUndecided(.{ .automatic_error_reports = false }));
 }

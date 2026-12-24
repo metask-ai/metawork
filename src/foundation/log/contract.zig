@@ -673,6 +673,12 @@ pub fn storageFailureOrigin(err: anyerror) Origin {
         error.BadPathName,
         error.DirNotEmpty,
         error.FileSystem,
+        // The same facts as the fs family names them.
+        error.NoSpace,
+        error.NotFound,
+        error.WrongKind,
+        error.InUse,
+        error.Unsupported,
         // A system credential store that is locked, or refuses the program.
         error.CredentialStoreLocked,
         error.CredentialStoreAccessDenied,

@@ -2,10 +2,8 @@
 
 const std = @import("std");
 const config_file = @import("config_file");
-const builtin = @import("builtin");
 
 pub const schema_version: u8 = 1;
-pub const file_name = "skill-enablement.json";
 pub const max_store_bytes: usize = 512 * 1024;
 
 pub const Limits = struct {
@@ -27,7 +25,6 @@ pub const Error = std.mem.Allocator.Error || error{
 };
 
 pub const FileStoreError = std.mem.Allocator.Error || error{
-    DirectoryUnavailable,
     ReadFailed,
     WriteFailed,
     PersistenceOutcomeUnknown,
@@ -285,23 +282,7 @@ pub const Store = struct {
 };
 
 pub const FileStore = struct {
-    io: std.Io,
-    dir: std.Io.Dir,
-    recovery: ?config_file.Recovery = null,
-
-    pub fn init(io: std.Io, absolute_directory: []const u8) FileStoreError!FileStore {
-        if (!std.fs.path.isAbsolute(absolute_directory)) return error.DirectoryUnavailable;
-        const dir = std.Io.Dir.cwd().createDirPathOpen(io, absolute_directory, .{
-            .open_options = .{ .follow_symlinks = false },
-            .permissions = directoryPermissions(),
-        }) catch return error.DirectoryUnavailable;
-        return .{ .io = io, .dir = dir };
-    }
-
-    pub fn deinit(self: *FileStore) void {
-        self.dir.close(self.io);
-        self.* = undefined;
-    }
+    file: config_file.File,
 
     pub fn loadAlloc(self: *FileStore, allocator: std.mem.Allocator) FileStoreError!?[]u8 {
         return self.loadAllocWithCause(allocator) catch |err| switch (err) {
@@ -311,23 +292,12 @@ pub const FileStore = struct {
     }
 
     pub fn loadAllocWithCause(self: *FileStore, allocator: std.mem.Allocator) !?[]u8 {
-        return self.configFile().load(allocator);
+        return self.file.load(allocator, max_store_bytes);
     }
 
     /// Sets the file aside when its bytes could not be decoded.
     pub fn setAside(self: *FileStore, reason: anyerror) !void {
-        return self.configFile().setAside(reason);
-    }
-
-    /// Before the first read: how to set the file aside, and nothing left of
-    /// a write that was interrupted.
-    pub fn adopt(self: *FileStore, recovery: config_file.Recovery) void {
-        self.recovery = recovery;
-        self.configFile().sweep();
-    }
-
-    fn configFile(self: *FileStore) config_file.File {
-        return .{ .config = .skill_enablement, .io = self.io, .dir = self.dir, .name = file_name, .max_bytes = max_store_bytes, .recovery = self.recovery };
+        return self.file.setAside(reason);
     }
 
     pub fn commit(self: *FileStore, bytes: []const u8) FileStoreError!void {
@@ -339,51 +309,7 @@ pub const FileStore = struct {
 
     pub fn commitWithCause(self: *FileStore, bytes: []const u8) !void {
         if (bytes.len == 0 or bytes.len > max_store_bytes) return error.WriteFailed;
-        var random: [8]u8 = undefined;
-        try std.Io.randomSecure(self.io, &random);
-        const random_hex = std.fmt.bytesToHex(random, .lower);
-        var temp_name_storage: [64]u8 = undefined;
-        var writer = std.Io.Writer.fixed(&temp_name_storage);
-        try writer.print(".{s}.{s}.tmp", .{ self.configFile().config.stem(), random_hex });
-        const temp_name = writer.buffered();
-        const file = try self.dir.createFile(self.io, temp_name, .{
-            .exclusive = true,
-            .permissions = privateFilePermissions(),
-            .resolve_beneath = true,
-        });
-        var file_open = true;
-        var temp_exists = true;
-        defer {
-            if (file_open) file.close(self.io);
-            if (temp_exists) self.dir.deleteFile(self.io, temp_name) catch {};
-        }
-        try file.writeStreamingAll(self.io, bytes);
-        try file.sync(self.io);
-        file.close(self.io);
-        file_open = false;
-        try self.dir.rename(temp_name, self.dir, file_name, self.io);
-        temp_exists = false;
-        if (!self.syncCommit()) return error.PersistenceOutcomeUnknown;
-    }
-
-    fn syncCommit(self: *FileStore) bool {
-        if (builtin.os.tag == .windows) {
-            const file = self.dir.openFile(self.io, file_name, .{
-                .mode = .read_write,
-                .allow_directory = false,
-                .follow_symlinks = false,
-                .resolve_beneath = true,
-            }) catch return false;
-            defer file.close(self.io);
-            file.sync(self.io) catch return false;
-            return true;
-        }
-        const directory_file: std.Io.File = .{
-            .handle = self.dir.handle,
-            .flags = .{ .nonblocking = false },
-        };
-        directory_file.sync(self.io) catch return false;
-        return true;
+        try self.file.commit(bytes);
     }
 };
 
@@ -617,14 +543,6 @@ fn jsonString(writer: *std.Io.Writer, value: []const u8) !void {
     try std.json.Stringify.value(value, .{}, writer);
 }
 
-fn directoryPermissions() std.Io.File.Permissions {
-    return if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700);
-}
-
-fn privateFilePermissions() std.Io.File.Permissions {
-    return if (builtin.os.tag == .windows) .default_file else .fromMode(0o600);
-}
-
 test "User defaults stamp every Workspace with one global revision" {
     var store = try Store.init(std.testing.allocator, .{
         .max_policy_key_bytes = 64,
@@ -816,8 +734,7 @@ test "workspace overrides survive reopening a file with hundreds of directories"
     const path = try temp.dir.realPathFileAlloc(std.testing.io, ".", a);
     defer a.free(path);
     {
-        var file = try FileStore.init(std.testing.io, path);
-        defer file.deinit();
+        var file: FileStore = .{ .file = config_file.testing.file(.skill_enablement, path) };
         var store = try Store.init(a, limits);
         defer store.deinit();
         for (1..202) |id| _ = try store.applyWorkspace(.{
@@ -830,8 +747,7 @@ test "workspace overrides survive reopening a file with hundreds of directories"
         defer a.free(output);
         try file.commit(try encode(output, &store));
     }
-    var file = try FileStore.init(std.testing.io, path);
-    defer file.deinit();
+    var file: FileStore = .{ .file = config_file.testing.file(.skill_enablement, path) };
     const bytes = (try file.loadAlloc(a)).?;
     defer a.free(bytes);
     var restored = try decode(a, bytes, limits);
@@ -853,8 +769,7 @@ test "Skill enablement file store atomically restores committed bytes" {
         std.testing.allocator,
     );
     defer std.testing.allocator.free(absolute);
-    var file_store = try FileStore.init(std.testing.io, absolute);
-    defer file_store.deinit();
+    var file_store: FileStore = .{ .file = config_file.testing.file(.skill_enablement, absolute) };
     const expected =
         "{\"schema\":1,\"last_revision\":2,\"user\":{\"policy_revision\":2,\"disabled_skill_policy_keys\":[\"review\"]},\"workspaces\":[{\"workspace_id\":7,\"policy_revision\":2,\"enabled_override_skill_policy_keys\":[],\"disabled_override_skill_policy_keys\":[]}]}";
     try file_store.commit(expected);

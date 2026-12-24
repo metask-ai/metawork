@@ -3,6 +3,7 @@
 //! consuming only narrow external effect ports.
 
 const std = @import("std");
+const config_file = @import("config_file");
 const builtin = @import("builtin");
 const agent = @import("metawork_agent_contract");
 const catalog = @import("product_skill_catalog");
@@ -2776,10 +2777,8 @@ fn exerciseManagementCommitFailure(
     defer staging.cleanup();
     var persistence_dir = std.testing.tmpDir(.{});
     defer persistence_dir.cleanup();
-    var persistence: management.FileStore = .{
-        .io = std.testing.io,
-        .dir = persistence_dir.dir,
-    };
+    const persistence_path: config_file.testing.Directory = try .of(persistence_dir.dir);
+    var persistence: management.FileStore = .{ .file = persistence_path.file(.skill_installations) };
     var home_path_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const home_path_len = try home.dir.realPath(std.testing.io, &home_path_storage);
     var source_path_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -2908,7 +2907,8 @@ test "retiring a Workspace id drops policy and provenance in both stores and kee
     defer storage.cleanup();
     var enablement_dir = std.testing.tmpDir(.{});
     defer enablement_dir.cleanup();
-    var persistence: management.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
+    const persistence_path: config_file.testing.Directory = try .of(storage.dir);
+    var persistence: management.FileStore = .{ .file = persistence_path.file(.skill_installations) };
     var runtime = try Runtime.init(std.testing.io, std.testing.allocator, harness.effectPorts(), .{
         .state = .{
             .management = .{ .file_store = &persistence, .staging_root = staging_path_storage[0..staging_path_len] },
@@ -2916,7 +2916,8 @@ test "retiring a Workspace id drops policy and provenance in both stores and kee
         .canonical_user_home = "/home/tester",
     }, .{ .max_assets = 8, .max_policy_key_bytes = 64 });
     defer runtime.deinit();
-    var enablement_file: enablement.FileStore = .{ .io = std.testing.io, .dir = enablement_dir.dir };
+    const enablement_file_path: config_file.testing.Directory = try .of(enablement_dir.dir);
+    var enablement_file: enablement.FileStore = .{ .file = enablement_file_path.file(.skill_enablement) };
     runtime.testSetEnablementPersistence(&enablement_file);
     const transactions = &runtime.state.transactions.?;
     for ([_]u64{ 9, 11 }) |workspace_id| {
@@ -2988,7 +2989,8 @@ test "rename failures recover only their asset and explicit retry preserves admi
             const home_path = home_buffer[0..try home.dir.realPath(std.testing.io, &home_buffer)];
             var source_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const source_path = source_buffer[0..try source.dir.realPath(std.testing.io, &source_buffer)];
-            var persistence: management.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
+            const persistence_path: config_file.testing.Directory = try .of(storage.dir);
+            var persistence: management.FileStore = .{ .file = persistence_path.file(.skill_installations) };
             var runtime = try Runtime.init(std.testing.io, std.testing.allocator, harness.effectPorts(), .{
                 .state = .{
                     .management = .{ .file_store = &persistence, .staging_root = source_path },
@@ -3182,7 +3184,8 @@ test "recovery persistence failure freezes ahead memory and restarts from strict
         const home_path = home_buffer[0..try home.dir.realPath(std.testing.io, &home_buffer)];
         var source_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const source_path = source_buffer[0..try source.dir.realPath(std.testing.io, &source_buffer)];
-        var persistence: management.FileStore = .{ .io = std.testing.io, .dir = storage.dir };
+        const persistence_path: config_file.testing.Directory = try .of(storage.dir);
+        var persistence: management.FileStore = .{ .file = persistence_path.file(.skill_installations) };
         var configuration: Configuration = .{
             .state = .{
                 .management = .{ .file_store = &persistence, .staging_root = source_path },
@@ -3247,10 +3250,8 @@ test "management mutation and failed catalog reconciliation stay inside Runtime"
     defer staging.cleanup();
     var persistence_dir = std.testing.tmpDir(.{});
     defer persistence_dir.cleanup();
-    var persistence: management.FileStore = .{
-        .io = std.testing.io,
-        .dir = persistence_dir.dir,
-    };
+    const persistence_path: config_file.testing.Directory = try .of(persistence_dir.dir);
+    var persistence: management.FileStore = .{ .file = persistence_path.file(.skill_installations) };
     var home_path_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const home_path_len = try home.dir.realPath(std.testing.io, &home_path_storage);
     const home_path = home_path_storage[0..home_path_len];
@@ -3438,10 +3439,8 @@ test "installed definition read and export resolve managed root inside Runtime" 
 
     var persistence_dir = std.testing.tmpDir(.{});
     defer persistence_dir.cleanup();
-    var persistence: management.FileStore = .{
-        .io = std.testing.io,
-        .dir = persistence_dir.dir,
-    };
+    const persistence_path: config_file.testing.Directory = try .of(persistence_dir.dir);
+    var persistence: management.FileStore = .{ .file = persistence_path.file(.skill_installations) };
     var staging = std.testing.tmpDir(.{});
     defer staging.cleanup();
     var export_dir = std.testing.tmpDir(.{});
@@ -4038,7 +4037,8 @@ test "import preparation binds revision source and target while managed updates 
     defer staging.cleanup();
     var persistence_dir = std.testing.tmpDir(.{});
     defer persistence_dir.cleanup();
-    var persistence: management.FileStore = .{ .io = std.testing.io, .dir = persistence_dir.dir };
+    const persistence_path: config_file.testing.Directory = try .of(persistence_dir.dir);
+    var persistence: management.FileStore = .{ .file = persistence_path.file(.skill_installations) };
     const home_path = try home.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(home_path);
     const source_path = try source.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
@@ -4116,7 +4116,8 @@ test "managed imports bind source grants and publish effective bytes through exp
     defer output.cleanup();
     var persistence_dir = std.testing.tmpDir(.{});
     defer persistence_dir.cleanup();
-    var persistence: management.FileStore = .{ .io = std.testing.io, .dir = persistence_dir.dir };
+    const persistence_path: config_file.testing.Directory = try .of(persistence_dir.dir);
+    var persistence: management.FileStore = .{ .file = persistence_path.file(.skill_installations) };
     const home_path = try home.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(home_path);
     const source_path = try source.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
@@ -4202,7 +4203,8 @@ test "managed imports bind source grants and publish effective bytes through exp
     defer archive_home.cleanup();
     const archive_home_path = try archive_home.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(archive_home_path);
-    var archive_store: management.FileStore = .{ .io = std.testing.io, .dir = archive_home.dir };
+    const archive_store_path: config_file.testing.Directory = try .of(archive_home.dir);
+    var archive_store: management.FileStore = .{ .file = archive_store_path.file(.skill_installations) };
     var archive_harness: TestHarness = .{};
     var archive_runtime = try Runtime.init(std.testing.io, std.testing.allocator, archive_harness.effectPorts(), .{
         .state = .{ .management = .{ .file_store = &archive_store, .staging_root = staging_path } },

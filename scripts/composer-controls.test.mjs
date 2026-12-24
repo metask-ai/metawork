@@ -3307,8 +3307,12 @@ test("the narrow model menu offers the selected model's efforts inside details",
     within(details)
       .getAllByRole("heading", { level: 4 })
       .map((h) => h.textContent),
-    ["Capabilities", "Reasoning effort"],
+    ["Reasoning effort"],
   );
+  const inputs = within(details).getByRole("group", { name: "Input types" });
+  assert.equal(inputs.textContent, "Not provided");
+  assert.equal(inputs.querySelector("[data-input]"), null);
+  assert.equal(inputs.nextElementSibling, group.parentElement);
   const radios = within(group).getAllByRole("radio");
   // Only the declared efforts, in order: no Default and no reasoning off.
   assert.deepEqual(
@@ -3353,8 +3357,8 @@ test("the narrow model menu offers the selected model's efforts inside details",
 
 test("the wide model menu previews each model's efforts and only edits the selected model", async (ctx) => {
   // Move the same menu without remounting it. A right-side gap of exactly
-  // 260 px + 12 px + 12 px must fit even on a sub-1100 px window.
-  let left = 356;
+  // 260 px + 4 px + 12 px must fit even on a sub-1100 px window.
+  let left = 364;
   let width = 960;
   Object.defineProperty(document.documentElement, "clientWidth", {
     configurable: true,
@@ -3410,6 +3414,14 @@ test("the wide model menu previews each model's efforts and only edits the selec
   );
 
   const popup = details.closest(".model-picker-popup");
+  assert.equal(
+    details.querySelector(".model-picker-detail-title button"),
+    null,
+  );
+  assert.equal(
+    popup.style.getPropertyValue("--model-picker-detail-gap"),
+    "4px",
+  );
   assert.equal(popup.dataset.detailPlacement, "right");
   left++;
   // A sidebar can reposition the catalog without a viewport resize.
@@ -3419,7 +3431,7 @@ test("the wide model menu previews each model's efforts and only edits the selec
   const beta = screen.getByRole("option", { name: "Beta" });
   await user.hover(beta);
   assert.ok(within(details).getByRole("heading", { name: "Beta" }));
-  assert.ok(within(details).getByText("PDF"));
+  assert.equal(within(details).getByText("PDF").dataset.input, "pdf");
   assert.equal(beta.getAttribute("aria-selected"), "false");
   const group = within(details).getByRole("radiogroup", {
     name: "Reasoning effort",
@@ -3447,8 +3459,9 @@ test("the wide model menu previews each model's efforts and only edits the selec
   await user.click(within(details).getByRole("radio", { name: "Low" }));
   assert.deepEqual(chosen, ["low"]);
   await user.hover(beta);
-  left = 280;
-  width = 880;
+  // With 275 px on either side, the details must move inside the menu.
+  left = 275;
+  width = 870;
   fireEvent(window, new window.Event("resize"));
   await waitFor(() => assert.equal(popup.dataset.detailPlacement, "inline"));
   assert.equal(
@@ -6012,6 +6025,8 @@ test("Model picker details show only the name and Host-declared inputs without s
   const metadata = emptyModelMetadata();
   metadata.capabilities.imageInput = true;
   metadata.capabilities.textInput = true;
+  metadata.capabilities.audioInput = true;
+  metadata.capabilities.output.video = true;
   metadata.maxInputTokens = "128000";
   renderComposer({
     modelEditable: true,
@@ -6046,16 +6061,20 @@ test("Model picker details show only the name and Host-declared inputs without s
   const detail = await screen.findByRole("complementary", {
     name: "Model details",
   });
-  await within(detail).findByRole("heading", { name: "Beta" });
+  const name = await within(detail).findByRole("heading", { name: "Beta" });
+  const inputs = within(detail).getByRole("group", { name: "Input types" });
+  assert.ok(name.nextElementSibling === inputs);
   assert.deepEqual(
-    [...detail.querySelectorAll(".model-picker-capabilities span")].map(
-      (chip) => chip.textContent,
-    ),
-    ["Text", "Images"],
+    [...inputs.children].map((chip) => [chip.dataset.input, chip.textContent]),
+    [
+      ["text", "Text"],
+      ["image", "Images"],
+      ["audio", "Audio"],
+    ],
   );
   assert.equal(within(detail).queryByText("128,000 tokens"), null);
   // Nothing beyond the Host name and declared inputs: no tags, blurbs or metrics.
-  assert.equal(detail.textContent, "Back to modelsBetaCapabilitiesTextImages");
+  assert.equal(detail.textContent, "Back to modelsBetaTextImagesAudio");
   assert.deepEqual(choices, []);
   await user.click(screen.getByRole("button", { name: "Back to models" }));
   await user.click(screen.getByRole("option", { name: "Beta", exact: true }));
@@ -6064,7 +6083,7 @@ test("Model picker details show only the name and Host-declared inputs without s
   assert.equal(document.activeElement, trigger);
 });
 
-test("model rows and details show only their supplied brand and per-option presentation", async () => {
+test("model rows show vendor icons and details show the model name without an icon", async () => {
   const loads = ["normal", "busy", "congested", "unavailable"];
   const options = loads.map((load, index) => ({
     selectionId: `source-${index}`,
@@ -6124,10 +6143,8 @@ test("model rows and details show only their supplied brand and per-option prese
   const detail = await screen.findByRole("complementary", {
     name: "Model details",
   });
-  assert.equal(
-    detail.querySelector(".model-vendor-icon").dataset.vendor,
-    "doubao",
-  );
+  assert.ok(within(detail).getByRole("heading", { name: "Model 0" }));
+  assert.equal(detail.querySelectorAll(".model-vendor-icon").length, 0);
   for (const label of [
     "Editors’ choice",
     "A supplied description",
@@ -6137,6 +6154,11 @@ test("model rows and details show only their supplied brand and per-option prese
   ]) {
     assert.ok(within(detail).getByText(label));
   }
+  assert.equal(
+    detail.querySelector(".model-picker-load-dot")?.getAttribute("aria-hidden"),
+    "true",
+  );
+  assert.equal(detail.querySelectorAll(".model-picker-load svg").length, 0);
   await user.click(
     within(detail).getByRole("button", { name: "Back to models" }),
   );
@@ -6146,6 +6168,10 @@ test("model rows and details show only their supplied brand and per-option prese
     name: "Model details",
   });
   assert.ok(within(unavailable).getByText("Unavailable"));
+  assert.equal(
+    unavailable.querySelectorAll(".model-picker-load-dot").length,
+    1,
+  );
   assert.equal(within(unavailable).queryByText("AA score"), null);
   assert.equal(within(unavailable).queryByText("Usage multiplier"), null);
   assert.equal(unavailable.querySelector(".model-picker-tag"), null);

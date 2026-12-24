@@ -12,10 +12,14 @@ const fs = @import("metawork_fs_contract");
 
 /// A tag is the directory's name on disk.
 pub const Directory = enum {
+    /// Configuration files that have not moved to `settings` yet
+    /// (earlier_places.zig).
     account,
     agentcore,
     /// The Office Skills earlier releases published; deleted at start.
     @"builtin-office",
+    /// What MetaWork can fetch again: the message cache.
+    cache,
     components,
     /// The Native SDK's single-instance lock (macOS and Linux).
     data,
@@ -24,15 +28,16 @@ pub const Directory = enum {
     /// Where the Native SDK puts logs when all application data is kept in
     /// one directory; MetaWork's own are beside the data directory.
     logs,
+    /// As `account`.
     mcp,
     memory,
     /// What each Run left in the files it delivered.
     outputs,
+    /// Every user configuration file (config_files.zig).
     settings,
     /// The installers Windows releases 0.3.3 to 0.3.8 downloaded; deleted at
     /// start (docs/transition-compatibility.md, "旧版本留下的程序目录").
     updates,
-    @"web-sites",
     workbench,
     workspaces,
 
@@ -56,6 +61,23 @@ pub const protected = blk: {
 /// `directory`'s absolute path in the data directory `root`.
 pub fn path(allocator: std.mem.Allocator, root: []const u8, directory: Directory) std.mem.Allocator.Error![]u8 {
     return std.fs.path.join(allocator, &.{ root, directory.name() });
+}
+
+/// The absolute path of every registered directory.
+pub const Paths = std.EnumArray(Directory, []const u8);
+
+/// The registered directories of the data directory `root`, each path owned
+/// by the caller (`freePaths`).
+pub fn paths(allocator: std.mem.Allocator, root: []const u8) std.mem.Allocator.Error!Paths {
+    var result: Paths = .initFill("");
+    errdefer freePaths(allocator, &result);
+    for (std.enums.values(Directory)) |directory| result.set(directory, try path(allocator, root, directory));
+    return result;
+}
+
+pub fn freePaths(allocator: std.mem.Allocator, owned: *Paths) void {
+    for (owned.values) |value| allocator.free(value);
+    owned.* = .initFill("");
 }
 
 /// Opens a registered directory, given its own absolute path, making it in

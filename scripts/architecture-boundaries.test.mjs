@@ -1229,7 +1229,10 @@ test("Product Models owns custom providers independently of Account", () => {
     modelsRuntime,
     /\bexecution_generation\b|resolve(?:Default|Probe)Execution|prepareExecution/,
   );
-  assert.match(modelsRegistry, /store_file_name = "models\.json"/);
+  assert.match(
+    read("src/product/config_file.zig"),
+    /\.custom_models => "models\.json"/,
+  );
   assert.doesNotMatch(
     modelsRegistry,
     /legacy_(?:connection|preference)_store_file_name|decodeLegacy|migrateLegacyStores|archiveLegacy/,
@@ -3771,7 +3774,7 @@ test("Account owns platform ports while Application binds Native SDK effects", (
   assert.match(binding, /\.get_refresh_token_fn = getRefreshToken/);
   assert.match(binding, /\.delete_refresh_token_fn = deleteRefreshToken/);
   assert.match(app, /account_platform_binding\.Adapter\.init/);
-  assert.match(app, /models_management\.start\(\s*self\.account_path,/);
+  assert.match(app, /models_management\.start\(\s*self\.modelsFiles\(\),/);
   assert.match(
     app,
     /coordinator\.shutdown\(\);[\s\S]*coordinator\.drain\(\);[\s\S]*binding\.deinit\(\)/,
@@ -4362,7 +4365,7 @@ test("Native SDK use needs no compatibility seam", () => {
   const configFile = read("src/product/config_file.zig");
   assert.match(
     configFile,
-    /files\.move\(self\.io, self\.dir, self\.name, self\.dir, name, \.exclusive, null\)/,
+    /files\.move\(self\.io, dir, self\.name, dir, name, \.exclusive, null\)/,
   );
   const configOwners = [
     "src/product/schedule/persistence.zig",
@@ -4475,6 +4478,86 @@ test("AgentCore owns Run dates without a Host clock or timezone seam", () => {
   );
 });
 
+// docs/data-storage.md, "放哪里": each owner of a user configuration file is
+// handed that one file (src/product/config_file.zig, `File`). It never looks
+// at where the file is, and writes it in no other way.
+const configFileOwners = [
+  "src/product/schedule/persistence.zig",
+  "src/product/models/providers.zig",
+  "src/product/models/runtime.zig",
+  "src/product/models/ports.zig",
+  "src/product/mcp/configuration.zig",
+  "src/product/skill/enablement.zig",
+  "src/product/workspace/configuration.zig",
+  "src/app/settings.zig",
+  "src/app/web_site_registry.zig",
+  "src/app/mcp_startup.zig",
+  "src/app/stores.zig",
+];
+
+function configFileOwnerViolations(file, source) {
+  const code = zigWithoutTests(source);
+  // An owner's store, where it has one: beside it are its test helpers.
+  const store =
+    code.match(
+      /\npub const (?:FileStore|Store) = struct \{[\s\S]*?\n\};/u,
+    )?.[0] ?? code;
+  // These two only pass their files on.
+  const passesOn = [
+    "src/app/stores.zig",
+    "src/product/models/runtime.zig",
+  ].includes(file);
+  return [
+    ...store.matchAll(
+      /\b(?:file|registry|transaction)\.(?:directory|name|files)\b/gu,
+    ),
+    ...(passesOn
+      ? []
+      : store.matchAll(
+          /\b(?:createDirPathOpen|openDirAbsolute|createFile|deleteFile)\(|\.rename\(/gu,
+        )),
+  ].map(([use]) => `${file}: ${use}`);
+}
+
+/** Only Application's composition says where a configuration file is. */
+function configDirectoryViolations(file, source) {
+  if (["src/app/config_files.zig", "src/app/earlier_places.zig"].includes(file))
+    return [];
+  return [
+    ...zigWithoutTests(source).matchAll(
+      /\b(?:directory|get|path)\((?:[^()]*,\s*)?\.(?:settings|account|mcp)\)/gu,
+    ),
+  ].map(([use]) => `${file}: ${use}`);
+}
+
+test("a configuration file's owner is handed that one file, and no path", () => {
+  for (const file of configFileOwners)
+    assert.deepEqual(configFileOwnerViolations(file, read(file)), [], file);
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(configDirectoryViolations(file, read(file)), [], file);
+  for (const source of [
+    "const dir = try std.Io.Dir.openDirAbsolute(io, self.file.directory, .{});",
+    "try dir.rename(temp_name, dir, target, io);",
+    "const file = try dir.createFile(io, temp_name, .{});",
+    "const beside = self.registry.name;",
+  ])
+    assert.notDeepEqual(
+      configFileOwnerViolations(configFileOwners[0], source),
+      [],
+      source,
+    );
+  for (const source of [
+    "const settings = paths_state.directory(.settings);",
+    "const mcp = directories.get(.mcp);",
+    "const path = try data_directories.path(allocator, root, .account);",
+  ])
+    assert.notDeepEqual(
+      configDirectoryViolations("src/app.zig", source),
+      [],
+      source,
+    );
+});
+
 // docs/data-storage.md, "放哪里": a module is handed its own registered
 // directory (src/app/data_directories.zig), never the data directory.
 const wholeDataDirectoryUses = (source) =>
@@ -4512,8 +4595,8 @@ test("only the owners of the whole data directory are handed it", () => {
       ".data_dir = paths_state.dataDir(),",
       ".data_dir = paths_state.dataDir(),",
       "app.migration_data_dir = paths_state.dataDir();",
-      // The message cache, which has no directory of its own yet.
-      "const inbox_mirror_path = try std.fs.path.join(std.heap.c_allocator, &.{ paths_state.dataDir(), product_inbox.cache_database_name });",
+      // The message cache earlier releases kept in it (transition T7).
+      "config_files.earlier_places.removeMessageCache(init.io, cache_files, paths_state.dataDir());",
     ].sort(),
     // The evaluations take the lease; memory's also protects the directory.
     "src/app/memory_account_eval.zig": [
@@ -5574,6 +5657,56 @@ test("the tool's name before PresentFiles is read only where a step's kind is na
     ),
     [],
   );
+});
+
+/**
+ * Transition T7 (docs/transition-compatibility.md): the names configuration
+ * files had in earlier releases are spelled only in its module, which only
+ * Application's configuration files and composition reach.
+ */
+const earlierPlaces = "src/app/earlier_places.zig";
+const earlierConfigNames =
+  /\bregistry\.json\b|\btransaction\.json\b|automatic-workspace-root\.store|\.registry\.lock/gu;
+
+function earlierPlacesViolations(file, source) {
+  // The identity migration's tests seed what 0.3.x left.
+  if (file === earlierPlaces || file.endsWith("/tests.zig")) return [];
+  const names = [...zigLiteralText(source).matchAll(earlierConfigNames)].map(
+    ([name]) => `${file}: ${name}`,
+  );
+  const code = zigWithoutTests(source).replace(/\/\/[^\n]*/gu, "");
+  const reached = code.match(
+    file === "src/app/config_files.zig"
+      ? /(?!)/u
+      : file === "src/app.zig"
+        ? /@import\("[^"]*earlier_places\.zig"\)|\bearlier_places\.(?!removeMessageCache\()/u
+        : /\bearlier_places\b/u,
+  );
+  return reached ? [...names, `${file}: ${reached[0]}`] : names;
+}
+
+test("transition T7 knows the earlier places of configuration files in one module", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(earlierPlacesViolations(file, read(file)), [], file);
+  const module = read(earlierPlaces);
+  for (const name of [
+    '"registry.json"',
+    '"transaction.json"',
+    '"automatic-workspace-root.store"',
+    '".registry.lock"',
+  ])
+    assert.ok(module.includes(name), name);
+  assert.match(
+    read("src/app/config_files.zig"),
+    /earlier_places\.resolve\(directories, &self\.places\);/u,
+  );
+  for (const [file, source] of [
+    ["src/app/stores.zig", 'const name = "registry.json";'],
+    ["src/product/mcp/configuration.zig", 'const lock = ".registry.lock";'],
+    ["src/app/stores.zig", 'const old = @import("earlier_places.zig");'],
+    ["src/app.zig", "config_files.earlier_places.resolve(&directories);"],
+  ])
+    assert.notDeepEqual(earlierPlacesViolations(file, source), [], source);
 });
 
 /**

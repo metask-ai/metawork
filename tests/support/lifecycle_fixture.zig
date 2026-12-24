@@ -17,6 +17,7 @@ pub const models_coordinator = @import("models_coordinator");
 pub const metask_transport = @import("metask_transport");
 pub const models_contract = @import("metawork_product_models_contract");
 pub const models_ports = @import("product_models_ports");
+pub const config_file = @import("config_file");
 pub const event_pump = @import("event_pump");
 pub const product_control_executor = @import("product_control_executor");
 pub const sdk = @import("metask_agentcore");

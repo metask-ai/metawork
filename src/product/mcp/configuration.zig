@@ -5,7 +5,6 @@
 const log = @import("metawork_log_contract");
 const std = @import("std");
 const config_file = @import("config_file");
-const no_follow_file = @import("no_follow_file");
 const http_contract = @import("metawork_http_contract");
 const builtin = @import("builtin");
 const mcp_http_protocol = @import("agent_mcp_http_protocol");
@@ -13,11 +12,8 @@ const grant_schedule = @import("grant_schedule.zig");
 
 pub const schema_version: u8 = 4;
 pub const transaction_schema_version: u8 = 1;
-pub const file_name = "registry.json";
-pub const transaction_file_name = "transaction.json";
 pub const max_store_bytes: usize = 256 * 1024;
 pub const max_transaction_bytes: usize = 64 * 1024;
-const lock_file_name = ".registry.lock";
 
 /// Management exchanges have a Host ceiling; tool calls keep the user timeout.
 pub const max_management_timeout_ms: u32 = 120_000;
@@ -66,8 +62,6 @@ pub const Error = error{
 };
 
 pub const FileStoreError = std.mem.Allocator.Error || error{
-    DirectoryUnavailable,
-    WriterAlreadyActive,
     ReadFailed,
     WriteFailed,
     PersistenceOutcomeUnknown,
@@ -4720,17 +4714,17 @@ pub fn encode(output: []u8, registry: RegistryWire, limits: Limits) Error![]cons
     return encoded;
 }
 
-/// Reads the MCP files in `dir` without taking the registry lock, setting
-/// anything aside or changing it, for a move of every MCP credential to
-/// another service: every locator the registry refers to and every locator
-/// an unfinished transaction names. Files set aside earlier are not read, so
-/// what only they refer to stays where it is. Null when neither file exists;
-/// an error when this version cannot read one of them, which MCP startup
-/// then handles by its own recovery rules.
+/// Reads the MCP files without setting anything aside or changing it, for a
+/// move of every MCP credential to another service: every locator the
+/// registry refers to and every locator an unfinished transaction names.
+/// Files set aside earlier are not read, so what only they refer to stays
+/// where it is. Null when neither file exists; an error when this version
+/// cannot read one of them, which MCP startup then handles by its own
+/// recovery rules.
 /// Everything returned is allocated in `arena`.
-pub fn readCredentialLocators(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, limits: Limits) !?[]const []const u8 {
-    const registry_bytes = try readBounded(arena, io, dir, file_name, max_store_bytes);
-    const transaction_bytes = try readBounded(arena, io, dir, transaction_file_name, max_transaction_bytes);
+pub fn readCredentialLocators(arena: std.mem.Allocator, registry_file: config_file.File, transaction_file: config_file.File, limits: Limits) !?[]const []const u8 {
+    const registry_bytes = try registry_file.read(arena, max_store_bytes);
+    const transaction_bytes = try transaction_file.read(arena, max_transaction_bytes);
     if (registry_bytes == null and transaction_bytes == null) return null;
     var references: std.ArrayList([]const u8) = .empty;
     if (registry_bytes) |bytes| {
@@ -4759,8 +4753,8 @@ pub fn readCredentialLocators(arena: std.mem.Allocator, io: std.Io, dir: std.Io.
 /// endpoints), which authorizing again replaces, or to an unfinished change
 /// in the transaction file, which this store's own recovery settles; moving
 /// credentials elsewhere may leave those instead of asking for them.
-pub fn readEnteredSecretLocators(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, limits: Limits) !?[]const []const u8 {
-    const bytes = (try readBounded(arena, io, dir, file_name, max_store_bytes)) orelse return null;
+pub fn readEnteredSecretLocators(arena: std.mem.Allocator, registry_file: config_file.File, limits: Limits) !?[]const []const u8 {
+    const bytes = (try registry_file.read(arena, max_store_bytes)) orelse return null;
     var parsed = try decode(arena, bytes, limits);
     defer parsed.deinit();
     return try enteredSecretLocators(arena, parsed.value, limits);
@@ -4780,26 +4774,6 @@ fn enteredSecretLocators(arena: std.mem.Allocator, registry: RegistryWire, limit
             if (validCredentialLocator(locator, max)) try appendUniqueText(arena, &found, try arena.dupe(u8, locator));
     }
     return found.items;
-}
-
-fn readBounded(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, max_bytes: usize) !?[]u8 {
-    const file = no_follow_file.open(dir, io, name, .{
-        .follow_symlinks = false,
-        .resolve_beneath = true,
-    }) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return err,
-    };
-    defer file.close(io);
-    const metadata = try file.stat(io);
-    if (metadata.kind != .file) return error.ReadFailed;
-    const length = metadata.size;
-    if (length > max_bytes) return error.ReadFailed;
-    const bytes = try allocator.alloc(u8, @intCast(length));
-    errdefer allocator.free(bytes);
-    const read = try file.readPositionalAll(io, bytes, 0);
-    if (read != length) return error.ReadFailed;
-    return bytes;
 }
 
 pub fn decodeTransaction(
@@ -6129,42 +6103,20 @@ fn oneOf(value: []const u8, choices: []const []const u8) bool {
 
 pub const testing = if (builtin.is_test) struct {
     pub const limits = test_limits;
+
+    /// The store of a test in the directory at `directory`, borrowed.
+    pub fn store(directory: []const u8) FileStore {
+        return .{
+            .registry = config_file.testing.file(.connectors, directory),
+            .transaction = config_file.testing.file(.connector_change, directory),
+        };
+    }
 } else struct {};
 
 pub const FileStore = struct {
-    io: std.Io,
-    dir: std.Io.Dir,
-    lock_file: std.Io.File,
-    recovery: ?config_file.Recovery = null,
-
-    pub fn init(io: std.Io, absolute_directory: []const u8) FileStoreError!FileStore {
-        if (!std.fs.path.isAbsolute(absolute_directory))
-            return error.DirectoryUnavailable;
-        const dir = std.Io.Dir.cwd().createDirPathOpen(io, absolute_directory, .{
-            .open_options = .{ .follow_symlinks = false },
-            .permissions = directoryPermissions(),
-        }) catch return error.DirectoryUnavailable;
-        errdefer dir.close(io);
-        const lock_file = openOrCreateLock(io, dir) catch |err| switch (err) {
-            error.WouldBlock => return error.WriterAlreadyActive,
-            else => return error.DirectoryUnavailable,
-        };
-        return .{ .io = io, .dir = dir, .lock_file = lock_file };
-    }
-
-    pub fn deinit(self: *FileStore) void {
-        self.lock_file.close(self.io);
-        self.dir.close(self.io);
-        self.* = undefined;
-    }
-
-    /// Before the first read: how to set a file aside, and nothing left of a
-    /// write that was interrupted.
-    pub fn adopt(self: *FileStore, recovery: config_file.Recovery) void {
-        self.recovery = recovery;
-        self.registryFile().sweep();
-        self.transactionFile().sweep();
-    }
+    registry: config_file.File,
+    /// The change in progress.
+    transaction: config_file.File,
 
     pub fn loadAlloc(self: *FileStore, allocator: std.mem.Allocator) FileStoreError!?[]u8 {
         return self.loadAllocWithCause(allocator) catch |err| return narrowReadFailure(err);
@@ -6173,14 +6125,14 @@ pub const FileStore = struct {
     /// `config_file.isDamage` tells a registry to set aside from one that
     /// could not be read.
     pub fn loadAllocWithCause(self: *FileStore, allocator: std.mem.Allocator) !?[]u8 {
-        return self.registryFile().read(allocator);
+        return self.registry.read(allocator, max_store_bytes);
     }
 
     pub fn loadTransactionAlloc(
         self: *FileStore,
         allocator: std.mem.Allocator,
     ) FileStoreError!?[]u8 {
-        return self.transactionFile().read(allocator) catch |err| return narrowReadFailure(err);
+        return self.transaction.read(allocator, max_transaction_bytes) catch |err| return narrowReadFailure(err);
     }
 
     /// Sets a damaged registry aside. The journal goes first: against a
@@ -6188,21 +6140,13 @@ pub const FileStore = struct {
     /// says any more that nobody uses them.
     pub fn setAside(self: *FileStore, reason: anyerror) !void {
         try self.setAsideTransaction(reason);
-        try self.registryFile().setAside(reason);
+        try self.registry.setAside(reason);
     }
 
     /// Sets aside a journal that is damaged or belongs to another registry.
     /// The keys it names stay in the credential store.
     pub fn setAsideTransaction(self: *FileStore, reason: anyerror) !void {
-        try self.transactionFile().setAside(reason);
-    }
-
-    fn registryFile(self: *FileStore) config_file.File {
-        return .{ .config = .connectors, .io = self.io, .dir = self.dir, .name = file_name, .max_bytes = max_store_bytes, .recovery = self.recovery };
-    }
-
-    fn transactionFile(self: *FileStore) config_file.File {
-        return .{ .config = .connector_change, .io = self.io, .dir = self.dir, .name = transaction_file_name, .max_bytes = max_transaction_bytes, .recovery = self.recovery };
+        try self.transaction.setAside(reason);
     }
 
     fn narrowReadFailure(err: anyerror) FileStoreError {
@@ -6215,7 +6159,7 @@ pub const FileStore = struct {
 
     pub fn commitWithCause(self: *FileStore, bytes: []const u8) !void {
         if (bytes.len == 0 or bytes.len > max_store_bytes) return error.WriteFailed;
-        try self.writeNamed(bytes, file_name, .connectors);
+        try self.registry.commit(bytes);
     }
 
     pub fn commitTransaction(self: *FileStore, bytes: []const u8) FileStoreError!void {
@@ -6224,7 +6168,7 @@ pub const FileStore = struct {
 
     fn commitTransactionWithCause(self: *FileStore, bytes: []const u8) !void {
         if (bytes.len == 0 or bytes.len > max_transaction_bytes) return error.WriteFailed;
-        try self.writeNamed(bytes, transaction_file_name, .connector_change);
+        try self.transaction.commit(bytes);
     }
 
     pub fn mutationPersistence(self: *FileStore) MutationPersistence {
@@ -6241,15 +6185,10 @@ pub const FileStore = struct {
         self.clearTransactionWithCause() catch |err| return narrowWriteFailure(err);
     }
 
+    /// Replaying credential cleanup is idempotent, so a journal that comes
+    /// back after a crash is only replayed once more.
     fn clearTransactionWithCause(self: *FileStore) !void {
-        self.dir.deleteFile(self.io, transaction_file_name) catch |err| switch (err) {
-            error.FileNotFound => return,
-            else => return err,
-        };
-        // Replaying credential cleanup is idempotent. Windows cannot fsync the
-        // containing directory, so a crash may leave the journal to be replayed
-        // once more instead of making the cleanup outcome ambiguous.
-        if (!self.syncCommit(null)) return error.PersistenceOutcomeUnknown;
+        try self.transaction.remove();
     }
 
     pub fn recoverPendingCredentialTransaction(
@@ -6259,7 +6198,7 @@ pub const FileStore = struct {
         cleanup: CredentialCleanup,
         limits: Limits,
     ) (FileStoreError || Error)!bool {
-        const read = self.transactionFile().read(allocator) catch |err|
+        const read = self.transaction.read(allocator, max_transaction_bytes) catch |err|
             return if (config_file.isDamage(err)) error.TransactionCorrupt else narrowReadFailure(err);
         const bytes = read orelse return false;
         defer allocator.free(bytes);
@@ -6277,39 +6216,6 @@ pub const FileStore = struct {
 
     fn narrowWriteFailure(err: anyerror) FileStoreError {
         return if (err == error.PersistenceOutcomeUnknown) error.PersistenceOutcomeUnknown else error.WriteFailed;
-    }
-
-    fn writeNamed(
-        self: *FileStore,
-        bytes: []const u8,
-        target_name: []const u8,
-        config: config_file.Config,
-    ) !void {
-        var random: [8]u8 = undefined;
-        try std.Io.randomSecure(self.io, &random);
-        const random_hex = std.fmt.bytesToHex(random, .lower);
-        var name_storage: [64]u8 = undefined;
-        var writer = std.Io.Writer.fixed(&name_storage);
-        try writer.print(".{s}.{s}.tmp", .{ config.stem(), random_hex });
-        const temp_name = writer.buffered();
-        const file = try self.dir.createFile(self.io, temp_name, .{
-            .exclusive = true,
-            .permissions = privateFilePermissions(),
-            .resolve_beneath = true,
-        });
-        var file_open = true;
-        var temp_exists = true;
-        defer {
-            if (file_open) file.close(self.io);
-            if (temp_exists) self.dir.deleteFile(self.io, temp_name) catch {};
-        }
-        try file.writeStreamingAll(self.io, bytes);
-        try file.sync(self.io);
-        file.close(self.io);
-        file_open = false;
-        try self.dir.rename(temp_name, self.dir, target_name, self.io);
-        temp_exists = false;
-        if (!self.syncCommit(target_name)) return error.PersistenceOutcomeUnknown;
     }
 
     fn persistenceFailure(err: anyerror) PersistenceEffect {
@@ -6334,68 +6240,7 @@ pub const FileStore = struct {
         self.clearTransactionWithCause() catch |err| return persistenceFailure(err);
         return .committed;
     }
-
-    fn syncCommit(self: *FileStore, target_name: ?[]const u8) bool {
-        if (builtin.os.tag == .windows) {
-            const name = target_name orelse return true;
-            const file = self.dir.openFile(self.io, name, .{
-                .mode = .read_write,
-                .allow_directory = false,
-                .follow_symlinks = false,
-                .resolve_beneath = true,
-            }) catch return false;
-            defer file.close(self.io);
-            file.sync(self.io) catch return false;
-            return true;
-        }
-        const directory_file: std.Io.File = .{
-            .handle = self.dir.handle,
-            .flags = .{ .nonblocking = false },
-        };
-        directory_file.sync(self.io) catch return false;
-        return true;
-    }
 };
-
-fn openOrCreateLock(io: std.Io, dir: std.Io.Dir) !std.Io.File {
-    const existing = dir.openFile(io, lock_file_name, .{
-        .mode = .read_write,
-        .lock = .exclusive,
-        .lock_nonblocking = true,
-        .follow_symlinks = false,
-        .resolve_beneath = true,
-    }) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
-    };
-    if (existing) |file| return file;
-    return dir.createFile(io, lock_file_name, .{
-        .read = true,
-        .truncate = false,
-        .exclusive = true,
-        .lock = .exclusive,
-        .lock_nonblocking = true,
-        .permissions = privateFilePermissions(),
-        .resolve_beneath = true,
-    }) catch |err| switch (err) {
-        error.PathAlreadyExists => return dir.openFile(io, lock_file_name, .{
-            .mode = .read_write,
-            .lock = .exclusive,
-            .lock_nonblocking = true,
-            .follow_symlinks = false,
-            .resolve_beneath = true,
-        }),
-        else => return err,
-    };
-}
-
-fn directoryPermissions() std.Io.File.Permissions {
-    return if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700);
-}
-
-fn privateFilePermissions() std.Io.File.Permissions {
-    return if (builtin.os.tag == .windows) .default_file else .fromMode(0o600);
-}
 
 const test_limits: Limits = .{
     .max_servers = 4,
@@ -7037,14 +6882,11 @@ test "schema two migration preserves approved public connections and tool grants
     try std.testing.expectEqualStrings("https://mcp.example.test/mcp", server.transport.url.?);
 }
 
-test "registry file store atomically replaces bytes under one writer lock" {
+test "registry file store atomically replaces bytes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const lock = try tmp.dir.createFile(std.testing.io, lock_file_name, .{
-        .read = true,
-        .truncate = false,
-    });
-    var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock };
+    const directory: config_file.testing.Directory = try .of(tmp.dir);
+    var store = testing.store(directory.path());
     try store.commit("{\"schema_version\":1}");
     const restored = (try store.loadAlloc(std.testing.allocator)).?;
     defer std.testing.allocator.free(restored);
@@ -7058,7 +6900,6 @@ test "registry file store atomically replaces bytes under one writer lock" {
         @as(?[]u8, null),
         try store.loadTransactionAlloc(std.testing.allocator),
     );
-    store.lock_file.close(std.testing.io);
 }
 
 test "credential transaction recovery follows the durable registry generation" {
@@ -7118,12 +6959,8 @@ test "file store recovery cleans and closes a pending credential transaction" {
     };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const lock = try tmp.dir.createFile(std.testing.io, lock_file_name, .{
-        .read = true,
-        .truncate = false,
-    });
-    var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock };
-    defer store.lock_file.close(std.testing.io);
+    const directory: config_file.testing.Directory = try .of(tmp.dir);
+    var store = testing.store(directory.path());
     try store.commitTransaction(
         "{\"schema_version\":1,\"base_generation\":4,\"target_generation\":5,\"candidate_locators\":[\"candidate/a\"],\"retired_locators\":[]}",
     );
@@ -7192,9 +7029,8 @@ test "journal cleanup checks current references before any credential deletion" 
     };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const lock = try tmp.dir.createFile(std.testing.io, lock_file_name, .{ .read = true, .truncate = false });
-    defer lock.close(std.testing.io);
-    var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock };
+    const directory: config_file.testing.Directory = try .of(tmp.dir);
+    var store = testing.store(directory.path());
     const journal = "{\"schema_version\":1,\"base_generation\":4,\"target_generation\":5,\"candidate_locators\":[\"candidate/a\"],\"retired_locators\":[\"retired/a\"]}";
     for ([_]u64{ 4, 5 }) |generation| {
         try store.commitTransaction(journal);
@@ -7789,12 +7625,8 @@ fn verifyFileStoreMutation(deny_cleanup: bool) !void {
     defer plan.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const lock = try tmp.dir.createFile(std.testing.io, lock_file_name, .{
-        .read = true,
-        .truncate = false,
-    });
-    var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock };
-    defer store.lock_file.close(std.testing.io);
+    const directory: config_file.testing.Directory = try .of(tmp.dir);
+    var store = testing.store(directory.path());
     try store.commit(base_bytes);
     var records: log.testing.Records = .{};
     var coordinator: TransactionCoordinator = .{ .log_sink = records.sink() };
@@ -7816,8 +7648,10 @@ fn verifyFileStoreMutation(deny_cleanup: bool) !void {
             fn clear(context: ?*anyopaque) PersistenceEffect {
                 if (builtin.os.tag == .windows) unreachable;
                 const files: *FileStore = @ptrCast(@alignCast(context.?));
-                files.dir.setFilePermissions(files.io, ".", .fromMode(0o500), .{}) catch unreachable;
-                defer files.dir.setFilePermissions(files.io, ".", .fromMode(0o700), .{}) catch unreachable;
+                const dir = std.Io.Dir.openDirAbsolute(std.testing.io, files.transaction.directory, .{}) catch unreachable;
+                defer dir.close(std.testing.io);
+                dir.setFilePermissions(std.testing.io, ".", .fromMode(0o500), .{}) catch unreachable;
+                defer dir.setFilePermissions(std.testing.io, ".", .fromMode(0o700), .{}) catch unreachable;
                 return FileStore.clearJournalEffect(context);
             }
         };
@@ -8943,12 +8777,8 @@ test "saved desired registry becomes effective only through cold-start preparati
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const lock = try tmp.dir.createFile(std.testing.io, lock_file_name, .{
-        .read = true,
-        .truncate = false,
-    });
-    var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock };
-    defer store.lock_file.close(std.testing.io);
+    const directory: config_file.testing.Directory = try .of(tmp.dir);
+    var store = testing.store(directory.path());
     var credentials: Credentials = .{};
     var management = try ManagementPort.init(std.testing.allocator, null, .{
         .persistence = store.mutationPersistence(),
@@ -10007,12 +9837,8 @@ test "OAuth operation recovery retires grant locators and never replays" {
     };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const lock = try tmp.dir.createFile(std.testing.io, lock_file_name, .{
-        .read = true,
-        .truncate = false,
-    });
-    var store: FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock };
-    defer store.lock_file.close(std.testing.io);
+    const directory: config_file.testing.Directory = try .of(tmp.dir);
+    var store = testing.store(directory.path());
     var registry_buffer: [max_store_bytes]u8 = undefined;
     try store.commit(try encode(&registry_buffer, registry, test_limits));
     var effects: Effects = .{};
@@ -10826,12 +10652,14 @@ test "entered secret credential locators are read apart from OAuth authorization
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try std.testing.expect(try readEnteredSecretLocators(a, std.testing.io, temporary.dir, test_limits) == null);
+    const directory: config_file.testing.Directory = try .of(temporary.dir);
+    const store = testing.store(directory.path());
+    try std.testing.expect(try readEnteredSecretLocators(a, store.registry, test_limits) == null);
     const plain =
         \\{"schema_version":1,"generation":7,"servers":[{"id":"local-files","namespace":"files","display_name":"Files","enabled":true,"negotiation":"automatic","timeout_ms":1000,"transport":{"kind":"stdio","command":"/usr/bin/files-mcp","arguments":[],"environment":[{"name":"FILES_TOKEN","value":{"credential_ref":"files/token"}}]},"tools":["read_file"]}]}
     ;
-    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = file_name, .data = plain });
-    const read = (try readEnteredSecretLocators(a, std.testing.io, temporary.dir, test_limits)).?;
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = store.registry.name, .data = plain });
+    const read = (try readEnteredSecretLocators(a, store.registry, test_limits)).?;
     try std.testing.expectEqual(@as(usize, 1), read.len);
     try std.testing.expectEqualStrings("files/token", read[0]);
 
@@ -10860,13 +10688,15 @@ test "entered secret credential locators are read apart from OAuth authorization
     try std.testing.expectEqualStrings("a/header", entered[0]);
 }
 
-test "credential locators are read from the MCP files without the lock and without changing them" {
+test "credential locators are read from the MCP files without changing them" {
     var temporary = std.testing.tmpDir(.{ .iterate = true });
     defer temporary.cleanup();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try std.testing.expect(try readCredentialLocators(a, std.testing.io, temporary.dir, test_limits) == null);
+    const directory: config_file.testing.Directory = try .of(temporary.dir);
+    const store = testing.store(directory.path());
+    try std.testing.expect(try readCredentialLocators(a, store.registry, store.transaction, test_limits) == null);
 
     const registry =
         \\{"schema_version":1,"generation":7,"servers":[{"id":"local-files","namespace":"files","display_name":"Files","enabled":true,"negotiation":"automatic","timeout_ms":1000,"transport":{"kind":"stdio","command":"/usr/bin/files-mcp","arguments":[{"literal":"--root"}],"environment":[{"name":"FILES_TOKEN","value":{"credential_ref":"files/token"}}]},"tools":["read_file"]},{"id":"remote-search","namespace":"search","display_name":"Search","enabled":true,"negotiation":"compat_only","timeout_ms":2000,"transport":{"kind":"streamable_http","url":"https://mcp.example.test/rpc","headers":[{"name":"Authorization","value":{"credential_ref":"search/bearer"}}]},"tools":[]}]}
@@ -10874,22 +10704,20 @@ test "credential locators are read from the MCP files without the lock and witho
     const transaction =
         \\{"schema_version":1,"base_generation":7,"target_generation":8,"candidate_locators":["v1/0123456789abcdef0123456789abcdef"],"retired_locators":["search/bearer"]}
     ;
-    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = file_name, .data = registry });
-    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = transaction_file_name, .data = transaction });
-    // A held registry lock does not stop a read-only listing.
-    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = lock_file_name, .data = "" });
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = store.registry.name, .data = registry });
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = store.transaction.name, .data = transaction });
     try temporary.dir.createDir(std.testing.io, ".quarantine", .default_dir);
     try temporary.dir.writeFile(std.testing.io, .{ .sub_path = ".quarantine/registry.json", .data = "{\"servers\":\"v1/quarantined\"}" });
 
-    const locators = (try readCredentialLocators(a, std.testing.io, temporary.dir, test_limits)).?;
+    const locators = (try readCredentialLocators(a, store.registry, store.transaction, test_limits)).?;
     try std.testing.expectEqual(@as(usize, 3), locators.len);
     try std.testing.expectEqualStrings("files/token", locators[0]);
     try std.testing.expectEqualStrings("search/bearer", locators[1]);
     try std.testing.expectEqualStrings("v1/0123456789abcdef0123456789abcdef", locators[2]);
 
-    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = file_name, .data = "not json" });
-    if (readCredentialLocators(a, std.testing.io, temporary.dir, test_limits)) |_| return error.TestUnexpectedResult else |_| {}
-    const kept = try temporary.dir.readFileAlloc(std.testing.io, file_name, std.testing.allocator, .limited(64));
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = store.registry.name, .data = "not json" });
+    if (readCredentialLocators(a, store.registry, store.transaction, test_limits)) |_| return error.TestUnexpectedResult else |_| {}
+    const kept = try temporary.dir.readFileAlloc(std.testing.io, store.registry.name, std.testing.allocator, .limited(64));
     defer std.testing.allocator.free(kept);
     try std.testing.expectEqualStrings("not json", kept);
 }

@@ -174,7 +174,7 @@
   align-items: center;
   justify-content: center;
   padding: 10px clamp(16px, 3vw, 32px);
-  background: var(--ui-surface-panel);
+  background: var(--ui-surface-content);
 }
 
 .inbox-detail-header .inbox-avatar {

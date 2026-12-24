@@ -6,6 +6,32 @@
 
 ## [Unreleased]
 
+## [0.3.11] - 2026-12-24
+
+### Added
+
+- 成果文件保留每一轮的版本，可以查看和另存旧版本。
+- 输入框显示上下文用量。
+- 模型菜单显示忙闲和消耗倍率，账号显示 VIP 等级。
+- 模型请求失败后可以直接重试。
+
+### Changed
+
+- MCP 连接器里勾选过的工具不再逐次询问，破坏性操作除外。
+- 一次生成多张图片时自动排队，图片和视频统一排成方格。
+- 停止任务后，排队的消息逐条保留，可以重发或删除。
+- 任务中断的提示更简短，「继续」时不再重复做过的步骤。
+- 升级前发送的消息不能再编辑。
+- 删除任务时，一并清理它留下的长输出和空目录。
+
+### Fixed
+
+- macOS 上交付文件不再因系统授权弹窗卡住。
+- 多文件网页可以在浏览器里正常打开。
+- 重新打开文件时显示最新内容。
+- 发送消息后，对话会回到最新内容。
+- 配置文件损坏或内存短暂不足时，不再影响其他任务。
+
 ## [0.3.10] - 2026-12-21
 
 ### Added
@@ -917,7 +943,8 @@
 - 定时任务：本地进程内 cron 调度；窗口关闭后继续运行；下次启动执行单次 missed-run reconciliation。
 - 界面：中英双语；统一的 Metask 设计语言字号阶梯与组件体系。
 
-[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.10...HEAD
+[unreleased]: https://github.com/metask-ai/metawork/compare/v0.3.11...HEAD
+[0.3.11]: https://github.com/metask-ai/metawork/compare/v0.3.10...v0.3.11
 [0.3.10]: https://github.com/metask-ai/metawork/compare/v0.3.9...v0.3.10
 [0.3.9]: https://github.com/metask-ai/metawork/compare/v0.3.8...v0.3.9
 [0.3.8]: https://github.com/metask-ai/metawork/compare/v0.3.7...v0.3.8

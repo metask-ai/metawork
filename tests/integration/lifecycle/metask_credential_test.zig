@@ -515,7 +515,7 @@ fn characterizeCredentialExpiryWithSchedule(scenario: Scenario, corrupt_schedule
             _ = fixture.LifecycleWakeLoop.wake(context);
         }
     }.notify });
-    coordinator.start(home, .{ .context = &network, .generate_slot_fn = Network.generate, .store_fn = Network.store, .get_fn = Network.get, .delete_fn = Network.delete });
+    coordinator.start(fixture.models_ports.testing.files(home), .{ .context = &network, .generate_slot_fn = Network.generate, .store_fn = Network.store, .get_fn = Network.get, .delete_fn = Network.delete });
     defer coordinator.shutdown();
     // Product may consult the admission port while settling recovery at shutdown.
     defer {

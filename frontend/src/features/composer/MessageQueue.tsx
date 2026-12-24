@@ -80,15 +80,11 @@ export function MessageQueue({
                   )}
                 </p>
               )}
-              {message.queue.insertNotice ? (
+              {message.queue.insertNotice && (
                 <p className="composer-queue-notice">
                   {t(`queue.notice.${message.queue.insertNotice}`)}
                 </p>
-              ) : isInsertShortcutTarget ? (
-                <p className="composer-queue-notice">
-                  {t("queue.insert_hint", { shortcut: "Ctrl+Enter" })}
-                </p>
-              ) : null}
+              )}
             </div>
             <div className="composer-queue-actions">
               {phase === "queued" ? (
@@ -110,7 +106,7 @@ export function MessageQueue({
                     disabled={insertBlocked !== null}
                     onClick={() => onAction(message, "insert")}
                   >
-                    <Icon name="arrow-down" />
+                    <Icon name="send" />
                   </Button>
                 )
               ) : (

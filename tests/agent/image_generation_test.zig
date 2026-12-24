@@ -1909,7 +1909,7 @@ fn readOfficeAttachments() !void {
     var control = try control_api.Runtime.init(std.testing.allocator, std.testing.io, port, limits, configuration);
     var live = true;
     defer if (live) control.deinit();
-    try control.startCustomProviders(h.root, effects.vault());
+    try control.startCustomProviders(@import("lifecycle_fixture").models_ports.testing.files(h.root), effects.vault());
     var providers = true;
     defer if (providers) control.stopCustomProviders();
     try image_product.configureDialogue(&control, h.fixture.provider_endpoint, false);
@@ -1960,7 +1960,7 @@ test "ViewImage canonical Product image-only first turn survives a model change"
     var control = try control_api.Runtime.init(std.testing.allocator, std.testing.io, h.runtime.runtimePort(), limits, configuration);
     var live = true;
     defer if (live) control.deinit();
-    try control.startCustomProviders(h.root, effects.vault());
+    try control.startCustomProviders(@import("lifecycle_fixture").models_ports.testing.files(h.root), effects.vault());
     var providers = true;
     defer if (providers) control.stopCustomProviders();
     try image_product.configureDialogue(&control, h.fixture.provider_endpoint, false);
@@ -2075,7 +2075,7 @@ const ImageInputProduct = struct {
             .attachment_images = .{ .decode_fn = decode },
         });
         errdefer self.control.deinit();
-        try self.control.startCustomProviders(self.h.root, self.effects.vault());
+        try self.control.startCustomProviders(@import("lifecycle_fixture").models_ports.testing.files(self.h.root), self.effects.vault());
         errdefer self.control.stopCustomProviders();
         try image_product.configureDialogue(&self.control, self.h.fixture.provider_endpoint, true);
         self.task_id = try self.control.createTask(.{ .workspace_root = self.h.root, .trust = .explicitly_trusted, .approval_mode = .manual }, try control_api.TestSupport.fixtureModelSelection(&self.control));
@@ -2586,7 +2586,7 @@ fn expectCanonicalImageProduct(mode: []const u8, fallback: bool, logout_after_ad
     var delivery: ProductDeliveryEffect = .{ .reader = .{ .root = h.root, .main_thread_id = std.Thread.getCurrentId() } };
     control.setFileDeliveryPreparation(.{ .context = &delivery, .prepare_fn = ProductDeliveryEffect.prepare });
     control.setAccountProjectionCredentials(account.accessTokenProjection());
-    try control.startCustomProviders(h.root, effects.vault());
+    try control.startCustomProviders(@import("lifecycle_fixture").models_ports.testing.files(h.root), effects.vault());
     const large_read = std.mem.eql(u8, mode, "read-large");
     try image_product.configureDialogue(&control, h.fixture.provider_endpoint, large_read);
     var accounts = image_product.account_coordinator.Coordinator.init(&account, control.accountCommitSink(), std.Thread.getCurrentId());
@@ -2730,7 +2730,7 @@ fn expectCanonicalImageProduct(mode: []const u8, fallback: bool, logout_after_ad
     control_live = true;
     control.setFileDeliveryPreparation(.{ .context = &delivery, .prepare_fn = ProductDeliveryEffect.prepare });
     control.setAccountProjectionCredentials(account.accessTokenProjection());
-    try control.startCustomProviders(h.root, effects.vault());
+    try control.startCustomProviders(@import("lifecycle_fixture").models_ports.testing.files(h.root), effects.vault());
     coordinator = image_product.coordinator_api.Coordinator.init(accounts.credentialSource(), .{ .context = &effects, .perform_fn = image_product.Effects.catalog }, control.modelsManagement(), std.Thread.getCurrentId(), std.testing.io);
     control.setMetaskCredentials(coordinator.metaskCredentials());
     coordinator.setCompletionTransport(effects.imageTransport());
@@ -4126,7 +4126,7 @@ test "GenerateImage canonical Product lists an image generated through the execu
     var delivery: ProductDeliveryEffect = .{ .reader = .{ .root = h.root, .main_thread_id = std.Thread.getCurrentId() } };
     control.setFileDeliveryPreparation(.{ .context = &delivery, .prepare_fn = ProductDeliveryEffect.prepare });
     control.setAccountProjectionCredentials(account.accessTokenProjection());
-    try control.startCustomProviders(h.root, effects.vault());
+    try control.startCustomProviders(@import("lifecycle_fixture").models_ports.testing.files(h.root), effects.vault());
     try image_product.configureDialogue(&control, h.fixture.provider_endpoint, false);
     var accounts = image_product.account_coordinator.Coordinator.init(&account, control.accountCommitSink(), std.Thread.getCurrentId());
     var coordinator = image_product.coordinator_api.Coordinator.init(accounts.credentialSource(), .{ .context = &effects, .perform_fn = image_product.Effects.catalog }, control.modelsManagement(), std.Thread.getCurrentId(), std.testing.io);
@@ -4263,7 +4263,7 @@ test "GenerateImage canonical Product lists an image generated through the execu
     control = try image_product.control_api.Runtime.init(std.testing.allocator, std.testing.io, execution.runtimePort(), limits, configuration);
     control_live = true;
     control.setFileDeliveryPreparation(.{ .context = &delivery, .prepare_fn = ProductDeliveryEffect.prepare });
-    try control.startCustomProviders(h.root, effects.vault());
+    try control.startCustomProviders(@import("lifecycle_fixture").models_ports.testing.files(h.root), effects.vault());
     try std.testing.expect(!control.testTask(task_id).?.runtime.hasAttachedSession());
     try Listed.preview(&control, task_id, first_id, try Listed.output(&control, task_id, first_id, second_id));
     try std.testing.expect(execution.currentProcess() != null);
@@ -4349,7 +4349,7 @@ fn expectProductVideoDelivery(over_link: bool) !void {
         control.stopCustomProviders();
         control.deinit();
     }
-    try control.startCustomProviders(h.root, effects.vault());
+    try control.startCustomProviders(@import("lifecycle_fixture").models_ports.testing.files(h.root), effects.vault());
     try image_product.configureDialogue(&control, h.fixture.provider_endpoint, false);
     // Reopen models.json with a pre-upgrade vault entry. The dialogue fixture
     // accepts only the complete Authorization value "Bearer synthetic-dialogue-key".
@@ -4357,7 +4357,7 @@ fn expectProductVideoDelivery(over_link: bool) !void {
     const stored = " \tsynthetic-dialogue-key\t ";
     @memcpy(effects.key[0..stored.len], stored);
     effects.key_len = stored.len;
-    try control.startCustomProviders(h.root, effects.vault());
+    try control.startCustomProviders(@import("lifecycle_fixture").models_ports.testing.files(h.root), effects.vault());
     control.setAccountProjectionCredentials(account.accessTokenProjection());
     var gateway: VideoGateway = .{ .harness = &h };
     var accounts = image_product.account_coordinator.Coordinator.init(&account, control.accountCommitSink(), std.Thread.getCurrentId());
@@ -4528,7 +4528,7 @@ fn canonicalProductDelivery(content: []const u8, checked: ?CheckedXlsxReport, st
         control.deinit();
     };
     var effects: image_product.Effects = .{ .network = &h.network, .endpoint = h.fixture.endpoint, .trace_dir = h.tmp.dir };
-    try control.startCustomProviders(h.root, effects.vault());
+    try control.startCustomProviders(@import("lifecycle_fixture").models_ports.testing.files(h.root), effects.vault());
     try image_product.configureDialogue(&control, h.fixture.provider_endpoint, false);
     var delivery: ProductDeliveryEffect = .{ .reader = .{ .root = h.root, .main_thread_id = std.Thread.getCurrentId() } };
     control.setFileDeliveryPreparation(.{ .context = &delivery, .prepare_fn = ProductDeliveryEffect.prepare });
@@ -4620,7 +4620,7 @@ test "Session pressure canonical Product preserves checkpoint history with one l
         control.deinit();
     }
     var effects: image_product.Effects = .{ .network = &h.network, .endpoint = h.fixture.endpoint, .trace_dir = h.tmp.dir };
-    try control.startCustomProviders(h.root, effects.vault());
+    try control.startCustomProviders(@import("lifecycle_fixture").models_ports.testing.files(h.root), effects.vault());
     try image_product.configureDialogue(&control, h.fixture.provider_endpoint, false);
     var delivery: ProductDeliveryEffect = .{ .reader = .{ .root = h.root, .main_thread_id = std.Thread.getCurrentId() } };
     control.setFileDeliveryPreparation(.{ .context = &delivery, .prepare_fn = ProductDeliveryEffect.prepare });

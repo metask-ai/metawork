@@ -38,7 +38,7 @@ pub const Paths = struct {
     file_change_blobs_len: usize = 0,
     skill_staging_len: usize = 0,
     /// Where each registered directory is.
-    directories: std.EnumArray(Directory, []const u8) = .initFill(""),
+    directories: data_directories.Paths = .initFill(""),
     canonical_user_home: ?[:0]u8 = null,
 
     pub fn init(
@@ -92,9 +92,8 @@ pub const Paths = struct {
         ) catch null;
         self.automatic_workspace_len = if (automatic_workspace) |value| value.len else null;
 
-        errdefer self.freeDirectories();
-        for (std.enums.values(Directory)) |name|
-            self.directories.set(name, try data_directories.path(allocator, self.dataDir(), name));
+        self.directories = try data_directories.paths(allocator, self.dataDir());
+        errdefer data_directories.freePaths(allocator, &self.directories);
         self.checkpoints_len = (try native_sdk.app_dirs.join(
             native_sdk.app_dirs.currentPlatform(),
             &self.checkpoints_buffer,
@@ -121,12 +120,7 @@ pub const Paths = struct {
     pub fn deinit(self: *Paths) void {
         if (self.canonical_user_home) |home| self.allocator.free(home);
         self.canonical_user_home = null;
-        self.freeDirectories();
-    }
-
-    fn freeDirectories(self: *Paths) void {
-        for (&self.directories.values) |value| self.allocator.free(value);
-        self.directories = .initFill("");
+        data_directories.freePaths(self.allocator, &self.directories);
     }
 
     /// The whole data directory, for its owners only: the instance claim and
@@ -143,10 +137,6 @@ pub const Paths = struct {
     pub fn automaticWorkspaceSystemRoot(self: *const Paths) ?[]const u8 {
         const len = self.automatic_workspace_len orelse return null;
         return self.automatic_workspace_buffer[0..len];
-    }
-
-    pub fn accountDir(self: *const Paths) []const u8 {
-        return self.directory(.account);
     }
 
     pub fn workbenchDir(self: *const Paths) []const u8 {
@@ -167,10 +157,6 @@ pub const Paths = struct {
 
     pub fn fileChangeBlobsDir(self: *const Paths) []const u8 {
         return self.file_change_blobs_buffer[0..self.file_change_blobs_len];
-    }
-
-    pub fn mcpDir(self: *const Paths) []const u8 {
-        return self.directory(.mcp);
     }
 };
 

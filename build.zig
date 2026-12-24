@@ -807,6 +807,7 @@ pub fn build(b: *std.Build) void {
     });
     skill_import_measurement_module.addImport("metawork_product_control", test_modules.product_control);
     skill_import_measurement_module.addImport("product_skill_management", test_modules.product_skill_management);
+    skill_import_measurement_module.addImport("config_file", existingImport(test_modules.product_skill_management, "config_file"));
     skill_import_measurement_module.addImport("product_skill_package", test_modules.product_skill_package);
     skill_import_measurement_module.link_libc = bundle.link_libc;
     const skill_import_measurement_tests = b.addTest(.{ .root_module = skill_import_measurement_module, .filters = &.{"Skill file lifecycle isolated measurements"} });
@@ -1454,7 +1455,26 @@ pub fn build(b: *std.Build) void {
     config_recovery_module.addImport("product_workspace_configuration", test_modules.product_workspace_configuration);
     const config_recovery_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-config-recovery", .root_module = config_recovery_module }));
     artifacts.tests.step.dependOn(&config_recovery_run.step);
-    b.step("test-config-recovery", "Damage every configuration file and see its owner start again without losing it").dependOn(&config_recovery_run.step);
+    const config_recovery_step = b.step("test-config-recovery", "Damage every configuration file, and open a data directory an earlier release left, without losing one");
+    config_recovery_step.dependOn(&config_recovery_run.step);
+    const config_files_module = b.createModule(.{
+        .root_source_file = b.path("src/app/config_files.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    for ([_][]const u8{ "config_file", "metawork_fs_contract", "metawork_log_contract" }) |name|
+        config_files_module.addImport(name, existingImport(test_modules.app, name));
+    const config_upgrade_module = b.createModule(.{
+        .root_source_file = b.path("tests/product/config_upgrade_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    for (config_recovery_module.import_table.keys(), config_recovery_module.import_table.values()) |name, module| config_upgrade_module.addImport(name, module);
+    config_upgrade_module.addImport("app_config_files", config_files_module);
+    config_upgrade_module.addImport("metawork_product_memory", existingImport(test_modules.app, "metawork_product_memory"));
+    const config_upgrade_run = b.addRunArtifact(b.addTest(.{ .name = "metawork-config-upgrade", .root_module = config_upgrade_module }));
+    artifacts.tests.step.dependOn(&config_upgrade_run.step);
+    config_recovery_step.dependOn(&config_upgrade_run.step);
     const single_instance_step = b.step(
         "test-single-instance",
         "Run Application single-instance, data-root lease and real second-launch tests",
@@ -1787,6 +1807,7 @@ fn createLifecycleFixture(
     fixture.addImport("metask_transport", modules.metask_transport);
     fixture.addImport("metawork_product_models_contract", modules.models_contract);
     fixture.addImport("product_models_ports", modules.models_ports);
+    fixture.addImport("config_file", existingImport(modules.models_ports, "config_file"));
     fixture.addImport("event_pump", modules.event_pump);
     fixture.addImport("metask_agentcore", modules.sdk);
     fixture.addImport("product_control_executor", modules.product_control_executor);
@@ -2979,6 +3000,7 @@ fn wireAgentCore(
     config_file.addImport("metawork_fs_contract", app_fs_contract);
     config_file.addImport("metawork_log_contract", metawork_log_contract);
     config_file.addImport("no_follow_file", no_follow_file);
+    models_ports.addImport("config_file", config_file);
     const models_providers = b.createModule(.{
         .root_source_file = b.path("src/product/models/providers.zig"),
         .target = target,
@@ -3323,6 +3345,7 @@ fn wireAgentCore(
     product_skill_runtime.addImport("product_skill_catalog", catalog_snapshot);
     product_skill_runtime.addImport("product_skill_enablement", skill_enablement);
     product_skill_runtime.addImport("product_skill_management", skill_management);
+    product_skill_runtime.addImport("config_file", config_file);
     product_skill_runtime.addImport(
         "product_skill_management_runtime",
         product_skill_management_runtime,
@@ -3576,7 +3599,6 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     mcp_configuration.addImport("metawork_log_contract", metawork_log_contract);
-    mcp_configuration.addImport("no_follow_file", no_follow_file);
     mcp_configuration.addImport("config_file", config_file);
     mcp_configuration.addImport("metawork_http_contract", metawork_http_contract);
     mcp_configuration.addImport("agent_mcp_http_protocol", agent_mcp_http_protocol);

@@ -302,24 +302,32 @@ test("the menu shows each Metask model's level and nothing of a user's own", asy
   assert.equal(app.reads.length, 1);
 });
 
+test("the model list uses one 320px width capped by the viewport", () => {
+  const css = readFileSync(
+    join(process.cwd(), "frontend/src/index.css"),
+    "utf8",
+  );
+  const popup = css.match(
+    /\.composer-model-menu\.model-picker-popup\s*\{[^}]*\}/,
+  )?.[0];
+  assert.ok(
+    popup?.includes(
+      "width: min(320px, calc(100vw - 2 * var(--model-picker-padding)));",
+    ),
+  );
+});
+
 test("a late answer adds only what is inside places the menu already had", async (ctx) => {
   const app = await start(ctx);
   await app.open();
   const popup = document.querySelector(".model-picker-popup");
   const shape = () => ({
-    // What the stylesheet lays the menu out by.
-    popup: [
-      popup.dataset.metrics,
-      popup.dataset.detailPlacement,
-      popup.dataset.detailsActive,
-    ],
+    popup: [popup.dataset.detailPlacement, popup.dataset.detailsActive],
     rows: screen
       .getAllByRole("option")
       .map((row) => [...row.children].map(({ className }) => className)),
   });
   const before = shape();
-  // The width of a list with numbers, before there are any.
-  assert.equal(before.popup[0], "true");
   assert.deepEqual(
     icons(),
     catalog.map(() => null),
@@ -443,10 +451,6 @@ test("without a Metask account or model the menu asks nothing and keeps its look
     assert.equal(app.ratioReads.length, 0);
     assert.ok(icons().every((icon) => icon === undefined));
     assert.ok(numbers().every((number) => number === undefined));
-    assert.equal(
-      document.querySelector(".model-picker-popup").dataset.metrics,
-      undefined,
-    );
     for (const label of ["Current load", "Usage multiplier"])
       assert.equal(await detailOf(app.user, 1, label), null);
     cleanup();

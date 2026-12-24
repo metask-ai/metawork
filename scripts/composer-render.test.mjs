@@ -1051,6 +1051,7 @@ test("App semantic text colors meet WCAG AA contrast", async () => {
   };
   const surfaces = [
     "--metask-light-canvas",
+    "--metask-light-raised",
     "--metask-light-panel",
     "--metask-light-panel-2",
   ].map(color);

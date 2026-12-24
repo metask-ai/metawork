@@ -1557,13 +1557,13 @@ test "SDK consumption HTML output in a folder opens its local web site through t
     defer allocator.free(root);
     const data = try tmp.dir.realPathFileAlloc(io, "data", allocator);
     defer allocator.free(data);
-    const directory = try @import("data_directories.zig").path(allocator, data, .@"web-sites");
-    defer allocator.free(directory);
     var engine: fs_engine.Engine = undefined;
     engine.init(io);
     defer engine.deinit();
     var sites: web_site.Sites = undefined;
-    sites.init(allocator, .{ .files = engine.files(0), .directory = directory, .ports = web_site.portsFor(.automation) });
+    var registry = @import("config_file").testing.file(.web_sites, data);
+    registry.files = engine.files(0);
+    sites.init(allocator, .{ .registry = registry, .ports = web_site.portsFor(.automation) });
     defer sites.deinit();
     const harness = try native_sdk.TestHarness().create(allocator, .{});
     defer harness.destroy(allocator);

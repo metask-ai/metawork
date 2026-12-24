@@ -21,10 +21,12 @@ const Fixture = struct {
     engine: engine.Engine,
     tmp: testing.TmpDir,
     known: []const u8 = "",
+    root: config_file.testing.Directory,
 
     fn init(self: *Fixture) void {
         self.engine.init(testing.io);
         self.tmp = testing.tmpDir(.{ .iterate = true });
+        self.root = config_file.testing.Directory.of(self.tmp.dir) catch unreachable;
     }
 
     fn deinit(self: *Fixture) void {
@@ -37,7 +39,14 @@ const Fixture = struct {
     }
 
     fn openLogged(self: *Fixture, sink: ?log.Sink) Store {
-        return Store.open(testing.allocator, testing.io, self.engine.files(0), self.directory(), .{ .context = self, .contains_fn = containsKnown }, sink);
+        return Store.open(testing.allocator, testing.io, self.engine.files(0), self.directory(), self.settings(), .{ .context = self, .contains_fn = containsKnown }, sink);
+    }
+
+    /// The switch's file, as Application hands it over.
+    fn settings(self: *Fixture) config_file.File {
+        var file = self.root.file(.memory);
+        file.files = self.engine.files(0);
+        return file;
     }
 
     /// The store's directory, as Application hands it over.
@@ -306,16 +315,14 @@ test "the switch: a damaged file is set aside for the product default" {
         var f: Fixture = undefined;
         f.init();
         defer f.deinit();
-        try f.tmp.dir.createDirPath(testing.io, "memory");
-        try f.writeFile("memory/settings.json", damaged);
+        try f.writeFile(f.settings().name, damaged);
         {
             var store = f.open();
             defer store.deinit();
             try testing.expect(store.enabled);
             try testing.expectEqual(SettingsState.default, store.settings);
-            var dir = try f.tmp.dir.openDir(testing.io, "memory", .{ .iterate = true });
-            defer dir.close(testing.io);
-            try testing.expect(try config_file.unseen(testing.io, dir, .memory));
+            var copy: config_file.CopyName = undefined;
+            try testing.expect(try config_file.findCopy(testing.io, f.root.path(), .memory, .unseen, &copy) != null);
             try testing.expectEqual(SettingsOutcome.saved, try store.setEnabled(false));
         }
         var store = f.open();
@@ -329,17 +336,42 @@ test "the switch: a file that cannot be read is never written over" {
     var f: Fixture = undefined;
     f.init();
     defer f.deinit();
-    try f.tmp.dir.createDirPath(testing.io, "memory");
-    try f.writeFile("memory/settings.json", "{\"schema\":1,\"enabled\":false}");
+    try f.writeFile(f.settings().name, "{\"schema\":1,\"enabled\":false}");
     {
-        var dir = try f.tmp.dir.openDir(testing.io, "memory", .{});
-        defer dir.close(testing.io);
-        var unreadable = try config_file.testing.Unreadable.hold(dir, "settings.json");
+        var unreadable = try config_file.testing.Unreadable.hold(f.tmp.dir, f.settings().name);
         defer unreadable.release();
         var store = f.open();
         defer store.deinit();
         try testing.expectEqual(SettingsState.unreadable, store.settings);
         try testing.expectEqual(SettingsOutcome.unavailable, try store.setEnabled(true));
+    }
+    var store = f.open();
+    defer store.deinit();
+    try testing.expect(!store.enabled);
+    try testing.expectEqual(SettingsState.saved, store.settings);
+}
+
+test "the switch: a write nobody could confirm is saved only when the file holds it" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    var records: log.testing.Records = .{ .only = .@"memory.operation_failed" };
+    {
+        var store = f.openLogged(records.sink());
+        defer store.deinit();
+        {
+            // Replaced, and then not confirmed.
+            engine.testing.arm(.{ .step = .sync_parent, .action = .{ .fail = error.InUse } });
+            defer engine.testing.disarm();
+            try testing.expectEqual(SettingsOutcome.saved, try store.setEnabled(false));
+        }
+        try testing.expect(!store.enabled);
+        try testing.expectEqual(@as(usize, 0), records.count);
+        store.settings_file = config_file.testing.unwritten(f.settings());
+        try testing.expectEqual(SettingsOutcome.failed, try store.setEnabled(true));
+        try testing.expect(!store.enabled);
+        try testing.expectEqual(@as(usize, 1), records.count);
+        try records.expect(0, .@"memory.operation_failed", .@"error", .{ .operation = "settings", .stage = "sync_parent", .@"error" = "OutcomeUnknown", .cause = "outcome_unknown", .origin = "unknown" });
     }
     var store = f.open();
     defer store.deinit();

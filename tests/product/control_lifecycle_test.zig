@@ -120,7 +120,7 @@ test "only confirmed interactive Task choices remember a preference without repl
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 2 }, productControlConfiguration());
     defer control.deinit();
     var vault: TaskModelsVault = .{};
-    try control.startCustomProviders(root, vault.port());
+    try control.startCustomProviders(fixture.models_ports.testing.files(root), vault.port());
     defer control.stopCustomProviders();
     try installControlExecution(&control);
     installTwoModelCatalog(&control);
@@ -556,7 +556,7 @@ const ReviewScenario = struct {
             .task_id = 0,
         };
         errdefer self.control.deinit();
-        if (permission.custom_providers) |providers| try self.control.startCustomProviders(providers.home, providers.vault.port());
+        if (permission.custom_providers) |providers| try self.control.startCustomProviders(fixture.models_ports.testing.files(providers.home), providers.vault.port());
         errdefer if (permission.custom_providers != null) self.control.stopCustomProviders();
         try installControlExecution(&self.control);
         var input = productControlTaskInput();
@@ -3578,8 +3578,7 @@ test "Automatic catalog refresh uses personal discovery before and after restart
         var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, home);
         defer automatic_root.deinit();
 
-        var enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
-        defer enablement_store.deinit();
+        var enablement_store: product_skill.enablement.FileStore = .{ .file = fixture.config_file.testing.file(.skill_enablement, home) };
         var probe: WorkspaceSkillQueryProbe = .{};
         var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
             .worker_count = 1,
@@ -3673,8 +3672,7 @@ test "Product ownership: what an Automatic Task's first catalog comes to (S12 ta
         defer std.testing.allocator.free(home);
         var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, home);
         defer automatic_root.deinit();
-        var enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
-        defer enablement_store.deinit();
+        var enablement_store: product_skill.enablement.FileStore = .{ .file = fixture.config_file.testing.file(.skill_enablement, home) };
         var probe: WorkspaceSkillQueryProbe = .{};
         var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
             .worker_count = 1,
@@ -3720,8 +3718,7 @@ test "Automatic deletion retains Workspace authority until the catalog worker dr
     defer std.testing.allocator.free(home);
     var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, home);
     defer automatic_root.deinit();
-    var enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
-    defer enablement_store.deinit();
+    var enablement_store: product_skill.enablement.FileStore = .{ .file = fixture.config_file.testing.file(.skill_enablement, home) };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
@@ -4030,7 +4027,7 @@ test "run.started omits credential-shaped model IDs and keeps qualified model ID
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 2, .max_tasks = 2 }, configuration);
     defer control.deinit();
     var vault: TaskModelsVault = .{};
-    try control.startCustomProviders(root, vault.port());
+    try control.startCustomProviders(fixture.models_ports.testing.files(root), vault.port());
     defer control.stopCustomProviders();
     try installControlExecution(&control);
     try std.testing.expect(control.createCustomProviderWithCredential("fixture-key", .{
@@ -4083,7 +4080,7 @@ test "new Task model selection uses the full custom connection with or without a
     const length = try tmp.dir.realPath(std.testing.io, &path);
     var vault: Vault = .{};
     defer Vault.delete(&vault, Vault.slot) catch unreachable;
-    try control.startCustomProviders(path[0..length], vault.port());
+    try control.startCustomProviders(fixture.models_ports.testing.files(path[0..length]), vault.port());
     defer control.stopCustomProviders();
     try installControlExecution(&control);
     try std.testing.expect(control.createCustomProviderWithCredential("other-secret", .{
@@ -4156,7 +4153,7 @@ test "a Custom Provider placeholder key is sent but never masked, refused or scr
     const length = try tmp.dir.realPath(std.testing.io, &path);
     var vault: TaskModelsVault = .{};
     defer TaskModelsVault.delete(&vault, TaskModelsVault.slot) catch unreachable;
-    try control.startCustomProviders(path[0..length], vault.port());
+    try control.startCustomProviders(fixture.models_ports.testing.files(path[0..length]), vault.port());
     defer control.stopCustomProviders();
     try installControlExecution(&control);
     const workspace_id = try control.openWorkspace(productControlTaskInput());
@@ -4308,7 +4305,7 @@ test "Task source settings stay pinned until an explicit same-model selection in
         defer fake_core.releaseControlled();
         var vault: TaskModelsVault = .{};
         defer TaskModelsVault.delete(&vault, TaskModelsVault.slot) catch unreachable;
-        try control.startCustomProviders(home, vault.port());
+        try control.startCustomProviders(fixture.models_ports.testing.files(home), vault.port());
         defer control.stopCustomProviders();
         try installControlExecution(&control);
         installTwoModelCatalog(&control);
@@ -4433,7 +4430,7 @@ test "a Custom model's own image declaration rebuilds its Task Session once" {
     defer fake_core.releaseControlled();
     var vault: TaskModelsVault = .{};
     defer TaskModelsVault.delete(&vault, TaskModelsVault.slot) catch unreachable;
-    try control.startCustomProviders(home, vault.port());
+    try control.startCustomProviders(fixture.models_ports.testing.files(home), vault.port());
     defer control.stopCustomProviders();
     try installControlExecution(&control);
     installTwoModelCatalog(&control);
@@ -4533,8 +4530,7 @@ test "Task model rebind confirms a full target connection and restores the origi
         var persistence = TaskPersistenceProbe{ .storage = storage };
         var wake_loop: fixture.LifecycleWakeLoop = .{};
         var configuration = productControlConfiguration();
-        var skill_store = if (failure == .baseline_unavailable) try product_skill.enablement.FileStore.init(std.testing.io, home) else null;
-        defer if (skill_store) |*store| store.deinit();
+        var skill_store: ?product_skill.enablement.FileStore = if (failure == .baseline_unavailable) .{ .file = fixture.config_file.testing.file(.skill_enablement, home) } else null;
         if (skill_store) |*store| configuration.skill_enablement = .{ .file_store = store };
         var records: product_control.TestSupport.RunLog = .{ .only = .@"task.recovery_finished" };
         configuration.log_sink = records.sink();
@@ -4576,7 +4572,7 @@ test "Task model rebind confirms a full target connection and restores the origi
         defer fake_core.releaseControlledRestore();
         var vault: TaskModelsVault = .{};
         defer TaskModelsVault.delete(&vault, TaskModelsVault.slot) catch unreachable;
-        try control.startCustomProviders(home, vault.port());
+        try control.startCustomProviders(fixture.models_ports.testing.files(home), vault.port());
         defer control.stopCustomProviders();
         try installControlExecution(&control);
         installTwoModelCatalog(&control);
@@ -5018,7 +5014,7 @@ test "Task model rebind candidate close releases an earlier shared writer waiter
     }
     var vault: TaskModelsVault = .{};
     defer TaskModelsVault.delete(&vault, TaskModelsVault.slot) catch unreachable;
-    try control.startCustomProviders(home, vault.port());
+    try control.startCustomProviders(fixture.models_ports.testing.files(home), vault.port());
     defer control.stopCustomProviders();
     try installControlExecution(&control);
     installTwoModelCatalog(&control);
@@ -5203,7 +5199,7 @@ test "Task model rebind settles closing workers on shutdown, cancellation and au
         }
         var vault: TaskModelsVault = .{};
         defer TaskModelsVault.delete(&vault, TaskModelsVault.slot) catch unreachable;
-        try control.startCustomProviders(home, vault.port());
+        try control.startCustomProviders(fixture.models_ports.testing.files(home), vault.port());
         defer control.stopCustomProviders();
         try installControlExecution(&control);
         installTwoModelCatalog(&control);
@@ -5419,7 +5415,7 @@ test "detached Task restores its committed target across restart without a globa
             first.stopCustomProviders();
             first.deinit();
         };
-        try first.startCustomProviders(home, vault.port());
+        try first.startCustomProviders(fixture.models_ports.testing.files(home), vault.port());
         try installControlExecution(&first);
         installTwoModelCatalog(&first);
         const probe = try configureTaskRebindTarget(&first);
@@ -5457,7 +5453,7 @@ test "detached Task restores its committed target across restart without a globa
         configuration.task_persistence = persistence.capabilityRestored(history);
         var restored = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), limits, configuration);
         defer restored.deinit();
-        try restored.startCustomProviders(home, vault.port());
+        try restored.startCustomProviders(fixture.models_ports.testing.files(home), vault.port());
         defer restored.stopCustomProviders();
         _ = try configureTaskRebindTarget(&restored);
         try product_control.TestSupport.clearStoredModelPreference(&restored);
@@ -5538,7 +5534,7 @@ test "rebind approval checkpoint survives a crash after the next same-connection
         first.stopCustomProviders();
         first.deinit();
     };
-    try first.startCustomProviders(home, vault.port());
+    try first.startCustomProviders(fixture.models_ports.testing.files(home), vault.port());
     try installControlExecution(&first);
     installTwoModelCatalog(&first);
     const target = try configureTaskRebindTarget(&first);
@@ -5617,7 +5613,7 @@ test "rebind approval checkpoint survives a crash after the next same-connection
     defer restored.deinit();
     try std.testing.expect(restored.history_writer.health != .degraded);
     try std.testing.expect(restored.testTaskConst(id) != null);
-    try restored.startCustomProviders(home, vault.port());
+    try restored.startCustomProviders(fixture.models_ports.testing.files(home), vault.port());
     defer restored.stopCustomProviders();
     _ = try configureTaskRebindTarget(&restored);
     _ = try configureTaskRebindModel(&restored, "next-model");
@@ -6316,11 +6312,7 @@ test "restart recovery revalidates live authority and continues the same Convers
         std.testing.io,
         &skill_enablement_root_storage,
     );
-    var skill_enablement_store = try product_skill.enablement.FileStore.init(
-        std.testing.io,
-        skill_enablement_root_storage[0..skill_enablement_root_len],
-    );
-    defer skill_enablement_store.deinit();
+    var skill_enablement_store: product_skill.enablement.FileStore = .{ .file = fixture.config_file.testing.file(.skill_enablement, skill_enablement_root_storage[0..skill_enablement_root_len]) };
     const persistence_storage = try std.testing.allocator.alloc(
         u8,
         product_task.history.max_store_bytes,
@@ -7079,8 +7071,10 @@ test "personal Skill installation and removal refresh the subscribed Composer ca
     defer std.testing.allocator.free(home);
     var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, home);
     defer automatic_root.deinit();
-    var management: product_skill.management.FileStore = .{ .io = std.testing.io, .dir = home_dir.dir };
-    var enablement: product_skill.enablement.FileStore = .{ .io = std.testing.io, .dir = home_dir.dir };
+    const management_path: fixture.config_file.testing.Directory = try .of(home_dir.dir);
+    var management: product_skill.management.FileStore = .{ .file = management_path.file(.skill_installations) };
+    const enablement_path: fixture.config_file.testing.Directory = try .of(home_dir.dir);
+    var enablement: product_skill.enablement.FileStore = .{ .file = enablement_path.file(.skill_enablement) };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{}, .{
         .change_notifier = default_change_notifier,
         .directories = .{ .canonical_user_home = home, .testing_automatic_workspace_root = &automatic_root },
@@ -7207,9 +7201,9 @@ test "Automatic catalog read of a restarted Task precedes Session recovery" {
     }
     var restored_automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, std.testing.allocator, home);
     defer restored_automatic_root.deinit();
-    var enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
-    defer enablement_store.deinit();
-    var management: product_skill.management.FileStore = .{ .io = std.testing.io, .dir = tmp.dir };
+    var enablement_store: product_skill.enablement.FileStore = .{ .file = fixture.config_file.testing.file(.skill_enablement, home) };
+    const management_path: fixture.config_file.testing.Directory = try .of(tmp.dir);
+    var management: product_skill.management.FileStore = .{ .file = management_path.file(.skill_installations) };
     fake_core.setCatalogPlan(.empty);
     var restored_configuration = productControlConfiguration();
     restored_configuration.directories.canonical_user_home = home;
@@ -9491,8 +9485,7 @@ test "scoped Skill readers share a cold query and release the last catalog lease
     defer tmp.cleanup();
     const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(home);
-    var enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
-    defer enablement_store.deinit();
+    var enablement_store: product_skill.enablement.FileStore = .{ .file = fixture.config_file.testing.file(.skill_enablement, home) };
     var configuration = productControlConfiguration();
     configuration.directories.canonical_user_home = home;
     configuration.skill_enablement = .{ .file_store = &enablement_store };
@@ -9570,8 +9563,7 @@ test "new accepted input does not inherit an abandoned direct Run preparation" {
     defer tmp.cleanup();
     const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(home);
-    var enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
-    defer enablement_store.deinit();
+    var enablement_store: product_skill.enablement.FileStore = .{ .file = fixture.config_file.testing.file(.skill_enablement, home) };
     var configuration = productControlConfiguration();
     configuration.directories.canonical_user_home = home;
     configuration.skill_enablement = .{ .file_store = &enablement_store };
@@ -9624,8 +9616,7 @@ test "a Skill selected with attachments runs as one multimodal Run carrying its 
     }
     const home = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(home);
-    var skill_enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
-    defer skill_enablement_store.deinit();
+    var skill_enablement_store: product_skill.enablement.FileStore = .{ .file = fixture.config_file.testing.file(.skill_enablement, home) };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -9729,8 +9720,7 @@ test "an explicit Run behind a waiting message reports what its own admission me
     }
     const home = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(home);
-    var skill_enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
-    defer skill_enablement_store.deinit();
+    var skill_enablement_store: product_skill.enablement.FileStore = .{ .file = fixture.config_file.testing.file(.skill_enablement, home) };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
@@ -9781,11 +9771,7 @@ test "Skill input is accepted once while fresh preparation waits and failed fres
         std.testing.allocator,
     );
     defer std.testing.allocator.free(home);
-    var skill_enablement_store = try product_skill.enablement.FileStore.init(
-        std.testing.io,
-        home,
-    );
-    defer skill_enablement_store.deinit();
+    var skill_enablement_store: product_skill.enablement.FileStore = .{ .file = fixture.config_file.testing.file(.skill_enablement, home) };
     var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -9917,11 +9903,7 @@ test "Workspace incomplete catalog refresh preserves the committed last-good aut
         std.testing.allocator,
     );
     defer std.testing.allocator.free(home);
-    var skill_enablement_store = try product_skill.enablement.FileStore.init(
-        std.testing.io,
-        home,
-    );
-    defer skill_enablement_store.deinit();
+    var skill_enablement_store: product_skill.enablement.FileStore = .{ .file = fixture.config_file.testing.file(.skill_enablement, home) };
     var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -10313,7 +10295,7 @@ test "a model's remembered reasoning effort reaches every Task's next Run on it"
     }, config);
     defer control.deinit();
     var vault: TaskModelsVault = .{};
-    try control.startCustomProviders(root, vault.port());
+    try control.startCustomProviders(fixture.models_ports.testing.files(root), vault.port());
     defer control.stopCustomProviders();
     try installControlExecution(&control);
     try installReasoningCatalog(&control);
@@ -10390,7 +10372,7 @@ test "a scheduled Task's Run uses the effort remembered for its model" {
     });
     defer control.deinit();
     var vault: TaskModelsVault = .{};
-    try control.startCustomProviders(root, vault.port());
+    try control.startCustomProviders(fixture.models_ports.testing.files(root), vault.port());
     defer control.stopCustomProviders();
     try installControlExecution(&control);
     try installReasoningCatalog(&control);
@@ -10773,7 +10755,7 @@ fn testScheduledSourceAuthority(recurrence: product_control.ScheduledTaskRecurre
     defer control.deinit();
     var vault: TaskModelsVault = .{};
     defer TaskModelsVault.delete(&vault, TaskModelsVault.slot) catch unreachable;
-    try control.startCustomProviders(root_storage[0..root_len], vault.port());
+    try control.startCustomProviders(fixture.models_ports.testing.files(root_storage[0..root_len]), vault.port());
     defer control.stopCustomProviders();
     const probe = try configureTaskRebindTarget(&control);
     try std.testing.expect(control.custom_providers.rememberPreference(probe.model).accepted);
@@ -10878,11 +10860,7 @@ test "Text schedule updates preserve historical Task profiles and create fresh a
         "configuration",
         &configuration_storage,
     );
-    var automatic_configuration = try product_control.AutomaticWorkspaceRootConfigurationFileStore.init(
-        std.testing.io,
-        configuration_storage[0..configuration_len],
-    );
-    defer automatic_configuration.deinit();
+    var automatic_configuration: product_control.AutomaticWorkspaceRootConfigurationFileStore = .{ .file = fixture.config_file.testing.file(.automatic_workspaces, configuration_storage[0..configuration_len]) };
     var schedule_support: TestScheduleSupport = .{};
     var task_persistence: TaskPersistenceProbe = .{};
     var control = try product_control.Runtime.init(
@@ -11155,11 +11133,7 @@ test "Workspace reauthorization reschedules the latest catalog query" {
         std.testing.allocator,
     );
     defer std.testing.allocator.free(home);
-    var skill_enablement_store = try product_skill.enablement.FileStore.init(
-        std.testing.io,
-        home,
-    );
-    defer skill_enablement_store.deinit();
+    var skill_enablement_store: product_skill.enablement.FileStore = .{ .file = fixture.config_file.testing.file(.skill_enablement, home) };
     var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -11230,11 +11204,7 @@ test "Product Control rejects stale Skill identity before Session or Run mutatio
         std.testing.allocator,
     );
     defer std.testing.allocator.free(home);
-    var skill_enablement_store = try product_skill.enablement.FileStore.init(
-        std.testing.io,
-        home,
-    );
-    defer skill_enablement_store.deinit();
+    var skill_enablement_store: product_skill.enablement.FileStore = .{ .file = fixture.config_file.testing.file(.skill_enablement, home) };
     var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -11320,11 +11290,7 @@ test "Product Control refreshes an idle Task from committed policy after an enab
         std.testing.allocator,
     );
     defer std.testing.allocator.free(home);
-    var skill_enablement_store = try product_skill.enablement.FileStore.init(
-        std.testing.io,
-        home,
-    );
-    defer skill_enablement_store.deinit();
+    var skill_enablement_store: product_skill.enablement.FileStore = .{ .file = fixture.config_file.testing.file(.skill_enablement, home) };
     var control = try product_control.Runtime.init(
         std.testing.allocator,
         std.testing.io,
@@ -11374,12 +11340,14 @@ test "Product Control refreshes an idle Task from committed policy after an enab
     defer persistence_dir.cleanup();
     var blocked_dir = std.testing.tmpDir(.{});
     defer blocked_dir.cleanup();
-    try blocked_dir.dir.createDir(std.testing.io, product_skill.enablement.file_name, .default_dir);
+    try blocked_dir.dir.createDir(std.testing.io, fixture.config_file.Config.skill_enablement.fileName(), .default_dir);
     // Keep all new persistence effects in test-owned directories. The store
     // capability is borrowed only inside this scope and restored before close.
-    const original_dir = skill_enablement_store.dir;
-    defer skill_enablement_store.dir = original_dir;
-    skill_enablement_store.dir = persistence_dir.dir;
+    const original_file = skill_enablement_store.file;
+    defer skill_enablement_store.file = original_file;
+    const persistence_path: fixture.config_file.testing.Directory = try .of(persistence_dir.dir);
+    const blocked_path: fixture.config_file.testing.Directory = try .of(blocked_dir.dir);
+    skill_enablement_store.file = persistence_path.file(.skill_enablement);
     const selection = try control.setSkillEnabled(.{
         .scope = .{ .project = .{ .workspace_id = workspace_id, .expected_workspace_epoch = workspace_epoch } },
         .skill_policy_key = "review",
@@ -11394,9 +11362,9 @@ test "Product Control refreshes an idle Task from committed policy after an enab
         .expected_catalog_revision = fixture.fixture_catalog_revision,
         .expected_selection_revision = selection,
     };
-    skill_enablement_store.dir = blocked_dir.dir;
+    skill_enablement_store.file = blocked_path.file(.skill_enablement);
     try std.testing.expectError(error.WriteFailed, control.setSkillEnabled(enable));
-    skill_enablement_store.dir = persistence_dir.dir;
+    skill_enablement_store.file = persistence_path.file(.skill_enablement);
     try control.refreshWorkspaceCatalog(workspace_id, workspace_epoch);
     const refreshed = try waitCatalogReady(&control, workspace_id);
     try std.testing.expectEqual(selection, refreshed.selection_revision.?);
@@ -18691,8 +18659,7 @@ test "a follow-up's Skill step and the Run admission after it each give back the
     }
     const home = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(home);
-    var skill_enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
-    defer skill_enablement_store.deinit();
+    var skill_enablement_store: product_skill.enablement.FileStore = .{ .file = fixture.config_file.testing.file(.skill_enablement, home) };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 2,
@@ -18834,8 +18801,7 @@ test "built-in source replacement keeps canonical Task catalog pinned until expl
     defer std.testing.allocator.free(root_a);
     const root_b = try temporary.dir.realPathFileAlloc(std.testing.io, "office-b", std.testing.allocator);
     defer std.testing.allocator.free(root_b);
-    var enablement_store = try product_skill.enablement.FileStore.init(std.testing.io, home);
-    defer enablement_store.deinit();
+    var enablement_store: product_skill.enablement.FileStore = .{ .file = fixture.config_file.testing.file(.skill_enablement, home) };
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
@@ -20135,9 +20101,7 @@ test "a Run whose save waits for the history writer has its version kept, once" 
     });
     control.projection_bytes += "report.docx".len;
 
-    _ = try runPreparedTask(control, task_id, .{ .text = "still working" });
-    try waitControlSnapshot(control, "\"inputReady\":true");
-    w.run_calls = RecoveryContract.counter("run_calls");
+    try w.work();
     try w.hold(.projection);
     const run = w.source();
     try w.endRun();
@@ -20154,6 +20118,7 @@ test "a Run whose save waits for the history writer has its version kept, once" 
 
 const MemoryData = struct {
     engine: @import("metawork_fs_engine").Engine = undefined,
+    data: fixture.config_file.testing.Directory = undefined,
 
     /// Opens the store under `<files>/data` for `control`.
     fn open(self: *MemoryData, files: *InstructionFiles, control: *product_control.Runtime) !void {
@@ -20161,7 +20126,8 @@ const MemoryData = struct {
         try files.tmp.dir.createDirPath(std.testing.io, "data");
         const data = try files.tmp.dir.openDir(std.testing.io, "data", .{});
         defer data.close(std.testing.io);
-        control.openMemory(self.engine.files(0), self.engine.files(0).ensureDir(std.testing.io, data, "memory", null));
+        self.data = try .of(data);
+        control.openMemory(self.engine.files(0), self.engine.files(0).ensureDir(std.testing.io, data, "memory", null), self.data.file(.memory));
         try std.testing.expect(control.memory_store.?.available());
     }
 
@@ -20596,7 +20562,7 @@ const RecoveryContract = struct {
         self.control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, self.runtime.runtimePort(), self.limits, self.configuration);
         self.control_live = true;
         errdefer self.stop();
-        try self.control.startCustomProviders(self.home, self.vault.port());
+        try self.control.startCustomProviders(fixture.models_ports.testing.files(self.home), self.vault.port());
         try installControlExecution(&self.control);
         installTwoModelCatalog(&self.control);
         self.target = try configureTaskRebindTarget(&self.control);
@@ -21287,9 +21253,7 @@ const WaitingSave = struct {
     fn init(self: *WaitingSave, write: LaneWrite, inserted: bool) !void {
         try self.start(write);
         errdefer self.c.deinit();
-        _ = try runPreparedTask(&self.c.control, self.task.durable.id, .{ .text = "still working" });
-        try waitControlSnapshot(&self.c.control, "\"inputReady\":true");
-        self.run_calls = RecoveryContract.counter("run_calls");
+        try self.work();
         if (inserted) {
             const accepted = try self.c.control.testSendInput("inserted", self.task.durable.id, self.task.durable.binding_epoch, .{ .run = self.source().id }, .{ .text = inserted_text });
             try std.testing.expectEqual(.submitted, accepted.outcome);
@@ -21326,6 +21290,20 @@ const WaitingSave = struct {
 
     fn deinit(self: *WaitingSave) void {
         self.c.deinit();
+    }
+
+    /// Starts the second Run, and returns once Core holds it.
+    fn work(self: *WaitingSave) !void {
+        _ = try runPreparedTask(&self.c.control, self.task.durable.id, .{ .text = "still working" });
+        try waitControlSnapshot(&self.c.control, "\"inputReady\":true");
+        // The pass that saves the Run as handed to Core writes the history
+        // itself; a write held before that pass would find nothing to do.
+        try self.c.waitUntil(self, struct {
+            fn done(w: *WaitingSave) bool {
+                return w.source().core_handoff_saved;
+            }
+        }.done);
+        self.run_calls = RecoveryContract.counter("run_calls");
     }
 
     /// Puts `write` on the approval lane, where the store holds it.

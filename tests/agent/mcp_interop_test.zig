@@ -10,6 +10,7 @@ const product_control = @import("metawork_product_control");
 const product_task = @import("metawork_product_task");
 const product_skill = @import("metawork_product_skill");
 const models_ports = @import("product_models_ports");
+const config_file = @import("lifecycle_fixture").config_file;
 const mcp_configuration = @import("metawork_product_mcp").contract;
 const mcp_types = @import("metawork_product_mcp");
 const HangReport = @import("hang_report").HangReport;
@@ -2462,8 +2463,7 @@ fn expectProductMcpPermission(refresh_pressure: bool, shutdown_inflight: bool, l
     defer history.deinit();
     var typed_history: TaskSwitchHistory = .{ .file_store = &history };
     defer typed_history.deinit();
-    var enablement = try product_skill.enablement.FileStore.init(std.testing.io, home);
-    defer enablement.deinit();
+    var enablement: product_skill.enablement.FileStore = .{ .file = config_file.testing.file(.skill_enablement, home) };
     var vault = TaskSwitchVault{};
     defer for (0..2) |index| std.crypto.secureZero(u8, vault.keys[index][0..vault.lengths[index]]);
     const ssh = try std.fmt.allocPrint(std.testing.allocator, "{s}/.ssh", .{home});
@@ -2480,7 +2480,7 @@ fn expectProductMcpPermission(refresh_pressure: bool, shutdown_inflight: bool, l
     activation_owned = false;
     runtime_owned = false;
     defer shutdownProduct(&control, runtime);
-    try control.startCustomProviders(home, vault.port());
+    try control.startCustomProviders(models_ports.testing.files(home), vault.port());
     defer control.stopCustomProviders();
     const provider = try configureTaskSwitchProvider(&control, fixture.provider_endpoint, "source-model", .anthropic_messages);
     const workspace = try control.openWorkspace(.{ .workspace_root = workspace_root, .trust = .explicitly_trusted });
@@ -2901,8 +2901,7 @@ fn expectMcpDeclaration(case: McpDeclarationCase) !void {
     defer history.deinit();
     var typed_history: TaskSwitchHistory = .{ .file_store = &history };
     defer typed_history.deinit();
-    var enablement = try product_skill.enablement.FileStore.init(std.testing.io, home);
-    defer enablement.deinit();
+    var enablement: product_skill.enablement.FileStore = .{ .file = config_file.testing.file(.skill_enablement, home) };
     const ssh = try std.fmt.allocPrint(std.testing.allocator, "{s}/.ssh", .{home});
     defer std.testing.allocator.free(ssh);
     var reviewer: AllowingReviewer = .{};
@@ -3007,8 +3006,7 @@ fn expectMcpDeclarationOverLink(case: McpDeclarationCase) !void {
     defer history.deinit();
     var typed_history: TaskSwitchHistory = .{ .file_store = &history };
     defer typed_history.deinit();
-    var enablement = try product_skill.enablement.FileStore.init(std.testing.io, home);
-    defer enablement.deinit();
+    var enablement: product_skill.enablement.FileStore = .{ .file = config_file.testing.file(.skill_enablement, home) };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, port, .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 1 }, .{
         .directories = .{ .canonical_user_home = home },
         .task_persistence = typed_history.capability(),
@@ -3033,7 +3031,7 @@ fn expectMcpDeclarationOverLink(case: McpDeclarationCase) !void {
 fn exerciseMcpDeclaration(control: *product_control.Runtime, wakes: *@import("lifecycle_fixture").ControlWakes, case: McpDeclarationCase, provider_endpoint: []const u8, home: []const u8, workspace_root: []const u8, dir: std.Io.Dir) !void {
     var vault = TaskSwitchVault{};
     defer for (0..2) |index| std.crypto.secureZero(u8, vault.keys[index][0..vault.lengths[index]]);
-    try control.startCustomProviders(home, vault.port());
+    try control.startCustomProviders(models_ports.testing.files(home), vault.port());
     defer control.stopCustomProviders();
     const provider = try configureTaskSwitchProvider(control, provider_endpoint, if (case.batch != null) "batch-model" else "source-model", .anthropic_messages);
     if (case.refresh_first) try refreshMcpCatalogAndWait(control, wakes);
@@ -3279,8 +3277,7 @@ fn expectProductMcpOutage(change: McpOutageChange) !void {
     defer history.deinit();
     var typed_history: TaskSwitchHistory = .{ .file_store = &history };
     defer typed_history.deinit();
-    var enablement = try product_skill.enablement.FileStore.init(std.testing.io, home);
-    defer enablement.deinit();
+    var enablement: product_skill.enablement.FileStore = .{ .file = config_file.testing.file(.skill_enablement, home) };
     var vault = TaskSwitchVault{};
     defer for (0..2) |index| std.crypto.secureZero(u8, vault.keys[index][0..vault.lengths[index]]);
     const ssh = try std.fmt.allocPrint(std.testing.allocator, "{s}/.ssh", .{home});
@@ -3297,7 +3294,7 @@ fn expectProductMcpOutage(change: McpOutageChange) !void {
     activation_owned = false;
     runtime_owned = false;
     defer shutdownProduct(&control, runtime);
-    try control.startCustomProviders(home, vault.port());
+    try control.startCustomProviders(models_ports.testing.files(home), vault.port());
     defer control.stopCustomProviders();
     const provider = try configureTaskSwitchProvider(&control, a.provider_endpoint, "membership-model", .anthropic_messages);
     const workspace = try control.openWorkspace(.{ .workspace_root = workspace_root, .trust = .explicitly_trusted });
@@ -5193,7 +5190,7 @@ fn expectMcpProductAdmissionWithAuth(protocol_version: []const u8, transport: ag
     defer for (&vault.keys) |*key| std.crypto.secureZero(u8, key);
     defer if (static_auth) restarted_control.stopCustomProviders();
     const model_selection = if (static_auth) model: {
-        try restarted_control.startCustomProviders(root_storage[0..root_len], vault.port());
+        try restarted_control.startCustomProviders(models_ports.testing.files(root_storage[0..root_len]), vault.port());
         break :model try configureTaskSwitchProvider(&restarted_control, fixture.provider_endpoint, "source-model", .anthropic_messages);
     } else try product_control.TestSupport.fixtureModelSelection(&restarted_control);
     const fresh_task_id = try restarted_control.createTaskInWorkspace(workspace_id, workspace_epoch, model_selection, null, null, .{ .interactive = if (static_auth) .manual else null });
@@ -5871,8 +5868,7 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
     defer history.deinit();
     var typed_history: TaskSwitchHistory = .{ .file_store = &history };
     defer typed_history.deinit();
-    var enablement = try product_skill.enablement.FileStore.init(std.testing.io, home);
-    defer enablement.deinit();
+    var enablement: product_skill.enablement.FileStore = .{ .file = config_file.testing.file(.skill_enablement, home) };
     var originals = try product_control.AttachmentFileStore.init(std.testing.io, std.testing.allocator, home);
     defer originals.deinit();
     var vault = TaskSwitchVault{};
@@ -5893,7 +5889,7 @@ fn expectProductTaskSwitch(source_protocol: models_contract.Protocol, target_pro
     activation_owned = false;
     runtime_owned = false;
     defer shutdownProduct(&control, runtime);
-    try control.startCustomProviders(home, vault.port());
+    try control.startCustomProviders(models_ports.testing.files(home), vault.port());
     defer control.stopCustomProviders();
     const initial_borrowed = try configureTaskSwitchProvider(&control, source.provider_endpoint, "source-model", source_protocol);
     const source_id = try std.testing.allocator.dupe(u8, initial_borrowed.target.source_id);
@@ -7122,8 +7118,7 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
     defer history.deinit();
     var typed_history: TaskSwitchHistory = .{ .file_store = &history };
     defer typed_history.deinit();
-    var enablement = try product_skill.enablement.FileStore.init(std.testing.io, root);
-    defer enablement.deinit();
+    var enablement: product_skill.enablement.FileStore = .{ .file = config_file.testing.file(.skill_enablement, root) };
     var control = try product_control.Runtime.init(a, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4 }, .{ .directories = .{ .canonical_user_home = root }, .task_persistence = typed_history.capability(), .checkpoint_store = .{ .file_store = &checkpoints }, .skill_enablement = .{ .file_store = &enablement }, .mcp = .{ .preparation = &preparation, .management = configuration } });
     runtime_owned = false;
     preparation_owned = false;
@@ -7132,7 +7127,7 @@ fn expectAutomaticInstallation(mode: AutomaticInstallationCase) !void {
     defer report.step("shut Product Control and the Runtime down");
     var model_vault: TaskSwitchVault = .{};
     defer for (&model_vault.keys) |*key| std.crypto.secureZero(u8, key);
-    try control.startCustomProviders(root, model_vault.port());
+    try control.startCustomProviders(models_ports.testing.files(root), model_vault.port());
     defer control.stopCustomProviders();
     const install_model = try configureTaskSwitchProvider(&control, fixture.provider_endpoint, "install-model", .anthropic_messages);
     const workspace = try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted });
@@ -7496,8 +7491,7 @@ test "ManageScheduledTasks across the execution link: cards, the page's entries,
     defer history.deinit();
     var typed_history: TaskSwitchHistory = .{ .file_store = &history };
     defer typed_history.deinit();
-    var enablement = try product_skill.enablement.FileStore.init(std.testing.io, home);
-    defer enablement.deinit();
+    var enablement: product_skill.enablement.FileStore = .{ .file = config_file.testing.file(.skill_enablement, home) };
     var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, a, automatic_path);
     defer automatic_root.deinit();
     var control = try product_control.Runtime.init(a, std.testing.io, port, .{ .worker_count = 1, .queue_capacity = 4 }, .{
@@ -7517,7 +7511,7 @@ test "ManageScheduledTasks across the execution link: cards, the page's entries,
     }
     var model_vault: TaskSwitchVault = .{};
     defer for (&model_vault.keys) |*key| std.crypto.secureZero(u8, key);
-    try control.startCustomProviders(home, model_vault.port());
+    try control.startCustomProviders(models_ports.testing.files(home), model_vault.port());
     defer control.stopCustomProviders();
     const model = try configureTaskSwitchProvider(&control, fixture.provider_endpoint, "install-model", .anthropic_messages);
     // The selection borrows the Models view, which later changes.
@@ -7754,8 +7748,7 @@ fn expectManageMcpOverLink(until: ManageMcpLinkStep) !void {
     defer history.deinit();
     var typed_history: TaskSwitchHistory = .{ .file_store = &history };
     defer typed_history.deinit();
-    var enablement = try product_skill.enablement.FileStore.init(std.testing.io, home);
-    defer enablement.deinit();
+    var enablement: product_skill.enablement.FileStore = .{ .file = config_file.testing.file(.skill_enablement, home) };
     report.step("start Product Control");
     var control = try product_control.Runtime.init(a, std.testing.io, port, .{ .worker_count = 1, .queue_capacity = 4 }, .{
         .directories = .{ .canonical_user_home = home },
@@ -7775,7 +7768,7 @@ fn expectManageMcpOverLink(until: ManageMcpLinkStep) !void {
     defer report.step("shut Product Control down");
     var model_vault: TaskSwitchVault = .{};
     defer for (&model_vault.keys) |*key| std.crypto.secureZero(u8, key);
-    try control.startCustomProviders(home, model_vault.port());
+    try control.startCustomProviders(models_ports.testing.files(home), model_vault.port());
     defer control.stopCustomProviders();
     const install_model = try configureTaskSwitchProvider(&control, fixture.provider_endpoint, "install-model", .anthropic_messages);
     const workspace = try control.openWorkspace(.{ .workspace_root = workspace_root, .trust = .explicitly_trusted });
@@ -8110,8 +8103,7 @@ test "ManageMemory across the execution link keeps scopes apart, follows the swi
     defer history.deinit();
     var typed_history: TaskSwitchHistory = .{ .file_store = &history };
     defer typed_history.deinit();
-    var enablement = try product_skill.enablement.FileStore.init(std.testing.io, home);
-    defer enablement.deinit();
+    var enablement: product_skill.enablement.FileStore = .{ .file = config_file.testing.file(.skill_enablement, home) };
     var automatic_root = try product_control.AutomaticWorkspaceRoot.open(std.testing.io, a, automatic_path);
     defer automatic_root.deinit();
     var control = try product_control.Runtime.init(a, std.testing.io, execution.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 4 }, .{
@@ -8132,11 +8124,11 @@ test "ManageMemory across the execution link keeps scopes apart, follows the swi
     {
         const data = try tmp.dir.openDir(std.testing.io, "data", .{});
         defer data.close(std.testing.io);
-        control.openMemory(engine.files(0), engine.files(0).ensureDir(std.testing.io, data, "memory", null));
+        control.openMemory(engine.files(0), engine.files(0).ensureDir(std.testing.io, data, "memory", null), config_file.testing.file(.memory, home));
     }
     var model_vault: TaskSwitchVault = .{};
     defer for (&model_vault.keys) |*key| std.crypto.secureZero(u8, key);
-    try control.startCustomProviders(home, model_vault.port());
+    try control.startCustomProviders(models_ports.testing.files(home), model_vault.port());
     defer control.stopCustomProviders();
     // The selection borrows the Models view, which later changes.
     var model = try configureTaskSwitchProvider(&control, fixture.provider_endpoint, "memory-model", .anthropic_messages);
@@ -8333,10 +8325,7 @@ test "the memory evaluation walks every path of all seven scenarios over the exe
     // As the evaluation composes Product Control: nothing persisted, the data
     // folder a place whose reading asks, and the automatic workspaces' root
     // with its configuration store, which a Task with no project needs.
-    const automatic_store_dir = try std.fs.path.join(a, &.{ data_root, "workbench" });
-    defer a.free(automatic_store_dir);
-    var automatic_store = try product_control.AutomaticWorkspaceRootConfigurationFileStore.init(io, automatic_store_dir);
-    defer automatic_store.deinit();
+    var automatic_store: product_control.AutomaticWorkspaceRootConfigurationFileStore = .{ .file = config_file.testing.file(.automatic_workspaces, data_root) };
     const places = [_]product_control.SensitivePlace{.{ .id = .metawork_data, .path = data_root }};
     var control = try product_control.Runtime.init(a, io, execution.runtimePort(), .{ .worker_count = 1, .queue_capacity = 4, .max_tasks = 8 }, .{
         .directories = .{
@@ -8359,11 +8348,11 @@ test "the memory evaluation walks every path of all seven scenarios over the exe
     {
         const data = try tmp.dir.openDir(io, "data", .{});
         defer data.close(io);
-        control.openMemory(engine.files(0), engine.files(0).ensureDir(io, data, "memory", null));
+        control.openMemory(engine.files(0), engine.files(0).ensureDir(io, data, "memory", null), config_file.testing.file(.memory, home));
     }
     var model_vault: TaskSwitchVault = .{};
     defer for (&model_vault.keys) |*key| std.crypto.secureZero(u8, key);
-    try control.startCustomProviders(home, model_vault.port());
+    try control.startCustomProviders(models_ports.testing.files(home), model_vault.port());
     defer control.stopCustomProviders();
     var model = try configureTaskSwitchProvider(&control, fixture.provider_endpoint, "memory-model", .anthropic_messages);
     const source_id = try a.dupe(u8, model.target.source_id);

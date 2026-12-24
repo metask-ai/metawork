@@ -349,11 +349,10 @@ test "MCP startup sets a damaged registry or journal aside and deletes no creden
     }) |case| {
         var tmp = std.testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
-        const lock = try tmp.dir.createFile(std.testing.io, "fixture.lock", .{ .read = true, .truncate = false });
-        defer lock.close(std.testing.io);
-        var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock };
-        if (case.registry) |bytes| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = mcp_configuration.file_name, .data = bytes });
-        if (case.transaction) |bytes| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = mcp_configuration.transaction_file_name, .data = bytes });
+        const directory: config_file.testing.Directory = try .of(tmp.dir);
+        var store = mcp_configuration.testing.store(directory.path());
+        if (case.registry) |bytes| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = store.registry.name, .data = bytes });
+        if (case.transaction) |bytes| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = store.transaction.name, .data = bytes });
         const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
         defer harness.destroy(std.testing.allocator);
         var credentials: mcp_platform.CredentialStore = .{ .io = std.testing.io, .runtime = &harness.runtime, .main_thread_id = std.Thread.getCurrentId() };
@@ -363,14 +362,14 @@ test "MCP startup sets a damaged registry or journal aside and deletes no creden
         harness.runtime.options.platform.services.delete_credential_fn = Probe.remove;
 
         // Nothing can be set aside: MCP stays off and both files stay.
-        var stuck = try prepare(&store, &credentials, null);
+        var refusing: mcp_configuration.FileStore = .{ .registry = config_file.testing.stuck(store.registry), .transaction = config_file.testing.stuck(store.transaction) };
+        var stuck = try prepare(&refusing, &credentials, null);
         defer stuck.preparation.deinit();
         try std.testing.expectEqual(mcp_configuration.PreparationState{ .unavailable = .corrupt }, stuck.preparation.state);
         try std.testing.expectEqual(mcp_configuration.StoreHealth.recovery_required, stuck.management_health);
-        try expectFile(tmp.dir, mcp_configuration.file_name, case.registry);
-        try expectFile(tmp.dir, mcp_configuration.transaction_file_name, case.transaction);
+        try expectFile(tmp.dir, store.registry.name, case.registry);
+        try expectFile(tmp.dir, store.transaction.name, case.transaction);
 
-        store.recovery = config_file.testing.recovery(null);
         for (0..2) |_| {
             var restored = try prepare(&store, &credentials, null);
             defer restored.preparation.deinit();
@@ -378,8 +377,8 @@ test "MCP startup sets a damaged registry or journal aside and deletes no creden
             try std.testing.expectEqual(case.generation, restored.preparation.generation());
             try std.testing.expect(restored.preparation.state != .unavailable);
             try std.testing.expectEqual(0, Probe.deletions);
-            try expectFile(tmp.dir, mcp_configuration.file_name, if (case.generation != null) case.registry else null);
-            try expectFile(tmp.dir, mcp_configuration.transaction_file_name, null);
+            try expectFile(tmp.dir, store.registry.name, if (case.generation != null) case.registry else null);
+            try expectFile(tmp.dir, store.transaction.name, null);
             var aside: usize = 0;
             var entries = tmp.dir.iterate();
             while (try entries.next(std.testing.io)) |entry| {
@@ -397,6 +396,35 @@ test "MCP startup sets a damaged registry or journal aside and deletes no creden
     }
 }
 
+test "MCP startup finishes the change that was to add the first connector" {
+    const Probe = struct {
+        var deletions: usize = 0;
+        fn remove(_: ?*anyopaque, key: native_sdk.platform.CredentialKey) anyerror!void {
+            deletions += 1;
+            try std.testing.expectEqualStrings("candidate", key.account);
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory: config_file.testing.Directory = try .of(tmp.dir);
+    var store = mcp_configuration.testing.store(directory.path());
+    try store.commitTransaction("{\"schema_version\":1,\"base_generation\":0,\"target_generation\":1,\"candidate_locators\":[\"candidate\"],\"retired_locators\":[]}");
+    const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    var credentials: mcp_platform.CredentialStore = .{ .io = std.testing.io, .runtime = &harness.runtime, .main_thread_id = std.Thread.getCurrentId() };
+    Probe.deletions = 0;
+    harness.runtime.options.platform.services.delete_credential_fn = Probe.remove;
+    for (0..2) |_| {
+        var restored = try prepare(&store, &credentials, null);
+        defer restored.preparation.deinit();
+        try std.testing.expectEqual(mcp_configuration.PreparationState.empty, restored.preparation.state);
+        try std.testing.expectEqual(mcp_configuration.StoreHealth.ready, restored.management_health);
+        try std.testing.expectEqual(1, Probe.deletions);
+        try expectFile(tmp.dir, store.registry.name, null);
+        try expectFile(tmp.dir, store.transaction.name, null);
+    }
+}
+
 fn expectFile(dir: std.Io.Dir, name: []const u8, expected: ?[]const u8) !void {
     const bytes = dir.readFileAlloc(std.testing.io, name, std.testing.allocator, .limited(1024 * 1024)) catch |err| {
         if (err != error.FileNotFound) return err;
@@ -409,9 +437,8 @@ fn expectFile(dir: std.Io.Dir, name: []const u8, expected: ?[]const u8) !void {
 test "MCP startup migrates schema 3 and retires only the credentials its installation records held" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const lock = try tmp.dir.createFile(std.testing.io, "fixture.lock", .{ .read = true, .truncate = false });
-    defer lock.close(std.testing.io);
-    var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .recovery = config_file.testing.recovery(null) };
+    const directory: config_file.testing.Directory = try .of(tmp.dir);
+    var store = mcp_configuration.testing.store(directory.path());
     var slots = [_]mcp_configuration.SecretSlotWire{.{ .name = "TOKEN", .credential_ref = "v1/kept-slot" }};
     var servers = [_]mcp_configuration.ServerWire{.{
         .id = "mcp-00000000000000000001",
@@ -463,11 +490,6 @@ test "MCP startup migrates schema 3 and retires only the credentials its install
 }
 
 test "MCP startup logs a failed OAuth recovery commit" {
-    const Fail = struct {
-        fn sync(_: ?*anyopaque, _: std.Io.File) std.Io.File.SyncError!void {
-            return error.InputOutput;
-        }
-    };
     var server: mcp_configuration.ServerWire = .{
         .id = "oauth",
         .namespace = "oauth",
@@ -499,13 +521,12 @@ test "MCP startup logs a failed OAuth recovery commit" {
     }, configuration_limits);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const lock = try tmp.dir.createFile(std.testing.io, "fixture.lock", .{ .read = true });
-    defer lock.close(std.testing.io);
-    var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock };
+    const directory: config_file.testing.Directory = try .of(tmp.dir);
+    var store = mcp_configuration.testing.store(directory.path());
     try store.commit(bytes);
-    var vtable = std.testing.io.vtable.*;
-    vtable.fileSync = Fail.sync;
-    store.io.vtable = &vtable;
+    var interrupted: config_file.testing.Interrupted = .{ .inner = store.registry.files, .left = 0 };
+    store.registry.files = interrupted.files();
+    store.transaction.files = interrupted.files();
     const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
     defer harness.destroy(std.testing.allocator);
     var credentials: mcp_platform.CredentialStore = .{ .io = std.testing.io, .runtime = &harness.runtime, .main_thread_id = std.Thread.getCurrentId() };
@@ -520,23 +541,21 @@ test "MCP startup logs a failed OAuth recovery commit" {
 test "MCP startup does not turn read failure into empty configuration" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const lock = try tmp.dir.createFile(std.testing.io, "fixture.lock", .{ .read = true, .truncate = false });
-    defer lock.close(std.testing.io);
-    try tmp.dir.createDir(std.testing.io, mcp_configuration.file_name, .default_dir);
-    var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .recovery = config_file.testing.recovery(null) };
+    const directory: config_file.testing.Directory = try .of(tmp.dir);
+    var store = mcp_configuration.testing.store(directory.path());
+    try tmp.dir.createDir(std.testing.io, store.registry.name, .default_dir);
     var restored = try prepare(&store, null, null);
     defer restored.preparation.deinit();
     try std.testing.expectEqual(mcp_configuration.PreparationState{ .unavailable = .read_failed }, restored.preparation.state);
     try std.testing.expectEqual(mcp_configuration.StoreHealth.recovery_required, restored.management_health);
-    try std.testing.expectEqual(.directory, (try tmp.dir.statFile(std.testing.io, mcp_configuration.file_name, .{})).kind);
+    try std.testing.expectEqual(.directory, (try tmp.dir.statFile(std.testing.io, store.registry.name, .{})).kind);
 }
 
 test "MCP startup keeps the supported schema one migration policy" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const lock = try tmp.dir.createFile(std.testing.io, "fixture.lock", .{ .read = true, .truncate = false });
-    defer lock.close(std.testing.io);
-    var store: mcp_configuration.FileStore = .{ .io = std.testing.io, .dir = tmp.dir, .lock_file = lock, .recovery = config_file.testing.recovery(null) };
+    const directory: config_file.testing.Directory = try .of(tmp.dir);
+    var store = mcp_configuration.testing.store(directory.path());
     try store.commit("{\"schema_version\":1,\"generation\":7,\"servers\":[]}");
     const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
     defer harness.destroy(std.testing.allocator);

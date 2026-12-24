@@ -16,8 +16,9 @@ import {
   type ModelPresentation,
 } from "./ModelPresentation.tsx";
 
+const inputTypes = ["text", "image", "audio", "video", "pdf"] as const;
 const detailWidth = 260;
-const detailGap = 12;
+const detailGap = 4;
 const edgePadding = 12;
 const pickerStyle = {
   "--model-picker-detail-width": `${detailWidth}px`,
@@ -151,20 +152,9 @@ export function ModelSelector({
   const showDetails = detailsActive || (sideDetails && selected !== undefined);
   const lockText = (model: ModelSelectorOption) =>
     model.vipLock ? vipLockText(model.vipLock, t) : null;
-  const inputCapabilities = (model: ModelSelectorOption) => {
-    const caps = model.metadata?.capabilities;
-    return (
-      [
-        [caps?.textInput, "model_picker.text"],
-        [caps?.imageInput, "model_picker.image"],
-        [caps?.audioInput, "model_picker.audio"],
-        [caps?.videoInput, "model_picker.video"],
-        [caps?.pdfInput, "model_picker.pdf"],
-      ] as const
-    )
-      .filter(([supported]) => supported === true)
-      .map(([, key]) => t(key));
-  };
+  const inputs = inputTypes.filter(
+    (type) => preview?.metadata?.capabilities[`${type}Input`] === true,
+  );
   if (!editable)
     return (
       <strong className="composer-model-readonly" title={contextTitle}>
@@ -237,7 +227,6 @@ export function ModelSelector({
             className="composer-model-menu model-picker-popup"
             style={pickerStyle}
             data-detail-placement={placement}
-            data-metrics={hasMultiplier || undefined}
             data-details-active={showDetails || undefined}
             onKeyDownCapture={(event) => {
               if (
@@ -384,21 +373,28 @@ export function ModelSelector({
                   >
                     {t("model_picker.back")}
                   </button>
-                  <div className="model-picker-detail-title">
-                    <BrandIcon brand={preview.vendor} />
-                    <h3 title={preview.menuLabel || preview.displayName}>
-                      {preview.menuLabel ||
-                        preview.displayName ||
-                        preview.selectionId}
-                    </h3>
-                    <button
-                      type="button"
-                      className="model-picker-close"
-                      aria-label={t("model_picker.close")}
-                      onClick={() => setOpen(false)}
-                    >
-                      <Icon name="close" />
-                    </button>
+                  <h3
+                    className="model-picker-detail-title"
+                    title={preview.menuLabel || preview.displayName}
+                  >
+                    {preview.menuLabel ||
+                      preview.displayName ||
+                      preview.selectionId}
+                  </h3>
+                  <div
+                    className="model-picker-capabilities"
+                    role="group"
+                    aria-label={t("model_picker.inputs")}
+                  >
+                    {inputs.length ? (
+                      inputs.map((type) => (
+                        <span key={type} data-input={type}>
+                          {t(`model_picker.${type}`)}
+                        </span>
+                      ))
+                    ) : (
+                      <span>{t("model_picker.unknown")}</span>
+                    )}
                   </div>
                   {preview.vipLock && (
                     <div className="model-picker-lock">
@@ -438,18 +434,6 @@ export function ModelSelector({
                       </dd>
                     </dl>
                   )}
-                  <section className="model-picker-detail-section">
-                    <h4>{t("model_picker.inputs")}</h4>
-                    <div className="model-picker-capabilities">
-                      {inputCapabilities(preview).length ? (
-                        inputCapabilities(preview).map((cap) => (
-                          <span key={cap}>{cap}</span>
-                        ))
-                      ) : (
-                        <span>{t("model_picker.unknown")}</span>
-                      )}
-                    </div>
-                  </section>
                   {reasoningEffort && (
                     <section className="model-picker-detail-section">
                       <h4>{t("model_picker.reasoning_effort")}</h4>

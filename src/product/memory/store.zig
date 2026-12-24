@@ -1,7 +1,7 @@
-//! The memory store in `<data>/memory/`: the switch in `settings.json`, the
-//! global notes in `global/`, and each project's notes in
-//! `projects/<project key>/` with its `scope.json`. Every file goes through
-//! the Foundation fs port (docs/filesystem.md).
+//! The memory store in `<data>/memory/`: the global notes in `global/`, and
+//! each project's notes in `projects/<project key>/` with its `scope.json`;
+//! and the switch, in a configuration file of its own. Every file goes
+//! through the Foundation fs port (docs/filesystem.md).
 //!
 //! The store is the only writer. Its owner calls it from one thread, so
 //! writes happen one at a time in the order they arrive. A note's file is
@@ -67,7 +67,7 @@ pub const Target = union(enum) {
 pub const Unreadable = enum { invalid_name, invalid_format, too_large, read_failed };
 
 pub const SettingsState = enum {
-    /// `settings.json` holds the user's choice.
+    /// The file holds the user's choice.
     saved,
     /// No choice was made: the product default applies.
     default,
@@ -204,6 +204,8 @@ pub const Store = struct {
     files: fs.Files,
     credentials: CredentialCheck,
     log_sink: ?log.Sink,
+    /// The switch, or why it cannot be used in this launch.
+    settings_file: anyerror!config_file.File,
     /// `<data>/memory`; null while the store is unavailable.
     root: ?std.Io.Dir = null,
     enabled: bool = default_enabled,
@@ -222,10 +224,11 @@ pub const Store = struct {
         io: std.Io,
         files: fs.Files,
         directory: anyerror!std.Io.Dir,
+        settings_file: anyerror!config_file.File,
         credentials: CredentialCheck,
         log_sink: ?log.Sink,
     ) Store {
-        var store: Store = .{ .allocator = allocator, .io = io, .files = files, .credentials = credentials, .log_sink = log_sink };
+        var store: Store = .{ .allocator = allocator, .io = io, .files = files, .credentials = credentials, .log_sink = log_sink, .settings_file = settings_file };
         store.load(directory) catch |err| {
             store.close();
             log.storageOpenFailed(log_sink, .memory, err);
@@ -305,15 +308,8 @@ pub const Store = struct {
     }
 
     fn readSettings(self: *Store) !SettingsState {
-        const file: config_file.File = .{
-            .config = .memory,
-            .io = self.io,
-            .dir = self.root.?,
-            .name = format.settings_name,
-            .max_bytes = format.max_settings_file_bytes,
-            .recovery = .{ .files = self.files, .log_sink = self.log_sink },
-        };
-        const bytes = try file.load(self.allocator) orelse return .default;
+        const file = try self.settings_file;
+        const bytes = try file.load(self.allocator, format.max_settings_file_bytes) orelse return .default;
         defer self.allocator.free(bytes);
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
@@ -568,15 +564,16 @@ pub const Store = struct {
         };
     }
 
-    /// Records the user's choice. A failed write keeps the choice in effect
-    /// until the next start, where the file decides again.
+    /// Records the user's choice. A write that failed, or that nobody can say
+    /// happened, keeps the choice in effect until the next start, where the
+    /// file decides again.
     pub fn setEnabled(self: *Store, enabled: bool) std.mem.Allocator.Error!SettingsOutcome {
-        const root = self.root orelse return .unavailable;
-        if (self.settings == .unreadable) return .unavailable;
+        if (self.root == null or self.settings == .unreadable) return .unavailable;
+        const file = self.settings_file catch return .unavailable;
         const bytes = try format.encodeSettings(self.allocator, enabled);
         defer self.allocator.free(bytes);
         var diagnostic: fs.Diagnostic = undefined;
-        self.files.replace(self.io, root, format.settings_name, prefix, bytes, &diagnostic) catch |err| {
+        file.save(self.allocator, bytes, &diagnostic).check() catch |err| {
             self.recordFailure(.settings, err, diagnostic);
             return .failed;
         };

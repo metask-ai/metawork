@@ -393,6 +393,7 @@ summary::-webkit-details-marker {
   overflow: hidden;
   border-top: 1px solid var(--ui-border);
   border-right: 1px solid var(--ui-border);
+  background: var(--ui-surface-sidebar-list);
 }
 
 .sidebar-primary {
@@ -2795,7 +2796,8 @@ summary::-webkit-details-marker {
 
 .ai-conversation-content {
   position: relative;
-  width: min(100%, 840px);
+  box-sizing: content-box;
+  max-width: var(--content-measure);
   margin: 0 auto;
   padding: 32px 32px 52px;
 }
@@ -4125,7 +4127,6 @@ button.run-process-tool:hover {
   --primary-navigation-width: 0px;
   --docked-navigation-width: 0px;
   --right-panel-width: 0px;
-  --app-content-surface: var(--ui-surface-panel);
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: var(--window-bar-height) minmax(0, 1fr);
@@ -4625,8 +4626,30 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   min-height: 0;
   flex-direction: column;
   border-top: 1px solid var(--ui-border);
-  background: var(--app-content-surface);
+  background: var(--ui-surface-content);
   transition: none;
+}
+
+@media (min-width: 820px) {
+  .app-columns,
+  .workspace-sidebar {
+    background: var(--ui-surface-panel-2);
+  }
+
+  /* The adjoining surface draws the divider in the navigation's last pixel. */
+  .primary-sidebar {
+    border-right-color: transparent;
+  }
+
+  .primary-sidebar + .workspace-task-list,
+  .app-window[data-left-open="false"]
+    .workspace-sidebar:has(> .primary-sidebar)
+    + .task-stage {
+    margin-left: -1px;
+    overflow: clip;
+    border-left: 1px solid var(--ui-border);
+    border-radius: 12px 0 0 12px;
+  }
 }
 
 .task-stage-title {
@@ -4678,7 +4701,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   min-height: 0;
   flex: 1;
   flex-direction: column;
-  background: var(--app-content-surface);
+  background: var(--ui-surface-content);
 }
 
 .task-load-failure {
@@ -5990,7 +6013,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   min-height: 0;
   flex: 1;
   overflow: hidden auto;
-  background: var(--app-content-surface);
+  background: var(--ui-surface-content);
 }
 
 .skills-page-inner,
@@ -7160,6 +7183,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .task-project-context:hover,
 .task-project-context:has(.task-list-action:focus-visible),
 .task-project-context[data-menu-open="true"],
+.model-picker-row[data-selected],
 .task-list-entry:hover .task-list-item,
 .task-list-entry:has(.task-list-action:focus-visible) .task-list-item,
 .task-list-item[aria-expanded="true"],
@@ -8691,7 +8715,14 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 
 .composer-bar {
   padding-top: 10px;
-  background: var(--app-content-surface);
+}
+
+.composer-bar,
+.task-approval-menu,
+.composer-workspace-menu,
+.model-picker-catalog,
+.model-picker-detail {
+  background: var(--ui-surface-content);
 }
 
 .composer-bar,
@@ -9091,7 +9122,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   gap: 6px;
   border: 1px solid color-mix(in srgb, var(--ui-border) 65%, transparent);
   border-radius: 18px;
-  background: var(--ui-surface-panel);
+  background: var(--ui-surface-content);
   box-shadow:
     0 2px 12px color-mix(in srgb, var(--ui-content-primary) 5%, transparent),
     0 1px 3px color-mix(in srgb, var(--ui-content-primary) 3%, transparent);
@@ -9269,7 +9300,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 /* A content column that fills the conversation keeps only its 32px inset. */
-@container conversation (max-width: 871px) {
+@container conversation (max-width: 855px) {
   .conversation-rail {
     left: 6px;
     width: 24px;
@@ -9870,6 +9901,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 .composer-model-trigger {
+  --ui-control-focus-border: transparent;
   gap: 8px;
   max-width: min(280px, 100%);
   height: 32px;
@@ -9879,6 +9911,10 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   background: transparent;
   font-size: var(--text-control);
   font-weight: 400;
+}
+
+.composer-model-trigger:focus-visible {
+  background: var(--ui-action-hover-surface);
 }
 
 .composer-model-trigger .selection-trigger-leading {
@@ -10245,7 +10281,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 .composer-draft-note {
-  width: min(100%, 760px);
+  width: min(100%, var(--content-measure));
   margin: 7px auto 0;
   color: var(--ui-content-muted);
   font-size: var(--text-micro);
@@ -11804,7 +11840,7 @@ button.reply-image-open {
 /* A reply’s images and videos: square tiles of one size that wrap, one
    alone too. A tile shrinks only when the reply is narrower than one. */
 .reply-media-grid {
-  --media-tile: 200px;
+  --media-tile: 180px;
   --media-gap: 10px;
   --media-radius: 12px;
   display: flex;
@@ -13843,11 +13879,7 @@ button.run-output-file,
 /* Compact model catalog: Host-provided names and declared input capabilities. */
 .composer-model-menu.model-picker-popup {
   /* Only the catalog participates in positioning. The details float beside it. */
-  --model-picker-catalog-width: 320px;
-  width: min(
-    var(--model-picker-catalog-width),
-    calc(100vw - 2 * var(--model-picker-padding))
-  );
+  width: min(320px, calc(100vw - 2 * var(--model-picker-padding)));
   min-width: 0;
   padding: 0;
   border: 0;
@@ -13861,9 +13893,6 @@ button.run-output-file,
     var(--ui-surface-panel)
   );
 }
-.model-picker-popup[data-metrics] {
-  --model-picker-catalog-width: 400px;
-}
 .model-picker-layout {
   position: relative;
 }
@@ -13872,7 +13901,6 @@ button.run-output-file,
   min-width: 0;
   border: 1px solid var(--ui-border);
   border-radius: 12px;
-  background: var(--ui-surface-panel);
   box-shadow: 0 6px 24px
     color-mix(in srgb, var(--ui-content-primary) 8%, transparent);
 }
@@ -13888,6 +13916,9 @@ button.run-output-file,
   font-size: var(--text-micro);
 }
 .model-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   min-height: 0;
   max-height: 416px;
   overflow-y: auto;
@@ -13910,11 +13941,8 @@ button.run-output-file,
   font-weight: 400;
   line-height: 1.5;
 }
-.model-picker-row[data-selected] {
-  background: var(--ui-action-selected-surface);
-}
 .model-picker-row[data-selected] .model-picker-name {
-  font-weight: 500;
+  font-weight: 600;
 }
 /* A locked model cannot be chosen, but its details can be read. */
 .model-picker-row[data-disabled] {
@@ -13933,7 +13961,6 @@ button.run-output-file,
   gap: 8px;
 }
 .model-picker-row-copy > .model-vendor-icon,
-.model-picker-detail-title > .model-vendor-icon,
 .composer-model-trigger .selection-trigger-leading .model-vendor-icon,
 .composer-model-readonly > .model-vendor-icon {
   width: 14px;
@@ -13977,7 +14004,6 @@ button.run-output-file,
   align-items: center;
   justify-content: space-between;
   gap: 4px 10px;
-  margin-top: 10px;
   color: var(--ui-content-muted);
   font-size: var(--text-label);
 }
@@ -14031,6 +14057,17 @@ button.run-output-file,
 .model-picker-load[data-load="failed"] {
   color: var(--ui-content-muted);
 }
+.model-picker-load-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.model-picker-load-label {
+  color: var(--ui-content-primary);
+  font-size: var(--text-label);
+}
 .model-picker-multiplier {
   /* A long number reaches left into the gap; it never moves the load. */
   display: flex;
@@ -14042,18 +14079,11 @@ button.run-output-file,
   font-variant-numeric: tabular-nums;
   color: var(--ui-content-muted);
 }
-.model-picker-fact {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  font-size: var(--text-label);
-  color: var(--ui-content-muted);
-}
 .model-picker-fact dd {
   color: var(--ui-content-primary);
-  font-size: var(--text-lead);
-  font-weight: 500;
+  font-size: var(--text-control);
+  font-weight: 600;
+  text-align: right;
 }
 .model-picker-fact-note {
   color: var(--ui-content-muted);
@@ -14069,33 +14099,44 @@ button.run-output-file,
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.model-picker-effort {
+.model-picker-effort,
+.model-picker-capabilities {
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
+}
+.model-picker-effort {
+  justify-content: flex-end;
 }
 .model-picker-effort-option {
   padding: 2px 10px;
   border: 1px solid var(--ui-border);
   border-radius: 6px;
   background: transparent;
-  color: inherit;
+  color: var(--ui-model-detail-ink);
   font-size: var(--text-label);
-  cursor: pointer;
 }
-.model-picker-effort-option[data-selected] {
-  background: var(--ui-action-selected-surface);
-  font-weight: 500;
+.model-picker-effort-option:enabled:not([data-selected]):hover {
+  background: var(--ui-action-hover-surface);
+  color: var(--ui-action-hover-content);
 }
 .model-picker-effort-option:disabled {
-  cursor: default;
-  opacity: 0.6;
+  color: var(--ui-content-muted);
+}
+.model-picker-effort-option[data-selected] {
+  border-color: transparent;
+  background: var(--ui-model-effort-selected);
+  color: var(--ui-surface-content);
+  font-weight: 600;
+}
+.model-picker-effort-option[data-selected]:disabled {
+  background: var(--ui-model-effort-selected-disabled);
 }
 .model-picker-detail {
   position: absolute;
   bottom: 0;
   width: var(--model-picker-detail-width);
-  padding: 18px;
+  padding: 16px;
   max-height: var(--available-height);
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -14120,63 +14161,83 @@ button.run-output-file,
   bottom: auto;
 }
 .model-picker-detail-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.model-picker-detail-title h3 {
-  min-width: 0;
   margin: 0;
   font-size: var(--text-reading);
-  font-weight: 500;
+  font-weight: 600;
   line-height: 1.5;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.model-picker-close {
-  display: grid;
-  place-items: center;
-  flex: none;
-  margin: -5px -5px 0 auto;
-  min-width: 28px;
-  min-height: 28px;
-  padding: 0;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--ui-content-muted);
-  cursor: pointer;
-}
-.model-picker-close svg {
-  width: 14px;
-  height: 14px;
-}
-.model-picker-close:focus-visible {
-  outline: 2px solid var(--ui-focus-ring);
-  outline-offset: 2px;
-}
 .model-picker-detail-section {
-  margin-top: 14px;
-  padding-top: 14px;
-  border-top: 1px solid var(--ui-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 22px;
+  margin-top: 13px;
+  overflow-wrap: anywhere;
 }
-.model-picker-detail-section h4 {
-  margin: 0 0 10px;
+.model-picker-detail-section :is(dt, h4) {
+  flex: none;
+  max-width: 45%;
+  margin: 0;
+  color: var(--ui-content-muted);
   font-size: var(--text-label);
   font-weight: 400;
 }
+.model-picker-detail-section:has(.model-picker-effort-option:nth-child(5)) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+
+  h4 {
+    max-width: none;
+  }
+  .model-picker-effort {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+  }
+  .model-picker-effort:lang(en) {
+    grid-auto-flow: row;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .model-picker-effort-option {
+    padding-inline: 0;
+  }
+}
 .model-picker-capabilities {
-  display: flex;
-  gap: 5px;
-  flex-wrap: wrap;
+  margin-top: 9px;
+}
+.model-picker-capabilities:not(:last-child) {
+  padding-bottom: 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--ui-border) 80%, transparent);
+}
+.model-picker-detail > .model-picker-capabilities + * {
+  margin-top: 12px;
 }
 .model-picker-capabilities span {
   padding: 2px 7px;
   border-radius: 4px;
   background: var(--ui-surface-panel-2);
-  color: var(--ui-content-muted);
+  color: var(--ui-model-detail-ink);
   font-size: var(--text-micro);
+}
+.model-picker-capabilities [data-input="text"] {
+  background: var(--ui-model-input-text);
+}
+.model-picker-capabilities [data-input="image"] {
+  background: var(--ui-model-input-image);
+}
+.model-picker-capabilities [data-input="audio"] {
+  background: var(--ui-model-input-audio);
+}
+.model-picker-capabilities [data-input="video"] {
+  background: var(--ui-model-input-video);
+}
+.model-picker-capabilities [data-input="pdf"] {
+  background: var(--ui-model-input-pdf);
 }
 .model-picker-details-toggle,
 .model-picker-details-back {
@@ -14184,10 +14245,6 @@ button.run-output-file,
 }
 @media (pointer: coarse) {
   .model-picker-row {
-    min-height: 44px;
-  }
-  .model-picker-close {
-    min-width: 44px;
     min-height: 44px;
   }
 }

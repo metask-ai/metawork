@@ -858,7 +858,7 @@ test("a picture alone in a reply is one square tile before and after decoding", 
   assert.ok(document.querySelector(".reply-image-choice") === null);
 });
 
-test("a reply's tiles are 200 px squares 10 px apart with 12 px corners that crop to fill and wrap", () => {
+test("four 180 px reply tiles fit the 760 px task column with 10 px gaps", () => {
   const css = readFileSync(
     join(process.cwd(), "frontend", "src", "index.css"),
     "utf8",
@@ -869,7 +869,11 @@ test("a reply's tiles are 200 px squares 10 px apart with 12 px corners that cro
     return css.slice(start, css.indexOf("}", start));
   };
   const grid = rule(".reply-media-grid");
-  assert.match(grid, /--media-tile: 200px;/);
+  assert.match(rule(":root"), /--content-measure: 760px;/);
+  const content = rule(".ai-conversation-content");
+  assert.match(content, /box-sizing: content-box;/);
+  assert.match(content, /max-width: var\(--content-measure\);/);
+  assert.match(grid, /--media-tile: 180px;/);
   assert.match(grid, /--media-gap: 10px;/);
   assert.match(grid, /--media-radius: 12px;/);
   assert.match(grid, /flex-wrap: wrap;/);
