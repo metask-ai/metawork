@@ -55,6 +55,7 @@ import {
   decodeScheduledTasksToolPresentation,
 } from "./scheduled-tasks-tool.ts";
 import { decodeMemoryToolPresentation, type RunMemory } from "./memory-tool.ts";
+import { optionalMessageQuotes } from "./message-quotes.ts";
 import { TaskDetailContractError } from "./contract-error.ts";
 import {
   WireDecodeError,
@@ -690,11 +691,18 @@ function decodeRunInput(value: unknown, path: string): RunInputView {
     object(value, path, ["kind"]);
     return { kind };
   }
+  const quotes = optionalMessageQuotes(value, path);
   if (kind === "text") {
-    const item = object(value, path, ["kind", "text", "redacted"]);
+    const item = object(value, path, [
+      "kind",
+      "text",
+      ...quotes.key,
+      "redacted",
+    ]);
     return {
       kind,
       text: stringValue(item.text, `${path}.text`),
+      ...quotes.field,
       redacted: booleanValue(item.redacted, `${path}.redacted`),
     };
   }
@@ -704,6 +712,7 @@ function decodeRunInput(value: unknown, path: string): RunInputView {
       "text",
       "attachments",
       "skill",
+      ...quotes.key,
       "redacted",
     ]);
     const attachments = arrayValue(
@@ -802,6 +811,7 @@ function decodeRunInput(value: unknown, path: string): RunInputView {
       text: item.text === null ? null : stringValue(item.text, `${path}.text`),
       attachments,
       skill,
+      ...quotes.field,
       redacted: booleanValue(item.redacted, `${path}.redacted`),
     };
   }
@@ -812,6 +822,7 @@ function decodeRunInput(value: unknown, path: string): RunInputView {
     "invocationName",
     "displayName",
     "argumentValues",
+    ...quotes.key,
     "redacted",
   ]);
   return {
@@ -831,6 +842,7 @@ function decodeRunInput(value: unknown, path: string): RunInputView {
       `${path}.argumentValues`,
       stringValue,
     ),
+    ...quotes.field,
     redacted: booleanValue(item.redacted, `${path}.redacted`),
   };
 }
@@ -9863,7 +9875,9 @@ function decodeAdditionalInputs(
   let previousId = 0n;
   let previousSequence = 0;
   const records = arrayValue(value, path, (raw, p) => {
+    const quotes = optionalMessageQuotes(record(raw, p), p);
     const item = object(raw, p, [
+      ...quotes.key,
       "id",
       "submission",
       "afterOutputCount",
@@ -9961,6 +9975,7 @@ function decodeAdditionalInputs(
       afterOutputCount,
       operationId: inputOperationId(item.operationId, `${p}.operationId`),
       text: stringValue(item.text, `${p}.text`),
+      ...quotes.field,
       redacted: booleanValue(item.redacted, `${p}.redacted`),
       sequence,
       state,

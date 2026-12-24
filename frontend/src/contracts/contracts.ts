@@ -3,6 +3,7 @@ import type {
   ScheduledTasksToolPresentation,
 } from "./scheduled-tasks-tool.ts";
 import type { MemoryToolPresentation, RunMemory } from "./memory-tool.ts";
+import type { MessageQuote } from "./message-quotes.ts";
 import {
   approvalFailureReasons,
   type TaskApprovalResultWire,
@@ -790,6 +791,8 @@ export type TaskRunInput =
   | {
       kind: "text";
       text: string;
+      /** What the message quotes; absent when it quotes nothing. */
+      quotes?: MessageQuote[];
     }
   | {
       kind: "skill";
@@ -797,6 +800,7 @@ export type TaskRunInput =
       catalogRevision: string;
       selectionRevision: string;
       argumentValues: string[];
+      quotes?: MessageQuote[];
     }
   | {
       kind: "multimodal";
@@ -804,6 +808,7 @@ export type TaskRunInput =
       attachmentTokens: string[];
       /** The Skill the user selected for this message (#201). */
       skill: TaskRunSkillSelection | null;
+      quotes?: MessageQuote[];
     };
 /** An exact Skill selection without arguments; the message text is the user's. */
 export type TaskRunSkillSelection = {
@@ -984,18 +989,15 @@ export type ScheduledTaskMutation = {
   title: string;
   modelSelection: NewTaskModelSelectionIntent | null;
   approvalMode: ApprovalMode;
-  input: Extract<
-    TaskRunInput,
-    {
-      kind: "text";
-    }
-  >;
+  input: { kind: "text"; text: string };
   recurrence: ScheduledTaskRecurrence | ScheduledTaskLocalRecurrence;
 };
 export type RunInputView =
   | {
       kind: "text";
       text: string;
+      /** What the message quotes; absent when it quotes nothing. */
+      quotes?: readonly MessageQuote[];
       redacted: boolean;
     }
   | {
@@ -1005,6 +1007,7 @@ export type RunInputView =
       invocationName: string;
       displayName: string;
       argumentValues: string[];
+      quotes?: readonly MessageQuote[];
       redacted: boolean;
     }
   | {
@@ -1035,6 +1038,7 @@ export type RunInputView =
       >;
       /** The Skill selected for this message, as it executed. */
       skill: RunInputSkillView | null;
+      quotes?: readonly MessageQuote[];
       redacted: boolean;
     }
   | {
@@ -1814,6 +1818,7 @@ export type AdditionalInputView = {
   afterOutputCount: number;
   operationId: string;
   text: string;
+  quotes?: readonly MessageQuote[];
   redacted: boolean;
   sequence: number | null;
   adoptedTurn: number | null;

@@ -1912,6 +1912,37 @@ test("a multimodal message's selected Skill decodes from the independent Host fi
   assert.throws(() => decodeAppSnapshot(nameless), /invocationName/);
 });
 
+test("what a message quotes decodes from the independent Host fixture, beside its words", () => {
+  const snapshot = clone(fixture);
+  const input = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/quoted-input.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  snapshot.tasks[0].runs[0].input = input;
+  assert.deepEqual(decodeAppSnapshot(snapshot), snapshot);
+  assert.deepEqual(
+    input.quotes.map((quote) => quote.source),
+    ["assistant", "user", "inbox"],
+  );
+  // The key is there only for something quoted, and each quote is exact.
+  for (const quotes of [
+    [],
+    null,
+    [{ source: "tool", text: "a" }],
+    [{ source: "user", text: " " }],
+    [{ source: "user", text: "a", runId: "1" }],
+  ]) {
+    const invalid = clone(snapshot);
+    invalid.tasks[0].runs[0].input.quotes = quotes;
+    assert.throws(() => decodeAppSnapshot(invalid));
+  }
+});
+
 test("multimodal Run history keeps only ordered safe attachment metadata", () => {
   const snapshot = clone(fixture);
   snapshot.tasks[0].runs[0].input = {

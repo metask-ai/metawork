@@ -536,6 +536,8 @@ pub const FakeCore = struct {
     forced_input_run_status: ?u32 = null,
     expected_run_text: ?[]const u8 = null,
     run_text_matches: bool = false,
+    expected_input_text: ?[]const u8 = null,
+    input_text_matches: bool = false,
     input_signal: ?*CallbackSignal = null,
     mutex: std.Io.Mutex = .init,
     catalog_condition: std.Io.Condition = .init,
@@ -3471,6 +3473,8 @@ fn sessionSubmitInput(handle: ?*wire.SessionHandle, run_id: u64, input: ?*const 
         session.unlock();
         return wire.STATUS_TOO_LATE;
     }
+    if (fake_core.expected_input_text) |expected|
+        fake_core.input_text_matches = std.mem.eql(u8, expected, sdk.borrowedBytes(input.?.text) catch "");
     session.input_accepted += 1;
     const sequence = session.input_accepted;
     const adopt = fake_core.adopt_input_before_receipt;

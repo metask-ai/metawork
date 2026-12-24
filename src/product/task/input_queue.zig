@@ -68,19 +68,28 @@ pub fn receiveInputReplacingRetry(self: *Runtime, task_id: u64, operation_id: []
         };
         if (retired == null) return error.ProjectionCapacity;
     } else try task.input_submissions.ensureUnusedCapacity(self.allocator, 1);
+    // One message at a time comes in; only a continuation merges several.
     const text = switch (input) {
         .text => |value| value,
+        .quoted => |messages| if (messages.len == 1) messages[0].text else return error.InvalidInput,
         .multimodal => |value| value.text,
         .skill, .retry => null,
     };
+    const quotes: []const task_state.quote.Quote = switch (input) {
+        .text, .retry => &.{},
+        .quoted => |messages| messages[0].quotes,
+        inline .skill, .multimodal => |value| value.quotes,
+    };
+    if (!task_state.quote.valid(quotes) or (input == .quoted and quotes.len == 0)) return error.InvalidInput;
     if (text) |value| {
         if (!std.unicode.utf8ValidateSlice(value)) return error.InvalidInput;
-        if (input == .text and std.mem.trim(u8, value, " \t\r\n").len == 0) return error.MissingInstruction;
+        // Quotes alone say nothing of what the user wants.
+        if (input != .multimodal and std.mem.trim(u8, value, " \t\r\n").len == 0) return error.MissingInstruction;
     }
     var parts: [agent.multimodal_input_limits.max_parts]agent.InputPart = undefined;
     var input_arena = std.heap.ArenaAllocator.init(self.allocator);
     defer input_arena.deinit();
-    const measured = try validateRunInput(task, input, effects.limits, &parts, effects.input_catalog, if (effects.reference_images) input_arena.allocator() else null);
+    const measured = try validateRunInput(task, input, effects.limits, &parts, effects.input_catalog, input_arena.allocator(), effects.reference_images);
     _ = try checkInputBudget(self.log_sink, task_id, null, measured, effects.limits);
     if (text) |value| if (value.len > effects.limits.max_user_message_bytes) return error.ProjectionCapacity;
     const selection = if (input.skillReference() != null) try selectSkillInput(input, effects.input_catalog orelse (if (task.runtime.pinnedCatalogConst()) |pinned| pinned.view() else return error.CatalogUnavailable)) else null;
@@ -690,7 +699,7 @@ pub fn finishRetrySubmission(self: *Runtime, task_id: u64, operation_id: []const
     }
     const record = self.retainedInputRecord(task_id, operation_id).?;
     record.retried_as = submission;
-    self.releaseAdditionalRetryText(record);
+    self.releaseAdditionalRetryInput(record);
 }
 
 pub fn discardRetrySubmission(self: *Runtime, task_id: u64, operation_id: []const u8, effects: ReleaseEffects) bool {
@@ -705,8 +714,8 @@ pub fn discardRetrySubmission(self: *Runtime, task_id: u64, operation_id: []cons
         return true;
     }
     const record = self.retainedInputRecord(task_id, operation_id) orelse return false;
-    if (record.retry_text == null) return false;
-    self.releaseAdditionalRetryText(record);
+    if (record.retry_input == null) return false;
+    self.releaseAdditionalRetryInput(record);
     return true;
 }
 
@@ -1154,16 +1163,16 @@ pub fn beginSendInputOperation(self: *Runtime, task_id: u64, operation_id: []con
 /// Immediately targets this Run. Safe history is reserved before the SDK
 /// effect; neither a rejection nor an uncertain result can schedule work.
 pub fn submitInput(self: *Runtime, task_id: u64, binding_epoch: u64, run_id: u64, text: []const u8, effects: OperationEffects) RunError!void {
-    return self.submitInputImpl(task_id, binding_epoch, run_id, text, effects, null);
+    return self.submitInputImpl(task_id, binding_epoch, run_id, .{ .text = text }, effects, null);
 }
 
 pub fn submitWaitingInput(self: *Runtime, task_id: u64, index: usize, run_id: u64, effects: OperationEffects) RunError!SendInputResult {
     const task = find(self, task_id) orelse return error.UnknownTask;
     const record = pendingInput(self, task_id, index) orelse return error.InvalidInput;
     const input = (record.payload orelse return error.InvalidInput).input;
-    if (input != .text or record.state != .waiting) return error.UnsupportedInput;
+    if ((input != .text and input != .quoted) or record.state != .waiting) return error.UnsupportedInput;
     _ = try self.beginSendInputOperation(task_id, record.submission.operationId());
-    self.submitInputImpl(task_id, task.durable.binding_epoch, run_id, input.text, effects, index) catch |err| return err;
+    self.submitInputImpl(task_id, task.durable.binding_epoch, run_id, input, effects, index) catch |err| return err;
     const result = task.send_input_result.?;
     switch (result.outcome) {
         .submitted, .unknown => self.finishWaitingInput(task_id, index, run_id, result.input_id, effects.release),
@@ -1183,7 +1192,8 @@ pub fn submitWaitingInput(self: *Runtime, task_id: u64, index: usize, run_id: u6
     return result;
 }
 
-pub fn submitInputImpl(self: *Runtime, task_id: u64, binding_epoch: u64, run_id: u64, text: []const u8, effects: OperationEffects, queued_index: ?usize) RunError!void {
+/// `input` is a `text` or `quoted` message; Core takes it as one text.
+pub fn submitInputImpl(self: *Runtime, task_id: u64, binding_epoch: u64, run_id: u64, input: RunInput, effects: OperationEffects, queued_index: ?usize) RunError!void {
     const task = find(self, task_id) orelse return error.UnknownTask;
     if (task.durable.binding_epoch != binding_epoch) return error.BindingEpochMismatch;
     if (inputContinuation(self, task_id) != null) return error.TaskBusy;
@@ -1205,7 +1215,14 @@ pub fn submitInputImpl(self: *Runtime, task_id: u64, binding_epoch: u64, run_id:
     // As above: a Run whose readiness cannot be observed is not ready.
     const observation = lease.inputObservation() orelse return error.RunNotReady;
     if (!observation.ready) return error.RunNotReady;
-    if (!std.unicode.utf8ValidateSlice(text) or std.mem.trim(u8, text, " \t\r\n").len == 0) return error.MissingInstruction;
+    const own_text = if (input == .quoted) input.quoted[0].text else input.text;
+    if (!std.unicode.utf8ValidateSlice(own_text) or std.mem.trim(u8, own_text, " \t\r\n").len == 0) return error.MissingInstruction;
+    const rendered: ?[]u8 = if (input == .quoted) try task_state.quote.render(self.allocator, input.quoted) else null;
+    defer if (rendered) |value| {
+        std.crypto.secureZero(u8, value);
+        self.allocator.free(value);
+    };
+    const text = rendered orelse own_text;
     const submitted = (run.host_input_bytes orelse 0) +| run.accepted_additional_bytes +| text.len;
     if (run.durable_budget) |budget| if (submitted > budget.input_cap_bytes) {
         task.send_input_result.?.reason = .combined_input_too_large;
@@ -1223,12 +1240,13 @@ pub fn submitInputImpl(self: *Runtime, task_id: u64, binding_epoch: u64, run_id:
     const index = slot orelse return error.ProjectionCapacity;
     if (queued_index == null and text.len > agent.max_submitted_input_bytes - self.pending_input_bytes)
         return error.ProjectionCapacity;
-    const raw = if (queued_index) |queued| task.input_submissions.items[queued].payload.?.bytes else try self.allocator.dupe(u8, text);
-    if (queued_index == null) self.pending_input_bytes += raw.len;
+    const raw = if (queued_index) |queued| task.input_submissions.items[queued].payload.? else try task_state.OwnedRunInput.clone(self.allocator, input, agent.max_submitted_input_bytes - self.pending_input_bytes);
+    if (queued_index == null) self.pending_input_bytes += raw.bytes.len;
     var raw_owned = queued_index == null;
     defer if (raw_owned) self.releaseInputPayload(raw);
     if (queued_index == null) try effects.text.reserveBytes(task_state.additional_input_projection_bytes);
     errdefer if (queued_index == null) effects.text.releaseBytes(task_state.additional_input_projection_bytes);
+    // Only a queued message quotes; its safe projection moves as it is.
     const projected: ProjectedText = if (queued_index) |queued| .{
         .value = task.input_submissions.items[queued].input.text.value,
         .redacted = task.input_submissions.items[queued].input.text.redacted,
@@ -1242,8 +1260,9 @@ pub fn submitInputImpl(self: *Runtime, task_id: u64, binding_epoch: u64, run_id:
         .after_output_count = run.outputPartCount(),
         .operation_id_len = result.operation_id_len,
         .text = projected.value,
+        .quotes = if (queued_index) |queued| task.input_submissions.items[queued].input.text.quotes else &.{},
         .redacted = projected.redacted,
-        .raw_text = raw,
+        .raw_input = raw,
     };
     @memcpy(record.operation_id[0..record.operation_id_len], result.operationId());
     run.additional_inputs[index] = record;
@@ -1254,7 +1273,7 @@ pub fn submitInputImpl(self: *Runtime, task_id: u64, binding_epoch: u64, run_id:
             self.noteSearchChange();
             run.noteProjectionChange();
             raw_owned = false;
-            if (queued_index) |queued| self.transferQueuedText(task, queued);
+            if (queued_index) |queued| self.transferQueuedInput(task, queued);
             run.accepted_additional_bytes += text.len;
             run.additional_inputs[index].?.sequence = sequence;
             run.input_continuation_cancelled = false;
@@ -1267,7 +1286,7 @@ pub fn submitInputImpl(self: *Runtime, task_id: u64, binding_epoch: u64, run_id:
             self.noteSearchChange();
             run.noteProjectionChange();
             raw_owned = false;
-            if (queued_index) |queued| self.transferQueuedText(task, queued);
+            if (queued_index) |queued| self.transferQueuedInput(task, queued);
             run.additional_inputs[index].?.state = .unknown;
             result.outcome = .unknown;
             result.input_id = id;
@@ -1295,28 +1314,25 @@ pub fn submitInputImpl(self: *Runtime, task_id: u64, binding_epoch: u64, run_id:
     }
 }
 
-pub fn transferQueuedText(self: *Runtime, task: *task_state.Task, index: usize) void {
+pub fn transferQueuedInput(_: *Runtime, task: *task_state.Task, index: usize) void {
     const record = &task.input_submissions.items[index];
-    const payload = record.payload.?;
-    std.debug.assert(payload.input == .text and payload.input.text.ptr == payload.bytes.ptr);
-    self.allocator.free(payload.arguments);
-    self.allocator.free(payload.attachments);
+    std.debug.assert(record.payload.?.input == .text or record.payload.?.input == .quoted);
+    // The Run now owns the exact message, its safe projection and charge.
     record.payload = null;
-    // The Run now owns the exact raw buffer, safe projection and charge.
     record.input = .{ .text = .{ .value = &.{} } };
 }
 
-pub fn releaseInputPayload(self: *Runtime, raw: []u8) void {
-    std.debug.assert(self.pending_input_bytes >= raw.len);
-    self.pending_input_bytes -= raw.len;
-    std.crypto.secureZero(u8, raw);
-    self.allocator.free(raw);
+pub fn releaseInputPayload(self: *Runtime, raw: task_state.OwnedRunInput) void {
+    std.debug.assert(self.pending_input_bytes >= raw.bytes.len);
+    self.pending_input_bytes -= raw.bytes.len;
+    var owned = raw;
+    owned.deinit(self.allocator);
 }
 
 pub fn discardInputPayloads(self: *Runtime, run: *task_state.RunRecord) void {
     for (run.additional_inputs) |*entry| if (entry.*) |*record| {
-        if (record.raw_text) |raw| self.releaseInputPayload(raw);
-        record.raw_text = null;
+        if (record.raw_input) |raw| self.releaseInputPayload(raw);
+        record.raw_input = null;
     };
 }
 
@@ -1389,7 +1405,7 @@ pub fn retainInputContinuationForResend(self: *Runtime, task_id: u64, reason: Se
     for (task.durable.runs) |*entry| if (entry.*) |*run| {
         var has_payload = false;
         for (run.additional_inputs) |input| if (input) |record| {
-            has_payload = has_payload or record.raw_text != null;
+            has_payload = has_payload or record.raw_input != null;
         };
         if (!run.input_continuation_pending and !has_payload) continue;
         run.noteProjectionChange();
@@ -1397,10 +1413,10 @@ pub fn retainInputContinuationForResend(self: *Runtime, task_id: u64, reason: Se
         run.input_continuation_pending = false;
         run.input_continuation_failure = reason;
         for (run.additional_inputs) |*input| if (input.*) |*record| {
-            const raw = record.raw_text orelse continue;
+            const raw = record.raw_input orelse continue;
             record.continuation_cancel_reason = reason;
-            record.raw_text = null;
-            if (self.moveIntoRetryBudget(raw)) record.retry_text = raw else self.releaseInputPayload(raw);
+            record.raw_input = null;
+            if (self.moveIntoRetryBudget(raw.bytes.len)) record.retry_input = raw else self.releaseInputPayload(raw);
         };
         changed = true;
     };
@@ -1408,30 +1424,29 @@ pub fn retainInputContinuationForResend(self: *Runtime, task_id: u64, reason: Se
     return changed;
 }
 
-pub fn moveIntoRetryBudget(self: *Runtime, raw: []u8) bool {
-    if (raw.len > retry_input_budget_bytes - self.retry_input_bytes) return false;
-    std.debug.assert(self.pending_input_bytes >= raw.len);
-    self.pending_input_bytes -= raw.len;
-    self.retry_input_bytes += raw.len;
+pub fn moveIntoRetryBudget(self: *Runtime, len: usize) bool {
+    if (len > retry_input_budget_bytes - self.retry_input_bytes) return false;
+    std.debug.assert(self.pending_input_bytes >= len);
+    self.pending_input_bytes -= len;
+    self.retry_input_bytes += len;
     return true;
 }
 
-pub fn releaseAdditionalRetryText(self: *Runtime, record: *task_state.AdditionalInput) void {
-    const raw = record.retry_text orelse return;
-    std.debug.assert(self.retry_input_bytes >= raw.len);
-    self.retry_input_bytes -= raw.len;
-    std.crypto.secureZero(u8, raw);
-    self.allocator.free(raw);
-    record.retry_text = null;
+pub fn releaseAdditionalRetryInput(self: *Runtime, record: *task_state.AdditionalInput) void {
+    const raw = if (record.retry_input) |*value| value else return;
+    std.debug.assert(self.retry_input_bytes >= raw.bytes.len);
+    self.retry_input_bytes -= raw.bytes.len;
+    raw.deinit(self.allocator);
+    record.retry_input = null;
 }
 
-/// Text a mutation retired and kept for one explicit resend. `text` is
-/// empty once the resend has been accepted; `retried_as` then identifies it.
-pub const RetainedInput = struct { text: ?[]const u8, retried_as: ?Submission };
+/// A message a mutation retired and kept for one explicit resend. `input` is
+/// null once the resend has been accepted; `retried_as` then identifies it.
+pub const RetainedInput = struct { input: ?RunInput, retried_as: ?Submission };
 
 pub fn retainedInputForRetry(self: *Runtime, task_id: u64, operation_id: []const u8) ?RetainedInput {
     const record = self.retainedInputRecord(task_id, operation_id) orelse return null;
-    return .{ .text = record.retry_text, .retried_as = record.retried_as };
+    return .{ .input = if (record.retry_input) |kept| kept.input else null, .retried_as = record.retried_as };
 }
 
 /// An accepted resend keeps the record reachable, so a repeated command
@@ -1440,7 +1455,7 @@ pub fn retainedInputRecord(self: *Runtime, task_id: u64, operation_id: []const u
     const task = find(self, task_id) orelse return null;
     for (task.durable.runs) |*entry| if (entry.*) |*run| {
         for (run.additional_inputs) |*input| if (input.*) |*record| {
-            if (record.retry_text == null and record.retried_as == null) continue;
+            if (record.retry_input == null and record.retried_as == null) continue;
             if (std.mem.eql(u8, record.operationId(), operation_id)) return record;
         };
     };
@@ -1454,7 +1469,7 @@ pub fn cancelInputContinuation(self: *Runtime, task_id: u64, source_id: ?u64, re
         if (source_id) |id| if (run.id != id) continue;
         var has_payload = false;
         for (run.additional_inputs) |input| if (input) |record| {
-            has_payload = has_payload or record.raw_text != null;
+            has_payload = has_payload or record.raw_input != null;
         };
         if (!run.input_continuation_pending and !has_payload) continue;
         run.noteProjectionChange();
@@ -1462,7 +1477,7 @@ pub fn cancelInputContinuation(self: *Runtime, task_id: u64, source_id: ?u64, re
         run.input_continuation_pending = false;
         run.input_continuation_failure = reason;
         for (run.additional_inputs) |*input| if (input.*) |*record| {
-            if (record.raw_text != null) record.continuation_cancel_reason = reason;
+            if (record.raw_input != null) record.continuation_cancel_reason = reason;
         };
         self.discardInputPayloads(run);
         changed = true;
@@ -1471,32 +1486,47 @@ pub fn cancelInputContinuation(self: *Runtime, task_id: u64, source_id: ?u64, re
     return changed;
 }
 
-pub fn mergeInputContinuation(self: *Runtime, run: *task_state.RunRecord, max: usize) (std.mem.Allocator.Error || error{ InputContinuationTooLarge, MissingInputPayload })![]u8 {
-    var size: usize = 0;
+/// The next Run's input for what this one did not adopt: one text, or, once a
+/// message quotes something, each message with its own quotes. Core reads
+/// both as one text of at most `max` bytes.
+pub fn mergeInputContinuation(self: *Runtime, run: *task_state.RunRecord, max: usize) (std.mem.Allocator.Error || error{ InputContinuationTooLarge, MissingInputPayload })!task_state.OwnedRunInput {
+    var storage: [agent.max_submitted_inputs]task_state.quote.Message = undefined;
     var count: usize = 0;
-    for (run.additional_inputs) |entry| if (entry) |record| {
+    var quoted = false;
+    for (run.additional_inputs) |*entry| if (entry.*) |*record| {
         if (record.state != .unadopted or record.continuation_cancel_reason != null) continue;
-        const raw = record.raw_text orelse return error.MissingInputPayload;
-        const separator: usize = if (count == 0) 0 else 2;
-        if (size > max or separator > max - size or raw.len > max - size - separator)
-            return error.InputContinuationTooLarge;
-        size += separator + raw.len;
+        const raw = if (record.raw_input) |*value| value else return error.MissingInputPayload;
+        storage[count] = switch (raw.input) {
+            .text => |text| .{ .text = text, .quotes = &.{} },
+            .quoted => |messages| messages[0],
+            .skill, .multimodal, .retry => unreachable,
+        };
+        quoted = quoted or storage[count].quotes.len != 0;
         count += 1;
     };
     if (count == 0) return error.MissingInputPayload;
+    const messages = storage[0..count];
+    if (quoted) {
+        if (task_state.quote.renderedLen(messages) > max) return error.InputContinuationTooLarge;
+        return task_state.OwnedRunInput.clone(self.allocator, .{ .quoted = messages }, std.math.maxInt(usize)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ProjectionCapacity => return error.InputContinuationTooLarge,
+        };
+    }
+    var size: usize = 2 * (count - 1);
+    for (messages) |message| size +|= message.text.len;
+    if (size > max) return error.InputContinuationTooLarge;
     const merged = try self.allocator.alloc(u8, size);
     var offset: usize = 0;
-    for (run.additional_inputs) |entry| if (entry) |record| {
-        if (record.state != .unadopted or record.continuation_cancel_reason != null) continue;
+    for (messages) |message| {
         if (offset != 0) {
             @memcpy(merged[offset..][0..2], "\n\n");
             offset += 2;
         }
-        const raw = record.raw_text.?;
-        @memcpy(merged[offset..][0..raw.len], raw);
-        offset += raw.len;
-    };
-    return merged;
+        @memcpy(merged[offset..][0..message.text.len], message.text);
+        offset += message.text.len;
+    }
+    return .{ .input = .{ .text = merged }, .bytes = merged };
 }
 
 pub fn inspectInputContinuation(self: *Runtime, task_id: u64) union(enum) {
@@ -1525,7 +1555,7 @@ pub fn inspectInputContinuation(self: *Runtime, task_id: u64) union(enum) {
 pub fn prepareInputContinuation(self: *Runtime, task_id: u64, max_bytes: usize) union(enum) {
     wait,
     ended,
-    ready: struct { source_id: u64, binding_epoch: u64, text: []u8 },
+    ready: struct { source_id: u64, binding_epoch: u64, input: task_state.OwnedRunInput },
 } {
     const ready = switch (inspectInputContinuation(self, task_id)) {
         .wait => return .wait,
@@ -1537,13 +1567,18 @@ pub fn prepareInputContinuation(self: *Runtime, task_id: u64, max_bytes: usize) 
     source.noteProjectionChange();
     source.input_continuation_pending = false;
     source.input_continuation_attempted = true;
-    const text = self.mergeInputContinuation(source, max_bytes) catch |err| {
+    const input = self.mergeInputContinuation(source, max_bytes) catch |err| {
         task.skill_preparation = null;
-        source.input_continuation_failure = if (err == error.InputContinuationTooLarge) .combined_input_too_large else .resource_limit;
-        self.discardInputPayloads(source);
+        // Together they are too long; each still sends on its own.
+        if (err == error.InputContinuationTooLarge) {
+            _ = self.retainInputContinuationForResend(task_id, .combined_input_too_large);
+        } else {
+            source.input_continuation_failure = .resource_limit;
+            self.discardInputPayloads(source);
+        }
         return .ended;
     };
-    return .{ .ready = .{ .source_id = source.id, .binding_epoch = source.input_continuation_binding_epoch, .text = text } };
+    return .{ .ready = .{ .source_id = source.id, .binding_epoch = source.input_continuation_binding_epoch, .input = input } };
 }
 
 pub fn finishInputContinuation(self: *Runtime, task_id: u64, source_id: u64, reason: ?SendInputReason) void {
@@ -1616,7 +1651,7 @@ pub fn planRetry(self: *Runtime, task_id: u64, original: []const u8, facts: *con
     } else if (retainedInputForRetry(self, task_id, original)) |kept| {
         // A batch a Task mutation retired resends through the same surface.
         retried_as = kept.retried_as;
-        if (kept.text) |text| retained = .{ .text = text };
+        retained = kept.input;
     } else return refuseRetry(self, task_id, result, .invalid_input);
     if (retried_as) |existing| {
         result.operation_id = existing.operation_id;

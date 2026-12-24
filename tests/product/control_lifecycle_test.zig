@@ -16666,14 +16666,14 @@ test "active input continues exactly once after normal completion and never repe
             try std.testing.expectEqual(.submitted, response.outcome);
             try std.testing.expectEqual(@as(?u64, id), response.run_id);
             try std.testing.expectEqual(@as(?u32, 1), response.sequence);
-            try std.testing.expectEqualStrings("new constraint fixture-secret", task.durable.runs[0].?.additional_inputs[0].?.raw_text.?);
+            try std.testing.expectEqualStrings("new constraint fixture-secret", task.durable.runs[0].?.additional_inputs[0].?.raw_input.?.input.text);
             try std.testing.expectEqual(@as(usize, "new constraint fixture-secret".len), scenario.control.task_runtime.pending_input_bytes);
             try std.testing.expect(std.mem.indexOf(u8, task.durable.runs[0].?.additional_inputs[0].?.text, "fixture-secret") == null);
             if (gap) _ = task_state.recordEventProjectionFailure(&task.durable.runs[0].?);
             fake_core.releaseControlled();
             try settleInputScenario(scenario);
             const history = &task.durable.runs[0].?.additional_inputs[0].?;
-            try std.testing.expect(history.raw_text == null);
+            try std.testing.expect(history.raw_input == null);
             try std.testing.expectEqual(@as(usize, 0), scenario.control.task_runtime.pending_input_bytes);
             try std.testing.expectEqual(@as(u32, 0), history.after_output_count);
             try std.testing.expectEqual(if (adopt) task_state.AdditionalInputState.adopted else .transferred, history.state);
@@ -16832,9 +16832,46 @@ test "active input merges the unadopted suffix in order and preserves submitted 
         try std.testing.expectEqual(.transferred, entry.?.state);
         try std.testing.expectEqual(@as(?u64, task.durable.runs[1].?.id), entry.?.transferred_to_run_id);
         try std.testing.expectEqual(@as(u32, 0), entry.?.after_output_count);
-        try std.testing.expect(entry.?.raw_text == null);
+        try std.testing.expect(entry.?.raw_input == null);
     }
     try std.testing.expectEqual(@as(usize, 2), fake_core.run_calls);
+    try std.testing.expectEqual(@as(usize, 0), scenario.control.task_runtime.pending_input_bytes);
+}
+
+test "a message that quotes earlier text reaches Core whole, inserted and then continued, and history keeps the two apart" {
+    const scenario = try ReviewScenario.initForInput(.controlled);
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const source = &task.durable.runs[0].?;
+    const quote = product_control.quote;
+    const messages = [_]quote.Message{
+        .{ .text = "do this", .quotes = &.{.{ .source = .assistant, .text = "use fixture-secret\nthen https://quoted.example.net" }} },
+        .{ .text = "and stop", .quotes = &.{} },
+    };
+    const inserted = try quote.render(std.testing.allocator, messages[0..1]);
+    defer std.testing.allocator.free(inserted);
+    const continued = try quote.render(std.testing.allocator, &messages);
+    defer std.testing.allocator.free(continued);
+    fake_core.expected_input_text = inserted;
+    try std.testing.expectEqual(.accepted, (try scenario.control.sendInput("quoted", scenario.task_id, .{ .quoted = messages[0..1] })).outcome);
+    try std.testing.expectEqualStrings("do this", findSubmission(task, "quoted").?.input.text.value);
+    try std.testing.expect(scenario.control.insertTaskInput(scenario.task_id, "quoted") == .accepted);
+    try std.testing.expect(fake_core.input_text_matches);
+    const record = &source.additional_inputs[0].?;
+    try std.testing.expectEqualStrings("do this", record.text);
+    // The model gets the words as they are; the record never holds a key.
+    try std.testing.expect(record.redacted);
+    try std.testing.expect(std.mem.indexOf(u8, record.quotes[0].text, "fixture-secret") == null);
+    fake_core.expected_input_text = null;
+    _ = try scenario.control.testSendInput("plain", scenario.task_id, task.durable.binding_epoch, .{ .run = source.id }, .{ .text = "and stop" });
+    fake_core.expected_run_text = continued;
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    try std.testing.expect(fake_core.run_text_matches);
+    try std.testing.expectEqual(.transferred, task.durable.runs[0].?.additional_inputs[0].?.state);
+    const next = &task.durable.runs[1].?.input;
+    try std.testing.expectEqualStrings("do this\n\nand stop", next.text.value);
+    try std.testing.expectEqual(@as(usize, 1), next.quoted().len);
     try std.testing.expectEqual(@as(usize, 0), scenario.control.task_runtime.pending_input_bytes);
 }
 
@@ -16876,11 +16913,11 @@ test "active input Stop before terminal never continues and releases the payload
     fake_core.releaseControlled();
     try settleInputScenario(scenario);
     try std.testing.expectEqual(.unadopted, source.additional_inputs[0].?.state);
-    try std.testing.expect(source.additional_inputs[0].?.raw_text == null);
+    try std.testing.expect(source.additional_inputs[0].?.raw_input == null);
     try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
 }
 
-test "active input continuation grows history and oversized input failure is final" {
+test "active input continuation grows history, and input too long to continue together stays to be sent one by one" {
     for ([_]bool{ false, true }) |too_large| {
         const scenario = try ReviewScenario.initConfigured(productControlConfiguration(), if (too_large) 2 else 1, .controlled, true);
         defer scenario.deinit();
@@ -16897,7 +16934,8 @@ test "active input continuation grows history and oversized input failure is fin
         if (too_large) try std.testing.expectEqual(task_state.SendInputReason.combined_input_too_large, settled_source.input_continuation_failure.?) else try std.testing.expect(settled_source.input_continuation_failure == null);
         for (settled_source.additional_inputs[0..2]) |entry| {
             try std.testing.expectEqual(if (too_large) task_state.AdditionalInputState.unadopted else .transferred, entry.?.state);
-            try std.testing.expect((entry.?.transferred_to_run_id == null) == too_large and entry.?.raw_text == null);
+            try std.testing.expect((entry.?.transferred_to_run_id == null) == too_large and entry.?.raw_input == null);
+            try std.testing.expectEqual(too_large, entry.?.retry_input != null);
         }
         scenario.control.limits.max_user_message_bytes = 256 * 1024;
         for (0..5) |_| scenario.control.syncLifecycle();
@@ -17068,7 +17106,7 @@ fn reportQueuedContinuation(scenario: *ReviewScenario, from: product_control.App
         writer.health, writer.dirty, tasks.approvalHistoryWorkerActive(), writer_active_at_release,
     });
     if (source.additional_inputs[0]) |input| std.debug.print("  message: state={t} sequence={any} cancel_reason={any} text_kept={} transferred_to_run={any}\n", .{
-        input.state, input.sequence, input.continuation_cancel_reason, input.raw_text != null, input.transferred_to_run_id,
+        input.state, input.sequence, input.continuation_cancel_reason, input.raw_input != null, input.transferred_to_run_id,
     });
     reportContinuationRuns(task, "settled");
     var wait = beginControlWait(&scenario.control);
@@ -17148,9 +17186,9 @@ test "an approval mode change acts on its declared impact in every Run state" {
                 try std.testing.expectEqual(.none, source.pending_termination.load(.acquire));
                 if (state == .queued_input) {
                     try std.testing.expect(!source.input_continuation_cancelled);
-                    try std.testing.expectEqualStrings("queued follow-up", source.additional_inputs[0].?.raw_text.?);
+                    try std.testing.expectEqualStrings("queued follow-up", source.additional_inputs[0].?.raw_input.?.input.text);
                     try std.testing.expect(source.additional_inputs[0].?.continuation_cancel_reason == null);
-                    try std.testing.expect(source.additional_inputs[0].?.retry_text == null);
+                    try std.testing.expect(source.additional_inputs[0].?.retry_input == null);
                 }
             }
             try settleApprovalChange(scenario);
@@ -17453,7 +17491,7 @@ test "active input joins one batch across an approval change in the same Core pr
         try std.testing.expectEqual(.auto_review, try scenario.control.taskApprovalMode(scenario.task_id));
         // The queued batch keeps its original text and continuation authority.
         try std.testing.expect(!source.input_continuation_cancelled);
-        try std.testing.expectEqualStrings("queued before the change", source.additional_inputs[0].?.raw_text.?);
+        try std.testing.expectEqualStrings("queued before the change", source.additional_inputs[0].?.raw_input.?.input.text);
         try std.testing.expect(source.additional_inputs[0].?.continuation_cancel_reason == null);
 
         fake_core.expected_run_text = "queued before the change";
@@ -17484,7 +17522,7 @@ test "active input joins one batch across an approval change in the same Core pr
         try std.testing.expectEqual(@as(usize, 0), scenario.control.task_runtime.retry_input_bytes);
         if (retired) {
             try std.testing.expect(source.additional_inputs[0].?.transferred_to_run_id == null);
-            try std.testing.expect(source.additional_inputs[0].?.retry_text == null);
+            try std.testing.expect(source.additional_inputs[0].?.retry_input == null);
         } else {
             try std.testing.expect(fake_core.run_text_matches);
             const target = @as(?u64, task.durable.runs[1].?.id);
@@ -17739,7 +17777,7 @@ test "active input checkpoint export failure ends continuation without retry" {
     try std.testing.expectEqual(.checkpoint_failed, source.input_continuation_failure.?);
     try std.testing.expectEqual(.export_size_limit, task.durable.checkpoint_attempt);
     try std.testing.expectEqual(.completed, task_state.productTerminalFacts(source).?.outcome);
-    try std.testing.expect(source.additional_inputs[0].?.raw_text == null);
+    try std.testing.expect(source.additional_inputs[0].?.raw_input == null);
     for (0..5) |_| scenario.control.syncLifecycle();
     try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
     try std.testing.expectEqual(@as(usize, 0), scenario.control.task_runtime.pending_input_bytes);
@@ -17859,8 +17897,8 @@ test "Task message acceptance queues text for the next Run and submits it to a r
     try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);
     const record = &task.durable.runs[0].?.additional_inputs[0].?;
     try std.testing.expectEqualStrings("accepted-ready", record.submission.?.operationId());
-    try std.testing.expectEqualStrings("new constraint fixture-secret", record.raw_text.?);
-    try std.testing.expectEqual(@as(usize, record.raw_text.?.len), scenario.control.task_runtime.pending_input_bytes);
+    try std.testing.expectEqualStrings("new constraint fixture-secret", record.raw_input.?.input.text);
+    try std.testing.expectEqual(@as(usize, record.raw_input.?.bytes.len), scenario.control.task_runtime.pending_input_bytes);
     try std.testing.expect(std.mem.indexOf(u8, record.text, "fixture-secret") == null);
     try std.testing.expectEqual(@as(u64, run_id), task.runtime.active_run_id);
     var output: [4096]u8 = undefined;
@@ -21434,7 +21472,7 @@ test "a Run's checkpoint waits for a history write on the approval lane, is save
             if (message == .inserted) {
                 fake_core.expected_run_text = WaitingSave.inserted_text;
                 try std.testing.expect(w.c.control.task_runtime.hasInputContinuation(task.durable.id));
-                try std.testing.expectEqualStrings(WaitingSave.inserted_text, run.additional_inputs[0].?.raw_text.?);
+                try std.testing.expectEqualStrings(WaitingSave.inserted_text, run.additional_inputs[0].?.raw_input.?.input.text);
             }
             if (message == .sent) {
                 fake_core.expected_run_text = WaitingSave.sent_text;

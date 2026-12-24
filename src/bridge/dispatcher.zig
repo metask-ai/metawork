@@ -4942,10 +4942,13 @@ pub const Dispatcher = struct {
         const generation = self.delivery.connectedGeneration() orelse return error.NoConnection;
         var attachment_ids: [attachment_grant.max_batch_files]u64 = undefined;
         var attachment_acceptance: AttachmentGrantAcceptance = undefined;
+        var quoted: [1]product_control.quote.Message = undefined;
         const control_input: product_control.TaskRunInput = switch (input.value) {
             .text => |text| text_input: {
                 if (text.len == 0) return error.EmptyPrompt;
-                break :text_input .{ .text = text };
+                if (input.quotes.len == 0) break :text_input .{ .text = text };
+                quoted[0] = .{ .text = text, .quotes = input.quotes };
+                break :text_input .{ .quoted = &quoted };
             },
             .skill => |skill| skill_input: {
                 if (skill.skill_id.len == 0 or skill.catalog_revision.len == 0)
@@ -4955,6 +4958,7 @@ pub const Dispatcher = struct {
                     .catalog_revision = skill.catalog_revision,
                     .selection_revision = skill.selection_revision,
                     .argument_values = skill.argument_values,
+                    .quotes = input.quotes,
                 } };
             },
             .multimodal => |multimodal| multimodal_input: {
@@ -4980,6 +4984,7 @@ pub const Dispatcher = struct {
                         .catalog_revision = skill.catalog_revision,
                         .selection_revision = skill.selection_revision,
                     } else null,
+                    .quotes = input.quotes,
                     .acceptance = .{
                         .context = &attachment_acceptance,
                         .accept_fn = acceptAttachmentGrants,
@@ -5025,10 +5030,13 @@ pub const Dispatcher = struct {
         const generation = self.delivery.connectedGeneration() orelse return error.NoConnection;
         var attachment_ids: [attachment_grant.max_batch_files]u64 = undefined;
         var attachment_acceptance: AttachmentGrantAcceptance = undefined;
+        var quoted: [1]product_control.quote.Message = undefined;
         const control_input: product_control.TaskRunInput = switch (input.value) {
             .text => |text| text_input: {
                 if (text.len == 0) return error.EmptyPrompt;
-                break :text_input .{ .text = text };
+                if (input.quotes.len == 0) break :text_input .{ .text = text };
+                quoted[0] = .{ .text = text, .quotes = input.quotes };
+                break :text_input .{ .quoted = &quoted };
             },
             .skill => |skill| skill_input: {
                 if (skill.skill_id.len == 0 or skill.catalog_revision.len == 0)
@@ -5038,6 +5046,7 @@ pub const Dispatcher = struct {
                     .catalog_revision = skill.catalog_revision,
                     .selection_revision = skill.selection_revision,
                     .argument_values = skill.argument_values,
+                    .quotes = input.quotes,
                 } };
             },
             .multimodal => |multimodal| multimodal_input: {
@@ -5063,6 +5072,7 @@ pub const Dispatcher = struct {
                         .catalog_revision = skill.catalog_revision,
                         .selection_revision = skill.selection_revision,
                     } else null,
+                    .quotes = input.quotes,
                     .acceptance = .{
                         .context = &attachment_acceptance,
                         .accept_fn = acceptAttachmentGrants,
@@ -5114,10 +5124,13 @@ pub const Dispatcher = struct {
         const generation = self.delivery.connectedGeneration() orelse return error.NoConnection;
         var attachment_ids: [attachment_grant.max_batch_files]u64 = undefined;
         var attachment_acceptance: AttachmentGrantAcceptance = undefined;
+        var quoted: [1]product_control.quote.Message = undefined;
         const control_input: product_control.TaskRunInput = switch (input.value) {
             .text => |text| text_input: {
                 if (text.len == 0) return error.EmptyPrompt;
-                break :text_input .{ .text = text };
+                if (input.quotes.len == 0) break :text_input .{ .text = text };
+                quoted[0] = .{ .text = text, .quotes = input.quotes };
+                break :text_input .{ .quoted = &quoted };
             },
             // A Skill invocation is not free text, so there is nothing to edit
             // in it; the entry is never offered for one, with or without
@@ -5147,6 +5160,7 @@ pub const Dispatcher = struct {
                         .catalog_revision = skill.catalog_revision,
                         .selection_revision = skill.selection_revision,
                     } else null,
+                    .quotes = input.quotes,
                     .acceptance = .{
                         .context = &attachment_acceptance,
                         .accept_fn = acceptAttachmentGrants,

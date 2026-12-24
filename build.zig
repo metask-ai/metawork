@@ -3447,6 +3447,8 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     task_state.addImport("product_task_view_contract", task_view_contract);
+    const task_quote = b.createModule(.{ .root_source_file = b.path("src/product/task/quote.zig"), .target = target, .optimize = root_module.optimize });
+    task_state.addImport("product_task_quote", task_quote);
     media_source.addImport("product_task_view_contract", task_view_contract);
     task_state.addImport("metawork_agent_contract", agent_contract);
     task_state.addImport("metawork_product_instructions", product_instructions);
@@ -3558,6 +3560,7 @@ fn wireAgentCore(
     const task_view_fixture = b.addOptions();
     task_view_fixture.addOption([]const u8, "interrupted_compact", @embedFile("frontend/src/contracts/__fixtures__/compact-interrupted.fixture"));
     task_view_fixture.addOption([]const u8, "multimodal_skill_input", @embedFile("frontend/src/contracts/__fixtures__/multimodal-skill-input.fixture"));
+    task_view_fixture.addOption([]const u8, "quoted_input", @embedFile("frontend/src/contracts/__fixtures__/quoted-input.fixture"));
     task_view_fixture.addOption([]const u8, "permission_sensitive_read", @embedFile("frontend/src/contracts/__fixtures__/permission-sensitive-read.fixture"));
     task_view_fixture.addOption([]const u8, "permission_policy_records", @embedFile("frontend/src/contracts/__fixtures__/permission-policy-records.fixture"));
     task_view_fixture.addOption([]const u8, "process_tools", @embedFile("frontend/src/contracts/__fixtures__/process-tools.fixture"));
