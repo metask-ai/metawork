@@ -19342,20 +19342,20 @@ test "Conversation context observation survives Runs and clears with attachment"
     defer invalid.deinit();
     try control.applyEvent(&invalid);
     try std.testing.expectEqual(0, records.count);
+    try std.testing.expect(!run.context_compacted);
     var compacted = try testEnvelope(
         route,
         run.id,
         "{\"auto_compact\":{\"dropped\":4,\"kept\":8,\"before_tokens\":110,\"after_tokens\":70}}",
     );
     defer compacted.deinit();
+    const content_version = run.projection_content_version;
     try control.applyEvent(&compacted);
     try std.testing.expectEqual(1, records.count);
     try records.expect(0, .@"run.context_compacted", .info, .{ .task_id = task.durable.id, .run_id = run.id, .before_tokens = 110, .after_tokens = 70, .dropped = 4, .kept = 8 });
     try std.testing.expect(task.conversation_observation.pressure == null);
-    try std.testing.expectEqual(
-        @as(u64, 70),
-        task.conversation_observation.last_auto_compact.?.after_tokens,
-    );
+    try std.testing.expect(run.context_compacted);
+    try std.testing.expect(run.projection_content_version != content_version);
     try std.testing.expectEqual(
         task_test_state.RunActivity.compacting_context,
         task_test_state.currentActivity(run).?,
@@ -19364,8 +19364,9 @@ test "Conversation context observation survives Runs and clears with attachment"
     try std.testing.expect(std.mem.indexOf(
         u8,
         context_snapshot,
-        "\"context\":{\"usage\":{\"usedTokens\":\"70\",\"windowTokens\":\"128\"},\"pressure\":null,\"lastAutoCompact\":{\"sourceRunId\":\"7\",\"dropped\":\"4\",\"kept\":\"8\",\"beforeTokens\":\"110\",\"afterTokens\":\"70\"}}",
+        "\"context\":{\"usage\":{\"usedTokens\":\"70\",\"windowTokens\":\"128\"},\"pressure\":null}",
     ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, context_snapshot, "\"contextCompacted\":true") != null);
     var resumed = try testEnvelope(route, run.id, "{\"run_state\":{\"run_id\":7,\"transition_seq\":2,\"phase\":\"generating\",\"turn\":1,\"tool_calls\":0,\"in_flight_tools\":[]}}");
     defer resumed.deinit();
     try control.applyEvent(&resumed);
@@ -19388,7 +19389,8 @@ test "Conversation context observation survives Runs and clears with attachment"
     control.releaseTaskAttachmentNoFail(task, .cold_start);
     try std.testing.expect(task.conversation_observation.usage == null);
     try std.testing.expect(task.conversation_observation.pressure == null);
-    try std.testing.expect(task.conversation_observation.last_auto_compact == null);
+    // What the Run did stays with it.
+    try std.testing.expect(run.context_compacted);
 }
 
 test "AgentCore RunState accepts a zero first transition sequence" {

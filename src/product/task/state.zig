@@ -203,14 +203,6 @@ pub const ContextPressureObservation = struct {
     severity: ContextPressureSeverity,
 };
 
-pub const AutoCompactObservation = struct {
-    source_run_id: u64,
-    dropped: u32,
-    kept: u32,
-    before_tokens: u64,
-    after_tokens: u64,
-};
-
 /// How much of its model's window the Conversation takes up: read when an
 /// operation ends, moved by what Core reports in between.
 pub const ContextUsageObservation = struct {
@@ -235,7 +227,6 @@ pub const ContextReading = struct {
 pub const ConversationObservation = struct {
     usage: ?ContextUsageObservation = null,
     pressure: ?ContextPressureObservation = null,
-    last_auto_compact: ?AutoCompactObservation = null,
 
     /// A reading Core took of the idle Session. Core warns of pressure and
     /// never says it has passed: a reading below the size it warns from does.
@@ -1669,6 +1660,10 @@ pub const RunRecord = struct {
     /// terminal arrives, and only `executionLoss` decides whether it is this
     /// Run's ending.
     execution_loss: ?ExecutionLoss = null,
+    /// Core compacted the Conversation by itself during this Run, once or
+    /// more. Durable, so the reply still says so after a restart; false for
+    /// history written before migration 38, which did not keep it.
+    context_compacted: bool = false,
     /// The route id of the Session this Run was prepared on, which a lost
     /// execution process names in its range. Runtime-only.
     route_id: ?u64 = null,
@@ -3326,14 +3321,8 @@ pub fn applyEvent(
                 run.agent_observation_degraded = true;
                 return .unchanged;
             }
+            run.context_compacted = true;
             task.conversation_observation.pressure = null;
-            task.conversation_observation.last_auto_compact = .{
-                .source_run_id = run.id,
-                .dropped = compact.dropped,
-                .kept = compact.kept,
-                .before_tokens = compact.before_tokens,
-                .after_tokens = compact.after_tokens,
-            };
             // Both sizes are zero where Core could not measure them.
             if (compact.before_tokens != 0)
                 task.conversation_observation.move(compact.after_tokens)

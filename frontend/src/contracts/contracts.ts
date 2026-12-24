@@ -1383,6 +1383,8 @@ export type RunView = {
    * later turn took it up, and none can from the latest one.
    */
   forgotten: boolean;
+  /** Core compacted the Conversation by itself while this Run worked. */
+  contextCompacted: boolean;
   phase: RunPhase;
   permissionProfile: PermissionProfile;
   permissionInteraction: PermissionInteraction;
@@ -1422,13 +1424,6 @@ export type ConversationContext = {
     autoCompactThreshold: string;
     blockingLimit: string;
     severity: "warning" | "critical";
-  } | null;
-  lastAutoCompact: {
-    sourceRunId: string;
-    dropped: string;
-    kept: string;
-    beforeTokens: string;
-    afterTokens: string;
   } | null;
 };
 export const compactPhases = [

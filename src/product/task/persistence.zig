@@ -1021,6 +1021,8 @@ pub const RunWire = struct {
     /// before it began, a failed begin, an executor that did not take it),
     /// null while unknown and in history from before it was kept.
     core_received_input: ?bool = null,
+    /// Core compacted the Conversation by itself during this Run.
+    context_compacted: bool = false,
     /// Tools that never reported a result, by name, from history that kept
     /// only their names (#701). `tools` keeps their records now, as running.
     unfinished_tools: []const UnfinishedToolName = &.{},
@@ -2120,6 +2122,7 @@ fn projectRun(
             .not_handed => false,
             .unknown => null,
         },
+        .context_compacted = run.context_compacted,
         .unfinished_tools = unfinished_tools,
         .generation = run.generation,
         .execution_generation = run.execution_generation,
@@ -2879,6 +2882,7 @@ fn restoreRun(projection: RestoreProjection, task_id: u64, wire: RunWire) Restor
         .execution_loss = execution_loss,
         .core_handoff = .init(core_handoff),
         .core_handoff_saved = true,
+        .context_compacted = wire.context_compacted,
         .unfinished_tools = unfinished_tools,
         .unfinished_tool_names = unfinished_tool_names,
         .generation = wire.generation,

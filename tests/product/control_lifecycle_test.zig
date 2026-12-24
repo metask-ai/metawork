@@ -12582,6 +12582,51 @@ test "an edit after a compacted Conversation is restored drops that turn and the
     try expectFakeConversation(2, 4);
 }
 
+/// The compactions the Renderer is told of, oldest first, by the turn each
+/// one follows. It refuses a page that names a turn the page does not list.
+fn expectShownCompactions(scenario: *ReviewScenario, expected: []const []const u8) !void {
+    const storage = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(storage);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, try scenario.control.writeViewFixture(storage, .{ .task_id = scenario.task_id }), .{});
+    defer parsed.deinit();
+    const page = parsed.value.object.get("taskPage").?.object;
+    const compacts = page.get("task").?.object.get("compacts").?.array.items;
+    try std.testing.expectEqual(expected.len, compacts.len);
+    for (compacts, expected) |compact, text| {
+        const after = compact.object.get("afterRunId").?.string;
+        try std.testing.expectEqual(turnOf(scenario, text).?, try std.fmt.parseInt(u64, after, 10));
+        for (page.get("runManifest").?.array.items) |run| {
+            if (std.mem.eql(u8, run.object.get("id").?.string, after)) break;
+        } else return error.CompactionWithoutItsTurn;
+    }
+}
+
+test "an edit takes the compactions after the turns it replaces, and keeps the ones before" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second" }, .{});
+    defer scenario.deinit();
+    try compactConversation(scenario);
+    _ = try completeTurn(scenario, "third");
+    // One that had nothing to do is a record like any other, and leaves every
+    // turn open to an edit.
+    fake_core.forceNextCompactOutcome(wire.COMPACT_NO_CHANGE);
+    try compactConversation(scenario);
+    try expectShownCompactions(scenario, &.{ "second", "third" });
+    _ = try editTurn(scenario, turnOf(scenario, "third").?, "edited third");
+    try expectShownCompactions(scenario, &.{"second"});
+    try std.testing.expectEqual(@as(usize, 2), countCompacts(scenario));
+    _ = try editTurn(scenario, turnOf(scenario, "second").?, "edited second");
+    try expectShownCompactions(scenario, &.{});
+}
+
+fn countCompacts(scenario: *ReviewScenario) usize {
+    var count: usize = 0;
+    for (scenario.control.testTask(scenario.task_id).?.durable.compacts) |entry| count += @intFromBool(entry != null);
+    return count;
+}
+
 test "a compaction that summarizes one message closes its turn in the restored Conversation, which counts the same" {
     var checkpoints: RecoveryStore = undefined;
     try checkpoints.init();
