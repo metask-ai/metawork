@@ -45,12 +45,6 @@
   width: min(360px, var(--available-width));
 }
 
-.file-changes-scope-menu .selection-menu-item-label > * {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .file-changes-action,
 .file-change-open {
   display: inline-flex;

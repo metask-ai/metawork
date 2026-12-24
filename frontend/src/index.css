@@ -2669,7 +2669,6 @@ summary::-webkit-details-marker {
   width: 14px;
   align-items: center;
   justify-content: center;
-  color: var(--ui-action-primary);
   font-size: var(--text-body);
 }
 
@@ -2701,7 +2700,7 @@ summary::-webkit-details-marker {
   gap: 8px;
 }
 
-.selection-menu-item-label > span:last-child {
+.selection-menu-item-label > :last-child {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

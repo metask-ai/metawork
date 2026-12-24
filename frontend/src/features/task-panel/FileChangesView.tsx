@@ -140,11 +140,13 @@ const ScopeMenu = memo(function ScopeMenu({
     { value: "all", label: t("file_changes.scope.all") },
     ...[...turns].reverse().map(({ runId, fileCount }) => {
       const turn = said.get(runId);
+      const label =
+        turn?.excerpt ??
+        (turn ? t("privacy.sensitive_hidden") : t("file_changes.scope.turn"));
       return {
         value: runId,
-        label:
-          turn?.excerpt ??
-          (turn ? t("privacy.sensitive_hidden") : t("file_changes.scope.turn")),
+        label,
+        title: label,
         description: [turn?.time, count(fileCount)].filter(Boolean).join(" · "),
         descriptionKind: "text" as const,
       };
@@ -163,6 +165,7 @@ const ScopeMenu = memo(function ScopeMenu({
       options={options}
       placeholder={t("file_changes.scope.turn")}
       ariaLabel={t("file_changes.scope")}
+      title={options.find(({ value }) => value === scope)?.title}
       helper={
         listState === "unread" ? t("file_changes.scope.loading") : undefined
       }

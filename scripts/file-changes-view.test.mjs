@@ -499,6 +499,31 @@ test("turns outside the loaded history come from the Host, page by page", async 
   );
   assert.ok(options.slice(1).every((option) => /2026/.test(option)));
   assert.match(options[3], /2 files$/);
+  // What does not fit is said while pointing at it, wherever in the option.
+  assert.deepEqual(
+    all('[role="option"]').map((option) => [
+      option.title,
+      option.querySelectorAll("[title]").length,
+    ]),
+    [
+      ["", 0],
+      ["message 7", 0],
+      ["message 2", 0],
+      ["message 1", 0],
+    ],
+  );
+  assert.equal(
+    document.querySelector(".file-changes-scope").title,
+    "message 7",
+  );
+  // The mark of the chosen one is in the text color: the accent does not
+  // show on the dark theme's selected row.
+  const chosen = document.querySelector('[role="option"][data-selected]');
+  assert.equal(chosen.title, "message 7");
+  assert.match(
+    chosen.querySelector(".selection-menu-indicator").className,
+    /ui-content-primary/,
+  );
   await userEvent.setup({ document }).keyboard("{Home}{Enter}");
   assert.deepEqual(picked, [null]);
 
