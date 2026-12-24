@@ -3834,6 +3834,7 @@ fn wireAgentCore(
     product_control_contract_fixture.addOption([]const u8, "task_open", @embedFile("frontend/src/contracts/__fixtures__/task-open.fixture"));
     product_control_contract_fixture.addOption([]const u8, "scheduled_occurrences", @embedFile("frontend/src/contracts/__fixtures__/scheduled-occurrences.fixture"));
     product_control_contract_fixture.addOption([]const u8, "output_save", @embedFile("frontend/src/contracts/__fixtures__/output-save.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "file_changes", @embedFile("frontend/src/contracts/__fixtures__/file-changes.fixture"));
     product_control_contract_fixture.addOption([]const u8, "output_action", @embedFile("frontend/src/contracts/__fixtures__/output-action.fixture"));
     product_control_contract_fixture.addOption([]const u8, "run_output", @embedFile("frontend/src/contracts/__fixtures__/run-output.fixture"));
     product_control_contract_fixture.addOption([]const u8, "product_view", @embedFile("frontend/src/contracts/__fixtures__/product-view.fixture"));

@@ -145,7 +145,7 @@ export const Select = {
     ...props
   }: ComponentProps<typeof BaseSelect.ItemIndicator>) => (
     <BaseSelect.ItemIndicator
-      className={cn("absolute right-2 text-(--ui-action-primary)", className)}
+      className={cn("absolute right-2 text-(--ui-content-primary)", className)}
       {...props}
     >
       ✓

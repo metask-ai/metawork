@@ -79,6 +79,8 @@ export function useTaskPanelTarget(
       activeTab.kind !== "workspace" &&
       activeTab.kind !== "output" &&
       activeTab.kind !== "outputs" &&
+      // The review lists a turn whether or not its history is loaded.
+      activeTab.kind !== "review" &&
       !task?.runs.some((run) => run.id === activeTab.runId),
     ),
     target: activeTab ?? emptyTaskPanelTarget,
@@ -95,7 +97,7 @@ export function useTaskPanelTarget(
         createTaskPanelWorkspaceTab(taskId, workspaceId, workspaceEpoch, path),
       );
     },
-    openReview(taskId: string, runId: string) {
+    openReview(taskId: string, runId: string | null) {
       openTab(createTaskPanelReviewTab(taskId, runId));
     },
     selectTab(tabId: string) {

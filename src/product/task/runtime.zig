@@ -1140,6 +1140,26 @@ pub const ProcessPage = struct {
     next_after_order: ?u64 = null,
 };
 
+/// A record in a Task's list of file changes. Zero comes before every one.
+pub const FileChangeCursor = struct { run_id: u64 = 0, order: u64 = 0 };
+
+/// One page of a Task's file changes. `json` is the encoded array inside the
+/// caller's output; `next` is the last record in it when more follow.
+pub const FileChangesPage = struct {
+    json: []const u8 = "[]",
+    next: ?FileChangeCursor = null,
+};
+
+/// The Run's next change in the order they happened.
+fn nextFileChange(run: *const task_state.RunRecord, after_order: u64) ?*const task_state.FileChangeView {
+    var found: ?*const task_state.FileChangeView = null;
+    for (run.file_changes) |*entry| if (entry.*) |*change| {
+        if (change.order <= after_order) continue;
+        if (found == null or change.order < found.?.order) found = change;
+    };
+    return found;
+}
+
 fn toolSourceBytes(tool: *const task_state.ToolView) usize {
     var bytes = tool.id.len + tool.name.len + tool.input.len + tool.progress.len + tool.content.len;
     if (tool.mcp_tool_name) |name| bytes += name.len;
@@ -5605,6 +5625,61 @@ pub const Runtime = struct {
             .total = entries.items.len,
             .next_after_order = next_after_order,
         };
+    }
+
+    /// Writes what every visible Run of a Task changed, loaded in a snapshot
+    /// or not, the first Run first. A Run that changed no file is left out,
+    /// and one that does not fit goes on in the next page. A Task that is
+    /// gone changed nothing.
+    pub fn writeFileChangesPage(
+        self: *const Runtime,
+        output: []u8,
+        effects: ProjectionEffects,
+        task_id: u64,
+        after: FileChangeCursor,
+    ) task_view.Error!FileChangesPage {
+        const task = self.findConst(task_id) orelse return .{};
+        const external = effects.authority(projectionAuthorityQuery(task));
+        const validator = if (external.workspace_identity_exact and !external.shutting_down) effects.output_path_validator else null;
+        if (output.len < 2) return error.SnapshotTooLarge;
+        // Reserve the closing bracket so a full page always closes.
+        var writer = std.Io.Writer.fixed(output[0 .. output.len - 1]);
+        writer.writeByte('[') catch return error.SnapshotTooLarge;
+        var last: ?FileChangeCursor = null;
+        var full = false;
+        for (task.durable.runs) |*entry| {
+            const run = &(entry.* orelse continue);
+            if (run.id < after.run_id or !task_policy.runProjected(task, run)) continue;
+            var order: u64 = if (run.id == after.run_id) after.order else 0;
+            var started = false;
+            while (nextFileChange(run, order)) |change| {
+                const mark = writer.end;
+                const fitted = fitted: {
+                    if (started)
+                        writer.writeByte(',') catch break :fitted false
+                    else
+                        writer.print("{s}{{\"runId\":\"{d}\",\"changes\":[", .{ if (last == null) "" else ",", run.id }) catch break :fitted false;
+                    task_view.writeFileChange(&writer, effects.text, task, run, change, validator) catch |err| switch (err) {
+                        error.SnapshotTooLarge => break :fitted false,
+                        else => return err,
+                    };
+                    break :fitted writer.buffer.len - writer.end >= "]}".len;
+                };
+                if (!fitted) {
+                    if (last == null) return error.SnapshotTooLarge;
+                    writer.end = mark;
+                    full = true;
+                    break;
+                }
+                started = true;
+                order = change.order;
+                last = .{ .run_id = run.id, .order = order };
+            }
+            if (started) writer.writeAll("]}") catch unreachable;
+            if (full) break;
+        }
+        output[writer.end] = ']';
+        return .{ .json = output[0 .. writer.end + 1], .next = if (full) last else null };
     }
 
     pub fn writeHistoryPage(self: *const Runtime, writer: *std.Io.Writer, effects: ProjectionEffects, task_id: u64, before_run_id: u64, limit: u8) (task_view.Error || error{InvalidViewRequest})!void {

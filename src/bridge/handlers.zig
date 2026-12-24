@@ -913,6 +913,11 @@ pub const FileChangeDiffRequest = struct {
     runId: []const u8,
     fileChangeId: []const u8,
 };
+pub const FileChangesRequest = struct {
+    taskId: []const u8,
+    /// The last record the caller has; null reads from the first.
+    after: ?struct { runId: []const u8, order: []const u8 },
+};
 pub const AttachmentRelease = struct { token: []const u8 };
 pub const AttachmentPaths = struct { paths: []const []const u8 };
 pub const AttachmentReceiveKey = struct { generation: []const u8, batchId: []const u8 };

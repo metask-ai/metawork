@@ -310,6 +310,7 @@ pub const task_port = [_]PortMethod{
     .{ .name = "workspaceFileTaskMatches", .category = .query },
     .{ .name = "workspaceHasTasks", .category = .query },
     .{ .name = "workspaceRemovalState", .category = .query },
+    .{ .name = "writeFileChangesPage", .category = .query },
     .{ .name = "writeHistoryPage", .category = .query },
     .{ .name = "writeProcessPage", .category = .query },
     .{ .name = "writeSearchProjection", .category = .query },

@@ -77,10 +77,17 @@ export function useTaskPanelViewStates(validTabIds: ReadonlySet<string>) {
     ) {
       update(tabId, (current) => ({ ...current, outputFilter }));
     },
-    setFileExpanded(tabId: string, displayPath: string, expanded: boolean) {
+    setFilesExpanded(
+      tabId: string,
+      keys: readonly string[],
+      expanded: boolean,
+    ) {
       update(tabId, (current) => ({
         ...current,
-        expandedFiles: { ...current.expandedFiles, [displayPath]: expanded },
+        expandedFiles: {
+          ...current.expandedFiles,
+          ...Object.fromEntries(keys.map((key) => [key, expanded])),
+        },
       }));
     },
   };
