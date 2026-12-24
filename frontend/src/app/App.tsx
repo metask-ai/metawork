@@ -1415,34 +1415,8 @@ function AppContent() {
                       : undefined
                   }
                   describe={run.describeFile}
-                  loadVersions={run.loadOutputVersions}
-                  onPreviewVersion={
-                    taskPanel.workspaceFilesAvailable
-                      ? taskPanel.openOutputVersion
-                      : undefined
-                  }
-                  manifest={
-                    snapshot.taskPage?.task.id === panelTask.id
-                      ? snapshot.taskPage.runManifest
-                      : undefined
-                  }
                   filter={outputFilter}
                   onFilterChange={setOutputFilter}
-                  expanded={
-                    outputTab
-                      ? taskPanel.views.stateFor(outputTab.tabId).expandedFiles
-                      : undefined
-                  }
-                  onExpandedChange={
-                    outputTab
-                      ? (path, expanded) =>
-                          taskPanel.views.setFilesExpanded(
-                            outputTab.tabId,
-                            [path],
-                            expanded,
-                          )
-                      : undefined
-                  }
                   searchInHeader={!!listSearch}
                 />
               ) : null
@@ -1640,16 +1614,6 @@ function AppContent() {
                 onPreviewWorkspaceFile={
                   taskPanel.workspaceFilesAvailable
                     ? taskPanel.openWorkspaceFile
-                    : undefined
-                }
-                onPreviewOutputVersion={
-                  taskPanel.workspaceFilesAvailable
-                    ? taskPanel.openOutputVersion
-                    : undefined
-                }
-                onPreviewLatestOutput={
-                  taskPanel.workspaceFilesAvailable
-                    ? taskPanel.openLatestOutput
                     : undefined
                 }
                 onOpenSentAttachment={(target, name, opener) => {

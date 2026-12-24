@@ -491,8 +491,6 @@ pub const Dispatcher = struct {
         responder: native_sdk.bridge.AsyncResponder = undefined,
         request_id_storage: [native_sdk.bridge.max_id_bytes]u8 = undefined,
         request_id_len: usize = 0,
-        /// Of a description of a kept version, as it was when asked.
-        version: ?product_control.FileVersion = null,
     };
     const FileActionInFlight = struct {
         dialog_handle: u64 = 0,
@@ -738,7 +736,6 @@ pub const Dispatcher = struct {
             .{ .name = commands.inbox_load_earlier, .function = loadEarlierInbox },
             .{ .name = commands.inbox_mark_read, .function = markInboxRead },
             .{ .name = commands.cancel_file_action, .function = cancelFileAction },
-            .{ .name = commands.output_versions, .function = listOutputVersions },
             .{ .name = commands.file_changes, .function = listFileChanges },
             .{ .name = commands.remove_workspace, .function = removeWorkspace },
             .{ .name = commands.remove_project, .function = removeProject },
@@ -2092,37 +2089,6 @@ pub const Dispatcher = struct {
         return std.fmt.bufPrint(output, "{{\"generation\":\"{d}\",\"operationId\":\"{d}\",\"cancelled\":{}}}", .{ generation, operation, cancelled });
     }
 
-    /// Every version of an output, first to last. An output that is gone, or
-    /// out of reach by now, has none.
-    fn listOutputVersions(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
-        const self: *Dispatcher = @ptrCast(@alignCast(context));
-        var callback = try self.callbacks.enter();
-        defer callback.deinit();
-        try self.requireWindow(invocation.source.window_id);
-        var parsed = try handlers.parsePayload(handlers.OutputVersionsRequest, invocation.request.payload);
-        defer parsed.deinit();
-        const target: product_control.FileTarget.Output = .{
-            .task_id = try handlers.parseWireId(parsed.value.taskId),
-            .run_id = try handlers.parseWireId(parsed.value.runId),
-            .id = try handlers.parseOutputId(parsed.value.outputId),
-        };
-        if (target.task_id == 0 or target.run_id == 0) return error.InvalidBridgeId;
-        const versions = try (try self.requireProductControl()).outputVersions(self.allocator, target);
-        defer self.allocator.free(versions);
-        var writer = std.Io.Writer.fixed(output);
-        try writer.writeAll("{\"versions\":[");
-        for (versions, 0..) |*entry, index| {
-            if (index > 0) try writer.writeByte(',');
-            try writer.print("{{\"runId\":\"{d}\",\"sizeBytes\":", .{entry.run_id});
-            if (entry.size_bytes) |bytes| try writer.print("\"{d}\"", .{bytes}) else try writer.writeAll("null");
-            try writer.writeAll(",\"version\":");
-            try writeFileVersion(&writer, entry.version);
-            try writer.writeByte('}');
-        }
-        try writer.writeAll("]}");
-        return writer.buffered();
-    }
-
     /// What a Task's Runs changed, a page at a time: names and sizes, never
     /// what is in the files.
     fn listFileChanges(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -2273,7 +2239,7 @@ pub const Dispatcher = struct {
         self.beginDescription(invocation, responder) catch |err| {
             // An error here is the Bridge's own; Product records what it refuses.
             self.recordCommandFailure(@field(commands.Name, commands.describe_file), err);
-            respondFileDescription(responder, invocation.request.id, .failed, null, null);
+            respondFileDescription(responder, invocation.request.id, .failed, null);
         };
     }
     fn beginDescription(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
@@ -2287,7 +2253,7 @@ pub const Dispatcher = struct {
         self.preview_high_water = key.preview_id;
         const control = try self.requireProductControl();
         const id = self.reserveFilePreview(responder, invocation.request.id) orelse {
-            respondFileDescription(responder, invocation.request.id, .busy, null, null);
+            respondFileDescription(responder, invocation.request.id, .busy, null);
             return;
         };
         for (&self.preview_in_flight) |*slot| if (slot.active and slot.completion_id == id) {
@@ -2295,7 +2261,6 @@ pub const Dispatcher = struct {
             slot.preview_id = key.preview_id;
             slot.window_id = invocation.source.window_id;
             slot.answer = .description;
-            slot.version = control.fileVersion(parsed.value.target.value);
             break;
         };
         switch (control.beginFileDescription(id, parsed.value.target.value)) {
@@ -2399,7 +2364,7 @@ pub const Dispatcher = struct {
         switch (pending.answer) {
             .preview => respondFilePreview(pending.responder, request_id, state, result.content, result.truncated, result.redacted, media),
             .directory => respondDirectory(pending.responder, request_id, state, result.entries, result.truncated, result.redacted),
-            .description => respondFileDescription(pending.responder, request_id, state, result.description, pending.version),
+            .description => respondFileDescription(pending.responder, request_id, state, result.description),
             .thumbnail => respondThumbnail(pending.responder, request_id, state, result.thumbnail),
         }
     }
@@ -2754,17 +2719,16 @@ pub const Dispatcher = struct {
     }
 
     /// `ready` is the only state with a file, and the file carries no content,
-    /// path or digest. A kept version also says which it is, and why it has no
-    /// copy when it has none.
-    fn respondFileDescription(responder: native_sdk.bridge.AsyncResponder, request_id: []const u8, state: product_control.FilePreviewState, description: ?product_control.FileDescription, version: ?product_control.FileVersion) void {
+    /// path or digest.
+    fn respondFileDescription(responder: native_sdk.bridge.AsyncResponder, request_id: []const u8, state: product_control.FilePreviewState, description: ?product_control.FileDescription) void {
         var buffer: [256]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         const described = if (state == .ready) description else null;
-        writeFileDescription(&writer, if (state == .ready and described == null) .failed else state, described, version) catch unreachable;
+        writeFileDescription(&writer, if (state == .ready and described == null) .failed else state, described) catch unreachable;
         responder.success(request_id, writer.buffered()) catch {};
     }
 
-    fn writeFileDescription(writer: *std.Io.Writer, state: product_control.FilePreviewState, description: ?product_control.FileDescription, version: ?product_control.FileVersion) !void {
+    fn writeFileDescription(writer: *std.Io.Writer, state: product_control.FilePreviewState, description: ?product_control.FileDescription) !void {
         try writer.print("{{\"state\":\"{s}\",\"file\":", .{fileDescriptionStateName(state)});
         if (description) |file| {
             try writer.print("{{\"kind\":\"{s}\",\"sizeBytes\":\"{d}\"", .{ @tagName(file.kind), file.size_bytes });
@@ -2773,18 +2737,8 @@ pub const Dispatcher = struct {
                 .video, .audio => {},
                 .file => |value| try writer.print(",\"previewable\":{}", .{value.previewable}),
             }
-            try writer.writeByte('}');
-        } else try writer.writeAll("null");
-        if (version) |value| {
-            try writer.writeAll(",\"version\":");
-            try writeFileVersion(writer, value);
-        }
-        try writer.writeByte('}');
-    }
-
-    fn writeFileVersion(writer: *std.Io.Writer, version: product_control.FileVersion) !void {
-        try writer.print("{{\"number\":{d},\"unavailable\":", .{version.number});
-        if (version.copy == .kept) try writer.writeAll("null}") else try writer.print("\"{s}\"}}", .{@tagName(version.copy)});
+            try writer.writeAll("}}");
+        } else try writer.writeAll("null}");
     }
 
     /// Every content outcome is a ready description, so the states left are
@@ -8805,7 +8759,7 @@ test "file preview async response preserves the exact bounded wire shape" {
     const described = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, @embedFile("file_description.fixture"), .{});
     defer described.deinit();
     const Description = product_control.FileDescription;
-    const Described = struct { name: []const u8, state: product_control.FilePreviewState, description: ?Description = null, version: ?product_control.FileVersion = null };
+    const Described = struct { name: []const u8, state: product_control.FilePreviewState, description: ?Description = null };
     for ([_]Described{
         .{ .name = "image", .state = .ready, .description = .{ .size_bytes = 10 * 1024 * 1024, .kind = .{ .image = .{ .width = 1600, .height = 1200 } } } },
         .{ .name = "video", .state = .ready, .description = .{ .size_bytes = 1546, .kind = .video } },
@@ -8821,13 +8775,9 @@ test "file preview async response preserves the exact bounded wire shape" {
         .{ .name = "error", .state = .failed },
         .{ .name = "error", .state = .stale_security },
         .{ .name = "error", .state = .ready },
-        .{ .name = "version", .state = .ready, .description = .{ .size_bytes = 9, .kind = .video }, .version = .{ .number = 2, .copy = .kept } },
-        .{ .name = "too_large", .state = .missing, .version = .{ .number = 1, .copy = .too_large } },
-        .{ .name = "cleared", .state = .missing, .version = .{ .number = 1, .copy = .cleared } },
-        .{ .name = "not_kept", .state = .missing, .version = .{ .number = 1, .copy = .not_kept } },
     }) |case| {
         capture.reset();
-        Dispatcher.respondFileDescription(responder, "describe", case.state, case.description, case.version);
+        Dispatcher.respondFileDescription(responder, "describe", case.state, case.description);
         var answer = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
         defer answer.deinit();
         const actual = try std.json.Stringify.valueAlloc(std.testing.allocator, answer.value.object.get("result").?, .{});
@@ -12157,17 +12107,6 @@ test "Output action Bridge binds fixture identities and refuses replay cancellat
     // `check` compares with a delivery, so any other identity is not a request
     // at all; the refused id is not spent either.
     const checked = effect.prepares;
-    // The versions of an output are asked for by its identity, and one that is
-    // gone has none.
-    const versions = native.registry.find(commands.output_versions).?;
-    for ([_][2][]const u8{
-        .{ "7", "{\"versions\":[{\"runId\":\"7\",\"sizeBytes\":\"42\",\"version\":{\"number\":1,\"unavailable\":\"not_kept\"}}]}" },
-        .{ "8", "{\"versions\":[]}" },
-    }) |case| {
-        var payload_buffer: [128]u8 = undefined;
-        const payload = try std.fmt.bufPrint(&payload_buffer, "{{\"taskId\":\"3\",\"runId\":\"{s}\",\"outputId\":\"{s}\"}}", .{ case[0], "03" ** 16 });
-        try std.testing.expectEqualStrings(case[1], try versions.invoke_fn(versions.context, .{ .request = .{ .id = "versions", .command = commands.output_versions, .payload = payload }, .source = .{ .origin = "zero://app", .window_id = 3 } }, &output));
-    }
     // What the Task's Runs changed is listed for the window that shows it,
     // from the start or after a record it names.
     const changes = native.registry.find(commands.file_changes).?;

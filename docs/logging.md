@@ -325,7 +325,6 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 已暂存的文件删不掉时，在删除处记一次 `operation=cleanup` 的 warn。
   - 附件错误的含义只由 Product 决定（`refuseAttachmentAdd`），Bridge 只编码结果。
 - 记忆存储的写入因系统原因失败时记 `memory.operation_failed`，结果不确定（`OutcomeUnknown`）也算。`operation` 取 `save`、`update`、`delete`、`index`、`settings` 或 `scope`，`stage` 取文件层停下的步骤，`error` 是文件层返回的错误名，`cause` 是停下那一步自己的原因（文件层 `Diagnostic` 的 `Cause`，例如 `in_use`），`origin` 按 `cause` 判断。不带路径、名字或内容。版本冲突、上限、含凭据、已有同名文件这些存储自己的答复不记。存储目录打不开时记 `storage.open_failed`（`store=memory`）。
-- 一轮结束后某份成果的副本没有存成时记 `output.copy_failed`（warn），字段为 `task_id`、`error` 和 `origin`，不带路径、名字或内容。`ContentChanged` 表示文件在检查之后又变了。超过大小上限、应用正在退出不记。
 - 全局指令读写因系统原因失败时记 `instructions.operation_failed`。保存区分读取原文件、建目录、命名、创建、写入、保留权限、同步、改名；读取只记 `io_error`。冲突、过长、非文本、含凭据这些编辑器自己的答复不记。
 - HTML 成果的本机网页服务只记站点的生命周期，不记单个请求，也不记路径、文件名或 URL。
   - 站点开始服务（第一次交给浏览器）记 `web_site.serving`（info，`port`）。

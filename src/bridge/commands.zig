@@ -88,7 +88,6 @@ pub const snapshot_chunk = "metawork.app.snapshot.chunk";
 pub const file_action = "metawork.files.action";
 pub const cancel_file_action = "metawork.files.cancelAction";
 pub const register_output = "metawork.outputs.register";
-pub const output_versions = "metawork.outputs.versions";
 pub const read_run_process = "metawork.tasks.process";
 pub const preview_file = "metawork.files.preview";
 pub const describe_file = "metawork.files.describe";
@@ -254,7 +253,6 @@ pub const product = [_][]const u8{
     file_action,
     cancel_file_action,
     register_output,
-    output_versions,
     read_run_process,
     preview_file,
     describe_file,

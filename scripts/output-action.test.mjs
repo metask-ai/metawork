@@ -6,7 +6,6 @@ import {
   decodeFileActionResult,
   decodeFileActionCancel,
   decodeFileChangesPage,
-  decodeOutputVersions,
 } from "../frontend/src/contracts/decode-contracts.ts";
 const fixture = JSON.parse(
   readFileSync(
@@ -50,40 +49,6 @@ test("Output registration sends only its recorded change identity", async () => 
   assert.equal(await register(), "registered");
   state = "ready";
   await assert.rejects(register);
-});
-
-test("an output's versions are asked for by its identity and come numbered in order", async () => {
-  const versions = [
-    {
-      runId: "7",
-      sizeBytes: "42",
-      version: { number: 1, unavailable: "not_kept" },
-    },
-    { runId: "8", sizeBytes: null, version: { number: 2, unavailable: null } },
-  ];
-  const outputId = "03".repeat(16);
-  const client = new BridgeClient({
-    bridge: bridge(async (command, payload) => {
-      assert.equal(command, "metawork.outputs.versions");
-      assert.deepEqual(payload, { taskId: "3", runId: "7", outputId });
-      return { versions };
-    }),
-  });
-  assert.deepEqual(await client.outputs.versions("3", "7", outputId), versions);
-  assert.deepEqual(decodeOutputVersions({ versions: [] }), []);
-  const [first, second] = versions;
-  for (const bad of [
-    {},
-    { versions: null },
-    { versions, total: 2 },
-    { versions: [second, first] },
-    { versions: [first, first] },
-    { versions: [{ ...first, sha256: "secret" }] },
-    { versions: [{ ...first, sizeBytes: 42 }] },
-    { versions: [{ ...first, runId: "0" }] },
-    { versions: [{ ...first, version: { number: 1, unavailable: "gone" } }] },
-  ])
-    assert.throws(() => decodeOutputVersions(bad), JSON.stringify(bad));
 });
 
 test("what a Task's turns changed is asked for a page at a time and comes in order", async () => {

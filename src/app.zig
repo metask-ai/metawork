@@ -90,6 +90,7 @@ const legacy_credentials = @import("app/identity_migration/legacy_import.zig");
 const legacy_credentials_enabled = builtin.os.tag == .macos and app_identity.artifact_kind == .release;
 const drafts_coordinator = @import("app/drafts_coordinator.zig");
 const storage_cleanup = @import("app/storage_cleanup.zig");
+const earlier_output_copies = @import("app/earlier_output_copies.zig");
 const fs_contract = @import("metawork_fs_contract");
 const fs_engine = @import("metawork_fs_engine");
 const product_feedback = @import("metawork_product_feedback");
@@ -195,17 +196,7 @@ const FrozenFileDelivery = struct {
             return null;
         };
         self.* = .{ .io = io, .main_thread_id = main_thread_id, .root = owned };
-        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .last_error_fn = lastError, .stamp_fn = stamp, .copy_fn = copy };
-    }
-
-    fn copy(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool), destination: std.Io.File) anyerror!product_task.output_store.Content {
-        const self: *FrozenFileDelivery = @ptrCast(@alignCast(context));
-        const value = try output_file.copyInto(self.io, .{
-            .workspace_root = self.root,
-            .relative_path = path,
-            .main_thread_id = self.main_thread_id,
-        }, cancelled, destination);
-        return .{ .size_bytes = value.size_bytes, .sha256 = value.sha256 };
+        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .last_error_fn = lastError, .stamp_fn = stamp };
     }
 
     fn stamp(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) ?product_task.OwnedFileDelivery.OutputStamp {
@@ -1944,10 +1935,7 @@ pub fn run(init: std.process.Init) !void {
             relocating = migration;
         }
     };
-    stores_state.initRelocating(init.io, std.heap.c_allocator, &paths_state, log_sink, .{
-        .configs = &configs,
-        .outputs = fs_engine_state.files(@intFromEnum(fs_clients.Client.outputs)),
-    }, history_relocation);
+    stores_state.initRelocating(init.io, std.heap.c_allocator, &paths_state, log_sink, &configs, history_relocation);
     defer stores_state.deinit();
     if (relocating) |migration| if (migration.after_history) |step| step(.{
         .io = init.io,
@@ -1973,7 +1961,7 @@ pub fn run(init: std.process.Init) !void {
     app.platform.web_sites = &web_sites_state;
     app.drafts_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.drafts));
     app.drafts_directory = paths_state.directory(.drafts);
-    const retired_directories = [_][]const u8{ paths_state.directory(.updates), paths_state.directory(.@"builtin-office") };
+    const retired_directories = [_][]const u8{ paths_state.directory(.updates), paths_state.directory(.@"builtin-office"), earlier_output_copies.directory(&paths_state) };
     app.cleanup_places = .{
         .agentcore = paths_state.directory(.agentcore),
         .workspaces = paths_state.automaticWorkspaceSystemRoot(),
@@ -2094,7 +2082,6 @@ pub fn run(init: std.process.Init) !void {
         .file_change_store = .{
             .file_store = if (stores_state.file_change) |*store| store else null,
         },
-        .output_store = if (stores_state.outputs) |*store| store else null,
         .schedule_notifier = .{
             .context = &app.platform,
             .enabled = true,
@@ -2591,6 +2578,7 @@ test {
     std.testing.refAllDecls(fs_clients);
     std.testing.refAllDecls(drafts_coordinator);
     std.testing.refAllDecls(storage_cleanup);
+    std.testing.refAllDecls(earlier_output_copies);
     std.testing.refAllDecls(office_skill_root);
     std.testing.refAllDecls(account_coordinator);
     std.testing.refAllDecls(metask_http_transport);

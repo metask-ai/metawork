@@ -754,14 +754,13 @@ pub const FileTarget = struct {
                 .id = id,
             } } };
         }
-        if (std.mem.eql(u8, kind, "output") or std.mem.eql(u8, kind, "outputVersion")) {
+        if (std.mem.eql(u8, kind, "output")) {
             if (object.count() != 4) return error.UnexpectedToken;
-            const output: product_control.FileTarget.Output = .{
+            return .{ .value = .{ .output = .{
                 .task_id = try fileTargetId(object, "taskId"),
                 .run_id = try fileTargetId(object, "runId"),
                 .id = parseOutputId(try targetText(object, "outputId")) catch return error.UnexpectedToken,
-            };
-            return .{ .value = if (std.mem.eql(u8, kind, "output")) .{ .output = output } else .{ .output_version = output } };
+            } } };
         }
         if (std.mem.eql(u8, kind, "workspace")) {
             if (object.count() != 5) return error.UnexpectedToken;
@@ -890,7 +889,7 @@ pub const ThumbnailTarget = union(enum) {
             else => return error.UnexpectedToken,
         };
         const kind = try targetText(object, "kind");
-        for ([_][]const u8{ "reference", "output", "outputVersion", "workspace" }) |file_kind| {
+        for ([_][]const u8{ "reference", "output", "workspace" }) |file_kind| {
             if (std.mem.eql(u8, kind, file_kind)) return .{ .file = (try FileTarget.fromValue(value)).value };
         }
         return .{ .media = try MediaTarget.fromValue(value) };
@@ -908,7 +907,6 @@ pub const RunProcessRequest = struct {
     /// Optional end of the requested range, after `afterOrder`.
     throughOrder: ?[]const u8 = null,
 };
-pub const OutputVersionsRequest = struct { taskId: []const u8, runId: []const u8, outputId: []const u8 };
 pub const FilePreviewRequest = struct { generation: []const u8, previewId: []const u8, target: FileTarget };
 pub const FileChangeDiffRequest = struct {
     taskId: []const u8,
@@ -1624,16 +1622,6 @@ test "file preview targets decode exactly the fields their kind declares" {
         );
     }
     {
-        var parsed = try parsePayload(FileTarget,
-            \\{"kind":"outputVersion","taskId":"1","runId":"2","outputId":"03030303030303030303030303030303"}
-        );
-        defer parsed.deinit();
-        try std.testing.expectEqualDeep(
-            product_control.FileTarget{ .output_version = .{ .task_id = 1, .run_id = 2, .id = @splat(3) } },
-            parsed.value.value,
-        );
-    }
-    {
         var parsed = try parsePayload(FileTarget, workspace);
         defer parsed.deinit();
         try std.testing.expectEqualDeep(
@@ -1662,8 +1650,6 @@ test "file preview targets decode exactly the fields their kind declares" {
         \\{"kind":"output","taskId":"1","runId":"2"}
         ,
         \\{"kind":"output","taskId":"1","runId":"2","outputId":"0303"}
-        ,
-        \\{"kind":"outputVersion","taskId":"1","runId":"2"}
         ,
         \\{"kind":"output","taskId":"1","runId":"2","fileReferenceId":"03030303030303030303030303030303"}
         ,

@@ -23,11 +23,6 @@ export type MenuFile = {
   target: unknown;
   /** What the interface already shows for it. */
   displayPath: string;
-  /**
-   * Set for the kept copy of an earlier version: what tells it from the file
-   * at its path and from other copies. All there is to do is to save it.
-   */
-  keptCopy?: string;
   /** False when nothing can be done with it: it is missing or out of reach. */
   available?: boolean;
   /** False when the Host said it does not open it. Nobody asked when absent. */
@@ -138,38 +133,6 @@ export function ImageFileActions({ file }: { file: MenuFile }) {
   );
 }
 
-/** Saves a file whose menu would hold nothing else. */
-export function SaveFileButton({
-  file,
-  className,
-  label,
-  icon = false,
-}: {
-  file: MenuFile;
-  className: string;
-  /** Which file it is, where several of these stand together. */
-  label?: string;
-  icon?: boolean;
-}) {
-  const scope = useContext(FileActionsContext);
-  const { t } = useI18n();
-  const save = scope?.itemsFor(file).find(({ action }) => action === "save");
-  if (!save) return null;
-  const name = t(save.label);
-  return (
-    <button
-      type="button"
-      className={className}
-      aria-label={label && [name, label].join(t("file_card.separator"))}
-      title={icon ? name : undefined}
-      disabled={save.disabled}
-      onClick={save.run}
-    >
-      {icon ? <Icon name={save.icon} /> : name}
-    </button>
-  );
-}
-
 /** Opens the menu of a file in the nearest scope; null without one. */
 export function useOpenFileMenu(): OpenFileMenu | null {
   return useContext(OpenFileMenuContext);
@@ -181,11 +144,6 @@ export function useFileMenuTrigger(file: MenuFile | null) {
   return contextMenuProps(
     openMenu && file && ((event) => openMenu(file, event)),
   );
-}
-
-/** What an action in flight is held under: its file, or the one kept copy. */
-function heldKey({ displayPath, keptCopy }: MenuFile): string {
-  return keptCopy === undefined ? displayPath : `${displayPath}\n${keptCopy}`;
 }
 
 /**
@@ -262,7 +220,7 @@ export function FileMenuScope({
   );
 
   async function perform(file: MenuFile, action: MenuAction) {
-    const path = heldKey(file);
+    const path = file.displayPath;
     if (!handler || active.current.has(path)) return;
     const controller = new AbortController();
     active.current.set(path, controller);
@@ -303,7 +261,7 @@ export function FileMenuScope({
   function disabled(file: MenuFile, action: MenuAction): boolean {
     return (
       !handler?.connected ||
-      pending.has(heldKey(file)) ||
+      pending.has(file.displayPath) ||
       file.available === false ||
       (action === "copy_image" && !file.copyImage) ||
       (action === "open" && file.openable === false) ||
@@ -312,24 +270,21 @@ export function FileMenuScope({
   }
 
   function itemsFor(file: MenuFile): FileActionItem[] {
-    return [
-      ...(file.copyImage === undefined ? [] : [copyImage]),
-      ...items.filter(
-        ({ action }) => file.keptCopy === undefined || action === "save",
-      ),
-    ].map(({ action, icon, label }) => ({
-      action,
-      icon,
-      label:
-        action === "open" && file.delivery?.opensInBrowser
-          ? "outputs.open_browser"
-          : label,
-      ...(action === "copy_image" && !file.copyImage && file.copyImageNote
-        ? { note: file.copyImageNote }
-        : {}),
-      disabled: disabled(file, action),
-      run: () => void perform(file, action),
-    }));
+    return [...(file.copyImage === undefined ? [] : [copyImage]), ...items].map(
+      ({ action, icon, label }) => ({
+        action,
+        icon,
+        label:
+          action === "open" && file.delivery?.opensInBrowser
+            ? "outputs.open_browser"
+            : label,
+        ...(action === "copy_image" && !file.copyImage && file.copyImageNote
+          ? { note: file.copyImageNote }
+          : {}),
+        disabled: disabled(file, action),
+        run: () => void perform(file, action),
+      }),
+    );
   }
 
   return (
@@ -461,16 +416,16 @@ export function FileMenuScope({
                   </Menu.Item>
                 </>
               )}
-              {menu && pending.has(heldKey(menu.file)) && (
+              {menu && pending.has(menu.file.displayPath) && (
                 <>
                   <Menu.Separator />
                   <Menu.Item
-                    disabled={pending.get(heldKey(menu.file))!.cancelling}
-                    onClick={() => cancel(heldKey(menu.file))}
+                    disabled={pending.get(menu.file.displayPath)!.cancelling}
+                    onClick={() => cancel(menu.file.displayPath)}
                   >
                     <Icon name="close" />
                     {t(
-                      pending.get(heldKey(menu.file))!.cancelling
+                      pending.get(menu.file.displayPath)!.cancelling
                         ? "outputs.cancelling"
                         : "outputs.cancel",
                     )}

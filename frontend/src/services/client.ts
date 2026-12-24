@@ -185,10 +185,8 @@ export class BridgeClient {
       this.fileOperation(command, request, operation, signal),
   );
   /** The `metawork.outputs` requests, on the same file operation runner. */
-  readonly outputs = new OutputRequests(
-    (command, payload) => this.invoke(command, payload),
-    (command, request, operation, signal) =>
-      this.fileOperation(command, request, operation, signal),
+  readonly outputs = new OutputRequests((command, request, operation, signal) =>
+    this.fileOperation(command, request, operation, signal),
   );
   /**
    * The `metawork.attachments` requests: adds on this connection's attachment

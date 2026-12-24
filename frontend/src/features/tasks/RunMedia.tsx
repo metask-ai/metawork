@@ -12,12 +12,10 @@ import {
 import { ReplyAudioGroup } from "./ReplyAudio.tsx";
 import { ReplyImageGroup, type ReplyImageItem } from "./ReplyImage.tsx";
 import { ReplyVideoGroup, type ReplyVideoItem } from "./ReplyVideo.tsx";
-import {
-  runOutputTarget,
-  type EarlierOutputs,
-  type FileDescriber,
-  type FilePreviewLoader,
-  type FileThumbnailLoader,
+import type {
+  FileDescriber,
+  FilePreviewLoader,
+  FileThumbnailLoader,
 } from "./reply-files.ts";
 import { useProcessRecords, type RunToolSource } from "./run-tools.ts";
 
@@ -50,7 +48,6 @@ export function RunMedia({
   taskId,
   runId,
   outputs,
-  earlier,
   segments,
   toolSource,
   active,
@@ -63,7 +60,6 @@ export function RunMedia({
   taskId: string;
   runId: string;
   outputs: readonly OutputView[];
-  earlier?: EarlierOutputs;
   segments: RunProcess["segments"];
   toolSource: RunToolSource;
   active: boolean;
@@ -95,17 +91,11 @@ export function RunMedia({
   const items: (ReplyImageItem & ReplyVideoItem)[] = [];
   const slots: MediaSlot[] = tiles.map((tile) => {
     if ("call" in tile) return tile;
-    const { output } = tile;
-    const target = runOutputTarget(taskId, runId, output.id, earlier);
     items.push({
-      target,
-      displayPath: output.displayPath,
-      openable: output.open !== undefined,
-      contentVersion: output.contentVersion,
-      onLatest:
-        target.kind === "outputVersion" && earlier?.openLatest
-          ? (opener) => earlier.openLatest?.(output.id, opener)
-          : undefined,
+      target: { kind: "output", taskId, runId, outputId: tile.output.id },
+      displayPath: tile.output.displayPath,
+      openable: tile.output.open !== undefined,
+      contentVersion: tile.output.contentVersion,
     });
     return { key: tile.key, item: items.length - 1 };
   });
@@ -139,7 +129,6 @@ export function RunMedia({
           outputs={tiles.flatMap((tile) =>
             "output" in tile ? [tile.output] : [],
           )}
-          earlier={earlier}
           enabled={enabled}
           describe={describe}
           load={load}

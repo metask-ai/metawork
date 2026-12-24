@@ -83,9 +83,6 @@ const { WorkspaceRequests } = await vite.ssrLoadModule(
 const { FileRequests } = await vite.ssrLoadModule(
   "/src/services/requests/files.ts",
 );
-const { OutputRequests } = await vite.ssrLoadModule(
-  "/src/services/requests/outputs.ts",
-);
 const { MediaRequests } = await vite.ssrLoadModule(
   "/src/services/requests/media.ts",
 );
@@ -11733,12 +11730,6 @@ async function renderAppFixture(
       ctx.mock.method(MediaRequests.prototype, name.slice("media.".length), fn);
     else if (name.startsWith("tasks."))
       ctx.mock.method(TaskRequests.prototype, name.slice("tasks.".length), fn);
-    else if (name.startsWith("outputs."))
-      ctx.mock.method(
-        OutputRequests.prototype,
-        name.slice("outputs.".length),
-        fn,
-      );
     else ctx.mock.method(BridgeClient.prototype, name, fn);
   render(localizedView(createElement(App)));
   return {
@@ -12134,213 +12125,95 @@ test("reply cards open workspace results directly and reuse the same tabs as the
   assert.ok(screen.getByRole("group", { name: "report.docx, 42 B" }));
 });
 
-test("an earlier turn's file opens as that turn left it, in a tab of its own, and the latest from there", async (ctx) => {
-  const outputs = [
-    "results/notes.md",
-    "results/huge.md",
-    "results/plan.docx",
-  ].map((displayPath, index) => ({
+test("an earlier reply shows its files as a later turn left them, and leaves the others alone", async (ctx) => {
+  const [notes, kept, photo, clip, voice] = [
+    ["results/notes.md", "file"],
+    ["results/kept.md", "file"],
+    ["results/photo.png", "image"],
+    ["results/clip.mp4", "video"],
+    ["results/voice.mp3", "audio"],
+  ].map(([displayPath, kind], index) => ({
     id: `0${index + 1}`.repeat(16),
     displayPath,
+    kind,
+    open: "default_app",
     redacted: false,
     sizeBytes: "42",
     contentVersion: "00000000000000a1",
   }));
-  const versions = [
-    { number: 1, unavailable: null },
-    { number: 1, unavailable: "too_large" },
-    { number: 1, unavailable: null },
-  ];
-  const actions = [];
+  const outputs = [notes, kept, photo, clip, voice];
+  let size = "42";
+  const described = [];
   const fixture = await renderAppFixture(
     ctx,
     1440,
     { outputs },
     {
       "files.describe": async (target) => {
-        const version =
-          versions[outputs.findIndex(({ id }) => id === target.outputId)];
-        if (target.kind !== "outputVersion")
-          return {
-            state: "ready",
-            file: { kind: "file", sizeBytes: "64", previewable: true },
-          };
-        return version.unavailable
-          ? { state: "missing", file: null, version }
-          : {
-              state: "ready",
-              file: { kind: "file", sizeBytes: "42", previewable: true },
-              version,
-            };
-      },
-      "files.action": async (...args) => {
-        actions.push(args.slice(0, 2));
-        return "saved";
+        described.push(target.outputId);
+        return {
+          state: "ready",
+          file: { kind: "file", sizeBytes: size, previewable: true },
+        };
       },
     },
   );
   const task = fixture.snapshot.tasks[0];
   fixture.snapshot.capabilities.typedOutputs = true;
-  // A later turn left other content in both.
-  task.conversationOutputs = outputs.map((output) => ({
-    ...output,
-    contentVersion: "00000000000000b2",
-    sizeBytes: "64",
-    runId: task.runs[0].id,
-  }));
+  const latest = (changed) =>
+    outputs.map((output) => ({
+      ...output,
+      ...(changed && output !== kept
+        ? { contentVersion: "00000000000000b2", sizeBytes: "64" }
+        : {}),
+      runId: task.runs[0].id,
+    }));
+  task.conversationOutputs = latest(false);
   await publishAppFixture(fixture);
   await selectRecentTask(/First task/);
-  const user = userEvent.setup({ document });
+  await screen.findByRole("button", { name: "Preview notes.md, 42 B" });
+  assert.deepEqual(described, [notes.id, kept.id]);
+  const media = [photo, clip, voice].map(({ id }) => id);
+  const read = () =>
+    fixture.previews.map(({ target }) => [target.kind, target.outputId]);
+  const inPlace = media.map((id) => ["output", id]);
+  await waitFor(() => assert.deepEqual(read().sort(), inPlace));
+
+  // The reply's own record of its files stays what it was.
+  size = "64";
+  task.conversationOutputs = latest(true);
+  await publishAppFixture(fixture);
   const card = await screen.findByRole("button", {
-    name: "Preview notes.md, Version 1, 42 B",
+    name: "Preview notes.md, 64 B",
   });
+  assert.deepEqual(described, [notes.id, kept.id, notes.id]);
+  await waitFor(() =>
+    assert.deepEqual(read().sort(), [...inPlace, ...inPlace].sort()),
+  );
+
+  // It is the file in the Workspace, with everything there is to do with one.
+  fireEvent.contextMenu(card);
+  const menu = within(await screen.findByRole("menu"));
+  assert.deepEqual(
+    menu
+      .getAllByRole("menuitem")
+      .map((item) => [item.textContent, item.hasAttribute("data-disabled")]),
+    [
+      ["Open in default app", false],
+      ["Open folder", false],
+      ["Reference in conversation", false],
+      ["Copy path", false],
+      ["Save as…", false],
+    ],
+  );
+  const user = userEvent.setup({ document });
+  await user.keyboard("{Escape}");
   await user.click(card);
   const panel = within(document.getElementById("task-panel"));
-  assert.ok(
-    panel.getByRole("tab", { name: "notes.md · Version 1", selected: true }),
-  );
-  assert.equal(fixture.previews.length, 1);
-  assert.deepEqual(fixture.previews[0].target, {
-    kind: "outputVersion",
-    taskId: task.id,
-    runId: task.runs[0].id,
-    outputId: outputs[0].id,
-  });
-  await act(async () =>
-    fixture.previews[0].resolve({
-      state: "ready",
-      content: "# As it was",
-      truncated: false,
-      redacted: false,
-    }),
-  );
-  // Rendered by its name, though the copy has none, and only to be read.
-  assert.ok(panel.getByRole("heading", { name: "As it was" }));
-  assert.ok(panel.getByText("Version 1"));
-  assert.ok(!panel.queryByRole("button", { name: "Refresh" }));
-  assert.ok(!panel.queryByRole("button", { name: "More file actions" }));
-
-  await user.click(panel.getByRole("button", { name: "View latest" }));
   assert.ok(panel.getByRole("tab", { name: "notes.md", selected: true }));
-  assert.ok(panel.getByRole("tab", { name: "notes.md · Version 1" }));
   assert.deepEqual(
-    fixture.previews[1].target,
+    fixture.previews.at(-1).target,
     workspaceTarget("results/notes.md"),
-  );
-  await act(async () =>
-    fixture.previews[1].resolve({
-      state: "ready",
-      content: "# As it is",
-      truncated: false,
-      redacted: false,
-    }),
-  );
-  assert.ok(panel.getByRole("heading", { name: "As it is" }));
-  assert.ok(!panel.queryByRole("button", { name: "View latest" }));
-
-  // Without a copy the tab says why, and reads nothing.
-  await user.click(
-    screen.getByRole("button", {
-      name: "Preview huge.md, Version 1, Too large to keep",
-    }),
-  );
-  assert.ok(
-    panel.getByRole("tab", { name: "huge.md · Version 1", selected: true }),
-  );
-  assert.ok(panel.getByText("Too large to keep"));
-  assert.ok(panel.getByRole("button", { name: "View latest" }));
-  assert.equal(fixture.previews.length, 2);
-
-  // A kind with no preview has its copy all the same, to save elsewhere.
-  // Nothing here may act on the Workspace's file, which holds other content.
-  await user.click(
-    screen.getByRole("button", { name: "Preview plan.docx, Version 1, 42 B" }),
-  );
-  await act(async () => fixture.previews[2].resolve({ state: "unsupported" }));
-  assert.ok(panel.getByText("This version cannot be previewed here"));
-  fireEvent.contextMenu(
-    panel.getByRole("tab", { name: "plan.docx · Version 1" }),
-  );
-  assert.deepEqual(
-    within(await screen.findByRole("menu"))
-      .getAllByRole("menuitem")
-      .map((item) => item.textContent),
-    ["Save as…"],
-  );
-  await user.keyboard("{Escape}");
-  const offered = () =>
-    within(document.getElementById("task-panel-tabpanel"))
-      .getAllByRole("button")
-      .map((button) => button.textContent);
-  assert.deepEqual(offered(), ["View latest", "Save as…"]);
-  await user.click(panel.getByRole("button", { name: "Save as…" }));
-  assert.deepEqual(actions, [
-    [
-      {
-        kind: "outputVersion",
-        taskId: task.id,
-        runId: task.runs[0].id,
-        outputId: outputs[2].id,
-      },
-      "save",
-    ],
-  ]);
-  await user.click(panel.getByRole("tab", { name: "huge.md · Version 1" }));
-  assert.deepEqual(offered(), ["View latest"]);
-});
-
-test("the versions opened in the outputs list are still open after a tab was looked at", async (ctx) => {
-  const output = {
-    id: "0a".repeat(16),
-    displayPath: "report.txt",
-    sizeBytes: "12",
-    contentVersion: "00000000000000b2",
-    redacted: false,
-  };
-  const fixture = await renderAppFixture(
-    ctx,
-    1440,
-    { outputs: [output] },
-    {
-      "files.describe": async () => ({
-        state: "ready",
-        file: { kind: "file", sizeBytes: "12", previewable: true },
-      }),
-      "outputs.versions": async (_taskId, runId) =>
-        [1, 2].map((number) => ({
-          runId,
-          sizeBytes: "12",
-          version: { number, unavailable: null },
-        })),
-    },
-  );
-  const task = fixture.snapshot.tasks[0];
-  fixture.snapshot.capabilities.typedOutputs = true;
-  task.conversationOutputs = [
-    { ...output, runId: task.runs[0].id, versionCount: 2 },
-  ];
-  await publishAppFixture(fixture);
-  await selectRecentTask(/First task/);
-  const user = userEvent.setup({ document });
-  await user.click(
-    screen.getByRole("button", { name: "View all outputs (1)" }),
-  );
-  const panel = within(document.getElementById("task-panel"));
-  await user.click(
-    await panel.findByRole("button", { name: "report.txt, 2 versions" }),
-  );
-  await user.click(await panel.findByRole("button", { name: "Version 1" }));
-  assert.ok(
-    panel.getByRole("tab", { name: "report.txt · Version 1", selected: true }),
-  );
-  assert.equal(fixture.previews[0].target.kind, "outputVersion");
-  await user.click(panel.getByRole("tab", { name: "Delivered files" }));
-  assert.ok(await panel.findByRole("button", { name: "Version 1" }));
-  assert.ok(
-    panel.getByRole("button", {
-      name: "report.txt, 2 versions",
-      expanded: true,
-    }),
   );
 });
 

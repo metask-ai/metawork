@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
 import type { MarkdownWebLink } from "../../components/ai/Markdown.tsx";
-import { VersionNote } from "../../components/VersionNote.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { FileChangesView } from "./FileChangesView.tsx";
 import {
@@ -61,9 +60,8 @@ export function TaskSidePanel({
       previewTarget.kind === "reference" &&
       panelTarget.runId === previewTarget.runId &&
       panelTarget.referenceId === previewTarget.fileReferenceId) ||
-      ((panelTarget.kind === "output" ||
-        panelTarget.kind === "outputVersion") &&
-        previewTarget.kind === panelTarget.kind &&
+      (panelTarget.kind === "output" &&
+        previewTarget.kind === "output" &&
         panelTarget.runId === previewTarget.runId &&
         panelTarget.outputId === previewTarget.outputId) ||
       (panelTarget.kind === "workspace" &&
@@ -71,20 +69,6 @@ export function TaskSidePanel({
         panelTarget.workspaceId === previewTarget.workspaceId &&
         panelTarget.workspaceEpoch === previewTarget.workspaceEpoch &&
         panelTarget.path === previewTarget.path));
-  const versionTab =
-    target.activeTab?.kind === "outputVersion" ? target.activeTab : null;
-  const versionPreview =
-    versionTab && previewMatchesTarget ? filePreviewViewState?.preview : null;
-  // A copy that was there when the tab opened and is not now was cleared.
-  // One of a kind that has no preview is there all the same, and says so.
-  const versionGap =
-    versionTab &&
-    (versionTab.version.unavailable ??
-      (versionPreview?.state === "missing"
-        ? "cleared"
-        : versionPreview?.state === "unsupported" && !versionPreview.reason
-          ? "no_preview"
-          : null));
   const reviewTab =
     target.activeTab?.kind === "review" ? target.activeTab : null;
   const title =
@@ -123,9 +107,7 @@ export function TaskSidePanel({
       actions={
         !target.waitingForRun &&
         previewMatchesTarget &&
-        filePreviewViewState &&
-        // A kept copy never changes: there is nothing to read again.
-        !versionTab ? (
+        filePreviewViewState ? (
           <FilePreviewRefreshAction
             state={filePreviewViewState}
             onRefresh={panel.refreshPreview}
@@ -135,17 +117,6 @@ export function TaskSidePanel({
       onSelectTab={target.selectTab}
       onCloseTab={panel.closeTab}
     >
-      {versionTab && (
-        <VersionNote
-          version={versionTab.version}
-          copy={
-            versionGap === null || versionGap === "no_preview"
-              ? taskPanelFile(versionTab)
-              : null
-          }
-          onLatest={panel.openLatestOfVersion}
-        />
-      )}
       {target.waitingForRun ? (
         <p role="status" aria-busy="true">
           {t("common.loading")}
@@ -154,10 +125,6 @@ export function TaskSidePanel({
         outputs
       ) : panelTarget.kind === "empty" ? (
         <p className="task-panel-empty">{t("task_panel.empty")}</p>
-      ) : versionGap ? (
-        <div className="task-panel-resource-state">
-          <p>{t(`outputs.version.${versionGap}`)}</p>
-        </div>
       ) : previewMatchesTarget && filePreviewViewState ? (
         <FilePreviewView
           key={activePreview?.tabId}

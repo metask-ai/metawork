@@ -6,7 +6,6 @@ import type {
   FilePreviewLoadOptions,
   FileReferenceView,
   FileTarget,
-  FileVersion,
   TaskView,
 } from "../../contracts/contracts.ts";
 import { useHostClient, useHostSession } from "../../services/react/host.tsx";
@@ -51,12 +50,9 @@ type TaskPanelHost = {
 /** The file a tab shows, whose menu its button opens. */
 export function taskPanelFile(tab: TaskPanelTab): MenuFile | null {
   const target = taskPanelFileTarget(tab);
-  if (!target || !("displayPath" in tab)) return null;
-  const { displayPath } = tab;
-  if (tab.kind !== "outputVersion") return { target, displayPath };
-  return tab.version.unavailable
-    ? null
-    : { target, displayPath, keptCopy: tab.runId };
+  return target && "displayPath" in tab
+    ? { target, displayPath: tab.displayPath }
+    : null;
 }
 
 export type TaskPanelInput = {
@@ -97,7 +93,7 @@ export function useTaskPanel({
   // Registering a change as an output is the panel's one Host command.
   const registration = useHostCommand<FileActionState>();
   const toggleRef = useRef<HTMLButtonElement>(null);
-  const openers = useRef(new Map<string, HTMLButtonElement | null>());
+  const openers = useRef(new Map<string, HTMLButtonElement>());
   const activeTaskIdRef = useRef<string | null>(null);
   activeTaskIdRef.current = activeTaskId;
   const focusFrame = useRef(0);
@@ -149,11 +145,7 @@ export function useTaskPanel({
   }
   function refreshPreview() {
     const active = target.activeTab;
-    if (
-      active?.kind === "workspace" ||
-      active?.kind === "output" ||
-      active?.kind === "outputVersion"
-    ) {
+    if (active?.kind === "workspace" || active?.kind === "output") {
       previews.openFile(active);
       return;
     }
@@ -296,7 +288,7 @@ export function useTaskPanel({
       [client],
     ),
   );
-  function openWorkspaceFile(path: string, opener: HTMLButtonElement | null) {
+  function openWorkspaceFile(path: string, opener: HTMLButtonElement) {
     if (!workspaceFilesAvailable || !task || !workspace) return;
     const tab = createTaskPanelWorkspaceTab(
       task.id,
@@ -327,7 +319,7 @@ export function useTaskPanel({
   function openConversationWorkspaceFile(
     taskId: string,
     path: string,
-    opener: HTMLButtonElement | null,
+    opener: HTMLButtonElement,
   ) {
     if (activeTaskIdRef.current !== taskId || task?.id !== taskId) return;
     setOpen(true);
@@ -336,7 +328,7 @@ export function useTaskPanel({
   function openOutputPreview(
     taskId: string,
     path: string,
-    opener: HTMLButtonElement | null,
+    opener: HTMLButtonElement,
     videoTarget?: Extract<FileTarget, { kind: "output" }>,
   ) {
     if (!videoTarget)
@@ -347,40 +339,6 @@ export function useTaskPanel({
     openers.current.set(tab.tabId, opener);
     previews.openFile(tab);
     focusTab(tab.tabId);
-  }
-  function openOutputVersion(
-    version: Extract<FileTarget, { kind: "outputVersion" }>,
-    named: FileVersion,
-    opener: HTMLButtonElement,
-  ) {
-    if (activeTaskIdRef.current !== version.taskId || !workspaceFilesAvailable)
-      return;
-    const tab = target.selectTarget({ ...version, version: named });
-    if (tab?.kind !== "outputVersion") return;
-    setOpen(true);
-    openers.current.set(tab.tabId, opener);
-    // With no copy there is nothing to read: the tab says why.
-    if (!named.unavailable) previews.openFile(tab);
-    focusTab(tab.tabId);
-  }
-  function openLatestOutput(
-    taskId: string,
-    outputId: string,
-    opener: HTMLButtonElement | null,
-  ) {
-    const output =
-      task?.id === taskId &&
-      task.conversationOutputs?.find((item) => item.id === outputId);
-    if (!output || output.redacted) return;
-    setOpen(true);
-    openOutputPreview(
-      taskId,
-      output.displayPath,
-      opener,
-      output.kind === "video"
-        ? { kind: "output", taskId, runId: output.runId, outputId }
-        : undefined,
-    );
   }
   const views = useTaskPanelViewStates(tabIds);
   useEffect(() => {
@@ -512,20 +470,6 @@ export function useTaskPanel({
     openWorkspaceFile: openConversationWorkspaceFile,
     /** A delivered video keeps its output identity while opening and refreshing. */
     openOutputPreview,
-    /** Opens what a Run left in an output that holds other content by now. */
-    openOutputVersion,
-    /** Opens an output of the Task as it is now. */
-    openLatestOutput,
-    /** The same from a version's own tab: focus still returns to its opener. */
-    openLatestOfVersion() {
-      const active = target.activeTab;
-      if (active?.kind === "outputVersion")
-        openLatestOutput(
-          active.taskId,
-          active.outputId,
-          openers.current.get(active.tabId) ?? null,
-        );
-    },
     /**
      * A security invalidation drops what the previews and the review hold.
      * It uses refs and state setters only, so the acceptance hub may call

@@ -502,9 +502,6 @@ pub const FileSaveInput = struct {
     io: std.Io,
     workspace_root: []const u8,
     relative_path: []const u8,
-    /// What the source must hold to be saved: a kept copy that holds anything
-    /// else is damaged. Null for a file that is saved as it is.
-    expected: ?product_task.output_store.Content = null,
 };
 pub const FileSave = struct {
     pub const Result = union(enum) { selected: OwnedFileSave, cancelled, failed: anyerror };
