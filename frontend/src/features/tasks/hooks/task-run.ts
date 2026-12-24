@@ -10,6 +10,7 @@ import type {
   TaskCompactReason,
   TaskView,
 } from "../../../contracts/contracts.ts";
+import type { MessageQuote } from "../../../contracts/message-quotes.ts";
 import type { BridgeClient } from "../../../services/client.ts";
 import { BridgeCommandTimeoutError } from "../../../services/command-timeout.ts";
 import { useHostCommand } from "../../../services/react/host-command.ts";
@@ -323,7 +324,12 @@ export function useTaskRun(input: TaskRunInput) {
    * The messages queued behind it stay in the conversation as stopped,
    * each with its own resend; the draft is never touched (#701).
    */
-  async function editRunInput(taskId: string, runId: string, text: string) {
+  async function editRunInput(
+    taskId: string,
+    runId: string,
+    text: string,
+    quotes: readonly MessageQuote[],
+  ) {
     const key = `input-edit:${taskId}:${runId}`;
     if (bridgeUnavailable || inputRetryActions.has(key)) return false;
     inputRetryActions.add(key);
@@ -336,6 +342,7 @@ export function useTaskRun(input: TaskRunInput) {
       const result = await client.tasks.editInput(operationId, taskId, runId, {
         kind: "text",
         text,
+        ...(quotes.length ? { quotes: [...quotes] } : {}),
       });
       feedback.settle(
         token,

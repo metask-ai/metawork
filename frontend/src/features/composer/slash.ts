@@ -269,7 +269,19 @@ export function draftWithoutAttachments(
     : { kind: "text", text: draft.text, quotes: draft.quotes, ...marker };
 }
 
-/** Removes the selected Skill and keeps the text and any attachments. */
+/** The draft with more quotes after its own, or why it cannot hold them. */
+export function draftWithQuotes(
+  draft: ComposerDraft,
+  quotes: readonly MessageQuote[],
+): { draft: ComposerDraft } | { refused: "too_many" | "too_long" } {
+  const next = { ...draft, quotes: [...draft.quotes, ...quotes] };
+  if (next.quotes.length > maxMessageQuotes) return { refused: "too_many" };
+  return composerDraftWithinLimits(next)
+    ? { draft: next }
+    : { refused: "too_long" };
+}
+
+/** Removes the selected Skill and keeps the text, attachments and quotes. */
 export function draftWithoutSkill(draft: ComposerDraft): ComposerDraft {
   if (draft.kind === "multimodal") return { ...draft, skill: null };
   return {

@@ -68,10 +68,17 @@ export function MessageQueue({
                   {retry ? t("run.retry") : summary.text}
                 </p>
               )}
-              {(summary.skill !== null || summary.attachments > 0) && (
+              {(summary.skill !== null ||
+                summary.quotes > 0 ||
+                summary.attachments > 0) && (
                 <p className="composer-queue-tags">
                   {summary.skill !== null && (
                     <span className="composer-queue-tag">{summary.skill}</span>
+                  )}
+                  {summary.quotes > 0 && (
+                    <span className="composer-queue-tag">
+                      {t("queue.quotes", { count: summary.quotes })}
+                    </span>
                   )}
                   {summary.attachments > 0 && (
                     <span className="composer-queue-tag">
@@ -158,11 +165,18 @@ export function MessageQueue({
               {summary.text && (
                 <p className="composer-queue-text">{summary.text}</p>
               )}
-              {summary.attachments > 0 && (
+              {(summary.quotes > 0 || summary.attachments > 0) && (
                 <p className="composer-queue-tags">
-                  <span className="composer-queue-tag">
-                    {t("queue.attachments", { count: summary.attachments })}
-                  </span>
+                  {summary.quotes > 0 && (
+                    <span className="composer-queue-tag">
+                      {t("queue.quotes", { count: summary.quotes })}
+                    </span>
+                  )}
+                  {summary.attachments > 0 && (
+                    <span className="composer-queue-tag">
+                      {t("queue.attachments", { count: summary.attachments })}
+                    </span>
+                  )}
                 </p>
               )}
             </div>

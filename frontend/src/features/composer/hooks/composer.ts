@@ -77,6 +77,7 @@ import { automaticWorkspaceOptionId } from "../WorkspaceContextSelector.tsx";
 import { useComposerAttachments, type DraftAudience } from "./attachments.ts";
 import type { ComposerDrafts } from "./drafts.ts";
 import { handoffInput, useComposerHandoff } from "./handoff.ts";
+import { useComposerQuotes } from "./quotes.ts";
 import {
   useComposerSubmission,
   type ComposerNavigation,
@@ -877,6 +878,22 @@ export function useComposer(input: ComposerInput) {
         return;
     }
   }
+  const composerLocked = Boolean(
+    handoffLocked ||
+    // The stored draft is still on its way: editing now would replace it.
+    !(newTaskDraftActive ? newTaskDrafts.ready : taskDrafts.ready) ||
+    (selectedTaskSummary &&
+      (selectedTaskSummary.archived ||
+        selectedTaskSummary.deletionStatus === "deleting" ||
+        selectedTaskSummary.lifecycle === "closing")),
+  );
+  /** Whether the shown Task's draft can be written, quotes included. */
+  const quotesAvailable =
+    taskCanCompose && !newTaskDraftActive && !composerLocked;
+  const quotes = useComposerQuotes({
+    drafts: input.drafts,
+    textarea: composer,
+  });
   const fileReferenceAudience = attachmentAudience.current;
   const fileReferenceAllowed =
     taskCanCompose &&
@@ -1119,15 +1136,6 @@ export function useComposer(input: ComposerInput) {
           },
         }
       : undefined;
-  const composerLocked = Boolean(
-    handoffLocked ||
-    // The stored draft is still on its way: editing now would replace it.
-    !(newTaskDraftActive ? newTaskDrafts.ready : taskDrafts.ready) ||
-    (selectedTaskSummary &&
-      (selectedTaskSummary.archived ||
-        selectedTaskSummary.deletionStatus === "deleting" ||
-        selectedTaskSummary.lifecycle === "closing")),
-  );
   return {
     projects,
     taskIdentityPending,
@@ -1191,6 +1199,9 @@ export function useComposer(input: ComposerInput) {
     applyStarterPrompt,
     startWithSkill,
     fileReferenceAllowed,
+    quotesAvailable,
+    addQuotes: quotes.add,
+    quoteNotice: quotes.notice,
     chooseConversationFile,
     prepareFileReferenceRef,
     slashCommands,

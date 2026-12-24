@@ -556,6 +556,8 @@ function AppContent() {
     currentComposerDraft,
     newTaskModelState,
     fileReferenceAllowed,
+    quotesAvailable,
+    addQuotes,
     prepareFileReferenceRef,
     composerLocked,
     applyStarterPrompt,
@@ -1608,6 +1610,8 @@ function AppContent() {
                 requestingStop={composerState.submission.requestingStop}
                 onShowOutputs={taskPanel.showOutputs}
                 onInspectDraft={() => composer.current?.focus()}
+                quotesAvailable={quotesAvailable}
+                onAddQuotes={addQuotes}
                 metaskPages={{
                   available: snapshot.account.state === "authenticated",
                   busy: accountBusy,

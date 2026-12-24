@@ -132,6 +132,7 @@ export function TaskComposer({
     attachmentRemoving,
     attachmentBusy,
     attachmentError,
+    quoteNotice,
     attachmentOperation,
     loadAttachmentThumbnail,
     addAttachments,
@@ -400,6 +401,7 @@ export function TaskComposer({
         attachmentCancelling={attachmentView === "cancelling"}
         attachmentRemoving={attachmentRemoving}
         attachmentError={attachmentError}
+        quoteNotice={quoteNotice}
         attachmentModelWarning={attachmentModelWarning}
         skillCatalog={skillCatalog}
         slashCommands={slashCommands}

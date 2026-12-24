@@ -38,6 +38,7 @@ import {
   PanelRight,
   Plus,
   Puzzle,
+  Quote,
   Package,
   Paperclip,
   Play,
@@ -108,6 +109,7 @@ type IconName =
   | "refresh"
   | "check"
   | "copy"
+  | "quote"
   | "clock"
   | "new-task"
   | "task-list"
@@ -180,6 +182,7 @@ const icons: Record<IconName, LucideIcon> = {
   refresh: RefreshCw,
   check: Check,
   copy: Copy,
+  quote: Quote,
   clock: Clock3,
   "new-task": SquarePen,
   "task-list": ClipboardList,

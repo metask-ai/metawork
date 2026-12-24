@@ -83,8 +83,23 @@ test("a queue row says what the message carries and why it cannot be inserted", 
   assert.deepEqual(queuedMessageSummary(multimodal), {
     text: "look",
     attachments: 2,
+    quotes: 0,
     skill: "Review",
   });
+  assert.deepEqual(
+    queuedMessageSummary(
+      record("q", {
+        kind: "text",
+        quotes: [
+          { source: "assistant", text: "one" },
+          { source: "user", text: "two" },
+        ],
+        text: "why?",
+        redacted: false,
+      }),
+    ),
+    { text: "why?", attachments: 0, quotes: 2, skill: null },
+  );
   assert.equal(insertUnavailable(record("a", text("x"))), null);
   assert.equal(
     insertUnavailable(
@@ -390,10 +405,10 @@ test("a message still being sent reads in the queue when the Task has work, and 
   assert.deepEqual(
     sendingSummary({
       kind: "multimodal",
-      quotes: [],
+      quotes: [{ source: "assistant", text: "one" }],
       text: "look",
       attachments: [{}],
     }),
-    { text: "look", attachments: 1 },
+    { text: "look", attachments: 1, quotes: 1 },
   );
 });

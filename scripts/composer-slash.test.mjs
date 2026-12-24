@@ -11,6 +11,7 @@ import {
   draftWithAttachments,
   draftWithoutAttachments,
   draftWithoutSkill,
+  draftWithQuotes,
   draftWithSkillCandidate,
   isSkillDraftCurrent,
   parseSlashInput,
@@ -620,4 +621,38 @@ test("a draft that only quotes is kept but is no message, and quotes count towar
     within({ ...only, quotes: [{ source: "user", text: lines }] }),
     false,
   );
+});
+
+test("quotes are added after the draft's own, all of them or none", () => {
+  const quote = (text) => ({ source: "assistant", text });
+  const skill = {
+    kind: "skill",
+    quotes: [quote("a")],
+    skillId: "builtin.review",
+    skillPolicyKey: "review",
+    invocationName: "review",
+    displayName: "Review",
+    catalogRevision: "4",
+    selectionRevision: "1",
+    argumentNames: [],
+    argumentValues: ["src"],
+    maxValues: 1,
+  };
+  assert.deepEqual(draftWithQuotes(skill, [quote("b"), quote("c")]), {
+    draft: { ...skill, quotes: ["a", "b", "c"].map(quote) },
+  });
+  const full = {
+    kind: "text",
+    text: "",
+    quotes: Array.from({ length: 7 }, () => quote("x")),
+  };
+  assert.equal(draftWithQuotes(full, [quote("y")]).draft.quotes.length, 8);
+  assert.deepEqual(draftWithQuotes(full, [quote("y"), quote("z")]), {
+    refused: "too_many",
+  });
+  const typed = { kind: "text", text: "why?", quotes: [] };
+  assert.deepEqual(draftWithQuotes(typed, [quote("x".repeat(256 * 1024))]), {
+    refused: "too_long",
+  });
+  assert.ok(draftWithQuotes(typed, [quote("x".repeat(200 * 1024))]).draft);
 });

@@ -3837,6 +3837,48 @@ test("a draft that only quotes is unsent content: it cannot be sent, inserts not
   assert.equal(screen.queryAllByRole("option").length, 0);
 });
 
+test("each quote in the draft has a card, and removing one keeps the rest and the words", () => {
+  const composer = renderComposer({
+    draft: {
+      kind: "text",
+      quotes: [
+        { source: "assistant", text: "one" },
+        { source: "user", text: "two" },
+      ],
+      text: "why?",
+    },
+  });
+  const cards = () =>
+    within(screen.getByRole("list", { name: "Quoted text" }))
+      .getAllByRole("listitem")
+      .map((card) => card.querySelector(".quote-card-text").textContent);
+  assert.deepEqual(cards(), ["one", "two"]);
+  fireEvent.click(screen.getAllByRole("button", { name: "Remove quote" })[0]);
+  assert.deepEqual(cards(), ["two"]);
+  assert.deepEqual(composer.currentDraft(), {
+    kind: "text",
+    quotes: [{ source: "user", text: "two" }],
+    text: "why?",
+  });
+  assert.ok(document.activeElement === composer.textarea);
+});
+
+test("the input says why quotes were not added, and announces the ones that were", () => {
+  renderComposer({ quoteNotice: { kind: "too_many", serial: 1 } });
+  assert.equal(
+    screen.getByRole("alert").textContent,
+    "A message can hold up to 8 quotes, so none was added.",
+  );
+  cleanup();
+  renderComposer({ quoteNotice: { kind: "added", serial: 2 } });
+  assert.equal(screen.queryAllByRole("alert").length, 0);
+  assert.ok(
+    [...document.querySelectorAll('[aria-live="polite"]')].some(
+      (region) => region.textContent === "Quote added",
+    ),
+  );
+});
+
 test("Empty-draft Ctrl+Enter / macOS Cmd+Enter invokes onInsertQueued exactly once and honors IME, repeat, popup, queue-action, draft, and disabled gates", () => {
   const saved = Object.getOwnPropertyDescriptor(navigator, "platform");
   try {

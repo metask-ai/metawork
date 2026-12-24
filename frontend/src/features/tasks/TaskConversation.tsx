@@ -62,6 +62,8 @@ export function TaskConversation({
   | "renderRunSupplement"
   | "webLink"
   | "onOpenSentAttachment"
+  | "quotesAvailable"
+  | "onAddQuotes"
 >) {
   const { generation, unavailable } = useHostSession();
   const navigation = useNavigationActions();
@@ -101,6 +103,8 @@ export function TaskConversation({
         onDiscardInputRetry={run.discardInputRetry}
         onDeleteInput={run.deleteInput}
         onEditInput={run.editInput}
+        quotesAvailable={given.quotesAvailable}
+        onAddQuotes={given.onAddQuotes}
         onOpenSettings={navigation.openSettings}
         onOpenConnectors={() => navigation.openAppPage("mcp")}
         connectorNames={connectorNames}

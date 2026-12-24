@@ -4097,6 +4097,81 @@ test("input metadata puts the timestamp before accessible message action icons",
   assert.equal(onEditInput.mock.callCount(), 0);
 });
 
+test("a sent message shows what it quotes above its words, and an edit keeps the quotes it is left with", async (context) => {
+  const user = userEvent.setup({ document: dom.window.document });
+  const onEditInput = context.mock.fn(async () => true);
+  const quotes = [
+    { source: "assistant", text: "use port 3000" },
+    { source: "user", text: "ship it" },
+  ];
+  const view = render(
+    taskContentElement(
+      task({
+        runs: [
+          run({
+            input: { kind: "text", quotes, text: "why?", redacted: false },
+            editAdmitted: true,
+            additionalInputs: [
+              {
+                submission: null,
+                id: "1",
+                afterOutputCount: 0,
+                operationId: "follow-up",
+                quotes: [quotes[1]],
+                text: "really?",
+                redacted: false,
+                sequence: 1,
+                adoptedTurn: null,
+                order: null,
+                state: "adopted",
+                transferredToRunId: null,
+                continuationReason: null,
+              },
+            ],
+          }),
+        ],
+      }),
+      "1",
+      { onEditInput },
+    ),
+  );
+  const shown = [
+    ...view.container.querySelectorAll('.ai-message[data-role="user"]'),
+  ].map((message) =>
+    [
+      ...message.querySelectorAll(
+        ".message-quote .quote-card-text, .task-input-copy",
+      ),
+    ].map((node) => node.textContent),
+  );
+  assert.deepEqual(shown, [
+    ["use port 3000", "ship it", "why?"],
+    ["ship it", "really?"],
+  ]);
+  // Quoted and typed text can be quoted again; whose words they are is kept.
+  assert.deepEqual(
+    [
+      ...view.container
+        .querySelector('.ai-message[data-role="user"]')
+        .querySelectorAll("[data-quote-source]"),
+    ].map((node) => node.dataset.quoteSource),
+    ["assistant", "user", "user"],
+  );
+
+  await user.click(screen.getByRole("button", { name: "Edit" }));
+  const editor = screen.getByRole("textbox", { name: "Edit" });
+  const form = within(editor.closest("form"));
+  assert.equal(form.getAllByRole("listitem").length, 2);
+  await user.click(form.getAllByRole("button", { name: "Remove quote" })[0]);
+  assert.equal(form.getAllByRole("listitem").length, 1);
+  assert.ok(document.activeElement === editor);
+  await user.click(form.getByRole("button", { name: "Send" }));
+  assert.deepEqual(onEditInput.mock.calls[0].arguments.slice(2), [
+    "why?",
+    [quotes[1]],
+  ]);
+});
+
 test("message action hover and focus stay within one message, including interjections in the same Run", async () => {
   const view = render(
     taskContentElement(
@@ -18073,8 +18148,8 @@ test("anchored Run input stays editable after the previous execution details", a
   assert.deepEqual(
     onEditInput.mock.calls.map((call) => call.arguments),
     [
-      [idle.id, next.id, "CONTINUE with changes"],
-      [idle.id, next.id, "CONTINUE with changes"],
+      [idle.id, next.id, "CONTINUE with changes", []],
+      [idle.id, next.id, "CONTINUE with changes", []],
     ],
   );
 

@@ -3049,6 +3049,95 @@ summary::-webkit-details-marker {
   font-size: var(--text-micro);
 }
 
+/* What a message quotes, in the draft and in the transcript: two lines of it,
+   as plain text. */
+.quote-card-text {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: var(--text-label);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.composer-attachment.composer-quote {
+  align-items: start;
+}
+
+/* Quotes and files together can be many; the input keeps its place. */
+.composer-attachments:has(> .composer-quote) {
+  max-height: min(232px, 32vh);
+  overflow-y: auto;
+}
+
+.composer-quote > .composer-attachment-kind {
+  margin-top: 2px;
+  color: var(--ui-content-muted);
+}
+
+.message-quotes {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.message-quote {
+  display: grid;
+  padding: 7px 10px;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 8px;
+  border: 1px solid var(--ui-border);
+  border-radius: 7px;
+  background: var(--ui-surface-panel);
+}
+
+.message-quote > svg {
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  color: var(--ui-content-muted);
+}
+
+.message-quote-foot {
+  display: flex;
+  margin-top: 3px;
+  align-items: center;
+  gap: 8px;
+  color: var(--ui-content-muted);
+  font-size: var(--text-micro);
+  line-height: 1.45;
+}
+
+.message-quote-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: inherit;
+  cursor: pointer;
+}
+
+.message-quote-toggle:hover {
+  color: var(--ui-content-primary);
+}
+
+.message-quote-toggle svg {
+  width: 11px;
+  height: 11px;
+}
+
+/* Opened, a quote shows all of itself and scrolls once it is long. */
+.message-quote[data-expanded] .quote-card-text {
+  display: block;
+  max-height: min(50vh, 420px);
+  overflow-y: auto;
+}
+
+.message-quote[data-expanded] .message-quote-toggle svg {
+  transform: rotate(180deg);
+}
+
 .ai-message[data-role="assistant"] {
   margin-top: 20px;
 }
