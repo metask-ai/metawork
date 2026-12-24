@@ -76,7 +76,7 @@ for (const method of [
 HTMLElement.prototype.hasPointerCapture ??= () => false;
 globalThis.CSS ??= { escape: (value) => value.replace(/["\\]/g, "\\$&") };
 
-const { act, cleanup, fireEvent, render, waitFor, within } =
+const { act, cleanup, fireEvent, render, waitFor } =
   await import("./renderer-testing-library.mjs");
 const vite = await createServer({
   root: join(process.cwd(), "frontend"),
@@ -91,15 +91,6 @@ const { AppConnection } = await vite.ssrLoadModule(
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
-const { HostProvider } = await vite.ssrLoadModule(
-  "/src/services/react/host.tsx",
-);
-const { useTaskPanel } = await vite.ssrLoadModule(
-  "/src/features/task-panel/hooks.ts",
-);
-const { FileChangesView } = await vite.ssrLoadModule(
-  "/src/features/task-panel/FileChangesView.tsx",
-);
 
 test.beforeEach(() => {
   window.localStorage.clear();
@@ -175,7 +166,7 @@ const change = {
  * a Host connection makes it. `sent` records the panel's commands; each is
  * answered by a deferred the test settles.
  */
-async function renderApp(ctx) {
+async function renderApp(ctx, recorded = change) {
   const connections = [];
   ctx.mock.method(AppConnection.prototype, "start", function () {
     connections.push(this);
@@ -198,6 +189,12 @@ async function renderApp(ctx) {
   let generation = "1";
   const sent = [];
   const answers = [];
+  // An answer nobody waits for any more would keep the client's timeout, and
+  // with it the process, for half a minute.
+  ctx.after(() => {
+    for (const [, answer] of answers)
+      answer.reject(new Error("The test ended"));
+  });
   const bridge = {
     invoke(name, payload) {
       if (name === command.connect)
@@ -216,7 +213,7 @@ async function renderApp(ctx) {
   const snapshot = structuredClone(fixture);
   const task = snapshot.tasks[0];
   task.title = "Review target";
-  task.runs[0].fileChanges = { observation: "complete", changes: [change] };
+  task.runs[0].fileChanges = { observation: "complete", changes: [recorded] };
   snapshot.capabilities.typedFileChanges = true;
   render(
     createElement(
@@ -244,25 +241,31 @@ async function renderApp(ctx) {
     await raise("onReady", true);
     await raise("onStatus", { kind: "connected", recovered: false });
   };
+  /** Opens Task 3 and answers the scope it asks for. */
+  const openTask = async () => {
+    const row = await waitFor(() => {
+      const found = document.querySelector('.task-list [data-task-id="3"]');
+      assert.ok(found, "Task 3 is listed");
+      return found;
+    });
+    await act(async () => fireEvent.click(row));
+    await waitFor(() => assert.equal(connection().scope?.taskId, "3"));
+    await publish();
+  };
   await connect("1");
-  const row = await waitFor(() => {
-    const found = document.querySelector('.task-list [data-task-id="3"]');
-    assert.ok(found, "Task 3 is listed");
-    return found;
-  });
-  await act(async () => fireEvent.click(row));
-  // The Host answers the scope the open Task asks for.
-  await waitFor(() => assert.equal(connection().scope?.taskId, "3"));
-  await publish();
+  await openTask();
   return {
     sent,
     raise,
     connect,
+    openTask,
     named: (name) => sent.filter(([sentName]) => sentName === name),
-    /** Settles the answer to the latest command of `name` with `value`. */
-    answer: (name, value) =>
+    /** Settles the answer to a command of `name`, the latest unless said. */
+    answer: (name, value, index = -1) =>
       act(async () => {
-        const found = answers.filter(([answered]) => answered === name).at(-1);
+        const found = answers
+          .filter(([answered]) => answered === name)
+          .at(index);
         assert.ok(found, `${name} was sent`);
         found[1].resolve(value);
         await settled();
@@ -286,23 +289,39 @@ async function openReview() {
     return found;
   });
   await act(async () => fireEvent.click(opener));
+  await waitFor(() =>
+    assert.ok(changedFile() !== null, "the review shows the change"),
+  );
+}
+
+const changedFile = () =>
+  document.querySelector('#task-panel [data-file-key="change-a"]');
+
+/** Opens the changed file's menu and gives the item that registers it. */
+async function openRegisterItem() {
+  await act(async () =>
+    fireEvent.contextMenu(changedFile().querySelector(".file-change-toggle"), {
+      clientX: 5,
+      clientY: 5,
+    }),
+  );
   return waitFor(() => {
-    const section = document.querySelector(
-      '#task-panel [data-change-id="change-a"]',
+    const item = [...document.querySelectorAll('[role="menuitem"]')].find(
+      (entry) => entry.textContent === t("outputs.register"),
     );
-    assert.ok(section, "the review shows the change");
-    return within(section);
+    assert.ok(item, "the menu offers the file as an output");
+    return item;
   });
 }
+const unavailable = (item) => item.hasAttribute("data-disabled");
+const status = () =>
+  document.querySelector("#task-panel .file-menu-status")?.textContent ?? null;
 
 test("a reviewed change registers as an output of its Task and Run", async (ctx) => {
   const app = await renderApp(ctx);
-  const section = await openReview();
-  await act(async () =>
-    fireEvent.click(
-      section.getByRole("button", { name: t("outputs.register") }),
-    ),
-  );
+  await openReview();
+  const item = await openRegisterItem();
+  await act(async () => fireEvent.click(item));
   await waitFor(() =>
     assert.equal(app.named(command.registerOutput).length, 1),
   );
@@ -317,29 +336,21 @@ test("a reviewed change registers as an output of its Task and Run", async (ctx)
       changeId: "change-a",
     },
   );
-  // While it is in flight the button waits.
-  assert.equal(
-    section.getByRole("button", { name: t("outputs.register") }).disabled,
-    true,
-  );
+  // While it is in flight the file takes no other action.
+  assert.equal(unavailable(await openRegisterItem()), true);
   await app.answer(command.registerOutput, {
     generation: "1",
     operationId: payload.operationId,
     state: "registered",
   });
-  await waitFor(() =>
-    assert.ok(section.getByText(t("outputs.state.registered"))),
-  );
-  assertNotShown(
-    section.queryByRole("button", { name: t("outputs.register") }),
-    "the register button",
-  );
+  await waitFor(() => assert.equal(status(), t("outputs.state.registered")));
 });
 
 test("a registration the Host fails says so and can be tried again", async (ctx) => {
   const app = await renderApp(ctx);
-  const section = await openReview();
-  fireEvent.click(section.getByRole("button", { name: t("outputs.register") }));
+  await openReview();
+  const item = await openRegisterItem();
+  await act(async () => fireEvent.click(item));
   await waitFor(() =>
     assert.equal(app.named(command.registerOutput).length, 1),
   );
@@ -349,37 +360,42 @@ test("a registration the Host fails says so and can be tried again", async (ctx)
     operationId: payload.operationId,
     state: "failed",
   });
-  await waitFor(() => assert.ok(section.getByText(t("outputs.state.failed"))));
-  assert.equal(
-    section.getByRole("button", { name: t("outputs.register") }).disabled,
-    false,
+  await waitFor(() => assert.equal(status(), t("outputs.state.failed")));
+  assert.equal(unavailable(await openRegisterItem()), false);
+});
+
+test("a change the Host does not take as an output is not offered as one", async (ctx) => {
+  const { outputRegistrationAdmitted, ...unadmitted } = change;
+  assert.equal(outputRegistrationAdmitted, true);
+  await renderApp(ctx, unadmitted);
+  await openReview();
+  await act(async () =>
+    fireEvent.contextMenu(changedFile().querySelector(".file-change-toggle"), {
+      clientX: 5,
+      clientY: 5,
+    }),
+  );
+  await waitFor(() =>
+    assert.equal(document.querySelectorAll('[role="menuitem"]').length, 5),
   );
 });
 
-// While the session cannot take a command, registering would do nothing:
-// the button shows that it cannot be used (12-14 user rule, an intended
-// change from main, where the button stayed enabled and the command was
-// sent).
-
-test("Add to outputs is unavailable while the session is, and available again as soon as it recovers", async (ctx) => {
+test("while the session takes no commands a reviewed file offers nothing, and does again as soon as it recovers", async (ctx) => {
   const app = await renderApp(ctx);
-  const section = await openReview();
-  const button = () =>
-    section.getByRole("button", { name: t("outputs.register") });
-  assert.equal(button().disabled, false);
+  await openReview();
+  const open = () => changedFile().querySelector(".file-change-open");
+  const toggle = () => changedFile().querySelector(".file-change-toggle");
+  assert.equal(open().disabled, false);
   await app.raise("onViewSyncFailed", true);
   // The native attribute, which assistive technology reads as unavailable.
-  await waitFor(() => assert.equal(button().hasAttribute("disabled"), true));
-  fireEvent.click(button());
-  await act(async () => settled());
-  assert.equal(app.named(command.registerOutput).length, 0);
-  assert.ok(
-    section.queryByText(t("outputs.state.failed")) === null,
-    "a failure is shown",
-  );
+  await waitFor(() => assert.equal(open().hasAttribute("disabled"), true));
+  assert.equal(toggle().hasAttribute("aria-keyshortcuts"), false);
+  await act(async () => fireEvent.contextMenu(toggle()));
+  assertNotShown(document.querySelector('[role="menu"]'), "a file menu");
   await app.raise("onViewSyncFailed", false);
-  await waitFor(() => assert.equal(button().disabled, false));
-  fireEvent.click(button());
+  await waitFor(() => assert.equal(open().disabled, false));
+  const item = await openRegisterItem();
+  await act(async () => fireEvent.click(item));
   await waitFor(() =>
     assert.equal(app.named(command.registerOutput).length, 1),
   );
@@ -388,96 +404,43 @@ test("Add to outputs is unavailable while the session is, and available again as
 // Generation semantics: registering an output runs through
 // useHostCommand.
 
-// The review, without the App: in it, a new generation closes the review,
-// and the button's own cleanup drops the answer. Here the review stays
-// mounted across the generation.
+test("a registration answered in a newer generation says nothing", async (ctx) => {
+  const app = await renderApp(ctx);
+  await openReview();
+  const item = await openRegisterItem();
+  await act(async () => fireEvent.click(item));
+  await waitFor(() =>
+    assert.equal(app.named(command.registerOutput).length, 1),
+  );
+  const [, payload] = app.named(command.registerOutput)[0];
+  await app.connect("2");
+  await app.answer(command.registerOutput, {
+    generation: "1",
+    operationId: payload.operationId,
+    state: "registered",
+  });
+  // The new generation closed the review; opened again, it takes the file.
+  assertNotShown(changedFile(), "the review");
+  await app.openTask();
+  await openReview();
+  assert.equal(status(), null);
+  assert.equal(unavailable(await openRegisterItem()), false);
+});
 
-test("without a remount, a registration answered in a newer generation shows nothing and frees its button", async (ctx) => {
-  const connections = [];
-  ctx.mock.method(AppConnection.prototype, "start", function () {
-    connections.push(this);
-    return Promise.resolve();
+test("a security invalidation drops the review and what was on its way to it", async (ctx) => {
+  const app = await renderApp(ctx);
+  await openReview();
+  await waitFor(() => assert.equal(app.named(command.diff).length, 1));
+  await app.raise("onSecurityInvalidated", "2", "1");
+  await app.answer(command.diff, {
+    status: "ready",
+    content: "@@ -1 +1 @@\n-old\n+from before\n",
+    complete: true,
+    redacted: false,
   });
-  ctx.mock.method(AppConnection.prototype, "stop", async () => {});
-  let generation = "1";
-  const sent = [];
-  const answers = [];
-  ctx.mock.method(BridgeClient.prototype, "bridge", () => ({
-    invoke(name, payload) {
-      if (name === command.connect)
-        return Promise.resolve(connected(generation));
-      sent.push([name, payload]);
-      const answer = deferred();
-      answers.push(answer);
-      return answer.promise;
-    },
-    on: () => () => {},
-  }));
-  function Review() {
-    const panel = useTaskPanel({
-      snapshot: fixture,
-      activeTask: null,
-      activeTaskId: null,
-      retainHistory() {},
-    });
-    return createElement(FileChangesView, {
-      changes: [change],
-      diffs: {},
-      expandedFiles: {},
-      focus: null,
-      scrollTop: 0,
-      onFileExpandedChange() {},
-      onFocusHandled() {},
-      onScrollTopChange() {},
-      onLoad() {},
-      onRegister: (changeId, signal) =>
-        panel.registerOutput("3", "7", changeId, signal),
-    });
-  }
-  render(
-    createElement(
-      I18nContext.Provider,
-      { value: { locale: "en-US", setLocale() {}, t } },
-      createElement(
-        HostProvider,
-        { client: new BridgeClient() },
-        createElement(Review),
-      ),
-    ),
+  assert.equal(
+    document.querySelector("#task-panel").textContent.includes("from before"),
+    false,
   );
-  await waitFor(() => assert.equal(connections.length, 1));
-  const raise = (name, ...values) =>
-    act(() => connections.at(-1).callbacks[name](...values));
-  const connect = async (next) => {
-    generation = next;
-    await act(() => connections.at(-1).client.connect());
-    await raise("onGeneration", next);
-    await raise("onSecurityInvalidated", "1", next);
-    await raise("onReady", true);
-  };
-  await connect("1");
-  const button = () =>
-    within(document.body).getByRole("button", {
-      name: t("outputs.register"),
-    });
-  fireEvent.click(button());
-  await waitFor(() => assert.equal(sent.length, 1));
-  const [name, payload] = sent[0];
-  assert.equal(name, command.registerOutput);
-  await waitFor(() => assert.equal(button().disabled, true));
-  await connect("2");
-  await act(async () => {
-    answers[0].resolve({
-      generation: "1",
-      operationId: payload.operationId,
-      state: "registered",
-    });
-    await settled();
-  });
-  // The wait is over, and nothing is said about the older answer.
-  await waitFor(() => assert.equal(button().disabled, false));
-  assertNotShown(
-    document.querySelector(".task-panel-change-state [role=status]"),
-    "a registration state",
-  );
+  assertNotShown(changedFile(), "the review");
 });

@@ -1434,9 +1434,9 @@ function AppContent() {
                   onExpandedChange={
                     outputTab
                       ? (path, expanded) =>
-                          taskPanel.views.setFileExpanded(
+                          taskPanel.views.setFilesExpanded(
                             outputTab.tabId,
-                            path,
+                            [path],
                             expanded,
                           )
                       : undefined

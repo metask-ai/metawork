@@ -39,6 +39,11 @@ export type MenuFile = {
    * Null while there is none to copy, absent for anything but an image.
    */
   copyImage?: ((signal: AbortSignal) => Promise<FileMenuOutcome>) | null;
+  /**
+   * Adds the file to the turn's outputs, where the Host takes it as one. What
+   * comes of it is said either way: it shows elsewhere.
+   */
+  register?: (signal: AbortSignal) => Promise<FileMenuOutcome>;
   /** Why the image cannot be copied however long one waits; with a null
    * `copyImage`, the unavailable item says it. */
   copyImageNote?: MessageId;
@@ -47,7 +52,7 @@ export type MenuFile = {
 export type FileMenuAction =
   "open" | "reveal" | "reference" | "copy_path" | "save" | "check";
 
-/** A failure that needs attention, or null for a silent outcome. */
+/** What there is to say of an action, or null for a silent outcome. */
 export type FileMenuOutcome = { message: MessageId } | null;
 
 export type FileMenuHandler = {
@@ -70,7 +75,7 @@ export type OpenFileMenu = (
 ) => void;
 const OpenFileMenuContext = createContext<OpenFileMenu | null>(null);
 
-type MenuAction = FileMenuAction | "copy_image";
+type MenuAction = FileMenuAction | "copy_image" | "register";
 const copyImage = {
   action: "copy_image",
   icon: "copy",
@@ -269,7 +274,9 @@ export function FileMenuScope({
     const outcome = await (
       action === "copy_image"
         ? file.copyImage!(controller.signal)
-        : handler.perform(file, action, controller.signal)
+        : action === "register"
+          ? file.register!(controller.signal)
+          : handler.perform(file, action, controller.signal)
     ).catch((): FileMenuOutcome => ({ message: "outputs.state.failed" }));
     if (active.current.get(path) !== controller) return;
     active.current.delete(path);
@@ -421,6 +428,18 @@ export function FileMenuScope({
                     </Menu.Item>
                   ),
                 )}
+              {menu?.file.register && (
+                <>
+                  <Menu.Separator />
+                  <Menu.Item
+                    disabled={disabled(menu.file, "register")}
+                    onClick={() => void perform(menu.file, "register")}
+                  >
+                    <Icon name="package" />
+                    {t("outputs.register")}
+                  </Menu.Item>
+                </>
+              )}
               {menu?.file.delivery && (
                 <>
                   <Menu.Separator />

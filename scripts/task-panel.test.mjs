@@ -146,9 +146,6 @@ const { RunOutputs } = await vite.ssrLoadModule(
 const { RunFiles } = await vite.ssrLoadModule(
   "/src/features/tasks/RunFiles.tsx",
 );
-const { FileChangesView } = await vite.ssrLoadModule(
-  "/src/features/task-panel/FileChangesView.tsx",
-);
 const { FileMenuProvider } = await vite.ssrLoadModule(
   "/src/components/FileMenu.tsx",
 );
@@ -8738,477 +8735,6 @@ test("Run File Changes summary is capability-gated and only shows recorded chang
   );
 });
 
-function StatefulFileChangesView(props) {
-  const [expandedFiles, setExpandedFiles] = useState({});
-  const [scrollTop, setScrollTop] = useState(0);
-  return createElement(FileChangesView, {
-    ...props,
-    expandedFiles,
-    focus: props.focus ?? null,
-    scrollTop,
-    onFileExpandedChange(displayPath, expanded) {
-      setExpandedFiles((current) => ({ ...current, [displayPath]: expanded }));
-    },
-    onFocusHandled: props.onFocusHandled ?? (() => {}),
-    onScrollTopChange: setScrollTop,
-  });
-}
-
-test("Task Panel review groups repeated records into one continuous file diff", async () => {
-  const changes = [
-    {
-      id: "change-1",
-      order: "1",
-      kind: "modified",
-      status: "applied",
-      displayPath: "src/main.zig",
-      fromDisplayPath: null,
-      beforeBytes: "12",
-      afterBytes: "14",
-      diffAvailable: true,
-      diffComplete: false,
-      redacted: true,
-    },
-    {
-      id: "change-2",
-      order: "2",
-      kind: "moved",
-      status: "partial",
-      displayPath: "src/main.zig",
-      fromDisplayPath: "src/old-main.zig",
-      beforeBytes: "14",
-      afterBytes: "14",
-      diffAvailable: false,
-      diffComplete: false,
-      redacted: false,
-    },
-  ];
-  let loaded = null;
-  const view = render(
-    localizedView(
-      createElement(StatefulFileChangesView, {
-        changes,
-        diffs: {
-          "change-1": {
-            phase: "settled",
-            diff: {
-              status: "ready",
-              content: "@@ -1 +1 @@\n-secret\n+safe",
-              complete: false,
-              redacted: true,
-            },
-          },
-          "change-2": { phase: "idle", diff: null },
-        },
-        onLoad(change) {
-          loaded = change;
-        },
-      }),
-    ),
-  );
-
-  assert.equal(screen.queryByRole("navigation"), null);
-  assert.equal(screen.queryByRole("heading", { name: "Review changes" }), null);
-  assert.equal(screen.queryByText("Recorded changes"), null);
-  assert.doesNotMatch(document.body.textContent, /Change 1|Change 2/);
-  assert.equal(
-    document.querySelectorAll(".task-panel-change-section").length,
-    1,
-  );
-  assert.equal(
-    document.querySelector(".task-panel-change-kind").dataset.kind,
-    "moved",
-  );
-  assert.equal(
-    document.querySelector(".task-panel-change-kind > [aria-hidden=true]")
-      .textContent,
-    "R",
-  );
-  assert.equal(
-    document.querySelector(".task-panel-change-partial").title,
-    "The change may not have been fully applied",
-  );
-  assert.match(document.body.textContent, /Recorded diff is incomplete/);
-  assert.match(document.body.textContent, /Known sensitive content was hidden/);
-  assert.match(document.body.textContent, /-secret/);
-  assert.match(document.body.textContent, /\+safe/);
-  assert.equal(screen.queryByText("@@ -1 +1 @@"), null);
-  assert.match(document.body.textContent, /\+1−1/);
-  assert.ok(screen.getByRole("table", { name: "Recorded unified diff" }));
-  assert.ok(screen.getByLabelText("Old line 1"));
-  assert.ok(screen.getByLabelText("New line 1"));
-  assert.ok(document.querySelector('[data-kind="deletion"]'));
-  assert.ok(document.querySelector('[data-kind="addition"]'));
-
-  const user = userEvent.setup({ document: dom.window.document });
-  await user.click(
-    within(document.querySelector('[data-file-path="src/main.zig"]')).getByRole(
-      "button",
-      { name: "Load recorded diff" },
-    ),
-  );
-  assert.equal(loaded, changes[1]);
-  view.rerender(
-    localizedView(
-      createElement(StatefulFileChangesView, {
-        changes,
-        diffs: {
-          "change-1": {
-            phase: "settled",
-            diff: {
-              status: "ready",
-              content: "@@ -1 +1 @@\n-secret\n+safe",
-              complete: false,
-              redacted: true,
-            },
-          },
-          "change-2": {
-            phase: "settled",
-            diff: {
-              status: "ready",
-              content: "@@ -8 +8 @@\n-old name\n+new name",
-              complete: true,
-              redacted: false,
-            },
-          },
-        },
-        onLoad(change) {
-          loaded = change;
-        },
-      }),
-    ),
-  );
-  assert.equal(
-    document.querySelectorAll(".task-panel-change-section").length,
-    1,
-  );
-  assert.equal(
-    screen.getAllByRole("table", { name: "Recorded unified diff" }).length,
-    1,
-  );
-  assert.match(document.body.textContent, /\+new name/);
-  assert.match(document.body.textContent, /\+2−2/);
-  assert.equal(screen.queryByText("Back to changes"), null);
-  assert.doesNotMatch(document.body.textContent, /Accept|Reject|Revert|Stage/);
-  view.unmount();
-});
-
-test("file headers independently collapse their diff with pointer and keyboard", async () => {
-  const user = userEvent.setup({ document: dom.window.document });
-  const changes = [
-    fileChange({ id: "change-a", displayPath: "src/a.ts" }),
-    fileChange({
-      id: "change-b",
-      order: "2",
-      kind: "created",
-      displayPath: "src/b.ts",
-    }),
-    fileChange({
-      id: "change-c",
-      order: "3",
-      kind: "deleted",
-      displayPath: "src/c.ts",
-    }),
-  ];
-  render(
-    localizedView(
-      createElement(StatefulFileChangesView, {
-        changes,
-        diffs: {
-          "change-a": {
-            phase: "settled",
-            diff: {
-              status: "ready",
-              content: "@@ -1 +1 @@\n-old a\n+new a",
-              complete: true,
-              redacted: false,
-            },
-          },
-          "change-b": {
-            phase: "settled",
-            diff: {
-              status: "ready",
-              content: "@@ -1 +1 @@\n-old b\n+new b",
-              complete: true,
-              redacted: false,
-            },
-          },
-          "change-c": {
-            phase: "settled",
-            diff: {
-              status: "ready",
-              content: "@@ -1 +0,0 @@\n-old c",
-              complete: true,
-              redacted: false,
-            },
-          },
-        },
-        onLoad() {},
-      }),
-    ),
-  );
-
-  const first = screen.getByRole("button", { name: "src/a.ts" });
-  const second = screen.getByRole("button", { name: "src/b.ts" });
-  const third = screen.getByRole("button", { name: "src/c.ts" });
-  assert.equal(first.getAttribute("aria-expanded"), "true");
-  assert.equal(second.getAttribute("aria-expanded"), "true");
-  assert.equal(third.getAttribute("aria-expanded"), "true");
-  assert.deepEqual(
-    [...document.querySelectorAll(".task-panel-change-kind")].map(
-      (element) => element.firstElementChild.textContent,
-    ),
-    ["M", "A", "D"],
-  );
-  assert.equal(
-    screen.getAllByRole("table", { name: "Recorded unified diff" }).length,
-    3,
-  );
-
-  await user.click(first);
-  assert.equal(first.getAttribute("aria-expanded"), "false");
-  assert.equal(second.getAttribute("aria-expanded"), "true");
-  assert.equal(
-    screen.getAllByRole("table", { name: "Recorded unified diff" }).length,
-    2,
-  );
-  assert.ok(screen.getByText("+new b"));
-
-  first.focus();
-  await user.keyboard("{Enter}");
-  assert.equal(first.getAttribute("aria-expanded"), "true");
-  assert.equal(
-    screen.getAllByRole("table", { name: "Recorded unified diff" }).length,
-    3,
-  );
-});
-
-test("Task Panel review locally positions and focuses an audited file", () => {
-  const changes = [
-    fileChange({ id: "change-a", displayPath: "src/a.ts" }),
-    fileChange({ id: "change-b", order: "2", displayPath: "src/b.ts" }),
-  ];
-  const props = {
-    changes,
-    diffs: {
-      "change-a": { phase: "idle", diff: null },
-      "change-b": { phase: "idle", diff: null },
-    },
-    onLoad() {},
-  };
-  const handled = [];
-  const view = render(
-    localizedView(
-      createElement(
-        "div",
-        { className: "review-scroll-boundary" },
-        createElement(StatefulFileChangesView, {
-          ...props,
-          focus: null,
-          onFocusHandled: (requestId) => handled.push(requestId),
-        }),
-      ),
-    ),
-  );
-  const boundary = document.querySelector(".review-scroll-boundary");
-  const review = document.querySelector(".task-panel-review");
-  const firstSection = document.querySelector('[data-file-path="src/a.ts"]');
-  const secondSection = document.querySelector('[data-file-path="src/b.ts"]');
-  boundary.scrollTop = 17;
-  boundary.scrollLeft = 23;
-  review.scrollTop = 100;
-  review.scrollLeft = 31;
-  Object.defineProperties(review, {
-    clientHeight: { configurable: true, value: 200 },
-    scrollHeight: { configurable: true, value: 800 },
-  });
-  review.getBoundingClientRect = () => new dom.window.DOMRect(0, 50, 300, 200);
-  firstSection.getBoundingClientRect = () =>
-    new dom.window.DOMRect(0, -350, 300, 100);
-  secondSection.getBoundingClientRect = () =>
-    new dom.window.DOMRect(0, 350, 300, 400);
-
-  const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
-  const originalFocus = HTMLElement.prototype.focus;
-  let scrollIntoViewCalls = 0;
-  const focusOptions = [];
-  HTMLElement.prototype.scrollIntoView = () => scrollIntoViewCalls++;
-  Object.defineProperty(HTMLElement.prototype, "focus", {
-    configurable: true,
-    writable: true,
-    value(options) {
-      if (this.classList.contains("task-panel-change-toggle"))
-        focusOptions.push(options);
-      return originalFocus.call(this, options);
-    },
-  });
-
-  try {
-    view.rerender(
-      localizedView(
-        createElement(
-          "div",
-          { className: "review-scroll-boundary" },
-          createElement(StatefulFileChangesView, {
-            ...props,
-            focus: { displayPath: "src/b.ts", requestId: 1 },
-            onFocusHandled: (requestId) => handled.push(requestId),
-          }),
-        ),
-      ),
-    );
-    assert.equal(review.scrollTop, 400);
-    assert.equal(review.scrollLeft, 31);
-    assert.equal(boundary.scrollTop, 17);
-    assert.equal(boundary.scrollLeft, 23);
-    assert.equal(document.activeElement, secondSection.querySelector("button"));
-
-    view.rerender(
-      localizedView(
-        createElement(
-          "div",
-          { className: "review-scroll-boundary" },
-          createElement(StatefulFileChangesView, {
-            ...props,
-            focus: { displayPath: "src/a.ts", requestId: 2 },
-            onFocusHandled: (requestId) => handled.push(requestId),
-          }),
-        ),
-      ),
-    );
-    assert.equal(review.scrollTop, 0);
-    assert.equal(review.scrollLeft, 31);
-    assert.equal(boundary.scrollTop, 17);
-    assert.equal(boundary.scrollLeft, 23);
-    assert.equal(document.activeElement, firstSection.querySelector("button"));
-  } finally {
-    HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
-    Object.defineProperty(HTMLElement.prototype, "focus", {
-      configurable: true,
-      writable: true,
-      value: originalFocus,
-    });
-  }
-
-  assert.equal(scrollIntoViewCalls, 0);
-  assert.deepEqual(focusOptions, [
-    { preventScroll: true },
-    { preventScroll: true },
-  ]);
-  assert.deepEqual(handled, [1, 2]);
-});
-
-test("continuous Review requests an idle record when its section nears the viewport", async () => {
-  const previousGlobal = globalThis.IntersectionObserver;
-  const previousWindow = window.IntersectionObserver;
-  const observers = [];
-  class TestIntersectionObserver {
-    constructor(callback, options) {
-      this.callback = callback;
-      this.options = options;
-      observers.push(this);
-    }
-    observe(element) {
-      this.element = element;
-    }
-    disconnect() {}
-  }
-  globalThis.IntersectionObserver = TestIntersectionObserver;
-  window.IntersectionObserver = TestIntersectionObserver;
-  let loaded = null;
-  try {
-    render(
-      localizedView(
-        createElement(StatefulFileChangesView, {
-          changes: [
-            {
-              id: "lazy-change",
-              order: "1",
-              kind: "created",
-              status: "applied",
-              displayPath: "src/lazy.ts",
-              fromDisplayPath: null,
-              beforeBytes: "0",
-              afterBytes: "1",
-              diffAvailable: true,
-              diffComplete: true,
-              redacted: false,
-            },
-          ],
-          diffs: { "lazy-change": { phase: "idle", diff: null } },
-          onLoad(change) {
-            loaded = change.id;
-          },
-        }),
-      ),
-    );
-    assert.equal(observers.length, 1);
-    assert.equal(observers[0].element.dataset.changeId, "lazy-change");
-    assert.ok(
-      observers[0].options.root.classList.contains("task-panel-review"),
-    );
-    await act(async () => observers[0].callback([{ isIntersecting: true }]));
-    assert.equal(loaded, "lazy-change");
-  } finally {
-    cleanup();
-    if (previousGlobal === undefined) delete globalThis.IntersectionObserver;
-    else globalThis.IntersectionObserver = previousGlobal;
-    if (previousWindow === undefined) delete window.IntersectionObserver;
-    else window.IntersectionObserver = previousWindow;
-  }
-});
-
-test("recorded diff failures expose only valid retry actions", () => {
-  const change = {
-    id: "change-1",
-    order: "1",
-    kind: "modified",
-    status: "applied",
-    displayPath: "src/main.ts",
-    fromDisplayPath: null,
-    beforeBytes: "1",
-    afterBytes: "2",
-    diffAvailable: true,
-    diffComplete: true,
-    redacted: false,
-  };
-  const diffView = (phase, diff) =>
-    renderToStaticMarkup(
-      localizedView(
-        createElement(StatefulFileChangesView, {
-          changes: [change],
-          diffs: { [change.id]: { phase, diff } },
-          onLoad() {},
-        }),
-      ),
-    );
-
-  assert.match(diffView("loading", null), /Loading recorded diff/);
-  assert.match(diffView("failed", null), /could not be loaded/);
-  assert.match(diffView("failed", null), />Retry</);
-  assert.match(
-    diffView("settled", {
-      status: "unavailable",
-      reason: "capacity",
-      content: "",
-    }),
-    /temporarily unavailable[\s\S]*>Retry</,
-  );
-  for (const [reason, message] of [
-    ["not_recorded", "No recorded diff is available"],
-    ["missing", "The recorded diff is no longer available"],
-    ["corrupt", "did not pass integrity checks"],
-  ]) {
-    const markup = diffView("settled", {
-      status: "unavailable",
-      reason,
-      content: "",
-    });
-    assert.match(markup, new RegExp(message));
-    assert.doesNotMatch(markup, />Retry</);
-  }
-});
-
 function filePreviewElement(state, onRefresh = () => {}) {
   return localizedView(
     createElement(
@@ -10804,6 +10330,32 @@ test("Task Panel sessions replace the singleton review in place", () => {
     true,
   );
   assert.deepEqual(invalid, session);
+
+  // Every turn takes the same place, and no Run that goes takes it away.
+  session = openTaskPanelTab(
+    session,
+    createTaskPanelReviewTab("3", null),
+    value,
+    true,
+  );
+  assert.equal(session.tabs.length, 2);
+  assert.equal(session.tabs[1].tabId, reviewId);
+  assert.equal(session.tabs[1].runId, null);
+  const emptied = reconcileTaskPanelSession(
+    session,
+    { ...value, runs: [] },
+    true,
+  );
+  assert.deepEqual(
+    emptied.tabs.map(({ kind }) => kind),
+    ["review"],
+  );
+  assert.deepEqual(
+    reconcileTaskPanelSession(session, value, false).tabs.map(
+      ({ kind }) => kind,
+    ),
+    ["preview"],
+  );
 });
 
 test("Task Panel sessions choose a stable neighbor and reconcile only invalid tabs", () => {
@@ -13681,6 +13233,15 @@ function fileChangesOpener() {
     );
 }
 
+const reviewedFiles = () =>
+  [...document.querySelectorAll("#task-panel .file-change")].map((file) =>
+    file.getAttribute("aria-label"),
+  );
+const reviewedFile = (path) =>
+  [...document.querySelectorAll("#task-panel .file-change")].find(
+    (file) => file.getAttribute("aria-label") === path,
+  );
+
 function assertTaskPanelShellHidden() {
   const panel = document.querySelector("#task-panel");
   assert.ok(panel !== null);
@@ -13745,8 +13306,13 @@ test("permanent panel toggle hides and restores the active Task Panel session", 
   );
   const reviewOpener = fileChangesOpener();
   fireEvent.click(reviewOpener);
-  assert.equal(diffs.length, 1);
-  assert.deepEqual(diffs[0].ids, ["3", "7", "change-a"]);
+  assert.deepEqual(
+    diffs.map(({ ids }) => ids),
+    [
+      ["3", "7", "change-a"],
+      ["3", "7", "change-b"],
+    ],
+  );
   assert.ok(panel().getByRole("heading", { name: "Review changes" }));
   assert.equal(
     shell.style.getPropertyValue("--right-panel-width"),
@@ -13760,51 +13326,37 @@ test("permanent panel toggle hides and restores the active Task Panel session", 
   assert.equal(panel().queryByText("Recorded changes"), null);
   assert.equal(panel().queryByRole("navigation"), null);
   assert.equal(panel().queryByText("Back to changes"), null);
-  assert.deepEqual(
-    [...document.querySelectorAll(".task-panel-change-section")].map(
-      (element) => element.dataset.changeId,
-    ),
-    ["change-a", "change-b"],
-  );
-  await act(async () =>
+  assert.deepEqual(reviewedFiles(), ["a.txt", "b.txt"]);
+  await act(async () => {
     diffs[0].resolve({
       status: "unavailable",
       reason: "capacity",
       content: "",
-    }),
-  );
+    });
+    diffs[1].reject(new Error("not read"));
+  });
   fireEvent.click(
-    within(document.querySelector('[data-change-id="change-a"]')).getByRole(
-      "button",
-      { name: "Retry" },
-    ),
+    within(reviewedFile("a.txt")).getByRole("button", { name: "Retry" }),
   );
-  assert.deepEqual(diffs[1].ids, ["3", "7", "change-a"]);
+  assert.deepEqual(diffs[2].ids, ["3", "7", "change-a"]);
   await act(async () =>
-    diffs[1].resolve({
+    diffs[2].resolve({
       status: "ready",
       content: "@@ -1 +1 @@\n-old a\n+first a",
       complete: true,
       redacted: false,
     }),
   );
-  assert.ok(panel().getByText("+first a"));
+  assert.ok(panel().getByText("first a"));
   snapshot.tasks[0].runs[0].fileChanges.observation = "incomplete";
   snapshot.revision = String(BigInt(snapshot.revision) + 1n);
   await act(async () => publish());
-  assert.ok(panel().getByText("+first a"));
-  assert.doesNotMatch(
-    panel().getByRole("region", { name: "Review changes" }).textContent,
-    /Some file change records may be missing/,
-  );
-  assert.equal(diffs.length, 2);
+  assert.ok(panel().getByText("first a"));
+  assert.equal(diffs.length, 3);
   fireEvent.click(
-    within(document.querySelector('[data-change-id="change-b"]')).getByRole(
-      "button",
-      { name: "Load recorded diff" },
-    ),
+    within(reviewedFile("b.txt")).getByRole("button", { name: "Retry" }),
   );
-  assert.deepEqual(diffs[2].ids, ["3", "7", "change-b"]);
+  assert.deepEqual(diffs[3].ids, ["3", "7", "change-b"]);
   const closeReview = screen.getByRole("button", { name: "Hide side panel" });
   assert.equal(
     panel().queryByRole("button", { name: "Hide side panel" }),
@@ -13818,8 +13370,8 @@ test("permanent panel toggle hides and restores the active Task Panel session", 
   assert.equal(document.activeElement === closeReview, true);
   assertTaskPanelShellHidden();
   fireEvent.click(toggle);
-  assert.ok(panel().getByText("+first a"));
-  assert.equal(diffs.length, 3);
+  assert.ok(panel().getByText("first a"));
+  assert.equal(diffs.length, 4);
   snapshot.tasks[0].runs = [];
   snapshot.revision = String(BigInt(snapshot.revision) + 1n);
   await act(async () => publish());
@@ -13831,12 +13383,16 @@ test("permanent panel toggle hides and restores the active Task Panel session", 
   assert.equal(toggle.disabled, false);
   assert.equal(toggle.getAttribute("aria-expanded"), "true");
   await act(async () =>
-    diffs[2].resolve({
+    diffs[3].resolve({
       status: "ready",
-      content: "+late b",
+      content: "@@ -1 +1 @@\n-b\n+late b",
       complete: true,
       redacted: false,
     }),
+  );
+  assert.equal(
+    document.querySelector("#task-panel .file-change") === null,
+    true,
   );
   cleanup();
 });
@@ -14145,36 +13701,27 @@ test("App keeps preview and Review resources independent and rejects stale respo
   assert.equal(previews.length, 2);
   assert.ok(screen.getByText("loaded while hidden"));
   fireEvent.click(fileChangesOpener());
-  assert.equal(document.querySelector(".task-panel-code"), null);
-  assert.equal(diffs.length, 1);
-  assert.deepEqual(diffs[0].ids, ["3", "7", "change-a"]);
-  assert.equal(screen.queryByText("loaded while hidden"), null);
-  fireEvent.click(
-    within(document.querySelector('[data-change-id="change-b"]')).getByRole(
-      "button",
-      { name: "Load recorded diff" },
-    ),
+  assert.equal(document.querySelector(".task-panel-code") === null, true);
+  assert.deepEqual(
+    diffs.map(({ ids }) => ids),
+    [
+      ["3", "7", "change-a"],
+      ["3", "7", "change-b"],
+    ],
   );
-  assert.deepEqual(diffs[1].ids, ["3", "7", "change-b"]);
-  await act(async () =>
-    diffs[1].resolve({
-      status: "ready",
-      content: "+chosen b",
-      complete: true,
-      redacted: false,
-    }),
-  );
-  assert.ok(screen.getByText("+chosen b"));
-  await act(async () =>
-    diffs[0].resolve({
-      status: "ready",
-      content: "+late a",
-      complete: true,
-      redacted: false,
-    }),
-  );
-  assert.ok(screen.getByText("+late a"));
-  assert.ok(screen.getByText("+chosen b"));
+  assert.equal(screen.queryByText("loaded while hidden") === null, true);
+  const diff = (content) => ({
+    status: "ready",
+    content: `@@ -1 +1 @@\n-old\n+${content}\n`,
+    complete: true,
+    redacted: false,
+  });
+  await act(async () => {
+    diffs[1].resolve(diff("chosen b"));
+    diffs[0].resolve(diff("late a"));
+  });
+  assert.ok(screen.getByText("late a"));
+  assert.ok(screen.getByText("chosen b"));
   // Snapshot invalidation prunes one record without closing the remaining Review.
   snapshot.tasks[0].runs[0].fileChanges.changes =
     snapshot.tasks[0].runs[0].fileChanges.changes.filter(
@@ -14182,17 +13729,13 @@ test("App keeps preview and Review resources independent and rejects stale respo
     );
   snapshot.revision = String(BigInt(snapshot.revision) + 1n);
   await act(async () => publish());
-  await waitFor(() => assert.ok(screen.queryByText("+chosen b") === null));
-  assert.ok(screen.getByText("+late a"));
-  assert.equal(
-    document.querySelectorAll(".task-panel-change-section").length,
-    1,
-  );
-  const retainedFileToggle = document.querySelector(
-    '[data-file-path="a.txt"] .task-panel-change-toggle',
-  );
-  fireEvent.click(retainedFileToggle);
-  assert.equal(retainedFileToggle.getAttribute("aria-expanded"), "false");
+  await waitFor(() => assert.ok(screen.queryByText("chosen b") === null));
+  assert.ok(screen.getByText("late a"));
+  assert.deepEqual(reviewedFiles(), ["a.txt"]);
+  const fileToggle = () =>
+    reviewedFile("a.txt").querySelector(".file-change-toggle");
+  fireEvent.click(fileToggle());
+  assert.equal(fileToggle().getAttribute("aria-expanded"), "false");
   openPreview();
   assert.ok(screen.getByText("loaded while hidden"));
   assert.equal(previews.length, 3);
@@ -14200,13 +13743,9 @@ test("App keeps preview and Review resources independent and rejects stale respo
   await act(async () => previews[1].resolve(ready("late from the one before")));
   assert.ok(screen.getByText("read on the last click"));
   fireEvent.click(fileChangesOpener());
-  assert.ok(screen.getByText("+late a"));
-  assert.equal(
-    document
-      .querySelector('[data-file-path="a.txt"] .task-panel-change-toggle')
-      .getAttribute("aria-expanded"),
-    "false",
-  );
+  assert.equal(fileToggle().getAttribute("aria-expanded"), "false");
+  fireEvent.click(fileToggle());
+  assert.ok(screen.getByText("late a"));
   assert.equal(diffs.length, 2);
 
   const replacementRun = structuredClone(snapshot.tasks[0].runs[0]);
@@ -14237,15 +13776,12 @@ test("App keeps preview and Review resources independent and rejects stale respo
       );
     assert.equal(reviewOpeners.length, 2);
   });
+  // The other turn takes the place of the one shown, in the same tab.
   fireEvent.click(reviewOpeners.at(-1));
   await waitFor(() => assert.equal(diffs.length, 3));
   assert.deepEqual(diffs[2].ids, ["3", "8", "replacement-a"]);
-  assert.equal(
-    document
-      .querySelector('[data-file-path="a.txt"] .task-panel-change-toggle')
-      .getAttribute("aria-expanded"),
-    "true",
-  );
+  assert.equal(fileToggle().getAttribute("aria-expanded"), "true");
+  assert.equal(screen.queryByText("late a") === null, true);
 
   openPreview();
   fireEvent.click(
@@ -19115,8 +18651,7 @@ test("App keeps a review through a missing history page and closes it only after
       content: "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-before\n+after\n",
     }),
   );
-  const change = () =>
-    document.querySelector('#task-panel [data-change-id="change-a"]');
+  const change = () => reviewedFile("a.txt") ?? null;
   await waitFor(() => assert.ok(change() !== null));
   const source = fixture.snapshot.tasks[0];
   const older = source.runs[0];
@@ -19138,16 +18673,19 @@ test("App keeps a review through a missing history page and closes it only after
   source.activeOperation = null;
   source.pendingUi = null;
   await publishAppFixture(fixture);
+  // The turn left the loaded history, and its review needs none of it.
   await waitFor(() =>
-    assert.equal(
-      Boolean(
-        document.querySelector('[data-run-id="11"]') &&
-        document.querySelector('[data-run-id="7"]'),
+    assert.deepEqual(
+      ["11", "7"].map(
+        (id) => document.querySelector(`[data-run-id="${id}"]`) !== null,
       ),
-      true,
+      [true, false],
     ),
   );
   assert.ok(change() !== null);
+  await waitFor(() =>
+    assert.ok(within(change()).queryByText("after") !== null),
+  );
   assert.ok(
     within(document.querySelector("#task-panel")).queryByRole("status", {
       busy: true,
