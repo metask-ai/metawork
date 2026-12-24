@@ -400,6 +400,14 @@ export function useTaskPanel({
       ),
     [client, webPages],
   );
+  // A new connection comes with no page: the Host closed the old one's. That
+  // is known before the tabs go, so none of them is closed again.
+  const pagesGeneration = useRef(generation);
+  useEffect(() => {
+    if (pagesGeneration.current === generation) return;
+    pagesGeneration.current = generation;
+    webPages.reset();
+  }, [generation, webPages]);
   useEffect(() => {
     webPages.retain(
       new Set(
@@ -424,7 +432,6 @@ export function useTaskPanel({
     target.clearTarget();
     previews.clear();
     fileChanges.clear();
-    webPages.reset();
     openers.current.clear();
   }, [generation]);
   useEffect(() => {

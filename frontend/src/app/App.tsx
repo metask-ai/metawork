@@ -850,14 +850,11 @@ function AppContent() {
     search.hostQuery,
     search.cursor,
   ]);
-  // The native shortcut that opens Settings (app/navigation.ts).
+  // The native shortcuts (app/navigation.ts).
   useEffect(() => {
     if (!client.available()) return;
-    return client.onShortcut((detail) => {
-      if (detail.id !== "settings.open") return;
-      navigation.settingsShortcut();
-    });
-  }, [client, navigation.settingsShortcut]);
+    return client.onShortcut((detail) => navigation.shortcut(detail.id));
+  }, [client, navigation.shortcut]);
   useEffect(() => {
     if (
       !snapshot.newTaskAdmission.available ||

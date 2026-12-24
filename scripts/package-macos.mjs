@@ -466,6 +466,23 @@ function verifyPlist(appPath) {
       throw new Error(`Info.plist ${key} is ${actual}, expected ${expected}`);
     }
   }
+  verifyTransportSecurity(
+    run(
+      "/usr/bin/plutil",
+      ["-extract", "NSAppTransportSecurity", "json", "-o", "-", plist],
+      { capture: true },
+    ).stdout,
+  );
+}
+
+/** Only web content may load http; the app's own connections may not. */
+export function verifyTransportSecurity(extracted) {
+  const expected = { NSAllowsArbitraryLoadsInWebContent: true };
+  const actual = JSON.stringify(JSON.parse(extracted));
+  if (actual !== JSON.stringify(expected))
+    throw new Error(
+      `Info.plist NSAppTransportSecurity is ${actual}, expected ${JSON.stringify(expected)}`,
+    );
 }
 
 function verifyDeveloperIdDiskImageSignature(targetPath, identity) {

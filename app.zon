@@ -6,6 +6,8 @@
     .publisher = "Hangzhou Yuan Renwu Technology Co., Ltd.",
     .version = "0.3.11",
     .minimum_os_version = .{ .macos = "13.0" },
+    // Lets the Task panel's web pages load http sites; nothing else may.
+    .info_plist = .{ .macos = "packaging/macos/Info.plist" },
     .external_bin = .{
         .{ .path = "zig-out/macos-package-inputs/rg", .platforms = .{"macos"} },
     },
@@ -45,7 +47,10 @@
         .{ .scheme = "metawork", .role = "viewer" },
     },
     .shortcuts = .{
+        // Native, so they also answer while a web page has the keyboard.
         .{ .id = "settings.open", .key = ",", .modifiers = .{"primary"} },
+        .{ .id = "search.open", .key = "k", .modifiers = .{"primary"} },
+        .{ .id = "task.new", .key = "n", .modifiers = .{"primary"} },
     },
     .bridge = .{
         .commands = .{

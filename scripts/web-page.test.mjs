@@ -1,0 +1,335 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { decodeWebPageEvent } from "../frontend/src/contracts/web-page.ts";
+import {
+  typedWebAddress,
+  webPageAddress,
+} from "../frontend/src/features/task-panel/web-page-address.ts";
+import { webPageStage } from "../frontend/src/features/task-panel/web-page-area.ts";
+import { WebPages } from "../frontend/src/features/task-panel/web-pages.ts";
+
+test("what the user types becomes an address only when it is one", () => {
+  for (const [typed, address] of [
+    ["example.com", "https://example.com/"],
+    ["  example.com/a?b=1#c ", "https://example.com/a?b=1#c"],
+    ["example.com:8443/a", "https://example.com:8443/a"],
+    ["http://example.com", "http://example.com/"],
+    ["HTTPS://Example.com/A", "https://example.com/A"],
+    ["localhost", "http://localhost/"],
+    ["localhost:5173/app", "http://localhost:5173/app"],
+    ["127.0.0.1:3000", "http://127.0.0.1:3000/"],
+    ["[::1]:3000", "http://[::1]:3000/"],
+    ["192.168.1.1", "https://192.168.1.1/"],
+    ["https://localhost:8443", "https://localhost:8443/"],
+    ["例子.中国/路径", "https://xn--fsqu00a.xn--fiqs8s/%E8%B7%AF%E5%BE%84"],
+    ["http://intranet/a", "http://intranet/a"],
+  ])
+    assert.equal(typedWebAddress(typed), address, typed);
+  for (const typed of [
+    "",
+    "   ",
+    "weather today",
+    "weather",
+    "3.14",
+    "file:///C:/a.html",
+    "C:\\a.html",
+    "/a/b",
+    "javascript:alert(1)",
+    "data:text/html,x",
+    "mailto:a@example.com",
+    "metawork://settings",
+    "user@example.com",
+    "https://user:secret@example.com",
+    "https://example.com\\@evil.example",
+    "example.com:99999",
+    "https://",
+    `https://example.com/${"a".repeat(4096)}`,
+  ])
+    assert.equal(typedWebAddress(typed), null, typed);
+});
+
+test("only an absolute web link of the conversation opens beside it", () => {
+  assert.equal(
+    webPageAddress("https://example.com/a b"),
+    "https://example.com/a%20b",
+  );
+  for (const href of [
+    "docs/help",
+    "#part",
+    "//example.com",
+    "https:example.com",
+    "mailto:a@example.com",
+    "https://user@example.com",
+  ])
+    assert.equal(webPageAddress(href), null, href);
+});
+
+const still = {
+  rect: { left: 700.2, top: 90, right: 1100, bottom: 700 },
+  resizing: false,
+  moving: false,
+  popup: false,
+  overlapped: false,
+  inert: false,
+  scale: 1.5,
+};
+
+test("one rule decides where a page stands and when it makes way", () => {
+  const shown = webPageStage(still, false);
+  assert.equal(shown.covered, false);
+  // Whole device pixels: 700.2 CSS pixels are 1050.3 of them.
+  assert.equal(shown.bounds.x, 700);
+  assert.equal(shown.bounds.width, 400);
+  assert.equal(shown.bounds.scale, 1.5);
+  for (const cover of ["resizing", "moving", "popup", "overlapped", "inert"])
+    assert.equal(
+      webPageStage({ ...still, [cover]: true }, false).covered,
+      true,
+      cover,
+    );
+  // The page follows the window's own edge instead of blinking.
+  assert.equal(webPageStage({ ...still, moving: true }, true).covered, false);
+  assert.equal(webPageStage({ ...still, popup: true }, true).covered, true);
+  assert.equal(webPageStage({ ...still, rect: null }, false), null);
+});
+
+const bounds = { x: 700, y: 90, width: 400, height: 600, scale: 1 };
+const visible = { bounds, covered: false };
+const covered = { bounds, covered: true };
+
+/** A Host that records each request and answers when told to. */
+function fakeHost(answers = {}) {
+  const sent = [];
+  const waiting = [];
+  const request =
+    (name) =>
+    (...args) => {
+      sent.push([name, ...args]);
+      const answer = answers[name] ?? "accepted";
+      if (answer !== "wait") return Promise.resolve(answer);
+      return new Promise((resolve) => waiting.push(resolve));
+    };
+  return {
+    sent,
+    waiting,
+    answers,
+    take() {
+      return sent.splice(0);
+    },
+    host: {
+      open: request("open"),
+      place: request("place"),
+      act: request("act"),
+      close: request("close"),
+    },
+  };
+}
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+const state = (pageId, value = {}) => ({
+  generation: "1",
+  pageId,
+  kind: "state",
+  state: {
+    address: "https://example.com/",
+    title: "",
+    loading: false,
+    canGoBack: false,
+    canGoForward: false,
+    problem: null,
+    ...value,
+  },
+});
+
+test("a page opens once its tab has room and shows only while nothing covers it", async () => {
+  const fake = fakeHost();
+  const pages = new WebPages(fake.host);
+  const id = pages.create("https://example.com/");
+  await settle();
+  assert.deepEqual(fake.take(), []);
+  pages.show(id, covered);
+  await settle();
+  assert.deepEqual(fake.take(), [["open", id, "https://example.com/", bounds]]);
+  pages.show(id, visible);
+  await settle();
+  pages.show(id, visible);
+  await settle();
+  assert.deepEqual(fake.take(), [["place", id, bounds]]);
+  pages.show(id, covered);
+  pages.show(id, visible);
+  pages.hide(id);
+  await settle();
+  assert.deepEqual(fake.take(), [
+    ["place", id, null],
+    ["place", id, bounds],
+    ["place", id, null],
+  ]);
+  pages.retain(new Set());
+  await settle();
+  assert.deepEqual(fake.take(), [["close", id]]);
+  assert.deepEqual(pages.get(), {});
+});
+
+test("a page that moves sends its latest place, and hiding never waits", async () => {
+  const fake = fakeHost();
+  const pages = new WebPages(fake.host);
+  const id = pages.create("https://example.com/");
+  pages.show(id, covered);
+  await settle();
+  fake.take();
+  fake.answers.place = "wait";
+  const at = (x) => ({ bounds: { ...bounds, x }, covered: false });
+  pages.show(id, at(1));
+  pages.show(id, at(2));
+  pages.show(id, at(3));
+  assert.deepEqual(fake.take(), [["place", id, { ...bounds, x: 1 }]]);
+  fake.waiting.shift()("accepted");
+  await settle();
+  assert.deepEqual(fake.take(), [["place", id, { ...bounds, x: 3 }]]);
+  pages.show(id, covered);
+  assert.deepEqual(fake.take(), [["place", id, null]]);
+});
+
+test("the address shown is the Host's, and one asked for until it answers", async () => {
+  const fake = fakeHost({ open: "wait" });
+  const pages = new WebPages(fake.host);
+  const id = pages.create(null);
+  pages.show(id, visible);
+  assert.deepEqual(fake.take(), []);
+  pages.navigate(id, "https://a.example/");
+  pages.navigate(id, "https://b.example/");
+  assert.equal(fake.take().length, 1);
+  pages.receive(state(id, { address: "https://a.example/", loading: true }));
+  assert.equal(pages.get()[id].address, "https://b.example/");
+  assert.equal(pages.get()[id].loading, true);
+  fake.waiting.shift()("accepted");
+  await settle();
+  assert.deepEqual(fake.take()[0], ["open", id, "https://b.example/", bounds]);
+  fake.waiting.shift()("accepted");
+  await settle();
+  pages.receive(
+    state(id, { address: "https://c.example/login", title: "Bank" }),
+  );
+  assert.equal(pages.get()[id].address, "https://c.example/login");
+  pages.receive(state(id, { address: null }));
+  assert.equal(pages.get()[id].address, null);
+  // Another connection's or an unknown page changes nothing.
+  pages.receive(state("99", { title: "x" }));
+  assert.equal(pages.get()["99"], undefined);
+});
+
+test("a released page loads again when its tab is shown", async () => {
+  const fake = fakeHost();
+  const pages = new WebPages(fake.host);
+  const id = pages.create("https://example.com/");
+  pages.show(id, visible);
+  await settle();
+  pages.receive(state(id, { address: "https://example.com/now" }));
+  pages.hide(id);
+  pages.receive({ generation: "1", pageId: id, kind: "released" });
+  await settle();
+  fake.take();
+  pages.show(id, visible);
+  await settle();
+  assert.deepEqual(fake.take(), [
+    ["open", id, "https://example.com/now", bounds],
+    ["place", id, bounds],
+  ]);
+  // The Host may have released it before the event arrived.
+  fake.answers.act = "missing";
+  pages.act(id, "back");
+  await settle();
+  assert.deepEqual(
+    fake.take().map(([name]) => name),
+    ["act", "open", "place"],
+  );
+});
+
+test("an address the Host cannot open leaves no page behind and can be tried again", async () => {
+  const fake = fakeHost();
+  const pages = new WebPages(fake.host);
+  const id = pages.create("https://example.com/");
+  pages.show(id, visible);
+  await settle();
+  fake.take();
+  fake.answers.open = "unavailable";
+  pages.navigate(id, "https://b.example/");
+  await settle();
+  assert.deepEqual(
+    fake.take().map(([name]) => name),
+    ["open", "close"],
+  );
+  assert.equal(pages.get()[id].problem, "unavailable");
+  fake.answers.open = "accepted";
+  pages.act(id, "reload");
+  await settle();
+  assert.deepEqual(
+    fake.take().map(([name]) => name),
+    ["open", "place"],
+  );
+  assert.equal(pages.get()[id].problem, null);
+});
+
+test("a refused download is said until the page loads again; a new connection forgets every page", async () => {
+  const fake = fakeHost();
+  const pages = new WebPages(fake.host);
+  const opened = [];
+  pages.onNewWindow = (...args) => opened.push(args);
+  const id = pages.create("https://example.com/");
+  pages.show(id, visible);
+  await settle();
+  const event = { generation: "1", pageId: id };
+  pages.receive({ ...event, kind: "download_refused" });
+  assert.equal(pages.get()[id].downloadRefused, true);
+  pages.receive(state(id, { title: "Still here" }));
+  assert.equal(pages.get()[id].downloadRefused, true);
+  pages.receive(state(id, { loading: true }));
+  assert.equal(pages.get()[id].downloadRefused, false);
+  pages.receive({
+    ...event,
+    kind: "new_window",
+    address: "https://b.example/",
+  });
+  assert.deepEqual(opened, [[id, "https://b.example/"]]);
+  fake.take();
+  pages.reset();
+  pages.retain(new Set());
+  await settle();
+  assert.deepEqual(fake.take(), []);
+});
+
+test("web page events are read strictly", () => {
+  assert.deepEqual(
+    decodeWebPageEvent({
+      generation: "1",
+      pageId: "2",
+      kind: "state",
+      address: null,
+      title: "",
+      loading: true,
+      canGoBack: false,
+      canGoForward: true,
+      problem: "ended",
+    }),
+    {
+      generation: "1",
+      pageId: "2",
+      kind: "state",
+      state: {
+        address: null,
+        title: "",
+        loading: true,
+        canGoBack: false,
+        canGoForward: true,
+        problem: "ended",
+      },
+    },
+  );
+  for (const value of [
+    { generation: "1", pageId: "2", kind: "released", view: "main" },
+    { generation: "1", pageId: "0", kind: "released" },
+    { generation: "1", pageId: "2", kind: "closed" },
+    { generation: "1", pageId: "2", kind: "new_window" },
+  ])
+    assert.throws(() => decodeWebPageEvent(value));
+});

@@ -9,6 +9,7 @@ import {
   type Dispatch,
   type RefObject,
 } from "react";
+import { useEventCallback } from "../components/ui/useEventCallback.ts";
 import type { AppSnapshot } from "../contracts/contracts.ts";
 import type { ModelSetup } from "../features/models/hooks.ts";
 import { useHostConnection, useHostSession } from "../services/react/host.tsx";
@@ -307,35 +308,20 @@ export function useNavigation(input: NavigationInput) {
     }
   }
 
-  // Cmd+K opens search and Cmd+N the new task's draft, except while the
-  // session is unavailable, the model setup is open or a Task is renamed.
-  useEffect(() => {
-    const openSearchOrDraft = (event: KeyboardEvent) => {
-      if (!event.metaKey && !event.ctrlKey) return;
-      const key = event.key.toLowerCase();
-      if (key !== "k" && key !== "n") return;
-      event.preventDefault();
-      if (unavailable || modelSetup.open || renaming) return;
-      if (key === "k") {
-        openSearch();
-      } else {
-        beginNewTask();
-      }
-    };
-    window.addEventListener("keydown", openSearchOrDraft);
-    return () => window.removeEventListener("keydown", openSearchOrDraft);
-  }, [beginNewTask, unavailable, modelSetup.open, openSearch, renaming]);
   /**
-   * The native shortcut that opens Settings, except while the session is
-   * unavailable or a Task is renamed. The App's listener keeps this
-   * function from the render it last subscribed in.
+   * The native shortcuts (`app.zon`): Settings, search and the new task's
+   * draft. Each does nothing while the session is unavailable or a Task is
+   * renamed, and the last two while the model setup is open. The page
+   * itself listens for none of them, so each press arrives once, whether
+   * the interface or a web page beside it has the keyboard.
    */
-  const settingsShortcut = useCallback(() => {
+  const shortcut = useEventCallback((id: string) => {
     if (unavailable || renaming) return;
-    openSettings();
-    // openSettings is this render's, as the listener always had it.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [unavailable, renaming]);
+    if (id === "settings.open") openSettings();
+    if (modelSetup.open) return;
+    if (id === "search.open") openSearch();
+    if (id === "task.new") beginNewTask();
+  });
 
   /**
    * A system notification asks to open a Task. It goes ahead in its own
@@ -474,7 +460,7 @@ export function useNavigation(input: NavigationInput) {
     closeSearch,
     showSearchResult,
     restoreSearchFocus,
-    settingsShortcut,
+    shortcut,
     taskOpenRequested,
     notificationTaskMissing,
     dismissNotificationTaskMissing:
