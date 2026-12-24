@@ -5887,6 +5887,107 @@ test("keyboard history paging works at the top without consuming nested scroll o
   assert.equal(loads, 1);
 });
 
+test("text selected across an audio player quotes the reply and nothing of the player, which keeps its file menu", async (ctx) => {
+  // jsdom lays nothing out: a selection is drawn over the first 100 pixels.
+  window.Range.prototype.getClientRects = () => [
+    { left: 0, top: 0, right: 100, bottom: 100 },
+  ];
+  ctx.after(() => delete window.Range.prototype.getClientRects);
+  const added = [];
+  const speech = {
+    id: "01".repeat(16),
+    displayPath: "generated-audio/speech.mp3",
+    kind: "audio",
+    anchor: null,
+    sizeBytes: "417",
+    redacted: false,
+  };
+  const view = render(
+    createElement(
+      FileMenuProvider,
+      {
+        value: {
+          connected: true,
+          canReference: true,
+          perform: async () => null,
+        },
+      },
+      taskContentElement(
+        task({
+          runs: [
+            run({
+              outputs: [speech],
+              output: { ...run().output, response: "Here is the audio" },
+            }),
+            run({
+              id: "10",
+              input: { kind: "text", text: "Make it shorter", redacted: false },
+              output: { ...run().output, response: "Done" },
+            }),
+          ],
+        }),
+        "1",
+        {
+          outputsEnabled: true,
+          quotesAvailable: true,
+          onAddQuotes: (quotes) => added.push(...quotes),
+          loadFilePreview: async () => ({
+            state: "ready",
+            content: "",
+            truncated: false,
+            redacted: false,
+            audio: {
+              src: "blob:speech",
+              bytes: null,
+              valid: () => true,
+              subscribe: () => () => {},
+            },
+          }),
+        },
+      ),
+    ),
+  );
+  const player = await within(view.container).findByRole("group", {
+    name: "speech.mp3",
+  });
+  assert.match(player.textContent, /speech\.mp3.*0:00/);
+  const before = screen.getByText("Here is the audio");
+  const after = screen.getByText("Make it shorter");
+  // The player reads between the two, so the selection holds it.
+  assert.ok(
+    before.compareDocumentPosition(player) & Node.DOCUMENT_POSITION_FOLLOWING &&
+      player.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+  const rightClick = (element) =>
+    act(async () => {
+      const at = { button: 2, clientX: 10, clientY: 10 };
+      fireEvent.mouseDown(element, at);
+      fireEvent.contextMenu(element, at);
+    });
+  const selection = document.getSelection();
+  const select = () =>
+    selection.setBaseAndExtent(before.firstChild, 0, after.firstChild, 15);
+  select();
+  assert.match(selection.toString(), /speech\.mp3/);
+  await rightClick(after);
+  await act(async () =>
+    fireEvent.click(screen.getByRole("menuitem", { name: "Add to chat" })),
+  );
+  assert.deepEqual(added, [
+    { source: "assistant", text: "Here is the audio" },
+    { source: "user", text: "Make it shorter" },
+  ]);
+  await waitFor(() => assert.equal(screen.queryAllByRole("menu").length, 0));
+
+  select();
+  await rightClick(player);
+  assert.deepEqual(
+    screen.getAllByRole("menu").map((menu) => menu.getAttribute("aria-label")),
+    ["File actions"],
+  );
+  selection.removeAllRanges();
+});
+
 test("the keys and the wheel of a menu do not page the conversation it is in", async () => {
   let loads = 0;
   render(
