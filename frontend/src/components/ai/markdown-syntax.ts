@@ -14,27 +14,42 @@ import remarkMath from "remark-math";
 import type { PluggableList, Processor } from "unified";
 
 // Markdown finds the end of a bare URL, and of `**`, by the space that follows
-// it. Chinese puts none there, so the rules below also accept its punctuation.
+// it. Chinese puts none there, so the rules below also accept what it does put.
 
 type Transform = NonNullable<FromMarkdownExtension["transforms"]>[number];
 
-// ASCII punctuation is left to GFM, which already knows when it ends a URL.
+// Punctuation, and the full-width symbols Chinese uses as such: `～`, `｜`. Not
+// the middle dot, hyphens and en dash, which article addresses contain, as in
+// `/wiki/列奥纳多·达·芬奇`. ASCII is left to GFM, which knows when it ends a URL.
+const urlEnd =
+  /(?![\0-\x7f\u00b7\u2010-\u2013])\p{P}|(?=[\uff00-\uffef])\p{S}/u;
+
 function endsUrl(code: Code): boolean {
-  return (
-    code !== null && code > 127 && /\p{P}/u.test(String.fromCharCode(code))
-  );
+  return code !== null && code > 127 && urlEnd.test(String.fromCharCode(code));
 }
 
-/// Runs a GFM URL construct as if the text ended where `endsUrl` says, so GFM's
-/// own rules decide the rest: `**` or `.` before that point is not in the URL.
+const asterisk = 42;
+const tilde = 126;
+
+/// Runs a GFM URL construct as if the text ended where a URL in Chinese text
+/// does, so GFM's own rules decide the rest: `**` or `.` before that point is
+/// not in the URL. That is at what `endsUrl` accepts, and at any non-ASCII
+/// character after `*` or `~~`, which close there: `**https://example.com**即可`.
 /// Only the construct sees that end. Whatever goes back to micromark gets the
 /// real character, which its development build asserts.
-function endingAtPunctuation(construct: Construct): Construct {
+function endingInChinese(construct: Construct): Construct {
   return {
     ...construct,
     tokenize(effects, ok, nok) {
       let code: Code = null;
       let left = false;
+      let last: Code = null;
+      let beforeLast: Code = null;
+      const ended = (next: Code) =>
+        endsUrl(next) ||
+        (next !== null &&
+          next > 127 &&
+          (last === asterisk || (last === tilde && beforeLast === tilde)));
       // Calls into micromark, whose next state is then its own.
       const leave =
         (state: State): State =>
@@ -49,7 +64,7 @@ function endingAtPunctuation(construct: Construct): Construct {
         (real) => {
           code = real;
           left = false;
-          const next = state(endsUrl(real) ? null : real);
+          const next = state(ended(real) ? null : real);
           return left || !next ? next : read(next);
         };
       const nested =
@@ -57,7 +72,7 @@ function endingAtPunctuation(construct: Construct): Construct {
         (part, onOk, onNok) =>
           leave(
             run(
-              endingAtPunctuation(part as Construct),
+              endingInChinese(part as Construct),
               read(onOk),
               onNok && read(onNok),
             ),
@@ -69,6 +84,11 @@ function endingAtPunctuation(construct: Construct): Construct {
             ...effects,
             attempt: nested(effects.attempt),
             check: nested(effects.check),
+            consume(next) {
+              beforeLast = last;
+              last = next;
+              effects.consume(next);
+            },
           },
           leave(ok),
           leave(nok),
@@ -78,16 +98,36 @@ function endingAtPunctuation(construct: Construct): Construct {
   };
 }
 
-// A URL up to white space or to what `endsUrl` accepts. The two character
-// classes must not overlap, or a long run would backtrack.
-const urlRun = /(?:https?:\/\/|www\.)(?:[!-~]|[^\0-\x7f\s\p{P}])*/giu;
+// A URL up to white space or to where `endingInChinese` ends it. No two
+// alternatives may match the same text, or a long run would backtrack.
+const urlRun = new RegExp(
+  "(?:https?://|www\\.)(?:" +
+    [
+      "[!-)+-}]",
+      "\\*+(?![*]|[^\\0-\\x7f])",
+      "~(?!~)",
+      "~~+(?!~|[^\\0-\\x7f])",
+      `(?!${urlEnd.source})[^\\0-\\x7f\\s]`,
+    ].join("|") +
+    ")*",
+  "giu",
+);
 
 function cutAfterUrls(value: string): string[] {
   const pieces: string[] = [];
   let start = 0;
   for (const match of value.matchAll(urlRun)) {
-    const end = match.index + match[0].length;
-    if (end === value.length || !endsUrl(value.charCodeAt(end))) continue;
+    let end = match.index + match[0].length;
+    const next = value.codePointAt(end);
+    // After ASCII, other than a marker that closes, GFM needs no help.
+    if (
+      next === undefined ||
+      (next < 128 && next !== asterisk && next !== tilde)
+    )
+      continue;
+    // GFM's constructs leave these out of a URL that ends here; its second
+    // search would not.
+    while ("*_~".includes(value[end - 1])) end -= 1;
     pieces.push(value.slice(start, end));
     start = end;
   }
@@ -136,8 +176,8 @@ function linkingCutText(link: Transform): Transform {
   };
 }
 
-/// GFM, except that a bare URL also ends at non-ASCII punctuation, and one `~`
-/// is a character: Chinese writes ranges with it, as in `3~5天`.
+/// GFM, except that a bare URL ends where Chinese text goes on, and one `~` is a
+/// character: Chinese writes ranges with it, as in `3~5天`.
 function remarkGfmForChinese(this: Processor): void {
   remarkGfm.call(this, { singleTilde: false });
   // Both were created by the call above, so changing them reaches no other
@@ -149,7 +189,7 @@ function remarkGfmForChinese(this: Processor): void {
   for (const [code, constructs] of Object.entries(text))
     text[code] = constructs.map((construct) =>
       construct.name === "protocolAutolink" || construct.name === "wwwAutolink"
-        ? endingAtPunctuation(construct)
+        ? endingInChinese(construct)
         : construct,
     );
   for (const extension of nodes)

@@ -165,6 +165,62 @@ test("a bare URL ends at Chinese punctuation", async () => {
   ]);
 });
 
+test("a bare URL ends before emphasis that closes against Chinese text", async () => {
+  const site = link("https://example.com");
+  const app = link("https://example.com/app");
+  const old = link("https://example.com/old");
+  const www = link("http://www.example.com", "www.example.com");
+  await rendersAs([
+    ["访问**https://example.com**即可", `访问<strong>${site}</strong>即可`],
+    [
+      "**请打开https://example.com/app**然后登录",
+      `<strong>请打开${app}</strong>然后登录`,
+    ],
+    ["~~https://example.com/old~~已停用", `<del>${old}</del>已停用`],
+    ["*https://example.com*即可", `<em>${site}</em>即可`],
+    [
+      "***https://example.com/app***即可",
+      `<em><strong>${app}</strong></em>即可`,
+    ],
+    ["访问**www.example.com**即可", `访问<strong>${www}</strong>即可`],
+    ["**见https://example.com/app.**然后", `<strong>见${app}.</strong>然后`],
+    // One `~` belongs to the URL, as do markers that ASCII text follows.
+    ["https://example.com/~用户/主页", link("https://example.com/~用户/主页")],
+    ["https://example.com/a*b~~c", link("https://example.com/a*b~~c")],
+    ["**https://example.com**next", `**${link("https://example.com**next")}`],
+  ]);
+});
+
+test("a bare URL keeps the dots and hyphens of an article address", async () => {
+  const people = link("https://zh.wikipedia.org/wiki/列奥纳多·达·芬奇");
+  const economy = link(
+    "https://en.wikipedia.org/wiki/Cobb–Douglas_production_function",
+  );
+  await rendersAs([
+    ["https://zh.wikipedia.org/wiki/列奥纳多·达·芬奇", people],
+    ["[https://zh.wikipedia.org/wiki/列奥纳多·达·芬奇，b", `[${people}，b`],
+    ["https://en.wikipedia.org/wiki/Cobb–Douglas_production_function", economy],
+    [
+      "https://example.com/a\u2010b\u2011c\u2012d",
+      link("https://example.com/a\u2010b\u2011c\u2012d"),
+    ],
+    ["https://example.com/a——说明", `${link("https://example.com/a")}——说明`],
+  ]);
+});
+
+test("a bare URL ends at full-width symbols, not at arrows or emoji", async () => {
+  const a = link("https://example.com/a");
+  await rendersAs([
+    ["https://example.com｜说明", `${link("https://example.com")}｜说明`],
+    ...[..."～｜＋＝＜＞"].map((symbol) => [
+      `https://example.com/a${symbol}说明`,
+      `${a}${symbol}说明`,
+    ]),
+    ["https://example.com/a→b", link("https://example.com/a→b")],
+    ["https://example.com/🎉x", link("https://example.com/🎉x")],
+  ]);
+});
+
 test("a bare URL that only GFM's second search finds ends there too", async () => {
   const a = link("https://example.com/a");
   const b = link("https://example.com/b");
@@ -175,6 +231,16 @@ test("a bare URL that only GFM's second search finds ends there too", async () =
     ["[参考：https://example.com/a，b]", `[参考：${a}，b]`],
     ["（www.example.com）。", `（${www}）。`],
     ["[https://foo，b", "[https://foo，b"],
+    ["[https://example.com/a**即可", `[${a}**即可`],
+    ["[https://example.com/a~~已停用", `[${a}~~已停用`],
+    ["[https://example.com/a**，b", `[${a}**，b`],
+    ["[https://example.com/a｜b", `[${a}｜b`],
+    ["[https://example.com/a\u3000b", `[${a}\u3000b`],
+    [
+      "[https://example.com/~用户，b",
+      `[${link("https://example.com/~用户")}，b`,
+    ],
+    ["[访问**https://example.com/a**即可", `[访问<strong>${a}</strong>即可`],
   ]);
 });
 

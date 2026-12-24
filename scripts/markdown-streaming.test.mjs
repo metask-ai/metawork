@@ -57,7 +57,7 @@ const cases = {
   math: "intro\n\n$$\nx^2\n+y\n$$\n\n```math\na+b\n```\n\n$$\nnot closed",
   gfm: "<section>\nhidden\n</section>\n\n- [x] ~~old~~\n- [ ] https://example.org/foo",
   chinese:
-    "**https://example.com/a**，看**《说明》**再做。\n\n- [https://example.com/b，约3~5天\n- 原价~~“100”~~现价\n\n**注意：**$$x$$（www.example.com）。",
+    "**https://example.com/a**，看**《说明》**再做。\n\n- [https://example.com/b，约3~5天\n- 原价~~“100”~~现价\n\n**注意：**$$x$$（www.example.com）。\n\n访问**https://example.com**即可，~~https://example.com/~用户~~已停用",
   definition: "[use][a]\n\nbody\n\n[a]: https://example.com",
   footnote: "see[^1]\n\nbody\n\n[^1]: note",
   nestedDefinitions:
