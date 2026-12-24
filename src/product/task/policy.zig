@@ -1461,94 +1461,6 @@ pub fn latestOutputContent(task: *const task_state.Task, output: *const task_sta
     return output.digest;
 }
 
-pub const OutputVersion = struct {
-    /// From 1, over the visible Runs. A Run that left the file as the one
-    /// before it did adds no version.
-    number: u32,
-    /// Null when what the Run left was not recorded.
-    content: ?task_state.OutputRecord.Digest,
-};
-
-/// A version under the Run that made it.
-pub const MadeOutputVersion = struct { run_id: u64, version: OutputVersion };
-
-/// What the visible Runs left at a conversation's output, in Run order.
-pub const OutputVersions = struct {
-    task: *const task_state.Task,
-    output: *const task_state.OutputRecord,
-    index: usize = 0,
-    version: OutputVersion = .{ .number = 0, .content = null },
-
-    pub const Left = struct {
-        run_id: u64,
-        version: OutputVersion,
-        /// False for a Run that left the version of the one before it.
-        new: bool,
-    };
-
-    pub fn next(self: *OutputVersions) ?Left {
-        while (self.index < self.task.durable.runs.len) {
-            defer self.index += 1;
-            const run = &(self.task.durable.runs[self.index] orelse continue);
-            if (!runProjected(self.task, run)) continue;
-            const left = leftContent(run, self.output) orelse continue;
-            const unknown_update = left.updated and left.digest == null;
-            const new = self.version.number == 0 or unknown_update or !std.meta.eql(self.version.content, left.digest);
-            self.version = .{ .number = self.version.number + @intFromBool(new), .content = left.digest };
-            return .{ .run_id = run.id, .version = self.version, .new = new };
-        }
-        return null;
-    }
-
-    /// How many versions there are. Ends the iteration.
-    pub fn count(self: *OutputVersions) u32 {
-        while (self.next()) |_| {}
-        return self.version.number;
-    }
-};
-
-/// Every version of a conversation's output, from the first.
-pub fn madeOutputVersions(allocator: std.mem.Allocator, task: *const task_state.Task, output: *const task_state.OutputRecord) std.mem.Allocator.Error![]MadeOutputVersion {
-    var made: std.ArrayList(MadeOutputVersion) = .empty;
-    errdefer made.deinit(allocator);
-    var versions: OutputVersions = .{ .task = task, .output = output };
-    while (versions.next()) |left| if (left.new) try made.append(allocator, .{ .run_id = left.run_id, .version = left.version });
-    return made.toOwnedSlice(allocator);
-}
-
-/// Which version of a conversation's output a visible Run left. Null when the
-/// Run left none.
-pub fn outputVersion(task: *const task_state.Task, output: *const task_state.OutputRecord, run_id: u64) ?OutputVersion {
-    var versions: OutputVersions = .{ .task = task, .output = output };
-    while (versions.next()) |left| if (left.run_id == run_id) return left.version;
-    return null;
-}
-
-/// The contents that are no file's latest any more, oldest first by the last
-/// Run that left them: what may go when a Task's copies hold too much.
-pub fn earlierOutputContents(allocator: std.mem.Allocator, task: *const task_state.Task) std.mem.Allocator.Error![][32]u8 {
-    var seen: std.AutoArrayHashMapUnmanaged([32]u8, void) = .empty;
-    defer seen.deinit(allocator);
-    for (task.durable.runs) |*entry| if (entry.*) |*run| {
-        if (!runProjected(task, run)) continue;
-        for (run.outputs.items) |*output| {
-            if (conversationOutput(task, output) != output) continue;
-            if (latestOutputContent(task, output, null)) |content| try seen.put(allocator, content.sha256, {});
-        }
-    };
-    const latest_count = seen.count();
-    var index = task.durable.runs.len;
-    while (index > 0) {
-        index -= 1;
-        const run = &(task.durable.runs[index] orelse continue);
-        for (run.outputs.items) |*output| if (output.digest) |content| try seen.put(allocator, content.sha256, {});
-        for (run.updated_outputs) |*updated| if (updated.digest()) |content| try seen.put(allocator, content.sha256, {});
-    }
-    const oldest = try allocator.dupe([32]u8, seen.keys()[latest_count..]);
-    std.mem.reverse([32]u8, oldest);
-    return oldest;
-}
-
 pub fn outputRegistrationCandidate(task: *const task_state.Task, run: *const task_state.RunRecord, change: *const task_state.FileChangeView) bool {
     return task.deletion == .idle and task.read_only_history == null and runProjected(task, run) and
         task_state.productTerminalPayload(run) != null and !change.redacted and
@@ -3728,7 +3640,7 @@ test "conversation output identity survives different bytes, follows Run visibil
     try std.testing.expectEqual(@as(u64, 11), latestOutput(&task, &first[0]).digest.?.size_bytes);
 }
 
-test "a version is what a Run left in a delivered file, shown again or not, and the same content is no new one" {
+test "an output's latest content is what the last visible Run left in the file, shown again or not" {
     const id = std.fmt.bytesToHex(@as([16]u8, @splat(1)), .lower);
     const content = struct {
         fn of(byte: u8) task_state.OutputRecord.Digest {
@@ -3760,31 +3672,16 @@ test "a version is what a Run left in a delivered file, shown again or not, and 
     task.durable.runs = &runs;
     const output = &delivered[0];
 
-    try std.testing.expectEqual(OutputVersion{ .number = 1, .content = content(1) }, outputVersion(&task, output, 1).?);
-    try std.testing.expectEqual(OutputVersion{ .number = 1, .content = content(1) }, outputVersion(&task, output, 2).?);
-    try std.testing.expectEqual(OutputVersion{ .number = 2, .content = content(3) }, outputVersion(&task, output, 3).?);
-    try std.testing.expectEqual(OutputVersion{ .number = 3, .content = null }, outputVersion(&task, output, 4).?);
-    // An edited message took this turn's place, and this one left no such file.
-    try std.testing.expect(outputVersion(&task, output, 5) == null);
-    try std.testing.expect(outputVersion(&task, output, 7) == null);
-    try std.testing.expectEqual(OutputVersion{ .number = 4, .content = content(6) }, outputVersion(&task, output, 6).?);
+    // Up to each Run: what is not recorded, was replaced or is of another file
+    // leaves what came before it.
+    for ([_]u8{ 1, 1, 3, 3, 3, 6, 6 }, 1..) |expected, run_id|
+        try std.testing.expectEqual(content(expected), latestOutputContent(&task, output, run_id).?);
     try std.testing.expectEqual(content(6), latestOutputContent(&task, output, null).?);
-    // Listed once each, under the Run that made it.
-    const made = try madeOutputVersions(std.testing.allocator, &task, output);
-    defer std.testing.allocator.free(made);
-    try std.testing.expectEqualSlices(MadeOutputVersion, &.{
-        .{ .run_id = 1, .version = .{ .number = 1, .content = content(1) } },
-        .{ .run_id = 3, .version = .{ .number = 2, .content = content(3) } },
-        .{ .run_id = 4, .version = .{ .number = 3, .content = null } },
-        .{ .run_id = 6, .version = .{ .number = 4, .content = content(6) } },
-    }, made);
-    var versions: OutputVersions = .{ .task = &task, .output = output };
-    try std.testing.expectEqual(made.len, versions.count());
+    // Of the Run itself, whatever became of it.
+    try std.testing.expectEqual(content(3), leftContent(&runs[2].?, output).?.digest.?);
+    try std.testing.expect(leftContent(&runs[3].?, output).?.digest == null);
+    try std.testing.expect(leftContent(&runs[6].?, output) == null);
 
-    // What may go: neither file's latest, by when a Run last left it.
-    const earlier = try earlierOutputContents(std.testing.allocator, &task);
-    defer std.testing.allocator.free(earlier);
-    try std.testing.expectEqualDeep(@as([]const [32]u8, &.{ @splat(1), @splat(3), @splat(5) }), earlier);
     runs[5].?.superseded_by_run_id = 7;
     // The update without a content is passed over for the one before it.
     try std.testing.expectEqual(content(3), latestOutputContent(&task, output, null).?);

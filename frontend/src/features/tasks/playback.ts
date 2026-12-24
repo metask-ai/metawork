@@ -88,7 +88,7 @@ export function usePlaybackSource(
         setAnswer({
           id: identity,
           preview: value,
-          asCard: previewNotInline(target, value),
+          asCard: previewNotInline(value),
         });
         return;
       }

@@ -7,9 +7,9 @@ import {
 import { RunFiles } from "./RunFiles.tsx";
 import { RunMedia } from "./RunMedia.tsx";
 import {
+  currentContents,
   menuFile,
-  outputRows,
-  type EarlierOutputs,
+  withCurrentContents,
   type FileDescriber,
   type FilePreviewLoader,
   type FileThumbnailLoader,
@@ -833,14 +833,6 @@ type TaskContentProps = {
     opener: HTMLButtonElement,
   ) => void;
   onShowOutputs?: (taskId: string, opener: HTMLButtonElement) => void;
-  /** Opens what a Run left in an output that holds other content by now. */
-  onPreviewOutputVersion?: EarlierOutputs["open"];
-  /** Opens an output as it is now. */
-  onPreviewLatestOutput?: (
-    taskId: string,
-    outputId: string,
-    opener: HTMLButtonElement | null,
-  ) => void;
   onReviewFileChanges: (
     taskId: string,
     runId: string,
@@ -894,8 +886,6 @@ export function TaskContent({
   workspaceRoot = null,
   workspaceIdentity: workspace = null,
   onPreviewWorkspaceFile: onPreviewWorkspaceFileProp,
-  onPreviewOutputVersion: onPreviewOutputVersionProp,
-  onPreviewLatestOutput: onPreviewLatestOutputProp,
   loadFilePreview,
   loadFileThumbnail,
   describeFile,
@@ -922,8 +912,6 @@ export function TaskContent({
   const onShowOutputs = useEventCallback(onShowOutputsProp);
   const onPreviewFile = useEventCallback(onPreviewFileProp);
   const onPreviewWorkspaceFile = useEventCallback(onPreviewWorkspaceFileProp);
-  const onPreviewOutputVersion = useEventCallback(onPreviewOutputVersionProp);
-  const onPreviewLatestOutput = useEventCallback(onPreviewLatestOutputProp);
   const onOpenSentAttachment = useEventCallback(onOpenSentAttachmentProp);
   const onReviewFileChanges = useEventCallback(onReviewFileChangesProp);
   const report = useEventCallback(
@@ -1016,15 +1004,6 @@ export function TaskContent({
   const [pendingJump, setPendingJump] = useState<PendingJump | null>(null);
   const [scrollable, setScrollable] = useState(false);
   const rail = useMemo(() => railEntries(runManifest), [runManifest]);
-  const conversationOutputs = task?.conversationOutputs;
-  const outputsCount = useMemo(
-    () =>
-      (conversationOutputs ?? []).reduce(
-        (rows, output) => rows + outputRows(output),
-        0,
-      ),
-    [conversationOutputs],
-  );
   const [editing, setEditing] = useState<{
     taskId: string;
     runId: string;
@@ -2149,15 +2128,13 @@ export function TaskContent({
                 responseDisabled={responseDisabled}
                 fileChangesEnabled={fileChangesEnabled}
                 outputsEnabled={outputsEnabled}
-                outputsCount={outputsCount}
+                outputsCount={task.conversationOutputs?.length ?? 0}
                 onShowOutputs={onShowOutputsProp ? onShowOutputs : undefined}
                 webLink={webLink}
                 workspaceIdentity={workspaceIdentity}
                 workspaceRoot={workspaceRoot}
                 onPreviewWorkspaceFile={onPreviewWorkspaceFile}
-                earlierOutputs={earlierOutputs(task, run)}
-                onPreviewOutputVersion={onPreviewOutputVersion}
-                onPreviewLatestOutput={onPreviewLatestOutput}
+                outputContents={currentContents(task, run)}
                 onCompact={task.compactBlocker === null ? onCompact : undefined}
                 onRetryRun={onRetryRunProp ? onRetryRun : undefined}
                 onContinueRun={onContinueRunProp ? onContinueRun : undefined}
@@ -2232,8 +2209,6 @@ type RunExchangeProps = Pick<
   | "workspaceIdentity"
   | "workspaceRoot"
   | "onPreviewWorkspaceFile"
-  | "onPreviewOutputVersion"
-  | "onPreviewLatestOutput"
   | "onCompact"
   | "onRetryRun"
   | "onContinueRun"
@@ -2256,8 +2231,8 @@ type RunExchangeProps = Pick<
 > & {
   taskId: string;
   outputsCount: number;
-  /** The Run's outputs whose files hold other content by now. */
-  earlierOutputs: string;
+  /** What the files the Run shows hold by now (`currentContents`). */
+  outputContents: string;
   plan: RunReadingPlan;
   isCurrent: boolean;
   latestRunInfo: boolean;
@@ -2284,22 +2259,6 @@ type RunExchangeProps = Pick<
 };
 
 type DisplayEntry = RunReadingEntry | ProcessFold;
-
-/**
- * The ids of a Run's outputs that hold other content now than the Run left,
- * as one string: a later turn leaves the replies it does not touch as they are.
- */
-function earlierOutputs(task: TaskView, run: RunView): string {
-  return run.outputs
-    .filter((output) => {
-      const latest = task.conversationOutputs?.find(
-        (item) => item.id === output.id,
-      );
-      return latest && latest.contentVersion !== output.contentVersion;
-    })
-    .map((output) => output.id)
-    .join(" ");
-}
 
 /** The Metask pages a failed Run's guidance may name, and their words. */
 type MetaskPage = "recharge" | "membership";
@@ -2330,9 +2289,7 @@ const RunExchange = memo(function RunExchange({
   workspaceIdentity,
   workspaceRoot,
   onPreviewWorkspaceFile,
-  earlierOutputs,
-  onPreviewOutputVersion,
-  onPreviewLatestOutput,
+  outputContents,
   onCompact,
   onRetryRun,
   onContinueRun,
@@ -2376,16 +2333,6 @@ const RunExchange = memo(function RunExchange({
 }: RunExchangeProps) {
   const { run, presentation, flow: readingFlow, showRoot } = plan;
   const { locale, t } = useI18n();
-  const earlier = useMemo((): EarlierOutputs => {
-    const ids = new Set(earlierOutputs.split(" "));
-    return {
-      has: (outputId) => ids.has(outputId),
-      open: onPreviewOutputVersion,
-      openLatest:
-        onPreviewLatestOutput &&
-        ((outputId, opener) => onPreviewLatestOutput(taskId, outputId, opener)),
-    };
-  }, [earlierOutputs, onPreviewOutputVersion, onPreviewLatestOutput, taskId]);
   const [, setDisclosureRevision] = useState(0);
   const terminal = run.terminal;
   const wasActive = useRef(false);
@@ -3004,8 +2951,7 @@ const RunExchange = memo(function RunExchange({
               key={securityEpoch}
               taskId={taskId}
               runId={run.id}
-              outputs={entry.outputs}
-              earlier={earlier}
+              outputs={withCurrentContents(entry.outputs, outputContents)}
               enabled={Boolean(synchronized && !responseDisabled)}
               describe={describeFile}
               load={loadFilePreview}
@@ -3039,8 +2985,7 @@ const RunExchange = memo(function RunExchange({
               kind={entry.media}
               taskId={taskId}
               runId={run.id}
-              outputs={entry.outputs}
-              earlier={earlier}
+              outputs={withCurrentContents(entry.outputs, outputContents)}
               segments={run.process.segments}
               toolSource={toolSource}
               active={presentation.active}

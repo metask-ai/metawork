@@ -83,7 +83,6 @@ export const commands = {
   fileAction: "metawork.files.action",
   cancelFileAction: "metawork.files.cancelAction",
   registerOutput: "metawork.outputs.register",
-  outputVersions: "metawork.outputs.versions",
   readRunProcess: "metawork.tasks.process",
   previewFile: "metawork.files.preview",
   describeFile: "metawork.files.describe",

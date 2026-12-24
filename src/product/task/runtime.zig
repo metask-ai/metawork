@@ -35,7 +35,6 @@ const task_view = @import("product_task_view");
 const checkpoint_store = @import("product_task_checkpoint_store");
 const checkpoint_record = @import("product_task_checkpoint_record");
 const file_change_store = @import("product_task_file_change_store");
-const output_store = @import("product_task_output_store");
 const task_execution = @import("product_task_execution");
 const task_attachment = @import("product_task_attachment");
 const task_deletion = @import("product_task_deletion");
@@ -384,7 +383,6 @@ pub const WorkerResources = struct {
         .project_fn = task_execution.projectSanitized,
     },
     checkpoint: task_execution.CheckpointResources,
-    outputs: ?*output_store.Store = null,
 };
 
 pub const WorkspaceOrderEffect = struct {
@@ -742,7 +740,6 @@ pub const ReleaseEffects = struct {
     retire_outside_task_fn: *const fn (*anyopaque, []const u8, protocol.CredentialsScrubbed) void,
     release_projection_bytes_fn: *const fn (*anyopaque, usize) void,
     discard_retry_attachment_fn: ?*const fn (*anyopaque, u64, u64) void = null,
-    outputs: ?*output_store.Store = null,
     /// What Task scrubs its own projections with.
     redaction: RedactionEffects,
 
@@ -1316,6 +1313,8 @@ pub const Runtime = struct {
     test_rebind_close_join_observer: if (@import("builtin").is_test) ?struct { context: *anyopaque, observe_fn: *const fn (*anyopaque) void } else void = if (@import("builtin").is_test) null else {},
     agent_runtime_shutdown_complete: bool = false,
     permission_reviews_closed: bool = false,
+    /// Read by the Run workers.
+    exiting: std.atomic.Value(bool) = .init(false),
     /// How a Session's close gets its thread (Application's binding).
     close_threads: CloseThreads = .{},
     /// The last automatic title request handed to Product Control.
@@ -2194,8 +2193,11 @@ pub const Runtime = struct {
         return input_queue.discardRetrySubmission(self, task_id, operation_id, effects);
     }
 
-    pub fn cancelWaitingInputsForShutdown(self: *Runtime) void {
-        return input_queue.cancelWaitingInputsForShutdown(self);
+    /// The first step of the exit: cuts short the check of a Run's files, which
+    /// the exit would wait for, and cancels what waits to be sent.
+    pub fn beginShutdown(self: *Runtime) void {
+        self.exiting.store(true, .release);
+        input_queue.cancelWaitingInputsForShutdown(self);
     }
 
     pub const WaitingInputScope = input_queue.WaitingInputScope;
@@ -2991,28 +2993,6 @@ pub const Runtime = struct {
             .protocol = run.execution_protocol,
             .model = run.execution_model,
         };
-    }
-
-    /// Which version of an output a Run left. Null when the conversation shows
-    /// no such output in that Run.
-    pub fn outputVersion(self: *const Runtime, task_id: u64, run_id: u64, output_id: [16]u8) ?task_policy.OutputVersion {
-        const task, const output = self.versionedOutput(task_id, output_id) orelse return null;
-        return task_policy.outputVersion(task, output, run_id);
-    }
-
-    /// Every version of an output, from the first. None when the conversation
-    /// shows no such output. The caller owns the list.
-    pub fn outputVersions(self: *const Runtime, allocator: std.mem.Allocator, task_id: u64, output_id: [16]u8) std.mem.Allocator.Error![]task_policy.MadeOutputVersion {
-        const task, const output = self.versionedOutput(task_id, output_id) orelse return &.{};
-        return task_policy.madeOutputVersions(allocator, task, output);
-    }
-
-    fn versionedOutput(self: *const Runtime, task_id: u64, output_id: [16]u8) ?struct { *const task_state.Task, *const task_state.OutputRecord } {
-        const task = self.findConst(task_id) orelse return null;
-        if (task.deletion != .idle) return null;
-        const output = task_policy.outputByIdentity(task, output_id) orelse return null;
-        if (output.redacted or output.locator.len == 0) return null;
-        return .{ task, output };
     }
 
     pub fn outputFileReference(
@@ -4707,7 +4687,6 @@ pub const Runtime = struct {
                 if (run.image_execution) |image| if (!prepareMediaCredentialRelease(effects, &image.candidate, &image.authorization)) continue;
                 if (run.video_execution) |video| if (!prepareMediaCredentialRelease(effects, &video.candidate, &video.authorization)) continue;
                 if (run.audio_execution) |audio| if (!prepareMediaCredentialRelease(effects, &audio.candidate, &audio.authorization)) continue;
-                if (execution.copies_over_limit) if (effects.outputs) |store| self.trimOutputs(store, task);
                 releaseRunEffects(self, run, effects);
                 releaseAutomaticTitle(&execution.automatic_title);
                 freeTrackedOutputs(self.allocator, execution.tracked_outputs);
@@ -4792,33 +4771,6 @@ pub const Runtime = struct {
         const unrestored = self.unrestoredTaskIds(self.allocator) catch return;
         defer self.allocator.free(unrestored);
         store.cleanupOrphans(self.allocator, references.items, self.owned_task_floor, unrestored) catch {};
-    }
-
-    /// The Run's record is complete by now, so what it says is each file's
-    /// latest content really is.
-    fn trimOutputs(self: *Runtime, store: *output_store.Store, task: *const task_state.Task) void {
-        const oldest = task_policy.earlierOutputContents(self.allocator, task) catch return;
-        defer self.allocator.free(oldest);
-        store.trim(task.durable.id, oldest);
-    }
-
-    /// Deletes the copies no Run names. A Task that could not be read may
-    /// name any of them, so then none goes.
-    pub fn cleanupOutputStoreNoFail(self: *Runtime, store: *output_store.Store) void {
-        const unrestored = self.unrestoredTaskIds(self.allocator) catch return;
-        defer self.allocator.free(unrestored);
-        if (unrestored.len != 0) return;
-        var references: output_store.References = .empty;
-        defer references.deinit(self.allocator);
-        for (self.tasks) |entry| if (entry) |task| {
-            for (task.durable.runs) |*slot| if (slot.*) |*run| {
-                for (run.outputs.items) |*output| if (output.digest) |content|
-                    references.put(self.allocator, .{ .task_id = task.durable.id, .sha256 = content.sha256 }, {}) catch return;
-                for (run.updated_outputs) |*output| if (output.digest()) |content|
-                    references.put(self.allocator, .{ .task_id = task.durable.id, .sha256 = content.sha256 }, {}) catch return;
-            };
-        };
-        store.cleanupOrphans(self.allocator, &references, self.owned_task_floor) catch {};
     }
 
     pub fn cleanupFileChangeStoreNoFail(

@@ -11144,43 +11144,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   overflow: hidden;
 }
 
-/* A version's note stays above what the copy shows, or why there is none. */
-.task-panel-content:has(> .file-version-note) {
-  display: flex;
-  flex-direction: column;
-}
-
-.file-version-note {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  font-size: var(--text-label);
-}
-
-.file-version-note button {
-  height: 28px;
-  padding: 0 10px;
-  border: 1px solid var(--ui-border);
-  border-radius: 7px;
-  color: var(--ui-content-primary);
-  background: var(--ui-surface-panel);
-}
-
-.file-version-note button:hover {
-  background: var(--ui-action-hover-surface);
-}
-
-.task-panel-content > .file-version-note {
-  padding: 8px 16px;
-  border-bottom: 1px solid var(--ui-border);
-  color: var(--ui-content-muted);
-}
-
-.task-panel-content > .file-version-note ~ * {
-  min-height: 0;
-  flex: 1;
-}
-
 .task-panel-resource-view {
   display: flex;
   height: 100%;
@@ -12035,14 +11998,6 @@ button.reply-image-open {
   min-height: 64px;
   border-radius: 12px;
 }
-.reply-audio {
-  display: grid;
-  gap: 8px;
-}
-.reply-audio .file-version-note {
-  padding-inline: 14px;
-  color: var(--ui-content-muted);
-}
 .audio-player {
   display: flex;
   align-items: center;
@@ -12386,7 +12341,6 @@ button.reply-image-open {
   .media-lightbox[data-image-motion="open"]
     :is(
       .media-lightbox-close,
-      .media-lightbox-note,
       .media-lightbox-navigation,
       .media-lightbox-toolbar,
       .media-lightbox-state,
@@ -12420,7 +12374,6 @@ button.reply-image-open {
   object-fit: contain;
 }
 .media-lightbox-close,
-.media-lightbox-note,
 .media-lightbox-toolbar {
   position: absolute;
   display: flex;
@@ -12437,13 +12390,6 @@ button.reply-image-open {
   width: 36px;
   height: 36px;
   border-radius: 50%;
-}
-.media-lightbox-note {
-  top: 12px;
-  left: 50%;
-  translate: -50% 0;
-  padding: 4px 4px 4px 12px;
-  white-space: nowrap;
 }
 .media-lightbox-toolbar {
   bottom: 12px;
@@ -13149,78 +13095,6 @@ button.run-output-file,
 }
 .run-output .file-menu-status {
   padding-inline: 9px;
-}
-/* What tells one version from another is below the name, and all of it. */
-.run-output-copy[data-stacked] {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 0;
-}
-.run-output-copy[data-stacked] .run-output-meta {
-  display: block;
-  max-width: none;
-  white-space: normal;
-}
-.run-output-media > .file-type-icon {
-  width: 16px;
-  height: 16px;
-  color: var(--ui-content-muted);
-}
-.output-versions-toggle {
-  display: flex;
-  align-items: center;
-  flex: none;
-  gap: 4px;
-  min-height: 28px;
-  padding-inline: 8px;
-  border-radius: 6px;
-  color: var(--ui-content-muted);
-  font-size: var(--text-label);
-  cursor: pointer;
-}
-.output-versions-toggle:hover:not(:disabled) {
-  color: var(--ui-content-primary);
-  background: var(--ui-surface-panel);
-}
-.output-versions-toggle svg {
-  width: 12px;
-  height: 12px;
-  transition: transform 140ms ease;
-}
-.output-versions-toggle[aria-expanded="true"] svg {
-  transform: rotate(180deg);
-}
-.run-output-card > .file-menu-scope {
-  grid-column: 1 / -1;
-}
-/* A version starts under the file's name. */
-.output-versions {
-  margin: 0;
-  padding: 0 0 6px 28px;
-  list-style: none;
-}
-.output-versions .run-output-row,
-.output-versions .run-output-file {
-  min-height: 36px;
-}
-.output-versions .run-output-file {
-  font-size: var(--text-label);
-}
-.output-versions-state {
-  padding: 6px 10px;
-  color: var(--ui-content-muted);
-  font-size: var(--text-label);
-}
-@media (pointer: coarse) {
-  .output-versions-toggle,
-  .output-versions .run-output-file {
-    min-height: 44px;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .output-versions-toggle svg {
-    transition: none;
-  }
 }
 .reply-video {
   position: relative;

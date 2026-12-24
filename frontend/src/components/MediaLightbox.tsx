@@ -26,8 +26,6 @@ export function MediaLightbox<T>({
   load,
   securityEpoch,
   file,
-  note,
-  unavailable,
   navigation,
   finalFocus,
   animateFromTrigger,
@@ -39,9 +37,6 @@ export function MediaLightbox<T>({
     options: { signal: AbortSignal; priority: "interactive" },
   ) => Promise<OriginalPreview>;
   file?: MenuFile;
-  note?: ReactNode;
-  /** Why there is no original at all; said in place of the read's failure. */
-  unavailable?: string;
   navigation?: ReactNode;
   finalFocus?: React.RefObject<HTMLElement | null>;
   animateFromTrigger?: boolean;
@@ -115,7 +110,6 @@ export function MediaLightbox<T>({
         image={image}
         finalFocus={finalFocus}
         motion={animateFromTrigger ? (closing ? "close" : "open") : undefined}
-        note={note}
         navigation={navigation}
         fileActions={
           file &&
@@ -143,15 +137,12 @@ export function MediaLightbox<T>({
           // dark and only screen readers hear that it is loading. The same
           // live region then shows why it cannot be shown.
           <p
-            className={
-              unavailable || reason ? "media-lightbox-state" : "sr-only"
-            }
+            className={reason ? "media-lightbox-state" : "sr-only"}
             aria-live="polite"
           >
-            {unavailable ??
-              (reason
-                ? t(`file_preview.state.${reason}`)
-                : t("file_preview.loading"))}
+            {reason
+              ? t(`file_preview.state.${reason}`)
+              : t("file_preview.loading")}
           </p>
         )}
       </MediaLightboxPopup>
