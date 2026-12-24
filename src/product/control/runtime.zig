@@ -3826,8 +3826,9 @@ pub const Runtime = struct {
         });
     }
 
-    /// The Automatic Workspace root became unavailable at start, before anyone
-    /// asked: Settings shows it as unavailable, and this is the record of why.
+    /// The Automatic Workspace root became unavailable without anyone asking,
+    /// at start or when a Task first needed a directory in it: Settings shows
+    /// it as unavailable, and this is the record of why.
     /// New Tasks still run in the Workspaces the user picks.
     fn recordAutomaticRootFailure(self: *Runtime) void {
         const failure = self.workspace.takeRootFailure() orelse return;
@@ -8441,7 +8442,10 @@ pub const Runtime = struct {
             self.workspaceStorage(),
             self.skill.identitySourceTrusted(),
         ) catch |err| {
-            if (had_root and !self.workspace.automaticRootAvailable()) self.bumpRevision();
+            if (had_root and !self.workspace.automaticRootAvailable()) {
+                self.recordAutomaticRootFailure();
+                self.bumpRevision();
+            }
             return err;
         };
         errdefer if (preparation.isActive()) {
@@ -12330,6 +12334,12 @@ test "automatic Workspace root bootstrap restores a committed custom root" {
         view.mode.?,
     );
     try std.testing.expectEqualStrings(custom_storage[0..custom_len], view.canonical_root.?);
+    var first = try control.prepareAutomaticWorkspace();
+    defer first.rollback(&control);
+    try std.testing.expect(product_workspace.automaticPathStrictlyWithin(
+        custom_storage[0..custom_len],
+        first.facts(&control).canonical_root,
+    ));
 }
 
 test "automatic Workspace root that cannot be opened at start is recorded once with the system's error" {
@@ -12379,6 +12389,112 @@ test "automatic Workspace root that cannot be opened at start is recorded once w
             .over_limit = false,
         },
     });
+}
+
+/// `std.testing.io`, except that everything opened by its path in `folder` is
+/// counted, and refused while `refuses` is set.
+const WatchedFolder = struct {
+    var folder: []const u8 = "";
+    var refuses = false;
+    var opens: usize = 0;
+    var table: std.Io.VTable = undefined;
+
+    fn start(path: []const u8) std.Io {
+        folder = path;
+        refuses = false;
+        opens = 0;
+        table = std.testing.io.vtable.*;
+        table.dirOpenDir = openDir;
+        table.dirOpenFile = openFile;
+        return .{ .userdata = std.testing.io.userdata, .vtable = &table };
+    }
+
+    fn refused(path: []const u8) bool {
+        if (!std.mem.startsWith(u8, path, folder)) return false;
+        opens += 1;
+        return refuses;
+    }
+
+    fn openDir(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
+        if (refused(path)) return error.AccessDenied;
+        return std.testing.io.vtable.dirOpenDir(userdata, dir, path, options);
+    }
+
+    fn openFile(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.OpenFileOptions) std.Io.File.OpenError!std.Io.File {
+        if (refused(path)) return error.AccessDenied;
+        return std.testing.io.vtable.dirOpenFile(userdata, dir, path, options);
+    }
+};
+
+test "startup finds the folders the person chose without opening them" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    try tmp.dir.createDirPath(std.testing.io, "default");
+    try tmp.dir.createDirPath(std.testing.io, "chosen/project");
+    try tmp.dir.createDirPath(std.testing.io, "chosen/automatic");
+    const default = try tmp.dir.realPathFileAlloc(std.testing.io, "default", allocator);
+    defer allocator.free(default);
+    const chosen = try tmp.dir.realPathFileAlloc(std.testing.io, "chosen", allocator);
+    defer allocator.free(chosen);
+    const project = try std.fs.path.join(allocator, &.{ chosen, "project" });
+    defer allocator.free(project);
+    const automatic = try std.fs.path.join(allocator, &.{ chosen, "automatic" });
+    defer allocator.free(automatic);
+
+    const store_path: config_file.testing.Directory = try .of(tmp.dir);
+    var store: product_workspace.AutomaticRootConfigurationFileStore = .{ .file = store_path.file(.automatic_workspaces) };
+    var configuration = try product_workspace.AutomaticRootConfiguration.custom(allocator, automatic);
+    defer configuration.deinit();
+    var encoded_storage: [product_workspace.automatic_root_configuration.max_store_bytes]u8 = undefined;
+    try store.commit(try product_workspace.automatic_root_configuration.encode(&encoded_storage, &configuration));
+    const history = try allocator.alloc(u8, 1024 * 1024);
+    defer allocator.free(history);
+    var persistence = TestTaskPersistence{ .storage = history };
+    const project_id = id: {
+        var earlier = try Runtime.init(allocator, std.testing.io, test_agent_port, testLimits(), .{ .task_persistence = persistence.capability(null) });
+        defer earlier.deinit();
+        break :id try earlier.openWorkspace(.{ .workspace_root = project, .trust = .explicitly_trusted });
+    };
+
+    var records: TestRunLog = .{ .only = .@"workspace.operation_failed" };
+    const io = WatchedFolder.start(chosen);
+    var control = try Runtime.init(allocator, io, test_agent_port, testLimits(), .{
+        .directories = .{
+            .automatic_workspace_system_root = default,
+            .automatic_workspace_configuration_store = &store,
+        },
+        .task_persistence = persistence.capability(persistence.storage[0..persistence.len]),
+        .log_sink = records.sink(),
+    });
+    defer control.deinit();
+    try std.testing.expectEqual(@as(usize, 0), WatchedFolder.opens);
+    try std.testing.expectEqual(WorkspaceAuthorization.available, control.workspace.facts(project_id).?.authorization);
+    const found = control.automaticWorkspaceRootConfiguration();
+    try std.testing.expectEqual(product_workspace.AutomaticRootConfigurationHealth.ready, found.health);
+    try std.testing.expectEqualStrings(automatic, found.canonical_root.?);
+    try std.testing.expect(control.automaticWorkspacesAvailable());
+
+    // Whether the automatic root opens shows when a Task needs a directory in it.
+    WatchedFolder.refuses = true;
+    try std.testing.expectError(error.WorkspaceUnavailable, control.prepareAutomaticWorkspace());
+    const refused = control.automaticWorkspaceRootConfiguration();
+    try std.testing.expectEqual(product_workspace.AutomaticRootConfigurationHealth.path_unavailable, refused.health);
+    try std.testing.expectEqualStrings(automatic, refused.canonical_root.?);
+    try std.testing.expect(!control.automaticWorkspacesAvailable());
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"workspace.operation_failed", .warn, .{
+        .operation = "open_automatic_root",
+        .@"error" = "AccessDenied",
+        .origin = "environment",
+        .path = product_log.PathFeatures.init(automatic, .external, false),
+    });
+
+    WatchedFolder.refuses = false;
+    try control.retryAutomaticWorkspaceRoot(refused.generation);
+    var retried = try control.prepareAutomaticWorkspace();
+    defer retried.rollback(&control);
+    try std.testing.expect(product_workspace.automaticPathStrictlyWithin(automatic, retried.facts(&control).canonical_root));
 }
 
 test "Workspace registry owns empty selection recent use authorization and capacity" {
