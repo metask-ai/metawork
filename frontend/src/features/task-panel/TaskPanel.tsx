@@ -37,10 +37,7 @@ function revealTaskPanelTab(list: HTMLElement, tab: HTMLElement): void {
 
 export function taskPanelTabLabels(tabs: TaskPanelTab[]): Map<string, string> {
   const labels = new Map<string, string>();
-  // A version's label ends in its number, which no other kind of tab has.
-  const previews = tabs.filter(
-    (tab) => "displayPath" in tab && tab.kind !== "outputVersion",
-  );
+  const previews = tabs.filter((tab) => "displayPath" in tab);
   for (const tab of previews) {
     const fallback = pathSegments(tab.displayPath).at(-1) ?? tab.displayPath;
     const base = tab.title || fallback;
@@ -193,8 +190,6 @@ function TaskPanelFrame({
 
   function labelFor(tab: TaskPanelTab): string {
     if (tab.kind === "outputs") return t("outputs.title");
-    if (tab.kind === "outputVersion")
-      return `${tab.title} · ${t("outputs.version", { number: tab.version.number })}`;
     return tab.kind === "review"
       ? t("file_changes.review")
       : (labels.get(tab.tabId) ?? tab.displayPath);

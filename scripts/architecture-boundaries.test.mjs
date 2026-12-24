@@ -5550,8 +5550,6 @@ const outputPresentationFiles = [
   "frontend/src/features/tasks/DescribedFileCard.tsx",
   "frontend/src/features/tasks/media-grid.ts",
   "frontend/src/features/tasks/RunOutputs.tsx",
-  "frontend/src/features/tasks/OutputFileRow.tsx",
-  "frontend/src/features/tasks/OutputVersions.tsx",
   "frontend/src/features/task-panel/TaskSidePanel.tsx",
 ];
 

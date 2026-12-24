@@ -7,15 +7,14 @@ import type {
 import { FileMenuScope } from "../../components/FileMenu.tsx";
 import { FileTypeIcon } from "../../components/FileTypeIcon.tsx";
 import { useI18n } from "../../i18n/context.ts";
+import { formatFileSize } from "../../i18n/formatters.ts";
 import { FileCard, fileName } from "./FileCard.tsx";
 import { ReplyAudioGroup, type ReplyAudioItem } from "./ReplyAudio.tsx";
 import { ReplyImageGroup, type ReplyImageItem } from "./ReplyImage.tsx";
 import { ReplyVideoGroup, type ReplyVideoItem } from "./ReplyVideo.tsx";
 import {
-  descriptionDetail,
+  descriptionFailure,
   menuFile,
-  runOutputTarget,
-  type EarlierOutputs,
   type FileDescriber,
   type FilePreviewLoader,
   type FileThumbnailLoader,
@@ -39,14 +38,12 @@ function described(output: OutputView): boolean {
  * picture, videos likewise, audio in rows, everything else as cards. An output with a kind
  * takes its place at once; one from older history, which has none, waits as a
  * card until the Host said what it holds, and then joins its kind. Cards fill
- * in what their files hold once all of them were asked for: what this Run left
- * in them, when they hold other content by now.
+ * in what their files hold now once all of them were asked for.
  */
 export function RunFiles({
   taskId,
   runId,
   outputs,
-  earlier,
   enabled,
   describe,
   load,
@@ -56,7 +53,6 @@ export function RunFiles({
   taskId: string;
   runId: string;
   outputs: readonly OutputView[];
-  earlier?: EarlierOutputs;
   enabled: boolean;
   describe?: FileDescriber;
   load?: FilePreviewLoader;
@@ -76,12 +72,14 @@ export function RunFiles({
     runId,
     outputs
       .filter(described)
-      .map((output) => [
-        runOutputTarget(taskId, runId, output.id, earlier),
-        output.displayPath,
-        output.contentVersion,
-      ]),
+      .map((output) => [output.id, output.displayPath, output.contentVersion]),
   ]);
+  const targetOf = (output: OutputView): FileTarget => ({
+    kind: "output",
+    taskId,
+    runId,
+    outputId: output.id,
+  });
 
   useEffect(() => {
     const element = root.current;
@@ -91,10 +89,10 @@ export function RunFiles({
     }
     const ask = describe;
     let controller: AbortController | null = null;
-    const [, , rows] = JSON.parse(identity) as [
+    const [task, run, rows] = JSON.parse(identity) as [
       string,
       string,
-      [Extract<FileTarget, { outputId: string }>][],
+      [string][],
     ];
     if (rows.length === 0) return;
     async function describeAll() {
@@ -104,18 +102,17 @@ export function RunFiles({
         { asked: string; result: FileDescriptionResult }
       >();
       for (const row of rows) {
-        const [target] = row;
-        const { outputId } = target;
-        const asked = JSON.stringify(row);
+        const [outputId] = row;
+        const asked = JSON.stringify([task, run, ...row]);
         const earlier = held.current?.get(outputId);
         if (earlier?.asked === asked && earlier.result.state === "ready") {
           next.set(outputId, earlier);
           continue;
         }
-        const result = await ask(target, {
-          signal: current.signal,
-          priority: "prefetch",
-        }).catch((): FileDescriptionResult => ({ state: "error", file: null }));
+        const result = await ask(
+          { kind: "output", taskId: task, runId: run, outputId },
+          { signal: current.signal, priority: "prefetch" },
+        ).catch((): FileDescriptionResult => ({ state: "error", file: null }));
         if (current.signal.aborted) return;
         next.set(outputId, { asked, result });
       }
@@ -182,13 +179,8 @@ export function RunFiles({
       continue;
     }
     const result = descriptions?.get(output.id)?.result;
-    const target = runOutputTarget(taskId, runId, output.id, earlier);
+    const target = targetOf(output);
     const openable = output.open !== undefined;
-    const onLatest =
-      target.kind === "outputVersion" && earlier?.openLatest
-        ? (opener: HTMLButtonElement | null) =>
-            earlier.openLatest?.(output.id, opener)
-        : undefined;
     const description = result?.state === "ready" ? result.file : null;
     const kind = output.kind ?? description?.kind;
     if (kind === "image") {
@@ -199,7 +191,6 @@ export function RunFiles({
         size: description?.kind === "image" ? description : undefined,
         openable,
         contentVersion: output.contentVersion,
-        onLatest,
       });
       continue;
     }
@@ -209,7 +200,6 @@ export function RunFiles({
         displayPath: output.displayPath,
         openable,
         contentVersion: output.contentVersion,
-        onLatest,
       });
       continue;
     }
@@ -235,7 +225,6 @@ export function RunFiles({
           openable={openable}
           result={result}
           onOpen={enabled ? onOpen : undefined}
-          onOpenVersion={enabled ? earlier?.open : undefined}
         />
       </li>,
     );
@@ -266,44 +255,40 @@ function OutputCard({
   openable,
   result,
   onOpen,
-  onOpenVersion,
 }: {
   output: OutputView;
   target: FileTarget;
   openable: boolean;
-  /** What the target holds; absent until the Host answered. */
+  /** What the file holds now; absent until the Host answered. */
   result?: FileDescriptionResult;
   onOpen?: (displayPath: string, opener: HTMLButtonElement) => void;
-  onOpenVersion?: EarlierOutputs["open"];
 }) {
-  const i18n = useI18n();
+  const { locale, t } = useI18n();
   const ready = result?.state === "ready";
-  function opens() {
-    if (target.kind === "outputVersion") {
-      // One with no copy opens too: the tab says why, beside the latest.
-      const version = result?.version;
-      return version && onOpenVersion
-        ? (opener: HTMLButtonElement) => onOpenVersion(target, version, opener)
-        : undefined;
-    }
-    // A video plays under its output identity, never in a tab by path.
-    return result?.state === "ready" && result.file.kind !== "video" && onOpen
-      ? (opener: HTMLButtonElement) => onOpen(output.displayPath, opener)
-      : undefined;
-  }
   return (
     <FileMenuScope resetKey={JSON.stringify(target)}>
       <FileCard
         name={fileName(output.displayPath)}
         detail={[
-          ...descriptionDetail(i18n, result),
-          ...(output.updated ? [i18n.t("outputs.updated")] : []),
+          ...(result === undefined
+            ? []
+            : [
+                result.state === "ready"
+                  ? formatFileSize(locale, result.file.sizeBytes)
+                  : t(descriptionFailure(result.state)),
+              ]),
+          ...(output.updated ? [t("outputs.updated")] : []),
         ]}
         menu={menuFile(target, output.displayPath, {
           openable,
           available: result === undefined || ready,
         })}
-        onOpen={opens()}
+        onOpen={
+          // A video plays under its output identity, never in a tab by path.
+          result?.state === "ready" && result.file.kind !== "video" && onOpen
+            ? (opener) => onOpen(output.displayPath, opener)
+            : undefined
+        }
       />
     </FileMenuScope>
   );
