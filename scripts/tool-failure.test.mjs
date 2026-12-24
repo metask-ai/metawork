@@ -33,6 +33,7 @@ const kinds = {
   ViewImage: "view_image",
   GenerateImage: "generate_image",
   GenerateVideo: "generate_video",
+  GenerateAudio: "generate_audio",
   ManageMcp: "manage_mcp",
   PresentFiles: "deliver_file",
   ReadOffice: "other",
@@ -145,6 +146,19 @@ test("a generation says the reason its result names, a plain failure without one
   assert.equal(
     row(unsent, "en-US"),
     "Not sent: the previous video's outcome is unknown",
+  );
+  const unspoken = failed(
+    "GenerateAudio",
+    '{"status":"not_sent","reason":"previous_outcome_unknown"}',
+  );
+  assert.equal(row(unspoken), "上一段音频结果未知，未重复提交");
+  assert.equal(
+    row(unspoken, "en-US"),
+    "Not sent: the previous audio's outcome is unknown",
+  );
+  assert.equal(
+    row(failed("GenerateAudio", '{"status":"download_failed"}')),
+    "生成失败",
   );
 });
 

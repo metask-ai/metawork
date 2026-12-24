@@ -240,11 +240,9 @@ function runPlan(
   };
 }
 
-/** An image or a video, whose path shows: it reads in its kind's component. */
+/** Media whose path shows: it reads in its kind's component. */
 function inMediaComponent(output: OutputView) {
-  return (
-    !output.redacted && (output.kind === "image" || output.kind === "video")
-  );
+  return !output.redacted && mediaKinds.some((kind) => kind === output.kind);
 }
 
 /**
@@ -423,16 +421,16 @@ function completedReadingFlow(
   ];
 }
 
-const kindRank = { image: 0, video: 1, file: 2 } as const;
+const kindRank = { image: 0, video: 1, audio: 2, file: 3 } as const;
 
 /**
- * A finished turn's outputs read images first, then videos, then files, each
- * kind in the order of its places. One with no kind yet (older history) is
+ * A finished turn's outputs read images first, then videos, then audio, then
+ * files, each kind in the order of its places. One with no kind yet (older history) is
  * told apart only once the Host described it, after the others.
  */
 export function outputsByKind(outputs: readonly OutputView[]): OutputView[] {
   const rank = (output: OutputView) =>
-    output.kind == null ? 3 : kindRank[output.kind];
+    output.kind == null ? 4 : kindRank[output.kind];
   return outputs
     .map((output, index) => ({ output, index }))
     .sort((a, b) => rank(a.output) - rank(b.output) || a.index - b.index)

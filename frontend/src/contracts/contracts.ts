@@ -404,14 +404,22 @@ export type FilePreviewImage = {
   subscribe: (changed: () => void) => () => void;
   beginDecode: (signal: AbortSignal) => Promise<() => void>;
 };
-export type FilePreviewVideo = {
+/// A video or an audio file read whole, to be played from this window.
+export type FilePreviewPlayback = {
   readonly src: string;
   /** What was read, until its release. */
   readonly bytes: Blob | null;
   valid: () => boolean;
   subscribe: (changed: () => void) => () => void;
 };
-export const maxPreviewVideoBytes = 64 * 1024 * 1024;
+/// Both a file's limit and that of all a window holds at once.
+export const maxPreviewPlaybackBytes = 64 * 1024 * 1024;
+export const audioMediaTypes = [
+  "audio/mpeg",
+  "audio/wav",
+  "audio/mp4",
+  "audio/flac",
+] as const;
 // Host ceilings for the two media tiers. The viewer tier delivers an original
 // within the WebView limits as it is, and a fit of one past them; past the
 // derivation limits nothing is derived, so a chip whose original is larger
@@ -427,7 +435,8 @@ export const maxReducedImageBytes = 384 * 1024;
 export const maxReducedImageSide = 1024;
 export type FilePreview = {
   image?: FilePreviewImage;
-  video?: FilePreviewVideo;
+  video?: FilePreviewPlayback;
+  audio?: FilePreviewPlayback;
   state:
     "ready" | "missing" | "restricted" | "unsupported" | "changing" | "error";
   content: string;
@@ -438,7 +447,7 @@ export type FilePreview = {
 };
 export type FilePreviewResponse = Omit<
   FilePreview,
-  "image" | "video" | "state" | "reason" | "release"
+  "image" | "video" | "audio" | "state" | "reason" | "release"
 > & {
   state: FilePreview["state"] | "busy" | "stale_security";
   reason?: "image_limit" | "animated_image";
@@ -452,13 +461,15 @@ export type FilePreviewResponse = Omit<
     chunkBytes: number;
     securityEpoch: string;
   };
-  video?: {
-    token: string;
-    mediaType: "video/mp4";
-    sizeBytes: number;
-    chunkBytes: number;
-    securityEpoch: string;
-  };
+  video?: PlaybackDescriptor<"video/mp4">;
+  audio?: PlaybackDescriptor<(typeof audioMediaTypes)[number]>;
+};
+type PlaybackDescriptor<MediaType extends string> = {
+  token: string;
+  mediaType: MediaType;
+  sizeBytes: number;
+  chunkBytes: number;
+  securityEpoch: string;
 };
 /// One Workspace file, in the shape its kind declares: a file a Run already
 /// refers to, a delivered output, or a path in the Task's Workspace. The Host
@@ -488,11 +499,11 @@ export type FileVersion = {
   unavailable: (typeof versionGaps)[number] | null;
 };
 /// What one file is right now, by its content. `previewable` is whether the
-/// Workspace preview of it shows anything; an image always does, and a video is
-/// played where it is.
+/// Workspace preview of it shows anything; an image and audio always do, and a
+/// video is played where it is.
 export type FileDescription =
   | { kind: "image"; sizeBytes: string; width: number; height: number }
-  | { kind: "video"; sizeBytes: string }
+  | { kind: "video" | "audio"; sizeBytes: string }
   | { kind: "file"; sizeBytes: string; previewable: boolean };
 /// Only an answer about an `outputVersion` names its version.
 export type FileDescriptionResult = { version?: FileVersion } & (
@@ -703,6 +714,7 @@ export const processToolKinds = [
   "view_image",
   "generate_image",
   "generate_video",
+  "generate_audio",
   "deliver_file",
   "skill",
   "manage_mcp",
@@ -1285,7 +1297,7 @@ export type FileActionHandler = (
 ) => Promise<FileActionState>;
 export const fileOpenKinds = ["browser", "default_app"] as const;
 export type FileOpenKind = (typeof fileOpenKinds)[number];
-export const outputKinds = ["image", "video", "file"] as const;
+export const outputKinds = ["image", "video", "audio", "file"] as const;
 export type OutputKind = (typeof outputKinds)[number];
 /// One output of a Run, whatever made it: what it is and where it shows in
 /// the reply decide how it is shown. `kind`, `anchor` and `sizeBytes` are null

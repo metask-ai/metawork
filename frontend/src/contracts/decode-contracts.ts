@@ -15,7 +15,8 @@ import {
   fileOpenKinds,
   outputKinds,
   versionGaps,
-  maxPreviewVideoBytes,
+  audioMediaTypes,
+  maxPreviewPlaybackBytes,
   maxPreviewImageBytes,
   maxDerivedSourceSide,
   maxFittedImageSide,
@@ -2240,6 +2241,7 @@ export function decodeFileDescription(
   const kind = enumValue(record(item.file, "$.file").kind, "$.file.kind", [
     "image",
     "video",
+    "audio",
     "file",
   ] as const);
   const file = object(item.file, "$.file", [
@@ -2260,7 +2262,8 @@ export function decodeFileDescription(
         height: sourceSide(file.height, "$.file.height"),
       },
     };
-  if (kind === "video") return { ...version, state, file: { kind, sizeBytes } };
+  if (kind === "video" || kind === "audio")
+    return { ...version, state, file: { kind, sizeBytes } };
   return {
     ...version,
     state,
@@ -2317,12 +2320,17 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
   const raw = record(value, "$");
   const hasImage = Object.hasOwn(raw, "image");
   const hasVideo = Object.hasOwn(raw, "video");
+  const hasAudio = Object.hasOwn(raw, "audio");
   const hasReason = Object.hasOwn(raw, "reason");
-  if (hasVideo && (hasImage || hasReason))
+  if (
+    [hasImage, hasVideo, hasAudio].filter(Boolean).length > 1 ||
+    ((hasVideo || hasAudio) && hasReason)
+  )
     fail("$", "unexpected preview media");
   const item = object(value, "$", [
     ...(hasImage ? ["image"] : []),
     ...(hasVideo ? ["video"] : []),
+    ...(hasAudio ? ["audio"] : []),
     ...(hasReason ? ["reason"] : []),
     "state",
     "content",
@@ -2350,41 +2358,50 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
   const content = stringValue(item.content, "$.content");
   const truncated = booleanValue(item.truncated, "$.truncated");
   const redacted = booleanValue(item.redacted, "$.redacted");
-  let video: FilePreviewResponse["video"];
-  if (hasVideo) {
-    const entry = object(item.video, "$.video", [
+  function playback<MediaType extends string>(
+    kind: "video" | "audio",
+    mediaTypes: readonly MediaType[],
+  ) {
+    const path = `$.${kind}`;
+    const entry = object(item[kind], path, [
       "token",
       "mediaType",
       "sizeBytes",
       "chunkBytes",
       "securityEpoch",
     ]);
-    const token = stringValue(entry.token, "$.video.token");
-    const mediaType = enumValue(entry.mediaType, "$.video.mediaType", [
-      "video/mp4",
-    ] as const);
+    const token = stringValue(entry.token, `${path}.token`);
+    const mediaType = enumValue(
+      entry.mediaType,
+      `${path}.mediaType`,
+      mediaTypes,
+    );
     const sizeBytes = Number(
-      positiveU64WireId(entry.sizeBytes, "$.video.sizeBytes"),
+      positiveU64WireId(entry.sizeBytes, `${path}.sizeBytes`),
     );
     const chunkBytes = Number(
-      positiveU64WireId(entry.chunkBytes, "$.video.chunkBytes"),
+      positiveU64WireId(entry.chunkBytes, `${path}.chunkBytes`),
     );
     const securityEpoch = positiveU64WireId(
       entry.securityEpoch,
-      "$.video.securityEpoch",
+      `${path}.securityEpoch`,
     );
     if (
       content !== "" ||
       truncated ||
       redacted ||
       !/^[a-f0-9]{48}$/.test(token) ||
-      sizeBytes < 16 ||
-      sizeBytes > maxPreviewVideoBytes ||
+      sizeBytes < (kind === "video" ? 16 : 12) ||
+      sizeBytes > maxPreviewPlaybackBytes ||
       chunkBytes !== 262143
     )
-      fail("$.video", "invalid MP4 preview descriptor");
-    video = { token, mediaType, sizeBytes, chunkBytes, securityEpoch };
+      fail(path, `invalid ${kind} preview descriptor`);
+    return { token, mediaType, sizeBytes, chunkBytes, securityEpoch };
   }
+  const video = hasVideo
+    ? playback("video", ["video/mp4"] as const)
+    : undefined;
+  const audio = hasAudio ? playback("audio", audioMediaTypes) : undefined;
   let image: FilePreviewResponse["image"];
   if (hasImage) {
     const entry = object(item.image, "$.image", [
@@ -2461,7 +2478,12 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
   }
   if (
     state !== "ready" &&
-    (hasImage || hasVideo || content !== "" || truncated || redacted)
+    (hasImage ||
+      hasVideo ||
+      hasAudio ||
+      content !== "" ||
+      truncated ||
+      redacted)
   )
     fail("$", "non-ready preview must not publish content or success facts");
   return {
@@ -2471,6 +2493,7 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
     redacted,
     ...(image ? { image } : {}),
     ...(video ? { video } : {}),
+    ...(audio ? { audio } : {}),
     ...(reason ? { reason } : {}),
   };
 }

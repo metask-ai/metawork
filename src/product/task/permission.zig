@@ -755,18 +755,7 @@ pub fn acceptPermissionReview(
     return true;
 }
 
-pub fn reviewTaskEligible(task: *const task_state.Task) bool {
-    if (task.approval_change != null) return false;
-    const attached = task.runtime.attachedConst() orelse return false;
-    return task.durable.permission_review_delegated and
-        task.durable.permission_profile == .approval_required and
-        !task.durable.archived and task.deletion == .idle and
-        !task.runtime.close_requested and !task.runtime.cancel_requested and
-        task.runtime.active_operation == .run and task.runtime.active_run_id != 0 and
-        task.runtime.active_operation.run == task.runtime.active_run_id and
-        !task.runtime.permission_review.exhausted and
-        attached.health == .available;
-}
+const reviewTaskEligible = task_policy.reviewTaskEligible;
 
 pub fn reviewIdentity(task: *const task_state.Task, run: *const task_state.RunRecord, request_id: u64, policy_generation: u64) PermissionReviewIdentity {
     return .{

@@ -94,6 +94,7 @@ const ModelEntry = struct {
     protocol: ?contract.Protocol = null,
     image_generation: bool = false,
     video_generation: bool = false,
+    audio_generation: bool = false,
     /// What a dialogue model offers to choose; nothing for any other.
     reasoning: contract.ReasoningEffortChoices = .{},
     vip_lock: ?contract.VipLock = null,
@@ -108,6 +109,10 @@ const ModelEntry = struct {
 
     fn generatesVideos(self: *const ModelEntry) bool {
         return self.video_generation;
+    }
+
+    fn generatesAudio(self: *const ModelEntry) bool {
+        return self.audio_generation;
     }
 };
 
@@ -299,6 +304,10 @@ pub const CatalogSession = struct {
 
     pub fn selectVideoModel(self: *const CatalogSession, preferred: []const u8) ?[]const u8 {
         return self.selectModel(preferred, ModelEntry.generatesVideos);
+    }
+
+    pub fn selectAudioModel(self: *const CatalogSession, preferred: []const u8) ?[]const u8 {
+        return self.selectModel(preferred, ModelEntry.generatesAudio);
     }
 
     /// The preferred model, else the first one that serves. One the account
@@ -748,6 +757,7 @@ const ModelEndpointsWire = struct {
     chat_completions: ?CapabilityWire = null,
     images_generations: ?CapabilityWire = null,
     videos: ?CapabilityWire = null,
+    audio_generations: ?CapabilityWire = null,
     embeddings: ?CapabilityWire = null,
 
     fn selectedProtocol(self: ModelEndpointsWire) ?contract.Protocol {
@@ -928,7 +938,8 @@ fn parseModels(
         const endpoints: ModelEndpointsWire = capabilities.endpoints orelse .{};
         entry.image_generation = supported(endpoints.images_generations);
         entry.video_generation = supported(endpoints.videos);
-        if (!entry.image_generation and !entry.video_generation) {
+        entry.audio_generation = supported(endpoints.audio_generations);
+        if (!entry.image_generation and !entry.video_generation and !entry.audio_generation) {
             entry.protocol = endpoints.selectedProtocol() orelse continue;
             if (capabilities.reasoning) |reasoning| entry.reasoning = reasoning.choices();
         }
@@ -1485,7 +1496,8 @@ test "one OAuth catalog request owns both purpose projections across reset and i
         \\{"id":"mixed","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true},"images_generations":{"supported":true},"videos":{"supported":true}}}},
         \\{"id":"chat","object":"model","type":"model","capabilities":{"endpoints":{"messages":{"supported":true},"responses":{"supported":true}}}},
         \\{"id":"video","object":"model","type":"model","capabilities":{"endpoints":{"videos":{"supported":true}}}},
-        \\{"id":"no-endpoint","object":"model","type":"model","capabilities":{"output":{"image":{"supported":true}}}}
+        \\{"id":"audio","object":"model","type":"model","capabilities":{"endpoints":{"audio_generations":{"supported":true}},"output":{"audio":{"supported":true}}}},
+        \\{"id":"no-endpoint","object":"model","type":"model","capabilities":{"output":{"image":{"supported":true},"audio":{"supported":true}}}}
         \\]}
     ;
     const image_only =
@@ -1509,7 +1521,12 @@ test "one OAuth catalog request owns both purpose projections across reset and i
     defer session.deinit();
     try session.loadModels(transport, "catalog-only-secret", "principal", null);
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
-    try std.testing.expectEqual(@as(usize, 4), session.models.items.len);
+    try std.testing.expectEqual(@as(usize, 5), session.models.items.len);
+    // The endpoint alone makes an audio model; what a model puts out does not.
+    for ([_][]const u8{ "audio", "missing", "no-endpoint", "chat" }) |preferred|
+        try std.testing.expectEqualStrings("audio", session.selectAudioModel(preferred).?);
+    try std.testing.expect(!session.hasModel("audio"));
+    try std.testing.expectError(error.ModelNotFound, session.prepareSourceCandidate("audio", 1, "catalog-only-secret"));
     try std.testing.expectEqualStrings("video", session.selectVideoModel("video").?);
     try std.testing.expectEqualStrings("mixed", session.selectVideoModel("missing").?);
     try std.testing.expectEqualStrings("chat", session.firstModelId().?);
@@ -1537,6 +1554,7 @@ test "one OAuth catalog request owns both purpose projections across reset and i
     try std.testing.expect(!public.hasImageModel("no-endpoint"));
     try std.testing.expect(!public.hasImageModel("video"));
     try std.testing.expect(!public.hasModel("video"));
+    try std.testing.expect(!public.hasModel("audio") and !public.hasImageModel("audio"));
     fake.body = image_only;
     try session.loadModels(transport, "catalog-only-secret", "principal", null);
     public.replaceFromSession(&session);
@@ -1590,7 +1608,7 @@ test "empty catalog is a valid authoritative result" {
 }
 
 test "one catalog classifies image generation independently and preserves dialogue exclusions" {
-    const cases = [_]struct { endpoints: []const u8, count: usize, images: usize = 0, video: bool = false }{
+    const cases = [_]struct { endpoints: []const u8, count: usize, images: usize = 0, video: bool = false, audio: bool = false }{
         .{ .endpoints = "{\"messages\":{\"supported\":true}}", .count = 1 },
         .{ .endpoints = "{\"messages\":{\"supported\":true},\"images_generations\":null,\"videos\":{}}", .count = 1 },
         .{ .endpoints = "{\"chat_completions\":{\"supported\":true},\"images_generations\":{\"supported\":null}}", .count = 1 },
@@ -1602,6 +1620,10 @@ test "one catalog classifies image generation independently and preserves dialog
         .{ .endpoints = "{\"images_generations\":{\"supported\":false}}", .count = 0 },
         .{ .endpoints = "{\"images_generations\":{\"status\":\"supported\"}}", .count = 0 },
         .{ .endpoints = "{\"videos\":{\"supported\":true}}", .count = 0, .video = true },
+        .{ .endpoints = "{\"audio_generations\":{\"supported\":true}}", .count = 0, .audio = true },
+        .{ .endpoints = "{\"chat_completions\":{\"supported\":true},\"audio_generations\":{\"supported\":true}}", .count = 0, .audio = true },
+        .{ .endpoints = "{\"chat_completions\":{\"supported\":true},\"audio_generations\":{\"supported\":false}}", .count = 1 },
+        .{ .endpoints = "{\"chat_completions\":{\"supported\":true},\"audio_generations\":null}", .count = 1 },
         .{ .endpoints = "{\"embeddings\":{\"supported\":true}}", .count = 0 },
     };
     for (cases) |case| {
@@ -1609,13 +1631,14 @@ test "one catalog classifies image generation independently and preserves dialog
         defer std.testing.allocator.free(body);
         var parsed = try parseModels(std.testing.allocator, body);
         defer parsed.deinit();
-        try std.testing.expectEqual(case.count + case.images + @intFromBool(case.video), parsed.entries.items.len);
+        try std.testing.expectEqual(case.count + case.images + @intFromBool(case.video) + @intFromBool(case.audio), parsed.entries.items.len);
         var image_count: usize = 0;
         for (parsed.entries.items) |entry| {
             if (entry.image_generation) {
                 try std.testing.expect(entry.protocol == null);
                 image_count += 1;
-            } else try std.testing.expect(entry.protocol != null or entry.video_generation);
+            } else try std.testing.expect((entry.protocol == null) == (entry.video_generation or entry.audio_generation));
+            try std.testing.expectEqual(case.audio, entry.audio_generation);
         }
         try std.testing.expectEqual(case.images, image_count);
     }
@@ -1625,6 +1648,7 @@ test "excluded media models cannot hide invalid catalog metadata or duplicate id
     const cases = [_][]const u8{
         "{\"object\":\"list\",\"has_more\":false,\"data\":[{\"id\":\"media\",\"object\":\"model\",\"type\":\"model\",\"capabilities\":{\"endpoints\":{\"images_generations\":{\"supported\":\"true\"}}}}]}",
         "{\"object\":\"list\",\"has_more\":false,\"data\":[{\"id\":\"media\",\"object\":\"model\",\"type\":\"model\",\"capabilities\":{\"endpoints\":{\"videos\":true}}}]}",
+        "{\"object\":\"list\",\"has_more\":false,\"data\":[{\"id\":\"media\",\"object\":\"model\",\"type\":\"model\",\"capabilities\":{\"endpoints\":{\"audio_generations\":true}}}]}",
         "{\"object\":\"list\",\"has_more\":false,\"data\":[{\"id\":\"media\",\"object\":\"model\",\"type\":\"model\",\"max_tokens\":-1,\"capabilities\":{\"endpoints\":{\"images_generations\":{\"supported\":true}}}}]}",
         "{\"object\":\"list\",\"has_more\":false,\"data\":[{\"id\":\"media\",\"object\":\"model\",\"type\":\"model\",\"capabilities\":{\"endpoints\":{\"images_generations\":{\"supported\":true}}}},{\"id\":\"media\",\"object\":\"model\",\"type\":\"model\"}]}",
     };
@@ -1985,18 +2009,20 @@ test "what picks a model by itself passes over the locked ones" {
         \\{{"id":"draw-first","object":"model","type":"model","vip_locked":{},"capabilities":{{"endpoints":{{"images_generations":{{"supported":true}}}}}}}},
         \\{{"id":"draw","object":"model","type":"model","vip_locked":{},"capabilities":{{"endpoints":{{"images_generations":{{"supported":true}}}}}}}},
         \\{{"id":"film-first","object":"model","type":"model","vip_locked":{},"capabilities":{{"endpoints":{{"videos":{{"supported":true}}}}}}}},
-        \\{{"id":"film","object":"model","type":"model","vip_locked":{},"capabilities":{{"endpoints":{{"videos":{{"supported":true}}}}}}}}
+        \\{{"id":"film","object":"model","type":"model","vip_locked":{},"capabilities":{{"endpoints":{{"videos":{{"supported":true}}}}}}}},
+        \\{{"id":"speak-first","object":"model","type":"model","vip_locked":{},"capabilities":{{"endpoints":{{"audio_generations":{{"supported":true}}}}}}}},
+        \\{{"id":"speak","object":"model","type":"model","vip_locked":{},"capabilities":{{"endpoints":{{"audio_generations":{{"supported":true}}}}}}}}
         \\]}}
     ;
     const vision = contract.metask_default_vision_model;
-    const Case = struct { first: bool, preferred: bool, vision: ?[]const u8, image: ?[]const u8, video: ?[]const u8 };
+    const Case = struct { first: bool, preferred: bool, vision: ?[]const u8, image: ?[]const u8, video: ?[]const u8, audio: ?[]const u8 };
     for ([_]Case{
-        .{ .first = false, .preferred = false, .vision = vision, .image = "draw", .video = "film" },
-        .{ .first = true, .preferred = false, .vision = vision, .image = "draw", .video = "film" },
-        .{ .first = false, .preferred = true, .vision = "see-first", .image = "draw-first", .video = "film-first" },
-        .{ .first = true, .preferred = true, .vision = null, .image = null, .video = null },
+        .{ .first = false, .preferred = false, .vision = vision, .image = "draw", .video = "film", .audio = "speak" },
+        .{ .first = true, .preferred = false, .vision = vision, .image = "draw", .video = "film", .audio = "speak" },
+        .{ .first = false, .preferred = true, .vision = "see-first", .image = "draw-first", .video = "film-first", .audio = "speak-first" },
+        .{ .first = true, .preferred = true, .vision = null, .image = null, .video = null, .audio = null },
     }) |case| {
-        const body = try std.fmt.allocPrint(std.testing.allocator, body_format, .{ case.first, vision, case.preferred, case.first, case.preferred, case.first, case.preferred });
+        const body = try std.fmt.allocPrint(std.testing.allocator, body_format, .{ case.first, vision, case.preferred, case.first, case.preferred, case.first, case.preferred, case.first, case.preferred });
         defer std.testing.allocator.free(body);
         var session = CatalogSession.init(std.testing.allocator);
         defer session.deinit();
@@ -2004,5 +2030,6 @@ test "what picks a model by itself passes over the locked ones" {
         try std.testing.expectEqualDeep(case.vision, session.selectVisionModel());
         try std.testing.expectEqualDeep(case.image, session.selectImageModel("draw"));
         try std.testing.expectEqualDeep(case.video, session.selectVideoModel("film"));
+        try std.testing.expectEqualDeep(case.audio, session.selectAudioModel("speak"));
     }
 }

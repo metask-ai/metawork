@@ -129,21 +129,12 @@ pub const State = struct {
         });
     }
 
-    /// A Run reached a point the user asked to be told about. Only raised when
-    /// the application is not the active one: a banner over the window the
-    /// user is already reading says nothing the Task list does not.
+    /// A Run reached a point the user asked to be told about.
     pub fn notifyRunAttention(
         self: *const State,
         runtime: *native_sdk.Runtime,
         notification: control_ports.RunNotification,
     ) bool {
-        // The SDK keeps this register for us, stamped in its dispatch loop
-        // from the platform's `.app_activated`/`.app_deactivated` events, so
-        // it replays deterministically and there is no second copy of the
-        // fact to drift. It is APPLICATION activation, not window focus:
-        // close enough for a single-window application, and it is what the
-        // Windows and macOS hosts actually report.
-        if (runtime.app_active) return false;
         var id_buffer: [native_sdk.platform.max_notification_id_bytes]u8 = undefined;
         const id = std.fmt.bufPrint(&id_buffer, "run-{d}-{d}-{s}", .{
             notification.task_id,
@@ -162,7 +153,11 @@ pub const State = struct {
         });
     }
 
-    /// The only place the Host hands a notification to the SDK.
+    /// The only place the Host hands a notification to the SDK, and so the
+    /// only place that decides whether one may go out at all: every kind, a
+    /// Run's and a scheduled task's alike, is raised only while the
+    /// application is not the active one (docs/ui-design.md §13.2). What was
+    /// refused is not raised later.
     ///
     /// The headline is the Task title, never the product name. Both systems
     /// already say who sent the banner — Windows prints the AUMID display
@@ -196,6 +191,13 @@ pub const State = struct {
         runtime: *native_sdk.Runtime,
         notification: TaskNotification,
     ) bool {
+        // The SDK keeps this register for us, stamped in its dispatch loop
+        // from the platform's `.app_activated`/`.app_deactivated` events, so
+        // it replays deterministically and there is no second copy of the
+        // fact to drift. It is APPLICATION activation, not window focus:
+        // close enough for a single-window application, and it is what the
+        // Windows and macOS hosts actually report.
+        if (runtime.app_active) return false;
         if (!std.unicode.utf8ValidateSlice(notification.title)) return false;
         // The headline is the one slot nothing below will do without: the
         // SDK's own validation refuses a notification with an empty title,
@@ -557,6 +559,7 @@ test "SDK consumption notification bounds presentation without changing Product 
     const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
     defer harness.destroy(std.testing.allocator);
     harness.runtime.options.platform.services.show_notification_fn = Spy.notify;
+    harness.runtime.app_active = false;
     var window: State = .{};
     window.setNotificationText(testNotificationText());
     const long = "a" ** 127 ++ "界" ++ "b" ** 50;
@@ -714,6 +717,7 @@ test "a registered table writes the whole banner in the Renderer's language" {
     const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
     defer harness.destroy(std.testing.allocator);
     NotificationSpy.install(harness);
+    harness.runtime.app_active = false;
     var window: State = .{};
     window.setNotificationText(testNotificationText());
 
@@ -759,6 +763,7 @@ test "re-registering the table changes the next banner's language" {
     const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
     defer harness.destroy(std.testing.allocator);
     NotificationSpy.install(harness);
+    harness.runtime.app_active = false;
     var window: State = .{};
     window.setNotificationText(testNotificationText());
     const failed: control_ports.ScheduleNotification = .{
@@ -792,6 +797,7 @@ test "an unregistered table drops the banner's words instead of falling back to 
     const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
     defer harness.destroy(std.testing.allocator);
     NotificationSpy.install(harness);
+    harness.runtime.app_active = false;
     // No setNotificationText: either the Renderer has not registered yet, or
     // its registration was refused.
     var window: State = .{};
@@ -818,7 +824,7 @@ test "an unregistered table drops the banner's words instead of falling back to 
     try std.testing.expectEqualStrings("schedule-7-42-completed", NotificationSpy.seenId());
 }
 
-test "a Run notification waits for the application to lose the foreground" {
+test "a notification waits for the application to lose the foreground, a Run's and a scheduled task's alike" {
     const harness = try native_sdk.TestHarness().create(std.testing.allocator, .{});
     defer harness.destroy(std.testing.allocator);
     NotificationSpy.install(harness);
@@ -833,14 +839,30 @@ test "a Run notification waits for the application to lose the foreground" {
         .kind = .completed,
     };
 
+    const Schedule = struct {
+        /// How many of the scheduled-task kinds the Host showed.
+        fn shown(target: *const State, runtime: *native_sdk.Runtime) usize {
+            var count: usize = 0;
+            for (std.enums.values(control_ports.ScheduleNotificationKind)) |kind| {
+                if (target.notifyScheduledTask(runtime, .{ .scheduled_task_id = 7, .task_id = 42, .title = "每日简报", .kind = kind })) count += 1;
+            }
+            return count;
+        }
+    };
+
     // A launching application counts as active, and a banner over the window
-    // the user is already reading says nothing the Task list does not.
+    // the user is already reading says nothing the application does not.
     try std.testing.expect(harness.runtime.app_active);
     try std.testing.expect(!window.notifyRunAttention(&harness.runtime, completed));
+    try std.testing.expectEqual(@as(usize, 0), Schedule.shown(&window, &harness.runtime));
     try std.testing.expectEqual(@as(usize, 0), NotificationSpy.calls);
 
     try harness.runtime.dispatchPlatformEvent(app, .app_deactivated);
     try std.testing.expect(!harness.runtime.app_active);
+    const schedule_kinds = std.enums.values(control_ports.ScheduleNotificationKind).len;
+    try std.testing.expectEqual(schedule_kinds, Schedule.shown(&window, &harness.runtime));
+    try std.testing.expectEqual(schedule_kinds, NotificationSpy.calls);
+    NotificationSpy.reset();
     try std.testing.expect(window.notifyRunAttention(&harness.runtime, completed));
     try std.testing.expectEqual(@as(usize, 1), NotificationSpy.calls);
     try std.testing.expectEqualStrings("整理周报", NotificationSpy.seenTitle());
@@ -863,6 +885,7 @@ test "a Run notification waits for the application to lose the foreground" {
     try harness.runtime.dispatchPlatformEvent(app, .app_activated);
     NotificationSpy.reset();
     try std.testing.expect(!window.notifyRunAttention(&harness.runtime, completed));
+    try std.testing.expectEqual(@as(usize, 0), Schedule.shown(&window, &harness.runtime));
     try std.testing.expectEqual(@as(usize, 0), NotificationSpy.calls);
 }
 

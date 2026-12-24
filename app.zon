@@ -138,6 +138,7 @@
             .{ .name = "metawork.files.listDirectory", .origins = .{"zero://app"} },
             .{ .name = "metawork.files.preview.readImageChunk", .origins = .{"zero://app"} },
             .{ .name = "metawork.files.preview.readVideoChunk", .origins = .{"zero://app"} },
+            .{ .name = "metawork.files.preview.readAudioChunk", .origins = .{"zero://app"} },
             .{ .name = "metawork.files.preview.release", .origins = .{"zero://app"} },
             .{ .name = "metawork.media.thumbnail", .origins = .{"zero://app"} },
             .{ .name = "metawork.media.preview", .origins = .{"zero://app"} },

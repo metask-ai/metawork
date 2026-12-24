@@ -728,6 +728,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.window_chrome_disconnect, .function = disconnectWindowChrome },
             .{ .name = commands.read_preview_image, .function = readPreviewImage },
             .{ .name = commands.read_preview_video, .function = readPreviewVideo },
+            .{ .name = commands.read_preview_audio, .function = readPreviewAudio },
             .{ .name = commands.open_external_link, .function = openExternalLink },
             .{ .name = commands.register_notification_text, .function = registerNotificationText },
             .{ .name = commands.inbox_retry, .function = retryInbox },
@@ -2588,13 +2589,31 @@ pub const Dispatcher = struct {
 
     fn readPreviewImage(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        return self.readPreviewMedia(invocation, output, false);
+        return self.readPreviewMedia(invocation, output, .image);
     }
     fn readPreviewVideo(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
-        return self.readPreviewMedia(invocation, output, true);
+        return self.readPreviewMedia(invocation, output, .video);
     }
-    fn readPreviewMedia(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, output: []u8, video: bool) ![]const u8 {
+    fn readPreviewAudio(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        return self.readPreviewMedia(invocation, output, .audio);
+    }
+
+    /// What a preview grant is for, which its answer and its chunk command
+    /// both name.
+    const PreviewMediaKind = enum {
+        image,
+        video,
+        audio,
+
+        fn of(media_type: []const u8) PreviewMediaKind {
+            if (std.mem.startsWith(u8, media_type, "video/")) return .video;
+            return if (std.mem.startsWith(u8, media_type, "audio/")) .audio else .image;
+        }
+    };
+
+    fn readPreviewMedia(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, output: []u8, kind: PreviewMediaKind) ![]const u8 {
         var callback = try self.callbacks.enter();
         defer callback.deinit();
         var parsed = try handlers.parsePayload(handlers.FilePreviewChunkRequest, invocation.request.payload);
@@ -2606,7 +2625,7 @@ pub const Dispatcher = struct {
             return std.fmt.bufPrint(output, "{{\"state\":\"stale_security\"}}", .{});
         for (&self.preview_grants) |*entry| if (entry.*) |*grant| {
             if (grant.generation != key.generation or grant.preview_id != key.preview_id or grant.window_id != invocation.source.window_id or !std.mem.eql(u8, &grant.token, parsed.value.token)) continue;
-            if (video != std.mem.eql(u8, grant.media.media_type, "video/mp4")) break;
+            if (kind != PreviewMediaKind.of(grant.media.media_type)) break;
             if (grant.media.security_epoch != control.projectionSecurityEpoch()) {
                 _ = control.releaseFilePreview(grant.media.id);
                 entry.* = null;
@@ -2719,7 +2738,7 @@ pub const Dispatcher = struct {
             try writer.print("{{\"kind\":\"{s}\",\"sizeBytes\":\"{d}\"", .{ @tagName(file.kind), file.size_bytes });
             switch (file.kind) {
                 .image => |image| try writer.print(",\"width\":{d},\"height\":{d}", .{ image.width, image.height }),
-                .video => {},
+                .video, .audio => {},
                 .file => |value| try writer.print(",\"previewable\":{}", .{value.previewable}),
             }
             try writer.writeByte('}');
@@ -2781,9 +2800,9 @@ pub const Dispatcher = struct {
 
     fn writePreviewMedia(writer: *std.Io.Writer, descriptor: PreviewMedia) !void {
         const info = descriptor.media;
-        const video = std.mem.eql(u8, info.media_type, "video/mp4");
-        try writer.print(",\"{s}\":{{\"token\":\"{s}\",\"mediaType\":\"{s}\",\"sizeBytes\":\"{d}\",\"chunkBytes\":\"{d}\",\"securityEpoch\":\"{d}\"", .{ if (video) "video" else "image", descriptor.token, info.media_type, info.size_bytes, product_control.file_preview_chunk_bytes, info.security_epoch });
-        if (!video) {
+        const kind = PreviewMediaKind.of(info.media_type);
+        try writer.print(",\"{s}\":{{\"token\":\"{s}\",\"mediaType\":\"{s}\",\"sizeBytes\":\"{d}\",\"chunkBytes\":\"{d}\",\"securityEpoch\":\"{d}\"", .{ @tagName(kind), descriptor.token, info.media_type, info.size_bytes, product_control.file_preview_chunk_bytes, info.security_epoch });
+        if (kind == .image) {
             try writer.print(",\"width\":{d},\"height\":{d},\"original\":", .{ info.width, info.height });
             if (info.original) |original|
                 try writer.print("{{\"width\":{d},\"height\":{d}}}", .{ original.width, original.height })
@@ -8743,6 +8762,13 @@ test "file preview async response preserves the exact bounded wire shape" {
     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, video.value.object.get("result").?, .{});
     defer std.testing.allocator.free(encoded);
     try std.testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("file_preview_video.fixture"), "\r\n"), encoded);
+    capture.reset();
+    Dispatcher.respondFilePreview(responder, "preview-audio", .ready, "", false, false, .{ .token = descriptor.token, .media = .{ .id = 4, .size_bytes = 417, .media_type = "audio/mpeg", .security_epoch = 1 } });
+    var audio = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, capture.response.?, .{});
+    defer audio.deinit();
+    const audio_encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, audio.value.object.get("result").?, .{});
+    defer std.testing.allocator.free(audio_encoded);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("file_preview_audio.fixture"), "\r\n"), audio_encoded);
 
     const described = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, @embedFile("file_description.fixture"), .{});
     defer described.deinit();
@@ -8751,6 +8777,7 @@ test "file preview async response preserves the exact bounded wire shape" {
     for ([_]Described{
         .{ .name = "image", .state = .ready, .description = .{ .size_bytes = 10 * 1024 * 1024, .kind = .{ .image = .{ .width = 1600, .height = 1200 } } } },
         .{ .name = "video", .state = .ready, .description = .{ .size_bytes = 1546, .kind = .video } },
+        .{ .name = "audio", .state = .ready, .description = .{ .size_bytes = 417, .kind = .audio } },
         .{ .name = "text", .state = .ready, .description = .{ .size_bytes = 0, .kind = .{ .file = .{ .previewable = true } } } },
         .{ .name = "opaque", .state = .ready, .description = .{ .size_bytes = std.math.maxInt(u64), .kind = .{ .file = .{ .previewable = false } } } },
         // Only a ready answer carries a file, whatever came with another one.

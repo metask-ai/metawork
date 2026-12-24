@@ -247,6 +247,7 @@ const FrozenFileDelivery = struct {
             .kind = switch (file_preview.outputKind(value.headerView(), value.size_bytes)) {
                 .image => .image,
                 .video => .video,
+                .audio => .audio,
                 .file => .file,
             },
             .modified_ns = value.modified.nanoseconds,
@@ -552,6 +553,7 @@ const App = struct {
         control_storage.setImageRunPreparation(models_management.imageRunPreparation());
         control_storage.setMetaskCredentials(models_management.metaskCredentials());
         control_storage.setVideoRunPreparation(models_management.videoRunPreparation());
+        control_storage.setAudioRunPreparation(models_management.audioRunPreparation());
         control_storage.setAccountAuthorization(account.authorizationQuery());
         // The thumbnail tier shows the picture Account holds; its bytes are
         // lent for each answer and never leave Account otherwise.
@@ -575,6 +577,7 @@ const App = struct {
             .start_timer_fn = model_timers.start_timer_fn,
             .cancel_timer_fn = model_timers.cancel_timer_fn,
         });
+        models_management.setClock(.{ .context = &self.platform, .read_fn = localClock });
         // The catalog beat runs only while MetaWork is in front.
         models_management.setActive(native_runtime.app_active);
         if (self.automation.active()) {
@@ -2220,6 +2223,13 @@ pub fn run(init: std.process.Init) !void {
     }, init);
 }
 
+/// The computer's own time, in the zone the system names now.
+fn localClock(context: ?*anyopaque, io: std.Io) models_coordinator.Clock.Reading {
+    const zone: product_control.SystemTimeZone = .{ .context = context, .read_fn = app_platform.Adapter.systemTimeZone };
+    const now = models_coordinator.Clock.unixSeconds(io);
+    return .{ .unix_seconds = now, .utc_offset_seconds = zone.utcOffsetSeconds(now) };
+}
+
 fn followAuthorization(context: *anyopaque, authorization: account_contract.Authorization) void {
     const coordinator: *models_coordinator.Coordinator = @ptrCast(@alignCast(context));
     coordinator.follow(authorization);
@@ -2244,6 +2254,21 @@ test "Application remains a composition root with explicit platform limits" {
     try std.testing.expectEqual(@as(usize, 1024 * 1024), native_sdk.bridge.max_message_bytes);
     try std.testing.expectEqual(@as(usize, 8192), native_sdk.platform.max_window_event_detail_bytes);
     try std.testing.expectEqual(@as(usize, 1), bridge_api.policy.origins(.release).len);
+}
+
+test "a generated file's clock reads the system's own time and zone on a worker" {
+    const Reader = struct {
+        fn run(platform: *app_platform.Adapter, reading: *models_coordinator.Clock.Reading) void {
+            reading.* = localClock(platform, std.testing.io);
+        }
+    };
+    var platform = app_platform.Adapter.init(std.testing.io, std.Thread.getCurrentId());
+    const before = models_coordinator.Clock.unixSeconds(std.testing.io);
+    var reading: models_coordinator.Clock.Reading = undefined;
+    (try std.Thread.spawn(.{}, Reader.run, .{ &platform, &reading })).join();
+    try std.testing.expect(reading.unix_seconds >= before);
+    const zone: product_control.SystemTimeZone = .{ .context = &platform, .read_fn = app_platform.Adapter.systemTimeZone };
+    try std.testing.expectEqual(zone.utcOffsetSeconds(reading.unix_seconds), reading.utc_offset_seconds);
 }
 
 test "Application canonical paths test roots" {
@@ -2472,6 +2497,8 @@ test "notification activation follows SDK command routing into the real Task Bri
         .runFailed = "run failed",
         .runNeedsApproval = "run needs approval",
     }).?);
+    // A banner goes out only while the application is not in front.
+    try harness.runtime.dispatchPlatformEvent(app, .app_deactivated);
     try std.testing.expect(composition.platform.window.notifyScheduledTask(&harness.runtime, .{ .scheduled_task_id = 1, .task_id = 1, .title = "Completed", .kind = .completed }));
     try harness.runtime.dispatchCommand(app, .{ .name = "metawork.schedule.open.1", .source = .runtime, .window_id = 1 });
     try std.testing.expectEqual(@as(usize, 0), host.calls);
@@ -2485,7 +2512,6 @@ test "notification activation follows SDK command routing into the real Task Bri
     try harness.runtime.dispatchPlatformEvent(app, body_activation);
     try std.testing.expectEqual(@as(usize, 1), host.calls);
     // A Run notification routes through that same single command.
-    try harness.runtime.dispatchPlatformEvent(app, .app_deactivated);
     try std.testing.expect(composition.platform.window.notifyRunAttention(&harness.runtime, .{ .task_id = 1, .run_id = 5, .title = "Completed", .kind = .completed }));
     const run_activation = harness.null_platform.activateNotification("run-1-5-completed", .body).?;
     try harness.runtime.dispatchPlatformEvent(app, run_activation);

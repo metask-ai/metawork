@@ -153,6 +153,7 @@ pub fn prepareRun(
     const input_bytes = try checkInputBudget(self.log_sink, task_id, null, agent_input, effects.limits);
     const image = if (effects.image_execution) |owned| if (owned.*) |*value| value.input() else null else null;
     const video = if (effects.video_execution) |owned| if (owned.*) |*value| value.input() else null else null;
+    const audio = if (effects.audio_execution) |owned| if (owned.*) |*value| value.input() else null else null;
     const delivery = if (effects.file_delivery) |owned| if (owned.*) |value| value.input else null else null;
     var mcp_manage = effects.mcp_manage;
     if (mcp_manage) |*value| value.task_id = task.durable.id;
@@ -236,7 +237,7 @@ pub fn prepareRun(
     };
     var readers = if (effects.file_readers) |prep| try prep.prepare_fn(prep.context, prep.workspace_root, task, task.runtime.execution().?, input, interaction) else null;
     defer if (readers) |*value| value.deinit();
-    const run_id = try access.prepareRunWithSchedule(agent_input, image, delivery, mcp_manage, video, if (readers) |value| value.vision else null, if (readers) |value| value.office else null, scheduled_tasks, memory_tool);
+    const run_id = try access.prepareRunWithSchedule(agent_input, image, delivery, mcp_manage, video, audio, if (readers) |value| value.vision else null, if (readers) |value| value.office else null, scheduled_tasks, memory_tool);
     var prepared = true;
     errdefer if (prepared)
         task_execution.cancelPreparedRunOrPanic(&access, run_id);
@@ -275,6 +276,10 @@ pub fn prepareRun(
     }
     if (effects.video_execution) |owned| {
         run_record.video_execution = owned.*;
+        owned.* = null;
+    }
+    if (effects.audio_execution) |owned| {
+        run_record.audio_execution = owned.*;
         owned.* = null;
     }
     if (effects.file_delivery) |owned| {
@@ -956,10 +961,11 @@ pub fn reserveRun(
         return error.RunGenerationExhausted;
     // Keep one no-allocation cancellation receipt beyond the next decision.
     try ensureUiHistory(self.allocator, task);
-    const initial_credentials = [3][]const u8{
+    const initial_credentials = [4][]const u8{
         execution.projectedKey(),
         if (effects.image_execution) |owned| if (owned.*) |*image| image.candidate.input().bearer else &.{} else &.{},
         if (effects.video_execution) |owned| if (owned.*) |*video| video.candidate.input().bearer else &.{} else &.{},
+        if (effects.audio_execution) |owned| if (owned.*) |*audio| audio.candidate.input().bearer else &.{} else &.{},
     };
     var input_record = try copyRunInput(self, task, input, &initial_credentials, effects);
     errdefer deinitRunInput(self, effects.release, &input_record);
@@ -1101,6 +1107,7 @@ pub fn cleanRunEffects(effects: OperationEffects) OperationEffects {
     clean.prepared_input = null;
     clean.image_execution = null;
     clean.video_execution = null;
+    clean.audio_execution = null;
     clean.file_readers = null;
     clean.file_delivery = null;
     clean.mcp_manage = null;
@@ -1923,6 +1930,7 @@ fn openRun(self: *Runtime, admission: *Admission, resources: protocol.RunResourc
     effects.prepared_input = task_input;
     effects.image_execution = resources.image;
     effects.video_execution = resources.video;
+    effects.audio_execution = resources.audio;
     effects.file_delivery = resources.delivery;
     effects.model_target = if (admission.candidate) |*candidate| candidate.input() else null;
     effects.reasoning_effort = resources.reasoning_effort;

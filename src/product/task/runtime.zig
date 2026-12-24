@@ -502,7 +502,8 @@ pub const OperationEffects = struct {
     /// Caller owns until a Run record is installed; preparation consumes it.
     /// The pointer is callback-scoped and cleared from retained effects.
     image_execution: ?*?task_state.OwnedImageExecution = null,
-    video_execution: ?*?task_state.OwnedVideoExecution = null,
+    video_execution: ?*?task_state.OwnedMediaJobExecution = null,
+    audio_execution: ?*?task_state.OwnedMediaJobExecution = null,
     file_delivery: ?*?task_state.OwnedFileDelivery = null,
     mcp_manage: ?agent.McpManageInput = null,
     /// ManageScheduledTasks: given only to Runs someone is there to answer.
@@ -3500,7 +3501,8 @@ pub const Runtime = struct {
     /// Announces Runs that have just reached a point worth telling the user
     /// about. Called once per lifecycle sync, after Task facts have settled,
     /// so every observation is of a published state rather than a transition
-    /// in progress.
+    /// in progress. It ends with `notifyUserWaits`, which the pass calls once
+    /// more after the reviews.
     ///
     /// Separate from `markCompletionSeen`, which records that the user has
     /// acknowledged a completion inside the application. These marks record
@@ -3529,15 +3531,14 @@ pub const Runtime = struct {
                 if (value.kind == null) if (previous) |marks| break :mark marks.terminal_run_id;
                 break :mark value.run_id;
             };
-            const observed: task_state.Task.NotificationMarks = .{
-                .terminal_run_id = terminal_mark,
-                .approval_request_id = announceableApprovalRequestId(task) orelse 0,
-            };
             // Marks follow the facts whether or not a banner is allowed, so
             // archiving a Task and restoring it cannot make an old Run new.
-            task.notification_marks = observed;
             // First sight of this Task in this process: adopt what is already
             // true and announce none of it.
+            task.notification_marks = .{
+                .terminal_run_id = terminal_mark,
+                .approval_request_id = if (previous) |marks| marks.approval_request_id else task_policy.requestWaitingOnUser(task) orelse 0,
+            };
             const marks = previous orelse continue;
             if (!announceable(task)) continue;
             // Run ids only grow within a Task, and history trimming can drop
@@ -3555,16 +3556,31 @@ pub const Runtime = struct {
                         });
                 }
             }
-            // Request ids restart with each agent session, so here any change
-            // away from the announced one is a new request for the user.
-            if (observed.approval_request_id != 0 and
-                observed.approval_request_id != marks.approval_request_id)
-                _ = notifier.notify(.{
-                    .task_id = task.durable.id,
-                    .run_id = task.runtime.active_run_id,
-                    .title = task.durable.title,
-                    .kind = .needs_approval,
-                });
+        }
+        self.notifyUserWaits(notifier);
+    }
+
+    /// Announces each request that has come to wait on the user, once. A
+    /// pass asks twice: with its other announcements, and after the reviews,
+    /// so a request the reviewer hands over is announced in that same pass
+    /// rather than on whatever wakes the next one.
+    pub fn notifyUserWaits(self: *Runtime, notifier: RunNotifier) void {
+        for (self.tasks) |entry| {
+            const task = entry orelse continue;
+            const marks = if (task.notification_marks) |*value| value else continue;
+            // The mark stays for as long as its request is pending, whoever
+            // holds it meanwhile, so one request is never announced twice.
+            if (marks.approval_request_id != task.runtime.pending_ui_request_id) marks.approval_request_id = 0;
+            const request_id = task_policy.requestWaitingOnUser(task) orelse continue;
+            if (marks.approval_request_id == request_id) continue;
+            marks.approval_request_id = request_id;
+            if (!announceable(task)) continue;
+            _ = notifier.notify(.{
+                .task_id = task.durable.id,
+                .run_id = task.runtime.active_run_id,
+                .title = task.durable.title,
+                .kind = .needs_approval,
+            });
         }
     }
 
@@ -3598,16 +3614,6 @@ pub const Runtime = struct {
             .none, .compact, .restore => {},
         }
         return hasWaitingInputs(task) or inputContinuationSlot(task) != null;
-    }
-
-    /// The pending UI request that is waiting on the user, if any. A request
-    /// the automatic reviewer still holds is not waiting on anyone, so it is
-    /// not announced; if the reviewer hands it back, that same request id
-    /// becomes announceable then.
-    fn announceableApprovalRequestId(task: *const task_state.Task) ?u64 {
-        if (task.runtime.pending_ui_request_id == 0) return null;
-        if (task.permissionReviewPhase() == .reviewing) return null;
-        return task.runtime.pending_ui_request_id;
     }
 
     /// A Task the user cannot be sent to is never announced: an archived or
@@ -3694,7 +3700,7 @@ pub const Runtime = struct {
     pub fn unattendedWaitingOnUser(self: *const Runtime, task_id: u64) bool {
         const task = self.findConst(task_id) orelse return false;
         _ = activeUnattendedRunConst(task) orelse return false;
-        return announceableApprovalRequestId(task) != null;
+        return task_policy.requestWaitingOnUser(task) != null;
     }
 
     /// Whether this Task's active Run is still its occurrence's own Run, the
@@ -3737,7 +3743,7 @@ pub const Runtime = struct {
             const task = entry orelse continue;
             const run = activeUnattendedRun(task) orelse continue;
             if (task.successor_due_run_id == run.id) continue;
-            const request_id = announceableApprovalRequestId(task) orelse continue;
+            const request_id = task_policy.requestWaitingOnUser(task) orelse continue;
             if (task.unattended_wait) |wait|
                 if (wait.run_id == run.id and wait.request_id == request_id) continue;
             // Without the wall clock nothing can be timed; the next pass
@@ -3801,7 +3807,7 @@ pub const Runtime = struct {
                 continue;
             }
             if (task.successor_due_run_id == 0) {
-                if (announceableApprovalRequestId(task) == null) {
+                if (task_policy.requestWaitingOnUser(task) == null) {
                     task.unattended_wait = null;
                     continue;
                 }
@@ -4700,6 +4706,7 @@ pub const Runtime = struct {
                 }
                 if (run.image_execution) |image| if (!prepareMediaCredentialRelease(effects, &image.candidate, &image.authorization)) continue;
                 if (run.video_execution) |video| if (!prepareMediaCredentialRelease(effects, &video.candidate, &video.authorization)) continue;
+                if (run.audio_execution) |audio| if (!prepareMediaCredentialRelease(effects, &audio.candidate, &audio.authorization)) continue;
                 if (execution.copies_over_limit) if (effects.outputs) |store| self.trimOutputs(store, task);
                 releaseRunEffects(self, run, effects);
                 releaseAutomaticTitle(&execution.automatic_title);
@@ -5896,12 +5903,7 @@ pub const Runtime = struct {
     }
 
     fn noteUserWait(self: *Runtime, task: *task_state.Task) bool {
-        if (task.runtime.pending_ui_request_id == 0 or task.runtime.pending_ui_ranked or
-            task.runtime.cancel_requested or task.runtime.close_requested or task.deletion != .idle) return false;
-        const run = task_state.findRun(task.durable.runs, task.runtime.active_run_id) orelse return false;
-        if (task_state.terminalPayload(run) != null or run.pending_termination.load(.acquire) != .none) return false;
-        // Delegated requests may be observed before the reviewer has even started.
-        if (reviewTaskEligible(task) and task.permissionReviewPhase() != .needs_user) return false;
+        if (task.runtime.pending_ui_ranked or task_policy.requestWaitingOnUser(task) == null) return false;
         task.durable.recent_order = self.takeRecentOrder();
         task.runtime.pending_ui_ranked = true;
         return true;
@@ -7119,12 +7121,12 @@ fn releaseRunEffects(self: *Runtime, run: *task_state.RunRecord, effects: Releas
         image.deinit();
         run.image_execution = null;
     }
-    if (run.video_execution) |*video| {
-        self.retireCredential(effects, video.candidate.input().bearer);
-        for (video.authorization.versions.items) |value| self.retireCredential(effects, value);
-        video.deinit();
-        run.video_execution = null;
-    }
+    for ([_]*?task_state.OwnedMediaJobExecution{ &run.video_execution, &run.audio_execution }) |slot| if (slot.*) |*job| {
+        self.retireCredential(effects, job.candidate.input().bearer);
+        for (job.authorization.versions.items) |value| self.retireCredential(effects, value);
+        job.deinit();
+        slot.* = null;
+    };
     if (run.file_readers) |*v| {
         v.deinit();
         run.file_readers = null;
@@ -7458,12 +7460,16 @@ pub fn requestRunTermination(
     };
 }
 
+/// An image's, a video's and an audio file's, in the order they are walked.
+const media_kinds_per_run = 3;
+
 /// Read-only secret views stay stable while the worker transfers its owned
 /// execution into a candidate. No worker mutates these composition views.
 const RetainedCredentials = struct {
     task: *const task_state.Task,
     index: usize = 0,
     retired_index: usize = 0,
+    /// The Run and, within it, the kind of media.
     media_index: usize = 0,
     media_version_index: usize = 0,
 
@@ -7486,15 +7492,14 @@ const RetainedCredentials = struct {
                 return value;
             }
         }
-        while (self.media_index / 2 < self.task.durable.runs.len) {
-            if (self.task.durable.runs[self.media_index / 2]) |*run| {
+        while (self.media_index / media_kinds_per_run < self.task.durable.runs.len) {
+            if (self.task.durable.runs[self.media_index / media_kinds_per_run]) |*run| {
                 const Secrets = struct { candidate: *const models_contract.OwnedMediaCandidate, authorization: *const task_state.MediaCredentials };
-                const media: ?Secrets = if (self.media_index % 2 == 0)
-                    if (run.image_execution) |*image| .{ .candidate = &image.candidate, .authorization = &image.authorization } else null
-                else if (run.video_execution) |*video|
-                    .{ .candidate = &video.candidate, .authorization = &video.authorization }
-                else
-                    null;
+                const media: ?Secrets = switch (self.media_index % media_kinds_per_run) {
+                    0 => if (run.image_execution) |*image| .{ .candidate = &image.candidate, .authorization = &image.authorization } else null,
+                    1 => if (run.video_execution) |*video| .{ .candidate = &video.candidate, .authorization = &video.authorization } else null,
+                    else => if (run.audio_execution) |*audio| .{ .candidate = &audio.candidate, .authorization = &audio.authorization } else null,
+                };
                 if (media) |value| {
                     const index = self.media_version_index;
                     self.media_version_index += 1;
@@ -7882,8 +7887,6 @@ fn hasUnansweredRecord(task: *const task_state.Task, run_id: u64) bool {
     };
     return false;
 }
-
-const reviewTaskEligible = task_permission.reviewTaskEligible;
 
 const reviewIdentity = task_permission.reviewIdentity;
 
@@ -12211,7 +12214,7 @@ test "a scheduled task owns its Task's terminal announcement but not its approva
     var task = testModelIntentTask();
     runtime.tasks[0] = &task;
     defer runtime.tasks[0] = null;
-    var runs = [_]?task_state.RunRecord{ reviewHistoryTestRun(1, "scheduled"), null };
+    var runs = [_]?task_state.RunRecord{ reviewHistoryTestRun(1, "scheduled"), null, null };
     task.durable.runs = &runs;
     var spy: RunNotificationSpy = .{};
     const context: u8 = 0;
@@ -12225,12 +12228,77 @@ test "a scheduled task owns its Task's terminal announcement but not its approva
     try std.testing.expectEqual(@as(usize, 0), spy.count);
 
     // Nothing else announces a Run waiting on the user, so that one stands.
-    task.runtime.active_run_id = 2;
+    runs[2] = reviewHistoryTestRun(3, "waiting");
+    task.runtime.active_run_id = 3;
     task.runtime.pending_ui_request_id = 11;
     runtime.notifyRunAttention(spy.notifier(), &context, everyTaskScheduled);
     try std.testing.expectEqual(@as(usize, 1), spy.count);
     try std.testing.expectEqual(RunNotificationKind.needs_approval, spy.take()[0].kind);
-    try std.testing.expectEqual(@as(u64, 2), spy.take()[0].run_id);
+    try std.testing.expectEqual(@as(u64, 3), spy.take()[0].run_id);
+}
+
+test "a request the reviewer has not started on is not announced, and no change of hands announces it twice" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    // What the reviewer takes requests from: a delegated Task with a live
+    // Session and its Run going.
+    task.durable.permission_review_delegated = true;
+    task.runtime.attachment = .{ .attached = .{ .binding = task_agent_session.Binding.testFixture(1), .execution = undefined, .pinned_catalog = null } };
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(1, "live")};
+    runs[0].?.active_phase = .waiting_ui;
+    task.durable.runs = &runs;
+    task.runtime.active_run_id = 1;
+    task.runtime.active_operation = .{ .run = 1 };
+    var spy: RunNotificationSpy = .{};
+    const context: u8 = 0;
+    runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+
+    // Adopted, and the reviewer has yet to start: nobody waits for the user,
+    // whichever way it is asked.
+    task.runtime.pending_ui_request_id = 4;
+    try std.testing.expectEqual(.idle, task.permissionReviewPhase());
+    runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+    try std.testing.expectEqual(@as(usize, 0), spy.count);
+    try std.testing.expect(!runtime.noteReviewedUserWaits());
+    try std.testing.expectEqual(@as(?task_policy.NavigationSignal, .running), task_policy.navigationSignal(&task));
+
+    // Handed over without a review ever starting: announced after the
+    // reviews, and not again with the next pass's announcements.
+    task.runtime.permission_review.settle(4, .{ .cause = .capacity });
+    runtime.notifyUserWaits(spy.notifier());
+    try std.testing.expectEqual(@as(usize, 1), spy.count);
+    try std.testing.expectEqual(RunNotificationKind.needs_approval, spy.take()[0].kind);
+    try std.testing.expect(runtime.noteReviewedUserWaits());
+    try std.testing.expectEqual(@as(?task_policy.NavigationSignal, .attention), task_policy.navigationSignal(&task));
+    runtime.notifyRunAttention(spy.notifier(), &context, noScheduledOwner);
+    try std.testing.expectEqual(@as(usize, 1), spy.count);
+
+    // The same request leaves the user's hands and comes back: not news.
+    task.runtime.permission_review.invalidate();
+    runtime.notifyUserWaits(spy.notifier());
+    try std.testing.expect(task_policy.requestWaitingOnUser(&task) == null);
+    task.runtime.permission_review.settle(4, .{ .cause = .state_changed });
+    runtime.notifyUserWaits(spy.notifier());
+    try std.testing.expectEqual(@as(?u64, 4), task_policy.requestWaitingOnUser(&task));
+    try std.testing.expectEqual(@as(usize, 1), spy.count);
+
+    // The next request is new.
+    task.runtime.pending_ui_request_id = 5;
+    task.runtime.permission_review.settle(5, .{ .cause = .capacity });
+    runtime.notifyUserWaits(spy.notifier());
+    try std.testing.expectEqual(@as(usize, 2), spy.count);
+
+    // Stopping a Run ends its request's wait; it does not hand the request
+    // to the user, though the reviewer no longer takes it.
+    task.runtime.pending_ui_request_id = 6;
+    task.runtime.permission_review.invalidate();
+    task.runtime.cancel_requested = true;
+    runtime.notifyUserWaits(spy.notifier());
+    try std.testing.expectEqual(@as(usize, 2), spy.count);
+    try std.testing.expectEqual(@as(?task_policy.NavigationSignal, .running), task_policy.navigationSignal(&task));
 }
 
 test "an approval wait is announced once per request and never while the reviewer holds it" {

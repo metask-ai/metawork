@@ -8,8 +8,7 @@ import {
   type RefObject,
 } from "react";
 import type {
-  FilePreview,
-  FilePreviewVideo,
+  FilePreviewPlayback,
   FileTarget,
 } from "../../contracts/contracts.ts";
 import {
@@ -28,11 +27,11 @@ import { MediaChoices } from "./MediaChoices.tsx";
 import { MediaStatusTile } from "./MediaStatusTile.tsx";
 import {
   menuFile,
-  previewNotInline,
   type FileDescriber,
   type FilePreviewLoader,
 } from "./reply-files.ts";
 import { useFileDescription } from "./useFileDescription.ts";
+import { playbackId, usePlaybackSource, useVisible } from "./playback.ts";
 
 export type ReplyVideoItem = {
   target: FileTarget;
@@ -56,11 +55,6 @@ type GroupProps = Options & {
 };
 type Still = HTMLCanvasElement;
 type MediaSize = { width: number; height: number };
-
-/** One read of a video: its file, and the content it is read for. */
-function sourceId(item: ReplyVideoItem): string {
-  return JSON.stringify([item.target, item.contentVersion ?? null]);
-}
 
 /** The grid of a reply's media: each slot a square tile, in order. */
 function MediaGrid({
@@ -97,90 +91,6 @@ function MediaGrid({
       )}
     </div>
   );
-}
-
-function useVisible(root: RefObject<HTMLElement | null>, margin: string) {
-  const [visible, setVisible] = useState(
-    typeof IntersectionObserver === "undefined",
-  );
-  useEffect(() => {
-    if (!root.current || typeof IntersectionObserver === "undefined") return;
-    const observer = new IntersectionObserver(
-      (entries) => setVisible(entries.some((entry) => entry.isIntersecting)),
-      { rootMargin: margin },
-    );
-    observer.observe(root.current);
-    return () => observer.disconnect();
-  }, [root, margin]);
-  return visible;
-}
-
-// A single lease owns the blob used by the selected cover and its player.
-// A thumbnail drops its lease as soon as its small first frame is available.
-function useVideoSource(
-  identity: string,
-  load: FilePreviewLoader | undefined,
-  interactive = false,
-) {
-  const [answer, setAnswer] = useState<{
-    id: string;
-    preview?: FilePreview;
-    asCard?: boolean;
-    fail?: () => void;
-  } | null>(null);
-  const result = load && answer?.id === identity ? answer : null;
-  const preview = result?.preview;
-  useEffect(() => {
-    setAnswer(null);
-    if (!load) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    let release: (() => void) | undefined;
-    let unsubscribe: (() => void) | undefined;
-    function dispose() {
-      unsubscribe?.();
-      unsubscribe = undefined;
-      release?.();
-      release = undefined;
-    }
-    const reject = () => {
-      dispose();
-      if (!signal.aborted) setAnswer({ id: identity });
-    };
-    const [target] = JSON.parse(identity) as [FileTarget];
-    void load(target, {
-      signal,
-      priority: interactive ? "interactive" : "prefetch",
-    }).then((value) => {
-      if (signal.aborted) return value.release?.();
-      const video = value.video;
-      if (!video?.valid()) {
-        value.release?.();
-        setAnswer({
-          id: identity,
-          preview: value,
-          asCard: previewNotInline(target, value),
-        });
-        return;
-      }
-      release = value.release;
-      unsubscribe = video.subscribe(reject);
-      setAnswer({ id: identity, preview: value, fail: reject });
-    }, reject);
-    return () => {
-      controller.abort();
-      dispose();
-    };
-    // Opening the viewer should not restart an existing cover request.
-  }, [identity, load]);
-
-  const video = preview?.video?.valid() ? preview.video : undefined;
-  return {
-    video,
-    asCard: !!result?.asCard,
-    failed: !!result && !video,
-    fail: result?.fail,
-  };
 }
 
 function capture(video: HTMLVideoElement, cover = false) {
@@ -246,7 +156,8 @@ function VideoStill({
 }) {
   const root = useRef<HTMLSpanElement>(null);
   const visible = useVisible(root, "0px");
-  const source = useVideoSource(
+  const source = usePlaybackSource(
+    "video",
     id,
     visible && (!frame || stale) ? load : undefined,
   );
@@ -254,14 +165,14 @@ function VideoStill({
   return (
     <span className="reply-video-still" ref={root} aria-hidden="true">
       {shown && <CoverFrame frame={shown} />}
-      {source.video ? (
+      {source.media ? (
         <video
           hidden={!!shown}
           muted
           playsInline
           preload="auto"
           disablePictureInPicture
-          src={source.video.src}
+          src={source.media.src}
           onLoadedData={(event) => {
             const still = capture(event.currentTarget);
             if (still) publish?.(still);
@@ -291,7 +202,7 @@ function VideoRow({
   const { t } = useI18n();
   const root = useRef<HTMLDivElement>(null);
   const near = useVisible(root, "240px");
-  const id = sourceId(item);
+  const id = playbackId(item);
   const [still, setStill] = useState<{ id: string; frame: Still }>();
   useEffect(() => {
     if (!near) setStill(undefined);
@@ -381,7 +292,7 @@ function VideoGroup({ items, slots: givenSlots, load, describe }: GroupProps) {
           <VideoGallery
             items={items}
             slots={slots}
-            ids={items.map(sourceId)}
+            ids={items.map(playbackId)}
             selected={index}
             load={load}
             describe={describe}
@@ -466,7 +377,11 @@ function useVideoCovers(
             (typeof IntersectionObserver === "undefined" || visible.has(index)),
         )
       : undefined;
-  const source = useVideoSource(pending ?? "", pending ? load : undefined);
+  const source = usePlaybackSource(
+    "video",
+    pending ?? "",
+    pending ? load : undefined,
+  );
   const remember = useCallback((id: string, cover: Cover) => {
     const [target] = JSON.parse(id) as [FileTarget];
     setCovers((previous) =>
@@ -485,11 +400,11 @@ function useVideoCovers(
       remember(pending, source.asCard ? "file" : "error");
       return;
     }
-    if (!source.video) return;
+    if (!source.media) return;
     // A damaged file must not prevent later previews from loading.
     const timer = window.setTimeout(() => remember(pending, "error"), 15000);
     return () => window.clearTimeout(timer);
-  }, [pending, source.video, source.failed, source.asCard, remember]);
+  }, [pending, source.media, source.failed, source.asCard, remember]);
 
   return {
     covers,
@@ -505,8 +420,8 @@ function pauseOnUnmount(el: HTMLVideoElement | null) {
 
 function playSelected(el: HTMLVideoElement | null) {
   if (!el) return;
-  for (const other of el.ownerDocument.querySelectorAll<HTMLVideoElement>(
-    "video[controls]",
+  for (const other of el.ownerDocument.querySelectorAll<HTMLMediaElement>(
+    "video[controls], audio",
   )) {
     if (other !== el && !other.paused) other.pause();
   }
@@ -531,7 +446,7 @@ function VideoCover({
   opener?: RefObject<HTMLButtonElement | null>;
   size?: MediaSize;
   frame?: Still;
-  source?: ReturnType<typeof useVideoSource>;
+  source?: ReturnType<typeof usePlaybackSource>;
   failed: boolean;
   onReady: (el: HTMLVideoElement) => void;
   onOpen: () => void;
@@ -561,7 +476,7 @@ function VideoCover({
         onClick={onOpen}
       >
         {frame && <CoverFrame frame={frame} />}
-        {source?.video && (
+        {source?.media && (
           <video
             ref={pauseOnUnmount}
             muted
@@ -569,7 +484,7 @@ function VideoCover({
             preload="auto"
             aria-hidden="true"
             disablePictureInPicture
-            src={source.video.src}
+            src={source.media.src}
             hidden={!size || !!frame}
             onLoadedData={(event) => onReady(event.currentTarget)}
             onError={source.fail}
@@ -616,7 +531,8 @@ function VideoGallery({
   );
   // One video keeps its cover source for playback. Groups keep only stills
   // and request the selected file at interactive priority on demand.
-  const source = useVideoSource(
+  const source = usePlaybackSource(
+    "video",
     id,
     !strip || viewer ? load : undefined,
     !!viewer,
@@ -625,9 +541,9 @@ function VideoGallery({
     viewer && item.target.kind === "outputVersion" ? item.target : null,
     describe,
   )?.version;
-  const { video } = source;
+  const { media: video } = source;
   const [ready, setReady] = useState<{
-    video: FilePreviewVideo;
+    video: FilePreviewPlayback;
     size: MediaSize;
   }>();
   const {

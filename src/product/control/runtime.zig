@@ -1461,6 +1461,12 @@ pub const SystemTimeZone = struct {
         const name = self.read_fn(self.context, &buffer) orelse return null;
         return std.meta.stringToEnum(product_schedule.TimeZone, name);
     }
+
+    /// How far local time is ahead of UTC at that moment. Any thread may ask
+    /// when any may read the name.
+    pub fn utcOffsetSeconds(self: SystemTimeZone, unix_seconds: u64) ?i32 {
+        return product_schedule.localParts(self.zone() orelse return null, unix_seconds).offset_seconds;
+    }
 };
 
 /// A one-shot wall-clock timer for unattended approval waits, armed at a
@@ -1706,8 +1712,8 @@ pub const OutputVersion = control_files.OutputVersion;
 comptime {
     // A generated video and a delivered one are played by the same element
     // from the same slot, so there is one size to hold.
-    if (file_preview.max_video_bytes != lifecycle.max_generated_video_bytes)
-        @compileError("a generated video and a recognized one no longer share a size limit");
+    if (file_preview.max_video_bytes != lifecycle.max_media_job_file_bytes or file_preview.max_audio_bytes != lifecycle.max_media_job_file_bytes)
+        @compileError("a generated video or audio file and a recognized one no longer share a size limit");
 }
 
 pub const FilePreviewResult = struct {
@@ -2067,7 +2073,8 @@ pub const Runtime = struct {
     memory_store: ?memory.Store = null,
     completion_factory: CompletionFactory,
     image_run_preparation: ?control_ports.ImageRunPreparation = null,
-    video_run_preparation: ?control_ports.VideoRunPreparation = null,
+    video_run_preparation: ?control_ports.MediaJobPreparation = null,
+    audio_run_preparation: ?control_ports.MediaJobPreparation = null,
     account_authorization: ?account_contract.AuthorizationQuery = null,
     /// Lends the signed-in account's picture to the thumbnail tier.
     account_avatar: ?account_contract.AvatarSource = null,
@@ -8273,18 +8280,8 @@ pub const Runtime = struct {
             slot.learn(credential);
             break :image prepared;
         };
-        slot.video = video: {
-            const preparation = self.video_run_preparation orelse break :video null;
-            if (!request.video) break :video null;
-            var prepared = preparation.prepare(workspace) orelse break :video null;
-            const credential = prepared.candidate.input().bearer;
-            self.registerTaskCredential(credential) catch {
-                prepared.deinit();
-                break :video null;
-            };
-            slot.learn(credential);
-            break :video prepared;
-        };
+        slot.video = if (request.video) self.gatherMediaJob(self.video_run_preparation, workspace, slot) else null;
+        slot.audio = self.gatherMediaJob(self.audio_run_preparation, workspace, slot);
         slot.delivery = if (self.file_delivery_preparation) |preparation| preparation.prepare(workspace) else null;
         slot.file_readers_root = workspace.canonical_root;
         // Memory first: a section other than the one the Session carries
@@ -8317,12 +8314,25 @@ pub const Runtime = struct {
         return .{
             .image = &slot.image,
             .video = &slot.video,
+            .audio = &slot.audio,
             .delivery = &slot.delivery,
             .instructions = &slot.instructions.?,
             .memory = &slot.memory.?.value,
             .reasoning_effort = self.taskReasoningEffort(task_id),
             .command_input = command,
         };
+    }
+
+    fn gatherMediaJob(self: *Runtime, source: ?control_ports.MediaJobPreparation, workspace: product_workspace.TaskAuthority, slot: *task_driver.RunSlot) ?product_task.OwnedMediaJobExecution {
+        const preparation = source orelse return null;
+        var prepared = preparation.prepare(workspace) orelse return null;
+        const credential = prepared.candidate.input().bearer;
+        self.registerTaskCredential(credential) catch {
+            prepared.deinit();
+            return null;
+        };
+        slot.learn(credential);
+        return prepared;
     }
 
     pub const RunSlotRelease = enum { commit, rollback };
@@ -8338,6 +8348,8 @@ pub const Runtime = struct {
         slot.image = null;
         if (slot.video) |*value| value.deinit();
         slot.video = null;
+        if (slot.audio) |*value| value.deinit();
+        slot.audio = null;
         if (slot.delivery) |*value| value.deinit();
         slot.delivery = null;
         if (slot.instructions) |*value| value.deinit();
@@ -9733,8 +9745,12 @@ pub const Runtime = struct {
         self.custom_providers.setMetaskCredentials(credentials);
     }
 
-    pub fn setVideoRunPreparation(self: *Runtime, preparation: ?control_ports.VideoRunPreparation) void {
+    pub fn setVideoRunPreparation(self: *Runtime, preparation: ?control_ports.MediaJobPreparation) void {
         self.video_run_preparation = preparation;
+    }
+
+    pub fn setAudioRunPreparation(self: *Runtime, preparation: ?control_ports.MediaJobPreparation) void {
+        self.audio_run_preparation = preparation;
     }
 
     pub fn setFileDeliveryPreparation(self: *Runtime, preparation: ?control_ports.FileDeliveryPreparation) void {
@@ -9750,6 +9766,16 @@ pub const Runtime = struct {
             return null;
         };
         return image;
+    }
+
+    pub fn prepareRunAudio(self: *Runtime, workspace: product_workspace.TaskAuthority) ?product_task.OwnedMediaJobExecution {
+        const preparation = self.audio_run_preparation orelse return null;
+        var audio = preparation.prepare(workspace) orelse return null;
+        self.prepareTaskCredential(audio.candidate.input().bearer) catch {
+            audio.deinit();
+            return null;
+        };
+        return audio;
     }
 
     pub fn modelsManagement(self: *Runtime) control_ports.ModelsManagement {
@@ -11181,7 +11207,7 @@ fn initTestRuntimeWithLimits(control: *Runtime, limits: Limits, configuration: C
         .file_change_observation = .collecting,
         .file_changes = file_changes,
         .terminal_diagnostic = try control.allocTrackedCapacity(control.limits.max_terminal_diagnostic_bytes),
-        .initial_credentials = .{ task_execution.input().api_key, &.{}, &.{} },
+        .initial_credentials = .{ task_execution.input().api_key, &.{}, &.{}, &.{} },
     };
     control.testTaskSlots()[0] = try control.allocator.create(TestTask);
     control.testTaskSlots()[0].?.* = .{
@@ -12798,6 +12824,7 @@ test "Workspace projection derives aggregate Task signals and removal preserves 
     try std.testing.expectEqual(@as(u32, 0), running[0].signals.attention);
 
     control.testTaskSlots()[0].?.durable.runs[0].?.active_phase = .waiting_ui;
+    control.testTaskSlots()[0].?.runtime.pending_ui_request_id = 1;
     const attention = (try control.copyWorkspaceProjections(&storage))[0].signals;
     try std.testing.expectEqual(@as(u32, 0), attention.running);
     try std.testing.expectEqual(@as(u32, 1), attention.attention);
@@ -14884,6 +14911,8 @@ test "ManageScheduledTasks creates, lists, changes, pauses and deletes through t
         }
     };
     control.system_time_zone = .{ .read_fn = Zones.read };
+    try std.testing.expectEqual(@as(?i32, 8 * 3600), control.system_time_zone.utcOffsetSeconds(clock.now));
+    try std.testing.expectEqual(@as(?i32, null), (SystemTimeZone{}).utcOffsetSeconds(clock.now));
     const binding = TestSupport.scheduledBinding(&control);
     const run: task_runtime.Runtime.ScheduledTasksRun = .{
         .interactive = true,
@@ -22498,6 +22527,50 @@ test "file preview describes and delivers a delivered video in place and leaves 
     try std.testing.expect(capture.description == null and !control.hasFilePreviews());
 }
 
+test "file preview describes and delivers audio in its own type, as an output and as a Workspace path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const control = try std.testing.allocator.create(Runtime);
+    defer std.testing.allocator.destroy(control);
+    try testImagePreviewRuntime(control, root);
+    defer control.deinit();
+    try recordTestOutput(control, @splat(3), "speech.bin");
+    const targets = [_]FileTarget{
+        .{ .output = .{ .task_id = 3, .run_id = 7, .id = @splat(3) } },
+        .{ .workspace = testWorkspacePath(3, 1, "speech.bin") },
+    };
+    var id: u64 = 0;
+    for ([_][2][]const u8{
+        .{ "audio/mpeg", "ID3\x04\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x64" },
+        .{ "audio/wav", "RIFF\x24\x00\x00\x00WAVEfmt " },
+        .{ "audio/mp4", "\x00\x00\x00\x20ftypM4A \x00\x00\x02\x00" },
+        .{ "audio/flac", "fLaC\x00\x00\x00\x22\x10\x00\x10\x00" },
+    }) |sample| for (targets) |target| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "speech.bin", .data = sample[1] });
+        id += 1;
+        var capture: PreviewTestCapture = .{};
+        try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFileDescription(id, target));
+        try capture.wait(control);
+        try std.testing.expectEqualDeep(FileDescription{ .size_bytes = sample[1].len, .kind = .audio }, capture.description.?);
+        id += 1;
+        capture = .{};
+        try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(id, target));
+        try capture.wait(control);
+        try std.testing.expectEqual(FilePreviewState.ready, capture.state);
+        try std.testing.expectEqualStrings(sample[0], capture.image.?.media_type);
+        try std.testing.expectEqualStrings(sample[1], try control.readFilePreviewMedia(id, 0));
+        try std.testing.expect(control.releaseFilePreview(id));
+    };
+    // Delivering it scans every byte it holds.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "speech.bin", .data = "ID3\x04\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x64 SECRET-KEY" });
+    var capture: PreviewTestCapture = .{};
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(id + 1, targets[0]));
+    try capture.wait(control);
+    try std.testing.expectEqual(FilePreviewState.restricted, capture.state);
+}
+
 test "file preview workspace directory authority redacts names and rejects stale workspace bindings" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -23579,7 +23652,7 @@ fn installTestRunTask(control: *Runtime, slot: usize, task_id: u64, run_id: u64)
         .file_change_observation = .collecting,
         .file_changes = file_changes,
         .terminal_diagnostic = try control.allocTrackedCapacity(control.limits.max_terminal_diagnostic_bytes),
-        .initial_credentials = .{ task_execution.input().api_key, &.{}, &.{} },
+        .initial_credentials = .{ task_execution.input().api_key, &.{}, &.{}, &.{} },
     };
     control.testTaskSlots()[slot] = try control.allocator.create(TestTask);
     control.testTaskSlots()[slot].?.* = .{

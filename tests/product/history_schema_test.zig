@@ -95,6 +95,7 @@ const merged_migrations = [_]struct { []const u8, []const u8 }{
     .{ "checkpoint_context", "c701607b1addc2e721275579de9a873666c431c18c1f721d9122f9e6f20b181b" },
     .{ "run_tool_mcp_name", "e180ecf43e4819a1a2fe1f92eb27cc975a10d5eed14052ad92a4a6c83331f6d6" },
     .{ "run_updated_output_contents", "41985c19cd61c97388d9de0cc7a3b18feba7ad8299eadf435e2a0a22a533efca" },
+    .{ "audio_outputs", "c2e8c9c2867e1ad7ffbb20f526fb4a4939c61178ca46b5690deacf29541cded4" },
     .{ "message_quotes", "6aa31ee209495fa0847ddd5670b7c53b966786491f34fa735ba7144aeca107a1" },
 };
 
@@ -2022,6 +2023,44 @@ test "history schema upgrades legacy video references and fences out the previou
     try std.testing.expectError(error.Invalid, history.load(allocator, database.capability()));
 }
 
+test "history schema 36 keeps an audio output audio, leaves one written before as the file it was, and is refused by an older version" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const state = try history.fixture(allocator);
+    const run = &state.tasks[0].runs[0];
+    var before = [_]history.wire.OutputWire{.{ .id = "01" ** 16, .locator = "old.mp3", .kind = "file", .anchor = null, .size_bytes = 42, .sha256 = "ab" ** 32, .redacted = false }};
+    run.outputs = &before;
+    const path = try temporaryPath(allocator, temporary.dir);
+    const previous_migrations = schema.migrations[0..35];
+    {
+        const previous = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, previous_migrations);
+        defer previous.destroy() catch unreachable;
+        try insertAtVersion(allocator, previous.capability(), state, previous_migrations.len);
+    }
+    var after = [_]history.wire.OutputWire{ before[0], .{ .id = "02" ** 16, .locator = "generated-audio/new.mp3", .kind = "audio", .anchor = null, .size_bytes = 7, .sha256 = "cd" ** 32, .redacted = false } };
+    {
+        const database = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+        defer database.destroy() catch unreachable;
+        try expectSame(allocator, database.capability(), state);
+        run.outputs = &after;
+        const json = try std.json.Stringify.valueAlloc(allocator, &after, .{});
+        try std.testing.expectEqual(sql.MutationOutcome.committed, database.capability().mutate(&.{.{
+            .statement = .{ .sql = "UPDATE runs SET outputs_json=?1", .params = &.{.{ .text = json }} },
+            .expected_changes = .{ .exactly = 1 },
+        }}));
+    }
+    try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, previous_migrations));
+    const reopened = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+    defer reopened.destroy() catch unreachable;
+    try expectSame(allocator, reopened.capability(), state);
+    const outputs = (try history.load(allocator, reopened.capability())).tasks[0].runs[0].outputs;
+    try std.testing.expectEqualStrings("file", outputs[0].kind.?);
+    try std.testing.expectEqualStrings("audio", outputs[1].kind.?);
+}
+
 test "history schema 30 reads an output written before kinds and places without rewriting it" {
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
@@ -3197,50 +3236,60 @@ test "environment faults migrate from 0021 unset, round trip with their Run, and
     try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..21]));
 }
 
-test "messages 0.3.11 wrote read without quotes from 0035, and new ones keep theirs" {
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const path = try temporaryPath(a, temporary.dir);
-    var state = try history.fixture(a);
-    try std.testing.expectEqualStrings("message_quotes", schema.migrations[35].name);
-    const task = &state.tasks[0];
-    const run = &task.runs[0];
-    try std.testing.expect(run.additional_inputs.len != 0 and task.input_submissions.len != 0);
-    {
-        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..35]);
-        defer old.destroy() catch unreachable;
-        try insertAtVersion(a, old.capability(), state, 35);
-        // The keys 0.3.11 did not know are not in what it wrote.
-        for ([_][]const u8{
-            "UPDATE runs SET input_json=json_remove(input_json,'$.quotes')",
-            "UPDATE run_additional_inputs SET payload=json_remove(payload,'$.quotes')",
-            "UPDATE task_input_submissions SET payload=json_remove(payload,'$.input.quotes')",
-        }) |text| {
-            const mutation: sql.Mutation = .{ .statement = .{ .sql = text } };
-            try std.testing.expectEqual(sql.MutationOutcome.committed, old.capability().mutate(&.{mutation}));
+test "messages written at 0035, by 0.3.11, and at 0036 read without quotes, and new ones keep theirs" {
+    try std.testing.expectEqualStrings("message_quotes", schema.migrations[36].name);
+    for ([_]usize{ 35, 36 }) |version| {
+        var temporary = std.testing.tmpDir(.{});
+        defer temporary.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try temporaryPath(a, temporary.dir);
+        var state = try history.fixture(a);
+        const task = &state.tasks[0];
+        const run = &task.runs[0];
+        try std.testing.expect(run.additional_inputs.len != 0 and task.input_submissions.len != 0);
+        // What 0036 brought goes through as well.
+        var outputs = [_]history.wire.OutputWire{.{ .id = "01" ** 16, .locator = "generated-audio/a.mp3", .kind = "audio", .anchor = null, .size_bytes = 7, .sha256 = "cd" ** 32, .redacted = false }};
+        if (version == 36) run.outputs = &outputs;
+        {
+            const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]);
+            defer old.destroy() catch unreachable;
+            try insertAtVersion(a, old.capability(), state, version);
+            // The keys those versions did not know are not in what they wrote.
+            for ([_][]const u8{
+                "UPDATE runs SET input_json=json_remove(input_json,'$.quotes')",
+                "UPDATE run_additional_inputs SET payload=json_remove(payload,'$.quotes')",
+                "UPDATE task_input_submissions SET payload=json_remove(payload,'$.input.quotes')",
+            }) |text| {
+                const mutation: sql.Mutation = .{ .statement = .{ .sql = text } };
+                try std.testing.expectEqual(sql.MutationOutcome.committed, old.capability().mutate(&.{mutation}));
+            }
+            try std.testing.expectEqual(@as(?i64, 0), try countWhere(old.capability(), "SELECT (SELECT COUNT(*) FROM runs WHERE instr(input_json,'quotes'))+(SELECT COUNT(*) FROM run_additional_inputs WHERE instr(payload,'quotes'))+(SELECT COUNT(*) FROM task_input_submissions WHERE instr(payload,'quotes'))"));
         }
-        try std.testing.expectEqual(@as(?i64, 0), try countWhere(old.capability(), "SELECT (SELECT COUNT(*) FROM runs WHERE instr(input_json,'quotes'))+(SELECT COUNT(*) FROM run_additional_inputs WHERE instr(payload,'quotes'))+(SELECT COUNT(*) FROM task_input_submissions WHERE instr(payload,'quotes'))"));
-    }
-    const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
-    defer db.destroy() catch unreachable;
-    try expectSame(a, db.capability(), state);
+        {
+            const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+            defer db.destroy() catch unreachable;
+            try std.testing.expectEqual(@as(u32, 37), db.schemaVersion());
+            try expectSame(a, db.capability(), state);
 
-    var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
-    defer repo.deinit();
-    try repo.seed(state, .{});
-    const quotes = [_]history.wire.QuoteWire{ .{ .source = "assistant", .text = "first\nsecond" }, .{ .source = "user", .text = "\u{5F15}\u{7528}" } };
-    run.input.quotes = &quotes;
-    run.additional_inputs[0].quotes = quotes[0..1];
-    task.input_submissions[0].input.quotes = quotes[1..];
-    {
-        var tx = try repo.prepare(state, .{}, @splat(1));
-        defer tx.deinit();
-        try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+            var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+            defer repo.deinit();
+            try repo.seed(state, .{});
+            const quotes = [_]history.wire.QuoteWire{ .{ .source = "assistant", .text = "first\nsecond" }, .{ .source = "user", .text = "\u{5F15}\u{7528}" } };
+            run.input.quotes = &quotes;
+            run.additional_inputs[0].quotes = quotes[0..1];
+            task.input_submissions[0].input.quotes = quotes[1..];
+            {
+                var tx = try repo.prepare(state, .{}, @splat(1));
+                defer tx.deinit();
+                try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+            }
+            try expectSame(a, db.capability(), state);
+        }
+        // The version before refuses the store and leaves it as it is.
+        try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]));
     }
-    try expectSame(a, db.capability(), state);
 }
 
 fn countWhere(database: sql.Database, text: []const u8) !?i64 {

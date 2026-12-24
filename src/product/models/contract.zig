@@ -30,7 +30,10 @@ pub const metask_images_generations_url =
     "https://www.metask-ai.com/v1/images/generations";
 pub const metask_default_video_model = "seedance-2.0-fast";
 pub const metask_videos_url = "https://www.metask-ai.com/v1/videos";
-pub const MediaKind = enum { image, video };
+pub const metask_default_audio_model = "seed-audio-1.5";
+pub const metask_audio_generations_url =
+    "https://www.metask-ai.com/v1/audio/generations";
+pub const MediaKind = enum { image, video, audio };
 
 pub fn metaskEndpoint(protocol: Protocol) ?[]const u8 {
     return switch (protocol) {
@@ -999,6 +1002,7 @@ pub const OwnedMediaCandidate = struct {
             .endpoint = switch (self.kind) {
                 .image => metask_images_generations_url,
                 .video => metask_videos_url,
+                .audio => metask_audio_generations_url,
             },
             .bearer = self.secret.view(),
             .catalog_generation = self.catalog_generation,

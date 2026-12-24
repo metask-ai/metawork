@@ -4,6 +4,7 @@ import {
   useOpenFileMenu,
   type MenuFile,
 } from "../../components/FileMenu.tsx";
+import { AudioPlayer } from "../../components/AudioPlayer.tsx";
 import { previewImageCopy } from "../../components/preview-image-copy.ts";
 import { PreviewImageView } from "../../components/PreviewImageView.tsx";
 import { FileTypeIcon } from "../../components/FileTypeIcon.tsx";
@@ -18,7 +19,7 @@ import {
 import type {
   FilePreview,
   FilePreviewImage,
-  FilePreviewVideo,
+  FilePreviewPlayback,
   FileReferenceView,
 } from "../../contracts/contracts.ts";
 import {
@@ -46,7 +47,7 @@ function PreviewedVideo({
   video,
   onFailure,
 }: {
-  video: FilePreviewVideo;
+  video: FilePreviewPlayback;
   onFailure: () => void;
 }) {
   const { t } = useI18n();
@@ -75,6 +76,34 @@ function PreviewedVideo({
     />
   ) : (
     <p role="status">{t("video_preview.failed")}</p>
+  );
+}
+function PreviewedAudio({
+  audio,
+  name,
+  file,
+  onFailure,
+}: {
+  audio: FilePreviewPlayback;
+  name: string;
+  file: MenuFile | null;
+  onFailure: () => void;
+}) {
+  const valid = useSyncExternalStore(audio.subscribe, audio.valid, audio.valid);
+  const [failed, setFailed] = useState(false);
+  const trigger = useFileMenuTrigger(file);
+  return (
+    <div className="task-panel-preview-audio" {...trigger}>
+      <AudioPlayer
+        name={name}
+        audio={valid && !failed ? audio : undefined}
+        failed={!valid || failed}
+        onFailure={() => {
+          setFailed(true);
+          onFailure();
+        }}
+      />
+    </div>
   );
 }
 function PreviewedImage({
@@ -182,12 +211,15 @@ export function FilePreviewView({
       preview.truncated ||
       preview.redacted ||
       preview.image ||
-      preview.video
+      preview.video ||
+      preview.audio
     )
       return null;
     return parseDelimitedTable(state.selected.displayPath, preview.content);
   }, [ready, state.preview, state.selected.displayPath]);
   const rendered = markdown || rows !== null;
+  const shownInPlace =
+    state.preview?.image ?? state.preview?.video ?? state.preview?.audio;
   const status = state.phase === "loading" ? "loading" : state.preview?.state;
   const failureMessage = state.preview?.reason
     ? (`file_preview.state.${state.preview.reason}` as const)
@@ -211,7 +243,7 @@ export function FilePreviewView({
       aria-live="polite"
       aria-busy={state.phase !== "settled"}
     >
-      {rendered && ready && !state.preview?.image && !state.preview?.video && (
+      {rendered && ready && !shownInPlace && (
         <Tabs.List
           className="task-panel-preview-modes"
           aria-label={t("file_preview.mode")}
@@ -265,6 +297,17 @@ export function FilePreviewView({
               <PreviewedVideo
                 key={state.preview.video.src}
                 video={state.preview.video}
+                onFailure={() => state.preview?.release?.()}
+              />
+            ) : state.preview.audio ? (
+              <PreviewedAudio
+                key={state.preview.audio.src}
+                audio={state.preview.audio}
+                name={
+                  state.selected.displayPath.split("/").at(-1) ||
+                  state.selected.displayPath
+                }
+                file={file}
                 onFailure={() => state.preview?.release?.()}
               />
             ) : rendered ? (

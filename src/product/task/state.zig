@@ -1524,14 +1524,16 @@ pub const OwnedFileDelivery = struct {
     }
 };
 
-pub const OwnedVideoExecution = struct {
+/// A Run's authority to have the gateway make a video or an audio file, as an
+/// `OwnedImageExecution` is for an image.
+pub const OwnedMediaJobExecution = struct {
     candidate: models_contract.OwnedMediaCandidate,
     transport: agent.CompletionTransport,
-    output: agent.VideoGenerationOutput,
+    output: agent.MediaJobOutput,
     release_output_fn: *const fn (*anyopaque) void,
     authorization: MediaCredentials = .{},
 
-    pub fn input(self: *const OwnedVideoExecution) ?agent.VideoGenerationRunInput {
+    pub fn input(self: *const OwnedMediaJobExecution) ?agent.MediaJobInput {
         const candidate = self.candidate.input();
         return .{
             .endpoint = candidate.endpoint,
@@ -1543,7 +1545,7 @@ pub const OwnedVideoExecution = struct {
         };
     }
 
-    pub fn deinit(self: *OwnedVideoExecution) void {
+    pub fn deinit(self: *OwnedMediaJobExecution) void {
         self.release_output_fn(self.output.context);
         self.authorization.deinit();
         self.candidate.deinit();
@@ -1606,7 +1608,8 @@ pub const RunRecord = struct {
 
     /// Never encoded in history or reconstructed from a checkpoint.
     image_execution: ?OwnedImageExecution = null,
-    video_execution: ?OwnedVideoExecution = null,
+    video_execution: ?OwnedMediaJobExecution = null,
+    audio_execution: ?OwnedMediaJobExecution = null,
     file_readers: ?OwnedFileReaders = null,
     file_delivery: ?OwnedFileDelivery = null,
     updated_outputs: []const UpdatedOutput = &.{},
@@ -1777,7 +1780,9 @@ pub const RunRecord = struct {
     /// Restored history allocates it only when a model error is present.
     model_error_storage: ?*RunModelError = null,
     model_error_source: ?models_contract.Source = null,
-    initial_credentials: [3][]const u8 = @splat(&.{}),
+    /// The model's, then the image's, the video's and the audio's, each empty
+    /// when the Run has none.
+    initial_credentials: [4][]const u8 = @splat(&.{}),
     /// Main-thread view of every version that may still reach this operation.
     /// Workers use initialRedactionSecrets and their owned request copies;
     /// mutable publication always crosses the main-thread sanitizer again.
@@ -1841,12 +1846,14 @@ pub const RunRecord = struct {
             self.projection_content_version = std.math.add(u64, self.projection_content_version, 1) catch 0;
     }
 
-    pub fn initialRedactionSecrets(self: *const RunRecord) [3][]const u8 {
+    pub fn initialRedactionSecrets(self: *const RunRecord) [4][]const u8 {
         return self.initial_credentials;
     }
 
     pub fn initialCredentialViews(self: *const RunRecord) []const []const u8 {
-        return self.initial_credentials[0..if (self.initial_credentials[2].len == 0) 2 else 3];
+        var count = self.initial_credentials.len;
+        while (count > 2 and self.initial_credentials[count - 1].len == 0) count -= 1;
+        return self.initial_credentials[0..count];
     }
 
     pub fn redactionSecrets(self: *const RunRecord) []const []const u8 {

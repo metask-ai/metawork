@@ -8,6 +8,7 @@ import { FileMenuScope } from "../../components/FileMenu.tsx";
 import { FileTypeIcon } from "../../components/FileTypeIcon.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { FileCard, fileName } from "./FileCard.tsx";
+import { ReplyAudioGroup, type ReplyAudioItem } from "./ReplyAudio.tsx";
 import { ReplyImageGroup, type ReplyImageItem } from "./ReplyImage.tsx";
 import { ReplyVideoGroup, type ReplyVideoItem } from "./ReplyVideo.tsx";
 import {
@@ -35,7 +36,7 @@ function described(output: OutputView): boolean {
 
 /**
  * Outputs of one reply, by kind alone: images in one strip or as one
- * picture, videos likewise, everything else as cards. An output with a kind
+ * picture, videos likewise, audio in rows, everything else as cards. An output with a kind
  * takes its place at once; one from older history, which has none, waits as a
  * card until the Host said what it holds, and then joins its kind. Cards fill
  * in what their files hold once all of them were asked for: what this Run left
@@ -165,6 +166,7 @@ export function RunFiles({
 
   const images: ReplyImageItem[] = [];
   const videos: ReplyVideoItem[] = [];
+  const audio: ReplyAudioItem[] = [];
   const files: React.ReactNode[] = [];
   for (const output of outputs) {
     if (output.redacted) {
@@ -201,8 +203,8 @@ export function RunFiles({
       });
       continue;
     }
-    if (kind === "video" && load && enabled) {
-      videos.push({
+    if ((kind === "video" || kind === "audio") && load && enabled) {
+      (kind === "video" ? videos : audio).push({
         target,
         displayPath: output.displayPath,
         openable,
@@ -249,6 +251,9 @@ export function RunFiles({
       />
       {load && enabled && (
         <ReplyVideoGroup items={videos} load={load} describe={describe} />
+      )}
+      {load && enabled && (
+        <ReplyAudioGroup items={audio} load={load} describe={describe} />
       )}
       {files.length > 0 && <ul className="run-files-list">{files}</ul>}
     </div>

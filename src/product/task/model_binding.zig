@@ -373,14 +373,15 @@ pub fn waitsForMetask(self: *const Runtime, epoch: u64) bool {
     return false;
 }
 
-/// A Run uses a Metask credential now: its model, or an image or a video
-/// it makes.
+/// A Run uses a Metask credential now: its model, or an image, a video or an
+/// audio file it makes.
 pub fn holdsMetaskCredential(self: *const Runtime) bool {
     for (self.tasks) |entry| if (entry) |task| {
         if (task.runtime.active_operation == .run and renewsMetaskCredential(self, task.durable.id)) return true;
         for (task.durable.runs) |*slot| if (slot.*) |*run| {
             if (run.image_execution) |*image| if (image.authorization.source != null) return true;
             if (run.video_execution) |*video| if (video.authorization.source != null) return true;
+            if (run.audio_execution) |*audio| if (audio.authorization.source != null) return true;
         };
     };
     return false;
@@ -429,6 +430,8 @@ pub fn renewMetaskMedia(self: *Runtime, task_id: u64, generation: u64, value: []
             changed = renewMediaCredential(self.allocator, run, &image.authorization, generation, value) or changed;
         if (run.video_execution) |*video|
             changed = renewMediaCredential(self.allocator, run, &video.authorization, generation, value) or changed;
+        if (run.audio_execution) |*audio|
+            changed = renewMediaCredential(self.allocator, run, &audio.authorization, generation, value) or changed;
     };
     return changed;
 }

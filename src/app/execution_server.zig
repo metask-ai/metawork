@@ -1109,19 +1109,20 @@ fn answerSession(
                 entry.memory.input(value.task_id)
             else
                 null;
-            if (request.image == null and request.video == null and !request.delivery and request.vision == null and !request.office) {
+            if (request.image == null and request.video == null and request.audio == null and !request.delivery and request.vision == null and !request.office) {
                 break :prepared reply(self, method, if (mcp_manage != null or scheduled_tasks != null or memory != null)
-                    session.prepareRunWithSchedule(request.input, null, null, mcp_manage, null, null, null, scheduled_tasks, memory)
+                    session.prepareRunWithSchedule(request.input, null, null, mcp_manage, null, null, null, null, scheduled_tasks, memory)
                 else
                     session.prepareRun(request.input));
             }
-            const effects = self.need(.bookkeeping, RunEffects.create, .{ self, entry, request.image, request.video, request.vision });
+            const effects = self.need(.bookkeeping, RunEffects.create, .{ self, entry, request.image, request.video, request.audio, request.vision });
             const run_id = session.prepareRunWithSchedule(
                 request.input,
                 if (request.image != null) effects.imageInput() else null,
                 if (request.delivery) effects.deliveryInput() else null,
                 mcp_manage,
-                if (request.video != null) effects.videoInput() else null,
+                if (request.video != null) effects.jobInput(.video) else null,
+                if (request.audio != null) effects.jobInput(.audio) else null,
                 if (request.vision != null) effects.visionInput() else null,
                 if (request.office) .{ .context = effects, .read_fn = RunEffects.readOffice, .python_runtime_fn = RunEffects.loadPythonRuntime } else null,
                 scheduled_tasks,
@@ -1650,11 +1651,13 @@ const RunEffects = struct {
     run_id: u64 = 0,
     arena: std.heap.ArenaAllocator,
     image: ?rpc.ImageRun = null,
-    video: ?rpc.VideoRun = null,
+    video: ?rpc.MediaJobRun = null,
+    audio: ?rpc.MediaJobRun = null,
     vision: ?rpc.VisionRun = null,
     vision_side: Side = .{ .tool = .vision },
     image_side: Side = .{ .tool = .image },
     video_side: Side = .{ .tool = .video },
+    audio_side: Side = .{ .tool = .audio },
 
     /// One tool's view, so a callback knows which tool's effect it is.
     const Side = struct {
@@ -1662,13 +1665,14 @@ const RunEffects = struct {
         effects: *RunEffects = undefined,
     };
 
-    fn create(half: *Server, entry: *Entry, image: ?rpc.ImageRun, video: ?rpc.VideoRun, vision: ?rpc.VisionRun) std.mem.Allocator.Error!*RunEffects {
+    fn create(half: *Server, entry: *Entry, image: ?rpc.ImageRun, video: ?rpc.MediaJobRun, audio: ?rpc.MediaJobRun, vision: ?rpc.VisionRun) std.mem.Allocator.Error!*RunEffects {
         const self = try half.allocator.create(RunEffects);
         errdefer half.allocator.destroy(self);
         self.* = .{ .server = half, .handle = entry.mcp_manage.handle, .arena = .init(half.allocator) };
         errdefer self.arena.deinit();
         self.image_side.effects = self;
         self.video_side.effects = self;
+        self.audio_side.effects = self;
         const arena = self.arena.allocator();
         self.vision_side.effects = self;
         if (vision) |v| self.vision = .{
@@ -1687,12 +1691,18 @@ const RunEffects = struct {
             .credential = try arena.dupe(u8, value.credential),
             .renews_credential = value.renews_credential,
         };
-        if (video) |value| self.video = .{
+        self.video = try copyJob(arena, video);
+        self.audio = try copyJob(arena, audio);
+        return self;
+    }
+
+    fn copyJob(arena: std.mem.Allocator, job: ?rpc.MediaJobRun) std.mem.Allocator.Error!?rpc.MediaJobRun {
+        const value = job orelse return null;
+        return .{
             .endpoint = try arena.dupe(u8, value.endpoint),
             .source = try arena.dupe(u8, value.source),
             .model = try arena.dupe(u8, value.model),
         };
-        return self;
     }
 
     fn destroy(self: *RunEffects) void {
@@ -1720,15 +1730,21 @@ const RunEffects = struct {
         };
     }
 
-    fn videoInput(self: *RunEffects) contract.generate_video.Input {
-        const value = self.video.?;
+    fn jobInput(self: *RunEffects, tool: rpc.MediaJobTool) contract.MediaJobInput {
+        const value, const side = switch (tool) {
+            .video => .{ self.video.?, &self.video_side },
+            .audio => .{ self.audio.?, &self.audio_side },
+        };
         return .{
             .endpoint = value.endpoint,
             .source = value.source,
             .model = value.model,
-            .credential = .{ .context = &self.video_side, .read_fn = readCredential },
-            .transport = .{ .context = &self.video_side, .perform_fn = perform },
-            .output = .{ .context = self, .commit_fn = commitVideo },
+            .credential = .{ .context = side, .read_fn = readCredential },
+            .transport = .{ .context = side, .perform_fn = perform },
+            .output = .{ .context = side, .commit_fn = switch (tool) {
+                .video => CommitJob(.video).commit,
+                .audio => CommitJob(.audio).commit,
+            } },
         };
     }
 
@@ -1874,28 +1890,32 @@ const RunEffects = struct {
         return answer.value;
     }
 
-    fn commitVideo(
-        context: *anyopaque,
-        reader: *std.Io.Reader,
-        length: ?u64,
-        cancellation: *const contract.http_transport.Cancellation,
-    ) contract.generate_video.Outcome {
-        const self: *RunEffects = @ptrCast(@alignCast(context));
-        // Read whole, within the tool's own bound, and committed by the Host.
-        const bytes = reader.allocRemaining(self.server.allocator, .limited(contract.generate_video.max_file_bytes + 1)) catch
-            return .{ .failed = .download_failed };
-        defer self.server.allocator.free(bytes);
-        if (bytes.len > contract.generate_video.max_file_bytes) return .{ .failed = .download_failed };
-        var answer = callBackChecked(self.server, .video_commit, self.handle, .{
-            .run_id = self.run_id,
-            .bytes = bytes,
-            .length = length,
-        }, .http(cancellation)) catch |err| return .{ .failed = .{ .output_failed = switch (err) {
-            error.CallbackUnavailable => .resource,
-            error.LinkClosed => .link_closed,
-        } } };
-        defer answer.deinit();
-        return answer.value;
+    fn CommitJob(comptime tool: rpc.MediaJobTool) type {
+        return struct {
+            fn commit(
+                context: *anyopaque,
+                reader: *std.Io.Reader,
+                length: ?u64,
+                cancellation: *const contract.http_transport.Cancellation,
+            ) contract.MediaJobOutcome {
+                const self = sideOf(context).effects;
+                // Read whole, within the tool's own bound, and committed by the Host.
+                const bytes = reader.allocRemaining(self.server.allocator, .limited(contract.max_media_job_file_bytes + 1)) catch |err|
+                    return .{ .failed = if (err == error.StreamTooLong) .invalid_response else .download_failed };
+                defer self.server.allocator.free(bytes);
+                var answer = callBackChecked(self.server, .media_job_commit, self.handle, .{
+                    .run_id = self.run_id,
+                    .tool = tool,
+                    .bytes = bytes,
+                    .length = length,
+                }, .http(cancellation)) catch |err| return .{ .failed = .{ .output_failed = switch (err) {
+                    error.CallbackUnavailable => .resource,
+                    error.LinkClosed => .link_closed,
+                } } };
+                defer answer.deinit();
+                return answer.value;
+            }
+        };
     }
 
     fn inspect(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) contract.FileDeliveryInspection {
@@ -2177,19 +2197,20 @@ fn writtenKinds(file: std.Io.File, out: []agent_link.Kind) ![]agent_link.Kind {
     return out[0..count];
 }
 
-test "a video output callback reports exhausted IDs and a closed link separately" {
+test "a generated file's output callback reports exhausted IDs and a closed link separately" {
     var server_state: Server = undefined;
     server_state.allocator = std.testing.allocator;
     try server_state.callbacks.init(std.testing.io, std.testing.allocator, 1);
     defer server_state.callbacks.deinit();
     var effects: RunEffects = .{ .server = &server_state, .handle = 1, .run_id = 2, .arena = .init(std.testing.allocator) };
     defer effects.arena.deinit();
+    effects.audio_side.effects = &effects;
     var cancel: contract.http_transport.Cancellation = .{};
     server_state.callbacks.next = std.math.maxInt(u64);
     for ([_]bool{ false, true }) |closed| {
         if (closed) server_state.callbacks.close();
-        var bytes = std.Io.Reader.fixed("video");
-        const failure = RunEffects.commitVideo(&effects, &bytes, 5, &cancel).failed;
+        var bytes = std.Io.Reader.fixed("audio");
+        const failure = RunEffects.CommitJob(.audio).commit(&effects.audio_side, &bytes, 5, &cancel).failed;
         try std.testing.expect(failure == .output_failed);
         const Origin = @import("metawork_log_contract").Origin;
         try std.testing.expectEqual(if (closed) Origin.unknown else Origin.internal, failure.origin());

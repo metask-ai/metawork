@@ -1235,7 +1235,7 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
             self.preview_lane.release(taken);
             continue;
         }
-        if (state == .ready and (raw.image_info != null or raw.video)) {
+        if (state == .ready and (raw.image_info != null or raw.video or raw.audio != null)) {
             if (self.projection_security_epoch == 0) state = .failed else {
                 const overlap = filePreviewCredentialOverlap(self) catch |err| {
                     recordFilePreviewFailure(self, raw.mode, raw.subject, raw.location, raw.completion_id, .failed, .{ .stage = .allocate, .err = err });
@@ -1332,7 +1332,7 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
         var media: FilePreviewMedia = .{
             .id = raw.completion_id,
             .size_bytes = raw.content.len,
-            .media_type = "video/mp4",
+            .media_type = if (raw.audio) |format| format.mediaType() else "video/mp4",
             .security_epoch = image.security_epoch,
         };
         if (raw.derived) |derived| {

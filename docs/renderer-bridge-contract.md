@@ -187,7 +187,7 @@ Run 的 `toolLog = { count, revision }` 保留工具数与工具版本，二者�
 
 工具明细的 edit presentation 可以携带 `lineChanges = { added, removed }`，计数来自完整、可读的工具结果 diff。缺少该证据时省略计数。
 
-工具类别为 `read | write | edit | glob | grep | bash | bash_output | kill_shell | web_search | web_fetch | view_image | generate_image | generate_video | deliver_file | skill | manage_mcp | scheduled_tasks | memory | mcp | other`。`manage_mcp` 表示 `ManageMcp` 对服务的管理操作，`mcp` 表示调用服务提供的工具。
+工具类别为 `read | write | edit | glob | grep | bash | bash_output | kill_shell | web_search | web_fetch | view_image | generate_image | generate_video | generate_audio | deliver_file | skill | manage_mcp | scheduled_tasks | memory | mcp | other`。`manage_mcp` 表示 `ManageMcp` 对服务的管理操作，`mcp` 表示调用服务提供的工具。
 
 当前开放的思考块携带 `thinkingLive = { order, tail, startedAtMs }`。tail 为已脱敏的 UTF-8 末尾窗口，至多 8 KiB。同一待定段或续写中的文字尚未归类时，思考锚定在已提交的说明之后、最终正文之前。final 之后实际发生的组保留在正文之后。呈现方式见 [UI 设计规范](ui-design.md#72-agent-对话渲染机制)。
 
@@ -201,7 +201,7 @@ Tool 的 `name` 是模型调用时用的名称；调用连接器的工具时它�
 
 `output`、`activity`、`toolLog`、`process`、`fileReferences`、过程明细页与 `context` 只定义 Renderer 可消费的产品事实和 fail-closed 边界，不规定最终组件、布局、展开策略或更新节奏。当前 Agent 对话的 owner 链、Run exchange 槽位与 active→terminal 呈现收口由 [UI 设计规范](ui-design.md#72-agent-对话渲染机制)定义；wire 字段存在、scripted Provider vertical 或静态 DOM 通过都不能替代真实 Provider cadence 与长任务阅读体验的独立验收。后续纯呈现调整仍可在不改变 revision 1 wire 语义的前提下进行。
 
-每个 Run 另精确发布必需的 `outputs` 数组，每项为 `{ id, displayPath, kind, anchor, sizeBytes, contentVersion, redacted }`，对监测到本轮期间内容变化、且本轮没有再次出现的成果追加 `updated: true`，对当前可以打开的成果追加 `open: "browser" | "default_app"`。无论成果由模型呈现、Host 生成还是用户加入，都是这一种形状，wire 不携带来路：输出相关的合同类型中不得出现 `generated` 字段，Renderer 只按 `kind` 与 `anchor` 呈现。`kind` 为 `"image" | "video" | "file"`，是 Host 按内容判断的类型；`anchor` 为 `{ afterOutputCount, presentationOrder }`，语义同消息锚点，表示成果在本轮回复中的位置。`kind`、`anchor`、`sizeBytes` 可为 null，只出现在历史中的旧记录上：`kind` 为 null 时必有 `sizeBytes`，`sizeBytes` 为 null 时 `kind` 必为图片或视频；`anchor` 为 null 表示回复末尾。`open` 与 `metawork.files.action` 的 `open` 在 Host 用同一处判定：路径已隐藏、类型不在名单、平台没有对应能力、工作区身份不再精确或正在关闭时省略。单轮自己的成果至多 128 项（64 个呈现或加入的不同文件，另加生成工具保存的图片与视频合计 64 个），更新可以另行列出会话中其他 Run 的成果，这些项没有 `anchor`。id 是非零、32 位小写十六进制的 opaque Task 成果身份，同一路径在会话中只有一个身份，同一 Run 内只发布一次；sizeBytes 是该轮结束时读到的大小（读不到时为该轮最后一次出现时的大小），可为零的 canonical decimal `u64` string。contentVersion 是 sizeBytes 所述那份内容的版本，为 16 位小写十六进制；没有 sizeBytes 或 redacted 为 true 时为 null，其余必有。它是 opaque 值，内容变了就变，内容没变（包括原样再次出现）就不变；Renderer 只用它判断缩略图、封面和文件描述要不要重新读取，以及某一轮的成果是不是以前的版本（与 `conversationOutputs` 里同一 `id` 的值不同），不以大小或位置推断。它不是权限依据，也不能用来校验文件。displayPath 只包含用于展示及下述普通指令引用的相对文本，必须是容量不超过 512 UTF-8 bytes 的 Workspace 相对路径，不能包含路径逃逸、绝对路径或控制字符；redacted 为 true 时必须为空。Host 还须在投影时防御性检查已知 credential，不能因旧 redacted flag 不一致而泄露路径。除 contentVersion 外，协议不运输 locator authority、摘要或组件路径，Renderer 不从 Tool 文本构建成果。`capabilities.typedOutputs` 表示可信交付记录的呈现能力；记录不证明当前文件可用，文件操作须按自己的 Host 授权与文件校验收口。该字段与严格 decoder、scoped/history Run projection 和 fixture 在 revision 1 原位同步替换，不接纳缺失字段的旧 wire。
+每个 Run 另精确发布必需的 `outputs` 数组，每项为 `{ id, displayPath, kind, anchor, sizeBytes, contentVersion, redacted }`，对监测到本轮期间内容变化、且本轮没有再次出现的成果追加 `updated: true`，对当前可以打开的成果追加 `open: "browser" | "default_app"`。无论成果由模型呈现、Host 生成还是用户加入，都是这一种形状，wire 不携带来路：输出相关的合同类型中不得出现 `generated` 字段，Renderer 只按 `kind` 与 `anchor` 呈现。`kind` 为 `"image" | "video" | "audio" | "file"`，是 Host 按内容判断的类型；`anchor` 为 `{ afterOutputCount, presentationOrder }`，语义同消息锚点，表示成果在本轮回复中的位置。`kind`、`anchor`、`sizeBytes` 可为 null，只出现在历史中的旧记录上：`kind` 为 null 时必有 `sizeBytes`，`sizeBytes` 为 null 时 `kind` 必为图片或视频；`anchor` 为 null 表示回复末尾。`open` 与 `metawork.files.action` 的 `open` 在 Host 用同一处判定：路径已隐藏、类型不在名单、平台没有对应能力、工作区身份不再精确或正在关闭时省略。单轮自己的成果至多 128 项（64 个呈现或加入的不同文件，另加生成工具保存的图片与视频合计 64 个），更新可以另行列出会话中其他 Run 的成果，这些项没有 `anchor`。id 是非零、32 位小写十六进制的 opaque Task 成果身份，同一路径在会话中只有一个身份，同一 Run 内只发布一次；sizeBytes 是该轮结束时读到的大小（读不到时为该轮最后一次出现时的大小），可为零的 canonical decimal `u64` string。contentVersion 是 sizeBytes 所述那份内容的版本，为 16 位小写十六进制；没有 sizeBytes 或 redacted 为 true 时为 null，其余必有。它是 opaque 值，内容变了就变，内容没变（包括原样再次出现）就不变；Renderer 只用它判断缩略图、封面和文件描述要不要重新读取，以及某一轮的成果是不是以前的版本（与 `conversationOutputs` 里同一 `id` 的值不同），不以大小或位置推断。它不是权限依据，也不能用来校验文件。displayPath 只包含用于展示及下述普通指令引用的相对文本，必须是容量不超过 512 UTF-8 bytes 的 Workspace 相对路径，不能包含路径逃逸、绝对路径或控制字符；redacted 为 true 时必须为空。Host 还须在投影时防御性检查已知 credential，不能因旧 redacted flag 不一致而泄露路径。除 contentVersion 外，协议不运输 locator authority、摘要或组件路径，Renderer 不从 Tool 文本构建成果。`capabilities.typedOutputs` 表示可信交付记录的呈现能力；记录不证明当前文件可用，文件操作须按自己的 Host 授权与文件校验收口。该字段与严格 decoder、scoped/history Run projection 和 fixture 在 revision 1 原位同步替换，不接纳缺失字段的旧 wire。
 
 非空时 Task 投影追加 `conversationOutputs`。每项为 Run 成果的同一形状加 `runId`，由该路径首个可见记录的 Run 提供 action scope，覆盖未加载正文的历史轮次。`id`、`anchor` 和顺序同样取首个可见记录；`kind` 取该路径最后一个可见记录，也是“检查文件”比对的那一条；`sizeBytes` 与 `contentVersion` 一起取最后一个可见 Run 留下的内容，包括只被改动、没有再次出现的更新。同一路径只出现一次，所以 `id` 与非脱敏的 `displayPath` 都唯一。顺序按 Run，同一 Run 内按记录顺序。脱敏规则相同：`displayPath` 为空且不带 `open`。有两个以上版本时追加 `versionCount`（大于 1 的整数），脱敏的不带；是哪些版本不在快照里，由 `metawork.outputs.versions` 回答。
 
@@ -459,13 +459,19 @@ Tool `fileRefs[]`（及 Run `fileReferences` 的条目）精确包含 `{ id, tit
 
 #### MP4 preview
 
-Renderer 通过同一个 `metawork.files.preview` 以 `output` 身份请求视频，Host 按当前 Workspace 授权读取 16 字节至 64 MiB 的 MP4，检查容器标识并对完整字节执行有界凭据检查。`output` 身份按内容识别 MP4，Host 生成的视频也一样：16 字节至 64 MiB、`ftyp` 容器，且主品牌为 `isom`、`iso2`、`iso4`、`iso5`、`iso6`、`mp41`、`mp42`、`avc1`、`M4V `、`dash`、`MSNV` 之一；HEIC、AVIF、QuickTime 与 M4A 也是 `ftyp`，不算视频。`workspace` 身份和普通引用不识别视频，MP4 走文本判定，结果为 `unsupported`。文件变化、缺失、受限或格式不支持分别使用既有预览状态。
+Renderer 通过同一个 `metawork.files.preview` 以 `output` 身份请求视频，Host 按当前 Workspace 授权读取 16 字节至 64 MiB 的 MP4，检查容器标识并对完整字节执行有界凭据检查。`output` 身份按内容识别 MP4，Host 生成的视频也一样：16 字节至 64 MiB、`ftyp` 容器，且主品牌为 `isom`、`iso2`、`iso4`、`iso5`、`iso6`、`mp41`、`mp42`、`avc1`、`M4V `、`dash`、`MSNV` 之一；HEIC、AVIF 与 QuickTime 也是 `ftyp`，不算视频；M4A 是音频（见下节）。`workspace` 身份和普通引用不识别视频，MP4 走文本判定，结果为 `unsupported`。文件变化、缺失、受限或格式不支持分别使用既有预览状态。
 
 成功响应沿用空正文的 `ready` shape，额外且精确携带 `video: { token, mediaType, sizeBytes, chunkBytes, securityEpoch }`，其中 mediaType 固定为 `video/mp4`。token、字段编码与分块长度沿用图片 grant；`metawork.files.preview.readVideoChunk` 复用相同的 request、response、连续 offset 和授权校验，并且只接受视频 grant。取消及释放使用既有 `metawork.files.preview.release`。Host 至多保留一份视频资源，复用预览期限与安全代次失效规则。Renderer 至多保留四份且合计不超过 64 MiB 编码字节，完整收到并释放 grant 后才以本地 blob URL 提供给播放器。离开保留区域、Task 或引用失效、断连及安全代次改变时撤销 URL。文件原件与 URL 不持久化。
 
+#### Audio preview
+
+同一个 `metawork.files.preview` 对任何工作区文件身份（`reference`、`output`、`outputVersion`、`workspace`）识别音频：12 字节至 64 MiB，文件头是带 ID3v2 标签或直接以 MPEG Layer III 帧开始的 MP3、`RIFF`/`WAVE`、主品牌为 `M4A ` 的 `ftyp`，或 `fLaC`。这四种是 WebView2 与最低支持版本的 WKWebView 都能播放的；Ogg、WebM、AIFF、CAF 和裸 ADTS AAC 不是两边都能播放，走文本判定。只看文件头，不保证其中的编码能解。附件身份不识别音频。
+
+成功响应沿用空正文的 `ready` shape，额外且精确携带 `audio: { token, mediaType, sizeBytes, chunkBytes, securityEpoch }`，mediaType 为 `audio/mpeg | audio/wav | audio/mp4 | audio/flac`。`image`、`video`、`audio` 至多出现一个。`metawork.files.preview.readAudioChunk` 只接受音频 grant，其余与 `readVideoChunk` 相同。凭据检查、期限、安全代次与释放规则与视频相同；Host 的一份名额和 Renderer 的四份、64 MiB 额度由视频和音频共用。
+
 ### File description command
 
-`metawork.files.describe` 是异步 command，request 与 File preview command 相同，精确为 `{ generation, previewId, target }`，`previewId` 共享连接内单调递增空间；取消使用 `metawork.files.preview.release`，没有 grant。它回答这个文件现在是图片、视频还是文件、多大、能不能预览，结果精确为：
+`metawork.files.describe` 是异步 command，request 与 File preview command 相同，精确为 `{ generation, previewId, target }`，`previewId` 共享连接内单调递增空间；取消使用 `metawork.files.preview.release`，没有 grant。它回答这个文件现在是图片、视频、音频还是文件、多大、能不能预览，结果精确为：
 
 ```json
 { "state": "ready | busy | missing | restricted | changing | error", "file": null }
@@ -476,12 +482,13 @@ Renderer 通过同一个 `metawork.files.preview` 以 `output` 身份请求视�
 ```json
 { "kind": "image", "sizeBytes": "10485760", "width": 1600, "height": 1200 }
 { "kind": "video", "sizeBytes": "1546" }
+{ "kind": "audio", "sizeBytes": "417" }
 { "kind": "file", "sizeBytes": "51712", "previewable": true }
 ```
 
 target 为 `outputVersion` 时，任何 `state` 的结果都可以追加 `version`，精确为 `{ "number": 2, "unavailable": null }`：`number` 是从 1 起的版本号；`unavailable` 为 null 表示有副本，否则是没有副本的原因 `"too_large" | "cleared" | "not_kept"`，此时 `state` 为 `missing`。其他 target 不带这个字段。
 
-描述就是不交付正文的预览：同一个 lane、同一次读取、同一段判定，读完只留下结论，正文和图片字节在 worker 上清零释放。图片是能内联显示的那些，包括超过 WebView 上限、但在派生上限内的图片，尺寸是原图头部声明的尺寸；视频按 [MP4 preview](#mp4-preview) 的规则，只看头部，不读正文、不占视频资源；其余都是文件，`previewable` 表示同一文件的 `workspace` 预览能不能显示内容，超过派生上限的图片、动图和不合格的文本为 false。不是普通文件、路径或授权不符为 `restricted`。判断只看当前内容，不看扩展名；结果不携带正文、路径、摘要，也不携带能否在默认应用打开。描述不做正文凭据扫描，因为没有正文离开 Host；真正预览时的脱敏与拒绝不变。描述图片读取的源文件占用派生额度直到 worker 判完，不占原图名额；额度不够时为 `busy`，Renderer 退避重试。
+描述就是不交付正文的预览：同一个 lane、同一次读取、同一段判定，读完只留下结论，正文和图片字节在 worker 上清零释放。图片是能内联显示的那些，包括超过 WebView 上限、但在派生上限内的图片，尺寸是原图头部声明的尺寸；视频按 [MP4 preview](#mp4-preview) 的规则，只看头部，不读正文、不占视频资源；音频按 [Audio preview](#audio-preview) 的规则，同样只看头部；其余都是文件，`previewable` 表示同一文件的 `workspace` 预览能不能显示内容，超过派生上限的图片、动图和不合格的文本为 false。不是普通文件、路径或授权不符为 `restricted`。判断只看当前内容，不看扩展名；结果不携带正文、路径、摘要，也不携带能否在默认应用打开。描述不做正文凭据扫描，因为没有正文离开 Host；真正预览时的脱敏与拒绝不变。描述图片读取的源文件占用派生额度直到 worker 判完，不占原图名额；额度不够时为 `busy`，Renderer 退避重试。
 
 ### Workspace file browsing commands
 

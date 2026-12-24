@@ -21,7 +21,7 @@ const checkpoint = @import("agent_checkpoint");
 const event_pump = @import("event_pump");
 const delivery = @import("agent_present_files");
 const sdk = @import("metask_agentcore");
-const generate_video = contract.generate_video;
+const media_job = contract.media_job;
 const mcp_manage = contract.mcp_manage;
 
 fn sessionOf(context: ?*anyopaque) *root.Session {
@@ -241,13 +241,14 @@ const session_vtable: port.SessionPort.VTable = .{
             image_input: ?surface.ImageGenerationRunInput,
             delivery_input: ?delivery.Input,
             mcp_input: ?mcp_manage.Input,
-            video_input: ?generate_video.Input,
+            video_input: ?media_job.Input,
+            audio_input: ?media_job.Input,
             vision: ?contract.view_image.Input,
             office: ?contract.read_office.Input,
             scheduled: ?contract.scheduled_tasks.Input,
             memory: ?contract.manage_memory.Input,
         ) (surface.Error || std.mem.Allocator.Error)!u64 {
-            return sessionOf(context).prepareRunWithSchedule(input, image_input, delivery_input, mcp_input, video_input, vision, office, scheduled, memory);
+            return sessionOf(context).prepareRunWithSchedule(input, image_input, delivery_input, mcp_input, video_input, audio_input, vision, office, scheduled, memory);
         }
     }.call,
     .begin_run_outcome = struct {
