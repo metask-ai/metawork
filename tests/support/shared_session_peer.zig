@@ -46,7 +46,11 @@ const Peer = struct {
     fn answer(self: *Peer, arena: std.mem.Allocator, request: Request) !Reply {
         const runtime: ?*wire.RuntimeHandle = self.runtime;
         switch (request.do) {
-            .open => return .{ .status = try self.open(request) },
+            .open => {
+                var refusal: []const u8 = "";
+                const status = try self.open(arena, request, &refusal);
+                return .{ .status = status, .answer = refusal };
+            },
             .look => return self.call(arena, self.api.transcript().sessionOccupancy(), runtime, .{ .cwd = self.workspace, .session_ids = &[_][]const u8{request.id} }),
             .ask => return self.call(arena, self.api.transcript().requestHandoff(), runtime, .{ .cwd = self.workspace, .session_id = request.id, .action = "request" }),
             .withdraw => return self.call(arena, self.api.transcript().requestHandoff(), runtime, .{ .cwd = self.workspace, .session_id = request.id, .action = "cancel", .request_id = request.request_id.? }),
@@ -105,7 +109,8 @@ const Peer = struct {
         };
     }
 
-    fn open(self: *Peer, request: Request) !u32 {
+    /// `refusal` is AgentCore's own account of why it did not open.
+    fn open(self: *Peer, arena: std.mem.Allocator, request: Request, refusal: *[]const u8) !u32 {
         if (self.session != null) return error.SessionStillOpen;
         var host = std.mem.zeroes(wire.SessionHostConfigV1);
         host.struct_size = @sizeOf(wire.SessionHostConfigV1);
@@ -131,7 +136,13 @@ const Peer = struct {
         var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
         callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
         callbacks.on_event = ignoreEvent;
-        return self.api.session().create()(self.runtime, &config, &callbacks, &self.session, null);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer if (diagnostic.ptr != null) self.api.bufferRelease()(&diagnostic);
+        const status = self.api.session().create()(self.runtime, &config, &callbacks, &self.session, &diagnostic);
+        if (status != wire.STATUS_OK) if (diagnostic.ptr) |text| {
+            refusal.* = try arena.dupe(u8, text[0..@intCast(@min(diagnostic.len, 1024))]);
+        };
+        return status;
     }
 };
 

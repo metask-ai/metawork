@@ -1489,9 +1489,15 @@ test "shared sessions: a path the execution process cannot be given is not share
     @memset(long, 'x');
     const start = try disk.path(&.{"y"});
     @memcpy(long[0..start.len], start);
+    // No single name is too long for the system: Windows takes 255 characters.
+    for (long[start.len..], start.len..) |*byte, index| if (index % 200 == 0) {
+        byte.* = std.fs.path.sep;
+    };
     // The rule's own characters have to fit beside it.
     const fits = long[0 .. execution_host.max_root_bytes - 8];
-    try testing.expectEqualStrings(fits, (try judge(testing.io, allocator, .{ .metask_home = fits }, places, onLocalDisk)).directory().?);
+    const taken = try judge(testing.io, allocator, .{ .metask_home = fits }, places, onLocalDisk);
+    errdefer std.debug.print("not shared: {?t}\n", .{taken.reason()});
+    try testing.expectEqualStrings(fits, taken.directory() orelse return error.NotShared);
     for ([_]Candidate{ .{ .isolated = long }, .{ .metask_home = long }, .{ .user_default = long } }) |candidate| {
         const refused = try judge(testing.io, allocator, candidate, places, onLocalDisk);
         try testing.expectEqual(Reason.path_too_long, refused.reason().?);

@@ -653,11 +653,48 @@ const Rig = struct {
         defer allocator.free(workspace);
         var metacodes: shared_peer.Peer = try .start(options.peer_path, self.root, workspace, self.provider.endpoint);
         defer metacodes.deinit();
-        try std.testing.expectEqual(wire.STATUS_OK, try metacodes.open(id, .transcript, false));
+        try self.openElsewhere(&metacodes, id);
         try metacodes.run(1, text);
         try metacodes.close();
         // Everything it wrote is on disk once it has ended.
         try metacodes.finish();
+    }
+
+    /// The other application opens the conversation. When it cannot, what
+    /// AgentCore says about it and what lies in the session's directory.
+    fn openElsewhere(self: *Rig, metacodes: *shared_peer.Peer, id: *const [24]u8) !void {
+        const status = try metacodes.open(id, .transcript, false);
+        if (status == wire.STATUS_OK) return;
+        metacodes.refused.print();
+        self.printSessionFiles(id);
+        return std.testing.expectEqual(wire.STATUS_OK, status);
+    }
+
+    /// Names, sizes and ages only, and who made a lock that is there.
+    fn printSessionFiles(self: *Rig, id: *const [24]u8) void {
+        self.listSessionFiles(id) catch |err| std.debug.print("the session's directory cannot be listed: {t}\n", .{err});
+    }
+
+    fn listSessionFiles(self: *Rig, id: *const [24]u8) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var directory = try self.dir.openDir(io, try self.sessionDirectory(arena, id), .{ .iterate = true });
+        defer directory.close(io);
+        var entries = directory.iterate();
+        while (try entries.next(io)) |entry| {
+            const stat = directory.statFile(io, entry.name, .{}) catch |err| {
+                std.debug.print("  {s}: {t}\n", .{ entry.name, err });
+                continue;
+            };
+            std.debug.print("  {s}: {d} bytes, {d} ms old\n", .{ entry.name, stat.size, @divFloor(std.Io.Timestamp.now(io, .real).nanoseconds - stat.mtime.nanoseconds, std.time.ns_per_ms) });
+            if (!std.mem.eql(u8, entry.name, "transcript.jsonl.lock")) continue;
+            const lock = directory.readFileAlloc(io, entry.name, arena, .limited(64)) catch |err| {
+                std.debug.print("    unreadable: {t}\n", .{err});
+                continue;
+            };
+            std.debug.print("    process and time: {s}; this process is {d}\n", .{ lock, processId() });
+        }
     }
 
     /// MetaCodes, running. The caller's.
@@ -690,7 +727,7 @@ const Rig = struct {
                 const reply = try metacodes.askFor(arena.allocator(), id);
                 asked = reply.status == wire.STATUS_OK and std.mem.indexOf(u8, reply.answer, "\"requested\"") != null;
             } else if (std.mem.eql(u8, (try metacodes.look(arena.allocator(), id)).occupancy.?.state, "free"))
-                return std.testing.expectEqual(wire.STATUS_OK, try metacodes.open(id, .transcript, false));
+                return self.openElsewhere(metacodes, id);
         }
         std.debug.print("asked for {}, the conversation here: {any}\n", .{ asked, self.host.control.testTask(1) == null });
         return error.NotHandedOver;
@@ -1474,6 +1511,70 @@ test "a conversation handed back and forth has every turn once and in order, on 
         for (rig.task(task_id).durable.runs) |entry| if (entry) |run| try std.testing.expectEqual(.saved, run.shared_copy);
     }
     try metacodes.finish();
+}
+
+/// Reads a conversation over and over, as an application does that shows it.
+const Reading = struct {
+    port: Stuck.RuntimePort,
+    workspace: []const u8,
+    id: *const [24]u8,
+    stopped: std.atomic.Value(bool) = .init(false),
+    reads: std.atomic.Value(usize) = .init(0),
+
+    fn run(self: *Reading) void {
+        while (!self.stopped.load(.acquire)) {
+            var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+            defer arena.deinit();
+            _ = self.port.readShared(arena.allocator(), .{ .workspace = self.workspace, .session_id = self.id, .offset = 0, .limit = 200 }) catch return;
+            _ = self.reads.fetchAdd(1, .monotonic);
+        }
+    }
+};
+
+// Whoever opens a conversation and whoever reads one take the same lock file.
+// A process started in between must not keep it: each round starts one while
+// the conversation is read, and has that very process open it.
+test "a process started while a conversation is read can open it" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "Turn 01");
+    try rig.passIdleTime(task_id);
+    const workspace = try std.fs.path.join(allocator, &.{ rig.root, "workspace" });
+    defer allocator.free(workspace);
+    var kept_out: usize = 0;
+    var reads: usize = 0;
+    for (0..24) |round| {
+        var reading: Reading = .{ .port = rig.host.core.here.runtimePort(), .workspace = workspace, .id = &id };
+        const thread = try std.Thread.spawn(.{}, Reading.run, .{&reading});
+        const started = started: {
+            defer {
+                reading.stopped.store(true, .release);
+                thread.join();
+            }
+            for (0..5_000) |_| {
+                if (reading.reads.load(.monotonic) != 0) break;
+                try io.sleep(.fromMilliseconds(1), .awake);
+            } else return error.NeverRead;
+            break :started rig.startElsewhere();
+        };
+        reads += reading.reads.load(.monotonic);
+        var metacodes = try started;
+        defer metacodes.deinit();
+        if (rig.openElsewhere(&metacodes, &id)) |_| {
+            try metacodes.close();
+        } else |_| {
+            std.debug.print("in round {d}\n", .{round + 1});
+            kept_out += 1;
+        }
+        try metacodes.finish();
+        // One of these can take ten seconds.
+        if (kept_out == 3) break;
+    }
+    errdefer std.debug.print("{d} were kept out; {d} readings while processes started\n", .{ kept_out, reads });
+    try std.testing.expectEqual(0, kept_out);
 }
 
 test "a conversation too long for a checkpoint is handed over with every turn, and archived" {
@@ -2356,8 +2457,16 @@ test "a message written before what is new was seen comes back, whole, and is se
     try rig.say(task_id, "Turn 01");
     const mine = Rig.latestRun(rig.task(task_id));
     try rig.goOnElsewhere(&id, "Turn 02");
+    const sent = std.Io.Timestamp.now(io, .awake);
     try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("too-soon", task_id, .{ .text = "Turn 09" })).outcome);
     try std.testing.expect(!try rig.settled(task_id, "too-soon", mine));
+    const back_after = sent.durationTo(.now(io, .awake)).toMilliseconds();
+    errdefer {
+        const given_back = rig.task(task_id);
+        std.debug.print("given back after {d} ms; last restore {?t}; the conversation {any}; the view {any}\n", .{ back_after, given_back.runtime.last_restore_failure, given_back.sharing, given_back.shared_shown });
+        rig.trouble.print();
+        rig.printSessionFiles(&id);
+    }
     const back = for (rig.task(task_id).input_submissions.items) |*record| {
         if (std.mem.eql(u8, record.submission.operationId(), "too-soon")) break record;
     } else return error.MessageGone;
@@ -2575,6 +2684,10 @@ fn heldIdle(shown: *const Shown) bool {
 }
 
 /// Something was written elsewhere, and all of it is on screen.
+fn processId() u64 {
+    return if (builtin.os.tag == .windows) std.os.windows.GetCurrentProcessId() else @intCast(std.c.getpid());
+}
+
 fn news(shown: *const Shown) bool {
     return shown.state == .free and shown.content != null and shown.controls.send;
 }

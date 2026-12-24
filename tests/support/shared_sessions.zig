@@ -58,6 +58,19 @@ pub const Folder = struct {
 pub const Peer = struct {
     child: std.process.Child,
     ended: bool = false,
+    /// The last session it did not get open, for a test that fails.
+    refused: Refused = .{},
+
+    pub const Refused = struct {
+        status: u32 = 0,
+        after_ms: i64 = 0,
+        text: [1024]u8 = undefined,
+        len: usize = 0,
+
+        pub fn print(self: *const Refused) void {
+            std.debug.print("AgentCore did not open it: status {d} after {d} ms: {s}\n", .{ self.status, self.after_ms, self.text[0..self.len] });
+        }
+    };
 
     pub const Reply = struct {
         status: u32,
@@ -145,7 +158,18 @@ pub const Peer = struct {
     }
 
     pub fn open(self: *Peer, id: []const u8, how: enum { fresh, transcript }, gate: bool) !u32 {
-        return self.status(.{ .do = "open", .id = id, .how = @tagName(how), .gate = gate });
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        defer arena.deinit();
+        const began = std.Io.Timestamp.now(io, .awake);
+        const reply = try self.ask(arena.allocator(), .{ .do = "open", .id = id, .how = @tagName(how), .gate = gate });
+        if (reply.status != wire.STATUS_OK) {
+            const len = @min(reply.answer.len, self.refused.text.len);
+            self.refused.status = reply.status;
+            self.refused.after_ms = @intCast(began.durationTo(.now(io, .awake)).toMilliseconds());
+            self.refused.len = len;
+            @memcpy(self.refused.text[0..len], reply.answer[0..len]);
+        }
+        return reply.status;
     }
 
     /// Starts to open one and does not wait for it: `endOpen` does.
