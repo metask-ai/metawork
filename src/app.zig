@@ -2497,6 +2497,8 @@ test "notification activation follows SDK command routing into the real Task Bri
         .runFailed = "run failed",
         .runNeedsApproval = "run needs approval",
     }).?);
+    // A banner goes out only while the application is not in front.
+    try harness.runtime.dispatchPlatformEvent(app, .app_deactivated);
     try std.testing.expect(composition.platform.window.notifyScheduledTask(&harness.runtime, .{ .scheduled_task_id = 1, .task_id = 1, .title = "Completed", .kind = .completed }));
     try harness.runtime.dispatchCommand(app, .{ .name = "metawork.schedule.open.1", .source = .runtime, .window_id = 1 });
     try std.testing.expectEqual(@as(usize, 0), host.calls);
@@ -2510,7 +2512,6 @@ test "notification activation follows SDK command routing into the real Task Bri
     try harness.runtime.dispatchPlatformEvent(app, body_activation);
     try std.testing.expectEqual(@as(usize, 1), host.calls);
     // A Run notification routes through that same single command.
-    try harness.runtime.dispatchPlatformEvent(app, .app_deactivated);
     try std.testing.expect(composition.platform.window.notifyRunAttention(&harness.runtime, .{ .task_id = 1, .run_id = 5, .title = "Completed", .kind = .completed }));
     const run_activation = harness.null_platform.activateNotification("run-1-5-completed", .body).?;
     try harness.runtime.dispatchPlatformEvent(app, run_activation);

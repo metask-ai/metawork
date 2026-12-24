@@ -1618,6 +1618,218 @@ test "an inserted message skips permission review and keeps the request availabl
     try std.testing.expectEqual(1, skipped);
 }
 
+/// Counts what Control asks the Host to announce, by kind.
+const AnnouncementSpy = struct {
+    counts: std.EnumArray(product_control.RunNotificationKind, usize) = .initFill(0),
+
+    fn record(context: ?*anyopaque, value: product_control.RunNotification) bool {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        self.counts.getPtr(value.kind).* += 1;
+        return true;
+    }
+
+    fn notifier(self: *@This()) product_control.RunNotifier {
+        return .{ .context = self, .enabled = true, .notify_fn = record };
+    }
+
+    fn approvals(self: *const @This()) usize {
+        return self.counts.get(.needs_approval);
+    }
+};
+
+/// Whom the Task waits for, as its banner, its place in the list and its
+/// list signal each tell it. `sent` is its place before the request.
+fn expectWaitsOnUser(waits: bool, scenario: *ReviewScenario, spy: *const AnnouncementSpy, sent: u64) !void {
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const signals = scenario.control.task_runtime.workspaceSignals(task.durable.workspace_id);
+    try std.testing.expectEqual(@as(usize, @intFromBool(waits)), spy.approvals());
+    try std.testing.expectEqual(@as(u32, @intFromBool(waits)), signals.attention);
+    try std.testing.expectEqual(waits, task.durable.recent_order > sent);
+}
+
+test "a request the reviewer hands over is announced once, in that same pass, and one it allows never is" {
+    const Case = enum { allowed, denied, needs_user, invalid_reply, call_failed, timed_out, not_saved };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("reviewer result {t}\n", .{case});
+        var transport: ReviewerTransport = .{
+            .status = if (case == .call_failed) 503 else 200,
+            .result = switch (case) {
+                .denied => "{\"decision\":\"deny\",\"reason\":\"Outside the user request\"}",
+                .needs_user => "{\"decision\":\"needs_user\",\"reason\":\"Insufficient evidence\"}",
+                .invalid_reply => "{\"decision\":0,\"reason\":\"invalid\"}",
+                .allowed, .call_failed, .timed_out, .not_saved => "{\"decision\":\"allow_once\",\"reason\":\"Matches the user request\"}",
+            },
+        };
+        var persistence: TaskPersistenceProbe = .{};
+        var spy: AnnouncementSpy = .{};
+        var configuration = productControlConfiguration();
+        configuration.task_persistence = persistence.capability();
+        configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
+        configuration.run_notifier = spy.notifier();
+        const scenario = try ReviewScenario.initApproval(configuration, 2, .ui_wait, false, .auto_review, null);
+        defer scenario.deinit();
+        defer transport.released.store(true, .release);
+        const control = &scenario.control;
+        const task = control.testTask(scenario.task_id).?;
+        // The pass that adopted the request also gave it to the reviewer.
+        try std.testing.expectEqual(.reviewing, task.permissionReviewPhase());
+        const sent = task.durable.recent_order;
+        try expectWaitsOnUser(false, scenario, &spy, sent);
+
+        transport.released.store(true, .release);
+        try waitReviewerJobDone(control);
+        if (case == .timed_out) for (control.permission_jobs.jobs) |entry| if (entry) |job| {
+            job.work.outcome = .{ .failure = .{ .timeout = null } };
+        };
+        if (case == .not_saved) persistence.result = .failed;
+        // One pass takes the reviewer's result, and nothing wakes another.
+        control.syncLifecycle();
+        const waits = case != .allowed;
+        try std.testing.expectEqual(waits, task.runtime.pending_ui_request_id != 0);
+        try expectWaitsOnUser(waits, scenario, &spy, sent);
+        for (0..5) |_| control.syncLifecycle();
+        try std.testing.expectEqual(@as(usize, @intFromBool(waits)), spy.approvals());
+    }
+}
+
+test "a request that goes to a person without a review is announced once, in the pass that adopts it" {
+    const Case = enum { manual, sensitive_read, sensitive_arguments };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("request {t}\n", .{case});
+        var transport: ReviewerTransport = .{};
+        var spy: AnnouncementSpy = .{};
+        var configuration = productControlConfiguration();
+        configuration.directories.sensitive_places = &test_places;
+        configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
+        configuration.run_notifier = spy.notifier();
+        // Returns after the pass that adopted the request.
+        const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait, false, if (case == .manual) .manual else .auto_review, null, switch (case) {
+            .manual => .{},
+            .sensitive_read => .{ .tool_name = "Read", .arguments_json = sensitive_read_arguments },
+            // Not redactable, so the review it is due cannot be prepared.
+            .sensitive_arguments => .{ .arguments_json = "{\"fixture\\u002dsecret\":1}" },
+        });
+        defer scenario.deinit();
+        defer transport.released.store(true, .release);
+        try expectWaitsOnUser(true, scenario, &spy, 0);
+        for (0..5) |_| scenario.control.syncLifecycle();
+        try std.testing.expectEqual(@as(usize, 1), spy.approvals());
+        try std.testing.expectEqual(@as(usize, 0), transport.calls.load(.acquire));
+    }
+}
+
+test "a message inserted while the reviewer holds a request, or before it takes the next one, sends it to a person, announced once" {
+    for ([_]bool{ false, true }) |before_review| {
+        errdefer std.debug.print("inserted before the review: {}\n", .{before_review});
+        var wakes: ControlWakes = .{};
+        var transport: ReviewerTransport = .{};
+        var spy: AnnouncementSpy = .{};
+        var configuration = productControlConfiguration();
+        configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+        configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
+        configuration.run_notifier = spy.notifier();
+        const scenario = try ReviewScenario.initPermission(configuration, 2, if (before_review) .ui_wait_repeated else .ui_wait, false, .auto_review, "\"currentRunPhase\":\"waiting_ui\"", .{ .wakes = &wakes });
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        defer transport.released.store(true, .release);
+        const control = &scenario.control;
+        const task = control.testTask(scenario.task_id).?;
+        const first = task.runtime.pending_ui_request_id;
+        _ = try control.sendInput("follow-up", scenario.task_id, .{ .text = "wait for my answer" });
+        try std.testing.expect(control.insertTaskInput(scenario.task_id, "follow-up") == .accepted);
+        if (before_review) {
+            // Answered under review, so never announced. The Run's next
+            // request finds the message still waiting to be taken.
+            try control.respondUi(scenario.task_id, task.runtime.active_run_id, first, .{ .permission = .allow_once });
+            var second = wakes.begin();
+            while (true) : (try second.next()) {
+                try control.drainAgentEvents();
+                if (task.runtime.pending_ui_request_id > first) break;
+            }
+        } else {
+            try std.testing.expectEqual(.reviewing, task.permissionReviewPhase());
+            try std.testing.expectEqual(@as(usize, 0), spy.approvals());
+            transport.released.store(true, .release);
+            try waitReviewerJobDone(control);
+            control.syncLifecycle();
+        }
+        try std.testing.expectEqual(.needs_user, task.permissionReviewPhase());
+        try std.testing.expectEqual(.input_changed, task.runtime.permission_review.cause);
+        try std.testing.expectEqual(@as(usize, 1), spy.approvals());
+        for (0..5) |_| control.syncLifecycle();
+        try std.testing.expectEqual(@as(usize, 1), spy.approvals());
+    }
+}
+
+test "an approval mode change announces the request the reviewer held, and never one already announced" {
+    const Case = enum { reviewing_to_manual, handed_to_manual, manual_to_auto_review };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("mode change {t}\n", .{case});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(home);
+        var checkpoint_store = try product_task.checkpoint_store.FileStore.init(std.testing.io, home);
+        defer checkpoint_store.deinit();
+        var transport: ReviewerTransport = .{ .result = "{\"decision\":\"needs_user\",\"reason\":\"Needs the user's word.\"}" };
+        var history: TaskPersistenceProbe = .{};
+        var spy: AnnouncementSpy = .{};
+        var configuration = productControlConfiguration();
+        configuration.directories.canonical_user_home = home;
+        configuration.task_persistence = history.capability();
+        configuration.checkpoint_store = .{ .file_store = &checkpoint_store };
+        configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
+        configuration.run_notifier = spy.notifier();
+        const scenario = try ReviewScenario.initApproval(configuration, 2, .ui_wait, true, if (case == .manual_to_auto_review) .manual else .auto_review, null);
+        defer scenario.deinit();
+        defer transport.released.store(true, .release);
+        const control = &scenario.control;
+        const task = control.testTask(scenario.task_id).?;
+        const request_id = task.runtime.pending_ui_request_id;
+        if (case == .handed_to_manual) {
+            transport.released.store(true, .release);
+            try waitReviewerJobDone(control);
+            control.syncLifecycle();
+        }
+        try std.testing.expectEqual(@as(usize, @intFromBool(case != .reviewing_to_manual)), spy.approvals());
+        _ = try control.setApprovalMode(scenario.task_id, if (case == .manual_to_auto_review) .auto_review else .manual, task.durable.binding_epoch, task.durable.approval_revision);
+        // A request raised under the earlier mode stays with a person.
+        control.syncLifecycle();
+        try std.testing.expectEqual(@as(usize, 1), spy.approvals());
+        try settleApprovalChange(scenario);
+        for (0..5) |_| control.syncLifecycle();
+        try std.testing.expectEqual(request_id, task.runtime.pending_ui_request_id);
+        try std.testing.expectEqual(@as(usize, 1), spy.approvals());
+    }
+}
+
+test "a request that ends while the reviewer holds it is never announced" {
+    const Case = enum { stopped, answered };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("request {t}\n", .{case});
+        var transport: ReviewerTransport = .{};
+        var spy: AnnouncementSpy = .{};
+        var configuration = productControlConfiguration();
+        configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
+        configuration.run_notifier = spy.notifier();
+        const scenario = try ReviewScenario.initApproval(configuration, 2, .ui_wait, false, .auto_review, null);
+        defer scenario.deinit();
+        defer transport.released.store(true, .release);
+        const control = &scenario.control;
+        const task = control.testTask(scenario.task_id).?;
+        switch (case) {
+            .stopped => try control.stopTask(scenario.task_id),
+            .answered => try control.respondUi(scenario.task_id, task.runtime.active_run_id, task.runtime.pending_ui_request_id, .{ .permission = .allow_once }),
+        }
+        var reaped = beginControlWait(control);
+        while (true) : (try reaped.next()) {
+            control.syncLifecycle();
+            try std.testing.expectEqual(@as(usize, 0), spy.approvals());
+            if (control.permission_jobs.jobs[0] == null) break;
+        }
+    }
+}
+
 test "Control stopping a Run during permission review abandons the review without warnings" {
     var records: product_control.TestSupport.RunLog = .{};
     var transport: ReviewerTransport = .{};
@@ -1738,7 +1950,9 @@ test "Control permission reviewer capacity includes cancelled workers until they
         deinitTestComposition(runtime);
     }
     var transport: ReviewerTransport = .{ .hold_cancel_cleanup = true, .held_calls = 8 };
+    var spy: AnnouncementSpy = .{};
     var configuration = productControlConfiguration();
+    configuration.run_notifier = spy.notifier();
     configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{ .worker_count = 9, .queue_capacity = 9, .max_tasks = 9, .max_runs_per_task = 2 }, configuration);
     defer control.deinit();
@@ -1757,6 +1971,8 @@ test "Control permission reviewer capacity includes cancelled workers until they
             const task = control.testTask(id.*).?;
             if (if (index < 8) task.runtime.permission_review.phase == .reviewing else task.runtime.permission_review.phase == .needs_user) break;
         }
+        // The ninth finds no reviewer free: a person has it from that pass.
+        try std.testing.expectEqual(@as(usize, @intFromBool(index == 8)), spy.approvals());
     }
     // A Task is `.reviewing` once its review job starts, before the job's
     // call reaches the transport. A job cancelled before then ends without
@@ -2431,6 +2647,7 @@ fn driveUnattendedAudit(phase: AuditPhase) !void {
         // The plan is due again while the reviewer still holds the request.
         .reviewing => {
             try std.testing.expectEqual(.reviewing, task.permissionReviewPhase());
+            try std.testing.expectEqual(@as(usize, 0), scenario.approvals_announced);
             scenario.schedule_support.now = 5_600;
             scenario.control.onScheduledTaskTimer();
         },
@@ -2441,8 +2658,11 @@ fn driveUnattendedAudit(phase: AuditPhase) !void {
             var handed = scenario.wakes.begin();
             while (true) : (try handed.next()) {
                 try scenario.control.drainAgentEvents();
-                if (task.permissionReviewPhase() == .needs_user and task.unattended_wait != null) break;
+                if (task.permissionReviewPhase() == .needs_user) break;
             }
+            // Its clock started and it was announced in that same pass.
+            try std.testing.expect(task.unattended_wait != null);
+            try std.testing.expectEqual(@as(usize, 1), scenario.approvals_announced);
             scenario.clock.now_unix_ms += 2 * std.time.ms_per_hour;
             scenario.control.onUnattendedWaitTimer();
         },
@@ -2476,6 +2696,7 @@ fn driveUnattendedReviewerAudit() !void {
     const record = &task.durable.ui_history[0].?;
     try std.testing.expectEqual(.reviewer, record.answered_by.?);
     try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
+    try std.testing.expectEqual(@as(usize, 0), scenario.approvals_announced);
     try std.testing.expectEqual(@as(usize, 0), ScheduledApproval.unavailableCallbacks());
     try expectAuditAccepted(&scenario.control, AuditShape.of("unattended_reviewer_answer", "decided_allow", task, record));
 }

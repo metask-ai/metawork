@@ -28,8 +28,10 @@ pub fn syncLifecycleWithScheduleTimer(self: *Runtime, timer_elapsed: bool) void 
     self.history_writer.flushProjection();
     self.syncPermissionReviews();
     // A request the reviewer just handed to a person waits on one from
-    // now: its clock starts here, not on whatever wakes the next pass.
+    // now: its clock starts and it is announced here, not on whatever wakes
+    // the next pass.
     if (self.task_runtime.startUnattendedWaits(self.run_clock.nowUnixMs())) self.bumpRevision();
+    self.task_runtime.notifyUserWaits(self.run_notifier);
     self.rearmUnattendedWaitTimerNoFail();
     self.retireQuiescentCredentials();
     if (mcp_refresh_needed) self.recoverExpiredMcpCatalogNoFail();

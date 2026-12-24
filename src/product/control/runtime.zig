@@ -12810,6 +12810,7 @@ test "Workspace projection derives aggregate Task signals and removal preserves 
     try std.testing.expectEqual(@as(u32, 0), running[0].signals.attention);
 
     control.testTaskSlots()[0].?.durable.runs[0].?.active_phase = .waiting_ui;
+    control.testTaskSlots()[0].?.runtime.pending_ui_request_id = 1;
     const attention = (try control.copyWorkspaceProjections(&storage))[0].signals;
     try std.testing.expectEqual(@as(u32, 0), attention.running);
     try std.testing.expectEqual(@as(u32, 1), attention.attention);

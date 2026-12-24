@@ -268,7 +268,7 @@ Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两
   - `ManageScheduledTasks`：列出直接放行，不写记录；创建、修改、删除交给审核或卡片，每次都问，不提供「记住」；定时任务自己触发的 Run 里的任何调用按硬限制直接拒绝。送审核时，Product 在审核输入里附上这次调用涉及的计划和改动，取自 Product 自己的记录；
   - 完全访问模式下，AgentCore 原生直接放行未设询问规则的常规操作（包括普通写入、编辑、普通命令与常规 MCP 调用）；被固定路由规则送入 Product 的读取、WebFetch 和不涉及系统凭据库的敏感词 Bash 命令（含读取 `~/.ssh` 等敏感位置或命令行提及它们）由 Product 以 routine 直接放行、不出卡片、不写记录（所有 Session 仍保留同一套 Host 固定路由规则，以保证运行中从完全访问收紧回人工或自动审批时从下一次工具调用起立即生效，且不导致历史 checkpoint 规则失效）；仍交给人决定的只有 AgentCore 自身的安全上限（如写入 `.env`、`.git/config`，以及触及系统凭据库、参数无法解析或未命中敏感词路由的 Bash 安全上限请求）与高成本/配置类 Host 工具；Task 记住的拒绝在完全访问下仍优先生效，写入 MetaWork 数据目录仍按固定拒绝规则拦截（自动 Workspace 根目录除外）；
   - 敏感位置、无法核对的目标、写到敏感位置的命令、参数是敏感位置路径或解不出来的 MCP 调用，在自动审批模式下也不送审核，直接显示卡片，并说明转交原因；请求出现后才切到自动审批的，送审核前会重新判断，同样不送审核；
-  - 自动回答不显示卡片，也不发通知；
+  - 自动回答不显示卡片，也不发通知；自动审核允许的请求也一样，转给人的才通知；
 - 敏感位置是 MetaWork 维护的一张表，在人工审批与自动审批模式下读取它们要由人决定；完全访问模式下读取敏感位置与命令行提及它们均直接放行，仅保留 AgentCore 自身安全上限与 MetaWork 数据目录写入拒绝。初版包括：
   - SSH、GPG 密钥（`~/.ssh`、`~/.gnupg`）；
   - 云服务和开发工具的凭据（`~/.aws`、`~/.azure`、Google Cloud、`~/.kube`、`~/.docker`、GitHub CLI、`~/.git-credentials`、`.netrc`、HOME 下的 `.npmrc`、`.pypirc`）；
@@ -395,7 +395,7 @@ Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两
 - 只有触发记录开出的 Run（定时或立即运行）算无人值守；用户在同一 Task 里自己发起的 Run 按交互式处理，等待没有期限。无人值守的 Run 遇到 MetaWork 规则和记住的授权都定不了的请求时：自动审批模式先交给审核，审核允许就放行，审核拒绝或拿不准都转给人；需要人时通知「任务正在等待你的确认」并等待，最长 2 小时或到本计划下一次触发，以先到者为准，审核期间不计时，计时按墙钟（睡眠也算）。用户随时可以在卡片上回答，卡片写明截止时间。没人回答时，这一步以「无人应答」结束：AgentCore 按「没有人可问、不是用户的决定」的原文拒绝，Run 继续；审批历史记 `unanswered`，触发记录显示「已完成 · 有步骤未获批准」并按此通知，定义不进入 `needs_attention`。这个 Run 的提示里写明审批可能没人回答、被拒的步骤不要重试或绕开、最终回复列出没做成的步骤。App 退出时仍在等待的 Run 记 `interrupted`，不写 `unanswered`，下次启动不补。旧版本因权限停止留下的 `permission_required` 记录照旧解码和显示；
 - Scheduled Task 和 occurrence 不保存 credential、Authorization header、OAuth URL 或 AgentCore handle；计划标题和 Text instruction 进入产品 projection 前执行与 Task history 相同的有界复制和 credential 清洗；
 - 每次 occurrence 必须由 Product Control 按定义自身的 `ModelRef + source_generation + protocol`、当前来源授权与目录 membership 精确解析；起始偏好及其 revision 不参与校验，编辑并发由 item epoch 保护。Product Control 的进程内 generation 可以在冷启动后变化；只要 source authority 未变，该变化不得单独使 Scheduled Task 进入 `needs_attention`。Metask 的 source authority 是账号，token 续期、应用重启和再次登录同一账号都不改变它。Catalog 或 execution authority 尚未就绪属于瞬态 admission 事实：到点按 60 秒等待重试，不推进游标，不得持久化为 definition failure。当 Metask 是定义引用的 provider 时，Account 退出或切到另一个账号使计划停着，回到绑定的账号后自动恢复并只补最近一次；custom provider 不受 Account 状态影响，已创建 Task/Run 也不被追溯撤销；
-- occurrence 完成、失败、跳过或等待用户时进入有界历史并发出系统通知；因模型不在而连续跳过的只在第一次通知，中间运行过一次则重新计；历史 Task 已永久不可用时只把 occurrence 收口为 `unavailable`，不得发送误导性的 Task 失败通知。通知点击只定位真实 Task/请求，不携带 secret 或建立第二状态面；通知不可用不得改变 Run terminal cause；
+- occurrence 完成、失败、跳过或等待用户时进入有界历史，并在应用不在前台时发出系统通知；因模型不在而连续跳过的只在第一次通知，中间运行过一次则重新计；历史 Task 已永久不可用时只把 occurrence 收口为 `unavailable`，不得发送误导性的 Task 失败通知。通知点击只定位真实 Task/请求，不携带 secret 或建立第二状态面；通知不可用不得改变 Run terminal cause；
 - AgentCore 只执行经 Product 接纳的单次 Run，不拥有 cron、时钟、timer、OS wake 或 Scheduled Task persistence。
 - **在对话里管理。** Agent 用 `ManageScheduledTasks` 列出、创建、修改和删除定时任务，与定时任务页走同一套 Product 入口和校验。修改是改标题、指令、时间规则中的几项，或者暂停、恢复，二者不在同一次调用里。列出直接回答，不询问；创建、修改、删除每次都按 Task 的审批模式取得授权，不提供「记住」，网页内容不能授权。新计划用这一轮的模型，审批模式取这一轮开始时与当前 Task 模式中较窄的一个；修改不改模型和审批模式。审批模式比这个上限宽的计划，在对话里只能暂停或删除，改内容和恢复要到定时任务页。修改和删除按列出时的版本提交：计划在此之后被页面或别的调用改过，就拒绝并请模型重新列出。日期和时刻按系统时区解释，用户点名别的时区时按那个时区；系统时区无法确定时请用户指定。每次触发仍在新的 Automatic Workspace 里运行，看不到当前项目和对话。定时任务自己触发的 Run 不能管理定时任务：会询问的模式下按 MetaWork 硬限制直接拒绝，完全访问下工具答「不可用」。审批卡显示这次调用涉及的完整定义，修改显示改前和改后，删除写明删的是哪一条；工具卡显示 Host 的结果，并能打开定时任务页。加入这个工具改变了每个 Session 的工具清单，所以首次恢复此前的 checkpoint 时，Core 会话授权会失效一次，和 Host 固定规则变化时一样。
 
