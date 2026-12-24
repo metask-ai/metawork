@@ -245,6 +245,8 @@ const TASK_EXPORTS = [
   "ProjectionEffects",
   "ProcessPage",
   "ProcessPageState",
+  "FileChangeCursor",
+  "FileChangesPage",
   "RestoreOrigin",
   "RecoveryWorkspaceTrust",
   "ProjectedText",
@@ -526,6 +528,7 @@ const TASK_CALLBACKS = {
   "src/product/task/runtime.zig parameter or local of ExecutorPort.enqueue": 2,
   // The projection's authority query and its output path validator.
   "src/product/task/runtime.zig function type in ProjectionEffects": 2,
+  "src/product/task/view.zig parameter or local of (file).writeFileChange": 1,
   "src/product/task/view.zig parameter or local of (file).writeFileChanges": 1,
   "src/product/task/view.zig parameter or local of (file).writeRun": 1,
   // A Session's process number, for the Run's log.
