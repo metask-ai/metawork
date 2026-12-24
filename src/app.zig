@@ -1159,6 +1159,7 @@ const App = struct {
         if (self.dispatcher) |dispatcher| {
             if (dispatcher.connectedWindow() == gone.window_id) dispatcher.breakConnection();
         }
+        if (self.web_pages) |*pages| pages.closeAll();
         const elapsed: ?u64 = if (self.last_auto_reload_ns) |last| gone.timestamp_ns -| last else null;
         const attempt = elapsed == null or elapsed.? >= 30 * std.time.ns_per_s;
         var failure: ?anyerror = null;
@@ -1166,7 +1167,7 @@ const App = struct {
             self.cancelRecoveryDialog(runtime);
             self.recovery_deferred = null;
             self.last_auto_reload_ns = gone.timestamp_ns;
-            runtime.reloadWindows(self.app()) catch |err| {
+            self.reloadInterface(runtime) catch |err| {
                 failure = err;
             };
         }
@@ -1183,6 +1184,13 @@ const App = struct {
             .origin = if (failure) |err| reloadFailureOrigin(err) else gone_origin,
         });
         self.promptRecovery(runtime);
+    }
+
+    /// Loads the interface again, whoever asked. The SDK reloads the main
+    /// WebView alone, so the web pages beside it are closed first.
+    fn reloadInterface(self: *App, runtime: *native_sdk.Runtime) !void {
+        if (self.web_pages) |*pages| pages.closeAll();
+        try runtime.reloadWindows(self.app());
     }
 
     fn cancelRecoveryDialog(self: *App, runtime: *native_sdk.Runtime) void {
@@ -1258,7 +1266,7 @@ const App = struct {
                 .primary => {
                     logging.record(.@"app.webview_recovery_dialog", .{ .result = .reload, .request_id = result.id, .origin = .user });
                     self.last_auto_reload_ns = null;
-                    runtime.reloadWindows(self.app()) catch |err| {
+                    self.reloadInterface(runtime) catch |err| {
                         if (logging.sink()) |sink| sink.record(.@"error", .@"app.webview_manual_reload", .{ .entry = .dialog, .decision = .reload_failed, .@"error" = err, .origin = reloadFailureOrigin(err) });
                         self.promptRecovery(runtime);
                         return;
@@ -2346,6 +2354,80 @@ test "web pages reach the web under the policy the runner is given, and the main
         }
     }
     try std.testing.expectError(error.NavigationDenied, harness.runtime.createView(.{ .label = "web-page-7", .kind = .webview, .url = "https://example.com/", .frame = .init(0, 0, 10, 10) }));
+}
+
+test "web pages lose only themselves when their process ends, and are gone before the interface loads again" {
+    const allocator = std.testing.allocator;
+    const harness = try native_sdk.TestHarness().create(allocator, .{});
+    defer harness.destroy(allocator);
+    const runtime = &harness.runtime;
+    runtime.options.security = securityPolicy(bridge_api.policy.origins(.release));
+    _ = try runtime.createWindow(.{ .id = 1, .label = "main", .source = .html("") });
+    harness.null_platform.useAsyncDialogs(&runtime.options.platform.services);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var host: App = .{ .io = std.testing.io, .main_thread_id = std.Thread.getCurrentId(), .env_map = &env, .frontend_asset_root = "dist", .automation = undefined, .completion_transport = undefined, .platform = app_platform.Adapter.init(std.testing.io, std.Thread.getCurrentId()) };
+    host.platform.native_runtime = runtime;
+    const app = host.app();
+    const Spy = struct {
+        var platform: *native_sdk.NullPlatform = undefined;
+        var loads: usize = 0;
+        var beside: usize = 0;
+        var problem: ?bridge_api.web_page.Problem = null;
+        var asked: usize = 0;
+        var refused: usize = 0;
+        fn load(_: ?*anyopaque, _: u64, _: native_sdk.WebViewSource) anyerror!void {
+            loads += 1;
+            beside += platform.webview_count;
+        }
+        fn news(_: *anyopaque, _: u64, event: bridge_api.web_page.Event) void {
+            switch (event) {
+                .state => |state| problem = state.problem,
+                .new_window => asked += 1,
+                .download_refused => refused += 1,
+                .released => {},
+            }
+        }
+    };
+    Spy.platform = &harness.null_platform;
+    Spy.loads = 0;
+    Spy.beside = 0;
+    Spy.problem = null;
+    Spy.asked = 0;
+    Spy.refused = 0;
+    runtime.options.platform.services.load_window_webview_fn = Spy.load;
+    host.web_pages = .{ .runtime = &host.platform.native_runtime, .sink = .{ .context = &host, .emit_fn = Spy.news } };
+    const port = host.web_pages.?.host();
+    const bounds: bridge_api.web_page.Bounds = .{ .x = 0, .y = 0, .width = 400, .height = 600, .scale = 1 };
+    for (1..3) |id| _ = try port.open_fn(port.context, id, "https://example.com/", bounds);
+    const label = web_pages.policies[0].label;
+
+    try runtime.dispatchPlatformEvent(app, .{ .webview_navigation = .{ .window_id = 1, .label = label, .url = "https://example.com/", .can_go_back = false, .can_go_forward = false } });
+    try runtime.dispatchPlatformEvent(app, .{ .webview_new_window = .{ .window_id = 1, .label = label, .url = "https://example.com/new" } });
+    try runtime.dispatchPlatformEvent(app, .{ .webview_download = .{ .window_id = 1, .label = label, .id = 1, .state = .cancelled, .url = "https://example.com/a.zip" } });
+    try std.testing.expectEqual(1, Spy.asked);
+    try std.testing.expectEqual(1, Spy.refused);
+
+    // A page whose engine did not start is reported as the browser's end.
+    try runtime.dispatchPlatformEvent(app, .{ .webview_process_gone = .{ .window_id = 1, .label = label, .process = .browser, .reason = .launch_failed, .timestamp_ns = 1 } });
+    try std.testing.expectEqual(bridge_api.web_page.Problem.ended, Spy.problem.?);
+    try std.testing.expectEqual(0, Spy.loads);
+    try std.testing.expect(host.last_auto_reload_ns == null and !host.recovery_pending);
+    try std.testing.expectEqual(2, harness.null_platform.webview_count);
+
+    const ns = std.time.ns_per_s;
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 2));
+    try std.testing.expectEqual(1, Spy.loads);
+    // Too soon to load again by itself: the user is asked, and does.
+    _ = try port.open_fn(port.context, 3, "https://example.com/", bounds);
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 5 * ns));
+    try std.testing.expectEqual(1, Spy.loads);
+    try std.testing.expectEqual(0, harness.null_platform.webview_count);
+    _ = try port.open_fn(port.context, 4, "https://example.com/", bounds);
+    try harness.null_platform.finishDialog(host.recovery_dialog.?, .selected, "", .primary);
+    runtime.adoptDialogResults();
+    try std.testing.expectEqual(2, Spy.loads);
+    try std.testing.expectEqual(0, Spy.beside);
 }
 
 test "Windows window chrome Application test roots" {

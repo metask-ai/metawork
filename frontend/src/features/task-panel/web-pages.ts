@@ -21,8 +21,9 @@ export type WebPageHost = {
 /** One page as its tab shows it: what the Host said last. */
 export type WebPage = {
   /**
-   * The page's real address, or the one asked for until the Host answers.
-   * Null in a new tab, and when the address is too long to report.
+   * The address of the page shown, or of the one that could not be; the one
+   * asked for before there is either. Null in a new tab, and when the
+   * address is too long to report.
    */
   readonly address: string | null;
   readonly title: string;
@@ -123,7 +124,8 @@ export class WebPages {
     const entry = this.#entries.get(pageId);
     if (!entry) return;
     entry.wanted = address;
-    this.#update(entry, { address, problem: null, downloadRefused: false });
+    // A page the Host holds keeps its own address until the Host says so.
+    if (!entry.held) this.#update(entry, { address, problem: null });
     this.#ask(pageId);
   }
 
@@ -138,6 +140,8 @@ export class WebPages {
     void this.#host.act(pageId, action).then(
       (outcome) => {
         if (outcome === "missing") this.#lost(pageId);
+        else if (outcome !== "accepted" && entry.page.problem)
+          this.#update(entry, { problem: "unavailable" });
       },
       () => {},
     );
@@ -185,9 +189,9 @@ export class WebPages {
     if (!entry) return;
     switch (event.kind) {
       case "state": {
-        // An address asked for since is on its way: it stays in the field.
+        // Another address asked for before the page was first held.
         const address =
-          entry.wanted === null || entry.wanted === entry.asking
+          entry.held || entry.wanted === entry.asking
             ? event.state.address
             : entry.page.address;
         const starts = event.state.loading && !entry.page.loading;
@@ -244,6 +248,7 @@ export class WebPages {
           entry.held = false;
           if (this.#placed?.pageId === pageId) this.#placed = null;
           this.#update(entry, {
+            address: wanted,
             loading: false,
             canGoBack: false,
             canGoForward: false,

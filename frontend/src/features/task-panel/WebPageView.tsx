@@ -8,6 +8,7 @@ import {
 import { Button } from "../../components/ui/button.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Input } from "../../components/ui/input.tsx";
+import { Tooltip } from "../../components/ui/tooltip.tsx";
 import type { MessageId } from "../../i18n/context.ts";
 import { useI18n } from "../../i18n/context.ts";
 import { useStore } from "../../stores/react/use-store.ts";
@@ -37,16 +38,27 @@ function ToolbarButton({
   children: ReactNode;
 }) {
   return (
-    <button
-      type="button"
-      className="task-panel-header-action focus-ring"
-      aria-label={label}
-      title={label}
-      disabled={disabled}
-      onClick={onClick}
-    >
-      {children}
-    </button>
+    <Tooltip.Root>
+      <Tooltip.Trigger
+        render={
+          <button
+            type="button"
+            className="task-panel-header-action focus-ring"
+            aria-label={label}
+            disabled={disabled}
+            onClick={onClick}
+          />
+        }
+      >
+        {children}
+      </Tooltip.Trigger>
+      <Tooltip.Portal>
+        {/* Below the toolbar the page would lie over it. */}
+        <Tooltip.Positioner side="top">
+          <Tooltip.Popup>{label}</Tooltip.Popup>
+        </Tooltip.Positioner>
+      </Tooltip.Portal>
+    </Tooltip.Root>
   );
 }
 

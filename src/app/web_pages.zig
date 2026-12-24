@@ -74,12 +74,21 @@ const Page = struct {
     presentable: bool = false,
     /// The view is on the screen.
     visible: bool = false,
+    /// This page's own view has reported a load. The SDK can still deliver
+    /// the end of a download after the view it came from was closed, known
+    /// only by the label this page has taken over; a new view's first load
+    /// is reported after every one of those.
+    reported: bool = false,
+    /// The user stopped a load that had nothing to show yet.
+    stopped: bool = false,
     /// The address asked for and not reached yet.
     requested: Address = .{},
-    /// The address of the page the view shows.
+    /// The address of the page the view shows, empty when it is too long to
+    /// report.
     committed: Address = .{},
     /// The view has shown a page, even one whose address is too long.
     has_committed: bool = false,
+    /// The address that could not be opened, or whose process ended.
     failed: Address = .{},
     title: Text(native_sdk.platform.max_webview_title_bytes) = .{},
     loading: bool = false,
@@ -87,10 +96,17 @@ const Page = struct {
     can_go_forward: bool = false,
     problem: ?web_page.Problem = null,
 
+    /// Whose address this is follows what is in the page's place: the page
+    /// shown, what could not be opened, or what is being opened. None of
+    /// them stands in for another, so an address the SDK left out is null.
     fn address(self: *const Page) ?[]const u8 {
-        if (self.problem != null and self.failed.len != 0) return self.failed.slice();
-        if (self.requested.len != 0) return self.requested.slice();
-        return if (self.committed.len != 0) self.committed.slice() else null;
+        const text = if (self.problem != null)
+            &self.failed
+        else if (self.presentable)
+            &self.committed
+        else
+            &self.requested;
+        return if (text.len != 0) text.slice() else null;
     }
 
     /// A load the user asked for by address starts.
@@ -98,6 +114,7 @@ const Page = struct {
         self.requested.set(url);
         self.failed.len = 0;
         self.problem = null;
+        self.stopped = false;
         self.loading = true;
     }
 };
@@ -184,8 +201,10 @@ pub const Pages = struct {
         const index = self.find(id) orelse return .missing;
         const page = &self.pages[index];
         // Nothing of the page's own is there to reload: its address loads
-        // again, which also replaces a view whose process ended.
+        // again, which also replaces a view whose process ended. A page may
+        // have gone there itself, so the address is judged like a new one.
         if (action == .reload and !page.presentable) if (page.address()) |address| {
+            if (!bridge_api.validWebAddress(address)) return .rejected;
             var buffer: Address = .{};
             buffer.set(address);
             _ = try runtime.updateView(window_id, labels[index], .{ .url = buffer.slice() });
@@ -193,6 +212,7 @@ pub const Pages = struct {
             self.report(page);
             return .accepted;
         };
+        page.stopped = action == .stop and !page.presentable;
         try runtime.webViewAction(window_id, labels[index], switch (action) {
             .back => .go_back,
             .forward => .go_forward,
@@ -211,6 +231,12 @@ pub const Pages = struct {
 
     fn reset(context: *anyopaque) void {
         const self: *Pages = @ptrCast(@alignCast(context));
+        self.closeAll();
+    }
+
+    /// Before the interface that opened them is replaced or loaded again,
+    /// which itself leaves child views where they are.
+    pub fn closeAll(self: *Pages) void {
         self.pages = @splat(.{});
         // Every view goes, whether or not a page is known to hold it.
         if (self.runtime.*) |runtime| for (0..capacity) |index| removeView(runtime, index);
@@ -220,6 +246,7 @@ pub const Pages = struct {
     pub fn navigated(self: *Pages, event: native_sdk.platform.WebViewNavigationEvent) void {
         const index = self.holder(event.window_id, event.label) orelse return;
         const page = &self.pages[index];
+        page.reported = true;
         page.loading = event.loading;
         page.can_go_back = event.can_go_back;
         page.can_go_forward = event.can_go_forward;
@@ -232,7 +259,7 @@ pub const Pages = struct {
                 .certificate => .certificate,
                 .other => .other,
             };
-            page.failed.set(if (failure.url.len != 0) failure.url else page.requested.slice());
+            page.failed.set(failure.url);
             page.requested.len = 0;
             page.presentable = false;
         } else {
@@ -241,8 +268,9 @@ pub const Pages = struct {
             // The SDK reports the last page shown until the next one takes
             // its place, and no address when that is too long to report.
             if (event.url.len != 0 or event.title.len != 0) page.has_committed = true;
-            const arrived = page.has_committed and
-                (!event.loading or !std.mem.eql(u8, event.url, page.committed.slice()));
+            const same = std.mem.eql(u8, event.url, page.committed.slice());
+            // A stopped load leaves the engine's error page in the view.
+            const arrived = page.has_committed and if (event.loading) !same else !(same and page.stopped);
             if (page.has_committed) page.committed.set(event.url);
             if (arrived) {
                 page.requested.len = 0;
@@ -262,6 +290,7 @@ pub const Pages = struct {
     /// without a file is one the user has to make elsewhere.
     pub fn downloaded(self: *Pages, event: native_sdk.platform.WebViewDownloadEvent) void {
         const index = self.holder(event.window_id, event.label) orelse return;
+        if (!self.pages[index].reported) return;
         if (event.state == .cancelled or event.state == .failed)
             self.sink.emit_fn(self.sink.context, self.pages[index].id, .download_refused);
     }
@@ -513,11 +542,13 @@ test "web pages hide a load that failed and show the next one that arrives" {
     const view = f.view(1).?;
     try std.testing.expect(view.visible);
 
-    // The address the user asked for shows while the old page still does.
+    // The page shown keeps its own address until the next one takes over.
     _ = try f.open(1, "https://missing.example/");
+    try std.testing.expectEqualStrings("https://example.com/", f.last().address.?);
+    try std.testing.expect(f.last().loading);
     f.report(1, "https://example.com/", true, null);
     try std.testing.expect(view.visible);
-    try std.testing.expectEqualStrings("https://missing.example/", f.last().address.?);
+    try std.testing.expectEqualStrings("https://example.com/", f.last().address.?);
     f.report(1, "https://example.com/", false, .{ .url = "https://missing.example/", .reason = .host_not_found });
     try std.testing.expect(!view.visible);
     try std.testing.expectEqual(web_page.Problem.host_not_found, f.last().problem.?);
@@ -528,9 +559,16 @@ test "web pages hide a load that failed and show the next one that arrives" {
     try std.testing.expect(f.harness.null_platform.last_webview_action == null);
     try std.testing.expectEqualStrings("https://missing.example/", view.url);
     try std.testing.expect(f.last().problem == null and f.last().loading);
-    // The engine's error page still stands until the new page takes over.
+    // The engine's error page still stands until the new page takes over,
+    // and after the user stops it.
     f.report(1, "https://example.com/", true, null);
     try std.testing.expect(!view.visible);
+    try std.testing.expectEqualStrings("https://missing.example/", f.last().address.?);
+    _ = try f.act(1, .stop);
+    f.report(1, "https://example.com/", false, null);
+    try std.testing.expect(!view.visible);
+    _ = try f.act(1, .reload);
+    f.report(1, "https://example.com/", true, null);
     f.report(1, "https://missing.example/", true, null);
     try std.testing.expect(view.visible);
     _ = try f.act(1, .reload);
@@ -543,6 +581,14 @@ test "web pages hide a load that failed and show the next one that arrives" {
     f.report(1, "", false, null);
     try std.testing.expect(f.last().address == null);
     try std.testing.expect(view.visible);
+    // Nor does one that failed: the last good address is not in its place.
+    f.report(1, "", false, .{ .url = "", .reason = .network });
+    try std.testing.expect(f.last().address == null);
+    // What the page itself went to is judged before it is tried again.
+    f.report(1, "", false, .{ .url = "https://user:secret@example.com/", .reason = .network });
+    const asked = f.harness.null_platform.webview_navigate_count;
+    try std.testing.expectEqual(web_page.Outcome.rejected, try f.act(1, .reload));
+    try std.testing.expectEqual(asked, f.harness.null_platform.webview_navigate_count);
 }
 
 test "web pages report the end of their process and load again in place" {
@@ -574,6 +620,9 @@ test "web pages release the one seen longest ago when the views run out" {
     _ = try f.open(capacity + 1, "https://example.com/new");
     try std.testing.expectEqual(@as(usize, capacity), f.harness.null_platform.webview_count);
     try std.testing.expect(f.view(1) != null and f.view(2) == null);
+    // Its view was closed and made anew, so no history of page 2 is in it.
+    try std.testing.expectEqual(@as(usize, 0), f.harness.null_platform.webview_navigate_count);
+    try std.testing.expectEqualStrings(labels[1], f.view(capacity + 1).?.label);
     var released: usize = 0;
     for (f.events.items) |event| if (event.kind == .released) {
         released += 1;
@@ -612,12 +661,17 @@ test "web pages pass on a new window only for a web address, and a refused downl
     const f = try Fixture.create();
     defer f.destroy();
     _ = try f.open(1, "https://example.com/");
+    const refused: native_sdk.platform.WebViewDownloadEvent = .{ .window_id = 1, .label = labels[0], .id = 1, .state = .cancelled, .url = "https://example.com/a.zip" };
+    // A download of the page that had this view before says nothing here.
+    f.pages.downloaded(refused);
+    try std.testing.expect(f.events.items[f.events.items.len - 1].kind == .state);
+    f.report(1, "", true, null);
     const told = f.events.items.len;
     for ([_][]const u8{ "https://user:secret@example.com/", "blob:https://example.com/1", "about:blank", "" }) |url|
         f.pages.askedForWindow(.{ .window_id = 1, .label = labels[0], .url = url });
     try std.testing.expectEqual(told, f.events.items.len);
     f.pages.askedForWindow(.{ .window_id = 1, .label = labels[0], .url = "https://example.com/new" });
     try std.testing.expectEqual(web_page.Event.new_window, f.events.items[told].kind);
-    f.pages.downloaded(.{ .window_id = 1, .label = labels[0], .id = 1, .state = .cancelled, .url = "https://example.com/a.zip" });
+    f.pages.downloaded(refused);
     try std.testing.expectEqual(web_page.Event.download_refused, f.events.items[told + 1].kind);
 }

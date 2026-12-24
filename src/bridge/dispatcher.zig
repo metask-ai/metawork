@@ -1263,6 +1263,9 @@ pub const Dispatcher = struct {
             return error.InvalidBridgeThread;
         var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
         defer parsed.deinit();
+        // The first request of a new document: one that was reloaded in
+        // place told nobody, and its pages are still on the window.
+        self.closeWebPages();
         self.window_chrome_connected = false;
         self.window_chrome_generation +%= 1;
         if (self.window_chrome_generation == 0) self.window_chrome_generation = 1;
@@ -10816,7 +10819,11 @@ test "Dispatcher validates authority before domain calls and preserves committed
         try std.testing.expectEqual(@as(usize, 1), page_records.count);
         try page_records.expect(0, .@"bridge.command_failed", .@"error", .{ .origin = "environment", .command = commands.web_page_open, .@"error" = "CreateFailed" });
 
-        // A connection that is replaced or ends leaves no page.
+        // A document that starts over leaves no page, before it connects.
+        _ = native_dispatcher.dispatch("{\"id\":\"web-page-document\",\"command\":\"metawork.host.windowChrome.connect\",\"payload\":{}}", source, &response);
+        try std.testing.expectEqual(@as(usize, 1), pages.resets);
+        pages.resets = 0;
+        // Nor does a connection that is replaced or ends.
         _ = native_dispatcher.dispatch("{\"id\":\"web-page-reconnect\",\"command\":\"metawork.events.connect\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}", source, &response);
         try std.testing.expectEqual(@as(usize, 1), pages.resets);
         dispatcher.breakConnection();

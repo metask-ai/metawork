@@ -5088,6 +5088,13 @@ test("only Application's web pages are child WebViews, without a Bridge", () => 
     read("src/app.zig"),
     /\.navigation = \.\{ \.allowed_origins = main_origins \},[\s\S]*?\.webviews = &web_pages\.policies,/u,
   );
+  // The SDK also tells the main page itself, naming views: the Renderer
+  // takes Application's event alone.
+  const sdkPageEvents =
+    /webview:(?:navigate|new-window)|\bon(?:<[^>]*>)?\(\s*["'`]download["'`]/u;
+  for (const file of filesWithExtensions("frontend/src/", [".ts", ".tsx"]))
+    assert.doesNotMatch(read(file), sdkPageEvents, file);
+  assert.match('bridge.on<unknown>("download", consume)', sdkPageEvents);
   // A request names a page, never a view.
   const requests = [
     ...read("src/bridge/handlers.zig").matchAll(

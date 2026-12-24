@@ -69,7 +69,6 @@ const still = {
   rect: { left: 700.2, top: 90, right: 1100, bottom: 700 },
   resizing: false,
   moving: false,
-  popup: false,
   overlapped: false,
   inert: false,
   scale: 1.5,
@@ -82,7 +81,7 @@ test("one rule decides where a page stands and when it makes way", () => {
   assert.equal(shown.bounds.x, 700);
   assert.equal(shown.bounds.width, 400);
   assert.equal(shown.bounds.scale, 1.5);
-  for (const cover of ["resizing", "moving", "popup", "overlapped", "inert"])
+  for (const cover of ["resizing", "moving", "overlapped", "inert"])
     assert.equal(
       webPageStage({ ...still, [cover]: true }, false).covered,
       true,
@@ -90,7 +89,10 @@ test("one rule decides where a page stands and when it makes way", () => {
     );
   // The page follows the window's own edge instead of blinking.
   assert.equal(webPageStage({ ...still, moving: true }, true).covered, false);
-  assert.equal(webPageStage({ ...still, popup: true }, true).covered, true);
+  assert.equal(
+    webPageStage({ ...still, overlapped: true }, true).covered,
+    true,
+  );
   assert.equal(webPageStage({ ...still, rect: null }, false), null);
 });
 
@@ -190,7 +192,7 @@ test("a page that moves sends its latest place, and hiding never waits", async (
   assert.deepEqual(fake.take(), [["place", id, null]]);
 });
 
-test("the address shown is the Host's, and one asked for until it answers", async () => {
+test("the address shown is the Host's, and the one asked for until the Host holds the page", async () => {
   const fake = fakeHost({ open: "wait" });
   const pages = new WebPages(fake.host);
   const id = pages.create(null);
@@ -209,6 +211,13 @@ test("the address shown is the Host's, and one asked for until it answers", asyn
   await settle();
   pages.receive(
     state(id, { address: "https://c.example/login", title: "Bank" }),
+  );
+  assert.equal(pages.get()[id].address, "https://c.example/login");
+  // Asking for another leaves the page shown its own address.
+  pages.navigate(id, "https://d.example/");
+  assert.equal(pages.get()[id].address, "https://c.example/login");
+  pages.receive(
+    state(id, { address: "https://c.example/login", loading: true }),
   );
   assert.equal(pages.get()[id].address, "https://c.example/login");
   pages.receive(state(id, { address: null }));
@@ -260,6 +269,7 @@ test("an address the Host cannot open leaves no page behind and can be tried aga
     ["open", "close"],
   );
   assert.equal(pages.get()[id].problem, "unavailable");
+  assert.equal(pages.get()[id].address, "https://b.example/");
   fake.answers.open = "accepted";
   pages.act(id, "reload");
   await settle();
@@ -268,6 +278,12 @@ test("an address the Host cannot open leaves no page behind and can be tried aga
     ["open", "place"],
   );
   assert.equal(pages.get()[id].problem, null);
+  // One that failed at an address the Host will not try again says so.
+  pages.receive(state(id, { problem: "network" }));
+  fake.answers.act = "rejected";
+  pages.act(id, "reload");
+  await settle();
+  assert.equal(pages.get()[id].problem, "unavailable");
 });
 
 test("a refused download is said until the page loads again; a new connection forgets every page", async () => {
@@ -332,4 +348,154 @@ test("web page events are read strictly", () => {
     { generation: "1", pageId: "2", kind: "new_window" },
   ])
     assert.throws(() => decodeWebPageEvent(value));
+});
+
+/** Just enough of a document for the watcher: boxes, layers and observers. */
+function fakeDocument(ctx) {
+  const box = (left, top, right, bottom) => ({
+    left,
+    top,
+    right,
+    bottom,
+    width: right - left,
+    height: bottom - top,
+  });
+  const node = (rect, { marks = [], children = [] } = {}) => ({
+    children,
+    contains: (other) => other === area,
+    getBoundingClientRect: () => rect,
+    matches: (selector) => marks.some((mark) => selector.includes(mark)),
+  });
+  const observers = [];
+  class MutationObserver {
+    constructor(callback) {
+      observers.push(callback);
+    }
+    observe() {}
+    disconnect() {}
+  }
+  const frames = [];
+  const listeners = {};
+  const target = {
+    addEventListener: (name, listener) => (listeners[name] = listener),
+    removeEventListener: (name) => delete listeners[name],
+  };
+  const area = {
+    getBoundingClientRect: () => state.rect,
+    closest: () => null,
+  };
+  const root = node(box(0, 0, 1280, 800));
+  const state = {
+    rect: box(700, 100, 1100, 700),
+    animations: [],
+    layers: [],
+  };
+  const real = {};
+  const globals = {
+    MutationObserver,
+    ResizeObserver: undefined,
+    window: {
+      ...target,
+      devicePixelRatio: 1,
+      requestAnimationFrame: (run) => frames.push(run),
+      cancelAnimationFrame: () => frames.splice(0),
+    },
+    document: {
+      ...target,
+      body: {
+        get children() {
+          return [root, ...state.layers];
+        },
+      },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      getAnimations: () => state.animations,
+    },
+  };
+  for (const [name, value] of Object.entries(globals)) {
+    real[name] = globalThis[name];
+    globalThis[name] = value;
+  }
+  ctx.after(() => Object.assign(globalThis, real));
+  return {
+    area,
+    box,
+    state,
+    frames,
+    /** A layer the interface puts over the window: its container is empty. */
+    layer: (rect, marks) => ({
+      ...node(box(0, 0, 0, 0), { children: [node(rect, { marks })] }),
+      contains: () => false,
+    }),
+    changed: () => observers.forEach((callback) => callback([])),
+    fire: (name, event) => listeners[name](event),
+    /** Runs the frames asked for, and says how many there were. */
+    settle() {
+      let count = 0;
+      while (frames.length && count < 20) {
+        count++;
+        frames.shift()();
+      }
+      return count;
+    },
+  };
+}
+
+test("only what lies over the page hides it: not a hint, nor a menu beside it", async (ctx) => {
+  const { watchWebPageArea } =
+    await import("../frontend/src/features/task-panel/web-page-area.ts");
+  const page = fakeDocument(ctx);
+  const told = [];
+  const stop = watchWebPageArea(page.area, (stage) => told.push(stage));
+  const last = () => told.at(-1).covered;
+  assert.equal(last(), true, "not before it has stood still for a frame");
+  assert.equal(page.settle(), 1);
+  assert.equal(last(), false);
+  assert.equal(
+    page.frames.length,
+    0,
+    "nothing looks again until something changes",
+  );
+
+  const over = page.box(800, 200, 900, 300);
+  const beside = page.box(100, 200, 300, 300);
+  const everywhere = page.box(0, 0, 1280, 800);
+  for (const [layer, covered] of [
+    [page.layer(over), true],
+    [page.layer(beside), false],
+    [page.layer(over, ["[data-hover-hint]"]), false],
+    [page.layer(everywhere, ['style*="inset: 0px"']), false],
+  ]) {
+    page.state.layers = [layer];
+    page.changed();
+    assert.equal(last(), covered);
+    assert.equal(page.frames.length, 0);
+    page.state.layers = [];
+    page.changed();
+    page.settle();
+    assert.equal(last(), false);
+  }
+
+  // While the panel moves it waits for the end, not for the next frame.
+  let finish;
+  page.state.animations = [
+    {
+      playState: "running",
+      finished: new Promise((resolve) => (finish = resolve)),
+      effect: { target: { contains: () => true } },
+    },
+  ];
+  page.fire("transitionrun", { propertyName: "color" });
+  assert.equal(last(), false);
+  page.fire("transitionrun", { propertyName: "flex-basis" });
+  assert.equal(last(), true);
+  assert.equal(page.frames.length, 0);
+  page.state.animations = [];
+  page.state.rect = page.box(600, 100, 1000, 700);
+  finish();
+  await settle();
+  page.settle();
+  assert.equal(last(), false);
+  assert.equal(told.at(-1).bounds.x, 600);
+  stop();
 });
