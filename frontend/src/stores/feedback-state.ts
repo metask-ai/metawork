@@ -11,7 +11,8 @@ export type StatusAudience =
 
 export type ShellStatus = {
   id: MessageId;
-  tone: "quiet" | "attention";
+  /** `notice` is shown and read out like `attention`, and calls for nothing. */
+  tone: "quiet" | "notice" | "attention";
   audience: StatusAudience;
   values?: Record<string, string>;
   diagnostic?: string;
@@ -63,6 +64,14 @@ export function quietStatus(
   return { id, tone: "quiet", audience, ...details };
 }
 
+export function noticeStatus(
+  id: MessageId,
+  audience: StatusAudience,
+  details: StatusDetails = {},
+): ShellStatus {
+  return { id, tone: "notice", audience, ...details };
+}
+
 export function attentionStatus(
   id: MessageId,
   audience: StatusAudience,
@@ -106,7 +115,7 @@ function writeFeedback(
     sequence,
     entries: { ...state.entries, [entry.key]: entry },
     announcement:
-      announce && entry.tone === "attention"
+      announce && entry.tone !== "quiet"
         ? { sequence, status: entry }
         : state.announcement,
   };

@@ -3772,6 +3772,7 @@ function decodeRun(value: unknown, path: string): RunView {
     "editAdmitted",
     "recovery",
     "forgotten",
+    "contextCompacted",
     "phase",
     "permissionProfile",
     "permissionInteraction",
@@ -3892,6 +3893,10 @@ function decodeRun(value: unknown, path: string): RunView {
     editAdmitted: booleanValue(item.editAdmitted, `${path}.editAdmitted`),
     recovery,
     forgotten,
+    contextCompacted: booleanValue(
+      item.contextCompacted,
+      `${path}.contextCompacted`,
+    ),
     phase,
     permissionProfile: enumValue(
       item.permissionProfile,
@@ -4201,7 +4206,7 @@ function decodeRunActivity(value: unknown, path: string): RunActivity | null {
   return fail(`${path}.kind`, "unexpected Run activity");
 }
 function decodeConversationContext(value: unknown, path: string) {
-  const item = object(value, path, ["usage", "pressure", "lastAutoCompact"]);
+  const item = object(value, path, ["usage", "pressure"]);
   const usage =
     item.usage === null
       ? null
@@ -4277,47 +4282,7 @@ function decodeConversationContext(value: unknown, path: string) {
             );
           return result;
         })();
-  const lastAutoCompact =
-    item.lastAutoCompact === null
-      ? null
-      : (() => {
-          const compactItem = object(
-            item.lastAutoCompact,
-            `${path}.lastAutoCompact`,
-            ["sourceRunId", "dropped", "kept", "beforeTokens", "afterTokens"],
-          );
-          const result = {
-            sourceRunId: positiveWireId(
-              compactItem.sourceRunId,
-              `${path}.lastAutoCompact.sourceRunId`,
-            ),
-            dropped: wireId(
-              compactItem.dropped,
-              `${path}.lastAutoCompact.dropped`,
-            ),
-            kept: wireId(compactItem.kept, `${path}.lastAutoCompact.kept`),
-            beforeTokens: wireId(
-              compactItem.beforeTokens,
-              `${path}.lastAutoCompact.beforeTokens`,
-            ),
-            afterTokens: wireId(
-              compactItem.afterTokens,
-              `${path}.lastAutoCompact.afterTokens`,
-            ),
-          };
-          const before = BigInt(result.beforeTokens);
-          const after = BigInt(result.afterTokens);
-          if (!(
-            (before === 0n && after === 0n) ||
-            (before > 0n && after <= before)
-          ))
-            fail(
-              `${path}.lastAutoCompact`,
-              "compact token counts are inconsistent",
-            );
-          return result;
-        })();
-  return { usage, pressure, lastAutoCompact };
+  return { usage, pressure };
 }
 function decodeCompact(value: unknown, path: string): CompactView {
   const item = object(value, path, [
@@ -5532,16 +5497,9 @@ function decodeTask(
   );
   if (inputSubmissions.length > 64) fail(path, "too many input submissions");
   const runIds = new Set(manifest.map((run) => run.id));
-  if (
-    (context.pressure !== null && !runIds.has(context.pressure.sourceRunId)) ||
-    (context.lastAutoCompact !== null &&
-      !runIds.has(context.lastAutoCompact.sourceRunId))
-  )
+  if (context.pressure !== null && !runIds.has(context.pressure.sourceRunId))
     fail(path, "Conversation context must reference projected Run history");
-  if (
-    binding.availability !== "available" &&
-    (context.pressure !== null || context.lastAutoCompact !== null)
-  )
+  if (binding.availability !== "available" && context.pressure !== null)
     fail(path, "detached Task cannot expose Conversation context observations");
   const compactIds = new Set(compacts.map((compact) => compact.operationId));
   if (compactIds.size !== compacts.length)

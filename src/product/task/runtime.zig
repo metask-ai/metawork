@@ -4278,21 +4278,15 @@ pub const Runtime = struct {
             run.noteProjectionChange();
         };
         if (application_result == .applied) {
-            if (self.log_sink) |sink| {
-                const event = envelope.event.value.known;
-                if (event == .auto_compact) {
-                    const compact = event.auto_compact;
-                    sink.record(.info, .@"run.context_compacted", .{
-                        .task_id = task.durable.id,
-                        .run_id = envelope.run_id,
-                        .before_tokens = compact.before_tokens,
-                        .after_tokens = compact.after_tokens,
-                        .dropped = compact.dropped,
-                        .kept = compact.kept,
-                    });
-                }
-            }
             const run = task_state.findRun(task.durable.runs, envelope.run_id).?;
+            if (self.log_sink) |sink| switch (envelope.event.value.known) {
+                .run_state => |observed| run.compacting_since_ms = if (observed.phase == .compacting)
+                    run.compacting_since_ms orelse self.log_clock.now()
+                else
+                    null,
+                .auto_compact => |compact| run_logging.contextCompacted(sink, task.durable.id, run.id, compact, self.log_clock.elapsed(run.compacting_since_ms)),
+                else => {},
+            };
             for (run.additional_inputs) |*entry| if (entry.*) |*record| {
                 if (record.state != .adopted) continue;
                 if (record.raw_input) |raw| self.releaseInputPayload(raw);

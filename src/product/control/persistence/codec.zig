@@ -816,6 +816,7 @@ fn writeRun(batch: *Batch, v: wire.RunWire, task_id: u64, position: usize) !void
         .recovery_source_run_id = try batch.ou(v.recovery_source_run_id),
         .execution_loss = ot(v.execution_loss),
         .core_received_input = if (v.core_received_input) |value| boolean(value) else sql.Value.null_value,
+        .context_compacted = boolean(v.context_compacted),
         .unfinished_tool_names_json = if (v.unfinished_tools.len == 0) sql.Value.null_value else try batch.json(v.unfinished_tools),
         .generation = try batch.u(v.generation),
         .execution_generation = try batch.u(v.execution_generation),
@@ -885,6 +886,7 @@ fn readRun(row: Record) !wire.RunWire {
     v.recovery_source_run_id = try row.ou("recovery_source_run_id");
     v.execution_loss = try row.ot("execution_loss");
     v.core_received_input = if (try row.isNull("core_received_input")) null else try row.boolean("core_received_input");
+    v.context_compacted = try row.boolean("context_compacted");
     // Each name is a JSON string: an array of byte values is refused.
     v.unfinished_tools = try row.ojson([]const wire.UnfinishedToolName, "unfinished_tool_names_json") orelse &.{};
     v.generation = try row.u("generation");
@@ -1055,8 +1057,8 @@ comptime {
     // model_error and environment_fault are nullable typed JSON values read
     // and written with their Run; recovery_source_run_id, execution_loss,
     // core_received_input and the unfinished tool names are their own
-    // columns (migration 31).
-    if (std.meta.fields(wire.RunWire).len != 42) @compileError("Review every history SQL field mapping after RunWire changes");
+    // columns (migration 31), and so is context_compacted (migration 38).
+    if (std.meta.fields(wire.RunWire).len != 43) @compileError("Review every history SQL field mapping after RunWire changes");
     // batch.json/row.json preserve the full typed input, including its reading anchor.
     if (std.meta.fields(wire.AdditionalInputWire).len != 12) @compileError("Review history input JSON mapping after AdditionalInputWire changes");
     if (std.meta.fields(wire.ToolWire).len != 16) @compileError("Review every history SQL field mapping after ToolWire changes");

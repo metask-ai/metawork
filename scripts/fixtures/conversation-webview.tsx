@@ -90,6 +90,7 @@ const base = {
   editAdmitted: false,
   recovery: null,
   forgotten: false,
+  contextCompacted: false,
   phase: "running",
   execution: {
     generation: "7",
@@ -226,7 +227,7 @@ function render(stage: string) {
     archived: false,
     currentRunId: runs.at(-1)!.id,
     currentRunPhase: runs.at(-1)!.phase,
-    context: { usage: null, pressure: null, lastAutoCompact: null },
+    context: { usage: null, pressure: null },
     inputSubmissions: [],
     runs,
     compacts: [],

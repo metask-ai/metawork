@@ -4548,7 +4548,9 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   flex: 1;
   font-weight: 500;
 }
-.feedback-notice[data-pending="true"] .feedback-notice-heading > svg {
+.feedback-notice:is([data-pending="true"], [data-tone="notice"])
+  .feedback-notice-heading
+  > svg {
   color: var(--ui-content-secondary);
 }
 .feedback-notice > p {
@@ -7586,6 +7588,36 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   margin: 8px 0 0;
 }
 
+/* What became of a compaction, on a hairline that closes its turn. */
+.conversation-compaction {
+  display: flex;
+  margin: 12px 0 0;
+  align-items: center;
+  gap: 8px;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+  line-height: 1.5;
+}
+
+.conversation-compaction::before,
+.conversation-compaction::after {
+  min-width: 12px;
+  height: 1px;
+  flex: 1;
+  background: var(--ui-border);
+  content: "";
+}
+
+.conversation-compaction svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.conversation-compaction[data-state="failed"] {
+  color: var(--ui-content-warning);
+}
+
 .ai-intervention {
   position: relative;
   padding: 18px 0 2px;
@@ -9943,7 +9975,34 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   justify-content: center;
   border-radius: 8px;
   color: var(--ui-content-muted);
-  cursor: default;
+}
+
+.context-usage:hover,
+.context-usage[data-popup-open] {
+  background: var(--ui-action-hover-surface);
+}
+
+.context-usage-panel {
+  display: grid;
+  min-width: 200px;
+  max-width: min(280px, calc(100vw - 24px));
+  gap: 4px;
+}
+
+.context-usage-panel button {
+  margin-top: 8px;
+  justify-self: start;
+}
+
+.context-usage-panel button:disabled {
+  opacity: 0.5;
+}
+
+.context-usage-reason {
+  margin: 4px 0 0;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+  line-height: 1.5;
 }
 
 /* The ring takes 28px. The model keeps the room it has without it, and in a

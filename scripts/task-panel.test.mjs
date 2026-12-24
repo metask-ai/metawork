@@ -223,6 +223,7 @@ function run(overrides = {}) {
     editAdmitted: false,
     recovery: null,
     forgotten: false,
+    contextCompacted: false,
     phase: "completed",
     execution: {
       generation: "7",
@@ -835,7 +836,7 @@ function task(overrides = {}) {
     approvalChange: null,
     currentRunId: "0",
     currentRunPhase: null,
-    context: { usage: null, pressure: null, lastAutoCompact: null },
+    context: { usage: null, pressure: null },
     inputSubmissions: [],
     runs: [],
     compacts: [],
@@ -7950,7 +7951,7 @@ test("a compaction that did not take effect puts no notice over the conversation
         operationId: "11",
         afterRunId: "9",
         conversationCoverage: "excluded",
-        phase: "completed",
+        phase: "compacted",
         cause: null,
         beforeContextTokens: "900",
         afterContextTokens: "300",
@@ -7965,7 +7966,92 @@ test("a compaction that did not take effect puts no notice over the conversation
   });
   const view = render(taskContentElement(value));
   assert.deepEqual(runNotes(view), []);
+  assert.equal(
+    view.container.querySelectorAll(".conversation-compaction").length,
+    0,
+  );
   view.unmount();
+});
+
+test("the line a compaction left stays under the reply as the Run ends, and is the last of its turn then", () => {
+  const value = (overrides) =>
+    task({
+      ...(overrides.terminal === null && {
+        currentRunId: "9",
+        currentRunPhase: "running",
+      }),
+      runs: [run({ contextCompacted: true, ...overrides })],
+    });
+  const line = (view, below) => {
+    const lines = view.container.querySelectorAll(".conversation-compaction");
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].nextElementSibling?.className ?? null, below);
+    return lines[0];
+  };
+  const view = render(
+    taskContentElement(
+      value({
+        phase: "running",
+        terminal: null,
+        activity: { kind: "waiting_model" },
+      }),
+    ),
+  );
+  // What the Run does now stays the line at the bottom.
+  const shown = line(view, "run-process run-stage");
+  view.rerender(taskContentElement(value({}), "2"));
+  assert.ok(line(view, null) === shown, "the line was made again");
+  assert.equal(shown.textContent, "Context compacted");
+  view.unmount();
+});
+
+test("a conversation too large for its model says what makes it go on", () => {
+  for (const [locale, title, guidance] of [
+    [
+      "zh-CN",
+      "对话超出了模型的上下文上限。",
+      "请换一个上下文更大的模型，或新建任务。",
+    ],
+    [
+      "en-US",
+      "The conversation exceeds the model's context limit.",
+      "Switch to a model with a larger context, or start a new task.",
+    ],
+  ]) {
+    const container = document.createElement("div");
+    container.innerHTML = renderTaskContent(
+      task({
+        runs: [
+          run({
+            phase: "failed",
+            terminal: {
+              ...terminal("failed", "provider_failure"),
+              feedback: { guidance: "review_context", reason: null },
+              modelError: {
+                source: "custom_provider",
+                category: "context_window",
+                code: null,
+                type: null,
+                message: "",
+                httpStatus: null,
+                requestId: null,
+                retryable: false,
+                retryAfterMs: null,
+                attempts: "1",
+                truncated: false,
+                hostRedacted: false,
+                hostTruncated: false,
+              },
+            },
+          }),
+        ],
+      }),
+      locale,
+    );
+    const notice = container.querySelector(".run-terminal-activity");
+    assert.ok(notice.textContent.includes(title), notice.textContent);
+    assert.ok(notice.textContent.includes(guidance), notice.textContent);
+  }
 });
 
 test("Continue on a lost turn sends the message the user sees, in the interface language", () => {
@@ -8240,7 +8326,7 @@ test("typed Run activity uses safe localized labels", () => {
       { kind: "retrying_provider", attempt: "1", max: "2", delayMs: "50" },
       "正在重试模型请求",
     ],
-    [{ kind: "compacting_context" }, "正在整理上下文"],
+    [{ kind: "compacting_context" }, "正在压缩上下文"],
     [{ kind: "finalizing" }, "正在收尾"],
   ]) {
     const activityTask = task({

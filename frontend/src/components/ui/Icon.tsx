@@ -26,6 +26,7 @@ import {
   Pin,
   PinOff,
   FileDiff,
+  FoldVertical,
   Layers3,
   LayoutGrid,
   History,
@@ -120,6 +121,7 @@ type IconName =
   | "skill-file"
   | "instructions"
   | "file-diff"
+  | "compact"
   | "upload"
   | "folder-up"
   | "package"
@@ -195,6 +197,7 @@ const icons: Record<IconName, LucideIcon> = {
   "skill-file": FileText,
   instructions: FileText,
   "file-diff": FileDiff,
+  compact: FoldVertical,
   upload: FolderUp,
   "folder-up": FolderUp,
   package: Package,
