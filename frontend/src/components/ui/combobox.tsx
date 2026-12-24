@@ -135,7 +135,7 @@ export const Combobox = {
     ...props
   }: ComponentProps<typeof BaseCombobox.ItemIndicator>) => (
     <BaseCombobox.ItemIndicator
-      className={cn("mr-2 text-(--ui-action-primary)", className)}
+      className={cn("mr-2 text-(--ui-content-primary)", className)}
       {...props}
     >
       ✓

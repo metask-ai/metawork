@@ -597,6 +597,17 @@ response 是以下 closed union：
 
 Product Control 使用 File Changes 专用 bounded artifact lane 按 reference 读取，不扫描 Workspace 或 Git。异步 completion 在跨 Bridge 前重新校验 Task、Run、change 与 artifact identity 仍一致；Task/Run 切换、删除、shutdown 或 reference replacement 后的旧结果只能返回 `not_recorded`。任一已接纳请求必须恰好一次 terminal response；正文和 retained payload 必须落在 Native SDK async response 与 shutdown 上界内，不进入 Snapshot、Task persistence、日志或 Renderer 缓存。
 
+`metawork.files.changes` 是同步请求，按页列出一个 Task 每个可见 Run 的 File Changes，包括正文未加载的历史 Run。精确输入 `{ "taskId": "17", "after": null }`，`after` 不可省略：`null` 从头读，否则是上一页的 `next`，即 `{ "runId": "9", "order": "41" }`，两者都是非零 canonical decimal `u64`。结果精确为：
+
+```json
+{
+  "runs": [{ "runId": "9", "changes": [] }],
+  "next": { "runId": "9", "order": "41" }
+}
+```
+
+`changes` 的每一项与 Run 投影里 `fileChanges.changes` 的同名对象完全相同，脱敏和 `outputRegistrationAdmitted` 也由同一处判定；只有路径、种类和大小，不含差异正文。Run 按先后排列，Run 内按 `order` 递增；没有改动的 Run、被编辑重发取代的 Run 不出现，因此每个 `changes` 都不为空。一页的编码不超过 256 KiB，放不下时停在完整的记录上，同一 Run 可以在下一页接着出现；`next` 是本页最后一条记录，没有更多时为 null。续读只比较 Run 与 `order` 的先后，期间 Run 被取代不影响。Task 已不存在时 `runs` 为空，不是错误；关闭期间或没有安全代次时请求失败。Run 的提交时间和用户原话摘要由 `taskPage.runManifest` 提供，不在这里重复；已加载的 Run 以 Task 投影为准，清单里的 Run 内容变化由 manifest 的 `contentVersion` 得知。
+
 ### 文件 attachment commands
 
 根 `capabilities.attachments` 精确为 `{ enabled, imageFormats, maxFiles, maxFileBytes, maxStagedBytes }`。`enabled` 为 boolean，`imageFormats` 在开放时精确为有序 `png | jpeg | webp` 数组，表示当前可发送的图片分类；其他 limit 是 canonical decimal `u64` string。`maxFiles` 解释单消息/单批数量，不投影全局记录容量。Renderer 只用该对象解释入口和本地 admission，Host 对 command 重新执行全部限制；所有已支持图片与其他文件共用 `maxFileBytes`；原件字节计入暂存配额，模型输入的预览/引用预算不投影成第二个文件大小上限。store 或图片能力不可用时 `enabled=false`。

@@ -86,9 +86,16 @@ pub const Error = std.mem.Allocator.Error || error{
 pub const Root = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
-    dir: std.Io.Dir,
+    /// Null while the root is known by path alone.
+    dir: ?std.Io.Dir,
     canonical_path: [:0]u8,
     owned: bool = true,
+
+    /// A root whose directory `Allocator.open` opens. Takes `canonical_path`,
+    /// which came from `allocator`.
+    pub fn unopened(io: std.Io, allocator: std.mem.Allocator, canonical_path: [:0]u8) Root {
+        return .{ .allocator = allocator, .io = io, .dir = null, .canonical_path = canonical_path };
+    }
 
     pub fn open(
         io: std.Io,
@@ -164,7 +171,7 @@ pub const Root = struct {
 
     pub fn deinit(self: *Root) void {
         if (!self.owned) return;
-        self.dir.close(self.io);
+        if (self.dir) |dir| dir.close(self.io);
         self.allocator.free(self.canonical_path);
         self.owned = false;
     }
@@ -221,14 +228,28 @@ pub const Allocator = struct {
         return pathWithin(self.root.canonical_path, canonical_path);
     }
 
+    /// Opens a root known by path alone; `cause` is as in `openWithCause`.
+    pub fn open(self: *Allocator, cause: ?*?anyerror) Error!void {
+        if (self.root.dir != null) return;
+        var opened = try Root.openWithCause(self.root.io, self.root.allocator, self.root.canonical_path, false, cause);
+        if (!pathEqual(opened.canonical_path, self.root.canonical_path)) {
+            opened.deinit();
+            return error.InvalidAutomaticRoot;
+        }
+        self.root.deinit();
+        self.root = opened;
+    }
+
+    /// The root is open.
     pub fn allocate(self: *Allocator) Error!Allocation {
+        const root_dir = self.root.dir.?;
         var attempt: usize = 0;
         while (attempt < allocation_attempts) : (attempt += 1) {
             var random: [key_bytes]u8 = undefined;
             std.Io.randomSecure(self.root.io, &random) catch
                 return error.AllocationUnavailable;
             const key = std.fmt.bytesToHex(random, .lower);
-            self.root.dir.createDir(
+            root_dir.createDir(
                 self.root.io,
                 &key,
                 directoryPermissions(),
@@ -238,9 +259,9 @@ pub const Allocator = struct {
             };
             var directory_exists = true;
             errdefer if (directory_exists)
-                self.root.dir.deleteDir(self.root.io, &key) catch {};
+                root_dir.deleteDir(self.root.io, &key) catch {};
 
-            const child = self.root.dir.openDir(
+            const child = root_dir.openDir(
                 self.root.io,
                 &key,
                 .{ .follow_symlinks = false },
@@ -272,7 +293,7 @@ pub const Allocator = struct {
     pub fn rollback(self: *Allocator, allocation: *Allocation) bool {
         std.debug.assert(allocation.owned);
         const deleted = blk: {
-            self.root.dir.deleteDir(
+            self.root.dir.?.deleteDir(
                 self.root.io,
                 allocation.keySlice(),
             ) catch break :blk false;
@@ -339,7 +360,7 @@ test "automatic Workspace allocator allocates private independent child roots" {
     for (first.keySlice()) |byte|
         try std.testing.expect(std.ascii.isDigit(byte) or (byte >= 'a' and byte <= 'f'));
     if (builtin.os.tag != .windows) {
-        const child = try store.root.dir.openDir(
+        const child = try store.root.dir.?.openDir(
             std.testing.io,
             first.keySlice(),
             .{ .follow_symlinks = false },
@@ -381,7 +402,7 @@ test "automatic Workspace rollback removes only an empty allocation" {
     try std.testing.expect(store.rollback(&allocation));
     try std.testing.expectError(
         error.FileNotFound,
-        store.root.dir.openDir(std.testing.io, &key, .{}),
+        store.root.dir.?.openDir(std.testing.io, &key, .{}),
     );
 }
 

@@ -33,6 +33,9 @@ const preview_timer_id: u64 = 0x4d574950;
 const sync_product_handler_count = product_handler_count - async_product_handler_count;
 /// The identity fields and the success envelope fit in the remainder.
 const run_process_page_bytes: usize = native_sdk.bridge.max_result_bytes - 4 * 1024;
+/// One page of a Task's file changes: several hundred records of ordinary
+/// paths, and always the longest one.
+const file_changes_page_bytes: usize = 256 * 1024;
 const max_preview_in_flight: usize = 8;
 const max_diff_in_flight: usize = 8;
 const max_attachment_in_flight: usize = 4;
@@ -733,6 +736,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.inbox_load_earlier, .function = loadEarlierInbox },
             .{ .name = commands.inbox_mark_read, .function = markInboxRead },
             .{ .name = commands.cancel_file_action, .function = cancelFileAction },
+            .{ .name = commands.file_changes, .function = listFileChanges },
             .{ .name = commands.remove_workspace, .function = removeWorkspace },
             .{ .name = commands.remove_project, .function = removeProject },
             .{ .name = commands.set_project_pinned, .function = setProjectPinned },
@@ -2088,6 +2092,34 @@ pub const Dispatcher = struct {
             break;
         };
         return std.fmt.bufPrint(output, "{{\"generation\":\"{d}\",\"operationId\":\"{d}\",\"cancelled\":{}}}", .{ generation, operation, cancelled });
+    }
+
+    /// What a Task's Runs changed, a page at a time: names and sizes, never
+    /// what is in the files.
+    fn listFileChanges(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.FileChangesRequest, invocation.request.payload);
+        defer parsed.deinit();
+        const task_id = try handlers.parseWireId(parsed.value.taskId);
+        if (task_id == 0) return error.InvalidBridgeId;
+        const after: product_control.FileChangeCursor = if (parsed.value.after) |after| .{
+            .run_id = try handlers.parseWireId(after.runId),
+            .order = try handlers.parseWireId(after.order),
+        } else .{};
+        if (parsed.value.after != null and (after.run_id == 0 or after.order == 0)) return error.InvalidBridgeId;
+        const page_buffer = try self.allocator.alloc(u8, file_changes_page_bytes);
+        defer self.allocator.free(page_buffer);
+        const page = try (try self.requireProductControl()).writeFileChangesPage(page_buffer, task_id, after);
+        var writer = std.Io.Writer.fixed(output);
+        try writer.print("{{\"runs\":{s},\"next\":", .{page.json});
+        if (page.next) |next|
+            try writer.print("{{\"runId\":\"{d}\",\"order\":\"{d}\"}}}}", .{ next.run_id, next.order })
+        else
+            try writer.writeAll("null}");
+        return writer.buffered();
     }
 
     fn updateFileActionTimer(self: *Dispatcher) void {
@@ -12176,6 +12208,24 @@ test "Output action Bridge binds fixture identities and refuses replay cancellat
     // `check` compares with a delivery, so any other identity is not a request
     // at all; the refused id is not spent either.
     const checked = effect.prepares;
+    // What the Task's Runs changed is listed for the window that shows it,
+    // from the start or after a record it names.
+    const changes = native.registry.find(commands.file_changes).?;
+    for ([_][]const u8{ "null", "{\"runId\":\"7\",\"order\":\"1\"}" }) |after| {
+        var payload_buffer: [128]u8 = undefined;
+        const payload = try std.fmt.bufPrint(&payload_buffer, "{{\"taskId\":\"3\",\"after\":{s}}}", .{after});
+        const list = try changes.invoke_fn(changes.context, .{ .request = .{ .id = "changes", .command = commands.file_changes, .payload = payload }, .source = .{ .origin = "zero://app", .window_id = 3 } }, &output);
+        try std.testing.expectEqualStrings("{\"runs\":[],\"next\":null}", list);
+    }
+    for ([_][]const u8{
+        "{\"taskId\":\"3\"}",
+        "{\"taskId\":\"0\",\"after\":null}",
+        "{\"taskId\":\"3\",\"after\":{\"runId\":\"0\",\"order\":\"1\"}}",
+        "{\"taskId\":\"3\",\"after\":{\"runId\":\"7\"}}",
+        "{\"taskId\":\"3\",\"after\":null,\"path\":\"src\"}",
+    }) |payload| {
+        if (changes.invoke_fn(changes.context, .{ .request = .{ .id = "changes", .command = commands.file_changes, .payload = payload }, .source = .{ .origin = "zero://app", .window_id = 3 } }, &output)) |_| return error.TestUnexpectedResult else |_| {}
+    }
     try capture.invoke(native, "{\"generation\":\"1\",\"operationId\":\"5\",\"target\":{\"kind\":\"workspace\",\"taskId\":\"3\",\"workspaceId\":\"2\",\"workspaceEpoch\":\"1\",\"path\":\"results/年度报告.docx\"},\"action\":\"check\"}", 3);
     try std.testing.expect(std.mem.indexOf(u8, capture.response.?, "\"error\"") != null);
     try std.testing.expectEqual(checked, effect.prepares);

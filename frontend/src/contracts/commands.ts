@@ -95,6 +95,7 @@ export const commands = {
   mediaThumbnail: "metawork.media.thumbnail",
   mediaPreview: "metawork.media.preview",
   fileChangeDiff: "metawork.files.diff",
+  fileChanges: "metawork.files.changes",
   beginAttachmentAdd: "metawork.attachments.beginAdd",
   appendAttachmentAdd: "metawork.attachments.appendAdd",
   finishAttachmentAdd: "metawork.attachments.finishAdd",

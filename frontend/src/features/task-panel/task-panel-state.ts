@@ -7,6 +7,8 @@ import type {
 import { findRunFileReference } from "../../stores/run-file-references.ts";
 
 type RunTarget = { taskId: string; runId: string };
+/** The changes of one turn, or of every turn without a Run. */
+type ReviewTarget = { kind: "review"; taskId: string; runId: string | null };
 type OutputTarget = Extract<FileTarget, { kind: "output" }>;
 
 export type TaskPanelTarget =
@@ -21,7 +23,7 @@ export type TaskPanelTarget =
       path: string;
     }
   | (RunTarget & { kind: "preview"; referenceId: string })
-  | (RunTarget & { kind: "review" });
+  | ReviewTarget;
 
 export type TaskPanelPreviewTab = RunTarget & {
   kind: "preview";
@@ -31,10 +33,7 @@ export type TaskPanelPreviewTab = RunTarget & {
   displayPath: string;
 };
 
-export type TaskPanelReviewTab = RunTarget & {
-  kind: "review";
-  tabId: string;
-};
+export type TaskPanelReviewTab = ReviewTarget & { tabId: string };
 
 export type TaskPanelOutputTab = OutputTarget & {
   tabId: string;
@@ -157,7 +156,7 @@ export function createTaskPanelPreviewTab(
 
 export function createTaskPanelReviewTab(
   taskId: string,
-  runId: string,
+  runId: string | null,
 ): TaskPanelReviewTab {
   return {
     kind: "review",
@@ -206,8 +205,9 @@ function resolveTaskPanelTab(
     return outputPath(task, tab) === tab.displayPath ? tab : null;
   if (tab.kind === "workspace")
     return task.workspaceId === tab.workspaceId ? tab : null;
-  const run = task.runs.find((candidate) => candidate.id === tab.runId);
   if (tab.kind === "review" && !typedFileChanges) return null;
+  if (tab.runId === null) return tab;
+  const run = task.runs.find((candidate) => candidate.id === tab.runId);
   if (!run)
     return manifest?.some((entry) => entry.id === tab.runId) ? tab : null;
   if (tab.kind === "preview") {
@@ -383,6 +383,8 @@ export function targetToTaskPanelTab(
           target.path,
         )
       : null;
+  if (target.kind === "review" && target.runId === null)
+    return createTaskPanelReviewTab(target.taskId, null);
   const run = task.runs.find((candidate) => candidate.id === target.runId);
   if (!run) return null;
   if (target.kind === "review")

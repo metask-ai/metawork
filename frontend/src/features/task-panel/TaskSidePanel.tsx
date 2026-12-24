@@ -69,11 +69,8 @@ export function TaskSidePanel({
         panelTarget.workspaceId === previewTarget.workspaceId &&
         panelTarget.workspaceEpoch === previewTarget.workspaceEpoch &&
         panelTarget.path === previewTarget.path));
-  const reviewMatchesTarget =
-    panelTarget.kind === "review" &&
-    fileChanges.kind !== "closed" &&
-    panelTarget.taskId === fileChanges.taskId &&
-    panelTarget.runId === fileChanges.runId;
+  const reviewTab =
+    target.activeTab?.kind === "review" ? target.activeTab : null;
   const title =
     panelTarget.kind === "empty"
       ? t("task_panel.title")
@@ -149,36 +146,26 @@ export function TaskSidePanel({
             if (activePreview) previews.showNext(activePreview.tabId, next);
           }}
         />
-      ) : panelTarget.kind === "review" && reviewMatchesTarget ? (
+      ) : reviewTab ? (
         <FileChangesView
-          key={`${fileChanges.taskId}:${fileChanges.runId}`}
-          changes={fileChanges.changes}
-          diffs={fileChanges.diffs}
+          key={JSON.stringify([
+            reviewTab.taskId,
+            fileChanges.opening,
+            fileChanges.scope,
+          ])}
+          review={fileChanges}
+          manifest={panel.runManifest}
+          filesAvailable={panel.workspaceFilesAvailable}
+          menuFile={panel.changedFile}
+          onOpenFile={panel.openTreeFile}
+          onScopeChange={panel.reviewTurn}
           expandedFiles={activePanelView?.expandedFiles ?? {}}
-          focus={fileChanges.focus}
+          onFilesExpandedChange={(keys, expanded) =>
+            views.setFilesExpanded(reviewTab.tabId, keys, expanded)
+          }
           scrollTop={activePanelView?.scrollTop ?? 0}
-          onFileExpandedChange={(displayPath, expanded) => {
-            if (target.activeTab)
-              views.setFileExpanded(
-                target.activeTab.tabId,
-                displayPath,
-                expanded,
-              );
-          }}
-          onFocusHandled={panel.fileChangeFocusHandled}
-          onScrollTopChange={(scrollTop) => {
-            if (target.activeTab)
-              views.setScrollTop(target.activeTab.tabId, scrollTop);
-          }}
-          onLoad={panel.loadFileChangeDiff}
-          registerDisabled={!panel.outputRegistrationAvailable}
-          onRegister={(changeId, signal) =>
-            panel.registerOutput(
-              fileChanges.taskId,
-              fileChanges.runId,
-              changeId,
-              signal,
-            )
+          onScrollTopChange={(scrollTop) =>
+            views.setScrollTop(reviewTab.tabId, scrollTop)
           }
         />
       ) : null}

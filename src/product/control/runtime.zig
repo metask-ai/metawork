@@ -1708,6 +1708,8 @@ pub fn filePreviewAuthorityState(err: file_target.Error) FilePreviewState {
 
 pub const ProcessPage = task_runtime.ProcessPage;
 pub const ProcessPageState = task_runtime.ProcessPageState;
+pub const FileChangeCursor = task_runtime.FileChangeCursor;
+pub const FileChangesPage = task_runtime.FileChangesPage;
 /// Source text one Tool page formats on the main thread. A page always
 /// carries a remaining record, so this bounds the work, not the history.
 pub const tool_page_source_bytes: usize = 256 * 1024;
@@ -3913,8 +3915,9 @@ pub const Runtime = struct {
         });
     }
 
-    /// The Automatic Workspace root became unavailable at start, before anyone
-    /// asked: Settings shows it as unavailable, and this is the record of why.
+    /// The Automatic Workspace root became unavailable without anyone asking,
+    /// at start or when a Task first needed a directory in it: Settings shows
+    /// it as unavailable, and this is the record of why.
     /// New Tasks still run in the Workspaces the user picks.
     fn recordAutomaticRootFailure(self: *Runtime) void {
         const failure = self.workspace.takeRootFailure() orelse return;
@@ -8772,7 +8775,10 @@ pub const Runtime = struct {
             self.workspaceStorage(),
             self.skill.identitySourceTrusted(),
         ) catch |err| {
-            if (had_root and !self.workspace.automaticRootAvailable()) self.bumpRevision();
+            if (had_root and !self.workspace.automaticRootAvailable()) {
+                self.recordAutomaticRootFailure();
+                self.bumpRevision();
+            }
             return err;
         };
         errdefer if (preparation.isActive()) {
@@ -10281,6 +10287,19 @@ pub const Runtime = struct {
         try self.task_runtime.visitExecutionCredentials(&credentials, ProjectionCredentials.visit);
         const text = credentials.text(self.allocator);
         return self.task_runtime.writeProcessPage(self.allocator, output, text.task(), task_id, run_id, after_order, through_order, tool_page_source_bytes) catch |err| return @errorCast(err);
+    }
+
+    /// One page of what a Task's Runs changed, sanitized with the live
+    /// credential set. Main-thread only; the output is borrowed.
+    pub fn writeFileChangesPage(self: *Runtime, output: []u8, task_id: u64, after: FileChangeCursor) (Error || error{InvalidViewRequest})!FileChangesPage {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        if (self.projection_security_epoch == 0) return error.InvalidViewRequest;
+        var credentials: ProjectionCredentials = .{ .allocator = self.allocator };
+        defer credentials.deinit();
+        try self.visitOwnerCredentials(&credentials, ProjectionCredentials.visit);
+        try self.task_runtime.visitExecutionCredentials(&credentials, ProjectionCredentials.visit);
+        const text = credentials.text(self.allocator);
+        return self.task_runtime.writeFileChangesPage(output, self.taskRuntimeProjectionEffects(&text), task_id, after) catch |err| return @errorCast(err);
     }
 };
 
@@ -12677,6 +12696,12 @@ test "automatic Workspace root bootstrap restores a committed custom root" {
         view.mode.?,
     );
     try std.testing.expectEqualStrings(custom_storage[0..custom_len], view.canonical_root.?);
+    var first = try control.prepareAutomaticWorkspace();
+    defer first.rollback(&control);
+    try std.testing.expect(product_workspace.automaticPathStrictlyWithin(
+        custom_storage[0..custom_len],
+        first.facts(&control).canonical_root,
+    ));
 }
 
 test "automatic Workspace root that cannot be opened at start is recorded once with the system's error" {
@@ -12726,6 +12751,112 @@ test "automatic Workspace root that cannot be opened at start is recorded once w
             .over_limit = false,
         },
     });
+}
+
+/// `std.testing.io`, except that everything opened by its path in `folder` is
+/// counted, and refused while `refuses` is set.
+const WatchedFolder = struct {
+    var folder: []const u8 = "";
+    var refuses = false;
+    var opens: usize = 0;
+    var table: std.Io.VTable = undefined;
+
+    fn start(path: []const u8) std.Io {
+        folder = path;
+        refuses = false;
+        opens = 0;
+        table = std.testing.io.vtable.*;
+        table.dirOpenDir = openDir;
+        table.dirOpenFile = openFile;
+        return .{ .userdata = std.testing.io.userdata, .vtable = &table };
+    }
+
+    fn refused(path: []const u8) bool {
+        if (!std.mem.startsWith(u8, path, folder)) return false;
+        opens += 1;
+        return refuses;
+    }
+
+    fn openDir(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
+        if (refused(path)) return error.AccessDenied;
+        return std.testing.io.vtable.dirOpenDir(userdata, dir, path, options);
+    }
+
+    fn openFile(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.OpenFileOptions) std.Io.File.OpenError!std.Io.File {
+        if (refused(path)) return error.AccessDenied;
+        return std.testing.io.vtable.dirOpenFile(userdata, dir, path, options);
+    }
+};
+
+test "startup finds the folders the person chose without opening them" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    try tmp.dir.createDirPath(std.testing.io, "default");
+    try tmp.dir.createDirPath(std.testing.io, "chosen/project");
+    try tmp.dir.createDirPath(std.testing.io, "chosen/automatic");
+    const default = try tmp.dir.realPathFileAlloc(std.testing.io, "default", allocator);
+    defer allocator.free(default);
+    const chosen = try tmp.dir.realPathFileAlloc(std.testing.io, "chosen", allocator);
+    defer allocator.free(chosen);
+    const project = try std.fs.path.join(allocator, &.{ chosen, "project" });
+    defer allocator.free(project);
+    const automatic = try std.fs.path.join(allocator, &.{ chosen, "automatic" });
+    defer allocator.free(automatic);
+
+    const store_path: config_file.testing.Directory = try .of(tmp.dir);
+    var store: product_workspace.AutomaticRootConfigurationFileStore = .{ .file = store_path.file(.automatic_workspaces) };
+    var configuration = try product_workspace.AutomaticRootConfiguration.custom(allocator, automatic);
+    defer configuration.deinit();
+    var encoded_storage: [product_workspace.automatic_root_configuration.max_store_bytes]u8 = undefined;
+    try store.commit(try product_workspace.automatic_root_configuration.encode(&encoded_storage, &configuration));
+    const history = try allocator.alloc(u8, 1024 * 1024);
+    defer allocator.free(history);
+    var persistence = TestTaskPersistence{ .storage = history };
+    const project_id = id: {
+        var earlier = try Runtime.init(allocator, std.testing.io, test_agent_port, testLimits(), .{ .task_persistence = persistence.capability(null) });
+        defer earlier.deinit();
+        break :id try earlier.openWorkspace(.{ .workspace_root = project, .trust = .explicitly_trusted });
+    };
+
+    var records: TestRunLog = .{ .only = .@"workspace.operation_failed" };
+    const io = WatchedFolder.start(chosen);
+    var control = try Runtime.init(allocator, io, test_agent_port, testLimits(), .{
+        .directories = .{
+            .automatic_workspace_system_root = default,
+            .automatic_workspace_configuration_store = &store,
+        },
+        .task_persistence = persistence.capability(persistence.storage[0..persistence.len]),
+        .log_sink = records.sink(),
+    });
+    defer control.deinit();
+    try std.testing.expectEqual(@as(usize, 0), WatchedFolder.opens);
+    try std.testing.expectEqual(WorkspaceAuthorization.available, control.workspace.facts(project_id).?.authorization);
+    const found = control.automaticWorkspaceRootConfiguration();
+    try std.testing.expectEqual(product_workspace.AutomaticRootConfigurationHealth.ready, found.health);
+    try std.testing.expectEqualStrings(automatic, found.canonical_root.?);
+    try std.testing.expect(control.automaticWorkspacesAvailable());
+
+    // Whether the automatic root opens shows when a Task needs a directory in it.
+    WatchedFolder.refuses = true;
+    try std.testing.expectError(error.WorkspaceUnavailable, control.prepareAutomaticWorkspace());
+    const refused = control.automaticWorkspaceRootConfiguration();
+    try std.testing.expectEqual(product_workspace.AutomaticRootConfigurationHealth.path_unavailable, refused.health);
+    try std.testing.expectEqualStrings(automatic, refused.canonical_root.?);
+    try std.testing.expect(!control.automaticWorkspacesAvailable());
+    try std.testing.expectEqual(@as(usize, 1), records.count);
+    try records.expect(0, .@"workspace.operation_failed", .warn, .{
+        .operation = "open_automatic_root",
+        .@"error" = "AccessDenied",
+        .origin = "environment",
+        .path = product_log.PathFeatures.init(automatic, .external, false),
+    });
+
+    WatchedFolder.refuses = false;
+    try control.retryAutomaticWorkspaceRoot(refused.generation);
+    var retried = try control.prepareAutomaticWorkspace();
+    defer retried.rollback(&control);
+    try std.testing.expect(product_workspace.automaticPathStrictlyWithin(automatic, retried.facts(&control).canonical_root));
 }
 
 test "Workspace registry owns empty selection recent use authorization and capacity" {
@@ -21850,6 +21981,128 @@ test "Runtime projects typed file changes without turning loss into Run failure"
     try std.testing.expectEqual(task_test_state.FileChangeObservation.incomplete, run.file_change_observation.?);
     try std.testing.expect(run.file_changes[1] == null);
     try std.testing.expect(run.event_projection_failure == null);
+}
+
+const ListedFileChange = struct { run_id: u64, order: u64 };
+
+/// Reads a Task's file changes to the end, `output.len` bytes at a time.
+fn testListFileChanges(control: *Runtime, output: []u8, task_id: u64, listed: *std.ArrayList(ListedFileChange)) !usize {
+    var after: FileChangeCursor = .{};
+    var pages: usize = 0;
+    while (true) {
+        const page = try control.writeFileChangesPage(output, task_id, after);
+        pages += 1;
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, page.json, .{});
+        defer parsed.deinit();
+        for (parsed.value.array.items) |run| {
+            try std.testing.expect(run.object.get("changes").?.array.items.len > 0);
+            for (run.object.get("changes").?.array.items) |change| try listed.append(std.testing.allocator, .{
+                .run_id = try std.fmt.parseInt(u64, run.object.get("runId").?.string, 10),
+                .order = try std.fmt.parseInt(u64, change.object.get("order").?.string, 10),
+            });
+        }
+        after = page.next orelse return pages;
+    }
+}
+
+test "a Task's file changes are listed for every visible Run, a page at a time" {
+    var control: Runtime = undefined;
+    try maximumProjectionFixtureWithTools(&control, false, .{ .max_tasks = 1, .max_runs_per_task = 6, .max_file_changes_per_run = 4 });
+    defer control.deinit();
+    const runs = control.testTaskSlots()[0].?.durable.runs;
+    const order = runs[0].?.file_changes[0].?.order;
+    // Two more in the second Run, kept out of order by their slots.
+    for ([_]u64{ order + 2, order + 1 }, 1..) |next, slot| runs[1].?.file_changes[slot] = .{
+        .route_digest = [_]u8{@intCast(slot)} ** task_test_state.file_change_route_digest_bytes,
+        .id = try control.copyBounded("later", 128),
+        .order = next,
+        .kind = .moved,
+        .status = .applied,
+        .display_path = try control.copyBounded("to.zig", 128),
+        .from_display_path = try control.copyBounded("from.zig", 128),
+        .before_bytes = 5,
+        .after_bytes = 5,
+        .diff_complete = true,
+    };
+    // A rewind took the fourth turn away, and the fifth changed no file.
+    runs[3].?.superseded_by_run_id = 99;
+    const unchanged = runs[4].?.file_changes[0];
+    runs[4].?.file_changes[0] = null;
+    defer runs[4].?.file_changes[0] = unchanged;
+
+    const expected = [_]ListedFileChange{
+        .{ .run_id = 1, .order = order },
+        .{ .run_id = 2, .order = order },
+        .{ .run_id = 2, .order = order + 1 },
+        .{ .run_id = 2, .order = order + 2 },
+        .{ .run_id = 3, .order = order },
+        .{ .run_id = 6, .order = order },
+    };
+    var listed: std.ArrayList(ListedFileChange) = .empty;
+    defer listed.deinit(std.testing.allocator);
+    var output: [8 * 1024]u8 = undefined;
+    try std.testing.expectEqual(1, try testListFileChanges(&control, &output, 1, &listed));
+    try std.testing.expectEqualSlices(ListedFileChange, &expected, listed.items);
+
+    // Whatever the page size, every record comes once and in order.
+    const whole = (try control.writeFileChangesPage(&output, 1, .{})).json;
+    var one = whole.len;
+    while (one > 0) : (one -= 1) {
+        var small: [8 * 1024]u8 = undefined;
+        listed.clearRetainingCapacity();
+        const pages = testListFileChanges(&control, small[0..one], 1, &listed) catch |err| {
+            // Less than the longest record: refused, never cut.
+            try std.testing.expectEqual(error.SnapshotTooLarge, err);
+            try std.testing.expect(one < 512);
+            break;
+        };
+        try std.testing.expectEqualSlices(ListedFileChange, &expected, listed.items);
+        try std.testing.expect(pages > 1 or one == whole.len);
+    } else return error.TestUnexpectedResult;
+
+    try std.testing.expectEqualStrings("[]", (try control.writeFileChangesPage(&output, 2, .{})).json);
+    control.shutting_down = true;
+    try std.testing.expectError(error.ExecutorShuttingDown, control.writeFileChangesPage(&output, 1, .{}));
+    control.shutting_down = false;
+}
+
+test "a list of file changes is encoded as the Renderer decodes it" {
+    var control = try testRuntime();
+    defer control.deinit();
+    var envelope = try testEnvelope(3, 7, "{\"file_changes\":{\"id\":\"tool-1\",\"name\":\"ApplyPatch\",\"changes\":[" ++
+        "{\"locator\":{\"workspace_path\":\"docs/摘要.md\"},\"kind\":\"created\",\"status\":\"applied\",\"tool\":\"ApplyPatch\",\"tool_use_id\":\"tool-1\",\"agent_depth\":0,\"before_bytes\":0,\"after_bytes\":42,\"diff_complete\":true}," ++
+        "{\"locator\":{\"workspace_path\":\"src/to.zig\"},\"from_locator\":{\"workspace_path\":\"src/from.zig\"},\"kind\":\"moved\",\"status\":\"partial\",\"tool\":\"ApplyPatch\",\"tool_use_id\":\"tool-1\",\"agent_depth\":0,\"before_bytes\":7,\"after_bytes\":9,\"diff_complete\":false}" ++
+        "],\"overflow\":false,\"lost\":false}}");
+    defer envelope.deinit();
+    try control.applyEvent(&envelope);
+    var output: [4096]u8 = undefined;
+    const page = try control.writeFileChangesPage(&output, 3, .{});
+    try std.testing.expect(page.next == null);
+    const encoded = try std.fmt.allocPrint(std.testing.allocator, "{{\"runs\":{s},\"next\":null}}", .{page.json});
+    defer std.testing.allocator.free(encoded);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, contract_fixture.file_changes, "\r\n"), encoded);
+}
+
+test "a list of file changes says what the snapshot says and hides a credential" {
+    var control = try testRuntime();
+    defer control.deinit();
+    var envelope = try testEnvelope(3, 7, "{\"file_changes\":{\"id\":\"tool-1\",\"name\":\"Edit\",\"changes\":[{\"locator\":{\"workspace_path\":\"src/main.zig\"},\"kind\":\"modified\",\"status\":\"applied\",\"tool\":\"Edit\",\"tool_use_id\":\"tool-1\",\"agent_depth\":0,\"before_bytes\":3,\"after_bytes\":4,\"diff_complete\":true}],\"overflow\":false,\"lost\":false}}");
+    defer envelope.deinit();
+    try control.applyEvent(&envelope);
+    const change = &control.testTaskSlots()[0].?.durable.runs[0].?.file_changes[0].?;
+    var output: [4096]u8 = undefined;
+    const listed = (try control.writeFileChangesPage(&output, 3, .{})).json;
+    const opening = "[{\"runId\":\"7\",\"changes\":";
+    try std.testing.expect(std.mem.startsWith(u8, listed, opening));
+    const records = listed[opening.len .. listed.len - "}]".len];
+    var view_storage: [96 * 1024]u8 = undefined;
+    const view = try control.writeViewFixture(&view_storage, .{ .task_id = 3 });
+    try std.testing.expect(std.mem.indexOf(u8, view, records) != null);
+
+    // A path kept from before the credential was known.
+    try control.replaceTracked(&change.display_path, "src/SECRET-KEY.zig", 128);
+    const hidden = (try control.writeFileChangesPage(&output, 3, .{})).json;
+    try std.testing.expect(std.mem.indexOf(u8, hidden, "SECRET-KEY") == null);
 }
 
 test "Runtime preserves the complete visible file change protocol matrix" {

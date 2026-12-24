@@ -577,6 +577,14 @@ export type RunFileChanges = {
   observation: "collecting" | "complete" | "incomplete";
   changes: FileChangeView[];
 };
+/** What one Run changed, in a Task's list of them. Never empty. */
+export type ListedFileChanges = { runId: string; changes: FileChangeView[] };
+export type FileChangeCursor = { runId: string; order: string };
+/** A page of a Task's file changes; `next` is where the next one goes on. */
+export type FileChangesPage = {
+  runs: ListedFileChanges[];
+  next: FileChangeCursor | null;
+};
 export type FileChangeDiffResult =
   | {
       status: "ready";

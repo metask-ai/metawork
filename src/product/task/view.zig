@@ -984,35 +984,48 @@ fn writeFileChanges(
         const change = &(entry.* orelse continue);
         if (count != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
         count += 1;
-        writer.writeAll("{\"id\":") catch return error.SnapshotTooLarge;
-        try text.writeJson(writer, change.id);
-        writer.print(",\"order\":\"{d}\",\"kind\":\"{s}\",\"status\":\"{s}\",\"displayPath\":", .{
-            change.order,
-            @tagName(change.kind),
-            @tagName(change.status),
-        }) catch return error.SnapshotTooLarge;
-        try text.writeJson(writer, change.display_path);
-        writer.writeAll(",\"fromDisplayPath\":") catch return error.SnapshotTooLarge;
-        if (change.from_display_path) |path|
-            try text.writeJson(writer, path)
-        else
-            writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.print(",\"beforeBytes\":\"{d}\",\"afterBytes\":\"{d}\",\"diffAvailable\":{},\"diffComplete\":{},\"redacted\":{}", .{
-            change.before_bytes,
-            change.after_bytes,
-            change.artifact != null,
-            change.diff_complete,
-            change.redacted,
-        }) catch return error.SnapshotTooLarge;
-        if (output_path_validator) |validate| eligibility: {
-            if (!task_policy.outputRegistrationCandidate(task, run, change) or
-                text.containsSensitive(change.display_path)) break :eligibility;
-            validate(change.display_path) catch break :eligibility;
-            writer.writeAll(",\"outputRegistrationAdmitted\":true") catch return error.SnapshotTooLarge;
-        }
-        writer.writeByte('}') catch return error.SnapshotTooLarge;
+        try writeFileChange(writer, text, task, run, change, output_path_validator);
     }
     writer.writeAll("]}") catch return error.SnapshotTooLarge;
+}
+
+/// One recorded change of a file: which file, how it changed and how large it
+/// was before and after. What changed inside it is read on its own.
+pub fn writeFileChange(
+    writer: *std.Io.Writer,
+    text: TextProjection,
+    task: *const task_state.Task,
+    run: *const task_state.RunRecord,
+    change: *const task_state.FileChangeView,
+    output_path_validator: ?*const fn ([]const u8) error{InvalidOutputPath}!void,
+) Error!void {
+    writer.writeAll("{\"id\":") catch return error.SnapshotTooLarge;
+    try text.writeJson(writer, change.id);
+    writer.print(",\"order\":\"{d}\",\"kind\":\"{s}\",\"status\":\"{s}\",\"displayPath\":", .{
+        change.order,
+        @tagName(change.kind),
+        @tagName(change.status),
+    }) catch return error.SnapshotTooLarge;
+    try text.writeJson(writer, change.display_path);
+    writer.writeAll(",\"fromDisplayPath\":") catch return error.SnapshotTooLarge;
+    if (change.from_display_path) |path|
+        try text.writeJson(writer, path)
+    else
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.print(",\"beforeBytes\":\"{d}\",\"afterBytes\":\"{d}\",\"diffAvailable\":{},\"diffComplete\":{},\"redacted\":{}", .{
+        change.before_bytes,
+        change.after_bytes,
+        change.artifact != null,
+        change.diff_complete,
+        change.redacted,
+    }) catch return error.SnapshotTooLarge;
+    if (output_path_validator) |validate| eligibility: {
+        if (!task_policy.outputRegistrationCandidate(task, run, change) or
+            text.containsSensitive(change.display_path)) break :eligibility;
+        validate(change.display_path) catch break :eligibility;
+        writer.writeAll(",\"outputRegistrationAdmitted\":true") catch return error.SnapshotTooLarge;
+    }
+    writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
 /// Whether a card may offer to remember an allow (the Task runtime's
