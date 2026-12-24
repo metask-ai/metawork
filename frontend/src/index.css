@@ -3200,11 +3200,7 @@ summary::-webkit-details-marker {
   font-weight: 400;
 }
 .run-file-changes-summary > span:first-child {
-  color: color-mix(
-    in srgb,
-    var(--ui-action-primary) 80%,
-    var(--ui-content-muted)
-  );
+  color: var(--ui-content-muted);
 }
 @media (pointer: coarse) {
   .run-file-changes-summary {
@@ -11233,51 +11229,45 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   font: inherit;
 }
 
-.task-panel-code .token.comment,
-.task-panel-code .token.prolog,
-.task-panel-code .token.doctype,
-.task-panel-code .token.cdata {
+:is(.task-panel-code, .file-change-lines)
+  .token:is(.comment, .prolog, .doctype, .cdata) {
   color: var(--ui-syntax-comment);
 }
 
-.task-panel-code .token.keyword,
-.task-panel-code .token.atrule,
-.task-panel-code .token.important,
-.task-panel-code .token.rule {
+:is(.task-panel-code, .file-change-lines)
+  .token:is(
+    .keyword,
+    .atrule,
+    .important,
+    .rule,
+    .boolean,
+    .number,
+    .constant,
+    .symbol,
+    .builtin,
+    .tag,
+    .selector,
+    .title
+  ) {
   color: var(--ui-syntax-keyword);
 }
 
-.task-panel-code .token.string,
-.task-panel-code .token.char,
-.task-panel-code .token.attr-value,
-.task-panel-code .token.regex,
-.task-panel-code .token.inserted {
+:is(.task-panel-code, .file-change-lines)
+  .token:is(.string, .char, .attr-value, .regex) {
   color: var(--ui-syntax-string);
 }
 
-.task-panel-code .token.boolean,
-.task-panel-code .token.number,
-.task-panel-code .token.constant,
-.task-panel-code .token.symbol,
-.task-panel-code .token.deleted {
-  color: var(--ui-syntax-constant);
-}
-
-.task-panel-code .token.function,
-.task-panel-code .token.class-name,
-.task-panel-code .token.tag,
-.task-panel-code .token.selector,
-.task-panel-code .token.attr-name,
-.task-panel-code .token.builtin {
-  color: var(--ui-syntax-function);
-}
-
-.task-panel-code .token.punctuation,
-.task-panel-code .token.operator,
-.task-panel-code .token.entity,
-.task-panel-code .token.url,
-.task-panel-code .token.variable {
+:is(.task-panel-code, .file-change-lines)
+  .token:is(.punctuation, .operator, .entity, .url) {
   color: var(--ui-syntax-punctuation);
+}
+
+:is(.task-panel-code, .file-change-lines) .token.inserted {
+  color: var(--ui-diff-added-ink);
+}
+
+:is(.task-panel-code, .file-change-lines) .token.deleted {
+  color: var(--ui-diff-removed-ink);
 }
 
 .task-panel-preview-source {
