@@ -125,7 +125,7 @@ export const enUS = {
   "run.model_error.category.invalid_request":
     "The model service did not accept this request.",
   "run.model_error.category.context_window":
-    "This conversation exceeds the model's context limit.",
+    "The conversation exceeds the model's context limit.",
   "run.model_error.category.rate_limited":
     "The model service is limiting request frequency.",
   "run.model_error.category.overloaded": "The model service is busy.",
@@ -155,7 +155,7 @@ export const enUS = {
   "run.model_error.reason.metask_concurrency_limited":
     "Your account has reached its limit of requests at the same time. Wait for other tasks to finish, then try again.",
   "run.guidance.review_context":
-    "Shorten your next message or compact the conversation when available.",
+    "Switch to a model with a larger context, or start a new task.",
   "run.guidance.revise_instruction":
     "Revise the instruction or narrow the request before continuing.",
   "run.guidance.wait": "Please try again later.",
@@ -1399,6 +1399,7 @@ export const enUS = {
   "compact.stop": "Stop compacting",
   "compact.started": "Context compaction started.",
   "compact.start_failed": "Context compaction could not be started.",
+  "compact.no_change": "No need to compact yet.",
   "compact.line.compacting": "Compacting context…",
   "compact.line.compacted": "Context compacted",
   "compact.line.failed": "Context compaction failed",

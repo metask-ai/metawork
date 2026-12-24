@@ -25,6 +25,7 @@ import type { TaskRequests } from "../../../services/requests/tasks.ts";
 import { useI18n, type MessageId } from "../../../i18n/context.ts";
 import {
   attentionStatus,
+  noticeStatus,
   type FeedbackToken,
   type ShellStatus,
   type StatusAudience,
@@ -136,6 +137,13 @@ export function useTaskRun(input: TaskRunInput) {
   const taskOperation = useHostCommand({ exclusive: true });
   const request = useHostCommand();
   const [inputRetryActions] = useState(() => new Set<string>());
+  const [compaction, setCompaction] = useState<{
+    taskId: string;
+    operationId: string;
+    token: FeedbackToken;
+    /** It had nothing to do, and the user was told. */
+    told: boolean;
+  } | null>(null);
   const [taskReadingMemory] = useState(createTaskReadingMemory);
   useEffect(() => {
     // A security epoch leaves no snapshot until the next read; reading
@@ -537,6 +545,39 @@ export function useTaskRun(input: TaskRunInput) {
       inputRetryActions.delete(key);
     }
   }
+  // The Host's answer only names a compaction it took; what came of it is in
+  // the views after. The conversation shows every result but one: that there
+  // was nothing to do is said here, until the Task works again.
+  useEffect(() => {
+    if (!compaction || activeTask?.id !== compaction.taskId) return;
+    if (compaction.told) {
+      if (activeTask.activeOperation === null) return;
+    } else {
+      const phase = activeTask.compacts.find(
+        (compact) => compact.operationId === compaction.operationId,
+      )?.phase;
+      if (
+        phase === undefined ||
+        phase === "queued" ||
+        phase === "compacting" ||
+        phase === "stopping"
+      )
+        return;
+      if (phase === "no_change") {
+        feedback.settle(
+          compaction.token,
+          noticeStatus("compact.no_change", {
+            scope: "task",
+            taskId: compaction.taskId,
+          }),
+        );
+        setCompaction({ ...compaction, told: true });
+        return;
+      }
+    }
+    feedback.settle(compaction.token, null);
+    setCompaction(null);
+  }, [activeTask, compaction, feedback]);
   async function compactTask() {
     if (
       viewSyncFailed ||
@@ -573,7 +614,12 @@ export function useTaskRun(input: TaskRunInput) {
         );
         return;
       }
-      feedback.settle(token, null);
+      setCompaction({
+        taskId,
+        operationId: result.operationId,
+        token,
+        told: false,
+      });
       await refreshCommittedView();
       return;
     }

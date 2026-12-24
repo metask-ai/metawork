@@ -8011,6 +8011,55 @@ test("the line a compaction left stays under the reply as the Run ends, and is t
   view.unmount();
 });
 
+test("a conversation too large for its model says what makes it go on", () => {
+  for (const [locale, title, guidance] of [
+    [
+      "zh-CN",
+      "对话超出了模型的上下文上限。",
+      "请换一个上下文更大的模型，或新建任务。",
+    ],
+    [
+      "en-US",
+      "The conversation exceeds the model's context limit.",
+      "Switch to a model with a larger context, or start a new task.",
+    ],
+  ]) {
+    const container = document.createElement("div");
+    container.innerHTML = renderTaskContent(
+      task({
+        runs: [
+          run({
+            phase: "failed",
+            terminal: {
+              ...terminal("failed", "provider_failure"),
+              feedback: { guidance: "review_context", reason: null },
+              modelError: {
+                source: "custom_provider",
+                category: "context_window",
+                code: null,
+                type: null,
+                message: "",
+                httpStatus: null,
+                requestId: null,
+                retryable: false,
+                retryAfterMs: null,
+                attempts: "1",
+                truncated: false,
+                hostRedacted: false,
+                hostTruncated: false,
+              },
+            },
+          }),
+        ],
+      }),
+      locale,
+    );
+    const notice = container.querySelector(".run-terminal-activity");
+    assert.ok(notice.textContent.includes(title), notice.textContent);
+    assert.ok(notice.textContent.includes(guidance), notice.textContent);
+  }
+});
+
 test("Continue on a lost turn sends the message the user sees, in the interface language", () => {
   for (const locale of ["en-US", "zh-CN"]) {
     const continued = [];

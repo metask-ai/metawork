@@ -127,6 +127,7 @@ const command = {
   archive: "metawork.tasks.archive",
   stop: "metawork.tasks.stop",
   recover: "metawork.tasks.recover",
+  compact: "metawork.tasks.compact",
 };
 
 function deferred() {
@@ -625,21 +626,27 @@ test("the context ring follows what the Host read of the Task shown, and is abse
   assert.equal(parseFloat(ringArc()).toFixed(1), "37.1");
   assert.equal(ring().dataset.pressure, undefined);
 
-  // The numbers show while it is hovered or focused, and it opens nothing: a
-  // picture to a screen reader, and a click leaves the numbers up.
+  // The numbers show while it is hovered or focused.
   const hints = () => screen.queryAllByText("37% used · 74.2K / 200K").length;
   const user = userEvent.setup({ document });
-  assert.equal(ring().getAttribute("role"), "img");
+  assert.equal(ring().tagName, "BUTTON");
   assert.equal(hints(), 0);
   await user.hover(ring());
   await until(() => hints() === 1, "the numbers over the ring");
+  // Its panel says them in the hint's place.
   await user.click(ring());
-  await app.publish();
-  assert.equal(hints(), 1);
-  assert.equal(document.querySelectorAll("[role=dialog]").length, 0);
+  await until(
+    () =>
+      hints() === 1 &&
+      document
+        .querySelector("[role=dialog]")
+        ?.textContent.includes("37% used · 74.2K / 200K"),
+    "the numbers in the panel only",
+  );
+  await user.keyboard("{Escape}");
   await user.unhover(ring());
   ring().blur();
-  await until(() => hints() === 0, "the numbers go with the pointer");
+  await until(() => hints() === 0, "the numbers go with the panel");
   composerInput().focus();
   for (let step = 0; step < 12 && document.activeElement !== ring(); step += 1)
     await user.tab();
@@ -674,4 +681,109 @@ test("the context ring follows what the Host read of the Task shown, and is abse
     ),
   );
   await until(() => ring() === null, "no ring over a new task's draft");
+});
+
+test("the ring opens a panel that compacts, holds it back for the reason `/compact` gives, and gives the focus back", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup(task) {
+      task.runs = [finishedRun()];
+      task.compactBlocker = null;
+      task.context = { usage: usage(74_200, 200_000), pressure: null };
+    },
+  });
+  const user = userEvent.setup({ document });
+  const panel = () => document.querySelector("[role=dialog]");
+  const action = () =>
+    [...panel().querySelectorAll("button")].find(
+      (button) => button.textContent === t("slash.command.compact"),
+    );
+  const open = async () => {
+    for (let step = 0; step < 12 && document.activeElement !== ring(); step++)
+      await user.tab();
+    assert.ok(document.activeElement === ring(), "the ring takes the focus");
+    await user.keyboard("{Enter}");
+    await until(() => panel() !== null, "the panel opens");
+  };
+  composerInput().focus();
+  await open();
+  assert.equal(ring().getAttribute("aria-expanded"), "true");
+  assert.equal(
+    document.getElementById(panel().getAttribute("aria-labelledby"))
+      .textContent,
+    "Context usage",
+  );
+  assert.equal(
+    document.getElementById(panel().getAttribute("aria-describedby"))
+      .textContent,
+    "37% used · 74.2K / 200K",
+  );
+  assert.equal(action().disabled, false);
+
+  await user.keyboard("{Escape}");
+  await until(() => panel() === null, "Escape closes the panel");
+  assert.ok(document.activeElement === ring(), "the ring has the focus again");
+  assert.equal(app.named(command.compact).length, 0);
+
+  // Busy, with nothing to compact yet, and unable to go on: the words
+  // `/compact` has for each.
+  const idle = structuredClone(app.task);
+  const [run] = idle.runs;
+  for (const [facts, reason] of [
+    [
+      {
+        activeOperation: { kind: "compact", id: "5" },
+        compacts: [
+          {
+            operationId: "5",
+            afterRunId: run.id,
+            conversationCoverage: "included",
+            phase: "compacting",
+            cause: null,
+            beforeContextTokens: "0",
+            afterContextTokens: "0",
+            usage: {
+              input: "0",
+              output: "0",
+              cacheRead: "0",
+              cacheCreation: "0",
+            },
+          },
+        ],
+      },
+      "slash.disabled_task_busy",
+    ],
+    [
+      { runs: [{ ...run, conversationCoverage: "excluded" }] },
+      "slash.disabled_no_history",
+    ],
+    [
+      {
+        continuationAvailable: false,
+        continuationUnavailableReason: "checkpoint_unavailable",
+      },
+      "slash.disabled_unavailable",
+    ],
+  ]) {
+    Object.assign(app.task, structuredClone({ ...idle, ...facts }));
+    await app.publish();
+    await open();
+    assert.equal(action().disabled, true);
+    assert.ok(panel().textContent.includes(t(reason)), reason);
+    await user.keyboard("{Escape}");
+    await until(() => panel() === null, "Escape closes the panel");
+  }
+
+  Object.assign(app.task, structuredClone(idle));
+  await app.publish();
+  await open();
+  await user.click(action());
+  await until(
+    () => app.named(command.compact).length === 1,
+    "the compaction is asked for",
+  );
+  assert.deepEqual(app.named(command.compact)[0][1], {
+    taskId: "3",
+    expectedBindingEpoch: app.task.binding.epoch,
+  });
+  await until(() => panel() === null, "the panel closes with it");
 });
