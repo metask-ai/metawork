@@ -137,7 +137,7 @@ pub fn prepareRun(
     defer input_arena.deinit();
     const image_input = models_contract.declaredFacts(execution.target.model_declarations, execution.target.model).image_input;
     const recovery: ?task_state.SubmittedRecovery = if (origin == .queued) task.input_submissions.items[origin.queued].recovery else null;
-    var agent_input = try validateRunInput(task, input, effects.limits, &input_parts, null, if (image_input == false) input_arena.allocator() else null);
+    var agent_input = try validateRunInput(task, input, effects.limits, &input_parts, null, input_arena.allocator(), image_input == false);
     // A continuation of a lost turn carries Product's account of it as the
     // Run's one context block (#701 §4). The Task has stayed idle since the
     // command was accepted, so the account is the one it was offered on;
@@ -190,55 +190,6 @@ pub fn prepareRun(
             .no_position, .superseded, .no_message => error.RewindPositionRejected,
         },
     } else null;
-    var rewound = false;
-    if (rewind) |position| {
-        const outcome = access.rewindToUserMessage(position) catch |err| switch (err) {
-            // Core quiescence is the one condition Product cannot observe
-            // perfectly from its own facts. Being told to wait is not a
-            // reason to destroy the user's edited message: the queue
-            // treats this as busy and comes back.
-            error.SessionNotIdle => return error.TaskBusy,
-            else => |other| return other,
-        };
-        switch (outcome) {
-            .rewound => {
-                rewound = true;
-                task.conversation_observation.forgetSize();
-            },
-            // The Conversation already ending where the rerun needs it to:
-            // the edited Run's input never reached Core. Its turns still
-            // leave Product history below.
-            .unchanged => rewound = true,
-            .refused => |refusal| return switch (refusal.refusal) {
-                .compacted => error.RewindCompacted,
-                .invalid_position, .out_of_range, .not_user_message => {
-                    // Product recorded this position itself, from a
-                    // describe taken when the input was submitted. Being
-                    // refused means that record and Core's history
-                    // disagree, so say so with the numbers rather than
-                    // telling the user the edit is unsupported.
-                    if (self.log_sink) |sink| sink.record(.@"error", .@"task.rewind_position_rejected", .{
-                        .task_id = task.durable.id,
-                        .position = position,
-                        .refusal = refusal.refusal,
-                        .source = refusal.source,
-                        .message_count = if (bounds) |observed| observed.message_count else null,
-                        .compact_boundary = if (bounds) |observed| observed.compact_boundary else null,
-                        .origin = log.Origin.internal,
-                    });
-                    return error.RewindPositionRejected;
-                },
-            },
-        }
-    }
-    // A rewind is only as durable as the Run that performs it, and from
-    // here on any failure leaves no such Run. Poisoning the attachment
-    // closes this Session so the next operation restores the committed
-    // checkpoint, which predates the rewind and puts the dropped turns
-    // back. Product history recorded nothing, so the two agree again.
-    errdefer if (rewound) if (task.runtime.attached()) |attached| {
-        attached.health = .session_poisoned;
-    };
     var readers = if (effects.file_readers) |prep| try prep.prepare_fn(prep.context, prep.workspace_root, task, task.runtime.execution().?, input, interaction) else null;
     defer if (readers) |*value| value.deinit();
     const run_id = try access.prepareRunWithSchedule(agent_input, image, delivery, mcp_manage, video, audio, if (readers) |value| value.vision else null, if (readers) |value| value.office else null, scheduled_tasks, memory_tool);
@@ -272,7 +223,6 @@ pub fn prepareRun(
         observed.message_count + 1
     else
         null;
-    if (rewound) supersedeFrom(self, task, rewind.?, edited_run_id.?, run_id);
     if (origin == .queued) run_record.submission = task.input_submissions.items[origin.queued].submission;
     if (effects.image_execution) |owned| {
         run_record.image_execution = owned.*;
@@ -326,6 +276,11 @@ pub fn prepareRun(
         .model = run_record.execution_model,
     };
 
+    // Last of all that can fail before the Run starts. Where the Conversation
+    // is shared, AgentCore cuts what others see as it rewinds, and nothing puts
+    // that back.
+    if (rewind) |position| supersedeFrom(self, task, position, edited_run_id.?, run_id, try rewindFor(self, task, &access, run_id, position, bounds));
+
     const previous_title = task.durable.title;
     const previous_title_redacted = task.durable.title_redacted;
     const provisional_title_applied = applyProvisionalTitle(
@@ -366,7 +321,55 @@ pub fn prepareRun(
         .previous_title = previous_title,
         .previous_title_redacted = previous_title_redacted,
         .provisional_title_applied = provisional_title_applied,
+        .rewound = rewind != null,
     };
+}
+
+/// Takes the Conversation back to before `position` for the prepared Run. Whether
+/// the shorter one is what others find in the shared copy now. On an error the
+/// Conversation is what it was, or the Session is given up: the next one opened
+/// shows which.
+fn rewindFor(self: *Runtime, task: *task_state.Task, access: *task_agent_session.Access, run_id: u64, position: u64, bounds: ?agent.ConversationBounds) RunError!bool {
+    const outcome = access.rewindForPreparedRun(run_id, position) catch |err| {
+        // Core quiescence is the one condition Product cannot observe
+        // perfectly from its own facts. Being told to wait is not a
+        // reason to destroy the user's edited message: the queue
+        // treats this as busy and comes back.
+        if (err == error.SessionNotIdle) return error.TaskBusy;
+        // Core may have done it all the same.
+        if (task.runtime.attached()) |attached| attached.health = .session_poisoned;
+        return err;
+    };
+    switch (outcome) {
+        .rewound => |saved| {
+            task.conversation_observation.forgetSize();
+            return saved == .written;
+        },
+        // The Conversation already ending where the rerun needs it to:
+        // the edited Run's input never reached Core. Its turns still
+        // leave Product history.
+        .unchanged => return false,
+        .refused => |refusal| switch (refusal.refusal) {
+            .compacted => return error.RewindCompacted,
+            .invalid_position, .out_of_range, .not_user_message => {
+                // Product recorded this position itself, from a
+                // describe taken when the input was submitted. Being
+                // refused means that record and Core's history
+                // disagree, so say so with the numbers rather than
+                // telling the user the edit is unsupported.
+                if (self.log_sink) |sink| sink.record(.@"error", .@"task.rewind_position_rejected", .{
+                    .task_id = task.durable.id,
+                    .position = position,
+                    .refusal = refusal.refusal,
+                    .source = refusal.source,
+                    .message_count = if (bounds) |observed| observed.message_count else null,
+                    .compact_boundary = if (bounds) |observed| observed.compact_boundary else null,
+                    .origin = log.Origin.internal,
+                });
+                return error.RewindPositionRejected;
+            },
+        },
+    }
 }
 
 pub fn recordCompactFinished(self: *Runtime, task_id: u64, compact: *const task_state.CompactRecord, terminal: *const task_state.CompactTerminalPayload) void {
@@ -500,7 +503,7 @@ pub fn compileSkillInput(input: RunInput, selection: ?task_state.SkillSelection,
     if (!skill.enabled) return error.SkillUnavailable;
     const selection_revision = current.selection_revision orelse return error.CatalogUnavailable;
     return switch (input) {
-        .text, .retry => unreachable,
+        .text, .quoted, .retry => unreachable,
         .skill => |value| {
             if (!std.mem.eql(u8, &intent.argument_shape, &product_skill.catalog.argumentShape(skill)))
                 return error.InvalidSkillArguments;
@@ -509,6 +512,7 @@ pub fn compileSkillInput(input: RunInput, selection: ?task_state.SkillSelection,
                 .catalog_revision = current.revision,
                 .selection_revision = selection_revision,
                 .argument_values = value.argument_values,
+                .quotes = value.quotes,
             } };
         },
         // A message with attachments sends no Skill arguments, so a changed
@@ -521,6 +525,7 @@ pub fn compileSkillInput(input: RunInput, selection: ?task_state.SkillSelection,
                 .catalog_revision = current.revision,
                 .selection_revision = selection_revision,
             },
+            .quotes = value.quotes,
         } },
     };
 }
@@ -561,7 +566,7 @@ pub fn checkInputBudget(sink: ?log.Sink, task_id: u64, run_id: ?u64, input: agen
             break :blk size;
         },
         .multimodal => |multi| blk: {
-            var size: u64 = if (multi.selected_skill) |skill| try agent.multimodal.selectedSkillTextSize(skill) + agent.multimodal.selected_skill_block_label.len else 0;
+            var size: u64 = if (multi.selected_skill) |skill| try agent.multimodal.selectedSkillTextSize(skill, multi.parts) + agent.multimodal.selected_skill_block_label.len else 0;
             for (multi.parts) |part| size += switch (part) {
                 .text => |text| text.len,
                 .text_attachment => |item| try agent.multimodal.textAttachmentEncodedSize(item.display_name, item.bytes),
@@ -585,21 +590,29 @@ pub fn checkInputBudget(sink: ?log.Sink, task_id: u64, run_id: ?u64, input: agen
     return bytes;
 }
 
+/// The input as Core takes it. `arena` holds what is written for the model
+/// until Core has taken the input: a message with its quotes, and with
+/// `reference_images` how to look at each image.
 pub fn validateRunInput(
     task: *const task_state.Task,
     input: RunInput,
     limits: OperationLimits,
     parts: *[agent.multimodal_input_limits.max_parts]agent.InputPart,
     input_catalog: ?product_skill.catalog.CatalogProjection,
-    image_reference_allocator: ?std.mem.Allocator,
+    arena: std.mem.Allocator,
+    reference_images: bool,
 ) RunError!agent.RunInput {
     return switch (input) {
         .retry => .continue_history,
         .text => |value| .{ .text = value },
+        .quoted => |messages| .{ .text = try task_state.quote.render(arena, messages) },
         .multimodal => |multimodal| blk: {
             if (multimodal.attachments.len == 0) return error.InvalidRunInput;
             var part_count: usize = 0;
-            if (multimodal.text.len != 0) {
+            if (multimodal.quotes.len != 0) {
+                parts[part_count] = .{ .text = try task_state.quote.render(arena, &.{.{ .text = multimodal.text, .quotes = multimodal.quotes }}) };
+                part_count += 1;
+            } else if (multimodal.text.len != 0) {
                 parts[part_count] = .{ .text = multimodal.text };
                 part_count += 1;
             }
@@ -608,9 +621,9 @@ pub fn validateRunInput(
             for (multimodal.attachments) |item| {
                 if (part_count >= parts.len) return error.RunInputTooLarge;
                 if (item.kind == .image) {
-                    if (image_reference_allocator) |allocator| {
+                    if (reference_images) {
                         const reference = if (item.reference.len != 0)
-                            try std.mem.concat(allocator, u8, &.{ item.reference, "\n这是一张图片，你无法直接查看；需要时用 ViewImage 查看，传入上面的路径和你的问题。" })
+                            try std.mem.concat(arena, u8, &.{ item.reference, "\n这是一张图片，你无法直接查看；需要时用 ViewImage 查看，传入上面的路径和你的问题。" })
                         else
                             "这是一张图片，缺少原件路径。";
                         parts[part_count] = .{ .text_attachment = .{ .display_name = item.display_name, .bytes = reference } };
@@ -676,6 +689,17 @@ pub fn validateRunInput(
                 if (bytes > @min(limits.max_user_message_bytes, 64 * 1024))
                     return error.ProjectionCapacity;
             }
+            // Core's Skill input holds only the Skill's arguments. With quotes
+            // the values are the user's message instead, as they are with
+            // attachments (#201), and the model invokes the Skill itself.
+            if (skill_input.quotes.len != 0) {
+                const text = try std.mem.join(arena, "\n", skill_input.argument_values);
+                parts[0] = .{ .text = try task_state.quote.render(arena, &.{.{ .text = text, .quotes = skill_input.quotes }}) };
+                break :blk .{ .multimodal = .{ .parts = parts[0..1], .selected_skill = .{
+                    .skill_id = skill.skill_id,
+                    .invocation_name = skill.invocation_name,
+                } } };
+            }
             break :blk .{ .skill = .{
                 .skill_id = skill.skill_id,
                 .catalog_revision = pinned.revision,
@@ -706,6 +730,29 @@ pub fn copyRunInput(
             break :blk .{ .text = .{
                 .value = projected.value,
                 .redacted = projected.redacted,
+            } };
+        },
+        // Messages merged into one turn read there as one text; each is still
+        // shown where it was sent.
+        .quoted => |messages| blk: {
+            var scratch = std.heap.ArenaAllocator.init(self.allocator);
+            defer scratch.deinit();
+            const texts = try scratch.allocator().alloc([]const u8, messages.len);
+            var quotes: std.ArrayList(task_state.quote.Quote) = .empty;
+            for (messages, texts) |message, *text| {
+                text.* = message.text;
+                try quotes.appendSlice(scratch.allocator(), message.quotes);
+            }
+            const value = try std.mem.join(scratch.allocator(), "\n\n", texts);
+            defer std.crypto.secureZero(u8, value);
+            if (value.len > effects.limits.max_user_message_bytes) return error.ProjectionCapacity;
+            const kept = try copyQuotes(self, quotes.items, credentials, effects);
+            errdefer discardQuotes(self, effects, kept.records);
+            const projected = try effects.text.project(value, effects.limits.max_user_message_bytes, credentials, 0);
+            break :blk .{ .text = .{
+                .value = projected.value,
+                .quotes = kept.records,
+                .redacted = projected.redacted or kept.redacted,
             } };
         },
         .multimodal => |multimodal| blk: {
@@ -759,11 +806,14 @@ pub fn copyRunInput(
                 redacted = redacted or projected.redacted;
                 break :selected projected.record;
             } else null;
+            errdefer if (skill) |record| discardSelectedSkill(effects, record);
+            const quotes = try copyQuotes(self, multimodal.quotes, credentials, effects);
             break :blk .{ .multimodal = .{
                 .text = text,
                 .attachments = records,
                 .skill = skill,
-                .redacted = redacted,
+                .quotes = quotes.records,
+                .redacted = redacted or quotes.redacted,
             } };
         },
         .skill => |skill_input| blk: {
@@ -790,16 +840,40 @@ pub fn copyRunInput(
                 initialized += 1;
                 redacted = redacted or projected.redacted;
             }
+            const quotes = try copyQuotes(self, skill_input.quotes, credentials, effects);
             break :blk .{ .skill = .{
                 .skill_id = selected.record.skill_id,
                 .catalog_revision = selected.record.catalog_revision,
                 .invocation_name = selected.record.invocation_name,
                 .display_name = selected.record.display_name,
                 .argument_values = values,
-                .redacted = redacted,
+                .quotes = quotes.records,
+                .redacted = redacted or quotes.redacted,
             } };
         },
     };
+}
+
+/// The safe history form of what a message quotes, redacted like its text.
+fn copyQuotes(self: *Runtime, quotes: []const task_state.quote.Quote, credentials: []const []const u8, effects: OperationEffects) RunError!struct { records: []task_state.quote.Record, redacted: bool } {
+    const records = try self.allocator.alloc(task_state.quote.Record, quotes.len);
+    errdefer self.allocator.free(records);
+    var initialized: usize = 0;
+    var redacted = false;
+    errdefer for (records[0..initialized]) |record| effects.text.discardCandidate(record.text);
+    for (quotes, records) |value, *record| {
+        if (value.text.len > effects.limits.max_user_message_bytes) return error.ProjectionCapacity;
+        const projected = try effects.text.project(value.text, effects.limits.max_user_message_bytes, credentials, 0);
+        record.* = .{ .source = value.source, .text = projected.value };
+        initialized += 1;
+        redacted = redacted or projected.redacted;
+    }
+    return .{ .records = records, .redacted = redacted };
+}
+
+fn discardQuotes(self: *Runtime, effects: OperationEffects, records: []task_state.quote.Record) void {
+    for (records) |record| effects.text.discardCandidate(record.text);
+    self.allocator.free(records);
 }
 
 /// The safe history form of a pinned Skill: its identity as Core minted it,
@@ -860,11 +934,19 @@ pub fn discardSelectedSkill(effects: OperationEffects, record: task_state.Select
 /// them. A Run with no recorded position cannot be placed against the
 /// position, so it is left alone rather than guessed at. Turns the
 /// Conversation lost share the position of whatever came after them; one
-/// before the edited turn is not part of what the edit replaces.
-pub fn supersedeFrom(self: *Runtime, task: *task_state.Task, position: u64, edited_run_id: u64, by_run_id: u64) void {
+/// before the edited turn is not part of what the edit replaces. One an earlier
+/// edit replaced is out already, unless nothing came of that edit: then the turn
+/// is back, and this edit replaces it.
+///
+/// Between the rewind and the write of the history that has the new Run, whose
+/// place is set by then: all of it is stored at once. `written` says whether
+/// AgentCore wrote the rewind to the shared copy as well. Where it did, the
+/// turns have left it. Where it could not, they are there until the new Run is
+/// saved, and `noteSavedCopy` says so then.
+pub fn supersedeFrom(self: *Runtime, task: *task_state.Task, position: u64, edited_run_id: u64, by_run_id: u64, written: bool) void {
     for (task.durable.runs) |*entry| {
         const run = &(entry.* orelse continue);
-        if (run.id == by_run_id or run.superseded_by_run_id != null) continue;
+        if (run.id == by_run_id or task_policy.runSuperseded(task, run)) continue;
         const recorded = run.conversation_position orelse continue;
         if (recorded < position) continue;
         if (recorded == position and run.id < edited_run_id and run.coverage == .excluded) continue;
@@ -874,8 +956,10 @@ pub fn supersedeFrom(self: *Runtime, task: *task_state.Task, position: u64, edit
         // turn's card, and this turn no longer has one. Nothing can reach that
         // text again, so it is released here instead of being held for a
         // resend that can never be offered.
-        for (run.additional_inputs) |*input| if (input.*) |*record| self.releaseAdditionalRetryText(record);
+        for (run.additional_inputs) |*input| if (input.*) |*record| self.releaseAdditionalRetryInput(record);
     }
+    if (written) if (task.durable.shared.binding()) |binding|
+        task_policy.leaveCopy(task, binding, task_state.findRunConst(task.durable.runs, by_run_id) orelse return);
 }
 
 pub fn reserveRun(
@@ -1343,7 +1427,7 @@ pub const Admission = struct {
     /// catalog that preparation installed instead of preparing it again.
     continuation_skills_epoch: ?u64 = null,
     /// A continuation's merged batch, owned.
-    text: ?[]u8 = null,
+    input: ?task_state.OwnedRunInput = null,
     /// The Skill an explicit command names, borrowed for the command, and
     /// what it selects in the Workspace catalog.
     command_skill: ?task_state.SkillReference = null,
@@ -1380,10 +1464,7 @@ fn endAdmission(self: *Runtime, admission: *Admission) void {
     std.debug.assert(admission.prepared == null);
     if (admission.candidate) |*candidate| candidate.deinit();
     if (admission.restore) |*restore| restore.deinit();
-    if (admission.text) |text| {
-        std.crypto.secureZero(u8, text);
-        self.allocator.free(text);
-    }
+    if (admission.input) |*input| input.deinit(self.allocator);
     if (admission.skill_scope) if (find(self, admission.task_id)) |task| {
         task.skill_preparation = null;
     };
@@ -1582,7 +1663,7 @@ pub fn admissionStep(self: *Runtime, admission: *Admission, facts: *const protoc
                     return null;
                 },
                 .ready => |batch| {
-                    admission.text = batch.text;
+                    admission.input = batch.input;
                     admission.binding_epoch = batch.binding_epoch;
                     admission.stage = .entry;
                 },
@@ -1861,7 +1942,7 @@ fn openRun(self: *Runtime, admission: *Admission, resources: protocol.RunResourc
             const index = queuedIndex(self, admission) orelse return releaseAndRefuse(self, admission, error.InvalidInput, out);
             break :blk input_queue.borrowWaitingInput(self, task_id, index) orelse return releaseAndRefuse(self, admission, error.InvalidInput, out);
         },
-        .continuation => .{ .input = .{ .text = admission.text.? }, .skill_selection = null },
+        .continuation => .{ .input = admission.input.?.input, .skill_selection = null },
         .command => .{ .input = resources.command_input.?, .skill_selection = admission.command_selection },
         .mcp_step => unreachable,
     };

@@ -81,13 +81,6 @@ fn waitingMessage(task: *const task_state.Task) ?machine.MessageId {
     return null;
 }
 
-/// Whether the Task has a Run, saved or not. A message given back before its
-/// session was made leaves none.
-pub fn hasRun(task: *const task_state.Task) bool {
-    for (task.durable.runs) |entry| if (entry != null) return true;
-    return false;
-}
-
 /// The folders the history knows were there: some Task has something saved in
 /// each. As they were spelled then; whether one is the folder in use, the disk
 /// says (`agent.saved_change.sameDirectory`).
@@ -103,11 +96,11 @@ pub fn foldersUsed(self: *const Runtime, arena: std.mem.Allocator) std.mem.Alloc
 }
 
 /// What a restore's worker tells from whether the folder may still be made.
-/// Null when it may not whatever the disk says: the Task has a Run.
+/// Null when it may not whatever the disk says: something was said in the Task.
 pub fn folderHistory(self: *const Runtime, task: *const task_state.Task, io: ?std.Io) std.mem.Allocator.Error!?recovery_job.FolderHistory {
     const binding = task.durable.shared.bindingConst() orelse return null;
     const looks_with = io orelse return null;
-    if (hasRun(task)) return null;
+    if (task_policy.anythingSaid(task)) return null;
     var arena: std.heap.ArenaAllocator = .init(self.allocator);
     errdefer arena.deinit();
     const root = try arena.allocator().dupe(u8, binding.root);
@@ -126,21 +119,24 @@ pub fn planOpening(self: *const Runtime, task_id: u64, from_copy: bool) sharing.
         .has_checkpoint = task.durable.checkpoint != null,
         .all_saved = allSaved(task),
         .from_copy = from_copy,
-        .begun = hasRun(task),
+        .begun = task_policy.anythingSaid(task),
         .observation = machine.observationOf(viewer, binding.published),
         .shown = viewer.shown,
     });
 }
 
-/// Every Run that ended is known to be in the shared copy.
-fn allSaved(task: *const task_state.Task) bool {
-    for (task.durable.runs) |*entry| if (entry.*) |*run| if (run.shared_copy != .saved) return false;
+/// Every Run that ended is known to be in the shared copy, but for what an
+/// edited message there replaced and what AgentCore took nothing of in.
+pub fn allSaved(task: *const task_state.Task) bool {
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        if (run.refusedInput() == null and run.shared_copy != .saved and !task_policy.replacedInCopy(task, run)) return false;
+    };
     return true;
 }
 
 /// The stored checkpoint is there, whole, the one the history names, and of
 /// the conversation the Task shares.
-fn checkpointUsable(task: *const task_state.Task) bool {
+pub fn checkpointUsable(task: *const task_state.Task) bool {
     const record = task.durable.checkpoint orelse return false;
     const binding = task.durable.shared.bindingConst() orelse return false;
     if (!std.mem.eql(u8, record.session.logical_session_id, &binding.session_id)) return false;
@@ -206,21 +202,22 @@ fn start(self: *Runtime, task_id: u64, work: sharing_job.Work, agent_runtime: ag
 pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way, turns: *const agent.SavedTurns) (std.mem.Allocator.Error || error{Unstorable})!void {
     const allocator = self.allocator;
     const binding = task.durable.shared.binding() orelse return;
+    const edit = if (way == .transcript) editWrittenLater(task, binding, turns) else null;
     var runs: std.ArrayList(adoption.OwnRun) = .empty;
     defer runs.deinit(allocator);
     for (task.durable.runs) |*entry| if (entry.*) |*run| {
         // One still waiting to be sent has no place yet.
         const terminal = task_state.terminalPayload(run) orelse continue;
+        // Nor has one that AgentCore did not take in, ever.
+        if (run.refusedInput() != null) continue;
+        // Nor has one that was edited away. The checkpoint has the edit from
+        // when it was taken, the shared copy from when that was written.
+        if (if (way == .transcript) task_policy.replacedInCopy(task, run) else task_policy.runSuperseded(task, run)) continue;
+        if (edit) |by| if (run.superseded_by_run_id == by.id) continue;
         try runs.append(allocator, .{
             .id = run.id,
             .at = if (run.conversation_position) |position| position -| 1 else null,
-            // What was typed reads the same in both places, pictures or not.
-            // The text of a file or a Skill is not in the history.
-            .input = switch (run.input) {
-                .text => |text| if (text.redacted) null else agent.saved_session.textInputDigest(text.value),
-                .multimodal => |media| if (media.redacted or media.skill != null or hasFile(media.attachments)) null else agent.saved_session.textInputDigest(media.text orelse ""),
-                .retry, .skill => null,
-            },
+            .input = inputDigest(run),
             .retries = run.input == .retry,
             .finished = terminal.phase != .interrupted,
             .covered = run.coverage == .covered,
@@ -235,12 +232,13 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
     const seen = try allocator.alloc(adoption.Turn, turns.turns.len);
     defer allocator.free(seen);
     for (seen, turns.turns) |*target, turn| target.* = .{ .at = turn.at, .input = turn.input };
-    const own_count = if (binding.own) |own| own.count else 0;
+    const own_count = if (edit) |by| by.conversation_position.? - 1 else if (binding.own) |own| own.count else 0;
     var result = try adoption.adopt(allocator, .{
         .way = way,
         .runs = runs.items,
         .own_count = own_count,
         .own_tail = tail: {
+            if (edit != null) break :tail .unknown;
             const own = binding.own orelse break :tail .same;
             const expected = own.tail_digest orelse break :tail .unknown;
             const found = turns.before_digest orelse break :tail .changed;
@@ -250,6 +248,7 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
         .turns = seen,
         .last_writer = task.sharing_last_writer,
         .placed_after = if (task.durable.foreign_segments.getLastOrNull()) |last| last.after_run_id orelse 0 else 0,
+        .placed_to = if (task.durable.foreign_segments.getLastOrNull()) |last| last.last_message +| 1 else 0,
     });
     defer result.deinit(allocator);
     const kept = if (result.drop_segments) 0 else task.durable.foreign_segments.items.len;
@@ -268,8 +267,44 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
     for (result.marks) |mark| if (task_state.findRun(task.durable.runs, mark.run)) |run| {
         run.shared_copy = mark.copy;
         run.noteProjectionChange();
+        if (mark.copy == .saved) task_policy.retireReplaced(task, run);
     };
+    if (edit) |by| task_policy.retireReplaced(task, by);
     if (way != .fresh) binding.published = true;
+}
+
+/// What was typed reads the same in both places, pictures or not. The text of a
+/// file or a Skill is not in the history, nor is how messages that quote
+/// something were worded together.
+fn inputDigest(run: *const task_state.RunRecord) ?[32]u8 {
+    return switch (run.input) {
+        .text => |text| if (text.redacted or text.quotes.len != 0) null else agent.saved_session.textInputDigest(text.value),
+        .multimodal => |media| if (media.redacted or media.quotes.len != 0 or media.skill != null or hasFile(media.attachments)) null else agent.saved_session.textInputDigest(media.text orelse ""),
+        .retry, .skill => null,
+    };
+}
+
+/// The edit whose rewind AgentCore could not write at first, and wrote as the
+/// Session closed: the history never heard of that. The copy ends where the
+/// edited message was to be, or goes on with it.
+fn editWrittenLater(task: *const task_state.Task, binding: *const task_state.shared_session.Binding, turns: *const agent.SavedTurns) ?*const task_state.RunRecord {
+    const own = binding.own orelse return null;
+    if (turns.count >= own.count) if (own.tail_digest) |expected| if (turns.before_digest) |found|
+        if (std.mem.eql(u8, &expected, &found)) return null;
+    var latest: u64 = 0;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| if (!task_policy.replacedInCopy(task, run)) {
+        latest = @max(latest, run.superseded_by_run_id orelse 0);
+    };
+    const edit = task_state.findRunConst(task.durable.runs, latest) orelse return null;
+    const at = (edit.conversation_position orelse return null) -| 1;
+    if (at >= own.count) return null;
+    // No edit goes back past what others wrote: that one came to nothing long
+    // ago, and somebody else went back now.
+    if (task.durable.foreign_segments.getLastOrNull()) |last| if (at <= last.last_message) return null;
+    if (turns.count == at) return edit;
+    const input = inputDigest(edit) orelse return null;
+    for (turns.turns) |turn| if (turn.at == at) return if (std.mem.eql(u8, &turn.input, &input)) edit else null;
+    return null;
 }
 
 fn hasFile(attachments: []const task_state.AttachmentRecord) bool {

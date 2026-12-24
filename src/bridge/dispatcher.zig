@@ -4992,10 +4992,13 @@ pub const Dispatcher = struct {
         const generation = self.delivery.connectedGeneration() orelse return error.NoConnection;
         var attachment_ids: [attachment_grant.max_batch_files]u64 = undefined;
         var attachment_acceptance: AttachmentGrantAcceptance = undefined;
+        var quoted: [1]product_control.quote.Message = undefined;
         const control_input: product_control.TaskRunInput = switch (input.value) {
             .text => |text| text_input: {
                 if (text.len == 0) return error.EmptyPrompt;
-                break :text_input .{ .text = text };
+                if (input.quotes.len == 0) break :text_input .{ .text = text };
+                quoted[0] = .{ .text = text, .quotes = input.quotes };
+                break :text_input .{ .quoted = &quoted };
             },
             .skill => |skill| skill_input: {
                 if (skill.skill_id.len == 0 or skill.catalog_revision.len == 0)
@@ -5005,6 +5008,7 @@ pub const Dispatcher = struct {
                     .catalog_revision = skill.catalog_revision,
                     .selection_revision = skill.selection_revision,
                     .argument_values = skill.argument_values,
+                    .quotes = input.quotes,
                 } };
             },
             .multimodal => |multimodal| multimodal_input: {
@@ -5030,6 +5034,7 @@ pub const Dispatcher = struct {
                         .catalog_revision = skill.catalog_revision,
                         .selection_revision = skill.selection_revision,
                     } else null,
+                    .quotes = input.quotes,
                     .acceptance = .{
                         .context = &attachment_acceptance,
                         .accept_fn = acceptAttachmentGrants,
@@ -5075,10 +5080,13 @@ pub const Dispatcher = struct {
         const generation = self.delivery.connectedGeneration() orelse return error.NoConnection;
         var attachment_ids: [attachment_grant.max_batch_files]u64 = undefined;
         var attachment_acceptance: AttachmentGrantAcceptance = undefined;
+        var quoted: [1]product_control.quote.Message = undefined;
         const control_input: product_control.TaskRunInput = switch (input.value) {
             .text => |text| text_input: {
                 if (text.len == 0) return error.EmptyPrompt;
-                break :text_input .{ .text = text };
+                if (input.quotes.len == 0) break :text_input .{ .text = text };
+                quoted[0] = .{ .text = text, .quotes = input.quotes };
+                break :text_input .{ .quoted = &quoted };
             },
             .skill => |skill| skill_input: {
                 if (skill.skill_id.len == 0 or skill.catalog_revision.len == 0)
@@ -5088,6 +5096,7 @@ pub const Dispatcher = struct {
                     .catalog_revision = skill.catalog_revision,
                     .selection_revision = skill.selection_revision,
                     .argument_values = skill.argument_values,
+                    .quotes = input.quotes,
                 } };
             },
             .multimodal => |multimodal| multimodal_input: {
@@ -5113,6 +5122,7 @@ pub const Dispatcher = struct {
                         .catalog_revision = skill.catalog_revision,
                         .selection_revision = skill.selection_revision,
                     } else null,
+                    .quotes = input.quotes,
                     .acceptance = .{
                         .context = &attachment_acceptance,
                         .accept_fn = acceptAttachmentGrants,
@@ -5164,10 +5174,13 @@ pub const Dispatcher = struct {
         const generation = self.delivery.connectedGeneration() orelse return error.NoConnection;
         var attachment_ids: [attachment_grant.max_batch_files]u64 = undefined;
         var attachment_acceptance: AttachmentGrantAcceptance = undefined;
+        var quoted: [1]product_control.quote.Message = undefined;
         const control_input: product_control.TaskRunInput = switch (input.value) {
             .text => |text| text_input: {
                 if (text.len == 0) return error.EmptyPrompt;
-                break :text_input .{ .text = text };
+                if (input.quotes.len == 0) break :text_input .{ .text = text };
+                quoted[0] = .{ .text = text, .quotes = input.quotes };
+                break :text_input .{ .quoted = &quoted };
             },
             // A Skill invocation is not free text, so there is nothing to edit
             // in it; the entry is never offered for one, with or without
@@ -5197,6 +5210,7 @@ pub const Dispatcher = struct {
                         .catalog_revision = skill.catalog_revision,
                         .selection_revision = skill.selection_revision,
                     } else null,
+                    .quotes = input.quotes,
                     .acceptance = .{
                         .context = &attachment_acceptance,
                         .accept_fn = acceptAttachmentGrants,
@@ -10646,11 +10660,11 @@ test "Dispatcher validates authority before domain calls and preserves committed
         }
         try std.testing.expectEqual(@as(usize, 3), drafts_harness.reads);
         for ([_]struct { []const u8, bool }{
-            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"hello\",\"attachmentsReloadRequired\":false}}}", true },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"hello\",\"quotes\":[],\"attachmentsReloadRequired\":false}}}", true },
             .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":null}", true },
             // A New task value in a Task slot, an unknown key, a missing flag.
-            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"directory\":{\"kind\":\"project_default\"},\"draft\":{\"kind\":\"text\",\"text\":\"\",\"attachmentsReloadRequired\":false},\"originalMessage\":null}}", false },
-            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"x\",\"attachmentsReloadRequired\":false,\"attachments\":[]}}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"directory\":{\"kind\":\"project_default\"},\"draft\":{\"kind\":\"text\",\"text\":\"\",\"quotes\":[],\"attachmentsReloadRequired\":false},\"originalMessage\":null}}", false },
+            .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"x\",\"quotes\":[],\"attachmentsReloadRequired\":false,\"attachments\":[]}}}", false },
             .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"},\"value\":{\"draft\":{\"kind\":\"text\",\"text\":\"x\"}}}", false },
             .{ "{\"generation\":\"GEN\",\"requestId\":\"2\",\"slot\":{\"kind\":\"task\",\"taskId\":\"7\"}}", false },
         }) |case| {

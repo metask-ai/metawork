@@ -1117,7 +1117,7 @@ fn answerSession(
         .snapshot => reply(self, method, session.snapshot()),
         .update_permission_mode => reply(self, method, session.updatePermissionMode(request.expected, request.target)),
         .conversation_bounds => reply(self, method, session.conversationBounds()),
-        .rewind_to_user_message => reply(self, method, session.rewindToUserMessage(request.position)),
+        .rewind_to_user_message => reply(self, method, if (request.prepared_run_id != 0) session.rewindForPreparedRun(request.prepared_run_id, request.position) else session.rewindToUserMessage(request.position)),
         .confirm_synced => reply(self, method, session.confirmSynced(request.content_id)),
         .saved_turns => reply(self, method, session.savedTurns(arena, request.session_id, request.from)),
         .set_instructions => reply(self, method, session.setInstructions(request)),

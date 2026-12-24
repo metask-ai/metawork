@@ -48,6 +48,7 @@ pub const PermissionReviewOutcome = runtime.PermissionReviewOutcome;
 pub const TerminalSummary = runtime.TerminalSummary;
 pub const PlanDue = runtime.PlanDue;
 pub const RunInput = runtime.RunInput;
+pub const quote = state.quote;
 pub const SkillReference = runtime.SkillReference;
 pub const selectSkillInput = runtime.selectSkillInput;
 pub const selectSkillReference = runtime.selectSkillReference;

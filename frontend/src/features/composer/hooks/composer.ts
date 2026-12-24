@@ -3,6 +3,7 @@ import type {
   AppSnapshot,
   ApprovalMode,
   InputDelivery,
+  MessageIdentity,
   ModelRef,
   RunInputSkillView,
   RunInputView,
@@ -78,6 +79,7 @@ import { automaticWorkspaceOptionId } from "../WorkspaceContextSelector.tsx";
 import { useComposerAttachments, type DraftAudience } from "./attachments.ts";
 import type { ComposerDrafts } from "./drafts.ts";
 import { handoffInput, useComposerHandoff } from "./handoff.ts";
+import { useComposerQuotes } from "./quotes.ts";
 import {
   useComposerSubmission,
   type ComposerNavigation,
@@ -169,6 +171,12 @@ export type ComposerInput = {
       scope: string;
     },
   ): boolean;
+  /** The files kept of a sent message (app layer). */
+  messageFiles(
+    taskId: string,
+    message: MessageIdentity,
+    input: RunInputView,
+  ): ConversationFile[];
   /** The slash commands that act elsewhere: a new task, the compaction. */
   slash: { newTask(): void; compact(): void };
   /** Opens the unscoped new task's draft (App's navigation). */
@@ -728,19 +736,27 @@ export function useComposer(input: ComposerInput) {
   }
 
   /**
-   * Messages the Host gave back because another application had written
-   * meanwhile go back into the input, before what was typed since. As with a
+   * Messages the Host gave back, because another application had written
+   * meanwhile or the model has no room for them, go back into the input, before what was typed since. As with a
    * stopped message, the copy in the conversation goes only once the Host has
    * recorded the draft: a failure in between leaves the text twice, never not
    * at all.
    */
   const returnedToDraft = useRef(new Set<string>());
+  const returnFileRef = useRef<
+    (file: ConversationFile) => Promise<FileReferenceResult>
+  >(async () => "edit_unavailable");
   const returned = newTaskDraftActive ? [] : returnedMessages(activeTask);
   const returnedKey = returned
     .map((record) => record.submission.operationId)
     .join(",");
+  // A Skill's draft holds arguments, and takes no text before them: what comes
+  // back waits until it has gone.
   const returnedReady =
-    returnedKey !== "" && taskDrafts.ready && !bridgeUnavailable;
+    returnedKey !== "" &&
+    taskDrafts.ready &&
+    !bridgeUnavailable &&
+    composerDraft.kind !== "skill";
   useEffect(() => {
     const taskId = activeTask?.id;
     if (!returnedReady || !taskId) return;
@@ -757,6 +773,17 @@ export function useComposer(input: ComposerInput) {
         .persistDraft(taskId, next.draft)
         .catch(() => false);
       if (!recorded) return;
+      // A refused message's files go in after its text, each a copy the Host
+      // makes of the one it kept. Until then, and for one that cannot be had
+      // any more, the draft says that they are to be chosen again.
+      for (const { refusedInput, input: sent, submission } of waiting)
+        if (refusedInput && next.operationIds.includes(submission.operationId))
+          for (const file of input.messageFiles(
+            taskId,
+            { kind: "submission", operationId: submission.operationId },
+            sent,
+          ))
+            await returnFileRef.current(file);
       for (const operationId of next.operationIds)
         await client.tasks
           .deleteInput(taskId, operationId)
@@ -771,7 +798,9 @@ export function useComposer(input: ComposerInput) {
     input: RunInputView,
   ): ComposerDraft | null {
     if (input.kind === "retry" || input.redacted) return null;
-    if (input.kind === "text") return { kind: "text", text: input.text };
+    const quotes = input.quotes ?? [];
+    if (input.kind === "text")
+      return { kind: "text", text: input.text, quotes };
     // The attachments were consumed by the Run: their files are chosen again,
     // and a selected Skill comes back as a Skill draft holding the text.
     if (input.kind === "multimodal")
@@ -780,17 +809,20 @@ export function useComposer(input: ComposerInput) {
             kind: "skill",
             ...skillSelectionFromRunInput(input.skill),
             argumentValues: input.text ? [input.text] : [],
+            quotes,
             attachmentsReloadRequired: true,
           }
         : {
             kind: "text",
             text: input.text ?? "",
+            quotes,
             attachmentsReloadRequired: true,
           };
     return {
       kind: "skill",
       ...skillSelectionFromRunInput(input),
       argumentValues: input.argumentValues,
+      quotes,
     };
   }
   function skillSelectionFromRunInput(
@@ -916,6 +948,22 @@ export function useComposer(input: ComposerInput) {
         return;
     }
   }
+  const composerLocked = Boolean(
+    handoffLocked ||
+    // The stored draft is still on its way: editing now would replace it.
+    !(newTaskDraftActive ? newTaskDrafts.ready : taskDrafts.ready) ||
+    (selectedTaskSummary &&
+      (selectedTaskSummary.archived ||
+        selectedTaskSummary.deletionStatus === "deleting" ||
+        selectedTaskSummary.lifecycle === "closing")),
+  );
+  /** Whether the shown Task's draft can be written, quotes included. */
+  const quotesAvailable =
+    taskCanCompose && !newTaskDraftActive && !composerLocked;
+  const quotes = useComposerQuotes({
+    drafts: input.drafts,
+    textarea: composer,
+  });
   const fileReferenceAudience = attachmentAudience.current;
   const fileReferenceAllowed =
     taskCanCompose &&
@@ -967,6 +1015,7 @@ export function useComposer(input: ComposerInput) {
       signal,
     );
   }
+  returnFileRef.current = (file) => chooseConversationFile(file, file.name);
   const prepareFileReferenceRef = useRef(prepareFileReference);
   prepareFileReferenceRef.current = prepareFileReference;
   /** Sends the draft; `delivery` is the user's choice while a Run runs. */
@@ -1158,15 +1207,6 @@ export function useComposer(input: ComposerInput) {
           },
         }
       : undefined;
-  const composerLocked = Boolean(
-    handoffLocked ||
-    // The stored draft is still on its way: editing now would replace it.
-    !(newTaskDraftActive ? newTaskDrafts.ready : taskDrafts.ready) ||
-    (selectedTaskSummary &&
-      (selectedTaskSummary.archived ||
-        selectedTaskSummary.deletionStatus === "deleting" ||
-        selectedTaskSummary.lifecycle === "closing")),
-  );
   return {
     projects,
     taskIdentityPending,
@@ -1230,6 +1270,9 @@ export function useComposer(input: ComposerInput) {
     applyStarterPrompt,
     startWithSkill,
     fileReferenceAllowed,
+    quotesAvailable,
+    addQuotes: quotes.add,
+    quoteNotice: quotes.notice,
     chooseConversationFile,
     prepareFileReferenceRef,
     slashCommands,

@@ -6,17 +6,24 @@
 // is reported at once and answered only by `release`.
 // Each line on stdin is answered with one line: the turns the last turn
 // request carried, in order, and how many summaries were asked for so far.
+// `request` is also told which turns the summary in that request was made of.
+// A summary names them as #01, which is not the way a turn is said.
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { protocolTextSse, protocolToolSse } from "./provider_protocol.mjs";
 
 const marker = /\b(?:Turn|Edited) \d\d\b/g;
+const summaryOf = (text) => {
+  const names = text.match(/Summary of the older turns\.((?: #\d\d)*)/)?.[1];
+  return names?.match(/#\d\d/g) ?? [];
+};
 let inputTokens = 1;
 let steps = { count: 0, at: 0, tokens: 0 };
 let step = 0;
 let calls = 0;
 let turns = [];
 let summaries = 0;
+let summarized = [];
 let held = null;
 
 const server = createServer((request, response) => {
@@ -28,10 +35,17 @@ const server = createServer((request, response) => {
     response.writeHead(200, { "content-type": "text/event-stream" });
     if (tools.length === 0) {
       summaries += 1;
-      response.end(protocolTextSse("anthropic", "Summary of the older turns."));
+      const older = JSON.stringify(messages);
+      const made = [...summaryOf(older), ...(older.match(marker) ?? [])];
+      const names = made.map((turn) => ` #${turn.slice(-2)}`).join("");
+      response.end(
+        protocolTextSse("anthropic", `Summary of the older turns.${names}`),
+      );
       return;
     }
-    turns = JSON.stringify(messages).match(marker) ?? [];
+    const carried = JSON.stringify(messages);
+    turns = carried.match(marker) ?? [];
+    summarized = summaryOf(carried);
     const working = step < steps.count;
     const reported = working && (step += 1) === steps.at;
     if (working) calls += 1;
@@ -67,7 +81,11 @@ commands.on("line", (line) => {
     step = 0;
   }
   process.stdout.write(
-    JSON.stringify({ turns: turns.join(","), summaries }) + "\n",
+    JSON.stringify({
+      turns: turns.join(","),
+      summaries,
+      ...(command === "request" ? { summarized: summarized.join(",") } : {}),
+    }) + "\n",
   );
 });
 commands.on("close", () => {

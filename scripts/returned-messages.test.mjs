@@ -20,7 +20,8 @@ const text = (value, redacted = false) => ({
   text: value,
   redacted,
 });
-const draft = (value) => ({ kind: "text", text: value });
+const draft = (value, quotes = []) => ({ kind: "text", text: value, quotes });
+const quote = (text, source = "assistant") => ({ source, text });
 
 test("only messages the conversation went on without come back", () => {
   const back = record("a", text("one"));
@@ -46,11 +47,119 @@ test("messages come back in order, before what was typed since, whole", () => {
     draft: draft(" one\n\n\ntwo\n\n typed "),
     operationIds: ["a", "b"],
   });
-  const files = { kind: "multimodal", text: "typed", attachments: [{ id: 1 }] };
+  const files = {
+    kind: "multimodal",
+    text: "typed",
+    attachments: [{ id: 1 }],
+    quotes: [],
+  };
   assert.deepEqual(draftWithReturned([returned[1]], files).draft, {
     ...files,
     text: "two\n\ntyped",
   });
+});
+
+const refused = (operationId, input, overrides = {}) => ({
+  id: operationId,
+  submission: { operationId },
+  input,
+  refusedInput: {
+    kind: "message_too_long",
+    returned: true,
+    replacedTurnGone: false,
+    goBackTo: null,
+    ...overrides,
+  },
+});
+
+test("a message the model has no room for comes back once, whatever was typed since", () => {
+  const long = refused("a", text("far too long"));
+  const task = {
+    inputSubmissions: [],
+    runs: [
+      { id: "1", submission: { operationId: "x" }, input: text("said") },
+      long,
+      refused("b", text("back already"), { returned: false }),
+      { ...refused("c", text("no way back")), submission: null },
+    ],
+  };
+  const { id: _run, ...message } = long;
+  assert.deepEqual(returnedMessages(task), [message]);
+  assert.deepEqual(draftWithReturned([long], draft("typed")), {
+    draft: draft("far too long\n\ntyped"),
+    operationIds: ["a"],
+  });
+  // What cannot be put into the input whole stays where it is.
+  for (const input of [
+    text("****", true),
+    { kind: "skill", redacted: false, argumentValues: ["x"] },
+    {
+      kind: "multimodal",
+      text: "x",
+      redacted: false,
+      skill: { displayName: "PDF" },
+      attachments: [],
+    },
+  ])
+    assert.equal(
+      draftWithReturned([refused("d", input)], draft("typed")),
+      null,
+    );
+});
+
+test("a refused message with files comes back with its text, and says the files are to be chosen again", () => {
+  const files = (value) =>
+    refused("a", {
+      kind: "multimodal",
+      text: value,
+      redacted: false,
+      skill: null,
+      attachments: [{ displayName: "plan.png" }],
+    });
+  assert.deepEqual(draftWithReturned([files("look")], draft("")).draft, {
+    ...draft("look"),
+    attachmentsReloadRequired: true,
+  });
+  assert.deepEqual(draftWithReturned([files(null)], draft("typed")).draft, {
+    ...draft("typed"),
+    attachmentsReloadRequired: true,
+  });
+});
+
+test("a refused message comes back with what it quotes, with files or without", () => {
+  const files = {
+    kind: "multimodal",
+    text: "look",
+    redacted: false,
+    skill: null,
+    attachments: [{ displayName: "plan.png" }],
+  };
+  for (const [input, expected] of [
+    [text("far too long"), draft("far too long\n\ntyped")],
+    [files, { ...draft("look\n\ntyped"), attachmentsReloadRequired: true }],
+    [
+      { ...files, text: null },
+      { ...draft("typed"), attachmentsReloadRequired: true },
+    ],
+  ]) {
+    const back = refused("a", { ...input, quotes: [quote("p")] });
+    const first = draftWithReturned([back], draft("typed", [quote("r")]));
+    assert.deepEqual(first, {
+      draft: { ...expected, quotes: [quote("p"), quote("r")] },
+      operationIds: ["a"],
+    });
+    // The Host still has its copy: nothing is put in twice.
+    assert.deepEqual(draftWithReturned([back], first.draft), first);
+    // More quotes than one message may have: it stays where it is, whole.
+    const many = Array.from({ length: 8 }, (_, index) => quote(String(index)));
+    assert.equal(
+      draftWithReturned(
+        [refused("a", { ...input, quotes: many })],
+        draft("typed", [quote("r")]),
+      ),
+      null,
+    );
+  }
 });
 
 test("a message that came back already is not put in twice", () => {
@@ -63,6 +172,49 @@ test("a message that came back already is not put in twice", () => {
   assert.equal(
     draftWithReturned(returned, draft("one more")).draft.text,
     "one\n\none more",
+  );
+});
+
+test("what a message quotes comes back with it, once, before what was quoted since", () => {
+  const quoting = (operationId, value, ...quotes) =>
+    record(operationId, { ...text(value), quotes });
+  const returned = [
+    quoting("a", "one", quote("p")),
+    record("b", text("two")),
+    quoting("c", "three", quote("q", "user")),
+  ];
+  const expected = {
+    draft: draft("one\n\ntwo\n\nthree\n\ntyped", [
+      quote("p"),
+      quote("q", "user"),
+      quote("r"),
+    ]),
+    operationIds: ["a", "b", "c"],
+  };
+  const first = draftWithReturned(returned, draft("typed", [quote("r")]));
+  assert.deepEqual(first, expected);
+  // The Host still has its copy: nothing is put in twice.
+  assert.deepEqual(draftWithReturned(returned, first.draft), expected);
+  // Only the text is back: what it quotes still comes.
+  assert.deepEqual(
+    draftWithReturned([returned[0]], draft("one")).draft,
+    draft("one", [quote("p")]),
+  );
+  // With more quotes than one message may have, it stays where it is, whole.
+  const many = Array.from({ length: 8 }, (_, index) => quote(String(index)));
+  assert.deepEqual(
+    draftWithReturned(
+      [quoting("a", "one", ...many), returned[1]],
+      draft("typed", [quote("r")]),
+    ),
+    { draft: draft("two\n\ntyped", [quote("r")]), operationIds: ["b"] },
+  );
+  assert.equal(
+    draftWithReturned(
+      [quoting("a", "one", ...many)],
+      draft("typed", [quote("r")]),
+    ),
+    null,
   );
 });
 

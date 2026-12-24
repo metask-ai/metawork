@@ -1920,8 +1920,10 @@ pub const Runtime = struct {
             // still counts from there, in what it had no newer one of.
             const told = success.description.told;
             const floor = session_options.operation_id_floor;
+            // One made right behind a Run that was left out names that Run.
+            if (told.last_run_id > options.expectation.last_run_id) session.left_out_run_id = told.last_run_id;
             session.opened_at = .{
-                .last_run_id = if (told.last_run_id == options.expectation.last_run_id) 0 else floor.last_run_id,
+                .last_run_id = if (told.last_run_id >= options.expectation.last_run_id) 0 else floor.last_run_id,
                 .last_compact_id = if (told.last_compact_id == options.expectation.last_compact_id) 0 else floor.last_compact_id,
             };
             success.deinitMetadata();

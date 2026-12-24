@@ -331,6 +331,13 @@ pub const Access = struct {
         return self.get().rewindToUserMessage(position -| self.numbering.offset);
     }
 
+    /// As the last step before the Run `prepared` begins.
+    pub fn rewindForPreparedRun(self: *Access, prepared: u64, position: u64) !agent.RewindOutcome {
+        if (position != 0 and position <= self.numbering.boundary)
+            return .{ .refused = .{ .refusal = .compacted, .source = .host } };
+        return self.get().rewindForPreparedRun(prepared, position -| self.numbering.offset);
+    }
+
     pub fn setInstructions(self: *Access, instructions: agent.Instructions) !agent.InstructionsApplied {
         return self.get().setInstructions(instructions);
     }

@@ -1,4 +1,5 @@
 import type { ToolIdentity } from "../../components/connector-tool-name.ts";
+import type { MessageQuote } from "../../contracts/message-quotes.ts";
 import type {
   RunProcessPage,
   RunView,
@@ -112,6 +113,13 @@ function inputText(run: RunView) {
   }
 }
 
+/** What a message quotes, each passage named as a file it attaches is. */
+function quoted(quotes: readonly MessageQuote[] | undefined): Block[] {
+  return (quotes ?? []).flatMap((quote) =>
+    text(`[quote: ${quote.source}]\n${quote.text}`),
+  );
+}
+
 function text(value: string): Block[] {
   return value.trim() ? [{ type: "text", text: value }] : [];
 }
@@ -158,10 +166,19 @@ export async function buildTranscript(
   const turns: TranscriptRow[][] = [];
   for (const run of runs) {
     const messages: Message[] = [];
-    messages.push({ role: "user", blocks: text(inputText(run)) });
+    messages.push({
+      role: "user",
+      blocks: [
+        ...quoted(run.input.kind === "retry" ? undefined : run.input.quotes),
+        ...text(inputText(run)),
+      ],
+    });
     for (const input of run.additionalInputs)
       if (input.state === "adopted")
-        messages.push({ role: "user", blocks: text(input.text) });
+        messages.push({
+          role: "user",
+          blocks: [...quoted(input.quotes), ...text(input.text)],
+        });
     const tools =
       run.toolLog.count === "0" ? [] : await readTools(read, taskId, run.id);
     const assistant: Block[] = run.output.commentary.flatMap(text);

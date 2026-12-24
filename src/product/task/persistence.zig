@@ -1342,6 +1342,14 @@ pub const AdditionalInputWire = struct {
     state: []const u8,
     transferred_to_run_id: ?u64 = null,
     submission: ?SubmissionWire = null,
+    quotes: ?[]const QuoteWire = null,
+};
+
+/// A passage a message quotes. A message without any has no `quotes`, which
+/// is also how every message written before they existed reads.
+pub const QuoteWire = struct {
+    source: []const u8,
+    text: []const u8,
 };
 
 pub const RunInputWire = struct {
@@ -1354,6 +1362,7 @@ pub const RunInputWire = struct {
     argument_values: ?[][]const u8,
     attachments: ?[]AttachmentWire = null,
     redacted: bool,
+    quotes: ?[]const QuoteWire = null,
 };
 
 pub const AttachmentWire = struct {
@@ -1587,11 +1596,10 @@ pub fn deinitTaskWires(allocator: std.mem.Allocator, tasks: []TaskWire) void {
     for (tasks) |task| {
         for (task.runs) |run| {
             freeOutputWires(allocator, run.outputs);
-            if (run.input.argument_values) |values| allocator.free(values);
-            if (run.input.attachments) |items| allocator.free(items);
+            freeInputWire(allocator, run.input);
             for (run.tools) |tool|
                 if (tool.file_refs) |references| allocator.free(references);
-            allocator.free(run.additional_inputs);
+            freeAdditionalWires(allocator, run.additional_inputs);
             allocator.free(run.thinking);
             allocator.free(run.tools);
             allocator.free(run.unfinished_tools);
@@ -1650,11 +1658,10 @@ pub fn projectTask(
     var run_index: usize = 0;
     errdefer for (runs[0..run_index]) |run| {
         freeOutputWires(allocator, run.outputs);
-        if (run.input.argument_values) |values| allocator.free(values);
-        if (run.input.attachments) |items| allocator.free(items);
+        freeInputWire(allocator, run.input);
         for (run.tools) |tool|
             if (tool.file_refs) |references| allocator.free(references);
-        allocator.free(run.additional_inputs);
+        freeAdditionalWires(allocator, run.additional_inputs);
         allocator.free(run.thinking);
         allocator.free(run.tools);
         allocator.free(run.unfinished_tools);
@@ -1960,7 +1967,9 @@ fn projectInput(allocator: std.mem.Allocator, record: task_state.RunInputRecord)
     errdefer if (argument_values) |values| allocator.free(values);
     var attachments: ?[]AttachmentWire = null;
     errdefer if (attachments) |items| allocator.free(items);
-    return switch (record) {
+    const quotes = try projectQuotes(allocator, record.quoted());
+    errdefer if (quotes) |items| allocator.free(items);
+    var wire: RunInputWire = switch (record) {
         .retry => .{
             .kind = "retry",
             .text = null,
@@ -2034,11 +2043,59 @@ fn projectInput(allocator: std.mem.Allocator, record: task_state.RunInputRecord)
             };
         },
     };
+    wire.quotes = quotes;
+    return wire;
+}
+
+/// Borrows the texts from the record, which outlives the projection.
+fn projectQuotes(allocator: std.mem.Allocator, records: []const task_state.quote.Record) std.mem.Allocator.Error!?[]const QuoteWire {
+    if (records.len == 0) return null;
+    const items = try allocator.alloc(QuoteWire, records.len);
+    for (items, records) |*target, record| target.* = .{ .source = @tagName(record.source), .text = record.text };
+    return items;
+}
+
+fn restoreQuotes(projection: RestoreProjection, wire: ?[]const QuoteWire) RestoreError![]task_state.quote.Record {
+    const items = wire orelse return &.{};
+    const records = try projection.allocator.alloc(task_state.quote.Record, items.len);
+    errdefer projection.allocator.free(records);
+    var initialized: usize = 0;
+    errdefer for (records[0..initialized]) |record| projection.free(record.text);
+    for (items, records) |item, *record| {
+        record.* = .{
+            .source = parseEnum(task_state.quote.Source, item.source) orelse return error.TaskStoreCorrupt,
+            .text = try projection.copy(item.text, projection.limits.max_user_message_bytes),
+        };
+        initialized += 1;
+    }
+    return records;
+}
+
+fn freeRestoredQuotes(projection: RestoreProjection, records: []const task_state.quote.Record) void {
+    for (records) |record| projection.free(record.text);
+    projection.allocator.free(records);
+}
+
+/// Messages merged into one Run keep all their quotes, so a Run's input may
+/// hold more than one message may.
+fn validateQuotes(wire: ?[]const QuoteWire, messages: usize, limits: Limits) !void {
+    const items = wire orelse return;
+    if (items.len == 0 or items.len > messages * task_state.quote.max_per_message) return error.Invalid;
+    for (items) |item| {
+        if (parseEnum(task_state.quote.Source, item.source) == null or
+            !validText(item.text, limits.max_user_message_bytes, false)) return error.Invalid;
+    }
 }
 
 fn freeInputWire(allocator: std.mem.Allocator, input: RunInputWire) void {
+    if (input.quotes) |items| allocator.free(items);
     if (input.argument_values) |values| allocator.free(values);
     if (input.attachments) |items| allocator.free(items);
+}
+
+fn freeAdditionalWires(allocator: std.mem.Allocator, wires: []const AdditionalInputWire) void {
+    for (wires) |record| if (record.quotes) |items| allocator.free(items);
+    allocator.free(wires);
 }
 
 fn submissionWire(record: *const task_state.Submission) SubmissionWire {
@@ -2066,6 +2123,7 @@ fn projectRun(
     const additional_inputs = try allocator.alloc(AdditionalInputWire, additional_count);
     errdefer allocator.free(additional_inputs);
     var additional_index: usize = 0;
+    errdefer for (additional_inputs[0..additional_index]) |item| if (item.quotes) |items| allocator.free(items);
     for (run.additional_inputs) |*entry| if (entry.*) |*record| {
         additional_inputs[additional_index] = .{
             .id = record.id,
@@ -2079,6 +2137,7 @@ fn projectRun(
             .state = @tagName(record.state),
             .transferred_to_run_id = record.transferred_to_run_id,
             .submission = if (record.submission) |*value| submissionWire(value) else null,
+            .quotes = try projectQuotes(allocator, record.quotes),
         };
         additional_index += 1;
     };
@@ -2750,6 +2809,7 @@ fn restoreRun(projection: RestoreProjection, task_id: u64, wire: RunWire) Restor
     var restored_additional: usize = 0;
     errdefer for (additional[0..restored_additional]) |entry| {
         projection.free(entry.?.text);
+        freeRestoredQuotes(projection, entry.?.quotes);
         projection.release_bytes_fn(projection.context, task_state.additional_input_projection_bytes);
     };
     for (wire.additional_inputs, 0..) |record, index| {
@@ -2757,11 +2817,16 @@ fn restoreRun(projection: RestoreProjection, task_id: u64, wire: RunWire) Restor
         const input_state = parseEnum(task_state.AdditionalInputState, record.state) orelse return error.TaskStoreCorrupt;
         try projection.reserve_bytes_fn(projection.context, task_state.additional_input_projection_bytes);
         errdefer projection.release_bytes_fn(projection.context, task_state.additional_input_projection_bytes);
+        const text = try projection.copy(record.text, projection.limits.max_user_message_bytes);
+        errdefer projection.free(text);
+        const quotes = try restoreQuotes(projection, record.quotes);
+        errdefer freeRestoredQuotes(projection, quotes);
         var message: task_state.AdditionalInput = .{
             .id = record.id,
             .after_output_count = record.after_output_count,
             .operation_id_len = @intCast(record.operation_id.len),
-            .text = try projection.copy(record.text, projection.limits.max_user_message_bytes),
+            .text = text,
+            .quotes = quotes,
             .redacted = record.redacted,
             .sequence = record.sequence,
             .adopted_turn = record.adopted_turn,
@@ -3072,11 +3137,14 @@ fn restoreRunInput(
     wire: RunInputWire,
 ) RestoreError!task_state.RunInputRecord {
     if (std.mem.eql(u8, wire.kind, "retry")) return .retry;
+    const quotes = try restoreQuotes(projection, wire.quotes);
+    errdefer freeRestoredQuotes(projection, quotes);
     if (std.mem.eql(u8, wire.kind, "text")) return .{ .text = .{
         .value = try projection.copy(
             wire.text orelse return error.TaskStoreCorrupt,
             projection.limits.max_user_message_bytes,
         ),
+        .quotes = quotes,
         .redacted = wire.redacted,
     } };
     if (std.mem.eql(u8, wire.kind, "multimodal")) {
@@ -3131,6 +3199,7 @@ fn restoreRunInput(
             .text = text,
             .attachments = items,
             .skill = skill,
+            .quotes = quotes,
             .redacted = wire.redacted,
         } };
     }
@@ -3170,6 +3239,7 @@ fn restoreRunInput(
         .invocation_name = invocation_name,
         .display_name = display_name,
         .argument_values = values,
+        .quotes = quotes,
         .redacted = wire.redacted,
     } };
 }
@@ -3618,6 +3688,7 @@ fn deinitRestoredRunInput(
     projection: RestoreProjection,
     input: *task_state.RunInputRecord,
 ) void {
+    freeRestoredQuotes(projection, input.quoted());
     switch (input.*) {
         .retry => {},
         .text => |text| projection.free(text.value),
@@ -3668,6 +3739,7 @@ fn deinitRestoredRun(projection: RestoreProjection, run: *task_state.RunRecord) 
     deinitRestoredRunInput(projection, &run.input);
     for (run.additional_inputs) |entry| if (entry) |record| {
         projection.free(record.text);
+        freeRestoredQuotes(projection, record.quotes);
         projection.release_bytes_fn(projection.context, task_state.additional_input_projection_bytes);
     };
     projection.allocator.free(run.additional_inputs);
@@ -4777,6 +4849,7 @@ fn validateTask(allocator: std.mem.Allocator, task: TaskWire, limits: Limits) !v
             if (record.id <= previous_input_id or record.operation_id.len == 0 or record.operation_id.len > 64 or
                 !validText(record.text, limits.max_user_message_bytes, true) or
                 !oneOf(record.state, &.{ "pending", "adopted", "unadopted", "unknown", "transferred" })) return error.Invalid;
+            try validateQuotes(record.quotes, 1, limits);
             if (record.transferred_to_run_id) |target_id| {
                 if (!std.mem.eql(u8, record.state, "transferred") or target_id <= run.id or
                     run.outcome == null or !std.mem.eql(u8, run.outcome.?, "completed"))
@@ -5152,10 +5225,11 @@ fn validateRunInput(input: RunInputWire, limits: Limits) !void {
     if (std.mem.eql(u8, input.kind, "retry")) {
         if (input.text != null or input.skill_id != null or input.catalog_revision != null or
             input.invocation_name != null or input.display_name != null or
-            input.argument_values != null or input.attachments != null or input.redacted)
+            input.argument_values != null or input.attachments != null or input.redacted or input.quotes != null)
             return error.Invalid;
         return;
     }
+    try validateQuotes(input.quotes, agent.max_submitted_inputs, limits);
     if (std.mem.eql(u8, input.kind, "text")) {
         if (input.skill_id != null or input.catalog_revision != null or
             input.invocation_name != null or input.display_name != null or
@@ -7384,6 +7458,62 @@ test "a stored identity that MetaWork would not mint is a corrupt record" {
     try std.testing.expectError(error.TaskStoreCorrupt, restoreTestTask(&arena, mediaTestTask(&mismatched)));
 }
 
+test "a stored message keeps what it quotes, and one written before quotes has none" {
+    const quotes = [_]QuoteWire{ .{ .source = "assistant", .text = "a\nb" }, .{ .source = "inbox", .text = "Ana" } };
+    var attachments = [_]AttachmentWire{.{ .kind = "file", .format = null, .display_name = "sales.xlsx", .size_bytes = 2403, .redacted = false }};
+    var arguments = [_][]const u8{"sum it"};
+    const multimodal = mediaTestTask(&attachments).runs[0].input;
+    var text = multimodal;
+    text.kind = "text";
+    text.attachments = null;
+    var skill = text;
+    skill.kind = "skill";
+    skill.text = null;
+    skill.skill_id = "id";
+    skill.catalog_revision = "1";
+    skill.invocation_name = "xlsx";
+    skill.display_name = "XLSX";
+    skill.argument_values = &arguments;
+    for ([_]RunInputWire{ text, multimodal, skill }) |kind| {
+        var task = mediaTestTask(&attachments);
+        task.runs[0].input = kind;
+        task.runs[0].input.quotes = &quotes;
+        try validateRunInput(task.runs[0].input, testLimits());
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const restored = try restoreTestTask(&arena, task);
+        const kept = restored.durable.runs[0].?.input.quoted();
+        try std.testing.expectEqual(@as(usize, 2), kept.len);
+        try std.testing.expectEqual(task_state.quote.Source.inbox, kept[1].source);
+        const wire = try projectInput(std.testing.allocator, restored.durable.runs[0].?.input);
+        defer freeInputWire(std.testing.allocator, wire);
+        try std.testing.expectEqualStrings(kind.kind, wire.kind);
+        try std.testing.expectEqualStrings("a\nb", wire.quotes.?[0].text);
+        try std.testing.expectEqualStrings("inbox", wire.quotes.?[1].source);
+        // The row says so only when there is something.
+        try std.testing.expect(try security.contains(std.testing.allocator, wire, "Ana"));
+        task.runs[0].input.quotes = null;
+        const plain = try restoreTestTask(&arena, task);
+        try std.testing.expectEqual(@as(usize, 0), plain.durable.runs[0].?.input.quoted().len);
+    }
+    for ([_][]const QuoteWire{
+        &.{},
+        &.{.{ .source = "tool", .text = "a" }},
+        &.{.{ .source = "user", .text = "" }},
+        &.{.{ .source = "user", .text = "\xff" }},
+    }) |invalid| try std.testing.expectError(error.Invalid, validateQuotes(invalid, 1, testLimits()));
+    const nine: [task_state.quote.max_per_message + 1]QuoteWire = @splat(quotes[0]);
+    try std.testing.expectError(error.Invalid, validateQuotes(&nine, 1, testLimits()));
+    try validateQuotes(&nine, 2, testLimits());
+    // As 0.3.11 wrote it, without the key at all.
+    const old =
+        \\{"kind":"text","text":"hi","skill_id":null,"catalog_revision":null,"invocation_name":null,"display_name":null,"argument_values":null,"attachments":null,"redacted":false}
+    ;
+    const parsed = try std.json.parseFromSlice(RunInputWire, std.testing.allocator, old, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.quotes == null);
+}
+
 test "a multimodal row names its selected Skill with all four identity fields or none" {
     const skill_id = "0123456789abcdef" ** 4;
     var attachments = [_]AttachmentWire{.{ .kind = "file", .format = null, .display_name = "sales.xlsx", .size_bytes = 2403, .redacted = false }};
@@ -7949,6 +8079,34 @@ fn restoreHistoryAllocationCase(allocator: std.mem.Allocator, with_model_error: 
     const after = try std.json.Stringify.valueAlloc(allocator, projected, .{});
     defer allocator.free(after);
     try std.testing.expectEqualStrings(before, after);
+}
+
+test "why a message was not taken in is read back whole: its code, its words and that nothing was sent" {
+    const allocator = std.testing.allocator;
+    var memory: RestoreTestMemory = .{ .allocator = allocator };
+    const projection = memory.projection();
+    var wire = reviewTestRun();
+    wire.model_error = .{
+        .run_id = 7,
+        .category = .context_window,
+        .message = "The message is about 402K tokens. The model takes at most 197K tokens.",
+        .code = "message_exceeds_context_window",
+        .type = null,
+        .request_id = null,
+        .http_status = null,
+        .retry = .not_retryable,
+        .retry_after_ms = null,
+        .attempts = 0,
+        .truncated = false,
+        .host_redacted = false,
+        .host_truncated = false,
+    };
+    var restored = try restoreRun(projection, 1, wire);
+    defer deinitRestoredRun(projection, &restored);
+    const kept = restored.terminal_payload.model_error.?.detail.view();
+    try std.testing.expectEqualStrings(wire.model_error.?.code.?, kept.code.?);
+    try std.testing.expectEqualStrings(wire.model_error.?.message, kept.message);
+    try std.testing.expectEqual(0, kept.attempts);
 }
 
 test "a Run carries an execution loss only where every layer allows one" {

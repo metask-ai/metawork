@@ -1,48 +1,105 @@
-import type { TaskView, WaitingInputView } from "../../contracts/contracts.ts";
+import type {
+  RunView,
+  TaskView,
+  WaitingInputView,
+} from "../../contracts/contracts.ts";
+import {
+  maxMessageQuotes,
+  type MessageQuote,
+} from "../../contracts/message-quotes.ts";
 import type { ComposerDraft } from "./slash.ts";
 
+type Returned = {
+  submission: { operationId: string };
+  input: RunView["input"];
+  refusedInput?: RunView["refusedInput"];
+};
+
 /**
- * Messages the Host did not send because the conversation had gone on
- * elsewhere, oldest first. They belong back in the input: the user reads
- * what is new and sends again.
+ * Messages that belong back in the input, oldest first: those the Host did not
+ * send because the conversation had gone on elsewhere, which the user sends
+ * again after reading what is new, and those the model has no room for, which
+ * the user shortens.
  */
-export function returnedMessages(task: TaskView | null): WaitingInputView[] {
-  return (task?.inputSubmissions ?? []).filter(
+export function returnedMessages(task: TaskView | null): Returned[] {
+  const refused = (task?.runs ?? []).flatMap((run) =>
+    run.refusedInput?.returned && run.submission !== null
+      ? [
+          {
+            submission: run.submission,
+            input: run.input,
+            refusedInput: run.refusedInput,
+          },
+        ]
+      : [],
+  );
+  const moved: WaitingInputView[] = (task?.inputSubmissions ?? []).filter(
     (record) =>
       record.state === "failed" && record.reason === "conversation_moved_on",
   );
+  return [...refused, ...moved];
 }
 
 /**
  * The draft with those messages before what was typed since, and which of
  * them it holds; null when it can hold none. Not a character of either is
  * dropped: a message whose text is not all here (it was redacted, or it had
- * files or a Skill) stays in the conversation, where it can be sent again.
+ * files or a Skill), or with more quotes than one message may have here, stays
+ * in the conversation, where it can be sent again. What a message quotes comes
+ * back with it. One the model has no room for cannot be sent again: its text
+ * comes back first, and the draft says that its files are to be chosen again
+ * until they are back too.
  *
  * A text the draft begins with already came back once, and the Host has not
  * let go of its copy: it is not put in twice.
  */
 export function draftWithReturned(
-  returned: readonly WaitingInputView[],
+  returned: readonly Returned[],
   draft: ComposerDraft,
 ): { draft: ComposerDraft; operationIds: string[] } | null {
   // A Skill's draft holds arguments, not a text to write before.
   if (draft.kind === "skill") return null;
   const texts: string[] = [];
+  let quotes: MessageQuote[] = [];
+  let typed = draft.quotes;
   const operationIds: string[] = [];
-  for (const { input, submission } of returned) {
-    if (input.kind !== "text" || input.redacted) continue;
-    texts.push(input.text);
+  let filesLeft = false;
+  for (const { input, submission, refusedInput } of returned) {
+    const withFiles =
+      refusedInput !== undefined &&
+      input.kind === "multimodal" &&
+      input.skill === null;
+    if ((input.kind !== "text" && !withFiles) || input.redacted) continue;
+    const back = [...quotes, ...(input.quotes ?? [])];
+    const others = draft.quotes.filter(
+      (own) =>
+        !back.some(
+          ({ source, text }) => source === own.source && text === own.text,
+        ),
+    );
+    if (back.length + others.length > maxMessageQuotes) continue;
+    quotes = back;
+    typed = others;
+    if (input.text) texts.push(input.text);
+    if (withFiles && input.attachments.length > 0) filesLeft = true;
     operationIds.push(submission.operationId);
   }
   if (operationIds.length === 0) return null;
   const before = texts.join("\n\n");
-  if (draft.text === before || draft.text.startsWith(`${before}\n\n`))
-    return { draft, operationIds };
+  const isBack =
+    before === "" ||
+    draft.text === before ||
+    draft.text.startsWith(`${before}\n\n`);
+  const text = draft.text === "" ? before : `${before}\n\n${draft.text}`;
+  const marked: ComposerDraft =
+    filesLeft && draft.kind === "text"
+      ? { ...draft, attachmentsReloadRequired: true }
+      : draft;
   return {
     draft: {
-      ...draft,
-      text: draft.text === "" ? before : `${before}\n\n${draft.text}`,
+      ...marked,
+      text: isBack ? draft.text : text,
+      quotes: [...quotes, ...typed],
     },
     operationIds,
   };

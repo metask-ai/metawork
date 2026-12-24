@@ -22,6 +22,11 @@
 //!    every time, and its card offers nothing to remember.
 //! 7. The sessions shared with MetaCodes are closed to Write, in a directory
 //!    named with parentheses too, and the write lands without those rules.
+//! 8. An answer remembered for a write holds for that Task, that file and that
+//!    tool, through a mode change and a restart.
+//! 9. A fork Skill keeps the mode it started in; the Run around it goes on in
+//!    the one it was switched to.
+//! 10. A call that names an argument twice runs nothing and asks nobody.
 const f = @import("lifecycle_fixture");
 const std = f.std;
 const control_api = f.product_control;
@@ -127,6 +132,34 @@ fn configureProvider(control: *control_api.Runtime, endpoint: []const u8) !void 
     try std.testing.expect(control.custom_providers.rememberPreference(.{ .source_id = id, .model_id = model }).accepted);
 }
 
+const Card = @typeInfo(@typeInfo(@TypeOf(f.lifecycle.decodePermissionRequest)).@"fn".return_type.?).error_union.payload;
+const Ask = struct { tool: []const u8, answer: task_api.PermissionChoice };
+
+/// One call of the model's: `input`, or arguments spelled as in `raw`. One that
+/// is `held` at a path waits until the path is there.
+const Step = struct {
+    tool: []const u8,
+    input: ?struct {
+        file_path: ?[]const u8 = null,
+        content: ?[]const u8 = null,
+        old_string: ?[]const u8 = null,
+        new_string: ?[]const u8 = null,
+        name: ?[]const u8 = null,
+    } = null,
+    raw: ?[]const u8 = null,
+    held: ?[]const u8 = null,
+
+    fn write(path: []const u8, content: []const u8) Step {
+        return .{ .tool = "Write", .input = .{ .file_path = path, .content = content } };
+    }
+};
+
+fn stepsLine(steps: []const Step) ![]u8 {
+    const encoded = try std.json.Stringify.valueAlloc(allocator, steps, .{ .emit_null_optional_fields = false });
+    defer allocator.free(encoded);
+    return std.fmt.allocPrint(allocator, "Steps: {s}", .{encoded});
+}
+
 /// A user's directories can put these in the data directory's path; none is a
 /// wildcard to AgentCore.
 const protected_name = "protected (data) [1] {a}";
@@ -169,6 +202,7 @@ const Rig = struct {
     vault: Vault = .{},
     history: task_api.history.FileStore,
     configuration: f.config_file.testing.Directory,
+    enablement: f.product_skill.enablement.FileStore,
     typed_history: f.TypedHistory,
     checkpoints: task_api.checkpoint_store.FileStore,
     automatic_root: control_api.AutomaticWorkspaceRoot,
@@ -258,7 +292,11 @@ const Rig = struct {
         defer allocator.free(automatic);
         self.automatic_root = try control_api.AutomaticWorkspaceRoot.open(io, allocator, automatic);
         errdefer self.automatic_root.deinit();
+        self.configuration = .at(store);
+        // Without it no Skill is told apart from a disabled one, and none is there.
+        self.enablement = .{ .file = self.configuration.file(.skill_enablement) };
         var configuration = f.productControlConfiguration();
+        configuration.skill_enablement = .{ .file_store = &self.enablement };
         configuration.change_notifier = .{ .context = &self.wakes, .wake = f.ControlWakes.changed };
         configuration.directories.canonical_user_home = self.home;
         configuration.directories.testing_automatic_workspace_root = &self.automatic_root;
@@ -273,7 +311,6 @@ const Rig = struct {
             .max_runs_per_task = 8,
         }, configuration);
         errdefer self.control.deinit();
-        self.configuration = .at(store);
         try self.control.startCustomProviders(f.models_ports.testing.files(self.configuration.path()), self.vault.capability());
         errdefer self.control.stopCustomProviders();
         try configureProvider(&self.control, self.provider.endpoint);
@@ -334,7 +371,11 @@ const Rig = struct {
         const automatic = try std.fs.path.join(allocator, &.{ self.root, "automatic" });
         defer allocator.free(automatic);
         self.automatic_root = try control_api.AutomaticWorkspaceRoot.open(io, allocator, automatic);
+        self.configuration = .at(store);
+        // Without it no Skill is told apart from a disabled one, and none is there.
+        self.enablement = .{ .file = self.configuration.file(.skill_enablement) };
         var configuration = f.productControlConfiguration();
+        configuration.skill_enablement = .{ .file_store = &self.enablement };
         configuration.change_notifier = .{ .context = &self.wakes, .wake = f.ControlWakes.changed };
         configuration.directories.canonical_user_home = self.home;
         configuration.directories.testing_automatic_workspace_root = &self.automatic_root;
@@ -348,7 +389,6 @@ const Rig = struct {
             .max_runs_per_task = 8,
         }, configuration);
         self.typed_history.fixture_restore = null;
-        self.configuration = .at(store);
         try self.control.startCustomProviders(f.models_ports.testing.files(self.configuration.path()), self.vault.capability());
     }
 
@@ -389,6 +429,74 @@ const Rig = struct {
             if (state.productTerminalFacts(run) != null and task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive())
                 return run;
         }
+    }
+
+    /// Sends `steps` for the model to take and answers exactly the cards in
+    /// `asks`, in that order.
+    fn play(self: *Rig, task_id: u64, steps: []const Step, asks: []const Ask) !*state.RunRecord {
+        const run_id = try self.begin(task_id, steps);
+        const task = self.control.testTask(task_id).?;
+        var answered: u64 = 0;
+        var next: usize = 0;
+        var wait = self.wakes.begin();
+        while (true) : (try wait.next()) {
+            try self.turn();
+            const request_id = task.runtime.pending_ui_request_id;
+            if (request_id > answered) {
+                var card = try self.pendingCard(task_id, request_id);
+                defer card.deinit();
+                errdefer std.debug.print("card {d}: {s} {s}\n", .{ next + 1, card.value().tool.name, card.value().arguments_json });
+                if (next == asks.len) return error.AskedOnceMore;
+                try std.testing.expectEqualStrings(asks[next].tool, card.value().tool.name);
+                try self.control.respondUi(task_id, run_id, request_id, .{ .permission = asks[next].answer });
+                answered = request_id;
+                next += 1;
+            }
+            const run = state.findRun(task.durable.runs, run_id).?;
+            if (state.productTerminalFacts(run) == null or task.runtime.active_operation != .none or task.runtime.worker_leases.hasLive()) continue;
+            try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(run).?.outcome);
+            try std.testing.expectEqual(asks.len, next);
+            return run;
+        }
+    }
+
+    /// The Run a message with `steps` starts, also in a Task not open yet.
+    fn begin(self: *Rig, task_id: u64, steps: []const Step) !u64 {
+        const task = self.control.testTask(task_id).?;
+        var before: u64 = 0;
+        for (task.durable.runs) |entry| if (entry) |run| {
+            before = @max(before, run.id);
+        };
+        const text = try stepsLine(steps);
+        defer allocator.free(text);
+        var operation: [32]u8 = undefined;
+        const sent = try self.control.sendInput(try std.fmt.bufPrint(&operation, "steps-{d}-{d}", .{ task_id, before }), task_id, .{ .text = text });
+        try std.testing.expectEqual(.accepted, sent.outcome);
+        var wait = self.wakes.begin();
+        while (true) : (try wait.next()) {
+            try self.turn();
+            for (task.durable.runs) |entry| if (entry) |run| if (run.id > before) return run.id;
+        }
+    }
+
+    /// What the card on screen asks about. The caller's.
+    fn pendingCard(self: *Rig, task_id: u64, request_id: u64) !Card {
+        var access = try self.control.testTask(task_id).?.runtime.acquireAccess();
+        defer access.deinit();
+        var bytes = try access.copyPendingUiRequest(allocator);
+        defer bytes.deinit();
+        try std.testing.expectEqual(request_id, bytes.request_id);
+        return f.lifecycle.decodePermissionRequest(allocator, bytes.json);
+    }
+
+    fn expectFile(self: *Rig, path: []const u8, expected: ?[]const u8) !void {
+        errdefer std.debug.print("{s}\n", .{path});
+        const bytes = self.tmp.dir.readFileAlloc(io, path, allocator, .limited(1024)) catch |failure| switch (failure) {
+            error.FileNotFound => return std.testing.expectEqual(expected, null),
+            else => return failure,
+        };
+        defer allocator.free(bytes);
+        try std.testing.expectEqualStrings(expected orelse return error.FileWritten, bytes);
     }
 
     fn switchMode(self: *Rig, task_id: u64, target: control_api.ApprovalMode, live: bool) !void {
@@ -907,4 +1015,196 @@ test "cold-restart checkpoint restore in full_access has zero invalidated permis
     try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done2).?.outcome);
     try std.testing.expectEqual(@as(usize, 0), restored_task.durable.ui_history_count);
     try std.testing.expectEqual(@as(u32, 0), done2.permission_asks);
+}
+
+test "a write allowed for the session is allowed for that file and that tool alone" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const other = try std.fs.path.join(allocator, &.{ rig.root, "elsewhere", "other.txt" });
+    defer allocator.free(other);
+    const task_id = try rig.control.createTask(.{
+        .workspace_root = rig.workspace,
+        .trust = .explicitly_trusted,
+        .approval_mode = .manual,
+    }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+
+    _ = try rig.play(task_id, &.{
+        .write(rig.other_file, "first"),
+        .write(rig.other_file, "second"),
+        .write(other, "other"),
+        .{ .tool = "Edit", .input = .{ .file_path = rig.other_file, .old_string = "second", .new_string = "edited" } },
+    }, &.{
+        .{ .tool = "Write", .answer = .allow_session },
+        .{ .tool = "Write", .answer = .deny_once },
+        .{ .tool = "Edit", .answer = .deny_once },
+    });
+    try rig.expectFile("elsewhere/note.txt", "second");
+    try rig.expectFile("elsewhere/other.txt", null);
+
+    // The same in the next Run.
+    _ = try rig.play(task_id, &.{ .write(rig.other_file, "third"), .write(other, "other") }, &.{.{ .tool = "Write", .answer = .deny_once }});
+    try rig.expectFile("elsewhere/note.txt", "third");
+    try rig.expectFile("elsewhere/other.txt", null);
+}
+
+test "what was remembered about a write holds for its Task alone, through a mode change and a restart" {
+    for ([_]task_api.PermissionChoice{ .allow_session, .deny_session }) |remembered| {
+        errdefer std.debug.print("remembered: {t}\n", .{remembered});
+        const allowed = remembered == .allow_session;
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        var tasks: [2]u64 = undefined;
+        for (&tasks) |*task_id| task_id.* = try rig.control.createTask(.{
+            .workspace_root = rig.workspace,
+            .trust = .explicitly_trusted,
+            .approval_mode = .manual,
+        }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+        const name = "elsewhere/note.txt";
+        _ = try rig.play(tasks[0], &.{.write(rig.other_file, "first")}, &.{.{ .tool = "Write", .answer = remembered }});
+        _ = try rig.play(tasks[0], &.{.write(rig.other_file, "second")}, &.{});
+        try rig.expectFile(name, if (allowed) "second" else null);
+
+        // AgentCore drops its own Session grants here; this answer is MetaWork's.
+        try rig.switchMode(tasks[0], .full_access, false);
+        try rig.switchMode(tasks[0], .manual, false);
+        _ = try rig.play(tasks[0], &.{.write(rig.other_file, "third")}, &.{});
+        try rig.expectFile(name, if (allowed) "third" else null);
+
+        // A file nobody read since the restart cannot be replaced, only made.
+        if (allowed) try rig.tmp.dir.deleteFile(io, name);
+        try rig.restart();
+        _ = try rig.play(tasks[0], &.{.write(rig.other_file, "fourth")}, &.{});
+        try rig.expectFile(name, if (allowed) "fourth" else null);
+
+        // The other Task was told nothing.
+        const once: task_api.PermissionChoice = if (allowed) .deny_once else .allow_once;
+        _ = try rig.play(tasks[1], &.{.write(rig.other_file, "other Task")}, &.{.{ .tool = "Write", .answer = once }});
+        try rig.expectFile(name, if (allowed) "fourth" else "other Task");
+    }
+}
+
+test "a fork Skill keeps the mode it started in while the Run around it goes on in the new one" {
+    for ([_]control_api.ApprovalMode{ .full_access, .manual }) |started| {
+        errdefer std.debug.print("started in {t}\n", .{started});
+        const tightens = started == .full_access;
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        const child_file = try std.fs.path.join(allocator, &.{ rig.root, "elsewhere", "child.txt" });
+        defer allocator.free(child_file);
+        const parent_file = try std.fs.path.join(allocator, &.{ rig.root, "elsewhere", "parent.txt" });
+        defer allocator.free(parent_file);
+
+        const gate = try std.fs.path.join(allocator, &.{ rig.root, "gate" });
+        defer allocator.free(gate);
+
+        // The mode changes while its write is held. AgentCore lets a fork Skill
+        // ask nobody: what would ask is denied.
+        var child_write: Step = .write(child_file, "child");
+        child_write.held = gate;
+        const child_steps = try stepsLine(&.{child_write});
+        defer allocator.free(child_steps);
+        const skill = try std.fmt.allocPrint(allocator, "---\nname: probe-fork\ndescription: Check what a fork may do\ncontext: fork\n---\n{s}\n", .{child_steps});
+        defer allocator.free(skill);
+        try rig.tmp.dir.createDirPath(io, "home/.agents/skills/probe-fork");
+        try rig.tmp.dir.writeFile(io, .{ .sub_path = "home/.agents/skills/probe-fork/SKILL.md", .data = skill });
+        try rig.control.refreshSkillCatalog();
+        const task_id = try rig.control.createTask(.{
+            .workspace_root = rig.workspace,
+            .trust = .explicitly_trusted,
+            .approval_mode = started,
+        }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+        const task = rig.control.testTask(task_id).?;
+        const workspace_id = task.durable.workspace_id;
+        _ = try rig.control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = try rig.control.workspaceEpoch(workspace_id) } });
+        // Reading Skills wakes nobody who waits for events.
+        for (0..5000) |_| {
+            try rig.turn();
+            const catalog = try rig.control.workspaceCatalog(workspace_id);
+            if ((catalog.availability == .ready or catalog.availability == .degraded) and catalog.skills.len != 0) break;
+            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+        } else {
+            const catalog = try rig.control.workspaceCatalog(workspace_id);
+            std.debug.print("catalog {t}, {d} Skills\n", .{ catalog.availability, catalog.skills.len });
+            return error.SkillCatalogTimeout;
+        }
+
+        const run_id = try rig.begin(task_id, &.{ .{ .tool = "Skill", .input = .{ .name = "probe-fork" } }, .write(parent_file, "parent") });
+        errdefer for (state.findRun(task.durable.runs, run_id).?.tools) |entry| if (entry) |tool|
+            std.debug.print("{s}: {s}\n", .{ tool.name, tool.content });
+        var answered: u64 = 0;
+        for (0..30_000) |_| {
+            try rig.turn();
+            if (rig.tmp.dir.access(io, "gate.held", .{})) break else |_| {}
+            const request_id = task.runtime.pending_ui_request_id;
+            if (request_id > answered) {
+                // Whether the Skill itself is asked about is not the matter here.
+                var card = try rig.pendingCard(task_id, request_id);
+                defer card.deinit();
+                try std.testing.expectEqualStrings("Skill", card.value().tool.name);
+                try rig.control.respondUi(task_id, run_id, request_id, .{ .permission = .allow_once });
+                answered = request_id;
+            }
+            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+        } else return error.SkillNotStarted;
+        try rig.switchMode(task_id, if (tightens) .manual else .full_access, true);
+        try rig.tmp.dir.writeFile(io, .{ .sub_path = "gate", .data = "" });
+
+        if (tightens) {
+            answered = try rig.awaitPrompt(task_id, answered);
+            var card = try rig.pendingCard(task_id, answered);
+            defer card.deinit();
+            try std.testing.expect(std.mem.indexOf(u8, card.value().arguments_json, "parent.txt") != null);
+            try rig.control.respondUi(task_id, run_id, answered, .{ .permission = .deny_once });
+        }
+        // Anything else asked about would wait for its answer here.
+        const run = try rig.settle(task_id, run_id);
+        try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(run).?.outcome);
+        try rig.expectFile("elsewhere/child.txt", if (tightens) "child" else null);
+        try rig.expectFile("elsewhere/parent.txt", if (tightens) null else "parent");
+    }
+}
+
+test "a call that names an argument twice runs nothing and asks nobody, in either mode" {
+    for ([_]control_api.ApprovalMode{ .manual, .full_access }) |mode| {
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        const inside = try std.fs.path.join(allocator, &.{ rig.workspace, "inside.txt" });
+        defer allocator.free(inside);
+        const task_id = try rig.control.createTask(.{
+            .workspace_root = rig.workspace,
+            .trust = .explicitly_trusted,
+            .approval_mode = mode,
+        }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+        // A harmless one first and what matters second, and the other way.
+        const Twice = struct { tool: []const u8, name: []const u8, values: [2][]const u8, rest: []const u8 = "" };
+        for ([_]Twice{
+            .{ .tool = "Write", .name = "file_path", .values = .{ inside, rig.other_file }, .rest = ",\"content\":\"twice\"" },
+            .{ .tool = "Write", .name = "file_path", .values = .{ rig.other_file, inside }, .rest = ",\"content\":\"twice\"" },
+            .{ .tool = "Bash", .name = "command", .values = .{ "echo harmless", "echo twice > inside.txt" } },
+            .{ .tool = "Read", .name = "file_path", .values = .{ inside, rig.ssh_file } },
+        }) |call| {
+            errdefer std.debug.print("{t}: {s} {s}, then {s}\n", .{ mode, call.tool, call.values[0], call.values[1] });
+            const raw = try std.fmt.allocPrint(allocator, "{{\"{s}\":{f},\"{s}\":{f}{s}}}", .{
+                call.name, std.json.fmt(call.values[0], .{}), call.name, std.json.fmt(call.values[1], .{}), call.rest,
+            });
+            defer allocator.free(raw);
+            const run = try rig.play(task_id, &.{.{ .tool = call.tool, .raw = raw }}, &.{});
+            var calls: usize = 0;
+            for (run.tools) |entry| if (entry) |tool| {
+                calls += 1;
+                errdefer std.debug.print("{s}\n", .{tool.content});
+                try std.testing.expectEqualStrings(call.tool, tool.name);
+                try std.testing.expect(tool.is_error);
+                try std.testing.expect(std.mem.indexOf(u8, tool.content, "invalid_args") != null);
+                try std.testing.expect(std.mem.indexOf(u8, tool.content, "Host example") == null);
+            };
+            try std.testing.expectEqual(1, calls);
+            try rig.expectFile("workspace/inside.txt", null);
+            try rig.expectFile("elsewhere/note.txt", null);
+        }
+    }
 }

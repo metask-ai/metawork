@@ -610,7 +610,8 @@ fn MethodRequest(comptime method: Method) type {
         .set_model => struct { model: []const u8 },
         .set_reasoning_effort => struct { effort: ?surface.ReasoningEffort },
         .update_permission_mode => struct { expected: control.PermissionMode, target: control.PermissionMode },
-        .rewind_to_user_message => struct { position: u64 },
+        // The Run that is prepared and begins next, or zero for an idle Session.
+        .rewind_to_user_message => struct { position: u64, prepared_run_id: u64 },
         .confirm_synced => struct { content_id: []const u8 },
         .saved_turns => struct { session_id: []const u8, from: u64 },
         .set_instructions => surface.Instructions,

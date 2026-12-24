@@ -1134,6 +1134,53 @@ test("a message to an idle Task brings a scrolled-up conversation to the latest 
   assert.equal(screen.getAllByText("Check again").length, 1);
 });
 
+test("text selected in a reply goes along as a quote, with its card in the draft and in the message", async (ctx) => {
+  // jsdom lays nothing out: a selection is drawn over the first 100 pixels.
+  dom.window.Range.prototype.getClientRects = () => [
+    { left: 0, top: 0, right: 100, bottom: 100 },
+  ];
+  ctx.after(() => delete dom.window.Range.prototype.getClientRects);
+  const app = await renderApp(ctx, {
+    setup: (task) => {
+      const run = finishedRun();
+      Object.assign(run.output, {
+        response: "Use port 3000.",
+        responseKind: "final",
+      });
+      task.runs = [run];
+    },
+  });
+  const card = (within) =>
+    [...document.querySelectorAll(`${within} .quote-card-text`)].map(
+      (node) => node.textContent,
+    );
+  const reply = [...document.querySelectorAll("p")].find(
+    (node) => node.textContent === "Use port 3000.",
+  );
+  const selection = document.getSelection();
+  selection.setBaseAndExtent(reply.firstChild, 0, reply.firstChild, 13);
+  const at = { button: 2, clientX: 10, clientY: 10 };
+  fireEvent.mouseDown(reply, at);
+  fireEvent.contextMenu(reply, at);
+  fireEvent.click(screen.getByRole("menuitem", { name: t("quote.add") }));
+  assert.deepEqual(card(".composer-quote"), ["Use port 3000"]);
+  await waitFor(() =>
+    assert.ok(document.activeElement === composerInput(), "no focus"),
+  );
+  // Quoting alone says nothing to do.
+  fireEvent.keyDown(composerInput(), { key: "Enter" });
+  assert.equal(app.named(command.sendInput).length, 0);
+  typeAndSend("Why this one?");
+  await waitFor(() => assert.equal(app.named(command.sendInput).length, 1));
+  assert.deepEqual(app.named(command.sendInput)[0][1].input, {
+    kind: "text",
+    quotes: [{ source: "assistant", text: "Use port 3000" }],
+    text: "Why this one?",
+  });
+  assert.deepEqual(card(".composer-quote"), []);
+  assert.deepEqual(card(".message-quote"), ["Use port 3000"]);
+});
+
 test("a queued message moves nothing when it is sent, waits or starts its turn", async (ctx) => {
   const view = layOutConversation(ctx, 2000);
   const app = await renderApp(ctx, {

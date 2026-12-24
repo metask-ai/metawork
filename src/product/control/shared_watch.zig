@@ -261,7 +261,7 @@ const Target = struct {
     session_id: [24]u8,
     root: []const u8 = "",
     published: bool = false,
-    /// It has a Run, saved or not: a new conversation would lack that.
+    /// Something was said in it, saved or not: a new conversation would lack that.
     begun: bool = true,
 };
 
@@ -586,7 +586,7 @@ fn startLook(self: *Runtime, task_ids: []const u64) !void {
         const target = self.task_runtime.sharedTarget(task_id) orelse continue;
         if (target.deleting) continue;
         if (targets.items.len == 0) workspace = try memory.dupe(u8, target.workspace);
-        try targets.append(memory, .{ .task_id = task_id, .session_id = target.session_id.*, .root = try memory.dupe(u8, target.root), .published = target.published, .begun = target.published or target.last_run != null });
+        try targets.append(memory, .{ .task_id = task_id, .session_id = target.session_id.*, .root = try memory.dupe(u8, target.root), .published = target.published, .begun = target.published or target.anything_said });
         _ = try self.shared_watch.entryOf(self.allocator, task_id);
     }
     if (targets.items.len == 0) return;

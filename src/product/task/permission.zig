@@ -10,6 +10,7 @@ const models_contract = @import("metawork_product_models_contract");
 const log = @import("metawork_log_contract");
 const credential_match = @import("product_credential_match");
 const task_state = @import("product_task_state");
+const quote = task_state.quote;
 const task_persistence = @import("product_task_persistence");
 const task_policy = @import("product_task_policy");
 const task_view = @import("product_task_view");
@@ -467,13 +468,14 @@ pub fn preparePermissionReview(
     config.target.model = run.execution_model;
     var owned_execution = try owned_task_execution.OwnedTaskExecution.clone(self.allocator, config);
     errdefer owned_execution.deinit();
-    const bytes = try self.allocator.alloc(u8, permission_review.max_input_bytes);
+    // The intent is held twice when it quotes something.
+    const bytes = try self.allocator.alloc(u8, permission_review.max_input_bytes + max_review_intent_bytes);
     errdefer {
         std.crypto.secureZero(u8, bytes);
         self.allocator.free(bytes);
     }
     var writer = std.Io.Writer.fixed(bytes);
-    var intent_buffer: [8 * 1024]u8 = undefined;
+    var intent_buffer: [max_review_intent_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &intent_buffer);
     const intent = try currentReviewIntent(task.durable.runs, run, pending.input_adopted_count, &intent_buffer);
     if (std.mem.trim(u8, intent, " \t\r\n").len == 0) return error.ReviewIntentUnavailable;
@@ -487,9 +489,12 @@ pub fn preparePermissionReview(
             try writer.print("\n{s}", .{facts});
         break :blk writer.buffered()[start..];
     } else review_constraints;
+    const user_intent = try copyReviewField(&writer, text, intent, max_review_intent_bytes, run.redactionSecrets());
+    const user_intent_quoted = try copyReviewField(&writer, text, try quotedReviewIntent(task.durable.runs, run, pending.input_adopted_count, &intent_buffer), max_review_intent_bytes, run.redactionSecrets());
     var input: permission_review.Input = .{
         .host = .{ .delegated = true, .constraints = constraints, .authorization = review_authorization },
-        .user_intent = try copyReviewField(&writer, text, intent, 8 * 1024, run.redactionSecrets()),
+        .user_intent = user_intent,
+        .user_intent_quoted = user_intent_quoted,
         .request = .{
             .tool_namespace = @tagName(request.tool.namespace),
             .tool_name = try copyReviewField(&writer, text, request.tool.name, 128, run.redactionSecrets()),
@@ -498,7 +503,7 @@ pub fn preparePermissionReview(
         },
         .context = try copyReviewField(&writer, text, context, 4 * 1024, run.redactionSecrets()),
     };
-    try appendReviewHistory(task.durable.runs, run.id, text, run.redactionSecrets(), &writer, &input);
+    try appendReviewHistory(task, run.id, text, run.redactionSecrets(), &writer, &input);
     return .{ .allocator = self.allocator, .identity = identity, .input = input, .bytes = bytes, .execution = owned_execution, .observation = review.observation };
 }
 
@@ -787,34 +792,67 @@ pub fn latestReviewContext(run: *const task_state.RunRecord) []const u8 {
     return run.assistant.list.items[start..end];
 }
 
+/// The most a review holds of what the user asked for.
+pub const max_review_intent_bytes: usize = 8 * 1024;
+
 /// What the user asked this Run for. A retry works on the request of the
-/// Run it retries, with what the user added to that one.
+/// Run it retries, with what the user added to that one. A message that
+/// quotes something only says so: `quotedReviewIntent` holds the text.
 pub fn currentReviewIntent(runs: []const ?task_state.RunRecord, run: *const task_state.RunRecord, adopted_count: u32, buffer: []u8) ![]const u8 {
-    var root_buffer: [8 * 1024]u8 = undefined;
+    const words = try measureReviewIntent(runs, run, adopted_count, buffer);
+    var writer = std.Io.Writer.fixed(buffer);
+    var room = quote.ReviewRoom.omitting(buffer.len - words.len);
+    _ = try writeReviewIntent(runs, run, adopted_count, &room, &writer);
+    return writer.buffered();
+}
+
+/// The same with what the messages quote, apart from the user's words and in
+/// the room those leave; empty when nothing is quoted.
+pub fn quotedReviewIntent(runs: []const ?task_state.RunRecord, run: *const task_state.RunRecord, adopted_count: u32, buffer: []u8) ![]const u8 {
+    const words = try measureReviewIntent(runs, run, adopted_count, buffer);
+    if (words.quotes == 0) return "";
+    var writer = std.Io.Writer.fixed(buffer);
+    var room = quote.ReviewRoom.init(buffer.len - words.len, words.quotes);
+    _ = try writeReviewIntent(runs, run, adopted_count, &room, &writer);
+    return writer.buffered();
+}
+
+fn measureReviewIntent(runs: []const ?task_state.RunRecord, run: *const task_state.RunRecord, adopted_count: u32, buffer: []u8) !struct { len: usize, quotes: usize } {
+    var writer = std.Io.Writer.fixed(buffer);
+    var nothing = quote.ReviewRoom.omitting(0);
+    const quotes = try writeReviewIntent(runs, run, adopted_count, &nothing, &writer);
+    return .{ .len = writer.end, .quotes = quotes };
+}
+
+/// Each message's words, then what it quotes as `room` allows. Returns how
+/// many quotes there are.
+fn writeReviewIntent(runs: []const ?task_state.RunRecord, run: *const task_state.RunRecord, adopted_count: u32, room: *quote.ReviewRoom, writer: *std.Io.Writer) !usize {
+    var root_buffer: [max_review_intent_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &root_buffer);
     const request = task_policy.requestTurns(runs, run) orelse return error.ReviewIntentUnavailable;
-    var writer = std.Io.Writer.fixed(buffer);
     try writer.writeAll(try reviewIntent(request.words(), &root_buffer));
+    try room.write(request.words().quoted(), writer);
+    var quotes = request.words().quoted().len;
     const earlier = request.turns();
     for (earlier[0 .. earlier.len - 1]) |turn| {
         const adopted = task_policy.adoptedInputs(turn) catch return error.ReviewIntentUnavailable;
-        for (adopted.items()) |record| {
-            try writer.writeAll("\n\n[Additional user instruction]\n");
-            try writer.writeAll(record.text);
-        }
+        for (adopted.items()) |record| quotes += try writeAddedInstruction(record, room, writer);
     }
     for (1..@as(usize, adopted_count) + 1) |sequence| {
-        var found = false;
-        for (run.additional_inputs) |entry| if (entry) |record| {
-            if (record.sequence != @as(u32, @intCast(sequence))) continue;
-            try writer.writeAll("\n\n[Additional user instruction]\n");
-            try writer.writeAll(record.text);
-            found = true;
-            break;
-        };
-        if (!found) return error.ReviewIntentUnavailable;
+        const record = for (run.additional_inputs) |*entry| {
+            const record = if (entry.*) |*value| value else continue;
+            if (record.sequence == @as(u32, @intCast(sequence))) break record;
+        } else return error.ReviewIntentUnavailable;
+        quotes += try writeAddedInstruction(record, room, writer);
     }
-    return writer.buffered();
+    return quotes;
+}
+
+fn writeAddedInstruction(record: *const task_state.AdditionalInput, room: *quote.ReviewRoom, writer: *std.Io.Writer) !usize {
+    try writer.writeAll("\n\n[Additional user instruction]\n");
+    try writer.writeAll(record.text);
+    try room.write(record.quotes, writer);
+    return record.quotes.len;
 }
 
 pub fn historicalReviewMessageCount(run: *const task_state.RunRecord) usize {
@@ -826,7 +864,9 @@ pub fn historicalReviewMessageCount(run: *const task_state.RunRecord) usize {
     return count;
 }
 
-pub fn writeHistoricalReviewMessage(writer: *std.Io.Writer, text: TextProjection, value: []const u8, secrets: []const []const u8) !void {
+/// An earlier message in the user's words. What it quoted is only mentioned:
+/// the words of every message come first.
+pub fn writeHistoricalReviewMessage(writer: *std.Io.Writer, text: TextProjection, value: []const u8, quotes: []const quote.Record, secrets: []const []const u8) !void {
     if (value.len > permission_review.max_input_bytes or !std.unicode.utf8ValidateSlice(value)) return error.ReviewInputLimit;
     const projected = try text.project(value, permission_review.max_input_bytes, secrets, 0);
     defer {
@@ -834,7 +874,10 @@ pub fn writeHistoricalReviewMessage(writer: *std.Io.Writer, text: TextProjection
         text.discardCandidate(projected.value);
     }
     if (projected.truncated) return error.ReviewInputLimit;
-    try std.json.Stringify.value(projected.value, .{}, writer);
+    try writer.writeByte('"');
+    try std.json.Stringify.encodeJsonStringChars(projected.value, .{}, writer);
+    if (quotes.len != 0) try std.json.Stringify.encodeJsonStringChars(quote.review_omitted, .{}, writer);
+    try writer.writeByte('"');
 }
 
 pub fn writeReviewHistoryGroup(writer: *std.Io.Writer, run: *const task_state.RunRecord, text: TextProjection, secrets: []const []const u8) !void {
@@ -843,7 +886,7 @@ pub fn writeReviewHistoryGroup(writer: *std.Io.Writer, run: *const task_state.Ru
     try writer.print("{{\"run_id\":\"{d}\",\"messages\":[", .{run.id});
     var separated = false;
     if (run.input != .retry) {
-        try writeHistoricalReviewMessage(writer, text, try reviewIntent(&run.input, &root_buffer), secrets);
+        try writeHistoricalReviewMessage(writer, text, try reviewIntent(&run.input, &root_buffer), run.input.quoted(), secrets);
         separated = true;
     }
     const count = historicalReviewMessageCount(run);
@@ -859,7 +902,7 @@ pub fn writeReviewHistoryGroup(writer: *std.Io.Writer, run: *const task_state.Ru
         const record = next orelse return error.ReviewIntentUnavailable;
         if (separated) try writer.writeByte(',');
         separated = true;
-        try writeHistoricalReviewMessage(writer, text, record.text, secrets);
+        try writeHistoricalReviewMessage(writer, text, record.text, record.quotes, secrets);
         previous = record.sequence.?;
     }
     try writer.writeAll("]}");
@@ -868,13 +911,17 @@ pub fn writeReviewHistoryGroup(writer: *std.Io.Writer, run: *const task_state.Ru
 /// Host owns evidence selection and sanitization. Complete recent groups are
 /// packed backwards so their final order remains chronological. The reviewer
 /// later applies the exact encoded budget after Control's fresh secret scrub.
-pub fn appendReviewHistory(runs: []const ?task_state.RunRecord, current_id: u64, text: TextProjection, secrets: []const []const u8, writer: *std.Io.Writer, input: *permission_review.Input) !void {
+/// Only messages the conversation still shows are history, or counted as left
+/// out of it.
+pub fn appendReviewHistory(task: *const task_state.Task, current_id: u64, text: TextProjection, secrets: []const []const u8, writer: *std.Io.Writer, input: *permission_review.Input) !void {
+    const runs = task.durable.runs;
     var current: ?usize = null;
     for (runs, 0..) |*entry, index| if (entry.*) |*run| {
         if (run.id == current_id) {
             current = index;
             break;
         }
+        if (!task_policy.runProjected(task, run)) continue;
         input.omitted_user_messages += historicalReviewMessageCount(run);
     };
     var index = current orelse return error.ReviewIntentUnavailable;
@@ -882,13 +929,13 @@ pub fn appendReviewHistory(runs: []const ?task_state.RunRecord, current_id: u64,
     var history_buffer: [permission_review.max_input_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &group_buffer);
     defer std.crypto.secureZero(u8, &history_buffer);
-    const capacity = writer.buffer.len - writer.end;
+    const capacity = @min(writer.buffer.len - writer.end, history_buffer.len);
     if (capacity < 2) return;
     var start = history_buffer.len;
     while (index > 0) {
         index -= 1;
         const run = if (runs[index]) |*value| value else continue;
-        if (historicalReviewMessageCount(run) == 0) continue;
+        if (historicalReviewMessageCount(run) == 0 or !task_policy.runProjected(task, run)) continue;
         const selected = history_buffer.len - start;
         const separator: usize = if (selected > 0) 1 else 0;
         if (selected + separator + 2 >= capacity) break;
@@ -914,7 +961,8 @@ pub fn appendReviewHistory(runs: []const ?task_state.RunRecord, current_id: u64,
 }
 
 /// Only explicit user-selected input metadata is included. Skill instructions,
-/// attachment contents and Tool output do not become authorization evidence.
+/// attachment contents, quotes and Tool output do not become authorization
+/// evidence.
 pub fn reviewIntent(input: *const task_state.RunInputRecord, buffer: []u8) ![]const u8 {
     var writer = std.Io.Writer.fixed(buffer);
     switch (input.*) {
@@ -1361,21 +1409,24 @@ pub fn commandPlace(allocator: std.mem.Allocator, arguments_json: []const u8) st
     return (try bashCommandFacts(allocator, arguments_json)).place;
 }
 
-/// Hosts the user wrote in this Task's own messages: every `http://` or
+/// Hosts the user wrote in this Task's own messages, of those the conversation
+/// still shows: every `http://` or
 /// `https://` URL in a Run's input text, the argument values of a Skill the
 /// user chose and every additional message the Run adopted, read with the
 /// same parser as the fetch itself. Lines quoting another message (`> `, the
-/// form an inbox handoff quotes its source in) and attachments do not count;
-/// tool results and the model's text never reach these records.
+/// form releases up to 0.3.11 quoted an inbox message in) and attachments do
+/// not count; what a message quotes is a field of its own and is never read
+/// here, and tool results and the model's text never reach these records.
 pub const UserHosts = struct {
     const capacity = 64;
     storage: [capacity][agent.permission_facts.max_host_bytes]u8 = undefined,
     slices: [capacity][]const u8 = undefined,
     count: usize = 0,
 
-    fn collect(self: *UserHosts, task: *const task_state.Task) void {
+    pub fn collect(self: *UserHosts, task: *const task_state.Task) void {
         for (task.durable.runs) |*entry| {
             const run = if (entry.*) |*value| value else continue;
+            if (!task_policy.runProjected(task, run)) continue;
             switch (run.input) {
                 // The Run it retries is read for itself.
                 .retry => {},

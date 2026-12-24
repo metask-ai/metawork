@@ -243,6 +243,14 @@ pub const Plan = enum {
     model_error_counts_failed,
     model_error_callback_outlives_run,
     model_error_controlled,
+    /// The new message alone is over the model's context window: Core takes
+    /// nothing in and sends nothing.
+    message_too_long,
+    /// So is one the Conversation already ends with, which no answer followed:
+    /// whatever is sent behind it is refused the same way.
+    pending_message_too_long,
+    /// The whole Conversation is over it. The message is in the Conversation.
+    context_window_error,
 };
 
 pub const FakeRuntime = struct {};
@@ -537,6 +545,8 @@ pub const FakeCore = struct {
     forced_input_run_status: ?u32 = null,
     expected_run_text: ?[]const u8 = null,
     run_text_matches: bool = false,
+    expected_input_text: ?[]const u8 = null,
+    input_text_matches: bool = false,
     input_signal: ?*CallbackSignal = null,
     mutex: std.Io.Mutex = .init,
     catalog_condition: std.Io.Condition = .init,
@@ -712,6 +722,8 @@ pub const FakeCore = struct {
     checkpoint_generation: u64 = 0,
     /// What `describe` says the Conversation takes up.
     described_context: struct { used_tokens: u64, window_tokens: u64 } = .{ .used_tokens = 40, .window_tokens = 128 },
+    /// What `describe` says of the saved Conversation.
+    described_transcript: []const u8 = "{\"persisting\":false,\"last_outcome\":\"none\",\"last_error\":null,\"content_id\":null}",
     persist_synthetic_session_rule: bool = false,
     reject_restore_rule_refresh: bool = false,
     checkpoint_payload: []const u8 = "fixture-checkpoint",
@@ -2336,6 +2348,7 @@ pub fn sessionDescribe(
     fake_core.checkpoint_description_session_id_mismatch = false;
     const generation = fake_core.checkpoint_generation;
     const context = fake_core.described_context;
+    const transcript = fake_core.described_transcript;
     const lifecycle_name: []const u8 = if (fake_core.description_poisoned) "poisoned" else "idle";
     fake_core.checkpoint_descriptions += 1;
     fake_core.unlock();
@@ -2375,7 +2388,7 @@ pub fn sessionDescribe(
         (if (session.restore_degraded)
             std.fmt.bufPrint(
                 &session.description_buffer,
-                "{{\"schema\":\"agentcore.session-description/v1\",\"run_control\":{{\"project_rules\":\"ignored\",\"abandoned_run\":\"fail_closed\"}},\"session_id\":\"{s}\",\"origin\":\"{s}\",\"lifecycle\":\"{s}\",\"registered\":true,\"last_run_id\":{d},\"last_compact_id\":{d},\"checkpoint_generation\":{d},\"permission_mode\":\"{s}\",\"policy_generation\":{d},\"catalog_generation\":0,\"model\":{s},\"image_input\":{{\"supported\":false,\"source\":\"unknown\"}},\"context\":{{\"estimated_tokens\":{d},\"window_tokens\":{d},\"manual_compact_threshold\":64}},\"conversation\":{{\"message_count\":{d},\"compact_boundary\":{d}}},\"skill\":{{\"catalog_revision\":null}},\"mcp\":{{\"selection_fingerprint\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"tools\":[]}},\"prompt\":{{\"profile\":{s},\"manifest\":null}},\"budget\":{{\"hard_bytes\":1024,\"soft_bytes\":512,\"durable_usage_bytes\":0,\"available_bytes\":1024,\"compaction_recommended\":false,\"last_outcome\":\"none\",\"required_bytes\":0}},\"restore\":{{\"health\":\"degraded\",\"invalidated_skill_authority\":1,\"invalidated_permission_rules\":1,\"invalidated_mcp_bindings\":1,\"issues\":[{{\"issue_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"subsystem\":\"mcp\",\"reason\":\"unavailable\",\"skill_id\":null,\"permission_rule_id\":null,\"server_binding_identity\":null,\"authority_binding\":null,\"canonical_name\":null}}]}}}}",
+                "{{\"schema\":\"agentcore.session-description/v1\",\"run_control\":{{\"project_rules\":\"ignored\",\"abandoned_run\":\"fail_closed\"}},\"session_id\":\"{s}\",\"origin\":\"{s}\",\"lifecycle\":\"{s}\",\"registered\":true,\"last_run_id\":{d},\"last_compact_id\":{d},\"checkpoint_generation\":{d},\"permission_mode\":\"{s}\",\"policy_generation\":{d},\"catalog_generation\":0,\"model\":{s},\"image_input\":{{\"supported\":false,\"source\":\"unknown\"}},\"context\":{{\"estimated_tokens\":{d},\"window_tokens\":{d},\"manual_compact_threshold\":64}},\"conversation\":{{\"message_count\":{d},\"compact_boundary\":{d}}},\"skill\":{{\"catalog_revision\":null}},\"mcp\":{{\"selection_fingerprint\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"tools\":[]}},\"prompt\":{{\"profile\":{s},\"manifest\":null}},\"budget\":{{\"hard_bytes\":1024,\"soft_bytes\":512,\"durable_usage_bytes\":0,\"available_bytes\":1024,\"compaction_recommended\":false,\"last_outcome\":\"none\",\"required_bytes\":0}},\"transcript\":{s},\"restore\":{{\"health\":\"degraded\",\"invalidated_skill_authority\":1,\"invalidated_permission_rules\":1,\"invalidated_mcp_bindings\":1,\"issues\":[{{\"issue_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"subsystem\":\"mcp\",\"reason\":\"unavailable\",\"skill_id\":null,\"permission_rule_id\":null,\"server_binding_identity\":null,\"authority_binding\":null,\"canonical_name\":null}}]}}}}",
                 .{
                     described_session_id,
                     if (session.restored) "restored" else "fresh",
@@ -2391,12 +2404,13 @@ pub fn sessionDescribe(
                     session.message_count,
                     session.compact_boundary,
                     profile_json,
+                    transcript,
                 },
             )
         else
             std.fmt.bufPrint(
                 &session.description_buffer,
-                "{{\"schema\":\"agentcore.session-description/v1\",\"run_control\":{{\"project_rules\":\"ignored\",\"abandoned_run\":\"fail_closed\"}},\"session_id\":\"{s}\",\"origin\":\"{s}\",\"lifecycle\":\"{s}\",\"registered\":true,\"last_run_id\":{d},\"last_compact_id\":{d},\"checkpoint_generation\":{d},\"permission_mode\":\"{s}\",\"policy_generation\":{d},\"catalog_generation\":0,\"model\":{s},\"image_input\":{{\"supported\":false,\"source\":\"unknown\"}},\"context\":{{\"estimated_tokens\":{d},\"window_tokens\":{d},\"manual_compact_threshold\":64}},\"conversation\":{{\"message_count\":{d},\"compact_boundary\":{d}}},\"skill\":{{\"catalog_revision\":null}},\"mcp\":{{\"selection_fingerprint\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"tools\":[]}},\"prompt\":{{\"profile\":{s},\"manifest\":null}},\"budget\":{{\"hard_bytes\":1024,\"soft_bytes\":512,\"durable_usage_bytes\":0,\"available_bytes\":1024,\"compaction_recommended\":false,\"last_outcome\":\"none\",\"required_bytes\":0}},\"restore\":{{\"health\":\"complete\",\"invalidated_skill_authority\":0,\"invalidated_permission_rules\":0,\"invalidated_mcp_bindings\":0,\"issues\":[]}}}}",
+                "{{\"schema\":\"agentcore.session-description/v1\",\"run_control\":{{\"project_rules\":\"ignored\",\"abandoned_run\":\"fail_closed\"}},\"session_id\":\"{s}\",\"origin\":\"{s}\",\"lifecycle\":\"{s}\",\"registered\":true,\"last_run_id\":{d},\"last_compact_id\":{d},\"checkpoint_generation\":{d},\"permission_mode\":\"{s}\",\"policy_generation\":{d},\"catalog_generation\":0,\"model\":{s},\"image_input\":{{\"supported\":false,\"source\":\"unknown\"}},\"context\":{{\"estimated_tokens\":{d},\"window_tokens\":{d},\"manual_compact_threshold\":64}},\"conversation\":{{\"message_count\":{d},\"compact_boundary\":{d}}},\"skill\":{{\"catalog_revision\":null}},\"mcp\":{{\"selection_fingerprint\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"tools\":[]}},\"prompt\":{{\"profile\":{s},\"manifest\":null}},\"budget\":{{\"hard_bytes\":1024,\"soft_bytes\":512,\"durable_usage_bytes\":0,\"available_bytes\":1024,\"compaction_recommended\":false,\"last_outcome\":\"none\",\"required_bytes\":0}},\"transcript\":{s},\"restore\":{{\"health\":\"complete\",\"invalidated_skill_authority\":0,\"invalidated_permission_rules\":0,\"invalidated_mcp_bindings\":0,\"issues\":[]}}}}",
                 .{
                     described_session_id,
                     if (session.restored) "restored" else "fresh",
@@ -2412,6 +2426,7 @@ pub fn sessionDescribe(
                     session.message_count,
                     session.compact_boundary,
                     profile_json,
+                    transcript,
                 },
             )) catch {
             diagnostic(out_error);
@@ -2880,7 +2895,7 @@ pub fn sessionRunInput(
     session.run_id = run_id;
     const abort_refused = session.refused_abort_run_id == run_id;
     session.refused_abort_run_id = null;
-    session.recordTurnLocked(continues_history);
+    if (session.plan != .message_too_long and session.plan != .pending_message_too_long) session.recordTurnLocked(continues_history);
     session.input_accepted = 0;
     session.input_adopted = 0;
     const plan = session.plan;
@@ -3349,6 +3364,9 @@ fn modelErrorPlan(plan: Plan) bool {
         .model_error_counts_failed,
         .model_error_callback_outlives_run,
         .model_error_controlled,
+        .message_too_long,
+        .pending_message_too_long,
+        .context_window_error,
         => true,
         else => false,
     };
@@ -3360,8 +3378,22 @@ fn emitModelRunState(session: *FakeSession, handle: ?*wire.SessionHandle, run_id
     return emitInputEvent(session, handle, run_id, json);
 }
 
+/// Core sends none for a request it never made. The locked SDK does not decode
+/// that yet, so the stand-in says one until the package that does is locked.
+const unsent_attempts = "1";
+
 fn emitModelError(session: *FakeSession, handle: ?*wire.SessionHandle, run_id: u64, plan: Plan) bool {
     var buffer: [2048]u8 = undefined;
+    const over_window: ?struct { []const u8, []const u8, []const u8 } = switch (plan) {
+        .message_too_long => .{ "message_exceeds_context_window", "The message is about 402K tokens. The model takes at most 197K tokens.", "null,\"request_id\":null,\"retry\":\"not_retryable\",\"attempts\":" ++ unsent_attempts },
+        .pending_message_too_long => .{ "pending_message_exceeds_context_window", "An unanswered message is about 402K tokens. The model takes at most 197K tokens.", "null,\"request_id\":null,\"retry\":\"not_retryable\",\"attempts\":" ++ unsent_attempts },
+        .context_window_error => .{ "context_length_exceeded", "prompt is too long", "400,\"request_id\":\"fixture_request\",\"retry\":\"not_retryable\",\"attempts\":1" },
+        else => null,
+    };
+    if (over_window) |error_| {
+        const json = std.fmt.bufPrint(&buffer, "{{\"model_error\":{{\"run_id\":{d},\"category\":\"context_window\",\"code\":\"{s}\",\"type\":null,\"message\":\"{s}\",\"http_status\":{s},\"truncated\":false}}}}", .{ run_id, error_[0], error_[1], error_[2] }) catch unreachable;
+        return emitInputEvent(session, handle, run_id, json);
+    }
     const oversized = [_]u8{'x'} ** (lifecycle.ModelError.limits.message_bytes + 1);
     const message = if (plan == .model_error_oversized) &oversized else "fixture provider rejected credential";
     const json = std.fmt.bufPrint(&buffer, "{{\"model_error\":{{\"run_id\":{d},\"category\":\"authentication\",\"code\":\"fixture_auth_code\",\"type\":\"authentication_error\",\"message\":\"{s}\",\"http_status\":401,\"request_id\":\"fixture_request\",\"retry\":\"not_retryable\",\"attempts\":1,\"truncated\":false}}}}", .{ if (plan == .model_error_wrong_id) run_id + 1 else run_id, message }) catch unreachable;
@@ -3597,6 +3629,8 @@ fn sessionSubmitInput(handle: ?*wire.SessionHandle, run_id: u64, input: ?*const 
         session.unlock();
         return wire.STATUS_TOO_LATE;
     }
+    if (fake_core.expected_input_text) |expected|
+        fake_core.input_text_matches = std.mem.eql(u8, expected, sdk.borrowedBytes(input.?.text) catch "");
     session.input_accepted += 1;
     const sequence = session.input_accepted;
     const adopt = fake_core.adopt_input_before_receipt;

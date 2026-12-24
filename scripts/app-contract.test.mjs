@@ -202,6 +202,18 @@ function clone(value) {
   return structuredClone(value);
 }
 
+test("a Task says that it stopped sharing only with true, and only when the Host does", () => {
+  const decode = (told) => {
+    const value = clone(productViewFixture(fixture));
+    Object.assign(value.taskPage.task, told);
+    return decodeScopedSnapshot(value).taskPage.task;
+  };
+  assert.equal("sharingEnded" in decode({}), false);
+  assert.equal(decode({ sharingEnded: true }).sharingEnded, true);
+  for (const wrong of [false, null, "true"])
+    assert.throws(() => decode({ sharingEnded: wrong }), /sharingEnded/);
+});
+
 test("a Task tells where others wrote in its history, in order", () => {
   const view = productViewFixture(fixture);
   assert.equal(
@@ -218,7 +230,7 @@ test("a Task tells where others wrote in its history, in order", () => {
     ),
   );
   const decode = (change = () => {}) => {
-    const value = clone(view);
+    const value = clone(productViewFixture(fixture));
     value.taskPage.task.sharedSegments = clone(segments);
     change(value.taskPage.task.sharedSegments);
     return decodeScopedSnapshot(value).taskPage.task.sharedSegments;
@@ -1001,6 +1013,74 @@ test("model error details accept the Host fixture and reject malformed or author
     run.terminal.modelError = { ...detail, ...patch };
     assert.throws(() => decodeAppSnapshot(value), /modelError/);
   }
+  // Nothing was sent, so nobody answered.
+  const answered = run.terminal;
+  run.terminal = {
+    ...run.terminal,
+    modelError: {
+      ...detail,
+      category: "context_window",
+      code: "message_exceeds_context_window",
+      httpStatus: null,
+      attempts: "0",
+    },
+    feedback: { guidance: "review_context", reason: null },
+  };
+  assert.equal(
+    decodeAppSnapshot(value).tasks[0].runs[0].terminal.modelError.attempts,
+    "0",
+  );
+  assert.equal(
+    "refusedInput" in decodeAppSnapshot(value).tasks[0].runs[0],
+    false,
+  );
+  for (const refusedInput of [
+    {
+      kind: "message_too_long",
+      returned: true,
+      replacedTurnGone: false,
+      goBackTo: null,
+    },
+    {
+      kind: "earlier_message_too_long",
+      returned: false,
+      replacedTurnGone: true,
+      goBackTo: "7",
+    },
+  ]) {
+    run.refusedInput = refusedInput;
+    assert.deepEqual(
+      decodeAppSnapshot(value).tasks[0].runs[0].refusedInput,
+      refusedInput,
+    );
+  }
+  for (const refusedInput of [
+    null,
+    { kind: "message_too_long", returned: true },
+    {
+      kind: "too_long",
+      returned: true,
+      replacedTurnGone: false,
+      goBackTo: null,
+    },
+    {
+      kind: "message_too_long",
+      returned: true,
+      replacedTurnGone: false,
+      goBackTo: "7",
+    },
+    {
+      kind: "earlier_message_too_long",
+      returned: true,
+      replacedTurnGone: false,
+      goBackTo: "0",
+    },
+  ]) {
+    run.refusedInput = refusedInput;
+    assert.throws(() => decodeAppSnapshot(value), /refusedInput/);
+  }
+  delete run.refusedInput;
+  run.terminal = answered;
   run.terminal.modelError = { ...detail, source: "custom_provider" };
   assert.throws(() => decodeAppSnapshot(value), /Metask/);
   run.terminal = {
@@ -1948,6 +2028,37 @@ test("a multimodal message's selected Skill decodes from the independent Host fi
   const nameless = clone(snapshot);
   nameless.tasks[0].runs[0].input.skill.invocationName = "";
   assert.throws(() => decodeAppSnapshot(nameless), /invocationName/);
+});
+
+test("what a message quotes decodes from the independent Host fixture, beside its words", () => {
+  const snapshot = clone(fixture);
+  const input = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/quoted-input.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  snapshot.tasks[0].runs[0].input = input;
+  assert.deepEqual(decodeAppSnapshot(snapshot), snapshot);
+  assert.deepEqual(
+    input.quotes.map((quote) => quote.source),
+    ["assistant", "user", "inbox"],
+  );
+  // The key is there only for something quoted, and each quote is exact.
+  for (const quotes of [
+    [],
+    null,
+    [{ source: "tool", text: "a" }],
+    [{ source: "user", text: " " }],
+    [{ source: "user", text: "a", runId: "1" }],
+  ]) {
+    const invalid = clone(snapshot);
+    invalid.tasks[0].runs[0].input.quotes = quotes;
+    assert.throws(() => decodeAppSnapshot(invalid));
+  }
 });
 
 test("multimodal Run history keeps only ordered safe attachment metadata", () => {

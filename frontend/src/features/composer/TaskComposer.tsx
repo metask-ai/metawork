@@ -11,6 +11,7 @@ import { useI18n, type MessageId } from "../../i18n/context.ts";
 import { useHostCommandPending } from "../../services/react/host-command.ts";
 import { useHostSession } from "../../services/react/host.tsx";
 import { feedbackStore } from "../../stores/feedback.ts";
+import { inboxMessageBody } from "../../stores/handoff-drafts.ts";
 import { navigationStore } from "../../stores/navigation.ts";
 import { useNavigationActions } from "../../stores/react/navigation.ts";
 import { useStore } from "../../stores/react/use-store.ts";
@@ -135,6 +136,7 @@ export function TaskComposer({
     attachmentRemoving,
     attachmentBusy,
     attachmentError,
+    quoteNotice,
     attachmentOperation,
     loadAttachmentThumbnail,
     addAttachments,
@@ -326,41 +328,42 @@ export function TaskComposer({
         onOpenConnectors={() => navigation.openAppPage("mcp")}
         contextHeader={
           handoff && (
-            <>
-              <div className="composer-task-source">
-                <span>{t("handoff.source_task")}</span>
-                {handoff.title && (
-                  <span
-                    className="composer-task-source-title"
-                    title={handoff.title}
-                  >
-                    {handoff.title}
-                  </span>
-                )}
-                <span>
-                  {t("inbox.item_number", { id: handoff.source.canonical })}
+            <div className="composer-task-source">
+              <span>{t("handoff.source_task")}</span>
+              {handoff.title && (
+                <span
+                  className="composer-task-source-title"
+                  title={handoff.title}
+                >
+                  {handoff.title}
                 </span>
-                {originalMessage && (
-                  <label className="composer-source-quote">
-                    <input
-                      type="checkbox"
-                      checked={originalMessage.included}
-                      disabled={handoffLocked || !taskCanCompose}
-                      onChange={(event) =>
-                        handoffState.includeQuote(event.currentTarget.checked)
-                      }
-                    />
-                    {t("handoff.quote")}
-                  </label>
-                )}
-              </div>
-              {originalMessage?.included && (
-                <blockquote className="composer-source-preview">
-                  {originalMessage.quote}
-                </blockquote>
               )}
-            </>
+              <span>
+                {t("inbox.item_number", { id: handoff.source.canonical })}
+              </span>
+              {originalMessage && (
+                <label className="composer-source-quote">
+                  <input
+                    type="checkbox"
+                    checked={originalMessage.included}
+                    disabled={handoffLocked || !taskCanCompose}
+                    onChange={(event) =>
+                      handoffState.includeQuote(event.currentTarget.checked)
+                    }
+                  />
+                  {t("handoff.quote")}
+                </label>
+              )}
+            </div>
           )
+        }
+        sourceQuote={
+          originalMessage?.included
+            ? {
+                text: inboxMessageBody(originalMessage.text),
+                onRemove: () => handoffState.includeQuote(false),
+              }
+            : null
         }
         modelTriggerRef={composerModelTrigger}
         modelMenuActions={modelMenuActions}
@@ -406,6 +409,7 @@ export function TaskComposer({
         attachmentCancelling={attachmentView === "cancelling"}
         attachmentRemoving={attachmentRemoving}
         attachmentError={attachmentError}
+        quoteNotice={quoteNotice}
         attachmentModelWarning={attachmentModelWarning}
         skillCatalog={skillCatalog}
         slashCommands={slashCommands}

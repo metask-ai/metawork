@@ -11807,6 +11807,58 @@ test "a normal quit keeps the turn Core was running in the Conversation the next
     try std.testing.expect(std.mem.indexOf(u8, saved, "\"coverage\":\"covered\"") != null);
 }
 
+test "quitting while an approval change is under way loses nothing of the turn that ends with it" {
+    // How the turn ends: with a checkpoint, with one too large to keep, or with
+    // its Session. Only a checkpoint is written whatever else is under way.
+    const Ending = enum { saved, too_large, session_lost };
+    const Switched = enum { never, while_running, after_stop };
+    for (std.enums.values(Ending)) |ending| for (std.enums.values(Switched)) |switched| {
+        errdefer std.debug.print("ending {t}, switched {t}\n", .{ ending, switched });
+        var checkpoints: RecoveryStore = undefined;
+        try checkpoints.init();
+        defer checkpoints.deinit();
+        const plan: fixture.Plan = if (ending == .session_lost) .controlled_poisoned else .controlled;
+        const scenario = try ReviewScenario.initApproval(checkpoints.configuration(), 2, plan, true, .manual, "\"currentRunPhase\":\"running\"");
+        defer scenario.deinit();
+        const control = &scenario.control;
+        const task = control.testTask(scenario.task_id).?;
+        const run_id = task.runtime.active_run_id;
+        fake_core.waitRunEntered();
+        if (ending == .too_large) fake_core.forceNextCheckpointExportStatus(wire.STATUS_RESOURCE_LIMIT);
+        if (switched == .after_stop) try control.stopTask(scenario.task_id);
+        if (switched != .never)
+            _ = try control.setApprovalMode(scenario.task_id, .full_access, task.durable.binding_epoch, task.durable.approval_revision);
+        // The last of the answer arrives, and the application quits.
+        if (task_state.productTerminalFacts(&task.durable.runs[0].?) == null) {
+            var event = try fixture.pumpEnvelope(scenario.task_id, run_id, "{\"text_chunk\":\"the last words\"}");
+            defer event.deinit();
+            try control.applyEvent(&event);
+        }
+        control.shutdownExecutor();
+        const run = task_state.findRun(task.durable.runs, run_id).?;
+        const ended = task_state.productTerminalFacts(run).?;
+
+        // What the next start finds of it.
+        var restart = checkpoints.configuration();
+        restart.task_persistence = checkpoints.persistence.capabilityRestored(checkpoints.history[0..checkpoints.persistence.len]);
+        var next = try product_control.Runtime.init(std.testing.allocator, std.testing.io, scenario.runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1, .max_runs_per_task = 2 }, restart);
+        defer next.deinit();
+        const kept = task_state.findRun(next.testTask(scenario.task_id).?.durable.runs, run_id) orelse return error.TurnGone;
+        const found = task_state.productTerminalFacts(kept).?;
+        try std.testing.expectEqualStrings(run.assistant.list.items, kept.assistant.list.items);
+        try std.testing.expectEqual(ended.outcome, found.outcome);
+        try std.testing.expectEqual(ended.cause, found.cause);
+        try std.testing.expectEqual(run.coverage, kept.coverage);
+        // A switch that never took effect is not written as if it had: the Task
+        // still asks for approval. One made while the Run went on may have been
+        // confirmed by then.
+        const in_effect = try control.taskApprovalMode(scenario.task_id);
+        if (switched == .after_stop) try std.testing.expect(task.approval_change != null);
+        if (switched != .while_running or task.approval_change != null) try std.testing.expectEqual(.manual, in_effect);
+        try std.testing.expectEqual(in_effect, try next.taskApprovalMode(scenario.task_id));
+    };
+}
+
 /// Waits until `run_id`'s checkpoint settled one way or the other and the
 /// Task is idle.
 fn settleRecoverySource(scenario: *ReviewScenario, run_id: u64) !*task_state.RunRecord {
@@ -12150,7 +12202,8 @@ fn overloaded(run: *task_state.RunRecord) void {
 fn restoreAsCovered(task: *const task_state.Task) void {
     const session = &task.durable.checkpoint.?.session;
     fake_core.setRestoredLogicalId(session.logical_session_id);
-    fake_core.setRestoreHistory(session.last_run_id, session.last_compact_id);
+    // As AgentCore named them at the export, where that is something else.
+    fake_core.setRestoreHistory(if (session.told) |told| told.last_run_id else session.last_run_id, if (session.told) |told| told.last_compact_id else session.last_compact_id);
 }
 
 const offered_retry = "\"recovery\":{\"action\":\"retry\",\"blocker\":null}";
@@ -12441,6 +12494,40 @@ fn turnOf(scenario: *ReviewScenario, text: []const u8) ?u64 {
     return null;
 }
 
+test "a message whose Session has to be restored has a write of the history that failed made again first" {
+    for ([_]bool{ true, false }) |writable| {
+        errdefer std.debug.print("writable again: {}\n", .{writable});
+        var checkpoints: RecoveryStore = undefined;
+        try checkpoints.init();
+        defer checkpoints.deinit();
+        const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second" }, .{});
+        defer scenario.deinit();
+        const control = &scenario.control;
+        try loseSession(scenario);
+        checkpoints.persistence.result = .failed;
+        defer checkpoints.persistence.result = .committed;
+        try control.renameTask(scenario.task_id, "renamed");
+        try std.testing.expectEqual(.write_failed, control.history_writer.health);
+        if (writable) {
+            checkpoints.persistence.result = .committed;
+            _ = try completeTurn(scenario, "third");
+            try std.testing.expectEqual(.ready, control.history_writer.health);
+        } else {
+            // Nothing is restored that the history could not know of. The
+            // message stays, and can be sent again.
+            const commits = checkpoints.persistence.commits;
+            try std.testing.expectEqual(.accepted, (try control.sendInput("third", scenario.task_id, .{ .text = "third" })).outcome);
+            try settleInputScenario(scenario);
+            const record = findSubmission(control.testTask(scenario.task_id).?, "third").?;
+            try std.testing.expectEqual(.failed, record.state);
+            try std.testing.expect(record.retry_payload != null);
+            try std.testing.expectEqual(null, turnOf(scenario, "third"));
+            // Once before it was looked at, and once with what came of it.
+            try std.testing.expectEqual(commits + 2, checkpoints.persistence.commits);
+        }
+    }
+}
+
 /// The Task's Session goes with its process, and the next operation restores
 /// what the last committed checkpoint holds.
 fn loseSession(scenario: *ReviewScenario) !void {
@@ -12483,9 +12570,9 @@ fn expectShownTurns(scenario: *ReviewScenario, expected: []const []const u8) !vo
 }
 
 fn editTurn(scenario: *ReviewScenario, run_id: u64, text: []const u8) !u64 {
-    var operation_id: [32]u8 = undefined;
+    var operation_id: [48]u8 = undefined;
     const edited = try scenario.control.editTaskInput(
-        try std.fmt.bufPrint(&operation_id, "edit-{d}", .{run_id}),
+        try std.fmt.bufPrint(&operation_id, "edit-{d}-{x}", .{ run_id, std.hash.Wyhash.hash(0, text) }),
         scenario.task_id,
         run_id,
         .{ .text = text },
@@ -13273,6 +13360,323 @@ test "the context last measured is shown with no Session, and goes on with every
     // An archived Task has no next message.
     _ = try scenario.control.setTaskArchived(scenario.task_id, true);
     try expectShownContext(scenario, null);
+}
+
+/// What a view says of a Run whose message AgentCore did not take in, if
+/// anything. The caller's.
+fn refusedInputShown(scenario: *ReviewScenario, run_id: u64) !?[]u8 {
+    const storage = try std.testing.allocator.alloc(u8, 512 * 1024);
+    defer std.testing.allocator.free(storage);
+    const page_json = try scenario.control.writeViewFixture(storage, .{ .task_id = scenario.task_id });
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, page_json, .{});
+    defer parsed.deinit();
+    for (parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items) |run| {
+        if (try std.fmt.parseInt(u64, run.object.get("id").?.string, 10) != run_id) continue;
+        const refused = run.object.get("refusedInput") orelse return null;
+        return try std.json.Stringify.valueAlloc(std.testing.allocator, refused, .{});
+    }
+    return error.TestExpectedRun;
+}
+
+test "a message AgentCore finds too long is no turn: it comes back, and the Conversation goes on" {
+    for ([_]struct { plan: fixture.Plan, kind: []const u8 }{
+        .{ .plan = .message_too_long, .kind = "message_too_long" },
+        .{ .plan = .pending_message_too_long, .kind = "earlier_message_too_long" },
+    }) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case.plan});
+        var checkpoints: RecoveryStore = undefined;
+        try checkpoints.init();
+        defer checkpoints.deinit();
+        const scenario = try conversationScenario(checkpoints.configuration(), &.{"first"}, .{});
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        const route = task.runtime.routeId();
+        fake_core.setSessionPlan(case.plan);
+        const run_id = try completeTurn(scenario, "far-too-long");
+        const run = task_state.findRun(task.durable.runs, run_id).?;
+        try std.testing.expectEqual(.failed, task_state.productTerminalFacts(run).?.outcome);
+        try std.testing.expect(!task_policy.turnTakenIn(run));
+        try std.testing.expectEqual(.excluded, run.coverage);
+        try std.testing.expect(!editableTurn(scenario, run_id));
+        // It was never known, so it is not said to be forgotten.
+        try std.testing.expect(!task_policy.turnForgotten(task, run));
+        const shown = (try refusedInputShown(scenario, run_id)).?;
+        defer std.testing.allocator.free(shown);
+        const expected = try std.fmt.allocPrint(std.testing.allocator, "{{\"kind\":\"{s}\",\"returned\":true,\"replacedTurnGone\":false,\"goBackTo\":null}}", .{case.kind});
+        defer std.testing.allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, shown);
+
+        // The input has the text now, and the record stays.
+        try std.testing.expectEqual(.deleted, scenario.control.deleteTaskInput(scenario.task_id, "far-too-long"));
+        try std.testing.expectEqual(.not_stopped, scenario.control.deleteTaskInput(scenario.task_id, "far-too-long"));
+        const kept = (try refusedInputShown(scenario, run_id)).?;
+        defer std.testing.allocator.free(kept);
+        try std.testing.expect(std.mem.indexOf(u8, kept, "\"returned\":false") != null);
+
+        // The Session is the same one, and takes the next message.
+        fake_core.setSessionPlan(.immediate);
+        const next = task_state.findRun(task.durable.runs, try completeTurn(scenario, "shorter")).?;
+        try std.testing.expectEqual(route, task.runtime.routeId());
+        try std.testing.expectEqual(.completed, task_state.productTerminalFacts(next).?.outcome);
+        try std.testing.expectEqual(null, try refusedInputShown(scenario, next.id));
+    }
+}
+
+test "an edit that is too long leaves the turn it was to replace in the Conversation" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second" }, .{});
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    fake_core.setSessionPlan(.message_too_long);
+    const refused = try editTurn(scenario, turnOf(scenario, "second").?, "far-too-long");
+    const shown = try refusedInputShown(scenario, refused) orelse {
+        const run = task_state.findRun(task.durable.runs, refused).?;
+        std.debug.print("the edit ended {any}\n", .{task_state.productTerminalFacts(run)});
+        if (run.terminal_payload.model_error) |failure| std.debug.print("{s}\n", .{failure.detail.view().message});
+        return error.TestExpectedRefusal;
+    };
+    defer std.testing.allocator.free(shown);
+    try std.testing.expectEqualStrings("{\"kind\":\"message_too_long\",\"returned\":true,\"replacedTurnGone\":false,\"goBackTo\":null}", shown);
+    // Core had taken the second turn back already. The next message starts from
+    // the checkpoint made before that.
+    try expectShownTurns(scenario, &.{ "first", "second", "far-too-long" });
+    fake_core.setSessionPlan(.immediate);
+    try std.testing.expectEqual(turnOf(scenario, "second").?, task.durable.checkpoint.?.session.last_run_id);
+    try std.testing.expectEqual(@as(?u64, 4), task.durable.checkpoint.?.session.message_count);
+    restoreAsCovered(task);
+    const next = try completeTurn(scenario, "third");
+    try std.testing.expectEqual(.completed, task_state.productTerminalFacts(task_state.findRun(task.durable.runs, next).?).?.outcome);
+    try std.testing.expectEqual(@as(?u64, 5), conversationPosition(scenario, next));
+    try expectFakeConversation(1, 6);
+}
+
+test "an edit that was too long, made shorter, replaces the turn and the ones behind it" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second", "third" }, .{});
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const second = turnOf(scenario, "second").?;
+    const third = turnOf(scenario, "third").?;
+    fake_core.setSessionPlan(.message_too_long);
+    _ = try editTurn(scenario, second, "far-too-long");
+    try expectShownTurns(scenario, &.{ "first", "second", "third", "far-too-long" });
+    fake_core.setSessionPlan(.immediate);
+    restoreAsCovered(task);
+    const shorter = try editTurn(scenario, second, "shorter");
+    try std.testing.expectEqual(.completed, task_state.productTerminalFacts(task_state.findRun(task.durable.runs, shorter).?).?.outcome);
+    // What is shown is what Core has: the first turn and this one.
+    try std.testing.expectEqual(@as(?u64, 3), conversationPosition(scenario, shorter));
+    try expectFakeConversation(1, 4);
+    try expectShownTurns(scenario, &.{ "first", "shorter" });
+    // The old places are other messages' now.
+    for ([_]u64{ second, third }) |gone| try std.testing.expect(!editableTurn(scenario, gone));
+    _ = try completeTurn(scenario, "fourth");
+    try expectShownTurns(scenario, &.{ "first", "shorter", "fourth" });
+}
+
+/// The Task's Conversation is exported again, for full access or back.
+fn exportForApproval(scenario: *ReviewScenario) !void {
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const revision = task.durable.approval_revision;
+    _ = try scenario.control.setApprovalMode(scenario.task_id, if (task.durable.permission_profile == .full_access) .manual else .full_access, task.durable.binding_epoch, revision);
+    var changed = beginControlWait(&scenario.control);
+    while (true) : (try changed.next()) {
+        try scenario.control.drainAgentEvents();
+        scenario.control.syncLifecycle();
+        if (task.approval_change == null) break;
+    }
+    try std.testing.expect(task.durable.approval_revision > revision);
+    try std.testing.expect(task.durable.checkpoint.?.anchor.terminal == .approval);
+}
+
+test "right behind a message that was too long the Conversation is compacted and saved as ever" {
+    // AgentCore counts the refused Run as its last. The Conversation's last is
+    // the one before.
+    for ([_]enum { compact, approval, twice }{ .compact, .approval, .twice }) |then| {
+        errdefer std.debug.print("then: {t}\n", .{then});
+        var checkpoints: RecoveryStore = undefined;
+        try checkpoints.init();
+        defer checkpoints.deinit();
+        const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second" }, .{});
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        const second = turnOf(scenario, "second").?;
+        const route = task.runtime.routeId();
+        fake_core.setSessionPlan(.message_too_long);
+        const refused = try completeTurn(scenario, "far-too-long");
+        fake_core.setSessionPlan(.immediate);
+        switch (then) {
+            .compact => {
+                try compactConversation(scenario);
+                try std.testing.expectEqual(route, task.runtime.routeId());
+                try std.testing.expect(task.durable.checkpoint.?.anchor.terminal == .compact);
+            },
+            .approval => try exportForApproval(scenario),
+            // Restored from such a checkpoint, and exported once more before
+            // anything else is said.
+            .twice => {
+                try exportForApproval(scenario);
+                try loseSession(scenario);
+                restoreAsCovered(task);
+                _ = try scenario.control.restoreTaskConversation(scenario.task_id, task.durable.binding_epoch);
+                try settleInputScenario(scenario);
+                try exportForApproval(scenario);
+            },
+        }
+        // The record says both.
+        const saved = task.durable.checkpoint.?.session;
+        try std.testing.expectEqual(second, saved.last_run_id);
+        try std.testing.expectEqual(refused, saved.told.?.last_run_id);
+        // A restart goes on from there, and then the two are one again.
+        try loseSession(scenario);
+        const next = try completeTurn(scenario, "third");
+        try std.testing.expectEqual(.completed, task_state.productTerminalFacts(task_state.findRun(task.durable.runs, next).?).?.outcome);
+        try std.testing.expectEqual(next, task.durable.checkpoint.?.session.last_run_id);
+        try std.testing.expectEqual(null, task.durable.checkpoint.?.session.told);
+    }
+}
+
+test "a model of another source takes over right behind a message that was too long" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    var vault: TaskModelsVault = .{};
+    defer TaskModelsVault.delete(&vault, TaskModelsVault.slot) catch unreachable;
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{ "first", "second" }, .{
+        .custom_providers = .{ .home = checkpoints.root[0..checkpoints.root_len], .vault = &vault },
+    });
+    defer scenario.deinit();
+    const control = &scenario.control;
+    defer control.stopCustomProviders();
+    const task = control.testTask(scenario.task_id).?;
+    fake_core.setSessionPlan(.message_too_long);
+    const refused = try completeTurn(scenario, "far-too-long");
+    fake_core.setSessionPlan(.immediate);
+    const other = try configureTaskRebindTarget(control);
+    // The switch saves the Conversation and restores it for the other model.
+    restoreAsCovered(task);
+    fake_core.setRestoreHistory(refused, 0);
+    const ready = control.modelsView().custom_providers[0];
+    _ = try control.selectTaskModel(scenario.task_id, .{
+        .expected_selection_revision = task.durable.model_intent.?.revision,
+        .target = other.model,
+        .expected_source_generation = ready.source_generation,
+        .expected_catalog_generation = ready.catalog_generation,
+    });
+    const next = task_state.findRun(task.durable.runs, try completeTurn(scenario, "third")).?;
+    try std.testing.expectEqualStrings("other-model", next.execution_model);
+    try std.testing.expectEqual(.completed, task_state.productTerminalFacts(next).?.outcome);
+}
+
+test "behind a message that was too long, the way out is the first one no answer followed" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{"first"}, .{});
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    // Two turns that ended before the model said anything, then the refusal.
+    fake_core.setSessionPlan(.context_window_error);
+    const stuck = try completeTurn(scenario, "far-too-long");
+    _ = try completeTurn(scenario, "and-another");
+    fake_core.setSessionPlan(.pending_message_too_long);
+    const refused = try completeTurn(scenario, "short");
+    const again = try completeTurn(scenario, "shorter");
+    for ([_]u64{ refused, again }) |run_id| {
+        const shown = (try refusedInputShown(scenario, run_id)).?;
+        defer std.testing.allocator.free(shown);
+        const expected = try std.fmt.allocPrint(std.testing.allocator, "\"goBackTo\":\"{d}\"", .{stuck});
+        defer std.testing.allocator.free(expected);
+        try std.testing.expect(std.mem.indexOf(u8, shown, expected) != null);
+    }
+    try std.testing.expect(editableTurn(scenario, stuck));
+
+    // Whether a turn whose answer broke off left some of it in the Conversation
+    // is not known here: then nothing is named.
+    const last = task_state.findRun(task.durable.runs, again).?;
+    try std.testing.expectEqual(@as(?u64, stuck), task_policy.unansweredMessage(task, last));
+    const half = task_state.findRun(task.durable.runs, stuck).?.terminal_payload.model_error.?;
+    half.detail.category = .stream_interrupted;
+    half.detail.http_status = null;
+    try std.testing.expectEqual(null, task_policy.unansweredMessage(task, last));
+}
+
+test "a message the Run in flight has no room for is sent as the next one, or comes back when it is too long by itself" {
+    for ([_]bool{ false, true }) |too_long| {
+        errdefer std.debug.print("too long by itself: {}\n", .{too_long});
+        const scenario = try ReviewScenario.initApproval(productControlConfiguration(), 4, .controlled, true, .manual, "\"currentRunPhase\":\"running\"");
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        fake_core.forced_input_status = wire.STATUS_RESOURCE_LIMIT;
+        defer fake_core.forced_input_status = null;
+        const id = scenario.task_id;
+        const task = scenario.control.testTask(id).?;
+        const first = task.runtime.active_operation.run;
+        try std.testing.expectEqual(.accepted, (try scenario.control.sendInput("one-more", id, .{ .text = "one-more" })).outcome);
+        try insertQueued(&scenario.control, id, "one-more");
+        var wait = beginControlWait(&scenario.control);
+        while (findSubmission(task, "one-more").?.insert_notice == null) : (try wait.next()) {
+            try scenario.control.drainAgentEvents();
+            scenario.control.syncLifecycle();
+        }
+        // It keeps its place, says why, and the Run goes on.
+        const waiting = findSubmission(task, "one-more").?;
+        try std.testing.expectEqual(.waiting, waiting.state);
+        try std.testing.expectEqual(.resource_limit, waiting.insert_notice.?);
+        try std.testing.expect(task.runtime.active_operation == .run);
+        fake_core.setSessionPlan(if (too_long) .message_too_long else .immediate);
+        fake_core.releaseControlled();
+        try settleInputScenario(scenario);
+        try std.testing.expectEqual(.completed, task_state.productTerminalFacts(task_state.findRun(task.durable.runs, first).?).?.outcome);
+        const next = task_state.findRun(task.durable.runs, try startedTurn(scenario, "one-more")).?;
+        if (too_long) {
+            try std.testing.expect(!task_policy.turnTakenIn(next));
+            try std.testing.expect(next.unsent_input != null);
+        } else try std.testing.expectEqual(.completed, task_state.productTerminalFacts(next).?.outcome);
+    }
+}
+
+test "a Conversation that grew over the context window keeps the message it was asked with" {
+    var checkpoints: RecoveryStore = undefined;
+    try checkpoints.init();
+    defer checkpoints.deinit();
+    const scenario = try conversationScenario(checkpoints.configuration(), &.{"first"}, .{});
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    fake_core.setSessionPlan(.context_window_error);
+    const run = task_state.findRun(task.durable.runs, try completeTurn(scenario, "one-more")).?;
+    try std.testing.expectEqual(.failed, task_state.productTerminalFacts(run).?.outcome);
+    try std.testing.expect(task_policy.turnTakenIn(run));
+    try std.testing.expectEqual(.covered, run.coverage);
+    try std.testing.expectEqual(null, run.unsent_input);
+    try std.testing.expectEqual(null, try refusedInputShown(scenario, run.id));
+}
+
+test "messages behind one that was too long wait for the user, each with its resend" {
+    const scenario = try ReviewScenario.initApproval(productControlConfiguration(), 4, .controlled, false, .manual, "\"currentRunPhase\":\"running\"");
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    fake_core.forced_input_status = wire.STATUS_TOO_LATE;
+    defer fake_core.forced_input_status = null;
+    const id = scenario.task_id;
+    const task = scenario.control.testTask(id).?;
+    for ([_][]const u8{ "far-too-long", "about-that" }) |message|
+        try std.testing.expectEqual(.accepted, (try scenario.control.sendInput(message, id, .{ .text = message })).outcome);
+    // The Run under way has its plan; the next one gets this.
+    fake_core.setSessionPlan(.message_too_long);
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    const run = task_state.findRun(task.durable.runs, try startedTurn(scenario, "far-too-long")).?;
+    try std.testing.expect(!task_policy.turnTakenIn(run));
+    const behind = findSubmission(task, "about-that").?;
+    try std.testing.expectEqual(.failed, behind.state);
+    try std.testing.expectEqual(.previous_run_ended, behind.reason.?);
+    try std.testing.expect(behind.retry_payload != null);
+    try std.testing.expectEqual(null, turnOf(scenario, "about-that"));
 }
 
 test "a turn that was answered but not measured leaves no size behind for the Task to open with" {
@@ -16897,14 +17301,14 @@ test "active input continues exactly once after normal completion and never repe
             try std.testing.expectEqual(.submitted, response.outcome);
             try std.testing.expectEqual(@as(?u64, id), response.run_id);
             try std.testing.expectEqual(@as(?u32, 1), response.sequence);
-            try std.testing.expectEqualStrings("new constraint fixture-secret", task.durable.runs[0].?.additional_inputs[0].?.raw_text.?);
+            try std.testing.expectEqualStrings("new constraint fixture-secret", task.durable.runs[0].?.additional_inputs[0].?.raw_input.?.input.text);
             try std.testing.expectEqual(@as(usize, "new constraint fixture-secret".len), scenario.control.task_runtime.pending_input_bytes);
             try std.testing.expect(std.mem.indexOf(u8, task.durable.runs[0].?.additional_inputs[0].?.text, "fixture-secret") == null);
             if (gap) _ = task_state.recordEventProjectionFailure(&task.durable.runs[0].?);
             fake_core.releaseControlled();
             try settleInputScenario(scenario);
             const history = &task.durable.runs[0].?.additional_inputs[0].?;
-            try std.testing.expect(history.raw_text == null);
+            try std.testing.expect(history.raw_input == null);
             try std.testing.expectEqual(@as(usize, 0), scenario.control.task_runtime.pending_input_bytes);
             try std.testing.expectEqual(@as(u32, 0), history.after_output_count);
             try std.testing.expectEqual(if (adopt) task_state.AdditionalInputState.adopted else .transferred, history.state);
@@ -17063,9 +17467,46 @@ test "active input merges the unadopted suffix in order and preserves submitted 
         try std.testing.expectEqual(.transferred, entry.?.state);
         try std.testing.expectEqual(@as(?u64, task.durable.runs[1].?.id), entry.?.transferred_to_run_id);
         try std.testing.expectEqual(@as(u32, 0), entry.?.after_output_count);
-        try std.testing.expect(entry.?.raw_text == null);
+        try std.testing.expect(entry.?.raw_input == null);
     }
     try std.testing.expectEqual(@as(usize, 2), fake_core.run_calls);
+    try std.testing.expectEqual(@as(usize, 0), scenario.control.task_runtime.pending_input_bytes);
+}
+
+test "a message that quotes earlier text reaches Core whole, inserted and then continued, and history keeps the two apart" {
+    const scenario = try ReviewScenario.initForInput(.controlled);
+    defer scenario.deinit();
+    const task = scenario.control.testTask(scenario.task_id).?;
+    const source = &task.durable.runs[0].?;
+    const quote = product_control.quote;
+    const messages = [_]quote.Message{
+        .{ .text = "do this", .quotes = &.{.{ .source = .assistant, .text = "use fixture-secret\nthen https://quoted.example.net" }} },
+        .{ .text = "and stop", .quotes = &.{} },
+    };
+    const inserted = try quote.render(std.testing.allocator, messages[0..1]);
+    defer std.testing.allocator.free(inserted);
+    const continued = try quote.render(std.testing.allocator, &messages);
+    defer std.testing.allocator.free(continued);
+    fake_core.expected_input_text = inserted;
+    try std.testing.expectEqual(.accepted, (try scenario.control.sendInput("quoted", scenario.task_id, .{ .quoted = messages[0..1] })).outcome);
+    try std.testing.expectEqualStrings("do this", findSubmission(task, "quoted").?.input.text.value);
+    try std.testing.expect(scenario.control.insertTaskInput(scenario.task_id, "quoted") == .accepted);
+    try std.testing.expect(fake_core.input_text_matches);
+    const record = &source.additional_inputs[0].?;
+    try std.testing.expectEqualStrings("do this", record.text);
+    // The model gets the words as they are; the record never holds a key.
+    try std.testing.expect(record.redacted);
+    try std.testing.expect(std.mem.indexOf(u8, record.quotes[0].text, "fixture-secret") == null);
+    fake_core.expected_input_text = null;
+    _ = try scenario.control.testSendInput("plain", scenario.task_id, task.durable.binding_epoch, .{ .run = source.id }, .{ .text = "and stop" });
+    fake_core.expected_run_text = continued;
+    fake_core.releaseControlled();
+    try settleInputScenario(scenario);
+    try std.testing.expect(fake_core.run_text_matches);
+    try std.testing.expectEqual(.transferred, task.durable.runs[0].?.additional_inputs[0].?.state);
+    const next = &task.durable.runs[1].?.input;
+    try std.testing.expectEqualStrings("do this\n\nand stop", next.text.value);
+    try std.testing.expectEqual(@as(usize, 1), next.quoted().len);
     try std.testing.expectEqual(@as(usize, 0), scenario.control.task_runtime.pending_input_bytes);
 }
 
@@ -17107,11 +17548,11 @@ test "active input Stop before terminal never continues and releases the payload
     fake_core.releaseControlled();
     try settleInputScenario(scenario);
     try std.testing.expectEqual(.unadopted, source.additional_inputs[0].?.state);
-    try std.testing.expect(source.additional_inputs[0].?.raw_text == null);
+    try std.testing.expect(source.additional_inputs[0].?.raw_input == null);
     try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
 }
 
-test "active input continuation grows history and oversized input failure is final" {
+test "active input continuation grows history, and input too long to continue together stays to be sent one by one" {
     for ([_]bool{ false, true }) |too_large| {
         const scenario = try ReviewScenario.initConfigured(productControlConfiguration(), if (too_large) 2 else 1, .controlled, true);
         defer scenario.deinit();
@@ -17128,7 +17569,8 @@ test "active input continuation grows history and oversized input failure is fin
         if (too_large) try std.testing.expectEqual(task_state.SendInputReason.combined_input_too_large, settled_source.input_continuation_failure.?) else try std.testing.expect(settled_source.input_continuation_failure == null);
         for (settled_source.additional_inputs[0..2]) |entry| {
             try std.testing.expectEqual(if (too_large) task_state.AdditionalInputState.unadopted else .transferred, entry.?.state);
-            try std.testing.expect((entry.?.transferred_to_run_id == null) == too_large and entry.?.raw_text == null);
+            try std.testing.expect((entry.?.transferred_to_run_id == null) == too_large and entry.?.raw_input == null);
+            try std.testing.expectEqual(too_large, entry.?.retry_input != null);
         }
         scenario.control.limits.max_user_message_bytes = 256 * 1024;
         for (0..5) |_| scenario.control.syncLifecycle();
@@ -17299,7 +17741,7 @@ fn reportQueuedContinuation(scenario: *ReviewScenario, from: product_control.App
         writer.health, writer.dirty, tasks.approvalHistoryWorkerActive(), writer_active_at_release,
     });
     if (source.additional_inputs[0]) |input| std.debug.print("  message: state={t} sequence={any} cancel_reason={any} text_kept={} transferred_to_run={any}\n", .{
-        input.state, input.sequence, input.continuation_cancel_reason, input.raw_text != null, input.transferred_to_run_id,
+        input.state, input.sequence, input.continuation_cancel_reason, input.raw_input != null, input.transferred_to_run_id,
     });
     reportContinuationRuns(task, "settled");
     var wait = beginControlWait(&scenario.control);
@@ -17379,9 +17821,9 @@ test "an approval mode change acts on its declared impact in every Run state" {
                 try std.testing.expectEqual(.none, source.pending_termination.load(.acquire));
                 if (state == .queued_input) {
                     try std.testing.expect(!source.input_continuation_cancelled);
-                    try std.testing.expectEqualStrings("queued follow-up", source.additional_inputs[0].?.raw_text.?);
+                    try std.testing.expectEqualStrings("queued follow-up", source.additional_inputs[0].?.raw_input.?.input.text);
                     try std.testing.expect(source.additional_inputs[0].?.continuation_cancel_reason == null);
-                    try std.testing.expect(source.additional_inputs[0].?.retry_text == null);
+                    try std.testing.expect(source.additional_inputs[0].?.retry_input == null);
                 }
             }
             try settleApprovalChange(scenario);
@@ -17684,7 +18126,7 @@ test "active input joins one batch across an approval change in the same Core pr
         try std.testing.expectEqual(.auto_review, try scenario.control.taskApprovalMode(scenario.task_id));
         // The queued batch keeps its original text and continuation authority.
         try std.testing.expect(!source.input_continuation_cancelled);
-        try std.testing.expectEqualStrings("queued before the change", source.additional_inputs[0].?.raw_text.?);
+        try std.testing.expectEqualStrings("queued before the change", source.additional_inputs[0].?.raw_input.?.input.text);
         try std.testing.expect(source.additional_inputs[0].?.continuation_cancel_reason == null);
 
         fake_core.expected_run_text = "queued before the change";
@@ -17715,7 +18157,7 @@ test "active input joins one batch across an approval change in the same Core pr
         try std.testing.expectEqual(@as(usize, 0), scenario.control.task_runtime.retry_input_bytes);
         if (retired) {
             try std.testing.expect(source.additional_inputs[0].?.transferred_to_run_id == null);
-            try std.testing.expect(source.additional_inputs[0].?.retry_text == null);
+            try std.testing.expect(source.additional_inputs[0].?.retry_input == null);
         } else {
             try std.testing.expect(fake_core.run_text_matches);
             const target = @as(?u64, task.durable.runs[1].?.id);
@@ -17970,7 +18412,7 @@ test "active input checkpoint export failure ends continuation without retry" {
     try std.testing.expectEqual(.checkpoint_failed, source.input_continuation_failure.?);
     try std.testing.expectEqual(.export_size_limit, task.durable.checkpoint_attempt);
     try std.testing.expectEqual(.completed, task_state.productTerminalFacts(source).?.outcome);
-    try std.testing.expect(source.additional_inputs[0].?.raw_text == null);
+    try std.testing.expect(source.additional_inputs[0].?.raw_input == null);
     for (0..5) |_| scenario.control.syncLifecycle();
     try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
     try std.testing.expectEqual(@as(usize, 0), scenario.control.task_runtime.pending_input_bytes);
@@ -18090,8 +18532,8 @@ test "Task message acceptance queues text for the next Run and submits it to a r
     try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);
     const record = &task.durable.runs[0].?.additional_inputs[0].?;
     try std.testing.expectEqualStrings("accepted-ready", record.submission.?.operationId());
-    try std.testing.expectEqualStrings("new constraint fixture-secret", record.raw_text.?);
-    try std.testing.expectEqual(@as(usize, record.raw_text.?.len), scenario.control.task_runtime.pending_input_bytes);
+    try std.testing.expectEqualStrings("new constraint fixture-secret", record.raw_input.?.input.text);
+    try std.testing.expectEqual(@as(usize, record.raw_input.?.bytes.len), scenario.control.task_runtime.pending_input_bytes);
     try std.testing.expect(std.mem.indexOf(u8, record.text, "fixture-secret") == null);
     try std.testing.expectEqual(@as(u64, run_id), task.runtime.active_run_id);
     var output: [4096]u8 = undefined;
@@ -21691,7 +22133,7 @@ test "a Run's checkpoint waits for a history write on the approval lane, is save
             if (message == .inserted) {
                 fake_core.expected_run_text = WaitingSave.inserted_text;
                 try std.testing.expect(w.c.control.task_runtime.hasInputContinuation(task.durable.id));
-                try std.testing.expectEqualStrings(WaitingSave.inserted_text, run.additional_inputs[0].?.raw_text.?);
+                try std.testing.expectEqualStrings(WaitingSave.inserted_text, run.additional_inputs[0].?.raw_input.?.input.text);
             }
             if (message == .sent) {
                 fake_core.expected_run_text = WaitingSave.sent_text;

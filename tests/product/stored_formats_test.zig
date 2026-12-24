@@ -1,7 +1,7 @@
-//! Every configuration format a release has written, as the files that
-//! release left on disk (docs/data-storage.md, "改格式"). Each one is read by
-//! the current code, saved, opened and saved again, and must still say
-//! everything it said.
+//! Every configuration format a release has written, and every format of the
+//! Composer's drafts, as the files that release left on disk
+//! (docs/data-storage.md, "改格式"). Each one is read by the current code,
+//! saved, opened and saved again, and must still say everything it said.
 //!
 //! A sample is named after its file and format version, and never changes: a
 //! new format, or a field a release adds to one, comes with a new sample. In
@@ -19,6 +19,7 @@ const schedule = @import("product_schedule_persistence");
 const enablement = @import("product_skill_enablement");
 const management = @import("product_skill_management");
 const workspace = @import("product_workspace_configuration");
+const drafts = @import("metawork_product_drafts").format;
 
 const Allocator = std.mem.Allocator;
 
@@ -113,6 +114,33 @@ test "the released automatic Workspace place is kept" {
             return workspace.encode(try arena.alloc(u8, workspace.max_store_bytes), &configuration);
         }
     }.save, &.{});
+}
+
+test "released drafts are kept" {
+    // Schema 2 says what a draft quotes; a draft of schema 1 quotes nothing,
+    // and a handoff's message is kept without the `> ` before its lines
+    // (docs/transition-compatibility.md, "草稿 schema 1 的读取").
+    const operation: drafts.OperationId = ("0123456789abcdef" ** 2).*;
+    try expectKept("draft-task-1.json", saveDraft(.{ .task = 12 }), &.{"schema"});
+    try expectKept("draft-task-skill-1.json", saveDraft(.{ .task = 12 }), &.{"schema"});
+    try expectKept("draft-new-1.json", saveDraft(.{ .new = .{ .workspace = 3 } }), &.{"schema"});
+    try expectKept("draft-new-handoff-1.json", saveDraft(.{ .new = .{ .handoff = operation } }), &.{ "schema", "original_message" });
+    {
+        var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena_state.deinit();
+        const kept = try drafts.decodeFile(arena_state.allocator(), .{ .new = .{ .handoff = operation } }, @embedFile("stored_formats/draft-new-handoff-1.json"));
+        try std.testing.expectEqualStrings("Ana · #T-1\nhi", kept.new.original_message.?.text);
+        try std.testing.expect(kept.new.original_message.?.included);
+    }
+    try expectKept("draft-handoff-1.json", saveDraft(.{ .handoff = operation }), &.{"schema"});
+}
+
+fn saveDraft(comptime slot: drafts.Slot) *const fn (Allocator, []const u8) anyerror![]const u8 {
+    return struct {
+        fn save(arena: Allocator, bytes: []const u8) ![]const u8 {
+            return drafts.encodeFile(arena, try drafts.decodeFile(arena, slot, bytes));
+        }
+    }.save;
 }
 
 /// Reads `sample`, saves it, opens and saves that, and expects everything

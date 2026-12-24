@@ -23,7 +23,8 @@ import {
 /**
  * Who has the conversation this Task shares, over the conversation itself,
  * and what can be done about it. The Host decides both: this shows them and
- * sends what the user chose. A Task that shares nothing has no banner.
+ * sends what the user chose. A Task that shares nothing has no banner, but is
+ * told once that it stopped sharing.
  */
 export function SharedTaskBanner({
   task,
@@ -56,8 +57,30 @@ export function SharedTaskBanner({
   const copyOffered =
     banner?.actions.some(({ action }) => action === "open_from_copy") ?? false;
   useEffect(() => setAskingCopy(false), [task?.id, copyOffered]);
-  if (!task || !sharing) return null;
+  if (!task) return null;
   const act = (action: SharedTaskAction) => actions.act(task.id, action);
+  const dismiss = (
+    <Button
+      type="button"
+      size="icon"
+      variant="ghost"
+      aria-label={t("common.close")}
+      disabled={unavailable}
+      onClick={() => act("dismiss")}
+    >
+      <Icon name="close" />
+    </Button>
+  );
+  if (!sharing)
+    return task.sharingEnded ? (
+      <section className="shared-task-banner" data-tone="info">
+        <Icon name="info" />
+        <div className="shared-task-banner-text" role="status">
+          <p>{t("shared.ended")}</p>
+        </div>
+        {dismiss}
+      </section>
+    ) : null;
   const choose = (action: SharedBannerAction) => {
     if (action === "open_from_copy") return setAskingCopy(true);
     // The list's own confirmation asks before anything is deleted.
@@ -133,16 +156,7 @@ export function SharedTaskBanner({
               <p key={note}>{t(note, noteValues)}</p>
             ))}
           </div>
-          <Button
-            type="button"
-            size="icon"
-            variant="ghost"
-            aria-label={t("common.close")}
-            disabled={unavailable}
-            onClick={() => act("dismiss")}
-          >
-            <Icon name="close" />
-          </Button>
+          {dismiss}
         </section>
       )}
       {archiveRefusal && (

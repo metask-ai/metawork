@@ -70,6 +70,7 @@ import {
   decodeScheduledTasksToolPresentation,
 } from "./scheduled-tasks-tool.ts";
 import { decodeMemoryToolPresentation, type RunMemory } from "./memory-tool.ts";
+import { optionalMessageQuotes } from "./message-quotes.ts";
 import { TaskDetailContractError } from "./contract-error.ts";
 import {
   WireDecodeError,
@@ -713,11 +714,18 @@ function decodeRunInput(value: unknown, path: string): RunInputView {
     object(value, path, ["kind"]);
     return { kind };
   }
+  const quotes = optionalMessageQuotes(value, path);
   if (kind === "text") {
-    const item = object(value, path, ["kind", "text", "redacted"]);
+    const item = object(value, path, [
+      "kind",
+      "text",
+      ...quotes.key,
+      "redacted",
+    ]);
     return {
       kind,
       text: stringValue(item.text, `${path}.text`),
+      ...quotes.field,
       redacted: booleanValue(item.redacted, `${path}.redacted`),
     };
   }
@@ -727,6 +735,7 @@ function decodeRunInput(value: unknown, path: string): RunInputView {
       "text",
       "attachments",
       "skill",
+      ...quotes.key,
       "redacted",
     ]);
     const attachments = arrayValue(
@@ -825,6 +834,7 @@ function decodeRunInput(value: unknown, path: string): RunInputView {
       text: item.text === null ? null : stringValue(item.text, `${path}.text`),
       attachments,
       skill,
+      ...quotes.field,
       redacted: booleanValue(item.redacted, `${path}.redacted`),
     };
   }
@@ -835,6 +845,7 @@ function decodeRunInput(value: unknown, path: string): RunInputView {
     "invocationName",
     "displayName",
     "argumentValues",
+    ...quotes.key,
     "redacted",
   ]);
   return {
@@ -854,6 +865,7 @@ function decodeRunInput(value: unknown, path: string): RunInputView {
       `${path}.argumentValues`,
       stringValue,
     ),
+    ...quotes.field,
     redacted: booleanValue(item.redacted, `${path}.redacted`),
   };
 }
@@ -3034,6 +3046,36 @@ function decodeBashPresentation(
     },
   };
 }
+function decodeRefusedInput(
+  value: unknown,
+  path: string,
+): NonNullable<RunView["refusedInput"]> {
+  const item = object(value, path, [
+    "kind",
+    "returned",
+    "replacedTurnGone",
+    "goBackTo",
+  ]);
+  const kind = enumValue(item.kind, `${path}.kind`, [
+    "message_too_long",
+    "earlier_message_too_long",
+  ] as const);
+  const goBackTo =
+    item.goBackTo === null
+      ? null
+      : positiveU64WireId(item.goBackTo, `${path}.goBackTo`);
+  if (goBackTo !== null && kind !== "earlier_message_too_long")
+    fail(`${path}.goBackTo`, "no earlier message is in the way");
+  return {
+    kind,
+    returned: booleanValue(item.returned, `${path}.returned`),
+    replacedTurnGone: booleanValue(
+      item.replacedTurnGone,
+      `${path}.replacedTurnGone`,
+    ),
+    goBackTo,
+  };
+}
 function decodeModelError(value: unknown, path: string): RunModelError | null {
   if (value === null) return null;
   const item = object(value, path, [
@@ -3087,7 +3129,11 @@ function decodeModelError(value: unknown, path: string): RunModelError | null {
       item.retryAfterMs === null
         ? null
         : u64WireInteger(item.retryAfterMs, `${path}.retryAfterMs`),
-    attempts: positiveU64WireId(item.attempts, `${path}.attempts`),
+    // None when nothing was sent, and then no server answered.
+    attempts:
+      status === null
+        ? u64WireInteger(item.attempts, `${path}.attempts`)
+        : positiveU64WireId(item.attempts, `${path}.attempts`),
     truncated: booleanValue(item.truncated, `${path}.truncated`),
     hostRedacted: booleanValue(item.hostRedacted, `${path}.hostRedacted`),
     hostTruncated: booleanValue(item.hostTruncated, `${path}.hostTruncated`),
@@ -3890,12 +3936,14 @@ function decodeRunRecovery(value: unknown, path: string): RunRecovery | null {
 
 function decodeRun(value: unknown, path: string): RunView {
   const fileReferences = Object.hasOwn(record(value, path), "fileReferences");
+  const refusedInput = Object.hasOwn(record(value, path), "refusedInput");
   const leftConversation = Object.hasOwn(
     record(value, path),
     "leftConversation",
   );
   const item = object(value, path, [
     ...(leftConversation ? ["leftConversation"] : []),
+    ...(refusedInput ? ["refusedInput"] : []),
     "elapsedMs",
     "submittedAtUnixMs",
     "finishedAtUnixMs",
@@ -4026,6 +4074,14 @@ function decodeRun(value: unknown, path: string): RunView {
     editAdmitted: booleanValue(item.editAdmitted, `${path}.editAdmitted`),
     recovery,
     forgotten,
+    ...(refusedInput
+      ? {
+          refusedInput: decodeRefusedInput(
+            item.refusedInput,
+            `${path}.refusedInput`,
+          ),
+        }
+      : {}),
     ...(leftConversation
       ? {
           leftConversation: enumValue(
@@ -5392,6 +5448,9 @@ function decodeTask(
 ): TaskView {
   const item = object(value, path, [
     ...(Object.hasOwn(record(value, path), "sharing") ? ["sharing"] : []),
+    ...(Object.hasOwn(record(value, path), "sharingEnded")
+      ? ["sharingEnded"]
+      : []),
     ...(Object.hasOwn(record(value, path), "sharedSegments")
       ? ["sharedSegments"]
       : []),
@@ -6010,7 +6069,10 @@ function decodeTask(
     item.sessionCloseRetryAvailable !== true
   )
     fail(path, "invalid Session close retry availability");
+  if (Object.hasOwn(item, "sharingEnded") && item.sharingEnded !== true)
+    fail(`${path}.sharingEnded`, "expected true");
   return {
+    ...(Object.hasOwn(item, "sharingEnded") ? { sharingEnded: true } : {}),
     ...(Object.hasOwn(item, "sharing")
       ? { sharing: decodeTaskSharing(item.sharing, `${path}.sharing`) }
       : {}),
@@ -10313,7 +10375,9 @@ function decodeAdditionalInputs(
   let previousId = 0n;
   let previousSequence = 0;
   const records = arrayValue(value, path, (raw, p) => {
+    const quotes = optionalMessageQuotes(record(raw, p), p);
     const item = object(raw, p, [
+      ...quotes.key,
       "id",
       "submission",
       "afterOutputCount",
@@ -10411,6 +10475,7 @@ function decodeAdditionalInputs(
       afterOutputCount,
       operationId: inputOperationId(item.operationId, `${p}.operationId`),
       text: stringValue(item.text, `${p}.text`),
+      ...quotes.field,
       redacted: booleanValue(item.redacted, `${p}.redacted`),
       sequence,
       state,

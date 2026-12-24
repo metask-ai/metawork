@@ -297,7 +297,7 @@ pub const SessionPort = struct {
         conversation_bounds: *const fn (?*anyopaque) Error!surface.ConversationBounds,
         confirm_synced: *const fn (?*anyopaque, []const u8) Allocating!surface.SyncConfirmation,
         saved_turns: *const fn (?*anyopaque, std.mem.Allocator, []const u8, u64) Allocating!?surface.SavedTurns,
-        rewind_to_user_message: *const fn (?*anyopaque, u64) Error!surface.RewindOutcome,
+        rewind_to_user_message: *const fn (?*anyopaque, u64, u64) Error!surface.RewindOutcome,
         set_instructions: *const fn (?*anyopaque, surface.Instructions) Error!surface.InstructionsApplied,
         update_credential: *const fn (?*anyopaque, []const u8) Error!void,
         request_termination: *const fn (?*anyopaque, u64, session_control.TerminationSignal) Error!void,
@@ -438,7 +438,13 @@ pub const SessionPort = struct {
     /// down. The refusals stay typed for the same reason: see
     /// `surface.RewindRefusal`.
     pub fn rewindToUserMessage(self: SessionPort, position: u64) Error!surface.RewindOutcome {
-        return self.vtable.rewind_to_user_message(self.context, position);
+        return self.vtable.rewind_to_user_message(self.context, position, 0);
+    }
+
+    /// As the last step before the Run `prepared` begins.
+    pub fn rewindForPreparedRun(self: SessionPort, prepared: u64, position: u64) Error!surface.RewindOutcome {
+        std.debug.assert(prepared != 0);
+        return self.vtable.rewind_to_user_message(self.context, position, prepared);
     }
 
     /// Replaces the user instruction sections while the Session is idle. The

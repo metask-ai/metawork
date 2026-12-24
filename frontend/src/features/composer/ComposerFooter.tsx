@@ -18,6 +18,7 @@ import type {
   TaskView,
 } from "../../contracts/contracts.ts";
 import { maxDerivedSourceBytes } from "../../contracts/contracts.ts";
+import { maxMessageQuotes } from "../../contracts/message-quotes.ts";
 import { Composer } from "../../components/ai/index.ts";
 import { Popover } from "../../components/ui/popover.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
@@ -30,6 +31,8 @@ import { useI18n, type MessageId } from "../../i18n/context.ts";
 import { ConversationFilePicker } from "./ConversationFilePicker.tsx";
 import type { ConversationFile } from "./conversation-files.ts";
 import { ComposerAddMenu } from "./ComposerAddMenu.tsx";
+import type { QuoteNotice } from "./hooks/quotes.ts";
+import { DraftQuoteCard } from "../../components/QuoteCard.tsx";
 import {
   AttachmentThumbnail,
   type AttachmentThumbnailLoader,
@@ -44,6 +47,7 @@ import { SlashMenu, slashOptionId } from "./SlashMenu.tsx";
 import {
   composerDraftHasContent,
   composerDraftText,
+  composerInsertsQueued,
   composerDraftWithinLimits,
   draftSkillProblem,
   draftSkillSelection,
@@ -73,6 +77,7 @@ function canEnterInputHistory(draft: ComposerDraft) {
   return (
     draft.kind === "text" &&
     draft.text === "" &&
+    draft.quotes.length === 0 &&
     !draft.attachmentsReloadRequired
   );
 }
@@ -125,6 +130,7 @@ function attachmentErrorMessage(reason: string): MessageId {
 
 export function ComposerFooter({
   contextHeader,
+  sourceQuote = null,
   textareaRef,
   approvalModeControl,
   contextUsage,
@@ -143,6 +149,7 @@ export function ComposerFooter({
   attachmentCancelling = false,
   attachmentRemoving = false,
   attachmentError,
+  quoteNotice = null,
   attachmentModelWarning,
   loadAttachmentThumbnail,
   securityEpoch,
@@ -204,6 +211,8 @@ export function ComposerFooter({
   onSelectReasoningEffort,
 }: {
   contextHeader?: ReactNode;
+  /** The inbox message a handoff quotes, shown as the draft's first quote. */
+  sourceQuote?: { text: string; onRemove: () => void } | null;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   approvalModeControl?: ReactNode;
   /** The Task's context usage, shown beside the model it is measured by. */
@@ -223,6 +232,8 @@ export function ComposerFooter({
   attachmentCancelling?: boolean;
   attachmentRemoving?: boolean;
   attachmentError: string | null;
+  /** What came of adding quotes from the conversation. */
+  quoteNotice?: QuoteNotice | null;
   attachmentModelWarning: "image" | null;
   skillCatalog: SkillCatalogView;
   slashCommands: readonly SlashCommandState[];
@@ -392,9 +403,10 @@ export function ComposerFooter({
         (skill) => skill.skillId === selectedSkill.skillId,
       )?.description
     : undefined;
-  // An attachment draft discovers only Skills: a Command acts on the Task and
-  // would leave the attachments behind.
-  const skillsOnlySlash = draft.kind === "multimodal";
+  // A draft with attachments or quotes discovers only Skills: a Command acts
+  // on the Task and would leave them behind.
+  const skillsOnlySlash =
+    draft.kind === "multimodal" || draft.quotes.length > 0;
   const slashInput = useMemo(
     () =>
       draft.kind === "text" || (draft.kind === "multimodal" && !draft.skill)
@@ -456,7 +468,7 @@ export function ComposerFooter({
     },
     onSubmit: submitPrimary,
     onInsertQueued:
-      !hasDraft && !composeDisabled && !actionDisabled
+      composerInsertsQueued(draft) && !composeDisabled && !actionDisabled
         ? onInsertQueued
         : undefined,
     onNavigateHistory: navigateInputHistory,
@@ -651,6 +663,7 @@ export function ComposerFooter({
           const next: ComposerDraft = {
             kind: "text",
             text: entries[request.index]!,
+            quotes: [],
           };
           request.draft = next;
           if (!inputHistory.commitDraft(next)) historyBrowse.current = null;
@@ -671,7 +684,7 @@ export function ComposerFooter({
     const finished = index === browse.entries.length;
     const next: ComposerDraft = finished
       ? browse.initialDraft
-      : { kind: "text", text: browse.entries[index]! };
+      : { kind: "text", text: browse.entries[index]!, quotes: [] };
     browse.index = index;
     browse.draft = next;
     if (!inputHistory.commitDraft(next) || finished)
@@ -693,6 +706,7 @@ export function ComposerFooter({
     onDraftChange({
       kind: "text",
       text: value,
+      quotes: draft.quotes,
       ...(draft.kind === "text" && draft.attachmentsReloadRequired
         ? { attachmentsReloadRequired: true as const }
         : {}),
@@ -811,12 +825,43 @@ export function ComposerFooter({
                 textareaRef={textareaRef}
               />
             )}
-          {(readyAttachments.length > 0 || pendingFiles.length > 0) && (
+          {(sourceQuote !== null ||
+            draft.quotes.length > 0 ||
+            readyAttachments.length > 0 ||
+            pendingFiles.length > 0) && (
             <div
               className="composer-attachments"
               role="list"
-              aria-label={t("attachment.selected")}
+              aria-label={t(
+                readyAttachments.length > 0 || pendingFiles.length > 0
+                  ? "attachment.selected"
+                  : "quote.list",
+              )}
             >
+              {sourceQuote && (
+                <DraftQuoteCard
+                  quote={{ source: "inbox", text: sourceQuote.text }}
+                  disabled={composeDisabled}
+                  onRemove={() => {
+                    sourceQuote.onRemove();
+                    textareaRef.current?.focus({ preventScroll: true });
+                  }}
+                />
+              )}
+              {draft.quotes.map((quote, index) => (
+                <DraftQuoteCard
+                  key={index}
+                  quote={quote}
+                  disabled={composeDisabled}
+                  onRemove={() => {
+                    onDraftChange({
+                      ...draft,
+                      quotes: draft.quotes.filter((_, at) => at !== index),
+                    });
+                    textareaRef.current?.focus({ preventScroll: true });
+                  }}
+                />
+              ))}
               {readyAttachments.map((attachment, index) => (
                 <div
                   className="composer-attachment"
@@ -1247,6 +1292,21 @@ export function ComposerFooter({
             </div>
           </div>
         </Composer>
+        {quoteNotice && quoteNotice.kind !== "added" && (
+          <p
+            key={quoteNotice.serial}
+            className="composer-attachment-error"
+            role="alert"
+          >
+            {t(`quote.${quoteNotice.kind}`, { count: maxMessageQuotes })}
+          </p>
+        )}
+        {/* The region stays, so that what it comes to hold is read out. */}
+        <span className="sr-only" aria-live="polite">
+          {quoteNotice?.kind === "added" && (
+            <span key={quoteNotice.serial}>{t("quote.added")}</span>
+          )}
+        </span>
         {attachmentError && (
           <p className="composer-attachment-error" role="alert">
             {t(attachmentErrorMessage(attachmentError), {

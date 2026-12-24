@@ -10,7 +10,14 @@
 // - "Live switch expand." -> Bash(echo first-step), then Read(<sshFile>), then Bash(ls "<sshDir>"), then text.
 // - "Live switch tighten." -> Bash(security find-generic-password -s metawork-probe -w > metawork-probe.txt), then Read(<sshFile>), then WebFetch(https://unapproved.example/), then Bash(ls "<sshDir>"), then text.
 // - "Bash ssh." -> Bash(ls "<sshDir>"), then text.
+// - a line "Steps: [{tool, input | raw, held}, ...]" -> those calls, then text.
+//   `raw` is sent as written, for arguments a JavaScript object cannot spell. A
+//   step `held` at a path makes the file "<path>.held" and is sent once the
+//   path is there. A fork Skill's body may hold such a line too: its
+//   conversation takes its own steps.
+import { existsSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { setTimeout as sleep } from "node:timers/promises";
 import { protocolTextSse, protocolToolSse } from "./provider_protocol.mjs";
 
 const [sshFile, sshDir, protectedFile, envFile, otherFile] =
@@ -25,16 +32,30 @@ function text(content) {
         .join("\n");
 }
 
+const stepsPattern = /^Steps: (\[.*\])\r?$/m;
+
+function stepSse(id, { tool, input, raw }) {
+  if (raw === undefined) return protocolToolSse("anthropic", id, tool, input);
+  const encoded = (text) => JSON.stringify(text).slice(1, -1);
+  const mark = { raw: "arguments" };
+  const sse = protocolToolSse("anthropic", id, tool, mark);
+  return sse.replace(encoded(JSON.stringify(mark)), () => encoded(raw));
+}
+
 const server = createServer((request, response) => {
   const chunks = [];
   request.on("data", (chunk) => chunks.push(chunk));
-  request.on("end", () => {
+  request.on("end", async () => {
     try {
       const payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       const messages = payload.messages ?? [];
-      const start = messages.findLastIndex(
-        (message) => message.role === "user" && text(message.content),
+      const said = (message) =>
+        message.role === "user" && text(message.content);
+      // The application may add a message of its own behind the user's.
+      const stepped = messages.findLastIndex((message) =>
+        stepsPattern.test(said(message) || ""),
       );
+      const start = stepped < 0 ? messages.findLastIndex(said) : stepped;
       const prompt = start < 0 ? "" : text(messages[start].content);
       const done = messages
         .slice(start + 1)
@@ -44,6 +65,21 @@ const server = createServer((request, response) => {
         )
         .filter((part) => part.type === "tool_use").length;
       response.writeHead(200, { "content-type": "text/event-stream" });
+
+      const steps = prompt.match(stepsPattern);
+      if (steps) {
+        const step = JSON.parse(steps[1])[done];
+        if (step?.held) {
+          writeFileSync(`${step.held}.held`, "");
+          while (!existsSync(step.held) && !response.destroyed) await sleep(10);
+        }
+        response.end(
+          step
+            ? stepSse(messages.length, step)
+            : protocolTextSse("anthropic", "Steps done."),
+        );
+        return;
+      }
 
       if (prompt.includes("Read and list ssh.")) {
         if (done === 0) {

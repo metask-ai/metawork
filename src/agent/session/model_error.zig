@@ -32,7 +32,8 @@ pub const ModelError = struct {
     truncated: bool,
 
     pub fn init(value: View) error{InvalidModelError}!ModelError {
-        if (value.run_id == 0 or value.attempts == 0 or value.message.len == 0)
+        // No attempt: Core refused before it sent anything, so nobody answered.
+        if (value.run_id == 0 or (value.attempts == 0 and value.http_status != null) or value.message.len == 0)
             return error.InvalidModelError;
         return .{
             .run_id = value.run_id,
@@ -47,6 +48,28 @@ pub const ModelError = struct {
             .attempts = value.attempts,
             .truncated = value.truncated,
         };
+    }
+
+    /// Why AgentCore took nothing of the Run's message in and sent nothing.
+    pub const InputRefusal = enum {
+        /// This message is over the context window by itself. A shorter one goes.
+        message_too_long,
+        /// One is that the Conversation already ends with, which no answer
+        /// followed. Nothing goes until the Conversation is taken back before it.
+        earlier_message_too_long,
+    };
+
+    /// The Run was admitted all the same, and its number is used up. A
+    /// Conversation that grew over the window as a whole is not this: that
+    /// request was sent, and its message is in the Conversation.
+    pub fn inputRefusal(self: *const ModelError) ?InputRefusal {
+        if (self.category != .context_window or self.http_status != null) return null;
+        const code = if (self.code) |*value| value.slice() else return null;
+        inline for (.{
+            .{ "message_exceeds_context_window", InputRefusal.message_too_long },
+            .{ "pending_message_exceeds_context_window", InputRefusal.earlier_message_too_long },
+        }) |entry| if (std.mem.eql(u8, code, entry[0])) return entry[1];
+        return null;
     }
 
     pub fn view(self: *const ModelError) View {
@@ -168,9 +191,36 @@ test "ModelError rejects missing Run message or attempt facts" {
     var value: ModelError.View = .{ .run_id = 0, .category = .unknown, .message = "valid", .retry = .unknown, .attempts = 1 };
     try std.testing.expectError(error.InvalidModelError, ModelError.init(value));
     value.run_id = 1;
+    // None only when nothing was sent, and then nobody answered.
     value.attempts = 0;
+    value.http_status = 500;
     try std.testing.expectError(error.InvalidModelError, ModelError.init(value));
     value.attempts = 1;
+    value.http_status = null;
     value.message = "";
     try std.testing.expectError(error.InvalidModelError, ModelError.init(value));
+}
+
+test "an error of a request that was never sent has no attempt and no HTTP status" {
+    const refused: ModelError.View = .{
+        .run_id = 9,
+        .category = .context_window,
+        .code = "message_exceeds_context_window",
+        .type = null,
+        .message = "about 402K tokens, at most 197K tokens",
+        .http_status = null,
+        .request_id = null,
+        .retry = .not_retryable,
+        .retry_after_ms = null,
+        .attempts = 0,
+        .truncated = false,
+    };
+    const kept = try ModelError.init(refused);
+    try std.testing.expectEqualStrings(refused.code.?, kept.view().code.?);
+    try std.testing.expectEqualStrings(refused.message, kept.view().message);
+    try std.testing.expectEqual(0, kept.view().attempts);
+    // A server that answered was asked.
+    var answered = refused;
+    answered.http_status = 400;
+    try std.testing.expectError(error.InvalidModelError, ModelError.init(answered));
 }

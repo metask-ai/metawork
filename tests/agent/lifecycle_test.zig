@@ -7473,7 +7473,7 @@ test "idle rewind names a recorded position and keeps every refusal apart" {
     // The real thing: the second turn's recorded position drops that turn and
     // leaves the one before it standing. No generation moves with it.
     try std.testing.expectEqual(
-        lifecycle.RewindOutcome.rewound,
+        lifecycle.RewindOutcome{ .rewound = .unkept },
         try session.rewindToUserMessage(second_position),
     );
     const rewound = try session.conversationBounds();
@@ -7485,6 +7485,63 @@ test "idle rewind names a recorded position and keeps every refusal apart" {
     // The rerun takes the dropped turn's place.
     try runFixtureTurn(session, "edited second turn");
     try std.testing.expectEqual(@as(u64, 4), (try session.conversationBounds()).message_count);
+}
+
+test "a rewind says whether the shorter Conversation reached the disk" {
+    for ([_]struct { transcript: []const u8, saved: lifecycle.RewindSaved }{
+        .{ .transcript = "{\"persisting\":true,\"last_outcome\":\"written\",\"last_error\":null}", .saved = .written },
+        // Saved, though its title and the like were not.
+        .{ .transcript = "{\"persisting\":true,\"last_outcome\":\"written\",\"last_error\":\"disk_full\"}", .saved = .written },
+        .{ .transcript = "{\"persisting\":true,\"last_outcome\":\"failed\",\"last_error\":\"disk_full\"}", .saved = .unwritten },
+        .{ .transcript = "{\"persisting\":true,\"last_outcome\":\"none\",\"last_error\":null}", .saved = .unwritten },
+        .{ .transcript = "{\"persisting\":false,\"last_outcome\":\"none\",\"last_error\":null}", .saved = .unkept },
+        // Core said nothing that can be read: it is not known to be saved.
+        .{ .transcript = "null", .saved = .unwritten },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.transcript});
+        fake_core.reset();
+        const runtime = try fixture.createTestRuntime(.{ .max_sessions = 1 });
+        defer {
+            runtime.shutdown() catch unreachable;
+            runtime.deinit();
+        }
+        const session = try openSession(runtime);
+        try runFixtureTurn(session, "first turn");
+        try runFixtureTurn(session, "second turn");
+        fake_core.described_transcript = case.transcript;
+        try std.testing.expectEqual(lifecycle.RewindOutcome{ .rewound = case.saved }, try session.rewindToUserMessage(3));
+        try std.testing.expectEqual(@as(u64, 2), (try session.conversationBounds()).message_count);
+        try std.testing.expectEqual(.idle, session.snapshot().state);
+    }
+}
+
+test "a prepared Run can have the Conversation taken back for it, and is given up afterwards all the same" {
+    // Whether the answer Core gave to the rewind can be read.
+    for ([_]bool{ true, false }) |answered| {
+        errdefer std.debug.print("answered: {}\n", .{answered});
+        fake_core.reset();
+        const runtime = try fixture.createTestRuntime(.{ .max_sessions = 1 });
+        defer {
+            runtime.shutdown() catch unreachable;
+            runtime.deinit();
+        }
+        const session = try openSession(runtime);
+        try runFixtureTurn(session, "first turn");
+        try runFixtureTurn(session, "second turn");
+        try std.testing.expectError(error.NoSuchRun, session.rewindForPreparedRun(3, 3));
+        const prepared = try session.prepareRun(.{ .text = "edited second turn" });
+        try std.testing.expectError(error.NoSuchRun, session.rewindForPreparedRun(prepared + 1, 3));
+        try std.testing.expectEqual(@as(usize, 0), fake_core.rewind_calls);
+        if (!answered) fake_core.forceNextRewindStatus(wire.STATUS_CORE_ERROR);
+        const outcome = session.rewindForPreparedRun(prepared, 3);
+        if (answered)
+            try std.testing.expectEqual(lifecycle.RewindOutcome{ .rewound = .unkept }, try outcome)
+        else
+            try std.testing.expectError(error.RewindFailed, outcome);
+        try session.cancelPreparedRun(prepared);
+        try std.testing.expectEqual(@as(lifecycle.SessionState, if (answered) .idle else .poisoned), session.snapshot().state);
+        if (answered) try std.testing.expectEqual(@as(u64, 2), (try session.conversationBounds()).message_count);
+    }
 }
 
 test "a compacted position is refused before Core is called, and a Run blocks a rewind" {
@@ -7513,7 +7570,7 @@ test "a compacted position is refused before Core is called, and a Run blocks a 
     try std.testing.expectEqual(@as(usize, 0), fake_core.rewind_calls);
     // A position above the boundary still names its own message.
     try std.testing.expectEqual(
-        lifecycle.RewindOutcome.rewound,
+        lifecycle.RewindOutcome{ .rewound = .unkept },
         try session.rewindToUserMessage(3),
     );
     try std.testing.expectEqual(@as(u64, 2), (try session.conversationBounds()).message_count);

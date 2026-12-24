@@ -223,7 +223,8 @@ const session_vtable: port.SessionPort.VTable = .{
         }
     }.call,
     .rewind_to_user_message = struct {
-        fn call(context: ?*anyopaque, position: u64) surface.Error!surface.RewindOutcome {
+        fn call(context: ?*anyopaque, position: u64, prepared: u64) surface.Error!surface.RewindOutcome {
+            if (prepared != 0) return sessionOf(context).rewindForPreparedRun(prepared, position);
             return sessionOf(context).rewindToUserMessage(position);
         }
     }.call,

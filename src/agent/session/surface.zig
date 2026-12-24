@@ -105,11 +105,25 @@ pub const RewindRefusal = enum {
     not_user_message,
 };
 
+/// What a rewind left on the disk. Core answers OK whether or not the shorter
+/// Conversation was saved.
+pub const RewindSaved = enum {
+    /// The saved Conversation is the shorter one: what was dropped is gone.
+    written,
+    /// The save failed, or Core did not say. The disk has the whole
+    /// Conversation from before, never a part of either. Core saves the shorter
+    /// one again when the next Run ends, before it lets go of the Session and
+    /// as the Session closes; until then whoever opens it finds the whole one.
+    unwritten,
+    /// Core keeps no Conversation of this Session on the disk.
+    unkept,
+};
+
 pub const RewindOutcome = union(enum) {
     /// Core dropped the named user message and everything after it. Only the
     /// Conversation changed: files and other effects of the dropped turns
     /// stay, which is the one thing a caller's confirmation step has to say.
-    rewound,
+    rewound: RewindSaved,
     /// The Conversation already ends before the named position, so there was
     /// nothing to drop and Core was not called. A Run whose input never
     /// reached Core leaves its recorded position exactly here.

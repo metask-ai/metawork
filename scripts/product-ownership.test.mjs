@@ -210,6 +210,8 @@ const TASK_EXPORTS = [
   "TerminalSummary",
   "PlanDue",
   "RunInput",
+  // The types and limits of what a message quotes, which command input names.
+  "quote",
   "SkillReference",
   "selectSkillInput",
   "selectSkillReference",

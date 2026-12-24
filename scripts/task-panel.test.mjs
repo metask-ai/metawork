@@ -62,6 +62,7 @@ if (!HTMLElement.prototype.scrollIntoView)
   HTMLElement.prototype.scrollIntoView = () => undefined;
 if (!HTMLElement.prototype.scrollTo)
   HTMLElement.prototype.scrollTo = () => undefined;
+globalThis.CSS ??= { escape: (value) => value.replace(/["\\]/g, "\\$&") };
 
 const { act, cleanup, fireEvent, render, screen, waitFor, within } =
   await import("./renderer-testing-library.mjs");
@@ -4097,6 +4098,81 @@ test("input metadata puts the timestamp before accessible message action icons",
   assert.equal(onEditInput.mock.callCount(), 0);
 });
 
+test("a sent message shows what it quotes above its words, and an edit keeps the quotes it is left with", async (context) => {
+  const user = userEvent.setup({ document: dom.window.document });
+  const onEditInput = context.mock.fn(async () => true);
+  const quotes = [
+    { source: "assistant", text: "use port 3000" },
+    { source: "user", text: "ship it" },
+  ];
+  const view = render(
+    taskContentElement(
+      task({
+        runs: [
+          run({
+            input: { kind: "text", quotes, text: "why?", redacted: false },
+            editAdmitted: true,
+            additionalInputs: [
+              {
+                submission: null,
+                id: "1",
+                afterOutputCount: 0,
+                operationId: "follow-up",
+                quotes: [quotes[1]],
+                text: "really?",
+                redacted: false,
+                sequence: 1,
+                adoptedTurn: null,
+                order: null,
+                state: "adopted",
+                transferredToRunId: null,
+                continuationReason: null,
+              },
+            ],
+          }),
+        ],
+      }),
+      "1",
+      { onEditInput },
+    ),
+  );
+  const shown = [
+    ...view.container.querySelectorAll('.ai-message[data-role="user"]'),
+  ].map((message) =>
+    [
+      ...message.querySelectorAll(
+        ".message-quote .quote-card-text, .task-input-copy",
+      ),
+    ].map((node) => node.textContent),
+  );
+  assert.deepEqual(shown, [
+    ["use port 3000", "ship it", "why?"],
+    ["ship it", "really?"],
+  ]);
+  // Quoted and typed text can be quoted again; whose words they are is kept.
+  assert.deepEqual(
+    [
+      ...view.container
+        .querySelector('.ai-message[data-role="user"]')
+        .querySelectorAll("[data-quote-source]"),
+    ].map((node) => node.dataset.quoteSource),
+    ["assistant", "user", "user"],
+  );
+
+  await user.click(screen.getByRole("button", { name: "Edit" }));
+  const editor = screen.getByRole("textbox", { name: "Edit" });
+  const form = within(editor.closest("form"));
+  assert.equal(form.getAllByRole("listitem").length, 2);
+  await user.click(form.getAllByRole("button", { name: "Remove quote" })[0]);
+  assert.equal(form.getAllByRole("listitem").length, 1);
+  assert.ok(document.activeElement === editor);
+  await user.click(form.getByRole("button", { name: "Send" }));
+  assert.deepEqual(onEditInput.mock.calls[0].arguments.slice(2), [
+    "why?",
+    [quotes[1]],
+  ]);
+});
+
 test("message action hover and focus stay within one message, including interjections in the same Run", async () => {
   const view = render(
     taskContentElement(
@@ -5812,6 +5888,107 @@ test("keyboard history paging works at the top without consuming nested scroll o
   assert.equal(loads, 1);
 });
 
+test("text selected across an audio player quotes the reply and nothing of the player, which keeps its file menu", async (ctx) => {
+  // jsdom lays nothing out: a selection is drawn over the first 100 pixels.
+  window.Range.prototype.getClientRects = () => [
+    { left: 0, top: 0, right: 100, bottom: 100 },
+  ];
+  ctx.after(() => delete window.Range.prototype.getClientRects);
+  const added = [];
+  const speech = {
+    id: "01".repeat(16),
+    displayPath: "generated-audio/speech.mp3",
+    kind: "audio",
+    anchor: null,
+    sizeBytes: "417",
+    redacted: false,
+  };
+  const view = render(
+    createElement(
+      FileMenuProvider,
+      {
+        value: {
+          connected: true,
+          canReference: true,
+          perform: async () => null,
+        },
+      },
+      taskContentElement(
+        task({
+          runs: [
+            run({
+              outputs: [speech],
+              output: { ...run().output, response: "Here is the audio" },
+            }),
+            run({
+              id: "10",
+              input: { kind: "text", text: "Make it shorter", redacted: false },
+              output: { ...run().output, response: "Done" },
+            }),
+          ],
+        }),
+        "1",
+        {
+          outputsEnabled: true,
+          quotesAvailable: true,
+          onAddQuotes: (quotes) => added.push(...quotes),
+          loadFilePreview: async () => ({
+            state: "ready",
+            content: "",
+            truncated: false,
+            redacted: false,
+            audio: {
+              src: "blob:speech",
+              bytes: null,
+              valid: () => true,
+              subscribe: () => () => {},
+            },
+          }),
+        },
+      ),
+    ),
+  );
+  const player = await within(view.container).findByRole("group", {
+    name: "speech.mp3",
+  });
+  assert.match(player.textContent, /speech\.mp3.*0:00/);
+  const before = screen.getByText("Here is the audio");
+  const after = screen.getByText("Make it shorter");
+  // The player reads between the two, so the selection holds it.
+  assert.ok(
+    before.compareDocumentPosition(player) & Node.DOCUMENT_POSITION_FOLLOWING &&
+      player.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+  const rightClick = (element) =>
+    act(async () => {
+      const at = { button: 2, clientX: 10, clientY: 10 };
+      fireEvent.mouseDown(element, at);
+      fireEvent.contextMenu(element, at);
+    });
+  const selection = document.getSelection();
+  const select = () =>
+    selection.setBaseAndExtent(before.firstChild, 0, after.firstChild, 15);
+  select();
+  assert.match(selection.toString(), /speech\.mp3/);
+  await rightClick(after);
+  await act(async () =>
+    fireEvent.click(screen.getByRole("menuitem", { name: "Add to chat" })),
+  );
+  assert.deepEqual(added, [
+    { source: "assistant", text: "Here is the audio" },
+    { source: "user", text: "Make it shorter" },
+  ]);
+  await waitFor(() => assert.equal(screen.queryAllByRole("menu").length, 0));
+
+  select();
+  await rightClick(player);
+  assert.deepEqual(
+    screen.getAllByRole("menu").map((menu) => menu.getAttribute("aria-label")),
+    ["File actions"],
+  );
+  selection.removeAllRanges();
+});
+
 test("the keys and the wheel of a menu do not page the conversation it is in", async () => {
   let loads = 0;
   render(
@@ -7457,6 +7634,176 @@ function lostRun(executionLoss, overrides = {}) {
   });
 }
 
+test("a message that is too long says so with AgentCore's sizes, offers no retry, and leads to the one in the way", async () => {
+  const sizes = "about 402K tokens, at most 197K tokens";
+  const refused = (kind, goBackTo, overrides = {}) =>
+    lostRun(null, {
+      id: "9",
+      phase: "failed",
+      input: { kind: "text", text: "short", redacted: false },
+      terminal: {
+        ...terminal("failed", "provider_failure"),
+        environmentFault: null,
+        modelError: {
+          agentRunId: "9",
+          category: "context_window",
+          message: sizes,
+          code: "message_exceeds_context_window",
+          type: null,
+          requestId: null,
+          httpStatus: null,
+          retry: "not_retryable",
+          retryAfterMs: null,
+          attempts: "0",
+          truncated: false,
+          hostRedacted: false,
+          hostTruncated: false,
+          source: null,
+        },
+        feedback: { guidance: "review_context", reason: null },
+      },
+      recovery: null,
+      refusedInput: {
+        kind,
+        returned: false,
+        replacedTurnGone: false,
+        goBackTo,
+      },
+      ...overrides,
+    });
+  const earlier = lostRun(null, {
+    id: "3",
+    editAdmitted: true,
+    input: { kind: "text", text: "far too long", redacted: false },
+  });
+  const edited = [];
+  const props = {
+    onEditInput: async (...given) => edited.push(given) > 0,
+  };
+  for (const locale of ["en-US", "zh-CN"]) {
+    const say = (id) => translate(locale, id);
+    const idle = { activeOperation: null, currentRunId: "9" };
+    const view = render(
+      taskContentElement(
+        task({ ...idle, runs: [earlier, refused("message_too_long", null)] }),
+        "1",
+        props,
+        locale,
+      ),
+    );
+    const notice = () =>
+      [...view.container.querySelectorAll(".run-terminal-feedback")].at(-1);
+    for (const text of [
+      say("run.refused_input.message_too_long"),
+      sizes,
+      say("run.refused_input.message_too_long_help"),
+    ])
+      assert.ok(notice().textContent.includes(text), text);
+    // Only an edit in a shared conversation costs the turn it was to replace.
+    const gone = say("run.refused_input.replaced_turn_gone");
+    assert.ok(!notice().textContent.includes(gone));
+    view.rerender(
+      taskContentElement(
+        task({
+          ...idle,
+          runs: [
+            earlier,
+            refused("message_too_long", null, {
+              refusedInput: {
+                kind: "message_too_long",
+                returned: false,
+                replacedTurnGone: true,
+                goBackTo: null,
+              },
+            }),
+          ],
+        }),
+        "1b",
+        props,
+        locale,
+      ),
+    );
+    assert.ok(notice().textContent.includes(gone));
+    // Then it is not said that nothing happened to the conversation.
+    assert.ok(
+      !notice().textContent.includes(
+        say("run.refused_input.message_too_long_help"),
+      ),
+    );
+    assert.ok(notice().textContent.includes(say("run.refused_input.shorten")));
+    view.rerender(
+      taskContentElement(
+        task({
+          ...idle,
+          runs: [
+            earlier,
+            refused("earlier_message_too_long", null, {
+              refusedInput: {
+                kind: "earlier_message_too_long",
+                returned: false,
+                replacedTurnGone: true,
+                goBackTo: null,
+              },
+            }),
+          ],
+        }),
+        "1c",
+        props,
+        locale,
+      ),
+    );
+    for (const text of [
+      gone,
+      say("run.refused_input.earlier_message_too_long_help"),
+    ])
+      assert.ok(notice().textContent.includes(text));
+    assert.ok(!notice().textContent.includes(say("run.refused_input.shorten")));
+    // Not what is said of a conversation that grew too long.
+    assert.ok(
+      !notice().textContent.includes(
+        say("run.model_error.category.context_window"),
+      ),
+    );
+    const buttons = () =>
+      [...notice().querySelectorAll("button")].map((one) => one.textContent);
+    for (const id of ["run.retry", "run.continue", "input.retry_original"])
+      assert.ok(!buttons().includes(say(id)), id);
+    assert.ok(!buttons().includes(say("run.refused_input.edit_earlier")));
+
+    const stuck = (goBackTo) =>
+      taskContentElement(
+        task({
+          ...idle,
+          runs: [earlier, refused("earlier_message_too_long", goBackTo)],
+        }),
+        "2",
+        props,
+        locale,
+      );
+    view.rerender(stuck(null));
+    assert.ok(
+      notice().textContent.includes(
+        say("run.refused_input.earlier_message_too_long_help"),
+      ),
+    );
+    assert.ok(!buttons().includes(say("run.refused_input.edit_earlier")));
+    view.rerender(stuck("3"));
+    const scrolled = [];
+    const viewport = view.container.querySelector(".ai-conversation-viewport");
+    viewport.scrollTo = (to) => scrolled.push(to);
+    fireEvent.click(
+      within(notice()).getByRole("button", {
+        name: say("run.refused_input.edit_earlier"),
+      }),
+    );
+    assert.equal(scrolled.length, 1);
+    const editor = view.container.querySelector("textarea");
+    assert.equal(editor.value, "far too long");
+    assert.equal(document.activeElement, editor);
+    view.unmount();
+  }
+});
+
 test("a lost turn names why its execution process went, and offers Restart only while losses paused starts", () => {
   for (const locale of ["en-US", "zh-CN"])
     for (const loss of ["resource_exhaustion", "unexpected"]) {
@@ -7777,9 +8124,9 @@ test("a turn the shared conversation does not have says why, and the two reasons
   const notes = {
     rewound: {
       "zh-CN":
-        "这一轮在另一个应用里被回退了，模型不再记得它的内容，需要时请重新说明。",
+        "这一轮已从共享会话里回退掉，模型不再记得它的内容，需要时请重新说明。",
       "en-US":
-        "This turn was rewound in another app. The model does not remember it. If it still matters, describe it again.",
+        "This turn was rewound in the shared conversation. The model does not remember it. If it still matters, describe it again.",
     },
     not_saved: {
       "zh-CN": "这一轮没有存进共享会话，模型不记得它的内容，需要时请重新说明。",
@@ -11938,7 +12285,6 @@ async function renderAppFixture(
     addEventListener() {},
     removeEventListener() {},
   });
-  globalThis.CSS ??= { escape: (value) => value.replace(/["\\]/g, "\\$&") };
   const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   let snapshot = JSON.parse(
@@ -18128,8 +18474,8 @@ test("anchored Run input stays editable after the previous execution details", a
   assert.deepEqual(
     onEditInput.mock.calls.map((call) => call.arguments),
     [
-      [idle.id, next.id, "CONTINUE with changes"],
-      [idle.id, next.id, "CONTINUE with changes"],
+      [idle.id, next.id, "CONTINUE with changes", []],
+      [idle.id, next.id, "CONTINUE with changes", []],
     ],
   );
 

@@ -204,6 +204,7 @@ pub const PermissionModeUpdate = session_impl.PermissionModeUpdate;
 pub const ConversationBounds = session_impl.ConversationBounds;
 pub const RewindRefusal = session_impl.RewindRefusal;
 pub const RewindOutcome = session_impl.RewindOutcome;
+pub const RewindSaved = session_impl.RewindSaved;
 pub const InstructionDocument = session_impl.InstructionDocument;
 pub const Instructions = session_impl.Instructions;
 pub const InstructionsApplied = session_impl.InstructionsApplied;

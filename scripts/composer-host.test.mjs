@@ -128,6 +128,15 @@ const command = {
   stop: "metawork.tasks.stop",
   recover: "metawork.tasks.recover",
 };
+/** What drafts and files send, which only a test that asks for it answers. */
+const fileCommand = {
+  draftsDescribe: "metawork.drafts.describe",
+  draftsRead: "metawork.drafts.read",
+  draftsWrite: "metawork.drafts.write",
+  beginAdd: "metawork.attachments.beginAdd",
+  cancelAdd: "metawork.attachments.cancelAdd",
+  deleteInput: "metawork.tasks.deleteInput",
+};
 
 function deferred() {
   let resolve;
@@ -180,9 +189,10 @@ function finishedRun(overrides = {}) {
  * with Task 3 (Run task) open in the workbench. `refreshes` holds each wait
  * for a committed view, which the test ends; `sent` records the Task
  * commands the bridge was given, each answered by a deferred the test
- * settles. `setup` changes Task 3, and the snapshot, first.
+ * settles. `setup` changes Task 3, and the snapshot, first. `files` lets
+ * drafts and attachments reach the bridge too.
  */
-async function renderApp(ctx, { setup = () => {} } = {}) {
+async function renderApp(ctx, { setup = () => {}, files = false } = {}) {
   const connections = [];
   ctx.mock.method(AppConnection.prototype, "start", function () {
     connections.push(this);
@@ -209,7 +219,8 @@ async function renderApp(ctx, { setup = () => {} } = {}) {
   const arrivals = [];
   const bridge = {
     invoke(name, payload) {
-      if (!Object.values(command).includes(name))
+      const answered = files ? { ...command, ...fileCommand } : command;
+      if (!Object.values(answered).includes(name))
         return Promise.reject(new Error("Native Host bridge is unavailable"));
       sent.push([name, payload]);
       const answer = deferred();
@@ -262,6 +273,16 @@ async function renderApp(ctx, { setup = () => {} } = {}) {
     await raise("onReady", true);
     await raise("onStatus", { kind: "connected", recovered: false });
   };
+  // The connection's part that drafts and files go through.
+  if (files)
+    Object.assign(connection().client, {
+      attachmentConnection: {
+        generation: "1",
+        mode: "native_paths",
+        maxChunkBytes: 65536,
+      },
+      nextReceiveBatch: 1n,
+    });
   await connect("1");
   await waitFor(() =>
     assert.ok(
@@ -674,4 +695,188 @@ test("the context ring follows what the Host read of the Task shown, and is abse
     ),
   );
   await until(() => ring() === null, "no ring over a new task's draft");
+});
+
+test("a message that was too long comes back with its files, and the Host lets go of it last", async (ctx) => {
+  const app = await renderApp(ctx, {
+    files: true,
+    setup: (task, snapshot) => {
+      snapshot.capabilities.attachments.enabled = true;
+      task.runs = [
+        finishedRun({
+          id: "9",
+          phase: "failed",
+          submission: {
+            operationId: "too-long",
+            receivedAtUnixMs: null,
+            anchorRunId: null,
+            afterOutputCount: 0,
+            presentationOrder: "1",
+          },
+          input: {
+            kind: "multimodal",
+            text: "far too long",
+            redacted: false,
+            skill: null,
+            attachments: ["one.txt", "two.txt"].map((displayName) => ({
+              kind: "file",
+              displayName,
+              sizeBytes: "3",
+              redacted: false,
+              canReference: true,
+            })),
+          },
+          refusedInput: {
+            kind: "message_too_long",
+            returned: true,
+            replacedTurnGone: false,
+            goBackTo: null,
+          },
+        }),
+      ];
+    },
+  });
+  const order = () =>
+    [
+      fileCommand.draftsWrite,
+      fileCommand.beginAdd,
+      fileCommand.deleteInput,
+    ].map((name) => app.named(name).length);
+  await app.answer(fileCommand.draftsDescribe, {
+    available: true,
+    store: "1".repeat(32),
+    tasks: [],
+    projects: [],
+    handoffs: [],
+  });
+  await until(() => composerInput().value === "far too long", "the text");
+  // Nothing more until the Host has the text.
+  await until(
+    () => app.named(fileCommand.draftsWrite).length >= 1,
+    "draftsWrite",
+  );
+  assert.deepEqual(order(), [1, 0, 0]);
+  const write = app.named(fileCommand.draftsWrite)[0][1];
+  assert.equal(write.value.draft.attachmentsReloadRequired, true);
+  await app.answer(fileCommand.draftsWrite, {
+    requestId: write.requestId,
+    outcome: "saved",
+  });
+  await until(() => app.named(fileCommand.beginAdd).length >= 1, "beginAdd");
+  assert.deepEqual(app.named(fileCommand.beginAdd)[0][1].source, {
+    kind: "message_file",
+    attachment: {
+      kind: "messageAttachment",
+      taskId: "3",
+      message: { kind: "submission", operationId: "too-long" },
+      index: 0,
+    },
+  });
+  await app.answer(fileCommand.beginAdd, {
+    status: "ready",
+    attachments: [
+      {
+        token: "a".repeat(48),
+        kind: "file",
+        displayName: "one.txt",
+        sizeBytes: "3",
+      },
+    ],
+  });
+  // The other one is not to be had any more, and the Composer says so.
+  await until(() => app.named(fileCommand.beginAdd).length > 1, "beginAdd");
+  assert.equal(
+    app.named(fileCommand.beginAdd)[1][1].source.attachment.index,
+    1,
+  );
+  assert.equal(app.named(fileCommand.deleteInput).length, 0);
+  await app.answer(fileCommand.beginAdd, {
+    status: "rejected",
+    reason: "read_failed",
+  });
+  if (app.named(fileCommand.cancelAdd).length > 0)
+    await app.answer(fileCommand.cancelAdd, {
+      status: "cleaned",
+      released: true,
+    });
+  await until(
+    () => app.named(fileCommand.deleteInput).length >= 1,
+    "deleteInput",
+  );
+  assert.deepEqual(app.named(fileCommand.deleteInput)[0][1], {
+    taskId: "3",
+    operationId: "too-long",
+  });
+  assert.equal(composerInput().value, "far too long");
+  const composer = document.querySelector(".ai-composer").textContent;
+  assert.ok(composer.includes("one.txt") && !composer.includes("two.txt"));
+  assert.ok(
+    screen.queryByText(t("attachment.error.read_failed")) !== null,
+    "it says that one could not be read",
+  );
+});
+
+test("a message that was too long waits for a Skill draft to go, then comes back", async (ctx) => {
+  const app = await renderApp(ctx, {
+    files: true,
+    setup: (task) => {
+      task.runs = [
+        finishedRun({
+          id: "9",
+          phase: "failed",
+          submission: {
+            operationId: "too-long",
+            receivedAtUnixMs: null,
+            anchorRunId: null,
+            afterOutputCount: 0,
+            presentationOrder: "1",
+          },
+          input: { kind: "text", text: "far too long", redacted: false },
+          refusedInput: {
+            kind: "message_too_long",
+            returned: true,
+            replacedTurnGone: false,
+            goBackTo: null,
+          },
+        }),
+      ];
+    },
+  });
+  await app.answer(fileCommand.draftsDescribe, {
+    available: true,
+    store: "1".repeat(32),
+    tasks: ["3"],
+    projects: [],
+    handoffs: [],
+  });
+  await app.answer(fileCommand.draftsRead, {
+    requestId: app.named(fileCommand.draftsRead)[0][1].requestId,
+    state: "ready",
+    value: {
+      draft: {
+        kind: "skill",
+        skillPolicyKey: null,
+        skillId: "pdf",
+        invocationName: "pdf",
+        displayName: "PDF",
+        catalogRevision: "1",
+        selectionRevision: "1",
+        argumentNames: [],
+        argumentValues: ["the arguments"],
+        maxValues: 1,
+        quotes: [],
+        attachmentsReloadRequired: false,
+      },
+    },
+  });
+  const remove = () =>
+    screen.queryByRole("button", { name: t("slash.remove_skill") });
+  await until(() => remove() !== null, "the Skill draft");
+  // Arguments are no text to write before.
+  assert.equal(app.named(fileCommand.draftsWrite).length, 0);
+  await act(async () => fireEvent.click(remove()));
+  await until(
+    () => composerInput().value.startsWith("far too long"),
+    "the text once the Skill is gone",
+  );
 });

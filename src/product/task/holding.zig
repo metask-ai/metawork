@@ -6,6 +6,7 @@
 const std = @import("std");
 const agent = @import("metawork_agent_contract");
 const task_state = @import("product_task_state");
+const task_policy = @import("product_task_policy");
 const task_execution = @import("product_task_execution");
 const task_agent_session = @import("product_task_agent_session");
 const worker_lease = @import("product_task_worker_lease");
@@ -122,7 +123,13 @@ pub fn news(self: *Runtime, task_id: u64) ?sharing.Event {
         return .released;
     }
     const busy: ?sharing.machine.Busy = switch (task.sharing.writer) {
-        .syncing => return null,
+        // One that was to be destroyed and could not be. Said once for each
+        // try.
+        .syncing => |syncing| {
+            if ((syncing.stage != .leaving and syncing.stage != .leaving_to_quit) or syncing.retry_at_ms != null or
+                !task.runtime.close_failed or task.runtime.close_thread != null) return null;
+            return .{ .release_failed = .{ .usable = false } };
+        },
         .yielding => |yielding| {
             if (yielding.stage != .closing or !task.runtime.close_failed or task.runtime.close_thread != null) return null;
             const attached = task.runtime.attachedConst();
@@ -184,7 +191,9 @@ pub fn close(self: *Runtime, task_id: u64, content_id: ?[]const u8, notifier: ta
     const rebinding = if (task.runtime.restore_job) |job| job.rebind != null else false;
     // A Task that stays open keeps what its next Session starts with, as when
     // an idle one is released under pressure. A rebind has taken it already.
-    const parks = !retrying and !rebinding and !task.runtime.close_requested and task.runtime.parked_capabilities == null;
+    // Nor has one that failed anything to keep.
+    const healthy = if (task.runtime.attachedConst()) |attached| attached.health == .available else false;
+    const parks = healthy and !retrying and !rebinding and !task.runtime.close_requested and task.runtime.parked_capabilities == null;
     if (parks) {
         var access = task.runtime.acquireAccess() catch {
             result.event = failed;
@@ -220,13 +229,8 @@ pub fn close(self: *Runtime, task_id: u64, content_id: ?[]const u8, notifier: ta
 pub fn keepVersion(allocator: std.mem.Allocator, task: *task_state.Task, content_id: []const u8) bool {
     const binding = task.durable.shared.binding() orelse return false;
     if (!shared_session.validContentId(content_id)) return false;
-    var changed = false;
-    for (task.durable.runs) |*entry| if (entry.*) |*run| if (run.shared_copy == .unsaved) {
-        run.shared_copy = .saved;
-        run.noteProjectionChange();
-        binding.published = true;
-        changed = true;
-    };
+    const changed = task_policy.putUnsavedInCopy(task, binding);
+    if (changed) binding.published = true;
     // How many messages that version has is known only with one confirmed
     // before.
     const own = binding.own orelse return changed;
@@ -243,6 +247,8 @@ pub fn markUnsaved(self: *Runtime, task_id: u64) bool {
     var last: ?*task_state.RunRecord = null;
     for (task.durable.runs) |*entry| {
         const run = &(entry.* orelse continue);
+        // Of a message AgentCore did not take in there is nothing to save.
+        if (run.refusedInput() != null) continue;
         if (task_state.productTerminalFacts(run) != null and (last == null or run.id > last.?.id)) last = run;
     }
     const run = last orelse return false;

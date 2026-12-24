@@ -52,8 +52,8 @@ const draftOf = (message) =>
   message.input.redacted
     ? null
     : message.input.kind === "text"
-      ? { kind: "text", text: message.input.text }
-      : { kind: "text", text: "", attachmentsReloadRequired: true };
+      ? { kind: "text", quotes: [], text: message.input.text }
+      : { kind: "text", quotes: [], text: "", attachmentsReloadRequired: true };
 
 test("the queue is the Task's waiting messages that are still queued, in its order", () => {
   const failed = record("failed", text("no"), {
@@ -83,8 +83,23 @@ test("a queue row says what the message carries and why it cannot be inserted", 
   assert.deepEqual(queuedMessageSummary(multimodal), {
     text: "look",
     attachments: 2,
+    quotes: 0,
     skill: "Review",
   });
+  assert.deepEqual(
+    queuedMessageSummary(
+      record("q", {
+        kind: "text",
+        quotes: [
+          { source: "assistant", text: "one" },
+          { source: "user", text: "two" },
+        ],
+        text: "why?",
+        redacted: false,
+      }),
+    ),
+    { text: "why?", attachments: 0, quotes: 2, skill: null },
+  );
   assert.equal(insertUnavailable(record("a", text("x"))), null);
   assert.equal(
     insertUnavailable(
@@ -127,13 +142,17 @@ test("a queue row says what the message carries and why it cannot be inserted", 
 test("editing takes a message back only into an empty composer, never merged with a draft", () => {
   const message = record("a", text("queued"));
   assert.deepEqual(
-    queuedMessageEdit(message, { kind: "text", text: "" }, draftOf),
-    { draft: { kind: "text", text: "queued" } },
+    queuedMessageEdit(message, { kind: "text", quotes: [], text: "" }, draftOf),
+    { draft: { kind: "text", quotes: [], text: "queued" } },
   );
   // Whitespace is no content of the user's.
   assert.deepEqual(
-    queuedMessageEdit(message, { kind: "text", text: "  \n" }, draftOf),
-    { draft: { kind: "text", text: "queued" } },
+    queuedMessageEdit(
+      message,
+      { kind: "text", quotes: [], text: "  \n" },
+      draftOf,
+    ),
+    { draft: { kind: "text", quotes: [], text: "queued" } },
   );
   // An attachment message comes back whole into an empty composer.
   const attached = record("m", {
@@ -143,8 +162,19 @@ test("editing takes a message back only into an empty composer, never merged wit
     redacted: false,
   });
   assert.deepEqual(
-    queuedMessageEdit(attached, { kind: "text", text: "" }, draftOf),
-    { draft: { kind: "text", text: "", attachmentsReloadRequired: true } },
+    queuedMessageEdit(
+      attached,
+      { kind: "text", quotes: [], text: "" },
+      draftOf,
+    ),
+    {
+      draft: {
+        kind: "text",
+        quotes: [],
+        text: "",
+        attachmentsReloadRequired: true,
+      },
+    },
   );
   // The empty text that message leaves still says its files are to be chosen
   // again: taking back another one would drop that (#696).
@@ -156,11 +186,12 @@ test("editing takes a message back only into an empty composer, never merged wit
   });
   const taken = queuedMessageEdit(
     fileOnly,
-    { kind: "text", text: "" },
+    { kind: "text", quotes: [], text: "" },
     draftOf,
   );
   assert.deepEqual(taken.draft, {
     kind: "text",
+    quotes: [],
     text: "",
     attachmentsReloadRequired: true,
   });
@@ -170,11 +201,12 @@ test("editing takes a message back only into an empty composer, never merged wit
     });
   // Anything the user is writing stays as it is: text is not merged either.
   for (const draft of [
-    { kind: "text", text: "typing" },
-    { kind: "multimodal", text: "", attachments: [{}] },
-    { kind: "multimodal", text: "note", attachments: [] },
+    { kind: "text", quotes: [], text: "typing" },
+    { kind: "multimodal", quotes: [], text: "", attachments: [{}] },
+    { kind: "multimodal", quotes: [], text: "note", attachments: [] },
     {
       kind: "skill",
+      quotes: [],
       skillId: "review",
       argumentNames: [],
       argumentValues: [],
@@ -187,7 +219,7 @@ test("editing takes a message back only into an empty composer, never merged wit
   assert.deepEqual(
     queuedMessageEdit(
       record("a", text("hidden", true)),
-      { kind: "text", text: "" },
+      { kind: "text", quotes: [], text: "" },
       draftOf,
     ),
     { blocked: "queue.edit_blocked.redacted" },
@@ -195,7 +227,7 @@ test("editing takes a message back only into an empty composer, never merged wit
   assert.deepEqual(
     queuedMessageEdit(
       record("a", text("x"), { queue: queue({ phase: "starting" }) }),
-      { kind: "text", text: "" },
+      { kind: "text", quotes: [], text: "" },
       draftOf,
     ),
     { blocked: "queue.edit_blocked.starting" },
@@ -371,7 +403,12 @@ test("a message still being sent reads in the queue when the Task has work, and 
   );
   assert.equal(localSubmissionQueued(null, sending), false);
   assert.deepEqual(
-    sendingSummary({ kind: "multimodal", text: "look", attachments: [{}] }),
-    { text: "look", attachments: 1 },
+    sendingSummary({
+      kind: "multimodal",
+      quotes: [{ source: "assistant", text: "one" }],
+      text: "look",
+      attachments: [{}],
+    }),
+    { text: "look", attachments: 1, quotes: 1 },
   );
 });

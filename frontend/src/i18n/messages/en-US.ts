@@ -154,6 +154,18 @@ export const enUS = {
     "This model needs a higher VIP level.",
   "run.model_error.reason.metask_concurrency_limited":
     "Your account has reached its limit of requests at the same time. Wait for other tasks to finish, then try again.",
+  "run.refused_input.message_too_long":
+    "This message is too long and was not sent.",
+  "run.refused_input.message_too_long_help":
+    "Shorten it and send it again. The conversation is unchanged.",
+  "run.refused_input.earlier_message_too_long":
+    "An earlier message is too long, so this one was not sent.",
+  "run.refused_input.earlier_message_too_long_help":
+    "Go back to before that message: edit it, shorten it and send it. Shortening only this one does not help.",
+  "run.refused_input.shorten": "Shorten it and send it again.",
+  "run.refused_input.replaced_turn_gone":
+    "The turn you edited and everything after it are gone from the shared conversation, in other apps too.",
+  "run.refused_input.edit_earlier": "Edit that message",
   "run.guidance.review_context":
     "Shorten your next message or compact the conversation when available.",
   "run.guidance.revise_instruction":
@@ -1490,6 +1502,7 @@ export const enUS = {
   "queue.edit": "Edit",
   "queue.remove": "Delete",
   "queue.attachments": "Attachments ×{count}",
+  "queue.quotes": "Quotes ×{count}",
   "queue.insert_blocker.not_waiting": "This message is no longer queued",
   "queue.insert_blocker.rewind": "An edited message cannot be inserted",
   "queue.insert_blocker.unsupported_input":
@@ -1614,6 +1627,21 @@ export const enUS = {
   "attachment.error.stale_transfer":
     "This file transfer is no longer active. Add the files again.",
   "attachment.drop": "Drop files to add",
+  "quote.menu": "Selected text",
+  "quote.add": "Add to chat",
+  "quote.copy": "Copy",
+  "quote.list": "Quoted text",
+  "quote.label": "Quote, {source}",
+  "quote.from.assistant": "From a reply",
+  "quote.from.user": "From your message",
+  "quote.from.inbox": "From an inbox message",
+  "quote.remove": "Remove quote",
+  "quote.expand": "Show more",
+  "quote.collapse": "Show less",
+  "quote.added": "Quote added",
+  "quote.too_long": "The quote is too long, so it was not added.",
+  "quote.too_many":
+    "A message can hold up to {count} quotes, so none was added.",
   "attachment.selected": "Selected attachments",
   "attachment.remove": "Remove {name}",
   "attachment.open": "Preview {name}",
@@ -1839,7 +1867,7 @@ export const enUS = {
   "run.lost_turn.forgotten":
     "The model does not remember this turn. If it still matters, describe it again.",
   "run.lost_turn.rewound":
-    "This turn was rewound in another app. The model does not remember it. If it still matters, describe it again.",
+    "This turn was rewound in the shared conversation. The model does not remember it. If it still matters, describe it again.",
   "run.lost_turn.not_saved":
     "This turn was never saved to the shared conversation. The model does not remember it. If it still matters, describe it again.",
   "input.resend": "Resend",
@@ -3343,6 +3371,8 @@ export const enUS = {
   "shared.blocked": "In use in {product}. Continue here first.",
   "shared.keep_unshared": "Keep as a MetaWork-only task",
   "shared.delete_too": "Also delete from MetaWork",
+  "shared.ended":
+    "The shared conversation could not be created. This task is kept in MetaWork alone and works as usual.",
   "shared.from_copy":
     "Restored from the shared conversation. Anything you allowed for this conversation has to be allowed again.",
   "shared.archive_refused.in_use":

@@ -326,6 +326,43 @@ test "the gate: nothing runs and nothing is written before what is on disk was c
     try metacodes.finish();
 }
 
+// What an edit does first. Should nothing be said after it, the turn it took
+// back is out of the shared conversation all the same.
+test "a rewind is on disk at once, and the checkpoint from before it no longer opens the conversation" {
+    const place = try Place.init();
+    defer place.deinit();
+    var metawork: Product = try .init(place);
+    defer metawork.deinit();
+    var first: Blob = .{};
+    defer first.bytes.deinit(allocator);
+    try oneTurn(&metawork, &first);
+    var second: Blob = .{};
+    defer second.bytes.deinit(allocator);
+    const session = (try metawork.restore(&first)).session;
+    try std.testing.expect((try metawork.confirm(session, try metawork.version())).synced);
+    try std.testing.expectEqual(wire.STATUS_OK, metawork.run(session, 2, "Turn 02"));
+    try metawork.exportState(session, &second);
+    const before = try place.read("transcript.jsonl");
+    try std.testing.expect(std.mem.indexOf(u8, before, "Turn 02") != null);
+
+    try std.testing.expectEqual(wire.STATUS_OK, metawork.api.sessionControl().rewindToUserMessage()(session, 3, null));
+    const rewound = try place.read("transcript.jsonl");
+    errdefer std.debug.print("before {d} bytes, after the rewind {d}:\n{s}\n", .{ before.len, rewound.len, rewound });
+    try std.testing.expect(!std.mem.eql(u8, before, rewound));
+    try metawork.close(session);
+    const closed = try place.read("transcript.jsonl");
+    try std.testing.expectEqualStrings(rewound, closed);
+
+    // Taken back before MetaWork's own checkpoint, it stays taken back.
+    try std.testing.expectEqual(wire.STATUS_CHECKPOINT_SUPERSEDED, (try metawork.restore(&second)).refused);
+    try std.testing.expectEqualStrings(closed, try place.read("transcript.jsonl"));
+    const again = (try metawork.open(.transcript)).session;
+    try std.testing.expect((try metawork.confirm(again, try metawork.version())).synced);
+    try std.testing.expectEqual(wire.STATUS_OK, metawork.run(again, 3, "Turn 03"));
+    try metawork.close(again);
+    try place.provider.expectTurns("Turn 01,Turn 03");
+}
+
 test "what another product rewound does not come back with the checkpoint" {
     const place = try Place.init();
     defer place.deinit();

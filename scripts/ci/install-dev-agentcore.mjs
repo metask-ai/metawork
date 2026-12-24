@@ -29,22 +29,20 @@ import {
 } from "../agentcore-package.mjs";
 
 const repository = "metask-ai/metacodes";
-const commit = "d4843022ddbdcc8e526b09b4853a97a82a8fe2de";
+const commit = "dbc9ab0fb69dd39383789c1f284535fcb0fec8a7";
 const revision = 38;
 const artifacts = {
-  "aarch64-macos": {
-    id: 17746466764,
-    sha256: "d91c88d9df39c2720a9a661c3825cb98dd0dd76de2b11d7917696f6b9c625fb1",
-  },
+  // Windows is what this commit is checked on. It has no macOS bundle, so the
+  // macOS jobs stop at this step.
   "x86_64-windows-msvc": {
-    id: 17745299826,
-    sha256: "cb1fb39ddc75037404efe9370d10a29d6bc279240fd97735c6fd596a15ed1d21",
+    id: 17763806418,
+    sha256: "48aaa183266dbd1052e42be5cb3f3c4cf53945867dfc58ee8c7d2553a4392c49",
   },
   // For the record: no Linux job of MetaWork uses AgentCore, and
   // agentCoreLocation refuses the platform.
   "x86_64-linux-gnu": {
-    id: 17746416132,
-    sha256: "de68ef4352e4ca8d15812139b88ed50d0dd4da8dfd89de5235ab95ed9316bb98",
+    id: 17763107829,
+    sha256: "c6607d40dd1de58d1691a54ea311ef8954ef082b01764992ae38d8775193012c",
   },
 };
 

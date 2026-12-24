@@ -48,33 +48,39 @@ export function queuedMessageSummary(message: QueuedMessage) {
   const input = message.input;
   switch (input.kind) {
     case "text":
-      return { text: input.text, attachments: 0, skill: null };
+      return {
+        text: input.text,
+        attachments: 0,
+        quotes: input.quotes?.length ?? 0,
+        skill: null,
+      };
     case "skill":
       return {
         text: input.argumentValues.join(" "),
         attachments: 0,
+        quotes: input.quotes?.length ?? 0,
         skill: input.displayName,
       };
     case "multimodal":
       return {
         text: input.text ?? "",
         attachments: input.attachments.length,
+        quotes: input.quotes?.length ?? 0,
         skill: input.skill?.displayName ?? null,
       };
     // Named by the row itself: there is no message in it.
     case "retry":
-      return { text: "", attachments: 0, skill: null };
+      return { text: "", attachments: 0, quotes: 0, skill: null };
   }
 }
 
 /** What a queue row shows of a message this window is still sending. */
 export function sendingSummary(draft: ComposerDraft) {
-  return draft.kind === "skill"
-    ? { text: draft.argumentValues.join(" "), attachments: 0 }
-    : {
-        text: draft.text,
-        attachments: draft.kind === "multimodal" ? draft.attachments.length : 0,
-      };
+  return {
+    text: draft.kind === "skill" ? draft.argumentValues.join(" ") : draft.text,
+    attachments: draft.kind === "multimodal" ? draft.attachments.length : 0,
+    quotes: draft.quotes.length,
+  };
 }
 
 /** Why "insert now" is unavailable for this row, or null when it is. */

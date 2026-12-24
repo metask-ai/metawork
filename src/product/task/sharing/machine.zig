@@ -21,6 +21,8 @@ pub const observation_fresh_ms: i64 = 5_000;
 pub const idle_release_ms: i64 = 2 * 60_000;
 /// From the open Session to the committed adoption.
 pub const sync_limit_ms: i64 = 30_000;
+/// Between two tries to destroy a Session that never got past the gate.
+pub const release_retry_ms: i64 = 5_000;
 pub const confirm_refusals: u8 = 3;
 pub const quit_retries: u8 = 3;
 
@@ -135,6 +137,9 @@ pub const Syncing = struct {
     deadline_ms: i64,
     /// What to tell once the Session is gone.
     failure: Notice = .load_failed,
+    /// It could not be destroyed. When to try once more: it never got past the
+    /// gate, so nothing else can be done with it.
+    retry_at_ms: ?i64 = null,
 
     pub const Stage = enum {
         /// `confirm_synced` is running.
@@ -781,6 +786,7 @@ fn stepSyncing(state: *State, syncing: *Syncing, event: Event, now_ms: i64, out:
         .quit => {
             if (!leaving) leaveSync(syncing, out);
             syncing.stage = .leaving_to_quit;
+            if (syncing.retry_at_ms != null) syncing.retry_at_ms = now_ms;
         },
         .released => {
             const quitting = syncing.stage == .leaving_to_quit;
@@ -789,8 +795,19 @@ fn stepSyncing(state: *State, syncing: *Syncing, event: Event, now_ms: i64, out:
             state.* = if (quitting) .closed else .{ .viewer = .{ .notice = failure } };
             if (!quitting) out.add(.look);
         },
-        // A commit under way is waited for: its outcome must be known.
-        .tick => if (!leaving and syncing.stage != .adopting and now_ms >= syncing.deadline_ms) leaveSync(syncing, out),
+        .release_failed => if (leaving) {
+            syncing.retry_at_ms = now_ms + release_retry_ms;
+        },
+        .tick => {
+            if (leaving) {
+                if (now_ms < syncing.retry_at_ms orelse return) return;
+                syncing.retry_at_ms = null;
+                out.add(.destroy_session);
+                return;
+            }
+            // A commit under way is waited for: its outcome must be known.
+            if (syncing.stage != .adopting and now_ms >= syncing.deadline_ms) leaveSync(syncing, out);
+        },
         .confirm_answered => |confirmation| {
             if (syncing.stage != .confirming) return;
             switch (confirmation) {
@@ -1334,6 +1351,33 @@ test "who asks while a conversation is being opened is told why it stays" {
     var walk = try Walk.syncing(null);
     try walk.send(.quit, &.{.destroy_session});
     try walk.send(.{ .requested = asked }, &.{});
+}
+
+test "a Session that cannot be destroyed while synchronizing is destroyed again, until it is gone" {
+    var walk = try Walk.syncing(7);
+    try walk.send(.{ .confirm_answered = .{ .failed = .io_failed } }, &.{ .{ .return_message = .{ .id = 7, .to = .resend } }, .destroy_session });
+    // Nothing to do while it is under way, however long that takes.
+    walk.now_ms += sync_limit_ms;
+    try walk.send(.tick, &.{});
+    for (0..3) |_| {
+        try walk.send(.{ .release_failed = .{ .usable = true } }, &.{});
+        try walk.expect(.syncing);
+        walk.now_ms += release_retry_ms - 1;
+        try walk.send(.tick, &.{});
+        walk.now_ms += 1;
+        try walk.send(.tick, &.{.destroy_session});
+        try walk.send(.tick, &.{});
+    }
+    // Quitting does not wait for the next try.
+    var quitting = walk;
+    try quitting.send(.{ .release_failed = .{ .usable = false } }, &.{});
+    try quitting.send(.quit, &.{});
+    try quitting.send(.tick, &.{.destroy_session});
+    try quitting.send(.released, &.{});
+    try quitting.expect(.closed);
+
+    try walk.send(.released, &.{.look});
+    try testing.expectEqual(Notice.copy_unwritable, walk.state.viewer.notice);
 }
 
 test "quitting while synchronizing destroys the Session without a yield" {

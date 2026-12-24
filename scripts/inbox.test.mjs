@@ -1367,8 +1367,12 @@ test("a refused task or a missing conversation is shown where it was asked for",
 test("task controls keep draft choice separate from default session and verified detail actions", async () => {
   const { InboxHandoffProvider, HandoffControls, MessageAttachment } =
     await vite.ssrLoadModule("/src/features/inbox/InboxHandoff.tsx");
-  const { newHandoffDraft, matchingDrafts, quoteMessage } =
-    await vite.ssrLoadModule("/src/stores/handoff-drafts.ts");
+  const {
+    newHandoffDraft,
+    matchingDrafts,
+    inboxMessageBody,
+    inboxMessageText,
+  } = await vite.ssrLoadModule("/src/stores/handoff-drafts.ts");
   const account = "a".repeat(64),
     storeId = "c".repeat(32);
   const source = { binding: "1", account, referenced: "old", canonical: "new" };
@@ -1384,19 +1388,18 @@ test("task controls keep draft choice separate from default session and verified
     matchingDrafts(drafts, account, "d".repeat(32), "old").length,
     0,
   );
-  const quoted = quoteMessage(
+  // Plain text: a heading that no name can add a line to, then the message.
+  const quoted = inboxMessageText(
     {
-      ...message("8", "in", "Part\u2028forged\r\n\nend", ["old"]),
+      ...message("8", "in", "Part\u2028two\r\n\n> end", ["old"]),
       fromAgent: "bot\nname",
     },
     "new",
-  );
-  assert.ok(
-    quoted
-      .trimEnd()
-      .split("\n")
-      .every((line) => line.startsWith("> ")),
-  );
+  ).split("\n");
+  assert.match(quoted[0], /Agent bot name.*#new$/);
+  assert.deepEqual(quoted.slice(1), ["Part", "two", "", "> end"]);
+  assert.equal(inboxMessageBody(quoted.join("\n")), "Part\ntwo\n\n> end");
+  assert.equal(inboxMessageBody("Ann · #new\n"), "Ann · #new\n");
   const operations = [],
     opened = [],
     resumed = [];

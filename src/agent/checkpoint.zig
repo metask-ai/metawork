@@ -158,11 +158,15 @@ pub const Expectation = struct {
     /// What AgentCore named when the checkpoint now restored was exported, by
     /// the Host's record of it: the very same, or it is another.
     told: ?OperationIds = null,
+    /// A Run AgentCore admitted and took nothing of its message in, or zero. It
+    /// names that one as the last until another is admitted, though the
+    /// Conversation ends with the one before (`ModelError.inputRefusal`).
+    left_out_run_id: u64 = 0,
 
     fn names(self: *const Expectation, last_run_id: u64, last_compact_id: u64) bool {
         if (self.told) |told| return told.last_run_id == last_run_id and told.last_compact_id == last_compact_id;
         const opened_at: OperationIds = self.opened_at orelse .{ .last_run_id = 0, .last_compact_id = 0 };
-        return same(last_run_id, self.last_run_id, opened_at.last_run_id) and
+        return same(last_run_id, @max(self.last_run_id, self.left_out_run_id), opened_at.last_run_id) and
             same(last_compact_id, self.last_compact_id, opened_at.last_compact_id);
     }
 
@@ -257,6 +261,7 @@ pub fn create(
     expected_last_compact_id: u64,
     expected_model: []const u8,
     opened_at: ?OperationIds,
+    left_out_run_id: u64,
 ) Outcome {
     validateLimits(limits) catch return .{ .failure = dependencyFailure(.checkpoint_export) };
 
@@ -275,6 +280,7 @@ pub fn create(
             .last_compact_id = expected_last_compact_id,
             .model = expected_model,
             .opened_at = opened_at,
+            .left_out_run_id = left_out_run_id,
         },
     );
     return switch (description) {
@@ -715,7 +721,7 @@ test "checkpoint limits stay below the official ABI ceilings" {
 }
 
 test "a saved Session that names no Run stands for the last one before it was opened" {
-    const Case = struct { told: OperationIds, opened_at: ?OperationIds, named: bool };
+    const Case = struct { told: OperationIds, opened_at: ?OperationIds, left_out: u64 = 0, named: bool };
     for ([_]Case{
         .{ .told = .{ .last_run_id = 5, .last_compact_id = 2 }, .opened_at = null, .named = true },
         .{ .told = .{ .last_run_id = 0, .last_compact_id = 2 }, .opened_at = null, .named = false },
@@ -726,8 +732,16 @@ test "a saved Session that names no Run stands for the last one before it was op
         .{ .told = .{ .last_run_id = 0, .last_compact_id = 0 }, .opened_at = .{ .last_run_id = 4, .last_compact_id = 2 }, .named = false },
         .{ .told = .{ .last_run_id = 5, .last_compact_id = 0 }, .opened_at = .{ .last_run_id = 5, .last_compact_id = 1 }, .named = false },
         .{ .told = .{ .last_run_id = 4, .last_compact_id = 2 }, .opened_at = .{ .last_run_id = 5, .last_compact_id = 2 }, .named = false },
+        // Nothing was taken in of Run 6, and AgentCore counts it all the same.
+        .{ .told = .{ .last_run_id = 6, .last_compact_id = 2 }, .opened_at = null, .left_out = 6, .named = true },
+        .{ .told = .{ .last_run_id = 5, .last_compact_id = 2 }, .opened_at = null, .left_out = 6, .named = false },
+        .{ .told = .{ .last_run_id = 6, .last_compact_id = 2 }, .opened_at = null, .named = false },
+        .{ .told = .{ .last_run_id = 6, .last_compact_id = 0 }, .opened_at = .{ .last_run_id = 5, .last_compact_id = 2 }, .left_out = 6, .named = true },
+        .{ .told = .{ .last_run_id = 0, .last_compact_id = 0 }, .opened_at = .{ .last_run_id = 5, .last_compact_id = 2 }, .left_out = 6, .named = false },
+        // Run 5 came after it, and is the last again.
+        .{ .told = .{ .last_run_id = 5, .last_compact_id = 2 }, .opened_at = null, .left_out = 4, .named = true },
     }) |case| {
-        const expectation: Expectation = .{ .checkpoint_generation = 1, .last_run_id = 5, .last_compact_id = 2, .model = "m", .opened_at = case.opened_at };
+        const expectation: Expectation = .{ .checkpoint_generation = 1, .last_run_id = 5, .last_compact_id = 2, .model = "m", .opened_at = case.opened_at, .left_out_run_id = case.left_out };
         try std.testing.expectEqual(case.named, expectation.names(case.told.last_run_id, case.told.last_compact_id));
     }
 }

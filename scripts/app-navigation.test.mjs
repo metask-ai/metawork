@@ -2,6 +2,7 @@ import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { decodeWireDraft } from "../frontend/src/contracts/drafts.ts";
 import {
   newTaskDraftMoveDecision,
   newTaskDraftStorageId,
@@ -347,22 +348,35 @@ test("global search consumes only the current Host page and drops stale queries"
 
 test("Composer drafts keep their text in the Host's shape and leave attachments to be chosen again", () => {
   const roundTrip = (draft) => restoredDraft(persistedDraft(draft));
-  assert.deepEqual(persistedDraft({ kind: "text", text: "Follow up" }), {
-    kind: "text",
-    text: "Follow up",
-    attachmentsReloadRequired: false,
-  });
+  assert.deepEqual(
+    persistedDraft({ kind: "text", quotes: [], text: "Follow up" }),
+    {
+      kind: "text",
+      quotes: [],
+      text: "Follow up",
+      attachmentsReloadRequired: false,
+    },
+  );
   // An oversized draft stays editable across reloads up to the Host's limit.
-  const largeDraft = { kind: "text", text: "界\n".repeat(100 * 1024) };
+  const largeDraft = {
+    kind: "text",
+    quotes: [],
+    text: "界\n".repeat(100 * 1024),
+  };
   assert.equal(composerDraftWithinLimits(largeDraft), false);
   assert.deepEqual(roundTrip(largeDraft), largeDraft);
   // Past it, it is kept in memory only.
   assert.equal(
-    persistedDraft({ kind: "text", text: "x".repeat(512 * 1024 + 1) }),
+    persistedDraft({
+      kind: "text",
+      quotes: [],
+      text: "x".repeat(512 * 1024 + 1),
+    }),
     null,
   );
   const media = persistedDraft({
     kind: "multimodal",
+    quotes: [],
     text: "Keep only this text",
     attachments: [
       {
@@ -377,6 +391,7 @@ test("Composer drafts keep their text in the Host's shape and leave attachments 
   assert.doesNotMatch(JSON.stringify(media), /secret-name|aaaaaaaa/);
   assert.deepEqual(restoredDraft(media), {
     kind: "text",
+    quotes: [],
     text: "Keep only this text",
     attachmentsReloadRequired: true,
   });
@@ -394,6 +409,7 @@ test("Composer drafts keep their text in the Host's shape and leave attachments 
   };
   const mediaSkill = persistedDraft({
     kind: "multimodal",
+    quotes: [],
     text: "Summarize by month",
     attachments: [
       {
@@ -410,14 +426,47 @@ test("Composer drafts keep their text in the Host's shape and leave attachments 
     kind: "skill",
     ...selection,
     argumentValues: ["Summarize by month"],
+    quotes: [],
     attachmentsReloadRequired: true,
   });
   assert.equal(remainingAttachmentFiles(restoredDraft(mediaSkill), "8"), 8);
 });
 
+test("a draft's quotes are kept with it, also when nothing else is", () => {
+  const quotes = [
+    { source: "assistant", text: "1. open it\n2. read it" },
+    { source: "inbox", text: "Ana" },
+  ];
+  const draft = { kind: "text", text: "", quotes };
+  const wire = persistedDraft(draft);
+  assert.deepEqual(wire, {
+    kind: "text",
+    text: "",
+    quotes,
+    attachmentsReloadRequired: false,
+  });
+  assert.deepEqual(restoredDraft(wire), draft);
+  assert.deepEqual(
+    persistedNewTaskDraft({
+      directory: { kind: "project_default" },
+      content: draft,
+    }).draft.quotes,
+    quotes,
+  );
+  for (const invalid of [
+    Array(9).fill(quotes[0]),
+    [{ source: "tool", text: "a" }],
+    [{ source: "user", text: "" }],
+    null,
+  ])
+    assert.throws(() => decodeWireDraft({ ...wire, quotes: invalid }, "$"));
+  assert.deepEqual(decodeWireDraft(wire, "$"), wire);
+});
+
 test("Skill drafts persist identity, revision, and positional values together", () => {
   const draft = {
     kind: "skill",
+    quotes: [],
     skillId: "builtin.review",
     skillPolicyKey: "review",
     invocationName: "review",
@@ -465,32 +514,40 @@ test("New task draft identities are isolated by Workspace", () => {
 test("New task draft migration never overwrites an existing Workspace draft", () => {
   assert.equal(
     newTaskDraftMoveDecision(
-      { kind: "text", text: "" },
-      { kind: "text", text: "Alpha draft" },
+      { kind: "text", quotes: [], text: "" },
+      { kind: "text", quotes: [], text: "Alpha draft" },
     ),
     "preserve_target",
   );
   assert.equal(
     newTaskDraftMoveDecision(
-      { kind: "text", text: "Current draft" },
-      { kind: "text", text: "" },
+      { kind: "text", quotes: [], text: "Current draft" },
+      { kind: "text", quotes: [], text: "" },
     ),
     "move",
   );
   assert.equal(
     newTaskDraftMoveDecision(
-      { kind: "text", text: "Current draft" },
-      { kind: "text", text: "Alpha draft" },
+      { kind: "text", quotes: [], text: "Current draft" },
+      { kind: "text", quotes: [], text: "Alpha draft" },
     ),
     "preserve_both",
   );
   // The note that files are to be chosen again is a draft of its own (#696).
-  const note = { kind: "text", text: "", attachmentsReloadRequired: true };
-  const empty = { kind: "text", text: "" };
+  const note = {
+    kind: "text",
+    quotes: [],
+    text: "",
+    attachmentsReloadRequired: true,
+  };
+  const empty = { kind: "text", quotes: [], text: "" };
   assert.equal(newTaskDraftMoveDecision(note, empty), "move");
   assert.equal(newTaskDraftMoveDecision(empty, note), "preserve_target");
   assert.equal(
-    newTaskDraftMoveDecision({ kind: "text", text: "Current draft" }, note),
+    newTaskDraftMoveDecision(
+      { kind: "text", quotes: [], text: "Current draft" },
+      note,
+    ),
     "preserve_both",
   );
 });
@@ -503,7 +560,7 @@ test("search query byte bound preserves Unicode codepoints", () => {
 });
 
 test("project draft records retain an explicit directory with empty content", () => {
-  const empty = { kind: "text", text: "" };
+  const empty = { kind: "text", quotes: [], text: "" };
   // Nothing to keep: the Host removes the slot.
   assert.equal(
     persistedNewTaskDraft({
@@ -518,7 +575,12 @@ test("project draft records retain an explicit directory with empty content", ()
   });
   assert.deepEqual(explicit, {
     directory: { kind: "explicit", workspaceId: "9" },
-    draft: { kind: "text", text: "", attachmentsReloadRequired: false },
+    draft: {
+      kind: "text",
+      quotes: [],
+      text: "",
+      attachmentsReloadRequired: false,
+    },
     originalMessage: null,
   });
   assert.deepEqual(restoredNewTaskDraft(explicit), {
@@ -546,11 +608,11 @@ test("project draft records retain an explicit directory with empty content", ()
   // A handoff's slot keeps the quoted message with its text.
   const quoted = persistedNewTaskDraft({
     directory: { kind: "project_default" },
-    content: { kind: "text", text: "Continue #T-1" },
-    originalMessage: { quote: "> hi", included: true },
+    content: { kind: "text", quotes: [], text: "Continue #T-1" },
+    originalMessage: { text: "hi", included: true },
   });
   assert.deepEqual(restoredNewTaskDraft(quoted).originalMessage, {
-    quote: "> hi",
+    text: "hi",
     included: true,
   });
 });

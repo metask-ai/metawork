@@ -129,6 +129,16 @@ export const zhCN: Record<MessageId, string> = {
     "这个模型需要更高的 VIP 等级。",
   "run.model_error.reason.metask_concurrency_limited":
     "账户同时进行的请求已达上限，请等其他任务完成后再试。",
+  "run.refused_input.message_too_long": "这条消息太长，没有发送。",
+  "run.refused_input.message_too_long_help": "请改短后再发。对话没有受影响。",
+  "run.refused_input.earlier_message_too_long":
+    "前面有一条消息太长，这条没有发送。",
+  "run.refused_input.earlier_message_too_long_help":
+    "请回退到那一条之前：编辑那条消息，把它改短再发。只改短这一条没有用。",
+  "run.refused_input.shorten": "请改短后再发。",
+  "run.refused_input.replaced_turn_gone":
+    "你编辑的那一轮和它后面的内容，已经从共享会话里撤掉了，在别的应用里也看不到。",
+  "run.refused_input.edit_earlier": "编辑那条消息",
   "run.guidance.review_context": "缩短下一条消息，或在可用时整理对话。",
   "run.guidance.revise_instruction": "调整指令或缩小请求范围后继续。",
   "run.guidance.wait": "请稍后再试。",
@@ -1320,6 +1330,7 @@ export const zhCN: Record<MessageId, string> = {
   "queue.edit": "取回编辑",
   "queue.remove": "删除",
   "queue.attachments": "附件 ×{count}",
+  "queue.quotes": "引用 ×{count}",
   "queue.insert_blocker.not_waiting": "这条消息已经不在队列里",
   "queue.insert_blocker.rewind": "编辑重跑的消息不能插入",
   "queue.insert_blocker.unsupported_input":
@@ -1420,6 +1431,20 @@ export const zhCN: Record<MessageId, string> = {
   "attachment.error.invalid_transfer": "文件添加未完成，请重新添加。",
   "attachment.error.stale_transfer": "本次文件添加已失效，请重新添加。",
   "attachment.drop": "拖放文件以添加",
+  "quote.menu": "选中文字的操作",
+  "quote.add": "添加到对话",
+  "quote.copy": "复制",
+  "quote.list": "引用的内容",
+  "quote.label": "引用，{source}",
+  "quote.from.assistant": "来自回复",
+  "quote.from.user": "来自你的消息",
+  "quote.from.inbox": "来自收件箱消息",
+  "quote.remove": "移除引用",
+  "quote.expand": "展开",
+  "quote.collapse": "收起",
+  "quote.added": "已添加引用",
+  "quote.too_long": "引用太长，没有添加。",
+  "quote.too_many": "一次最多引用 {count} 段，没有添加。",
   "attachment.selected": "已选择的附件",
   "attachment.remove": "移除 {name}",
   "attachment.open": "预览 {name}",
@@ -1628,7 +1653,7 @@ export const zhCN: Record<MessageId, string> = {
   "run.lost_turn.continue": "点「继续」接着做，会带上你的要求和已有进度。",
   "run.lost_turn.forgotten": "模型不记得这一轮的内容，需要时请重新说明。",
   "run.lost_turn.rewound":
-    "这一轮在另一个应用里被回退了，模型不再记得它的内容，需要时请重新说明。",
+    "这一轮已从共享会话里回退掉，模型不再记得它的内容，需要时请重新说明。",
   "run.lost_turn.not_saved":
     "这一轮没有存进共享会话，模型不记得它的内容，需要时请重新说明。",
   "input.resend": "重新发送",
@@ -2944,6 +2969,7 @@ export const zhCN: Record<MessageId, string> = {
   "shared.blocked": "正在 {product} 里使用，请先在这里继续",
   "shared.keep_unshared": "留作只在 MetaWork 的任务",
   "shared.delete_too": "从 MetaWork 也删除",
+  "shared.ended": "共享会话没能建好，这条任务只保存在 MetaWork，可以照常继续。",
   "shared.from_copy":
     "从共享的对话记录恢复，之前“本会话允许”的授权需要重新确认。",
   "shared.archive_refused.in_use":

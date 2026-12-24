@@ -4,6 +4,7 @@ import { localReadingAnchor } from "../features/tasks/assistant-output.ts";
 import {
   conversationFileReferable,
   conversationFiles,
+  messageFiles,
 } from "./conversation-files.ts";
 import { notificationTextRegistration } from "../features/tasks/notification-text.ts";
 import {
@@ -537,6 +538,7 @@ function AppContent() {
     feedback: feedbackWriter,
     workspaceChoices,
     conversationFileReferable,
+    messageFiles,
     // Navigation's and the Run's own, below; called only once this render
     // is done.
     slash: {
@@ -567,6 +569,8 @@ function AppContent() {
     currentComposerDraft,
     newTaskModelState,
     fileReferenceAllowed,
+    quotesAvailable,
+    addQuotes,
     prepareFileReferenceRef,
     composerLocked,
     applyStarterPrompt,
@@ -1626,6 +1630,8 @@ function AppContent() {
                 requestingStop={composerState.submission.requestingStop}
                 onShowOutputs={taskPanel.showOutputs}
                 onInspectDraft={() => composer.current?.focus()}
+                quotesAvailable={quotesAvailable}
+                onAddQuotes={addQuotes}
                 metaskPages={{
                   available: snapshot.account.state === "authenticated",
                   busy: accountBusy,

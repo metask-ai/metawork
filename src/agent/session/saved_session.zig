@@ -111,7 +111,7 @@ pub fn messageDigest(allocator: std.mem.Allocator, message: std.json.Value) erro
     const role = message.object.get("role") orelse return error.InvalidMessage;
     const blocks = message.object.get("blocks") orelse return error.InvalidMessage;
     if (role != .string or blocks != .array) return error.InvalidMessage;
-    const text = std.json.Stringify.valueAlloc(allocator, .{ .role = role, .blocks = blocks }, .{}) catch return error.OutOfMemory;
+    const text = std.json.Stringify.valueAlloc(allocator, .{ .role = role, .blocks = Unmarked{ .blocks = blocks.array.items } }, .{}) catch return error.OutOfMemory;
     defer allocator.free(text);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
@@ -134,6 +134,32 @@ pub fn typedBlocks(blocks: []const std.json.Value) []const std.json.Value {
         std.mem.startsWith(u8, text.string, run_context_head) and std.mem.endsWith(u8, text.string, run_context_foot);
     return if (whole) blocks[1..] else blocks;
 }
+
+/// Blocks without AgentCore's own word on which text the Host added. It works
+/// that out as it reads, not every version does, and the conversation is the
+/// same with it and without.
+const Unmarked = struct {
+    blocks: []const std.json.Value,
+
+    pub fn jsonStringify(self: Unmarked, writer: anytype) !void {
+        try writer.beginArray();
+        for (self.blocks) |block| {
+            if (block != .object) {
+                try writer.write(block);
+                continue;
+            }
+            try writer.beginObject();
+            var fields = block.object.iterator();
+            while (fields.next()) |field| {
+                if (std.mem.eql(u8, field.key_ptr.*, "host_injected")) continue;
+                try writer.objectField(field.key_ptr.*);
+                try writer.write(field.value_ptr.*);
+            }
+            try writer.endObject();
+        }
+        try writer.endArray();
+    }
+};
 
 /// What tells one input from another: SHA-256 over the text a person or the
 /// Host typed as it. Null for a message that starts no turn: a reply, a tool
@@ -498,6 +524,34 @@ test "an input is told by what was typed, without the context the Host gave with
         const message = try std.json.parseFromSliceLeaky(std.json.Value, arena, try std.json.Stringify.valueAlloc(arena, .{ .role = "user", .origin = "participant", .blocks = blocks }, .{}), .{});
         try std.testing.expectEqual(textInputDigest(case.input), inputDigest(message).?);
     }
+}
+
+test "a message has one digest whether or not AgentCore says what the Host added" {
+    const allocator = std.testing.allocator;
+    const digest = struct {
+        fn of(comptime blocks: []const u8) ![32]u8 {
+            const message = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"role\":\"user\",\"blocks\":" ++ blocks ++ "}", .{});
+            defer message.deinit();
+            return messageDigest(std.testing.allocator, message.value);
+        }
+    }.of;
+    // What was stored for one before AgentCore said so.
+    const stored = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"Today\"},{\"type\":\"text\",\"text\":\"hi\"},\"odd\"]}";
+    const plain = try digest("[{\"type\":\"text\",\"text\":\"Today\"},{\"type\":\"text\",\"text\":\"hi\"},\"odd\"]");
+    try std.testing.expectEqual(textInputDigest(stored), plain);
+    try std.testing.expectEqual(plain, try digest("[{\"type\":\"text\",\"text\":\"Today\",\"host_injected\":true},{\"host_injected\":false,\"type\":\"text\",\"text\":\"hi\"},\"odd\"]"));
+    // Everything else still counts, and so does the word in a text or deeper.
+    for ([_][32]u8{
+        try digest("[{\"type\":\"text\",\"text\":\"host_injected\"}]"),
+        try digest("[{\"type\":\"text\",\"text\":\"\"}]"),
+        try digest("[{\"type\":\"tool_use\",\"input\":{\"host_injected\":true}}]"),
+        try digest("[{\"type\":\"tool_use\",\"input\":{}}]"),
+    }, 0..) |one, index| for ([_][32]u8{ plain, try digest("[]") }) |other| {
+        errdefer std.debug.print("{d}\n", .{index});
+        try std.testing.expect(!std.mem.eql(u8, &one, &other));
+    };
+    try std.testing.expect(!std.mem.eql(u8, &try digest("[{\"input\":{\"host_injected\":true}}]"), &try digest("[{\"input\":{}}]")));
+    try std.testing.expectError(error.InvalidMessage, messageDigest(allocator, .null));
 }
 
 test "a refusal's kind is read when there is one" {

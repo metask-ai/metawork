@@ -1117,7 +1117,7 @@ comptime {
     // columns (migration 31).
     if (std.meta.fields(wire.RunWire).len != 43) @compileError("Review every history SQL field mapping after RunWire changes");
     // batch.json/row.json preserve the full typed input, including its reading anchor.
-    if (std.meta.fields(wire.AdditionalInputWire).len != 11) @compileError("Review history input JSON mapping after AdditionalInputWire changes");
+    if (std.meta.fields(wire.AdditionalInputWire).len != 12) @compileError("Review history input JSON mapping after AdditionalInputWire changes");
     if (std.meta.fields(wire.ToolWire).len != 16) @compileError("Review every history SQL field mapping after ToolWire changes");
     if (std.meta.fields(wire.ThinkingWire).len != 7) @compileError("Review history thinking field mapping");
     if (std.meta.fields(wire.FileChangeWire).len != 11) @compileError("Review every history SQL field mapping after FileChangeWire changes");
@@ -1139,7 +1139,9 @@ comptime {
     if (std.meta.fields(wire.CheckpointTerminalWire).len != 2) @compileError("Review history fixture coverage after CheckpointTerminalWire changes");
     if (std.meta.fields(wire.BindingWire).len != 4) @compileError("Review history fixture coverage after BindingWire changes");
     if (std.meta.fields(wire.OperationWire).len != 2) @compileError("Review history fixture coverage after OperationWire changes");
-    if (std.meta.fields(wire.RunInputWire).len != 9) @compileError("Review history fixture coverage after RunInputWire changes");
+    if (std.meta.fields(wire.RunInputWire).len != 10) @compileError("Review history fixture coverage after RunInputWire changes");
+    // A message's quotes are kept in the JSON of its input or its row.
+    if (std.meta.fields(wire.QuoteWire).len != 2) @compileError("Review history fixture coverage after QuoteWire changes");
     if (std.meta.fields(wire.AttachmentWire).len != 8) @compileError("Review history fixture coverage after AttachmentWire changes");
     if (std.meta.fields(wire.AttachmentMediaWire).len != 5) @compileError("Review history fixture coverage after AttachmentMediaWire changes");
     if (std.meta.fields(wire.FileReferencePositionWire).len != 2) @compileError("Review history fixture coverage after FileReferencePositionWire changes");

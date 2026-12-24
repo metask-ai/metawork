@@ -431,6 +431,7 @@ const World = struct {
             .turns = turns[0..turn_count],
             .last_writer = self.last_writer,
             .placed_after = if (self.segment_count == 0) 0 else self.segments[self.segment_count - 1].after_run_id orelse 0,
+            .placed_to = if (self.segment_count == 0) 0 else self.segments[self.segment_count - 1].last_message + 1,
         });
         defer result.deinit(testing.allocator);
         if (result.drop_segments) {
@@ -793,6 +794,27 @@ test "P24 to P28: what the other application left" {
         world.restart();
         try world.open();
         try expectOpened(&world, case.expected);
+    }
+}
+
+test "MetaWork stopped between going back for an edit and writing its history" {
+    // With nothing written since, or with the edited turn.
+    for ([_]bool{ false, true }) |answered| {
+        errdefer std.debug.print("answered: {}\n", .{answered});
+        var world: World = .{};
+        for ([_]u8{ 1, 2, 3 }) |text| world.run(text, .done);
+        world.disk.log.cut(2);
+        world.disk.writes += 1;
+        if (answered) world.disk.log.turn(50);
+        world.restart();
+        try world.open();
+        try testing.expect(!world.dropped);
+        try expectOpened(&world, .{
+            .way = .transcript,
+            .conversation = if (answered) &.{ 1, 50 } else &.{1},
+            .marks = &.{ .saved, .rewound, .rewound },
+            .segments = if (answered) &.{interrupted(1, 2, 3)} else &.{},
+        });
     }
 }
 

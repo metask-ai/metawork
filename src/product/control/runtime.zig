@@ -862,13 +862,19 @@ pub const AttachmentRunAcceptanceContext = struct {
     external: AttachmentAcceptance,
 };
 
+pub const quote = product_task.quote;
+
 pub const TaskRunInput = union(enum) {
+    /// A message without quotes.
     text: []const u8,
+    /// One message and what it quotes. `Task` alone merges several.
+    quoted: []const quote.Message,
     skill: struct {
         skill_id: []const u8,
         catalog_revision: []const u8,
         selection_revision: u64,
         argument_values: []const []const u8,
+        quotes: []const quote.Quote = &.{},
     },
     multimodal: struct {
         text: []const u8,
@@ -876,11 +882,12 @@ pub const TaskRunInput = union(enum) {
         acceptance: AttachmentAcceptance = .{},
         /// The Skill the user selected for this message (#201).
         skill: ?task_runtime.SkillReference = null,
+        quotes: []const quote.Quote = &.{},
     },
 
     pub fn skillReference(self: TaskRunInput) ?task_runtime.SkillReference {
         return switch (self) {
-            .text => null,
+            .text, .quoted => null,
             .skill => |skill| .{
                 .skill_id = skill.skill_id,
                 .catalog_revision = skill.catalog_revision,
@@ -4374,6 +4381,8 @@ pub const Runtime = struct {
     /// Main thread: what looking for one of them found.
     pub fn settleUnmadeSharedSession(self: *Runtime, session: *const UnmadeSession, presence: SharedSessionPresence) void {
         if (!self.task_runtime.settleUnmadeSharedSession(session, presence)) return;
+        // Whoever looks at it is told, and nothing is asked about it any more.
+        if (!self.task_runtime.sharesSession(session.task_id)) _ = shared_tasks.send(self, session.task_id, .unshared);
         self.history_writer.commitProjection();
         self.bumpRevision();
     }
@@ -4952,6 +4961,7 @@ pub const Runtime = struct {
             return result;
         };
         result.outcome = .accepted;
+        self.history_writer.retryFailedWrite();
         self.advanceTaskInputs();
         self.history_writer.commitProjection();
         self.bumpRevision();
@@ -5028,6 +5038,7 @@ pub const Runtime = struct {
         };
         result.outcome = .accepted;
         self.reapTaskInputResources();
+        self.history_writer.retryFailedWrite();
         self.advanceTaskInputs();
         self.history_writer.commitProjection();
         self.bumpRevision();
@@ -5089,6 +5100,7 @@ pub const Runtime = struct {
             return result;
         };
         result.outcome = .accepted;
+        self.history_writer.retryFailedWrite();
         self.advanceTaskInputs();
         self.history_writer.commitProjection();
         self.bumpRevision();
@@ -5101,15 +5113,17 @@ pub const Runtime = struct {
             // No copy of a recovery is kept to resend (`retainRetryInput`).
             .retry => unreachable,
             .text => |value| .{ .text = value },
+            .quoted => |messages| .{ .quoted = messages },
             .skill => |skill| .{ .skill = .{
                 .skill_id = skill.skill_id,
                 .catalog_revision = skill.catalog_revision,
                 .selection_revision = skill.selection_revision,
                 .argument_values = skill.argument_values,
+                .quotes = skill.quotes,
             } },
             .multimodal => |media| blk: {
                 for (media.attachments, 0..) |part, index| ids[index] = part.resource_id;
-                break :blk .{ .multimodal = .{ .text = media.text, .attachment_ids = ids[0..media.attachments.len], .skill = media.skill } };
+                break :blk .{ .multimodal = .{ .text = media.text, .attachment_ids = ids[0..media.attachments.len], .skill = media.skill, .quotes = media.quotes } };
             },
         };
     }
@@ -5258,6 +5272,7 @@ pub const Runtime = struct {
             .accepted => {},
         }
         result.outcome = .accepted;
+        self.history_writer.retryFailedWrite();
         self.advanceTaskInputs();
         self.history_writer.commitProjection();
         self.bumpRevision();
@@ -5558,11 +5573,13 @@ pub const Runtime = struct {
     fn borrowTaskInput(self: *Runtime, task_id: u64, input: TaskRunInput, staged: *StagedTaskInput, retrying: bool) Error!task_runtime.RunInput {
         return switch (input) {
             .text => |text| .{ .text = text },
+            .quoted => |messages| .{ .quoted = messages },
             .skill => |skill| .{ .skill = .{
                 .skill_id = skill.skill_id,
                 .catalog_revision = skill.catalog_revision,
                 .selection_revision = skill.selection_revision,
                 .argument_values = skill.argument_values,
+                .quotes = skill.quotes,
             } },
             .multimodal => |multimodal| input: {
                 staged.external = multimodal.acceptance;
@@ -5628,6 +5645,7 @@ pub const Runtime = struct {
                     .text = multimodal.text,
                     .attachments = staged.items[0..multimodal.attachment_ids.len],
                     .skill = multimodal.skill,
+                    .quotes = multimodal.quotes,
                 } };
             },
         };
@@ -6027,8 +6045,10 @@ pub const Runtime = struct {
             .retry => return shared_watch.retry(self, task_id),
             .open_from_copy => .open_from_copy,
             .dismiss => {
-                if (self.task_runtime.dismissSharedNote(task_id)) self.bumpRevision();
-                return self.task_runtime.sharedTarget(task_id) != null;
+                // One of them is told of a Task that shares nothing any more.
+                const told = self.task_runtime.dismissSharedNote(task_id);
+                if (told) self.bumpRevision();
+                return told or self.task_runtime.sharedTarget(task_id) != null;
             },
         });
     }
@@ -6267,7 +6287,7 @@ pub const Runtime = struct {
     fn startPermissionReview(self: *Runtime, value: task_runtime.PreparedPermissionReview, deadline: std.Io.Clock.Timestamp) !void {
         var prepared = value;
         errdefer prepared.deinit();
-        for ([_][]const u8{ prepared.input.user_intent, prepared.input.context, prepared.input.request.tool_name, prepared.input.request.working_directory }) |field|
+        for ([_][]const u8{ prepared.input.user_intent, prepared.input.user_intent_quoted, prepared.input.context, prepared.input.request.tool_name, prepared.input.request.working_directory }) |field|
             _ = self.redactWithKnownCredentialsNoFail(@constCast(field));
         var scanner = std.json.Scanner.initCompleteInput(self.allocator, prepared.input.request.arguments_json);
         defer scanner.deinit();
@@ -9423,11 +9443,13 @@ pub const Runtime = struct {
     ) Error!usize {
         const runtime_input: task_runtime.RunInput = switch (input) {
             .text => |text| .{ .text = text },
+            .quoted => |messages| .{ .quoted = messages },
             .skill => |skill| .{ .skill = .{
                 .skill_id = skill.skill_id,
                 .catalog_revision = skill.catalog_revision,
                 .selection_revision = skill.selection_revision,
                 .argument_values = skill.argument_values,
+                .quotes = skill.quotes,
             } },
             .multimodal => return error.InvalidRunInput,
         };

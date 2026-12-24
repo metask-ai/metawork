@@ -52,6 +52,7 @@ pub const PermissionModeUpdate = surface.PermissionModeUpdate;
 pub const ConversationBounds = surface.ConversationBounds;
 pub const RewindRefusal = surface.RewindRefusal;
 pub const RewindOutcome = surface.RewindOutcome;
+pub const RewindSaved = surface.RewindSaved;
 pub const InstructionDocument = surface.InstructionDocument;
 pub const Instructions = surface.Instructions;
 pub const InstructionsApplied = surface.InstructionsApplied;
@@ -770,6 +771,8 @@ pub const Session = struct {
     /// The Host's last Run and compaction when the Session was opened, where
     /// AgentCore did not know of them; else zero.
     opened_at: checkpoint.OperationIds = .{ .last_run_id = 0, .last_compact_id = 0 },
+    /// See `checkpoint.Expectation.left_out_run_id`.
+    left_out_run_id: u64 = 0,
     core_session_identity: CoreSessionIdentity = .unbound,
     cancel_requested: bool = false,
     active_refs: usize = 0,
@@ -1043,7 +1046,9 @@ pub const Session = struct {
 
     pub fn cancelPreparedRun(self: *Session, run_id: u64) Error!void {
         self.lock();
-        if (run_id == 0 or run_id != self.active_run_id or self.state != .queued) {
+        // A rewind that went wrong poisons the Session with its Run prepared.
+        const waiting = self.state == .queued or (self.state == .poisoned and !self.run_done and !self.run_started);
+        if (run_id == 0 or run_id != self.active_run_id or !waiting) {
             self.unlock();
             return error.NoSuchRun;
         }
@@ -1588,7 +1593,7 @@ pub const Session = struct {
             .closing, .closed => return error.SessionClosing,
             else => return error.SessionNotIdle,
         }
-        return self.conversationBoundsLocked();
+        return (try self.describeConversationLocked()).bounds;
     }
 
     /// Tells AgentCore that the caller showed version `content_id` of the saved
@@ -1677,11 +1682,24 @@ pub const Session = struct {
     /// caller's position mapping is wrong -- never a limitation to show the
     /// user. Nothing in Core records that a rewind happened.
     pub fn rewindToUserMessage(self: *Session, position: u64) Error!RewindOutcome {
+        return self.rewind(position, null);
+    }
+
+    /// The same for the Run `prepared` names, which has not begun: everything
+    /// that can fail before it starts is behind the caller then, and the
+    /// rewind is the last of it. `cancelPreparedRun` gives the Run up
+    /// afterwards all the same, and does not undo the rewind.
+    pub fn rewindForPreparedRun(self: *Session, prepared: u64, position: u64) Error!RewindOutcome {
+        return self.rewind(position, prepared);
+    }
+
+    fn rewind(self: *Session, position: u64, prepared: ?u64) Error!RewindOutcome {
         self.lock();
         defer self.unlock();
         if (self.agent_runtime.shutting_down.load(.acquire)) return error.RuntimeShuttingDown;
         switch (self.state) {
-            .idle => {},
+            .idle => if (prepared != null) return error.NoSuchRun,
+            .queued => if (prepared == null) return error.SessionNotIdle else if (prepared.? != self.active_run_id) return error.NoSuchRun,
             .poisoned => return error.SessionPoisoned,
             .closing, .closed => return error.SessionClosing,
             else => return error.SessionNotIdle,
@@ -1690,7 +1708,7 @@ pub const Session = struct {
             self.abort_calls_in_progress != 0 or self.credential_updates_in_progress != 0)
             return error.SessionNotIdle;
         if (position == 0) return refusedRewind(.invalid_position, .host);
-        const before = try self.conversationBoundsLocked();
+        const before = (try self.describeConversationLocked()).bounds;
         // The input recorded at this position never reached Core, so the
         // Conversation already ends where the rerun needs it to.
         if (position == before.message_count + 1) return .unchanged;
@@ -1713,10 +1731,10 @@ pub const Session = struct {
             else => return self.failRewindContract(),
         }
         // A rewind that reported OK must show up as a shorter Conversation.
-        const after = self.conversationBoundsLocked() catch return self.poisonRewind();
-        if (after.message_count != position - 1 or after.compact_boundary != before.compact_boundary)
+        const after = self.describeConversationLocked() catch return self.poisonRewind();
+        if (after.bounds.message_count != position - 1 or after.bounds.compact_boundary != before.compact_boundary)
             return self.failRewindContract();
-        return .rewound;
+        return .{ .rewound = after.saved };
     }
 
     /// Replaces the user instruction sections of this Session's prompt while
@@ -1830,7 +1848,7 @@ pub const Session = struct {
     /// Deliberate read-only use of describe: it invokes no Host callback, and
     /// the Session mutex is held across the describe and the call that reads
     /// its numbers, so no Run can start between them.
-    fn conversationBoundsLocked(self: *Session) Error!ConversationBounds {
+    fn describeConversationLocked(self: *Session) Error!struct { bounds: ConversationBounds, saved: RewindSaved } {
         var encoded = emptyOwnedBytes();
         defer releaseOwned(self.agent_runtime.api, &encoded);
         var diagnostic = emptyOwnedBytes();
@@ -1856,9 +1874,23 @@ pub const Session = struct {
         if (value.lifecycle != .idle or !value.registered) return self.failRewindContract();
         if (!self.bindDescribedIdentityLocked(value.session_id)) return self.failRewindContract();
         return .{
-            .message_count = value.conversation.message_count,
-            .compact_boundary = value.conversation.compact_boundary,
+            .bounds = .{
+                .message_count = value.conversation.message_count,
+                .compact_boundary = value.conversation.compact_boundary,
+            },
+            .saved = savedAsDescribed(self.agent_runtime.allocator, bytes),
         };
+    }
+
+    /// How Core's last save of the Conversation went, by its describe. The
+    /// SDK's `SessionDescription` leaves this part of it out.
+    fn savedAsDescribed(allocator: std.mem.Allocator, description: []const u8) RewindSaved {
+        const Described = struct { transcript: struct { persisting: bool, last_outcome: []const u8 } };
+        const parsed = std.json.parseFromSlice(Described, allocator, description, .{ .ignore_unknown_fields = true }) catch return .unwritten;
+        defer parsed.deinit();
+        const transcript = parsed.value.transcript;
+        if (!transcript.persisting) return .unkept;
+        return if (std.mem.eql(u8, transcript.last_outcome, "written")) .written else .unwritten;
     }
 
     /// Admits the session id a describe reported, binding it on the first
@@ -2452,6 +2484,7 @@ pub const Session = struct {
             expected_last_compact_id,
             expected_model,
             self.opened_at,
+            self.left_out_run_id,
         );
         // While nothing else runs here, so the version is still the one the
         // checkpoint names. The checkpoint is whole without it.
@@ -3054,6 +3087,9 @@ pub const Session = struct {
         );
         terminal.permission_verification = verification;
         terminal.saved_copy = saved_copy;
+        if (terminal.failure == null) if (terminal.model_error) |*refusal| if (refusal.inputRefusal() != null) {
+            self.left_out_run_id = refusal.run_id;
+        };
         // A later check that found the Session unusable outranks the refusal.
         terminal.refused_before_admission = refused_before_admission and
             terminal.failure == .abi_status and terminal.session_disposition_at_completion != .poisoned;

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendHandoffQuote } from "../frontend/src/features/composer/drafts.ts";
 import {
   conversationFileReferable,
   conversationFiles,
@@ -9,7 +8,6 @@ import {
 import {
   composerDraftToRunInput,
   draftWithAttachments,
-  maxComposerTextBytes,
 } from "../frontend/src/features/composer/slash.ts";
 
 test("conversation file choices keep same-name uploads distinct and deduplicate a workspace output", () => {
@@ -123,7 +121,7 @@ test("referencing a file adds the same attachment input as picking one and prese
     reference: { key: "stable", detail: "reports/quote.xlsx" },
   };
   const draft = draftWithAttachments(
-    { kind: "text", text: "Calculate the tax" },
+    { kind: "text", quotes: [], text: "Calculate the tax" },
     [file],
   );
   assert.deepEqual(composerDraftToRunInput(draft), {
@@ -132,23 +130,6 @@ test("referencing a file adds the same attachment input as picking one and prese
     skill: null,
     text: "Calculate the tax",
   });
-});
-test("Inbox handoff appends its quote once and retains conflicting or over-budget drafts", () => {
-  const base = { kind: "text", text: "reply" };
-  const first = appendHandoffQuote(base, "Original message");
-  assert.equal(first.draft.text, "reply\n\nOriginal message");
-  assert.deepEqual(appendHandoffQuote(first.draft, "Original message"), first);
-  assert.equal(
-    appendHandoffQuote({ kind: "text", text: "/review" }, "quote").kind,
-    "preserved",
-  );
-  assert.equal(
-    appendHandoffQuote(
-      { kind: "text", text: "x".repeat(maxComposerTextBytes) },
-      "quote",
-    ).kind,
-    "too_long",
-  );
 });
 
 test("only reply links inside the task workspace enter the picker", () => {
@@ -255,4 +236,24 @@ test("a reply is parsed for file mentions again only when its text or names chan
   const other = replyMentions("4", reply("See reports/q.xlsx"), aliases, true);
   assert.deepEqual(other, first);
   assert.notEqual(other, first);
+});
+
+test("a file named after a bare URL in a Chinese sentence is a mention of it", () => {
+  const reply = {
+    id: "8",
+    output: {
+      commentary: [],
+      response:
+        "说明见https://example.com/a，reports/q.xlsx。[https://example.com/b，“（终稿，已审）.docx”",
+      responseKind: "final",
+    },
+  };
+  const aliases = new Map([
+    ["reports/q.xlsx", { id: "r" }],
+    ["（终稿，已审）.docx", { id: "s" }],
+  ]);
+  assert.deepEqual(replyMentions("5", reply, aliases, true), [
+    ["reference", "reports/q.xlsx"],
+    ["reference", "（终稿，已审）.docx"],
+  ]);
 });

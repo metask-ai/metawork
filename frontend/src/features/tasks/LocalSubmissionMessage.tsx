@@ -1,7 +1,13 @@
 import type { InputSizeLimit, TaskSummary } from "../../contracts/contracts.ts";
+import type { MessageQuote } from "../../contracts/message-quotes.ts";
+import { MessageQuotes } from "../../components/QuoteCard.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { useI18n, type MessageId } from "../../i18n/context.ts";
-import { SkillMessageBody, UserInputMessage } from "./UserInputMessage.tsx";
+import {
+  MessageText,
+  SkillMessageBody,
+  UserInputMessage,
+} from "./UserInputMessage.tsx";
 
 /**
  * What a message sent from the Composer holds while the Host has not shown
@@ -14,7 +20,7 @@ export type LocalSubmissionEntry = {
   reason?: string;
   blockingTaskId?: string;
   inputSize?: InputSizeLimit;
-  draft:
+  draft: { quotes: readonly MessageQuote[] } & (
     | { kind: "text"; text: string }
     | {
         kind: "skill";
@@ -27,7 +33,8 @@ export type LocalSubmissionEntry = {
         text: string;
         skill: { displayName: string; invocationName: string } | null;
         attachments: readonly { token: string; displayName: string }[];
-      };
+      }
+  );
 };
 
 /**
@@ -109,6 +116,7 @@ export function LocalSubmissionMessage({
         </>
       }
     >
+      <MessageQuotes quotes={entry.draft.quotes} />
       {entry.draft.kind === "skill" ? (
         <SkillMessageBody skill={entry.draft} />
       ) : entry.draft.kind === "multimodal" && entry.draft.skill ? (
@@ -119,7 +127,7 @@ export function LocalSubmissionMessage({
           }}
         />
       ) : (
-        <div className="task-input-copy">{entry.draft.text}</div>
+        <MessageText>{entry.draft.text}</MessageText>
       )}
       {entry.draft.kind === "multimodal" &&
         entry.draft.attachments.map((attachment) => (

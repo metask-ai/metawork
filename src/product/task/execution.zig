@@ -270,7 +270,11 @@ pub fn executeRun(context: *anyopaque) void {
     // no checkpoint can be taken that ends with it.
     if (terminal.refused_before_admission) run.core_handoff.store(.not_handed, .release);
     _ = commitAgentTerminal(job.projector, run, &terminal);
-    const checkpoint_eligible = terminal.coreWasInvoked() and !terminal.refused_before_admission and
+    // A message Core took nothing in of leaves the Conversation the last
+    // checkpoint has. Where an edit took a turn back first, that checkpoint is
+    // the only place the turn still is.
+    const nothing_taken_in = if (terminal.model_error) |*failure| failure.inputRefusal() != null else false;
+    const checkpoint_eligible = terminal.coreWasInvoked() and !terminal.refused_before_admission and !nothing_taken_in and
         terminal.session_disposition_at_completion == .reusable;
     var shown = terminal.receipts.shown;
     defer shown.deinit(terminal_allocator);
@@ -721,7 +725,7 @@ fn commitAgentTerminal(projector: TextProjector, run: *state.RunRecord, result: 
         result.session_disposition_at_completion,
         diagnostic,
         truncated,
-        result.refused_before_admission,
+        result.refused_before_admission or (if (result.model_error) |*detail| detail.inputRefusal() != null else false),
         if (result.model_error) |detail| projectModelError(projector, detail, &run.initialRedactionSecrets()) else null,
         observed.environment_fault,
         result.event_delivery_lost,

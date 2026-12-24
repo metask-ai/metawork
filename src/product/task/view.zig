@@ -904,6 +904,7 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
         ) catch return error.SnapshotTooLarge,
     }
     try writeSharing(writer, input.text, task);
+    if (task.sharing_ended) writer.writeAll(",\"sharingEnded\":true") catch return error.SnapshotTooLarge;
     try writeSharedSegments(writer, task);
     writer.print(",\"currentRunId\":\"{d}\",\"currentRunPhase\":", .{
         if (current_run_phase == null) 0 else task.runtime.active_run_id,
@@ -1208,6 +1209,7 @@ pub fn writeInput(writer: *std.Io.Writer, text_projection: TextProjection, input
             writer.writeAll("{\"kind\":\"text\",\"text\":") catch
                 return error.SnapshotTooLarge;
             try text_projection.writeJson(writer, text.value);
+            try writeQuotes(writer, text_projection, text.quotes);
             writer.print(",\"redacted\":{}}}", .{text.redacted}) catch
                 return error.SnapshotTooLarge;
         },
@@ -1254,6 +1256,7 @@ pub fn writeInput(writer: *std.Io.Writer, text_projection: TextProjection, input
                 try text_projection.writeJson(writer, skill.display_name);
                 writer.writeByte('}') catch return error.SnapshotTooLarge;
             } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+            try writeQuotes(writer, text_projection, multimodal.quotes);
             writer.print(",\"redacted\":{}}}", .{multimodal.redacted}) catch
                 return error.SnapshotTooLarge;
         },
@@ -1278,10 +1281,25 @@ pub fn writeInput(writer: *std.Io.Writer, text_projection: TextProjection, input
                     return error.SnapshotTooLarge;
                 try text_projection.writeJson(writer, value);
             }
-            writer.print("],\"redacted\":{}}}", .{skill.redacted}) catch
+            writer.writeByte(']') catch return error.SnapshotTooLarge;
+            try writeQuotes(writer, text_projection, skill.quotes);
+            writer.print(",\"redacted\":{}}}", .{skill.redacted}) catch
                 return error.SnapshotTooLarge;
         },
     }
+}
+
+/// `quotes`: what a message quotes, only where it quotes something.
+fn writeQuotes(writer: *std.Io.Writer, text_projection: TextProjection, quotes: []const task_state.quote.Record) Error!void {
+    if (quotes.len == 0) return;
+    writer.writeAll(",\"quotes\":[") catch return error.SnapshotTooLarge;
+    for (quotes, 0..) |value, index| {
+        if (index != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
+        writer.print("{{\"source\":\"{s}\",\"text\":", .{@tagName(value.source)}) catch return error.SnapshotTooLarge;
+        try text_projection.writeJson(writer, value.text);
+        writer.writeByte('}') catch return error.SnapshotTooLarge;
+    }
+    writer.writeByte(']') catch return error.SnapshotTooLarge;
 }
 
 fn inputReady(task: *const task_state.Task) bool {
@@ -1416,6 +1434,23 @@ fn writeMemoryUse(writer: *std.Io.Writer, used: ?task_state.MemoryUse) std.Io.Wr
     }
 }
 
+/// A message AgentCore did not take in: `returned` while its text is still to
+/// go back into the input, and `goBackTo` the message to edit when an earlier
+/// one is in the way. The turn an edit was to replace comes back with the
+/// checkpoint made before it (`task_state.excludeRunFromConversation`), except
+/// in a shared conversation, where taking it back is what others see too:
+/// `replacedTurnGone`.
+fn writeRefusedInput(writer: *std.Io.Writer, task: *const task_state.Task, run: *const task_state.RunRecord, kind: task_state.RefusedInput) Error!void {
+    const gone = task.durable.shared.bindingConst() != null and for (task.durable.runs) |*entry| {
+        if (entry.*) |*other| if (other.superseded_by_run_id == run.id) break true;
+    } else false;
+    writer.print(",\"refusedInput\":{{\"kind\":\"{t}\",\"returned\":{},\"replacedTurnGone\":{},\"goBackTo\":", .{ kind, run.unsent_input != null and run.submission != null, gone }) catch return error.SnapshotTooLarge;
+    if (task_policy.unansweredMessage(task, run)) |id|
+        writer.print("\"{d}\"}}", .{id}) catch return error.SnapshotTooLarge
+    else
+        writer.writeAll("null}") catch return error.SnapshotTooLarge;
+}
+
 pub fn writeRun(
     writer: *std.Io.Writer,
     text_projection: TextProjection,
@@ -1451,6 +1486,7 @@ pub fn writeRun(
     writer.print(",\"forgotten\":{}", .{task_policy.turnForgotten(task, run)}) catch return error.SnapshotTooLarge;
     if (task_policy.turnOutsideShared(task, run)) |why|
         writer.print(",\"leftConversation\":\"{t}\"", .{why}) catch return error.SnapshotTooLarge;
+    if (run.refusedInput()) |kind| try writeRefusedInput(writer, task, run, kind);
     writer.writeAll(",\"elapsedMs\":") catch return error.SnapshotTooLarge;
     if (task_state.runElapsedMs(run, now_ms)) |elapsed|
         writer.print("\"{d}\"", .{elapsed}) catch return error.SnapshotTooLarge
@@ -1483,7 +1519,8 @@ pub fn writeRun(
         try text_projection.writeJson(writer, record.operationId());
         writer.writeAll(",\"text\":") catch return error.SnapshotTooLarge;
         try text_projection.writeJson(writer, record.text);
-        const continuing = run.input_continuation_pending and record.state == .unadopted and record.raw_text != null;
+        try writeQuotes(writer, text_projection, record.quotes);
+        const continuing = run.input_continuation_pending and record.state == .unadopted and record.raw_input != null;
         writer.print(",\"redacted\":{},\"afterOutputCount\":{d},\"state\":\"{s}\",\"sequence\":", .{ record.redacted, record.after_output_count, if (continuing) "continuing" else @tagName(record.state) }) catch return error.SnapshotTooLarge;
         if (record.sequence) |sequence| writer.print("{d}", .{sequence}) catch return error.SnapshotTooLarge else writer.writeAll("null") catch return error.SnapshotTooLarge;
         writer.writeAll(",\"adoptedTurn\":") catch return error.SnapshotTooLarge;
@@ -1498,7 +1535,7 @@ pub fn writeRun(
             jsonValue(writer, @tagName(continuation_reason.?)) catch return error.SnapshotTooLarge
         else
             writer.writeAll("null") catch return error.SnapshotTooLarge;
-        if (record.retry_text != null and record.retried_as == null and
+        if (record.retry_input != null and record.retried_as == null and
             record.state == .unadopted and resend_admitted)
             writer.writeAll(",\"retryAvailable\":true") catch return error.SnapshotTooLarge;
         writer.writeAll(",\"submission\":") catch return error.SnapshotTooLarge;
@@ -3071,28 +3108,32 @@ test "a sensitive read MetaWork leaves to a person matches the independent Rende
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"remember\":null,\"onceOnly\":null,\"reason\":{\"kind\":\"unverifiable_path\"}") != null);
 }
 
-test "a multimodal input with a selected Skill matches the independent Renderer fixture" {
-    const Text = struct {
-        fn contains(_: *const anyopaque, _: []const u8) bool {
-            return false;
-        }
-        fn write(_: *const anyopaque, writer: *std.Io.Writer, value: []const u8) Error!void {
-            std.json.Stringify.encodeJsonString(value, .{}, writer) catch return error.SnapshotTooLarge;
-        }
-        fn output(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: []const u64) Error!bool {
-            unreachable;
-        }
-        fn parts(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: []const u8) Error!bool {
-            unreachable;
-        }
-    };
-    const text: TextProjection = .{
+/// Projects text as it stands, for what the Renderer's fixtures pin.
+const FixtureText = struct {
+    fn contains(_: *const anyopaque, _: []const u8) bool {
+        return false;
+    }
+    fn write(_: *const anyopaque, writer: *std.Io.Writer, value: []const u8) Error!void {
+        std.json.Stringify.encodeJsonString(value, .{}, writer) catch return error.SnapshotTooLarge;
+    }
+    fn output(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: []const u64) Error!bool {
+        unreachable;
+    }
+    fn parts(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: []const u8) Error!bool {
+        unreachable;
+    }
+
+    const projection: TextProjection = .{
         .context = undefined,
-        .contains_sensitive_fn = Text.contains,
-        .write_json_fn = Text.write,
-        .write_json_output_fn = Text.output,
-        .write_json_parts_fn = Text.parts,
+        .contains_sensitive_fn = contains,
+        .write_json_fn = write,
+        .write_json_output_fn = output,
+        .write_json_parts_fn = parts,
     };
+};
+
+test "a multimodal input with a selected Skill matches the independent Renderer fixture" {
+    const text = FixtureText.projection;
     var message = "Summarize the sales by month".*;
     var chart = "chart.png".*;
     var sales = "sales.xlsx".*;
@@ -3138,6 +3179,34 @@ test "a multimodal input with a selected Skill matches the independent Renderer 
     writer = std.Io.Writer.fixed(&storage);
     try writeInput(&writer, text, plain, null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), ",\"skill\":null,\"redacted\":false}") != null);
+}
+
+test "a message projects what it quotes beside its words, and no reader of the words finds it" {
+    const text = FixtureText.projection;
+    var quotes = [_]task_state.quote.Record{
+        .{ .source = .assistant, .text = @constCast("1. Change the port\n2. Restart") },
+        .{ .source = .user, .text = @constCast("Keep port 3000") },
+        .{ .source = .inbox, .text = @constCast("Ana\nhi") },
+    };
+    var input: task_state.RunInputRecord = .{ .text = .{ .value = @constCast("Follow the gateway"), .quotes = &quotes } };
+    var storage: [1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    try writeInput(&writer, text, input, null);
+    try std.testing.expectEqualStrings(std.mem.trim(u8, @import("task_view_fixture").quoted_input, "\r\n"), writer.buffered());
+    const Sink = struct {
+        buffer: std.Io.Writer,
+        fn append(self: *@This(), value: []const u8) void {
+            self.buffer.writeAll(value) catch unreachable;
+        }
+    };
+    var readable: [256]u8 = undefined;
+    var sink: Sink = .{ .buffer = std.Io.Writer.fixed(&readable) };
+    appendReadableInput(&input, &sink);
+    try std.testing.expectEqualStrings("Follow the gateway", sink.buffer.buffered());
+    input.text.quotes = &.{};
+    writer = std.Io.Writer.fixed(&storage);
+    try writeInput(&writer, text, input, null);
+    try std.testing.expectEqualStrings("{\"kind\":\"text\",\"text\":\"Follow the gateway\",\"redacted\":false}", writer.buffered());
 }
 
 test "a Run whose input readiness cannot be observed offers no input box" {

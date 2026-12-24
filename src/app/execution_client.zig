@@ -3162,8 +3162,8 @@ fn sessionSavedTurns(context: ?*anyopaque, allocator: std.mem.Allocator, session
     }
 }
 
-fn sessionRewindToUserMessage(context: ?*anyopaque, position: u64) Error!surface.RewindOutcome {
-    return sessionCall(remoteOf(context), .rewind_to_user_message, Error, .{ .position = position });
+fn sessionRewindToUserMessage(context: ?*anyopaque, position: u64, prepared: u64) Error!surface.RewindOutcome {
+    return sessionCall(remoteOf(context), .rewind_to_user_message, Error, .{ .position = position, .prepared_run_id = prepared });
 }
 
 fn sessionSetInstructions(context: ?*anyopaque, instructions: surface.Instructions) Error!surface.InstructionsApplied {
