@@ -247,6 +247,7 @@ const FrozenFileDelivery = struct {
             .kind = switch (file_preview.outputKind(value.headerView(), value.size_bytes)) {
                 .image => .image,
                 .video => .video,
+                .audio => .audio,
                 .file => .file,
             },
             .modified_ns = value.modified.nanoseconds,

@@ -5,16 +5,18 @@ import type {
 } from "../../contracts/contracts.ts";
 import type { MessageId } from "../../i18n/context.ts";
 
-export type MediaKind = "image" | "video";
-export const mediaKinds: readonly MediaKind[] = ["image", "video"];
+export type MediaKind = "image" | "video" | "audio";
+export const mediaKinds: readonly MediaKind[] = ["image", "video", "audio"];
 
 const toolNames: Record<MediaKind, string> = {
   image: "GenerateImage",
   video: "GenerateVideo",
+  audio: "GenerateAudio",
 };
 export const mediaToolKinds: Record<MediaKind, ProcessToolKind> = {
   image: "generate_image",
   video: "generate_video",
+  audio: "generate_audio",
 };
 
 /** The reasons a generation's result can name that a person can act on. */
@@ -27,7 +29,7 @@ const knownReasons = [
 ] as const;
 type MediaFailureReason = (typeof knownReasons)[number];
 
-/** One GenerateImage or GenerateVideo call, as its Tool record says. */
+/** One call of a tool that generates media, as its Tool record says. */
 export type MediaCall = {
   /** When the call started, in the Task's presentation order. */
   order: string;
@@ -75,8 +77,11 @@ export function mediaCall(tool: ToolView): MediaCall {
  * the reason its result names, or the plain failure when it names none or
  * one this version does not know.
  */
-export function mediaCallFailure(call: MediaCall): MessageId {
+export function mediaCallFailure(call: MediaCall, kind: MediaKind): MessageId {
   if (call.state === "stopped") return "media.stopped";
+  // What was not repeated is named: each kind is held back on its own.
+  if (call.reason === "previous_outcome_unknown" && kind === "audio")
+    return "media.reason.previous_audio_unknown";
   return call.reason ? `media.reason.${call.reason}` : "media.failed";
 }
 

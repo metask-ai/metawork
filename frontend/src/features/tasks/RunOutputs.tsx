@@ -208,7 +208,7 @@ export function RunOutputs({
     if (output.redacted) return null;
     const kind = output.kind ?? descriptions.get(output.id)?.kind;
     const category =
-      kind === "image" || kind === "video"
+      kind === "image" || kind === "video" || kind === "audio"
         ? kind
         : fileCategory(fileName(output.displayPath));
     available.add(category);

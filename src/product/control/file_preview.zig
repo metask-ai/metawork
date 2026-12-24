@@ -1,6 +1,7 @@
 const std = @import("std");
 const no_follow_file = @import("no_follow_file");
 const builtin = @import("builtin");
+const audio_format = @import("metawork_audio_format");
 const image_metadata = @import("metawork_image_metadata");
 const image_pixels = @import("metawork_image_pixels");
 const image_encode = @import("metawork_image_encode");
@@ -51,6 +52,7 @@ comptime {
 }
 pub const min_video_bytes: u64 = 16;
 pub const max_video_bytes: u64 = 64 * 1024 * 1024;
+pub const max_audio_bytes: u64 = 64 * 1024 * 1024;
 pub const media_chunk_bytes: usize = 262143;
 pub const max_media_slots: usize = max_image_slots + 1;
 /// What a read is of. A Workspace file carries the identity the Renderer
@@ -168,13 +170,14 @@ pub const Failure = struct { stage: Stage, err: anyerror };
 pub const Mode = enum { deliver, describe, thumbnail };
 
 /// What a file is, by the content it holds right now. `previewable` is whether
-/// a Workspace preview of it would show anything; an image always does, and a
-/// video is played where it is.
+/// a Workspace preview of it would show anything; an image and audio always do,
+/// and a video is played where it is.
 pub const Description = struct {
     size_bytes: u64,
     kind: union(enum) {
         image: struct { width: u32, height: u32 },
         video,
+        audio,
         file: struct { previewable: bool },
     },
 };
@@ -198,6 +201,8 @@ pub const Completion = struct {
     description: ?Description = null,
     /// The content is an MP4 to be played, not an image or text.
     video: bool = false,
+    /// The content is audio of this format to be played.
+    audio: ?audio_format.Format = null,
     entries: []const DirectoryEntry = &.{},
     completion_id: u64,
     state: State,
@@ -257,7 +262,7 @@ const VideoRule = enum { none, recognized };
 /// M4A open with the same box, so the box alone says nothing.
 const video_brands = [_]*const [4]u8{ "isom", "iso2", "iso4", "iso5", "iso6", "mp41", "mp42", "avc1", "M4V ", "dash", "MSNV" };
 
-const HeaderKind = enum { image, image_limit, animated_image, video, unsupported, text };
+const HeaderKind = enum { image, image_limit, animated_image, video, audio, unsupported, text };
 
 /// The one decision about which way a file is read, from its first bytes and
 /// its size. What those bytes promise is checked when the whole file is read.
@@ -271,6 +276,9 @@ fn classifyHeader(header: []const u8, size: u64, video: VideoRule) HeaderKind {
     }
     if (header.len >= 21 and std.mem.eql(u8, header[0..4], "RIFF") and std.mem.eql(u8, header[8..16], "WEBPVP8X") and header[20] & 2 != 0)
         return .animated_image;
+    // Every identity plays audio in place; unlike a video, it needs no more
+    // room than a line.
+    if (size <= max_audio_bytes and audio_format.recognize(header) != null) return .audio;
     if (isImage(header)) return if (size > max_derive_source_bytes) .image_limit else .image;
     return .text;
 }
@@ -278,12 +286,13 @@ fn classifyHeader(header: []const u8, size: u64, video: VideoRule) HeaderKind {
 /// What an output is, from its first bytes and its size: the same reading a
 /// reply's output gets when it is shown. The one rule; the file check and the
 /// preview both ask it. An animated image is a file.
-pub const OutputKind = enum { image, video, file };
+pub const OutputKind = enum { image, video, audio, file };
 
 pub fn outputKind(header: []const u8, size: u64) OutputKind {
     return switch (classifyHeader(header, size, .recognized)) {
         .image, .image_limit => .image,
         .video => .video,
+        .audio => .audio,
         .animated_image, .unsupported, .text => .file,
     };
 }
@@ -298,8 +307,18 @@ test "an output's kind follows its content, never its name" {
     try std.testing.expectEqual(OutputKind.file, outputKind(mp4, max_video_bytes + 1));
     try std.testing.expectEqual(OutputKind.file, outputKind("\x00\x00\x00\x18ftypheic\x00\x00\x00\x00", 1024));
     try std.testing.expectEqual(OutputKind.file, outputKind("PK\x03\x04", 4096));
+    for ([_][]const u8{ test_mp3, test_wav, test_m4a, test_flac }) |audio| {
+        try std.testing.expectEqual(OutputKind.audio, outputKind(audio, max_audio_bytes));
+        try std.testing.expectEqual(OutputKind.file, outputKind(audio, max_audio_bytes + 1));
+    }
+    try std.testing.expectEqual(OutputKind.file, outputKind("OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00", 4096));
     try std.testing.expectEqual(OutputKind.file, outputKind("", 0));
 }
+
+const test_mp3 = "ID3\x04\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x64 and the rest";
+const test_wav = "RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00 and the rest";
+const test_m4a = "\x00\x00\x00\x20ftypM4A \x00\x00\x02\x00M4A mp42 and the rest";
+const test_flac = "fLaC\x00\x00\x00\x22\x10\x00\x10\x00 and the rest";
 
 fn isImage(bytes: []const u8) bool {
     return std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n") or std.mem.startsWith(u8, bytes, "\xff\xd8\xff") or
@@ -325,8 +344,9 @@ const Job = struct {
     /// Held under the derivation budget: a source read only to judge it or
     /// derive from it.
     reserved_source_bytes: usize = 0,
-    reserved_video: bool = false,
+    reserved_playback: bool = false,
     video: bool = false,
+    audio: ?audio_format.Format = null,
     size_bytes: u64 = 0,
     description: ?Description = null,
     cancelled: std.atomic.Value(bool) = .init(false),
@@ -363,6 +383,8 @@ const Job = struct {
         self.description = switch (self.state) {
             .ready => .{ .size_bytes = self.size_bytes, .kind = if (self.video)
                 .video
+            else if (self.audio != null)
+                .audio
             else if (self.image_info) |info|
                 .{ .image = .{ .width = info.size.width, .height = info.size.height } }
             else
@@ -462,28 +484,17 @@ const Job = struct {
         }
         switch (kind) {
             .image => {},
-            .text => if (self.subject.storeOwned()) {
+            .text, .audio => if (self.subject.storeOwned()) {
                 // An attachment original was classified as an image when it was
                 // staged. If it no longer looks like one it has changed
                 // underneath us, and this source must never fall through to
                 // the text body path.
                 self.state = .unsupported;
                 return .completed;
+            } else if (kind == .audio) {
+                self.audio = audio_format.recognize(header[0..header_read]).?;
             },
-            .video => {
-                self.video = true;
-                // The header is all there is to say about a video without
-                // playing it, so describing one takes no slot and reads none.
-                if (self.mode == .describe) {
-                    self.state = .ready;
-                    return .completed;
-                }
-                if (!self.lane.reserveVideo()) {
-                    self.state = .busy;
-                    return .completed;
-                }
-                self.reserved_video = true;
-            },
+            .video => self.video = true,
             .unsupported => {
                 self.state = .unsupported;
                 return .completed;
@@ -497,8 +508,22 @@ const Job = struct {
                 return .completed;
             },
         }
+        const played = self.video or self.audio != null;
+        if (played) {
+            // The header is all there is to say about a video or audio without
+            // playing it, so describing one takes no slot and reads none.
+            if (self.mode == .describe) {
+                self.state = .ready;
+                return .completed;
+            }
+            if (!self.lane.reservePlayback()) {
+                self.state = .busy;
+                return .completed;
+            }
+            self.reserved_playback = true;
+        }
         const image = kind == .image;
-        const wanted: usize = @intCast(if (image or self.video) before.size else @min(before.size, self.max_bytes));
+        const wanted: usize = @intCast(if (image or played) before.size else @min(before.size, self.max_bytes));
         if (image) {
             // A delivery that may hand this very original over holds it under
             // the original budget from the start. Any other read of an image
@@ -542,8 +567,8 @@ const Job = struct {
         };
         if (read != wanted or metadataChanged(before, after)) return .changed;
 
-        if (self.video) {
-            if (!std.mem.eql(u8, bytes[4..8], "ftyp")) return .changed;
+        if (played) {
+            if (if (self.video) !std.mem.eql(u8, bytes[4..8], "ftyp") else audio_format.recognize(bytes) != self.audio) return .changed;
             self.state = .ready;
             return .completed;
         }
@@ -714,8 +739,9 @@ const Job = struct {
         self.image_info = null;
         self.derived = null;
         self.video = false;
-        if (self.reserved_video) self.lane.releaseVideo();
-        self.reserved_video = false;
+        self.audio = null;
+        if (self.reserved_playback) self.lane.releasePlayback();
+        self.reserved_playback = false;
     }
 
     fn deinit(self: *Job) void {
@@ -741,7 +767,8 @@ pub const Lane = struct {
     jobs: [max_in_flight]?*Job = @splat(null),
     image_count: usize = 0,
     image_bytes: usize = 0,
-    video_reserved: bool = false,
+    /// One video or audio file is held whole at a time.
+    playback_reserved: bool = false,
     /// The platform decoder, called on the lane's workers.
     decoder: image_pixels.Decoder,
     source_bytes: usize = 0,
@@ -838,7 +865,7 @@ pub const Lane = struct {
         std.debug.assert(self.completion_count == 0);
         std.debug.assert(self.image_count == 0 and self.image_bytes == 0);
         std.debug.assert(self.source_bytes == 0 and self.buffer_bytes == 0);
-        std.debug.assert(!self.video_reserved);
+        std.debug.assert(!self.playback_reserved);
         const allocator = self.allocator;
         allocator.destroy(self);
     }
@@ -862,6 +889,7 @@ pub const Lane = struct {
                 .location = job.location,
                 .description = job.description,
                 .video = job.video,
+                .audio = job.audio,
                 .entries = job.entries[0..job.entry_count],
                 .completion_id = job.completion_id,
                 .state = job.state,
@@ -961,19 +989,19 @@ pub const Lane = struct {
         self.buffer_bytes -= bytes;
     }
 
-    fn reserveVideo(self: *Lane) bool {
+    fn reservePlayback(self: *Lane) bool {
         self.lock();
         defer self.unlock();
-        if (!self.accepting or self.video_reserved) return false;
-        self.video_reserved = true;
+        if (!self.accepting or self.playback_reserved) return false;
+        self.playback_reserved = true;
         return true;
     }
 
-    fn releaseVideo(self: *Lane) void {
+    fn releasePlayback(self: *Lane) void {
         self.lock();
         defer self.unlock();
-        std.debug.assert(self.video_reserved);
-        self.video_reserved = false;
+        std.debug.assert(self.playback_reserved);
+        self.playback_reserved = false;
     }
 
     fn publish(self: *Lane, job: *Job) void {
@@ -1359,6 +1387,7 @@ const TestLane = struct {
         state: State,
         image: bool,
         video: bool,
+        audio: ?audio_format.Format,
         description: ?Description,
         content_len: usize,
         derived: ?Derived = null,
@@ -1384,6 +1413,7 @@ const TestLane = struct {
             .state = taken.completion.state,
             .image = taken.completion.image_info != null,
             .video = taken.completion.video,
+            .audio = taken.completion.audio,
             .description = taken.completion.description,
             .content_len = taken.completion.content.len,
             .derived = taken.completion.derived,
@@ -1497,7 +1527,7 @@ test "file preview describes every file as previewing it would turn out" {
     @memset(beyond, 'a');
     beyond[beyond.len - 1] = 0;
 
-    const Kind = enum { image, video, text, opaque_file };
+    const Kind = enum { image, video, audio, text, opaque_file };
     const Sample = struct { name: []const u8, bytes: []const u8, size: u64 = 0, kind: Kind };
     const brand = struct {
         fn box(comptime name: *const [4]u8) []const u8 {
@@ -1535,7 +1565,15 @@ test "file preview describes every file as previewing it would turn out" {
         .{ .name = "a.heic", .bytes = brand.box("heic"), .kind = .opaque_file },
         .{ .name = "a.avif", .bytes = brand.box("avif"), .kind = .opaque_file },
         .{ .name = "a.mov", .bytes = brand.box("qt  "), .kind = .opaque_file },
-        .{ .name = "a.m4a", .bytes = brand.box("M4A "), .kind = .opaque_file },
+        .{ .name = "a.m4a", .bytes = brand.box("M4A "), .kind = .audio },
+        .{ .name = "a.mp3", .bytes = test_mp3, .kind = .audio },
+        .{ .name = "untagged.mp3", .bytes = test_mp3[10..], .kind = .audio },
+        .{ .name = "a.wav", .bytes = test_wav, .kind = .audio },
+        .{ .name = "a.flac", .bytes = test_flac, .kind = .audio },
+        .{ .name = "speech.txt", .bytes = test_mp3, .kind = .audio },
+        .{ .name = "large.mp3", .bytes = test_mp3, .size = max_audio_bytes + 1, .kind = .opaque_file },
+        .{ .name = "a.ogg", .bytes = "OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00 and more", .kind = .opaque_file },
+        .{ .name = "text.mp3", .bytes = "ID3 is a kind of tag", .kind = .text },
         .{ .name = "short.mp4", .bytes = "\x00\x00\x00\x10ftypisom\x00\x00\x02", .kind = .opaque_file },
         .{ .name = "large.mp4", .bytes = brand.box("isom"), .size = max_video_bytes + 1, .kind = .opaque_file },
         .{ .name = "empty.txt", .bytes = "", .kind = .text },
@@ -1565,11 +1603,12 @@ test "file preview describes every file as previewing it would turn out" {
         try std.testing.expectEqual(@as(usize, 0), described.content_len);
         const description = described.description.?;
         try std.testing.expectEqual(size, description.size_bytes);
-        const delivered: Kind = if (previewed.state != .ready) .opaque_file else if (previewed.image) .image else if (previewed.video) .video else .text;
+        const delivered: Kind = if (previewed.state != .ready) .opaque_file else if (previewed.image) .image else if (previewed.video) .video else if (previewed.audio != null) .audio else .text;
         try std.testing.expectEqual(sample.kind, delivered);
         try std.testing.expectEqual(sample.kind, @as(Kind, switch (description.kind) {
             .image => .image,
             .video => .video,
+            .audio => .audio,
             .file => |value| if (value.previewable) .text else .opaque_file,
         }));
 
@@ -1579,12 +1618,14 @@ test "file preview describes every file as previewing it would turn out" {
         const tab = try lane.read(.deliver, test_workspace, root, sample.name);
         if (description.kind == .file)
             try std.testing.expectEqual(tab.state == .ready, description.kind.file.previewable);
-        try std.testing.expectEqual(tab.state == .ready, sample.kind == .image or sample.kind == .text);
-        // Only an identity played in place is read as a video at all.
+        try std.testing.expectEqual(tab.state == .ready, sample.kind == .image or sample.kind == .audio or sample.kind == .text);
+        // Only an identity played in place is read as a video at all. Audio
+        // plays under any.
         try std.testing.expect(!tab.video);
+        try std.testing.expectEqual(sample.kind == .audio, tab.audio != null);
         const listed = try lane.read(.describe, test_workspace, root, sample.name);
         const shown: bool = switch (listed.description.?.kind) {
-            .image => true,
+            .image, .audio => true,
             .video => return error.TestUnexpectedResult,
             .file => |value| value.previewable,
         };
@@ -1592,7 +1633,7 @@ test "file preview describes every file as previewing it would turn out" {
     }
     try std.testing.expectEqual(@as(usize, 0), lane.lane.image_count);
     try std.testing.expectEqual(@as(usize, 0), lane.lane.source_bytes);
-    try std.testing.expect(!lane.lane.video_reserved);
+    try std.testing.expect(!lane.lane.playback_reserved);
 }
 
 test "file preview descriptions say nothing of a file that was not reached" {
@@ -1647,6 +1688,7 @@ test "file preview descriptions hold no original or video slot and return their 
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.jpg", .data = test_jpeg });
     try tmp.dir.writeFile(io, .{ .sub_path = "a.mp4", .data = "\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.mp3", .data = test_mp3 });
     const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     const lane = try TestLane.init();
@@ -1679,6 +1721,11 @@ test "file preview descriptions hold no original or video slot and return their 
     const video = try lane.read(.describe, test_output, root, "a.mp4");
     try std.testing.expectEqual(State.ready, video.state);
     try std.testing.expect(video.description.?.kind == .video);
+    // So is audio, which waits for the same slot to be played.
+    const audio = try lane.read(.describe, test_output, root, "a.mp3");
+    try std.testing.expect(audio.description.?.kind == .audio);
+    const waiting = try lane.read(.deliver, test_output, root, "a.mp3");
+    try std.testing.expectEqual(State.busy, waiting.state);
     for (held) |taken| lane.lane.release(taken);
     for (0..3) |_| {
         const image = try lane.read(.describe, test_output, root, "a.jpg");

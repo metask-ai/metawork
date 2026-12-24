@@ -498,6 +498,7 @@ pub fn build(b: *std.Build) void {
     image_codec_unit.addImport("agent_http_transport", test_modules.agent_http_transport);
     image_codec_unit.addImport("metawork_image_metadata", test_modules.metawork_image_metadata);
     artifacts.tests.step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_image_metadata })).step);
+    artifacts.tests.step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_audio_format })).step);
     const image_codec_tests = b.addTest(.{ .name = "metawork-image-generation-unit", .root_module = image_codec_unit });
     const image_codec_run = b.addRunArtifact(image_codec_tests);
     b.step("test-image-generation-unit", "Run bounded Images Generation tests").dependOn(&image_codec_run.step);
@@ -873,6 +874,7 @@ pub fn build(b: *std.Build) void {
     artifacts.tests.step.dependOn(&run_control_view_tests.step);
     const file_preview_step = b.step("test-file-preview", "Run image container, preview lane and Product resource tests");
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_image_metadata })).step);
+    file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_audio_format })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.bridge, .filters = &.{"file preview"} })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_file_preview })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_file_target })).step);
@@ -1672,6 +1674,7 @@ const WiredModules = struct {
     agent_completion: *std.Build.Module,
     agent_http_transport: *std.Build.Module,
     metawork_image_metadata: *std.Build.Module,
+    metawork_audio_format: *std.Build.Module,
     metawork_image_encode: *std.Build.Module,
     product_permission_review: *std.Build.Module,
     product_permission_decision: *std.Build.Module,
@@ -2473,6 +2476,11 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     metawork_image_metadata.addImport("metawork_image_pixels", metawork_image_pixels);
+    const metawork_audio_format = b.createModule(.{
+        .root_source_file = b.path("src/foundation/audio/format.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
     agent_completion.addImport("agent_protocol", agent_protocol);
     agent_completion.addImport("agent_model_binding", agent_model_binding);
     agent_completion.addImport("agent_http_transport", agent_http_transport);
@@ -3132,6 +3140,7 @@ fn wireAgentCore(
     });
     file_preview.addImport("no_follow_file", no_follow_file);
     file_preview.addImport("metawork_image_metadata", metawork_image_metadata);
+    file_preview.addImport("metawork_audio_format", metawork_audio_format);
     file_preview.addImport("metawork_image_pixels", metawork_image_pixels);
     file_preview.addImport("metawork_image_encode", metawork_image_encode);
     const file_target = b.createModule(.{
@@ -4161,6 +4170,7 @@ fn wireAgentCore(
         .agent_completion = agent_completion,
         .agent_http_transport = agent_http_transport,
         .metawork_image_metadata = metawork_image_metadata,
+        .metawork_audio_format = metawork_audio_format,
         .metawork_image_encode = metawork_image_encode,
         .product_permission_review = product_permission_review,
         .product_permission_decision = product_permission_decision,

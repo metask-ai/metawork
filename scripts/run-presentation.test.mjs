@@ -225,7 +225,7 @@ test("a completed Run with a recording gap keeps a visible notice without becomi
   assert.equal(value.output.responseKind, "final");
 });
 
-test("a completed Run whose reply is a video it shows needs no missing-response notice", () => {
+test("a completed Run whose reply is a video or audio it shows needs no missing-response notice", () => {
   const video = (anchor, redacted = false) => ({
     id: "01".repeat(16),
     displayPath: redacted ? "" : "generated-videos/clip.mp4",
@@ -245,6 +245,7 @@ test("a completed Run whose reply is a video it shows needs no missing-response 
     ).showTerminalNotice;
   const placed = { afterOutputCount: "0", presentationOrder: "1" };
   assert.equal(completed([video(placed)]), false);
+  assert.equal(completed([{ ...video(placed), kind: "audio" }]), false);
   // An output with no place, a hidden one, or a file is no reply.
   assert.equal(completed([video(null)]), true);
   assert.equal(completed([video(placed, true)]), true);

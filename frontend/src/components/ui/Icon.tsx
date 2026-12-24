@@ -40,6 +40,7 @@ import {
   Puzzle,
   Package,
   Paperclip,
+  Pause,
   Play,
   Plug,
   Radar,
@@ -133,6 +134,7 @@ type IconName =
   | "mcp"
   | "calendar-days"
   | "play"
+  | "pause"
   | "radar"
   | "sunrise"
   | "report";
@@ -205,6 +207,7 @@ const icons: Record<IconName, LucideIcon> = {
   mcp: Plug,
   "calendar-days": CalendarDays,
   play: Play,
+  pause: Pause,
   radar: Radar,
   sunrise: Sunrise,
   report: MessageSquareWarning,

@@ -1589,7 +1589,7 @@ pub const ProcessEntry = union(enum) {
     }
 };
 
-const ToolKind = enum { read, write, edit, glob, grep, bash, bash_output, kill_shell, web_search, web_fetch, view_image, generate_image, generate_video, deliver_file, skill, manage_mcp, scheduled_tasks, memory, mcp, other };
+const ToolKind = enum { read, write, edit, glob, grep, bash, bash_output, kill_shell, web_search, web_fetch, view_image, generate_image, generate_video, generate_audio, deliver_file, skill, manage_mcp, scheduled_tasks, memory, mcp, other };
 
 fn toolKind(name: []const u8) ToolKind {
     const builtins = std.StaticStringMap(ToolKind).initComptime(.{
@@ -1606,6 +1606,7 @@ fn toolKind(name: []const u8) ToolKind {
         .{ "ViewImage", .view_image },
         .{ "GenerateImage", .generate_image },
         .{ "GenerateVideo", .generate_video },
+        .{ "GenerateAudio", .generate_audio },
         .{ "PresentFiles", .deliver_file },
         // Long-term transition item 「历史中的旧工具名 DeliverFile」
         // (docs/transition-compatibility.md): the tool's name before
@@ -1657,7 +1658,7 @@ fn runningTarget(tool: *const ToolProjection, allocator: std.mem.Allocator) ?[]c
         .memory => parse(struct { id: ?[]const u8 = null }, "id", allocator, tool),
         .other => tool.name,
         // `writeProcessTarget` names a connector's tool.
-        .mcp, .generate_image, .generate_video => null,
+        .mcp, .generate_image, .generate_video, .generate_audio => null,
     };
 }
 

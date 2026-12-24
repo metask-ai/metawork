@@ -604,7 +604,7 @@ test("the conversation lists each output once per path, whatever made it", () =>
   );
   for (const rows of [
     // Not the Host's kinds or fields, or not a Run of this Task.
-    [{ ...generated, kind: "audio" }],
+    [{ ...generated, kind: "document" }],
     [{ ...generated, generated: "image" }],
     [{ ...generated, fileReferenceId: "file-3-1-4-1" }],
     [{ ...generated, kind: "file", sizeBytes: null, contentVersion: null }],

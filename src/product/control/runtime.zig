@@ -22484,6 +22484,50 @@ test "file preview describes and delivers a delivered video in place and leaves 
     try std.testing.expect(capture.description == null and !control.hasFilePreviews());
 }
 
+test "file preview describes and delivers audio in its own type, as an output and as a Workspace path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const control = try std.testing.allocator.create(Runtime);
+    defer std.testing.allocator.destroy(control);
+    try testImagePreviewRuntime(control, root);
+    defer control.deinit();
+    try recordTestOutput(control, @splat(3), "speech.bin");
+    const targets = [_]FileTarget{
+        .{ .output = .{ .task_id = 3, .run_id = 7, .id = @splat(3) } },
+        .{ .workspace = testWorkspacePath(3, 1, "speech.bin") },
+    };
+    var id: u64 = 0;
+    for ([_][2][]const u8{
+        .{ "audio/mpeg", "ID3\x04\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x64" },
+        .{ "audio/wav", "RIFF\x24\x00\x00\x00WAVEfmt " },
+        .{ "audio/mp4", "\x00\x00\x00\x20ftypM4A \x00\x00\x02\x00" },
+        .{ "audio/flac", "fLaC\x00\x00\x00\x22\x10\x00\x10\x00" },
+    }) |sample| for (targets) |target| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "speech.bin", .data = sample[1] });
+        id += 1;
+        var capture: PreviewTestCapture = .{};
+        try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFileDescription(id, target));
+        try capture.wait(control);
+        try std.testing.expectEqualDeep(FileDescription{ .size_bytes = sample[1].len, .kind = .audio }, capture.description.?);
+        id += 1;
+        capture = .{};
+        try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(id, target));
+        try capture.wait(control);
+        try std.testing.expectEqual(FilePreviewState.ready, capture.state);
+        try std.testing.expectEqualStrings(sample[0], capture.image.?.media_type);
+        try std.testing.expectEqualStrings(sample[1], try control.readFilePreviewMedia(id, 0));
+        try std.testing.expect(control.releaseFilePreview(id));
+    };
+    // Delivering it scans every byte it holds.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "speech.bin", .data = "ID3\x04\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x64 SECRET-KEY" });
+    var capture: PreviewTestCapture = .{};
+    try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(id + 1, targets[0]));
+    try capture.wait(control);
+    try std.testing.expectEqual(FilePreviewState.restricted, capture.state);
+}
+
 test "file preview workspace directory authority redacts names and rejects stale workspace bindings" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

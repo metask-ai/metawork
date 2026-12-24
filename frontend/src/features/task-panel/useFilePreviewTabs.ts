@@ -79,8 +79,11 @@ async function sameContent(
     shown.image?.src !== read.image?.src
   )
     return false;
-  if (!shown.video || !read.video) return shown.video === read.video;
-  const [before, after] = [shown.video.bytes, read.video.bytes];
+  const [played, replayed] = [shown, read].map(
+    (preview) => preview.video ?? preview.audio,
+  );
+  if (!played || !replayed) return played === replayed;
+  const [before, after] = [played.bytes, replayed.bytes];
   return !!before && !!after && sameBytes(before, after);
 }
 
