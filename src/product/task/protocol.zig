@@ -409,7 +409,8 @@ pub const RunResourcesResult = union(enum) {
 /// attachment acceptance come with `settle` as leaf capabilities.
 pub const RunResources = struct {
     image: *?task_state.OwnedImageExecution,
-    video: *?task_state.OwnedVideoExecution,
+    video: *?task_state.OwnedMediaJobExecution,
+    audio: *?task_state.OwnedMediaJobExecution,
     delivery: *?task_state.OwnedFileDelivery,
     instructions: *const product_instructions.Preparation,
     /// The memory the Run is to carry; null for none.

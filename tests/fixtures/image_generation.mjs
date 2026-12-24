@@ -57,6 +57,9 @@ const trace = (event) =>
 const mp4 = mode.startsWith("video")
   ? readFileSync(new URL("./generated-video.mp4", import.meta.url))
   : null;
+const mp3 = mode.startsWith("audio")
+  ? readFileSync(new URL("./generated-audio.mp3", import.meta.url))
+  : null;
 let active = 0;
 let imageCalls = 0;
 let dialogueCalls = 0;
@@ -82,6 +85,97 @@ const videoCreateBody = JSON.stringify({
   input: { prompt: "A black screen" },
   parameters: { duration: 5, resolution: "720p", ratio: "16:9" },
 });
+// The whole audio request: the gateway refuses any field besides these.
+const audioCreateBody = JSON.stringify({
+  model: "seed-audio-1.5",
+  generation_mode: "audio_generation",
+  prompt: "One voice says hello.",
+  response_format: "mp3",
+});
+// Where a finished audio job says its file is, on a server that is no part
+// of the gateway: the test's transport brings the made-up HTTPS origin here.
+const audioPath = "/out/a.mp3?Expires=1&Signature=synthetic-signature";
+let audioPolls = 0;
+let audioDownloads = 0;
+function audioJob(request, response, body) {
+  if (!mp3 || request.headers.authorization !== "Bearer synthetic-image-key")
+    throw Error("audio credential or fixture mode");
+  const id = "aud_fixture";
+  const answer = (status, value) => {
+    response.writeHead(status, { "content-type": "application/json" });
+    return response.end(JSON.stringify(value));
+  };
+  if (request.method === "POST" && request.url === "/v1/audio/generations") {
+    if (body !== audioCreateBody) throw Error(`audio payload ${body}`);
+    trace({ kind: "audio_create" });
+    if (mode === "audio-lost") return request.socket.destroy();
+    return answer(202, { id, object: "audio.generation", status: "queued" });
+  }
+  if (request.method !== "GET" || body || !request.url.endsWith(`/${id}`))
+    throw Error("audio read");
+  trace({ kind: "audio_poll" });
+  audioPolls++;
+  if (mode === "audio-poll-hold" || (mode === "audio-poll" && audioPolls === 1))
+    return answer(200, { id, status: "processing", files: [] });
+  // A passing failure of the query itself.
+  if (mode === "audio-poll" && audioPolls === 2) return answer(502, {});
+  return answer(200, {
+    id,
+    status: "completed",
+    duration_ms: 1000,
+    files: [
+      {
+        type: "audio",
+        role: "audio",
+        url: `https://files.fixture.invalid${audioPath}`,
+        duration_ms: 1000,
+      },
+    ],
+  });
+}
+function audioFile(request, response) {
+  audioDownloads++;
+  trace({
+    kind: "audio_download",
+    method: request.method,
+    // Nothing the caller holds may come along.
+    credentials: Boolean(
+      request.headers.authorization ||
+      request.headers["proxy-authorization"] ||
+      request.headers.cookie ||
+      request.headers["x-api-key"],
+    ),
+    acceptEncoding: request.headersDistinct["accept-encoding"],
+  });
+  if (mode === "audio-expired") {
+    response.writeHead(403);
+    return response.end("<Error><Code>AccessDenied</Code></Error>");
+  }
+  const send = (bytes, length = bytes.length) => {
+    response.writeHead(200, {
+      "content-type": "application/octet-stream",
+      "content-length": length,
+    });
+    return response.write(bytes);
+  };
+  if (mode === "audio-page") {
+    send(Buffer.from("<html>Not the file</html>"));
+    return response.end();
+  }
+  // Said to be past the limit, and never sent.
+  if (mode === "audio-large") return send(mp3, 65 * 1024 * 1024);
+  const half = mp3.subarray(0, mp3.length >> 1);
+  if (mode === "audio-broken" && audioDownloads === 1) {
+    send(half, mp3.length);
+    return setTimeout(() => request.socket.destroy(), 20);
+  }
+  if (mode === "audio-hold") {
+    response.on("close", () => trace({ kind: "audio_closed" }));
+    return send(half, mp3.length);
+  }
+  send(mp3);
+  return response.end();
+}
 function image(response) {
   response.writeHead(200, { "content-type": "application/json" });
   response.end(
@@ -139,6 +233,9 @@ const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     if (request.url === picturePath) return picture(request, response);
+    if (request.url === audioPath) return audioFile(request, response);
+    if (request.url.startsWith("/v1/audio/generations"))
+      return audioJob(request, response, Buffer.concat(chunks).toString());
     if (request.url === "/v1/videos" || request.url.startsWith("/v1/videos/")) {
       const videoAcceptEncoding = request.headersDistinct["accept-encoding"];
       const videoToken =
@@ -1120,6 +1217,45 @@ const server = createServer(async (request, response) => {
               payload.messages.length,
               "GenerateVideo",
               { prompt: "A black screen" },
+            ),
+      );
+    }
+    if (
+      mode.startsWith("audio") ||
+      (restoreProbe &&
+        JSON.stringify(last).includes("Generate the fixture audio."))
+    ) {
+      const audio = payload.tools.find((tool) => tool.name === "GenerateAudio");
+      if (
+        !audio ||
+        JSON.stringify(Object.keys(audio.input_schema.properties)) !==
+          '["prompt"]' ||
+        audio.input_schema.properties.prompt.type !== "string" ||
+        audio.input_schema.additionalProperties !== false ||
+        JSON.stringify(audio.input_schema.required) !== '["prompt"]'
+      )
+        throw Error("audio schema");
+      const calls = messages
+        .flatMap((message) =>
+          Array.isArray(message.content) ? message.content : [],
+        )
+        .filter((part) => part.name === "GenerateAudio").length;
+      // What the model is told of each call, and nothing of where it was from.
+      if (results.length) {
+        const text = JSON.stringify(results);
+        if (/fixture\.invalid|synthetic-signature/.test(text))
+          throw Error("the file's address reached the model");
+        trace({ kind: "audio_tool_result", result: text });
+      }
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      return response.end(
+        results.length && !(mode === "audio-lost" && calls === 1)
+          ? protocolTextSse("anthropic", "audio fixture completed")
+          : protocolToolSse(
+              "anthropic",
+              payload.messages.length,
+              "GenerateAudio",
+              { prompt: "One voice says hello." },
             ),
       );
     }

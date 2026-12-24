@@ -2390,10 +2390,10 @@ const RecordingEffects = struct {
         return .{ .saved = agent.ImageGenerationReceipt.init("images/a.png", bytes.len, format) catch unreachable };
     }
 
-    fn commitVideo(context: *anyopaque, reader: *std.Io.Reader, _: ?u64, _: *const agent.ImageGenerationCancellation) agent.VideoGenerationOutcome {
+    fn commitVideo(context: *anyopaque, reader: *std.Io.Reader, _: ?u64, _: *const agent.ImageGenerationCancellation) agent.MediaJobOutcome {
         const self = of(context);
         self.video_len = reader.readSliceShort(&self.video_bytes) catch 0;
-        return .{ .saved = agent.VideoGenerationReceipt.init("videos/a.mp4", 1024) catch unreachable };
+        return .{ .saved = agent.MediaJobReceipt.init("videos/a.mp4", 1024) catch unreachable };
     }
 };
 

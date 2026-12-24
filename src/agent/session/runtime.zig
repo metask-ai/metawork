@@ -25,6 +25,7 @@ const session_binding = @import("binding.zig");
 const image = contract.image_generation;
 const image_tool = contract.generate_image;
 const video_tool = contract.generate_video;
+const audio_tool = contract.generate_audio;
 const vision_tool = contract.view_image;
 const delivery_tool = @import("agent_present_files");
 const mcp_manage = contract.mcp_manage;
@@ -247,7 +248,7 @@ pub const Runtime = struct {
     image_results_released: std.atomic.Value(usize) = .init(0),
     delivery_results_outstanding: std.atomic.Value(usize) = .init(0),
     mcp_results_outstanding: std.atomic.Value(usize) = .init(0),
-    video_results_outstanding: std.atomic.Value(usize) = .init(0),
+    media_job_results_outstanding: std.atomic.Value(usize) = .init(0),
     /// ViewImage working memory, held by calls first come first served.
     vision_budget: image.Budget = .{ .limit = 0 },
     io: std.Io,
@@ -417,7 +418,12 @@ pub const Runtime = struct {
         video_descriptor.description = sdk.bytesView(video_tool.description);
         video_descriptor.input_schema_json = sdk.bytesView(video_tool.schema);
         video_descriptor.execute = Session.executeVideo;
-        video_descriptor.release_result = Session.releaseVideoResult;
+        video_descriptor.release_result = Session.releaseMediaJobResult;
+        var audio_descriptor = video_descriptor;
+        audio_descriptor.name = sdk.bytesView(audio_tool.name);
+        audio_descriptor.description = sdk.bytesView(audio_tool.description);
+        audio_descriptor.input_schema_json = sdk.bytesView(audio_tool.schema);
+        audio_descriptor.execute = Session.executeAudio;
         var vision_descriptor = std.mem.zeroes(wire.HostToolV1);
         vision_descriptor.struct_size = @sizeOf(wire.HostToolV1);
         vision_descriptor.ctx = self;
@@ -448,7 +454,7 @@ pub const Runtime = struct {
         memory_descriptor.input_schema_json = sdk.bytesView(memory_tool.schema);
         memory_descriptor.execute = Session.executeMemory;
         memory_descriptor.release_result = Session.releaseMemoryResult;
-        const host_tools = [_]wire.HostToolV1{ image_descriptor, delivery_descriptor, mcp_descriptor, video_descriptor, vision_descriptor, office_descriptor, python_runtime_descriptor, scheduled_tasks_descriptor, memory_descriptor };
+        const host_tools = [_]wire.HostToolV1{ image_descriptor, delivery_descriptor, mcp_descriptor, video_descriptor, vision_descriptor, office_descriptor, python_runtime_descriptor, scheduled_tasks_descriptor, memory_descriptor, audio_descriptor };
         runtime_config.host_tools = &host_tools;
         runtime_config.host_tool_count = host_tools.len;
         const mcp_registry_generation = if (limits.mcp_input) |input|
@@ -509,7 +515,7 @@ pub const Runtime = struct {
     }
 
     /// The Host tools every Session selects, after the built-ins.
-    pub const host_tool_names = [_][]const u8{ image_tool.name, delivery_tool.name, mcp_manage.name, video_tool.name, vision_tool.name, contract.read_office.name, contract.load_python_runtime.name, scheduled_tasks_tool.name, memory_tool.name };
+    pub const host_tool_names = [_][]const u8{ image_tool.name, delivery_tool.name, mcp_manage.name, video_tool.name, vision_tool.name, contract.read_office.name, contract.load_python_runtime.name, scheduled_tasks_tool.name, memory_tool.name, audio_tool.name };
 
     fn allocAllowedTools(self: *Runtime) ![]wire.BytesViewV1 {
         const names = host_tool_names;
@@ -1831,7 +1837,7 @@ pub const Runtime = struct {
         std.debug.assert(self.image_results_created.load(.acquire) == self.image_results_released.load(.acquire));
         std.debug.assert(self.delivery_results_outstanding.load(.acquire) == 0);
         std.debug.assert(self.mcp_results_outstanding.load(.acquire) == 0);
-        std.debug.assert(self.video_results_outstanding.load(.acquire) == 0);
+        std.debug.assert(self.media_job_results_outstanding.load(.acquire) == 0);
         std.debug.assert(self.vision_budget.used.load(.acquire) == 0);
         self.events.deinit();
         self.mcp_servers.deinit();

@@ -327,6 +327,12 @@ Windows 的审批专用真实 Core/桌面链路入口为设置 `METAWORK_APPROVA
 
 同一入口通过真实 Account、Models、Application coordinator 和 Product Control 接纳交互 Run。确认生成成功后即可发布带锚点的可信视频引用，覆盖其历史持久化、独立的 `DeliverFile` 登记及执行资源释放。该入口纳入标准 Native graph。真实服务验收须使用实际 Metask 模型和账号授权，观察生成终态、`/content` 字节及生成引用。
 
+### GenerateAudio 验证
+
+`zig build test-generate-audio` 用同样的组成和 Metask 音频 HTTP fixture 验证 `GenerateAudio`；`zig build test-generate-audio-unit` 用脚本化 transport 覆盖每一种失败的唯一结果。fixture 只接受合同规定的四个请求字段，文件由另一个服务器提供，并断言下载请求不带任何凭据。覆盖提交、查询（含瞬时失败）、下载、读到一半断开后重新下载、网址过期、内容不是 MP3、超过大小上限、写入目录不可用、查询和下载期间停止、结果未知后同 Run 的重复调用，每种情况都断言工作区只有一个完整文件或没有文件，日志和工具结果不出现文件网址；另覆盖停止和超限经执行进程的路径，以及旧 Host Tool 集合 checkpoint 有或无 Write grant 的恢复。Product 入口在人工审批模式下接纳 Run，断言不出审批卡、成果类型是音频、历史里没有执行配置。
+
+播放器由 `scripts/reply-audio.test.mjs` 覆盖读取时机、播放、拖动、键盘、互相暂停、失败重试、额度不足、旧版本副本与右栏预览。jsdom 不解码，四种格式能否播放须在真实 WebView2 与 WKWebView 中各播放一次，并检查点击后才读取的那一段能否直接出声。真实服务验收须使用实际 Metask 模型和账号授权，观察生成终态、文件字节和成果记录。
+
 ### GenerateImage 输出格式验证
 
 codec 按内容签名和有界容器结构接纳 PNG、JPEG 与静态 WebP，并原样交付文件输出。离线回归覆盖基线/渐进 JPEG、有损/无损/透明 WebP、截断和尺寸约束；canonical Product 链路核对原字节、扩展名及 receipt MIME，不要求服务端统一输出 PNG。

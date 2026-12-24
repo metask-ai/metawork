@@ -324,7 +324,7 @@ const FakeRuntime = struct {
     var stashed_delivery: ?agent.FileDeliveryInput = null;
     var stashed_vision: ?agent.view_image.Input = null;
     var stashed_office: ?agent.read_office.Input = null;
-    var stashed_video: ?agent.VideoGenerationRunInput = null;
+    var stashed_video: ?agent.MediaJobInput = null;
 
     const CreateFn = @FieldType(agent.RuntimePort.VTable, "create_session_route");
     const CreateResult = @typeInfo(@typeInfo(CreateFn).pointer.child).@"fn".return_type.?;
@@ -377,7 +377,8 @@ const FakeRuntime = struct {
         image: ?agent.ImageGenerationRunInput,
         delivery: ?agent.FileDeliveryInput,
         mcp: ?agent.McpManageInput,
-        video: ?agent.VideoGenerationRunInput,
+        video: ?agent.MediaJobInput,
+        audio: ?agent.MediaJobInput,
         vision: ?agent.view_image.Input,
         office: ?agent.read_office.Input,
         scheduled: ?agent.ScheduledTasksInput,
@@ -390,7 +391,7 @@ const FakeRuntime = struct {
         stashed_office = office;
         var observed_video = video;
         if (observed_video) |*value| value.transport.perform_fn = observeVideoResponse;
-        return original_prepare(context, input, image, delivery, mcp, observed_video, vision, office, scheduled, memory);
+        return original_prepare(context, input, image, delivery, mcp, observed_video, audio, vision, office, scheduled, memory);
     }
 
     fn observeVideoResponse(context: ?*anyopaque, request: agent.CompletionHttpRequest, cancellation: *const agent.CompletionCancellation, buffer: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
@@ -435,7 +436,7 @@ const FakeRuntime = struct {
         summary: *std.Io.Writer,
         image: ?agent.ImageGenerationRunInput,
         delivery: ?agent.FileDeliveryInput,
-        video: ?agent.VideoGenerationRunInput,
+        video: ?agent.MediaJobInput,
     ) !void {
         var never: std.atomic.Value(bool) = .init(false);
         if (delivery) |value| switch (value.inspect_fn(value.context, "out/report.txt", &never)) {

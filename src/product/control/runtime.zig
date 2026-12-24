@@ -1699,8 +1699,8 @@ pub const OutputVersion = control_files.OutputVersion;
 comptime {
     // A generated video and a delivered one are played by the same element
     // from the same slot, so there is one size to hold.
-    if (file_preview.max_video_bytes != lifecycle.max_generated_video_bytes)
-        @compileError("a generated video and a recognized one no longer share a size limit");
+    if (file_preview.max_video_bytes != lifecycle.max_media_job_file_bytes or file_preview.max_audio_bytes != lifecycle.max_media_job_file_bytes)
+        @compileError("a generated video or audio file and a recognized one no longer share a size limit");
 }
 
 pub const FilePreviewResult = struct {
@@ -2060,7 +2060,8 @@ pub const Runtime = struct {
     memory_store: ?memory.Store = null,
     completion_factory: CompletionFactory,
     image_run_preparation: ?control_ports.ImageRunPreparation = null,
-    video_run_preparation: ?control_ports.VideoRunPreparation = null,
+    video_run_preparation: ?control_ports.MediaJobPreparation = null,
+    audio_run_preparation: ?control_ports.MediaJobPreparation = null,
     account_authorization: ?account_contract.AuthorizationQuery = null,
     /// Lends the signed-in account's picture to the thumbnail tier.
     account_avatar: ?account_contract.AvatarSource = null,
@@ -8261,18 +8262,8 @@ pub const Runtime = struct {
             slot.learn(credential);
             break :image prepared;
         };
-        slot.video = video: {
-            const preparation = self.video_run_preparation orelse break :video null;
-            if (!request.video) break :video null;
-            var prepared = preparation.prepare(workspace) orelse break :video null;
-            const credential = prepared.candidate.input().bearer;
-            self.registerTaskCredential(credential) catch {
-                prepared.deinit();
-                break :video null;
-            };
-            slot.learn(credential);
-            break :video prepared;
-        };
+        slot.video = if (request.video) self.gatherMediaJob(self.video_run_preparation, workspace, slot) else null;
+        slot.audio = self.gatherMediaJob(self.audio_run_preparation, workspace, slot);
         slot.delivery = if (self.file_delivery_preparation) |preparation| preparation.prepare(workspace) else null;
         slot.file_readers_root = workspace.canonical_root;
         // Memory first: a section other than the one the Session carries
@@ -8305,12 +8296,25 @@ pub const Runtime = struct {
         return .{
             .image = &slot.image,
             .video = &slot.video,
+            .audio = &slot.audio,
             .delivery = &slot.delivery,
             .instructions = &slot.instructions.?,
             .memory = &slot.memory.?.value,
             .reasoning_effort = self.taskReasoningEffort(task_id),
             .command_input = command,
         };
+    }
+
+    fn gatherMediaJob(self: *Runtime, source: ?control_ports.MediaJobPreparation, workspace: product_workspace.TaskAuthority, slot: *task_driver.RunSlot) ?product_task.OwnedMediaJobExecution {
+        const preparation = source orelse return null;
+        var prepared = preparation.prepare(workspace) orelse return null;
+        const credential = prepared.candidate.input().bearer;
+        self.registerTaskCredential(credential) catch {
+            prepared.deinit();
+            return null;
+        };
+        slot.learn(credential);
+        return prepared;
     }
 
     pub const RunSlotRelease = enum { commit, rollback };
@@ -8326,6 +8330,8 @@ pub const Runtime = struct {
         slot.image = null;
         if (slot.video) |*value| value.deinit();
         slot.video = null;
+        if (slot.audio) |*value| value.deinit();
+        slot.audio = null;
         if (slot.delivery) |*value| value.deinit();
         slot.delivery = null;
         if (slot.instructions) |*value| value.deinit();
@@ -9719,8 +9725,12 @@ pub const Runtime = struct {
         self.custom_providers.setMetaskCredentials(credentials);
     }
 
-    pub fn setVideoRunPreparation(self: *Runtime, preparation: ?control_ports.VideoRunPreparation) void {
+    pub fn setVideoRunPreparation(self: *Runtime, preparation: ?control_ports.MediaJobPreparation) void {
         self.video_run_preparation = preparation;
+    }
+
+    pub fn setAudioRunPreparation(self: *Runtime, preparation: ?control_ports.MediaJobPreparation) void {
+        self.audio_run_preparation = preparation;
     }
 
     pub fn setFileDeliveryPreparation(self: *Runtime, preparation: ?control_ports.FileDeliveryPreparation) void {
@@ -9736,6 +9746,16 @@ pub const Runtime = struct {
             return null;
         };
         return image;
+    }
+
+    pub fn prepareRunAudio(self: *Runtime, workspace: product_workspace.TaskAuthority) ?product_task.OwnedMediaJobExecution {
+        const preparation = self.audio_run_preparation orelse return null;
+        var audio = preparation.prepare(workspace) orelse return null;
+        self.prepareTaskCredential(audio.candidate.input().bearer) catch {
+            audio.deinit();
+            return null;
+        };
+        return audio;
     }
 
     pub fn modelsManagement(self: *Runtime) control_ports.ModelsManagement {
@@ -11167,7 +11187,7 @@ fn initTestRuntimeWithLimits(control: *Runtime, limits: Limits, configuration: C
         .file_change_observation = .collecting,
         .file_changes = file_changes,
         .terminal_diagnostic = try control.allocTrackedCapacity(control.limits.max_terminal_diagnostic_bytes),
-        .initial_credentials = .{ task_execution.input().api_key, &.{}, &.{} },
+        .initial_credentials = .{ task_execution.input().api_key, &.{}, &.{}, &.{} },
     };
     control.testTaskSlots()[0] = try control.allocator.create(TestTask);
     control.testTaskSlots()[0].?.* = .{
@@ -23609,7 +23629,7 @@ fn installTestRunTask(control: *Runtime, slot: usize, task_id: u64, run_id: u64)
         .file_change_observation = .collecting,
         .file_changes = file_changes,
         .terminal_diagnostic = try control.allocTrackedCapacity(control.limits.max_terminal_diagnostic_bytes),
-        .initial_credentials = .{ task_execution.input().api_key, &.{}, &.{} },
+        .initial_credentials = .{ task_execution.input().api_key, &.{}, &.{}, &.{} },
     };
     control.testTaskSlots()[slot] = try control.allocator.create(TestTask);
     control.testTaskSlots()[slot].?.* = .{

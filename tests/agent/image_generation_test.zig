@@ -4,6 +4,7 @@ const backend = @import("image_http_backend");
 const options = @import("image_fixture_options");
 const sdk = @import("lifecycle_fixture").sdk;
 const workspace_output = @import("image_output");
+const media_job_output = @import("media_job_output");
 
 /// A Session belongs to a Task, and these tests do not model one. The values
 /// are therefore fixed and nonzero: zero is invalid by construction on the
@@ -18,7 +19,7 @@ const test_binding_epoch: u64 = 1;
 // ReadOffice declaration.
 /// The Host tools this release registers; a checkpoint with fewer is from
 /// an earlier one.
-const current_host_tools = 9;
+const current_host_tools = 10;
 
 const CoreProbe = struct {
     var active: *CoreProbe = undefined;
@@ -137,9 +138,9 @@ const CoreProbe = struct {
             host.permission_rules = switch (active.legacy_host_count) {
                 5 => &previous_rules,
                 6 => &six_tool_rules,
-                // The releases before ManageScheduledTasks and before
-                // ManageMemory: the same rules.
-                7, 8 => host.permission_rules,
+                // The releases before ManageScheduledTasks, before
+                // ManageMemory and before GenerateAudio: the same rules.
+                7, 8, 9 => host.permission_rules,
                 else => null,
             };
             host.allowed_tool_count -= current_host_tools - active.legacy_host_count;
@@ -405,7 +406,7 @@ const Harness = struct {
     network: backend.Backend,
     runtime: *agent.Runtime,
     sink: Sink,
-    /// The Agent's tool failure records, for the video modes.
+    /// The Agent's tool failure records, for the video and audio modes.
     failures: @import("metawork_log_contract").testing.Records,
 
     fn init(self: *Harness, mode: []const u8, limits: agent.ImageGenerationLimits) !void {
@@ -421,7 +422,7 @@ const Harness = struct {
         self.engine.init(std.testing.allocator, std.testing.io);
         errdefer self.engine.deinit();
         self.network = .{ .http = &self.engine };
-        self.runtime = if (std.mem.startsWith(u8, mode, "video"))
+        self.runtime = if (std.mem.startsWith(u8, mode, "video") or std.mem.startsWith(u8, mode, "audio"))
             try agent.Runtime.init(std.testing.io, std.testing.allocator, .{ .max_sessions = 2, .log_sink = self.failures.sink() })
         else
             try agent.Runtime.initImageGenerationForTesting(std.testing.io, std.testing.allocator, .{ .max_sessions = 2 }, .{ .transport = self.network.transport(), .limits = limits });
@@ -560,7 +561,7 @@ const RestoreBytes = struct {
     }
 };
 
-fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, changed_image_schema, added_video }) !void {
+fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, changed_image_schema, added_video, added_audio }) !void {
     var h: Harness = undefined;
     try h.init("restore", .{});
     defer h.deinit();
@@ -644,7 +645,11 @@ fn checkpointTools(old_host_count: usize, grant: bool, target: enum { current, c
         try std.testing.expectEqual(@as(usize, 1), try permissionRunText(h.runtime, restored.session, "Inspect the checkpoint image.", .allow_once, true));
     }
     // Host authorization must still be requested independently of any Write grant.
-    const prompt = if (target == .added_video) video_prompt else "Generate the fixture image.";
+    const prompt = switch (target) {
+        .added_video => video_prompt,
+        .added_audio => audio_prompt,
+        .current, .changed_image_schema => "Generate the fixture image.",
+    };
     try std.testing.expectEqual(@as(usize, 1), try permissionRunText(h.runtime, restored.session, prompt, .allow_once, true));
     try h.evidence(0, 0, "unavailable");
     if (target == .changed_image_schema) {
@@ -1650,7 +1655,8 @@ const image_product = struct {
         endpoint: []const u8,
         trace_dir: std.Io.Dir,
         fallback: bool = false,
-        video_catalog: bool = false,
+        /// The catalog offers models for this kind of job, the default last.
+        job_catalog: enum { none, video, audio } = .none,
         image_calls: std.atomic.Value(usize) = .init(0),
         catalog_calls: std.atomic.Value(usize) = .init(0),
         key: [64]u8 = undefined,
@@ -1683,8 +1689,16 @@ const image_product = struct {
             const self: *@This() = @ptrCast(@alignCast(context));
             if (request.kind != .models or !std.mem.eql(u8, request.bearer orelse "", "synthetic-image-key")) return error.ProtocolFailed;
             _ = self.catalog_calls.fetchAdd(1, .monotonic);
-            const body = if (self.video_catalog)
-                "{\"object\":\"list\",\"has_more\":false,\"data\":[{\"id\":\"fallback-video\",\"object\":\"model\",\"type\":\"model\",\"capabilities\":{\"endpoints\":{\"videos\":{\"supported\":true}}}},{\"id\":\"" ++ models.metask_default_video_model ++ "\",\"object\":\"model\",\"type\":\"model\",\"capabilities\":{\"endpoints\":{\"videos\":{\"supported\":true}}}}]}"
+            const job = struct {
+                fn body(comptime default_model: []const u8, comptime endpoint: []const u8) []const u8 {
+                    const capabilities = "\",\"object\":\"model\",\"type\":\"model\",\"capabilities\":{\"endpoints\":{\"" ++ endpoint ++ "\":{\"supported\":true}}}}";
+                    return "{\"object\":\"list\",\"has_more\":false,\"data\":[{\"id\":\"fallback-media" ++ capabilities ++ ",{\"id\":\"" ++ default_model ++ capabilities ++ "]}";
+                }
+            };
+            const body = if (self.job_catalog == .video)
+                job.body(models.metask_default_video_model, "videos")
+            else if (self.job_catalog == .audio)
+                job.body(models.metask_default_audio_model, "audio_generations")
             else if (self.fallback)
                 "{\"object\":\"list\",\"has_more\":false,\"data\":[{\"id\":\"fixture-image\",\"object\":\"model\",\"type\":\"model\",\"capabilities\":{\"endpoints\":{\"images_generations\":{\"supported\":true}}}}]}"
             else
@@ -2966,7 +2980,7 @@ const VideoGateway = struct {
         return token.len;
     }
 
-    fn input(self: *VideoGateway, output: agent.VideoGenerationOutput) agent.VideoGenerationRunInput {
+    fn input(self: *VideoGateway, output: agent.MediaJobOutput) agent.MediaJobInput {
         return .{
             .endpoint = image_product.models.metask_videos_url,
             .source = "fixture-source",
@@ -2978,14 +2992,18 @@ const VideoGateway = struct {
     }
 };
 
-fn initVideoOutput(h: *Harness) !@import("video_output").Output {
-    return @import("video_output").Output.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId(), .{
+fn initVideoOutput(h: *Harness) !media_job_output.Output {
+    return mediaJobOutput(std.Thread.getCurrentId(), h.root, media_job_output.videos);
+}
+
+fn mediaJobOutput(main_thread_id: std.Thread.Id, root: []const u8, place: media_job_output.Place) !media_job_output.Output {
+    return media_job_output.Output.init(std.testing.allocator, std.testing.io, main_thread_id, .{
         .id = 1,
         .epoch = 1,
         .kind = .manual,
-        .canonical_root = h.root,
+        .canonical_root = root,
         .trust = .explicitly_trusted,
-    });
+    }, place);
 }
 
 fn onlyVideoPath(h: *Harness) ![]u8 {
@@ -3274,13 +3292,7 @@ test "GenerateVideo reports a filesystem output failure when its destination dir
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "generated-videos", .data = "" });
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
-    var output = try @import("video_output").Output.init(std.testing.allocator, std.testing.io, 0, .{
-        .id = 1,
-        .epoch = 1,
-        .kind = .manual,
-        .canonical_root = root,
-        .trust = .explicitly_trusted,
-    });
+    var output = try mediaJobOutput(0, root, media_job_output.videos);
     defer output.deinit();
     var bytes = std.Io.Reader.fixed("video");
     var cancel: agent.CompletionCancellation = .{};
@@ -3300,13 +3312,7 @@ test "GenerateVideo saves without opening the folders above the Workspace" {
     defer std.testing.allocator.free(root);
     try tmp.dir.setFilePermissions(io, "chosen", .fromMode(0o111), .{});
     defer tmp.dir.setFilePermissions(io, "chosen", .fromMode(0o700), .{}) catch {};
-    var output = try @import("video_output").Output.init(std.testing.allocator, io, 0, .{
-        .id = 1,
-        .epoch = 1,
-        .kind = .manual,
-        .canonical_root = root,
-        .trust = .explicitly_trusted,
-    });
+    var output = try mediaJobOutput(0, root, media_job_output.videos);
     defer output.deinit();
     const video = "sixteen bytes or more";
     var bytes = std.Io.Reader.fixed(video);
@@ -3345,7 +3351,7 @@ test "GenerateVideo canonical Core approves a saved MP4 and rejects denied or ab
     try expectVideoIdentityEncoding(trace);
     try std.testing.expectEqual(@as(usize, 1), count(trace, "video/mp4"));
     try std.testing.expectEqual(@as(usize, 1), count(trace, path));
-    try std.testing.expectEqual(@as(usize, 0), h.runtime.video_results_outstanding.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), h.runtime.media_job_results_outstanding.load(.acquire));
 }
 
 test "GenerateVideo canonical Core cancels and joins HTTP on stop close and shutdown" {
@@ -3394,7 +3400,7 @@ test "GenerateVideo canonical Core cancels and joins HTTP on stop close and shut
             try std.testing.expectEqual(@as(usize, 1), count(trace, "video_poll"));
             try std.testing.expectEqual(@as(usize, 0), count(trace, "video_download"));
         }
-        try std.testing.expectEqual(@as(usize, 0), h.runtime.video_results_outstanding.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), h.runtime.media_job_results_outstanding.load(.acquire));
     }
 }
 
@@ -3423,7 +3429,7 @@ fn expectVideoPollRecovery(mode: []const u8, polls: usize, fail_first_poll_tls: 
     const path = try onlyVideoPath(&h);
     defer std.testing.allocator.free(path);
     try std.testing.expectEqual(@as(usize, 1), count(trace, path));
-    try std.testing.expectEqual(@as(usize, 0), h.runtime.video_results_outstanding.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), h.runtime.media_job_results_outstanding.load(.acquire));
 }
 
 test "GenerateVideo retries HTTP 429 and 502 status queries without creating a second job" {
@@ -3748,7 +3754,7 @@ test "GenerateVideo canonical Core cannot submit a second request after an uncer
     try std.testing.expectEqual(@as(usize, 1), count(trace, "video_create"));
     try std.testing.expectEqual(@as(usize, 1), count(trace, "previous_outcome_unknown"));
     try std.testing.expectEqual(@as(usize, 0), count(trace, "capacity"));
-    try std.testing.expectEqual(@as(usize, 0), h.runtime.video_results_outstanding.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), h.runtime.media_job_results_outstanding.load(.acquire));
 }
 
 test "GenerateVideo cancels a streamed download and removes the partial file" {
@@ -3793,6 +3799,244 @@ test "GenerateVideo cancels a streamed download and removes the partial file" {
 test "GenerateVideo canonical Core restores the previous three Host tools with or without a Write grant" {
     try checkpointTools(3, false, .added_video);
     try checkpointTools(3, true, .added_video);
+}
+
+const audio_prompt = "Generate the fixture audio.";
+
+/// The gateway and the server its audio files are on, both HTTPS as the Agent
+/// requires, brought to the fixture's loopback listener in this process.
+const AudioGateway = struct {
+    harness: *Harness,
+
+    const files = "https://files.fixture.invalid";
+
+    fn transport(self: *AudioGateway) agent.CompletionTransport {
+        return .{ .context = self, .perform_fn = send, .signal_cancellation_fn = signal };
+    }
+
+    fn send(context: ?*anyopaque, request: agent.CompletionHttpRequest, cancellation: *const agent.CompletionCancellation, output: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
+        const self: *AudioGateway = @ptrCast(@alignCast(context.?));
+        const gateway = image_product.models.metask_audio_generations_url;
+        const fixture = self.harness.fixture.endpoint;
+        const path = if (std.mem.startsWith(u8, request.url, gateway))
+            request.url[gateway.len - "/v1/audio/generations".len ..]
+        else if (std.mem.startsWith(u8, request.url, files ++ "/"))
+            request.url[files.len..]
+        else
+            return error.InvalidHttp;
+        var url: [1024]u8 = undefined;
+        var local = request;
+        local.url = std.fmt.bufPrint(&url, "{s}{s}", .{ fixture[0 .. fixture.len - "/v1/images/generations".len], path }) catch return error.InvalidHttp;
+        return self.harness.network.transport().perform(local, cancellation, output);
+    }
+
+    fn signal(context: ?*anyopaque, cancellation: *agent.CompletionCancellation) void {
+        const self: *AudioGateway = @ptrCast(@alignCast(context.?));
+        const network = self.harness.network.transport();
+        if (network.signal_cancellation_fn) |notify| notify(network.context, cancellation);
+    }
+
+    fn credential(_: *anyopaque, buffer: []u8) ?usize {
+        const token = "synthetic-image-key";
+        @memcpy(buffer[0..token.len], token);
+        return token.len;
+    }
+
+    fn input(self: *AudioGateway, output: agent.MediaJobOutput) agent.MediaJobInput {
+        return .{
+            .endpoint = image_product.models.metask_audio_generations_url,
+            .source = "fixture-source",
+            .model = image_product.models.metask_default_audio_model,
+            .credential = .{ .context = self, .read_fn = credential },
+            .transport = self.transport(),
+            .output = output,
+            .poll_interval_ms = 1,
+            .max_poll_backoff_ms = 4,
+            .retry_delay_ms = 1,
+        };
+    }
+};
+
+/// The files a tool left in its directory, whatever they are called; none
+/// when it made no directory.
+fn savedFiles(h: *Harness, directory_name: []const u8, extension: []const u8, path: ?*?[]u8) !usize {
+    var directory = h.tmp.dir.openDir(std.testing.io, directory_name, .{ .iterate = true }) catch |err|
+        return if (err == error.FileNotFound) 0 else err;
+    defer directory.close(std.testing.io);
+    var entries = directory.iterate();
+    var found: usize = 0;
+    while (try entries.next(std.testing.io)) |entry| : (found += 1) {
+        try std.testing.expect(entry.kind == .file and std.mem.endsWith(u8, entry.name, extension));
+        if (path) |out| if (out.* == null) {
+            out.* = try std.fmt.allocPrint(std.testing.allocator, "{s}/{s}", .{ directory_name, entry.name });
+        };
+    }
+    return found;
+}
+
+const AudioCase = struct {
+    mode: []const u8,
+    /// What the model is told of its last call.
+    status: []const u8,
+    saved: usize = 0,
+    polls: usize = 1,
+    downloads: usize = 1,
+    failure: ?struct { reason: []const u8, origin: []const u8, http_status: ?u16 = null, transport_error: ?[]const u8 = null, attempts: usize = 1 } = null,
+    /// Traced before the Run is stopped.
+    stop_at: ?[]const u8 = null,
+};
+
+/// One Run that asks for one audio file: what the gateway and the file's
+/// server saw, what the model was told, and what is left in the Workspace.
+fn expectAudioRun(h: *Harness, session: anytype, case: AudioCase) !void {
+    const io = std.testing.io;
+    var gateway: AudioGateway = .{ .harness = h };
+    var output = try mediaJobOutput(std.Thread.getCurrentId(), h.root, media_job_output.audio);
+    defer output.deinit();
+    const id = try session.prepareRunWithSchedule(.{ .text = audio_prompt }, null, null, null, null, gateway.input(output.port()), null, null, null, null);
+    {
+        var run = switch (session.beginRunOutcome(id)) {
+            .run => |run| run,
+            .failure => return error.BeginRunFailed,
+        };
+        defer run.deinit();
+        const Stopper = struct {
+            fn stop(harness: *Harness, target: @TypeOf(session), run_id: u64, at: []const u8, stopped_ns: *i96) void {
+                for (0..10_000) |_| {
+                    if (harness.trace()) |trace| {
+                        defer std.testing.allocator.free(trace);
+                        if (count(trace, at) != 0) break;
+                    } else |_| {}
+                    std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+                }
+                stopped_ns.* = std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds;
+                target.requestTermination(run_id, .{ .interrupted = .user_cancel }) catch {};
+            }
+        };
+        var stop_ns: i96 = 0;
+        const stopping = if (case.stop_at) |at| try std.Thread.spawn(.{}, Stopper.stop, .{ h, session, id, at, &stop_ns }) else null;
+        var terminal = run.execute();
+        defer terminal.deinit();
+        const ended_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+        if (stopping) |thread| {
+            thread.join();
+            try std.testing.expect(ended_ns - stop_ns < 3 * std.time.ns_per_s);
+        }
+        try std.testing.expectEqual(@as(?agent.TerminalFailure, null), terminal.failure);
+        try std.testing.expectEqual(case.stop_at != null, terminal.termination_signal != null);
+    }
+    const trace = try h.trace();
+    defer std.testing.allocator.free(trace);
+    try std.testing.expectEqual(@as(usize, 0), count(trace, "fixture_error"));
+    try std.testing.expectEqual(@as(usize, 1), count(trace, "\"kind\":\"audio_create\""));
+    if (case.stop_at == null) try std.testing.expectEqual(case.polls, count(trace, "\"kind\":\"audio_poll\""));
+    // Whoever serves the file is never told whose it is.
+    try std.testing.expectEqual(case.downloads, count(trace, "{\"kind\":\"audio_download\",\"method\":\"GET\",\"credentials\":false,\"acceptEncoding\":[\"identity\"]}"));
+    try std.testing.expectEqual(case.downloads, count(trace, "audio_download"));
+    // A stopped Run asks the model nothing more.
+    try std.testing.expectEqual(case.stop_at == null, std.mem.indexOf(u8, trace, case.status) != null);
+    var path: ?[]u8 = null;
+    defer if (path) |value| std.testing.allocator.free(value);
+    try std.testing.expectEqual(case.saved, try savedFiles(h, "generated-audio", ".mp3", &path));
+    if (path) |value| {
+        const original = try std.Io.Dir.cwd().readFileAlloc(io, options.mp3_path, std.testing.allocator, .limited(8192));
+        defer std.testing.allocator.free(original);
+        const saved = try h.tmp.dir.readFileAlloc(io, value, std.testing.allocator, .limited(8192));
+        defer std.testing.allocator.free(saved);
+        try std.testing.expectEqualSlices(u8, original, saved);
+    }
+}
+
+test "GenerateAudio saves its job's file or leaves nothing, sends the file's server no credential, and records why it failed" {
+    for ([_]AudioCase{
+        .{ .mode = "audio", .status = "saved", .saved = 1 },
+        .{ .mode = "audio-poll", .status = "saved", .saved = 1, .polls = 3 },
+        // The first transfer breaks off half way; only it is repeated.
+        .{ .mode = "audio-broken", .status = "saved", .saved = 1, .downloads = 2 },
+        .{ .mode = "audio-expired", .status = "download_failed", .failure = .{ .reason = "download_failed", .origin = "external_service", .http_status = 403 } },
+        .{ .mode = "audio-page", .status = "invalid_response", .failure = .{ .reason = "invalid_response", .origin = "external_service", .http_status = 200 } },
+        .{ .mode = "audio-large", .status = "invalid_response", .failure = .{ .reason = "invalid_response", .origin = "external_service", .http_status = 200 } },
+        .{ .mode = "audio-hold", .status = "cancelled", .stop_at = "audio_download", .failure = .{ .reason = "cancelled", .origin = "user" } },
+        .{ .mode = "audio-poll-hold", .status = "outcome_unknown", .downloads = 0, .stop_at = "audio_poll", .failure = .{ .reason = "outcome_unknown", .origin = "unknown", .attempts = 0 } },
+        // The model asks again in the same Run, and no second job is sent.
+        .{ .mode = "audio-lost", .status = "previous_outcome_unknown", .polls = 0, .downloads = 0, .failure = .{ .reason = "outcome_unknown", .origin = "unknown", .attempts = 0 } },
+    }) |case| {
+        errdefer std.debug.print("audio case {s}\n", .{case.mode});
+        var h: Harness = undefined;
+        try h.init(case.mode, .{});
+        defer h.deinit();
+        const route = try h.runtime.runtimePort().createSessionRoute(openOptions(h.root, &h.fixture, .full_access));
+        try expectAudioRun(&h, route.session, case);
+        try std.testing.expectEqual(@as(usize, 0), h.runtime.media_job_results_outstanding.load(.acquire));
+        const failure = case.failure orelse {
+            try std.testing.expectEqual(@as(usize, 0), h.failures.count);
+            continue;
+        };
+        try std.testing.expectEqual(@as(usize, if (std.mem.eql(u8, case.mode, "audio-lost")) 2 else 1), h.failures.count);
+        const level: @import("metawork_log_contract").Level = if (std.mem.eql(u8, failure.reason, "cancelled")) .info else .@"error";
+        if (failure.attempts == 0)
+            try h.failures.expect(0, .@"host_tool.failed", level, .{ .tool = "GenerateAudio", .reason = failure.reason, .origin = failure.origin })
+        else
+            try h.failures.expect(0, .@"host_tool.failed", level, .{ .tool = "GenerateAudio", .reason = failure.reason, .origin = failure.origin, .http_status = failure.http_status, .transport_error = failure.transport_error, .attempts = failure.attempts });
+    }
+}
+
+test "GenerateAudio is stopped and refuses too long a file through the execution process, whose log never names the file's address" {
+    for ([_]AudioCase{
+        .{ .mode = "audio-large", .status = "invalid_response" },
+        .{ .mode = "audio-hold", .status = "cancelled", .stop_at = "audio_download" },
+    }) |case| {
+        errdefer std.debug.print("audio case {s}\n", .{case.mode});
+        var h: Harness = undefined;
+        try h.init(case.mode, .{});
+        defer h.deinit();
+        var wake: std.Io.Event = .unset;
+        var execution: @import("app_execution_client").Owner = undefined;
+        try execution.init(std.testing.io, std.testing.allocator, .{
+            .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
+            .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
+            .queue_limits = .{},
+            .spawn = .{ .explicit = &.{ options.execution_fixture, "--with-runtime", "--canonical-core" } },
+            .wake = .{ .context = &wake, .notify_fn = notifyVideoTest },
+            .logging = .{ .directory = h.root, .session = @splat(1) },
+        });
+        defer execution.deinit();
+        const port = execution.runtimePort();
+        const route = try port.createSessionRoute(openOptions(h.root, &h.fixture, .full_access));
+        const pid = execution.current.?.host.pid;
+        try expectAudioRun(&h, route.session, case);
+        try std.testing.expect(route.session.closeOutcome(.session_close) == .closed);
+        try port.releaseClosedSession(route.session);
+        execution.shutdown();
+        var filename: [32]u8 = undefined;
+        const contents = try h.tmp.dir.readFileAlloc(std.testing.io, try std.fmt.bufPrint(&filename, "execution.{d}.log", .{pid}), std.testing.allocator, .limited(64 * 1024));
+        defer std.testing.allocator.free(contents);
+        for ([_][]const u8{ "synthetic-signature", "files.fixture.invalid", "synthetic-image-key" }) |private|
+            try std.testing.expect(std.mem.indexOf(u8, contents, private) == null);
+        try std.testing.expectEqual(@as(usize, 1), count(contents, "\"host_tool.failed\""));
+        try std.testing.expect(std.mem.indexOf(u8, contents, case.status) != null);
+    }
+}
+
+test "GenerateAudio reports a filesystem output failure when its destination directory is a file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "generated-audio", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var output = try mediaJobOutput(0, root, media_job_output.audio);
+    defer output.deinit();
+    var bytes = std.Io.Reader.fixed("ID3 and the rest of it");
+    var cancel: agent.CompletionCancellation = .{};
+    const port = output.port();
+    const failure = port.commit_fn(port.context, &bytes, null, &cancel).failed;
+    try std.testing.expect(failure == .output_failed);
+    try std.testing.expectEqual(.environment, failure.origin());
+}
+
+test "GenerateAudio canonical Core restores the previous nine Host tools with or without a Write grant" {
+    try checkpointTools(9, false, .added_audio);
+    try checkpointTools(9, true, .added_audio);
 }
 
 test "ManageMcp canonical Core submits and lists without a main-thread drain and releases owned results" {
@@ -4074,11 +4318,19 @@ const ProductDeliveryEffect = struct {
 };
 
 test "GenerateVideo canonical Product prepares an ordinary Run and presents its MP4 through PresentFiles" {
-    try expectProductVideoDelivery(false);
+    try expectProductMediaJob(.video, false);
 }
 
 test "GenerateVideo forwards create poll and download through the execution process" {
-    try expectProductVideoDelivery(true);
+    try expectProductMediaJob(.video, true);
+}
+
+test "GenerateAudio canonical Product prepares an ordinary Run in manual approval, asks nobody and makes its MP3 an audio output" {
+    try expectProductMediaJob(.audio, false);
+}
+
+test "GenerateAudio forwards create poll and download through the execution process" {
+    try expectProductMediaJob(.audio, true);
 }
 
 const video_test_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } };
@@ -4276,12 +4528,12 @@ fn notifyVideoTest(context: ?*anyopaque) agent.EventReadyNotification {
     return .scheduled;
 }
 
-const VideoTaskPage = struct {
+const MediaTaskPage = struct {
     delivery_request: ?u64,
-    anchored_video: bool,
+    anchored: bool,
 };
 
-fn readVideoTaskPage(control: *image_product.control_api.Runtime, task_id: u64) !VideoTaskPage {
+fn readMediaTaskPage(control: *image_product.control_api.Runtime, task_id: u64, kind: []const u8) !MediaTaskPage {
     var storage: [256 * 1024]u8 = undefined;
     const snapshot = try control.writeViewFixture(&storage, .{ .task_id = task_id });
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, snapshot, .{});
@@ -4290,25 +4542,25 @@ fn readVideoTaskPage(control: *image_product.control_api.Runtime, task_id: u64) 
     const pending = task.get("pendingUi").?;
     const outputs = task.get("runs").?.array.items[0].object.get("outputs").?.array.items;
     if (pending != .null) try std.testing.expectEqualStrings("PresentFiles", pending.object.get("tool").?.string);
-    var anchored_video = false;
+    var anchored = false;
     for (outputs) |output| {
-        if (std.mem.eql(u8, output.object.get("kind").?.string, "video") and output.object.get("anchor").? == .object) anchored_video = true;
+        if (std.mem.eql(u8, output.object.get("kind").?.string, kind) and output.object.get("anchor").? == .object) anchored = true;
     }
     return .{
         .delivery_request = if (pending == .null) null else try std.fmt.parseInt(u64, pending.object.get("requestId").?.string, 10),
-        .anchored_video = anchored_video,
+        .anchored = anchored,
     };
 }
 
-fn expectProductVideoDelivery(over_link: bool) !void {
+fn expectProductMediaJob(comptime tool: enum { video, audio }, over_link: bool) !void {
     var h: Harness = undefined;
-    try h.init("video-product", .{});
+    try h.init(if (tool == .video) "video-product" else "audio", .{});
     defer h.deinit();
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, options.mp4_path, std.testing.allocator, .limited(4096));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, if (tool == .video) options.mp4_path else options.mp3_path, std.testing.allocator, .limited(4096));
     defer std.testing.allocator.free(bytes);
     var delivery: ProductDeliveryEffect = .{ .reader = .{ .root = h.root, .main_thread_id = std.Thread.getCurrentId() } };
 
-    var effects: image_product.Effects = .{ .network = &h.network, .endpoint = h.fixture.endpoint, .trace_dir = h.tmp.dir, .video_catalog = true };
+    var effects: image_product.Effects = .{ .network = &h.network, .endpoint = h.fixture.endpoint, .trace_dir = h.tmp.dir, .job_catalog = if (tool == .video) .video else .audio };
     var account = image_product.account_api.Runtime.init(std.testing.allocator, std.testing.io, std.Thread.getCurrentId(), .{ .context = &effects, .perform_fn = image_product.Effects.account, .retire_fn = image_product.account_api.retireNothing }, image_product.account_api.TestSupport.loopbackEndpoint(), .{ .context = &effects, .notify_fn = image_product.Effects.notify });
     var platform: image_product.account_api.TestSupport.Platform = .{};
     image_product.account_api.TestSupport.attachPlatform(&account, &platform);
@@ -4360,7 +4612,7 @@ fn expectProductVideoDelivery(over_link: bool) !void {
     effects.key_len = stored.len;
     try control.startCustomProviders(@import("lifecycle_fixture").models_ports.testing.files(h.root), effects.vault());
     control.setAccountProjectionCredentials(account.accessTokenProjection());
-    var gateway: VideoGateway = .{ .harness = &h };
+    var gateway: if (tool == .video) VideoGateway else AudioGateway = .{ .harness = &h };
     var accounts = image_product.account_coordinator.Coordinator.init(&account, control.accountCommitSink(), std.Thread.getCurrentId());
     var coordinator = image_product.coordinator_api.Coordinator.init(accounts.credentialSource(), .{ .context = &effects, .perform_fn = image_product.Effects.catalog }, control.modelsManagement(), std.Thread.getCurrentId(), std.testing.io);
     control.setMetaskCredentials(coordinator.metaskCredentials());
@@ -4371,6 +4623,7 @@ fn expectProductVideoDelivery(over_link: bool) !void {
     accounts.setFollower(image_product.fixture_api.catalogFollower(&coordinator));
     defer {
         control.setVideoRunPreparation(null);
+        control.setAudioRunPreparation(null);
         coordinator.shutdown();
         coordinator.drain();
     }
@@ -4383,13 +4636,17 @@ fn expectProductVideoDelivery(over_link: bool) !void {
         try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     } else return error.TestUnexpectedResult;
     control.setVideoRunPreparation(coordinator.videoRunPreparation());
+    control.setAudioRunPreparation(coordinator.audioRunPreparation());
     control.setFileDeliveryPreparation(.{ .context = &delivery, .prepare_fn = ProductDeliveryEffect.prepare });
     const task_id = try control.createTask(.{ .workspace_root = h.root, .trust = .{ .explicitly_trusted = {} }, .approval_mode = .manual }, try image_product.control_api.TestSupport.fixtureModelSelection(&control));
-    const run_id = try image_product.fixture_api.runPreparedTask(&control, task_id, .{ .text = video_prompt });
+    const run_id = try image_product.fixture_api.runPreparedTask(&control, task_id, .{ .text = if (tool == .video) video_prompt else audio_prompt });
     const task = control.testTask(task_id).?;
     const run = &task.durable.runs[0].?;
     try std.testing.expectEqual(run_id, run.id);
-    try std.testing.expect(run.video_execution != null and run.file_delivery != null);
+    // Only the kind of model the catalog offers was prepared.
+    const job = if (tool == .video) &run.video_execution else &run.audio_execution;
+    try std.testing.expect(job.* != null and run.file_delivery != null);
+    try std.testing.expect(run.image_execution == null and (run.video_execution == null) != (run.audio_execution == null));
 
     var saved_path: ?[]u8 = null;
     defer if (saved_path) |path| std.testing.allocator.free(path);
@@ -4400,7 +4657,10 @@ fn expectProductVideoDelivery(over_link: bool) !void {
         try control.drainAgentEvents();
         if (task.runtime.active_operation == .none and !task.runtime.worker_leases.hasLive() and run.execution == null) break;
         const request_id = task.runtime.pending_ui_request_id;
-        if (request_id != 0 and previous_request != request_id) {
+        if (request_id != 0 and previous_request != request_id) if (tool == .audio) {
+            // It is routine, as GenerateImage is, in manual approval too.
+            return error.TestUnexpectedResult;
+        } else {
             // GenerateVideo asks; PresentFiles, routine, raises no card.
             if (approvals != 0) return error.TestUnexpectedResult;
             try std.testing.expectEqual(@as(usize, 0), run.outputs.items.len);
@@ -4414,27 +4674,27 @@ fn expectProductVideoDelivery(over_link: bool) !void {
             try image_product.rotateCredential(&accounts, &platform, &coordinator);
             try std.testing.expectEqual(@as(usize, 1), run.video_execution.?.authorization.versions.items.len);
             try std.testing.expectEqualStrings("synthetic-dialogue-key", task.runtime.executionConst().?.secret);
-        }
+        };
         try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     } else return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(usize, 1), approvals);
-    // The saved video, anchored in the page, and nothing left to answer.
-    saved_path = try onlyVideoPath(&h);
+    try std.testing.expectEqual(@as(usize, if (tool == .video) 1 else 0), approvals);
+    // The saved file, anchored in the page, and nothing left to answer.
+    if (tool == .video) saved_path = try onlyVideoPath(&h) else try std.testing.expectEqual(@as(usize, 1), try savedFiles(&h, "generated-audio", ".mp3", &saved_path));
     try std.testing.expectEqual(bytes.len, (try h.tmp.dir.statFile(std.testing.io, saved_path.?, .{})).size);
-    const page = try readVideoTaskPage(&control, task_id);
+    const page = try readMediaTaskPage(&control, task_id, @tagName(tool));
     try std.testing.expect(page.delivery_request == null);
-    try std.testing.expect(page.anchored_video);
+    try std.testing.expect(page.anchored);
     const terminal = image_product.task_api.testing.state_module.productTerminalFacts(run) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(image_product.task_api.RunOutcome.completed, terminal.outcome);
-    try std.testing.expect(run.video_execution == null and run.file_delivery == null);
+    try std.testing.expect(job.* == null and run.file_delivery == null);
     try std.testing.expectEqual(@as(usize, 1), delivery.released);
 
-    const video_path = saved_path orelse return error.TestUnexpectedResult;
+    const media_path = saved_path orelse return error.TestUnexpectedResult;
     // Saved by the tool and then presented: one record for the path.
     try std.testing.expectEqual(@as(usize, 1), run.outputs.items.len);
     const output = run.outputs.items[0];
-    try std.testing.expectEqualStrings(video_path, output.locator);
-    try std.testing.expectEqual(agent.OutputKind.video, output.kind.?);
+    try std.testing.expectEqualStrings(media_path, output.locator);
+    try std.testing.expectEqual(@field(agent.OutputKind, @tagName(tool)), output.kind.?);
     try std.testing.expectEqual(@as(u64, bytes.len), output.digest.?.size_bytes);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
@@ -4442,26 +4702,30 @@ fn expectProductVideoDelivery(over_link: bool) !void {
     var snapshot_storage: [64 * 1024]u8 = undefined;
     const snapshot = try control.writeAggregateFixture(&snapshot_storage);
     var expected_storage: [256]u8 = undefined;
-    const expected = try std.fmt.bufPrint(&expected_storage, "\"outputs\":[{{\"id\":\"{s}\",\"displayPath\":\"{s}\",\"kind\":\"video\",\"anchor\":{{", .{
-        std.fmt.bytesToHex(output.id, .lower), video_path,
+    const expected = try std.fmt.bufPrint(&expected_storage, "\"outputs\":[{{\"id\":\"{s}\",\"displayPath\":\"{s}\",\"kind\":\"" ++ @tagName(tool) ++ "\",\"anchor\":{{", .{
+        std.fmt.bytesToHex(output.id, .lower), media_path,
     });
     try std.testing.expect(std.mem.indexOf(u8, snapshot, expected) != null);
     const content = try std.fmt.bufPrint(&expected_storage, "\"sizeBytes\":\"{d}\",\"contentVersion\":\"{s}\",\"redacted\":false}}]", .{ bytes.len, std.fmt.bytesToHex(digest[0..8], .lower) });
     try std.testing.expect(std.mem.indexOf(u8, snapshot, content) != null);
     const saved = (try history.loadAlloc(std.testing.allocator)).?;
     defer std.testing.allocator.free(saved);
-    try std.testing.expect(std.mem.indexOf(u8, saved, video_path) != null);
-    try std.testing.expect(std.mem.indexOf(u8, saved, "\"kind\":\"video\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved, media_path) != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "\"kind\":\"" ++ @tagName(tool) ++ "\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, saved, "\"generated_video\":true") == null);
-    try std.testing.expect(std.mem.indexOf(u8, saved, "video_execution") == null);
+    try std.testing.expect(std.mem.indexOf(u8, saved, @tagName(tool) ++ "_execution") == null);
     try std.testing.expectEqual(@as(usize, 1), effects.catalog_calls.load(.acquire));
-    // The trace stores the result as an escaped JSON string.
-    try h.evidence(0, 0, "\\\"shown\\\":[\\\"");
+    // The trace stores the result as an escaped JSON string. Saved audio is a
+    // result by itself; the fixture also presents the video.
+    try h.evidence(0, 0, if (tool == .video) "\\\"shown\\\":[\\\"" else "\\\"status\\\":");
     const trace = try h.trace();
     defer std.testing.allocator.free(trace);
-    try expectVideoIdentityEncoding(trace);
+    if (tool == .video)
+        try expectVideoIdentityEncoding(trace)
+    else
+        try std.testing.expectEqual(@as(usize, 1), count(trace, "{\"kind\":\"audio_download\",\"method\":\"GET\",\"credentials\":false,"));
     if (over_link) return std.testing.expect(execution.currentProcess() != null);
-    try std.testing.expectEqual(@as(usize, 0), h.runtime.video_results_outstanding.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), h.runtime.media_job_results_outstanding.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), h.runtime.delivery_results_outstanding.load(.acquire));
 }
 

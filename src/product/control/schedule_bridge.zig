@@ -322,9 +322,12 @@ pub fn prepareScheduledAdmission(
     const image_workspace = try self.workspace.taskRunAuthority(workspace.id, workspace.epoch);
     var image = self.prepareRunImage(image_workspace);
     defer if (image) |*value| value.deinit();
+    var audio = self.prepareRunAudio(image_workspace);
+    defer if (audio) |*value| value.deinit();
     var delivery = if (self.file_delivery_preparation) |preparation| preparation.prepare(image_workspace) else null;
     defer if (delivery) |*value| value.deinit();
     run_effects.image_execution = &image;
+    run_effects.audio_execution = &audio;
     run_effects.file_delivery = &delivery;
     run_effects.file_readers = self.taskFileReaders(image_workspace.canonical_root);
     run_effects.reasoning_effort = self.taskReasoningEffort(task.id());

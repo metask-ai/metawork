@@ -1635,6 +1635,7 @@ fn performCallback(
                 .image => if (value.effects.image) |image| image.binding.credential_reader else null,
                 .vision => if (value.effects.vision) |vision| vision.credential else null,
                 .video => if (value.effects.video) |video| video.credential else null,
+                .audio => if (value.effects.audio) |audio| audio.credential else null,
             } else null;
             const source = reader orelse return encodeAnswer(generation, method, null);
             const buffer = allocator.alloc(u8, request.capacity) catch return encodeAnswer(generation, method, null);
@@ -1658,16 +1659,19 @@ fn performCallback(
             const output = image.binding.output;
             return encodeAnswer(generation, method, output.commit_fn(output.context, request.bytes, request.format, &cancellation));
         },
-        .video_commit => {
+        .media_job_commit => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
             defer if (loan) |value| value.giveBack();
-            const video = (if (loan) |value| value.effects.video else null) orelse
+            const job = (if (loan) |value| switch (request.tool) {
+                .video => value.effects.video,
+                .audio => value.effects.audio,
+            } else null) orelse
                 return encodeAnswer(generation, method, .{ .failed = .{ .output_failed = .resource } });
             var cancellation: contract.http_transport.Cancellation = .{};
             callback.watchHttp(&cancellation);
             defer callback.unwatchHttp();
             var reader = std.Io.Reader.fixed(request.bytes);
-            const output = video.output;
+            const output = job.output;
             return encodeAnswer(generation, method, output.commit_fn(output.context, &reader, request.length, &cancellation));
         },
         .mcp_release => {
@@ -1741,6 +1745,11 @@ const StreamCapture = struct {
             self.failed = true;
             return;
         } else null;
+        // One that says it is longer than an answer carries is not read.
+        if (content_length != null and content_length.? >= self.limit) {
+            self.failed = true;
+            return;
+        }
         self.bytes = reader.allocRemaining(self.allocator, .limited(self.limit)) catch {
             self.failed = true;
             return;
@@ -1770,6 +1779,7 @@ fn performMedia(callback: *Callback, handle: u64, request: rpc.Request(rpc.Callb
         .image => if (value.effects.image) |image| image.transport else null,
         .vision => if (value.effects.vision) |vision| vision.transport else null,
         .video => if (value.effects.video) |video| video.transport else null,
+        .audio => if (value.effects.audio) |audio| audio.transport else null,
     } else null) orelse return encodeAnswer(generation, method, .{ .evidence = .{ .send = .not_sent }, .outcome = .{ .failure = .Unexpected } });
     // What one answer can carry, less room for the rest of it.
     const limit = owner.options.message_limits.response -| 64 * 1024;
@@ -2872,7 +2882,8 @@ const RunEffects = struct {
     office: ?contract.read_office.Input = null,
     vision: ?contract.view_image.Input = null,
     image: ?surface.ImageGenerationRunInput,
-    video: ?contract.VideoGenerationRunInput,
+    video: ?contract.MediaJobInput,
+    audio: ?contract.MediaJobInput,
     delivery: ?contract.FileDeliveryInput,
 };
 
@@ -2890,7 +2901,8 @@ fn sessionPrepareRunWithTools(
     image: ?surface.ImageGenerationRunInput,
     delivery: ?contract.FileDeliveryInput,
     mcp: ?contract.McpManageInput,
-    video: ?contract.VideoGenerationRunInput,
+    video: ?contract.MediaJobInput,
+    audio: ?contract.MediaJobInput,
     vision: ?contract.view_image.Input,
     office: ?contract.read_office.Input,
     scheduled: ?contract.ScheduledTasksInput,
@@ -2905,7 +2917,7 @@ fn sessionPrepareRunWithTools(
         if (scheduled) |capability| remote.scheduled_tasks = capability;
         if (memory) |capability| remote.memory = capability;
     }
-    const has_effects = image != null or video != null or delivery != null or vision != null or office != null;
+    const has_effects = image != null or video != null or audio != null or delivery != null or vision != null or office != null;
     if (has_effects) {
         remote.mutex.lockUncancelable(remote.io());
         defer remote.mutex.unlock(remote.io());
@@ -2924,6 +2936,7 @@ fn sessionPrepareRunWithTools(
             .renews_credential = value.binding.credential_reader != null,
         } else null,
         .video = if (video) |value| .{ .endpoint = value.endpoint, .source = value.source, .model = value.model } else null,
+        .audio = if (audio) |value| .{ .endpoint = value.endpoint, .source = value.source, .model = value.model } else null,
         .delivery = delivery != null,
         .office = office != null,
         .vision = if (vision) |v| .{ .target = v.target, .can_disable_reasoning = v.can_disable_reasoning } else null,
@@ -2931,7 +2944,7 @@ fn sessionPrepareRunWithTools(
     if (has_effects) {
         remote.mutex.lockUncancelable(remote.io());
         defer remote.mutex.unlock(remote.io());
-        remote.effects.putAssumeCapacity(run_id, .{ .effects = .{ .image = image, .vision = vision, .office = office, .video = video, .delivery = delivery } });
+        remote.effects.putAssumeCapacity(run_id, .{ .effects = .{ .image = image, .vision = vision, .office = office, .video = video, .audio = audio, .delivery = delivery } });
     }
     return run_id;
 }

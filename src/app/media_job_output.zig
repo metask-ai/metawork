@@ -1,26 +1,31 @@
-//! Workspace output effect for a streamed GenerateVideo response.
+//! Workspace output effect for the file a gateway job made, streamed as it
+//! is downloaded: GenerateVideo's and GenerateAudio's.
 const std = @import("std");
 const builtin = @import("builtin");
 const agent = @import("metawork_agent");
 const workspace = @import("metawork_product_workspace");
 const output_file = @import("app_output_file");
 
+/// Where a tool's files go in the Workspace, and what they are called.
+pub const Place = struct { directory: []const u8, prefix: []const u8, extension: []const u8 };
+pub const videos: Place = .{ .directory = "generated-videos", .prefix = "video", .extension = ".mp4" };
+pub const audio: Place = .{ .directory = "generated-audio", .prefix = "audio", .extension = ".mp3" };
+
 pub const Output = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     main_thread_id: std.Thread.Id,
     root: []u8,
+    place: Place,
 
-    const directory_name = "generated-videos";
-
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, main_thread_id: std.Thread.Id, authority: workspace.TaskAuthority) !Output {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, main_thread_id: std.Thread.Id, authority: workspace.TaskAuthority, place: Place) !Output {
         if (authority.id == 0 or authority.epoch == 0 or authority.canonical_root.len > std.Io.Dir.max_path_bytes or
             !std.fs.path.isAbsolute(authority.canonical_root) or !std.unicode.utf8ValidateSlice(authority.canonical_root)) return error.InvalidAuthority;
         for (authority.canonical_root) |byte| if (std.ascii.isControl(byte)) return error.InvalidAuthority;
-        return .{ .allocator = allocator, .io = io, .main_thread_id = main_thread_id, .root = try allocator.dupe(u8, authority.canonical_root) };
+        return .{ .allocator = allocator, .io = io, .main_thread_id = main_thread_id, .root = try allocator.dupe(u8, authority.canonical_root), .place = place };
     }
 
-    pub fn port(self: *Output) agent.VideoGenerationOutput {
+    pub fn port(self: *Output) agent.MediaJobOutput {
         return .{ .context = self, .commit_fn = commit };
     }
 
@@ -29,22 +34,23 @@ pub const Output = struct {
         self.* = undefined;
     }
 
-    fn commit(context: *anyopaque, reader: *std.Io.Reader, _: ?u64, cancellation: *const agent.CompletionCancellation) agent.VideoGenerationOutcome {
+    fn commit(context: *anyopaque, reader: *std.Io.Reader, _: ?u64, cancellation: *const agent.CompletionCancellation) agent.MediaJobOutcome {
         const self: *Output = @ptrCast(@alignCast(context));
         if (std.Thread.getCurrentId() == self.main_thread_id) return .{ .failed = .unavailable };
         const receipt = self.save(reader, cancellation) catch |err| return .{ .failed = switch (err) {
             error.CleanupIncomplete => .cleanup_incomplete,
             error.Cancelled => .cancelled,
-            error.VideoReadFailed => if (cancellation.isRequested()) .cancelled else .download_failed,
-            error.InvalidVideoSize => .invalid_response,
+            error.DownloadReadFailed => if (cancellation.isRequested()) .cancelled else .download_failed,
+            error.InvalidFileSize => .invalid_response,
             error.OutOfMemory => .{ .output_failed = .resource },
             else => .{ .output_failed = .filesystem },
         } };
         return .{ .saved = receipt };
     }
 
-    fn save(self: *Output, reader: *std.Io.Reader, cancellation: *const agent.CompletionCancellation) !agent.VideoGenerationReceipt {
+    fn save(self: *Output, reader: *std.Io.Reader, cancellation: *const agent.CompletionCancellation) !agent.MediaJobReceipt {
         if (cancellation.isRequested()) return error.Cancelled;
+        const directory_name = self.place.directory;
         var root = try output_file.openRoot(self.io, self.root);
         defer root.close(self.io);
         const root_identity = try root.stat(self.io);
@@ -58,7 +64,7 @@ pub const Output = struct {
         var random: [16]u8 = undefined;
         try std.Io.randomSecure(self.io, &random);
         var name_storage: [64]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_storage, "video-{x}.mp4", .{random});
+        const name = try std.fmt.bufPrint(&name_storage, "{s}-{x}{s}", .{ self.place.prefix, random, self.place.extension });
         var temp_storage: [72]u8 = undefined;
         const temp = try std.fmt.bufPrint(&temp_storage, "{s}.partial", .{name});
         var path_storage: [96]u8 = undefined;
@@ -72,7 +78,7 @@ pub const Output = struct {
         const written = self.write(file, reader, cancellation);
         file.close(self.io);
         const size = written catch |err| return self.cleanup(directory, temp, created, err);
-        const receipt = agent.VideoGenerationReceipt.init(path, size) catch |err| return self.cleanup(directory, temp, created, err);
+        const receipt = agent.MediaJobReceipt.init(path, size) catch |err| return self.cleanup(directory, temp, created, err);
         self.publish(directory, root_identity, directory_identity, temp, name, created, size, cancellation) catch |err|
             return self.cleanup(directory, temp, created, err);
         return receipt;
@@ -82,14 +88,14 @@ pub const Output = struct {
         var buffer: [64 * 1024]u8 = undefined;
         var size: u64 = 0;
         while (!cancellation.isRequested()) {
-            const count = reader.readSliceShort(&buffer) catch return error.VideoReadFailed;
+            const count = reader.readSliceShort(&buffer) catch return error.DownloadReadFailed;
             if (count == 0) break;
             size += count;
-            if (size > agent.max_generated_video_bytes) return error.InvalidVideoSize;
+            if (size > agent.max_media_job_file_bytes) return error.InvalidFileSize;
             try file.writeStreamingAll(self.io, buffer[0..count]);
         }
         if (cancellation.isRequested()) return error.Cancelled;
-        if (size < 16) return error.InvalidVideoSize;
+        if (size < 16) return error.InvalidFileSize;
         try file.sync(self.io);
         return size;
     }
@@ -98,7 +104,7 @@ pub const Output = struct {
         var current_root = try output_file.openRoot(self.io, self.root);
         defer current_root.close(self.io);
         if ((try current_root.stat(self.io)).inode != root_identity.inode) return error.DirectoryChanged;
-        const current_directory = try current_root.statFile(self.io, directory_name, .{ .follow_symlinks = false });
+        const current_directory = try current_root.statFile(self.io, self.place.directory, .{ .follow_symlinks = false });
         if (current_directory.kind != .directory or current_directory.inode != directory_identity.inode) return error.DirectoryChanged;
         const current_file = try directory.statFile(self.io, temp, .{ .follow_symlinks = false });
         if (current_file.kind != .file or current_file.inode != created.inode or current_file.size != size) return error.FileChanged;

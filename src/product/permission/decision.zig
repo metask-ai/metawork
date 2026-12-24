@@ -326,16 +326,16 @@ pub const Outcome = union(enum) {
 /// - PresentFiles shows the person files the Task already holds;
 /// - LoadPythonRuntime only reports the Office component's state, and
 ///   never starts a download;
-/// - GenerateImage writes a new file into the Workspace, which a Task writes
-///   to without asking in manual approval too, and spends the credit the
-///   person asked it to spend.
+/// - GenerateImage and GenerateAudio write a new file into the Workspace,
+///   which a Task writes to without asking in manual approval too, and spend
+///   the credit the person asked them to spend.
 /// GenerateVideo costs far more and runs far longer, and still asks; so do
 /// ManageMcp's add and remove. Only the Host namespace's tools are these: a
 /// same-named MCP or built-in tool is not (as in `hostToolPermissionContext`).
 /// ManageMemory writes only MetaWork's own memory notes, which the
 /// conversation's card shows and Settings undoes; a Run without memory never
 /// reaches it.
-pub const routine_host_tools = [_][]const u8{ "PresentFiles", "LoadPythonRuntime", "GenerateImage", "ManageMemory" };
+pub const routine_host_tools = [_][]const u8{ "PresentFiles", "LoadPythonRuntime", "GenerateImage", "GenerateAudio", "ManageMemory" };
 
 fn routineHostTool(request: Request) bool {
     if (request.tool_namespace != .host) return false;

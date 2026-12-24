@@ -7,7 +7,7 @@
 Product 由两个 named owner 组成，跨 owner 用例由对应的 Application coordinator 编排：
 
 - Account 只拥有 Metask OAuth identity、access/refresh credential、authorization generation 及其内部事务与恢复；
-- Product Control 拥有 Models aggregate、执行 generation 分配、Task-owned binding、实际 credential 的 Schedule scrub、Workspace、Task、Skill、MCP、共享 Executor、跨 aggregate admission、canonical projection、revision、历史与关闭顺序；Models 拥有模型来源（内置 Metask 来源的身份与目录、用户的 Custom Provider 及其 Key）、起始偏好，以及把明确目标解析成候选，以及每个模型的声明（协议与端点、接收哪些输入、上下文与输出上限、生图与生视频用途）及其含义：声明支持、声明不支持、或不知道，Metask 只有明确为 true 才算支持；目录何时更新、失败怎样重试、什么变化让人看见，是 Models 的 policy。Metask 凭据归 Account，Models 只在解析时经端口取当次凭据，不保存。Models 不持有进程级 active default execution。
+- Product Control 拥有 Models aggregate、执行 generation 分配、Task-owned binding、实际 credential 的 Schedule scrub、Workspace、Task、Skill、MCP、共享 Executor、跨 aggregate admission、canonical projection、revision、历史与关闭顺序；Models 拥有模型来源（内置 Metask 来源的身份与目录、用户的 Custom Provider 及其 Key）、起始偏好，以及把明确目标解析成候选，以及每个模型的声明（协议与端点、接收哪些输入、上下文与输出上限、生图、生视频与生音频用途）及其含义：声明支持、声明不支持、或不知道，Metask 只有明确为 true 才算支持；目录何时更新、失败怎样重试、什么变化让人看见，是 Models 的 policy。Metask 凭据归 Account，Models 只在解析时经端口取当次凭据，不保存。Models 不持有进程级 active default execution。
 
 Agent 位于 Product 之外，拥有 MetaWork 对 AgentCore Runtime、Session、Conversation、callback、event pump 与 terminal execution fact 的集成生命周期。Product Control 只调用 Agent 的公共执行能力，不管理 Agent Runtime 生命周期、不读取其内部状态，也不借 Agent 获取通用 I/O。Application 创建和关闭 Agent、安排主线程 wake，并协调 Account 与 Product Control；它不持有领域运行状态，也不独立决定这些 owner 的 policy。
 
@@ -94,7 +94,7 @@ Renderer password form → typed Bridge create/replace → Models credential mut
 
 两条来源最终都必须形成同一份显式 protocol、endpoint、model、credential、source generation 与 Product binding generation。Models 解析 source 时产生不含 Product generation 的 `OwnedSourceCandidate`；只有 Product Control 可以分配 binding generation 并将其转成 `ExecutionConfig`。Metask source id 固定为 `metask`；Models 按目标模型 `capabilities.endpoints` 中明确 `supported = true` 的端点选择 protocol，固定优先级为 `messages → anthropic_messages`、`responses → openai_responses`、`chat_completions → openai_chat_completions`。缺失、null、false 或只有 status 声明的端点不参与选择；端点内部 input/output 不作为第二套能力判定。所选 protocol 分别绑定固定的 `https://www.metask-ai.com/v1/messages`、`/v1/responses`、`/v1/chat/completions` URL；不按模型名猜测、不因执行失败自动换协议重发。目录请求与执行解析各自在发出或解析的那一刻取当次 OAuth 凭据；Custom Provider source id 为稳定 Provider id。`ModelRef = source_id + model_id` 是模型身份，display name 永远不是 identity。source generation、selection revision、catalog generation、provider revision、Account 凭据代次与 Product binding generation是不同轴，不能互相替代或假设有序。
 
-同一 Metask catalog 请求和有界解析同时分类对话、生图与生视频，共享目录 owner、快照和刷新生命周期。对话候选排除明确支持 `images_generations` 或 `videos` 的成员。生图和生视频分别要求对应 `capabilities.endpoints` 条目显式 `supported == true`，同一模型可以具备两种生成资格并计为一个目录成员。缺失、null、false、名称、旧 alias 或 `output` 都不能补授资格。生成候选无需对话 protocol，各用途共用总量上限和严格已知字段校验。Renderer 只取得对话候选；目录声明表示服务能力。
+同一 Metask catalog 请求和有界解析同时分类对话、生图、生视频与生音频，共享目录 owner、快照和刷新生命周期。对话候选排除明确支持 `images_generations`、`videos` 或 `audio_generations` 的成员。生图、生视频和生音频分别要求对应 `capabilities.endpoints` 条目显式 `supported == true`，同一模型可以具备多种生成资格并计为一个目录成员。缺失、null、false、名称、旧 alias 或 `output` 都不能补授资格。生成候选无需对话 protocol，各用途共用总量上限和严格已知字段校验。Renderer 只取得对话候选；目录声明表示服务能力。
 
 Task attachment 和后台消费者各自持有所需 owned copy；Session、恢复、测试和标题使用已解析完整配置，不按厂商、名称或 source id 猜测 protocol。Task model intent 可保存无 secret source id；credential locator 不进入历史。
 
@@ -108,9 +108,9 @@ Metask catalog completion 只交付 owned 目录，不选择模型。Models 独�
 
 Metask 的输入能力仅来自 `capabilities.input.{text,image,pdf,audio,video}.supported`，输出能力仅来自 `capabilities.output.{text,image,audio,video,embedding}.supported`；只有 boolean true 表示支持，缺失、null、false 均投影为不支持，非法已知字段类型使整个目录响应无效。旧 `*_input/*_output`、`input.document` 与端点内部 input/output 不解析、不回退；PDF 支持只由 `input.pdf.supported` 声明，格式列表不能授予能力。Models 有界持有全部已知声明并随目录复制和替换，下游 metadata 保存这些事实；图片输入与 token 上限声明随已解析执行配置冻结并交给 Agent，Session 创建、恢复与模型切换的消费合同见 [AgentCore 集成契约](agentcore-integration.md)。声明不增加第二套模型用途 gate，也不自动开放 MetaWork 尚未实现的附件或输出功能。
 
-Metask 的推理强度只来自 `capabilities.reasoning`：`supported` 为 true 时，`efforts` 按返回顺序去掉 `none`、本版不认识的取值和重复项，剩下至少两档才算这个对话模型可选，`default_effort` 只在它是其中一档时保留；生图、生视频模型和自定义服务商没有可选档位。`reasoning.disable` 仍只供 ViewImage 关闭思考，旧 `effort`、`thinking` 声明和网关的 `translated` 都不参与。每个模型记住用户上次为它选的档位，全部 Task 共用，模型之间互不影响。Models 投影每个可选模型的档位和选中项：记住的档位仍可选就选中它，否则选中 `default_effort`，都没有就不预选。每一轮交给 Agent 的是这一轮所用模型记住且仍可选的档位，否则不指定（null），由模型取默认；新 Task、已有 Task 与 Scheduled occurrence 都这样取，Task 和 Scheduled Task 都不保存档位。目录少了某一档时不删除记忆，这一档回来后恢复。
+Metask 的推理强度只来自 `capabilities.reasoning`：`supported` 为 true 时，`efforts` 按返回顺序去掉 `none`、本版不认识的取值和重复项，剩下至少两档才算这个对话模型可选，`default_effort` 只在它是其中一档时保留；生图、生视频、生音频模型和自定义服务商没有可选档位。`reasoning.disable` 仍只供 ViewImage 关闭思考，旧 `effort`、`thinking` 声明和网关的 `translated` 都不参与。每个模型记住用户上次为它选的档位，全部 Task 共用，模型之间互不影响。Models 投影每个可选模型的档位和选中项：记住的档位仍可选就选中它，否则选中 `default_effort`，都没有就不预选。每一轮交给 Agent 的是这一轮所用模型记住且仍可选的档位，否则不指定（null），由模型取默认；新 Task、已有 Task 与 Scheduled occurrence 都这样取，Task 和 Scheduled Task 都不保存档位。目录少了某一档时不删除记忆，这一档回来后恢复。
 
-Metask 模型是否受 VIP 等级限制只看模型根级的 `vip_locked`：为 `true` 表示当前账号的等级不够；`min_vip_level` 只用来说明要几级，不参与判断，不是 1–99 的整数时视为没有给出。两个字段缺失、为 null 或类型不对都当作没有限制，不使目录无效：能不能用最终由网关决定。锁定是目录内容的一部分，随目录刷新更新，升级后下一次目录就解除。锁定的模型保留在目录里，顺序不变，`ModelsView` 带上 `vip_lock`；Host 自动挑选看图、生图和生视频模型时跳过它，与默认模型不在目录时一样取下一个合格的，没有就按没有模型处理。锁定不改变精确目标的解析和准入：已有 Task 与 Scheduled Task 照常发送，由网关拒绝或放行。
+Metask 模型是否受 VIP 等级限制只看模型根级的 `vip_locked`：为 `true` 表示当前账号的等级不够；`min_vip_level` 只用来说明要几级，不参与判断，不是 1–99 的整数时视为没有给出。两个字段缺失、为 null 或类型不对都当作没有限制，不使目录无效：能不能用最终由网关决定。锁定是目录内容的一部分，随目录刷新更新，升级后下一次目录就解除。锁定的模型保留在目录里，顺序不变，`ModelsView` 带上 `vip_lock`；Host 自动挑选看图、生图、生视频和生音频模型时跳过它，与默认模型不在目录时一样取下一个合格的，没有就按没有模型处理。锁定不改变精确目标的解析和准入：已有 Task 与 Scheduled Task 照常发送，由网关拒绝或放行。
 
 Metask 当前只消费模型根级 `max_input_tokens` 与 `max_tokens`，分别保存为 metadata 的输入与输出 token 上限；暂不解析或应用 `capabilities.limits`，也不从其中回退、补齐或推断根级字段。Token 值只接纳十进制非负 JSON integer，零、缺失、null 表示未知；负数、字符串、浮点、指数或 u64 溢出使整个目录无效。所有已知字段校验在模型筛选之前完成。其他限制的字段校对与消费另行确定。Custom Provider 的声明仍允许 null 表示未知，已有持久数据省略新增能力字段时保持其原有声明；`models.json` 写出时省略声明里的 null，读时缺省即 null，这是当前格式的写法规则，各版本都能读；本地配置中的已退役 `metadata.limits` 只在读取时丢弃，不能覆盖 token 或能力，后续写出不再包含它，其他未知持久字段仍拒绝。
 
@@ -169,7 +169,7 @@ Models 每次 resolve 只产生精确 `ModelRef + source_generation + protocol` 
 
 看图在 Run 准备时按主模型来源冻结。Metask 首选支持图片输入的对话模型 `DeepSeek-V4.1-Flash-1017`，其次取目录顺序中首个明确支持图片的对话模型。自定义服务取同一实例中用户标为支持图片的首个模型。无合格模型时返回不可用，每次调用只发送一次请求。
 
-生图与生视频的默认模型和正式服务 target 由 [Models 值合同](../src/product/models/contract.zig)拥有。每次 Run preparation 优先采用当前目录中具备对应资格的默认模型，缺失或不合格时按已发布目录的顺序采用第一个具备对应资格的成员。没有合格成员时返回不可用。模型解析仅在请求发送前发生。
+生图、生视频与生音频的默认模型和正式服务 target 由 [Models 值合同](../src/product/models/contract.zig)拥有。每次 Run preparation 优先采用当前目录中具备对应资格的默认模型，缺失或不合格时按已发布目录的顺序采用第一个具备对应资格的成员。没有合格成员时返回不可用。模型解析仅在请求发送前发生。
 
 生成执行 candidate 由 Models 在解析时经凭据端口取当次凭据构造：凭据的账号须与目录的 principal 一致，没有目录时拒绝。Models 在同一主线程调用内解析模型并复制这份有界 credential，不保存它，也不获取、刷新或持久化授权。owned model、固定 Metask target、catalog generation 与 credential 构成生成配置，并带上取凭据时的 Account 代次，供之后原位续期与 401 报告；不包含对话 protocol、Product execution generation 或 principal。消费者不提交或覆盖模型与 URL。已接纳 Run 冻结目标、模型与可用性，credential 按上述续期规则消费，执行 owner 静止后清零释放。
 
@@ -195,7 +195,7 @@ Manual、Scheduled 首次创建及后续 Run、自动 follow-up 共用图片准�
 
 Product 的每 Run owned 图片 candidate 与输出 effect 在准备失败、回滚或执行结束后按所有权释放。Agent 的执行副本在 callback/I/O 静止后清零；Product 的独立投影清理副本须等该 Task 的 worker 静止且该 Run canonical event drain 已完成，先清洗已知产品投影再清零释放。增量文本、工具字段、权限记录、review、标题及终态诊断同时覆盖对话和图片 credential；未决文本后缀不能因新增凭据类型而提前公开。上述图片配置、secret 和 effect owner 都是临时执行数据，不进入历史或 checkpoint；恢复后的新 Run 重新取得当前配置。
 
-交互 Task 在相同 Run 接纳边界准备视频配置，并与图片、文件交付一同交给 Agent。视频配置、下载 effect 和凭据遵守同一冻结、续期、脱敏和释放规则。成片在 owning Workspace 内限量暂存并排他发布，保存成功后经与呈现相同的 Workspace 文件检查成为所属 Run 的成果；`DeliverFile` 的可信回执进入同一种成果记录。远端任务由 Metask 网关持有，本地等待和下载归当次 Run。
+交互 Task 在相同 Run 接纳边界准备视频配置，并与图片、文件交付一同交给 Agent。视频配置、下载 effect 和凭据遵守同一冻结、续期、脱敏和释放规则。成片在 owning Workspace 内限量暂存并排他发布，保存成功后经与呈现相同的 Workspace 文件检查成为所属 Run 的成果；`DeliverFile` 的可信回执进入同一种成果记录。远端任务由 Metask 网关持有，本地等待和下载归当次 Run。音频使用同一种执行配置和落盘方式，固定目录是 `generated-audio/`。它与图片一样不需要有人审批，所以每个 Run 都准备，包括定时任务；视频要先问人，只在交互 Task 准备。
 
 图片输出的 Workspace authority 由 Product 在 Run admission 校验并冻结，Application 文件 effect 只复制执行所需的 Workspace identity、epoch 与有界 canonical root，不保存可变 Task/Workspace 指针。捕获不打开目录或预创建文件；Agent 只借用窄 output port，Application 对象必须存活到全部调用与文件 I/O 静止。实际效果在 worker 上按 §4.3 的方式打开 Workspace 根目录，再以 no-follow 打开固定子目录并检查句柄类型，拒绝 symlink/reparse 跳转；Host 在固定 `generated-images/` 内以随机名称独占创建文件，不覆盖既存文件，名称冲突只在同一次落盘中有界换名。文件名和 receipt 在写入前准备，完整写入、同步、命名文件及目录身份复核均在关闭前完成，关闭后返回 committed receipt。该结果不承诺崩溃持久性或对任意 Workspace 写入者的完整原子隔离。
 

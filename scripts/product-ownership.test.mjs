@@ -152,7 +152,7 @@ const TASK_CAPABILITIES = [
   "task/persistence.zig:RestoreProjection",
   "task/state.zig:EventProjection",
   "task/state.zig:OwnedImageExecution",
-  "task/state.zig:OwnedVideoExecution",
+  "task/state.zig:OwnedMediaJobExecution",
   "task/state.zig:OwnedFileDelivery",
   "task/state.zig:OwnedFileReaders",
   // OwnedFileDelivery's copy of one file, as the copies store is handed it.
@@ -211,7 +211,7 @@ const TASK_EXPORTS = [
   "MutationImpact",
   "mutationImpact",
   "OwnedImageExecution",
-  "OwnedVideoExecution",
+  "OwnedMediaJobExecution",
   "MediaCredentialGeneration",
   "MediaCredentials",
   "PendingInterruption",

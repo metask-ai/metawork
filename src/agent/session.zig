@@ -34,7 +34,9 @@ const session_prompt = @import("session/prompt.zig");
 const session_guidance = @import("session/guidance.zig");
 const image_generation = contract.image_generation;
 const generate_image = contract.generate_image;
+const media_job = contract.media_job;
 const generate_video = contract.generate_video;
+const generate_audio = contract.generate_audio;
 const present_files = @import("agent_present_files");
 const output_receipt = @import("agent_output_receipt");
 const image_http = @import("agent_http_transport");
@@ -81,11 +83,11 @@ pub const ImageGenerationFormat = image_generation.Format;
 pub const ImageGenerationLimits = image_generation.Limits;
 pub const image_generation_limits = image_generation.production_limits;
 pub const ImageGenerationCredentialReader = image_generation.CredentialReader;
-pub const VideoGenerationRunInput = generate_video.Input;
-pub const VideoGenerationOutcome = generate_video.Outcome;
-pub const VideoGenerationReceipt = generate_video.Receipt;
-pub const VideoGenerationOutput = generate_video.Output;
-pub const max_generated_video_bytes = generate_video.max_file_bytes;
+pub const MediaJobInput = media_job.Input;
+pub const MediaJobOutcome = media_job.Outcome;
+pub const MediaJobReceipt = media_job.Receipt;
+pub const MediaJobOutput = media_job.Output;
+pub const max_media_job_file_bytes = media_job.max_file_bytes;
 
 const RunImage = struct {
     binding: image_generation.OwnedBinding,
@@ -594,11 +596,22 @@ fn CallIterator(comptime T: type) type {
     };
 }
 
+/// What a Run holds for one tool whose generation is a job of the gateway's.
+const MediaJobs = struct {
+    /// Null for a Run that may not use the tool.
+    input: ?MediaJobInput = null,
+    /// A call of this Run submitted a job whose file it did not get: no other
+    /// job of the tool is submitted, so none is charged twice.
+    uncertain: bool = false,
+    /// The tool's calls in progress, `image_generation.Call`s.
+    calls: std.DoublyLinkedList = .{},
+};
+
 pub const Session = struct {
     agent_runtime: *Runtime,
     image_fixture_binding: ?image_generation.OwnedBinding = null,
     run_image: ?RunImage = null,
-    /// Files GenerateImage and GenerateVideo saved this Run, and the calls
+    /// Files the generation tools saved this Run, and the calls
     /// that may still save one.
     generated: usize = 0,
     /// GenerateImage calls in progress, `image_generation.Call`s: tracked to
@@ -627,12 +640,8 @@ pub const Session = struct {
     /// A Run without memory: the run constraints that leave ManageMemory out
     /// of its tools, as Core reads them. Owned; null for a Run with memory.
     run_constraints_json: ?[]u8 = null,
-    run_video: ?VideoGenerationRunInput = null,
-    /// A GenerateVideo call of this Run submitted a job whose video it did
-    /// not get: no other job is submitted, so none is charged twice.
-    video_uncertain: bool = false,
-    /// GenerateVideo calls in progress, `image_generation.Call`s.
-    video_calls: std.DoublyLinkedList = .{},
+    video_jobs: MediaJobs = .{},
+    audio_jobs: MediaJobs = .{},
     /// The distinct paths this Run's presentations showed, as the SHA-256
     /// of each path, and the new paths calls are checking now: together never
     /// more than a Run may show. A path that is not shown takes no room.
@@ -767,7 +776,7 @@ pub const Session = struct {
             };
         };
         defer if (image) |*value| value.deinit(self.agent_runtime.allocator);
-        return self.prepareRunOwnedTools(input, &image, null, null, null, null, null, null, null);
+        return self.prepareRunOwnedTools(input, &image, null, null, null, null, null, null, null, null);
     }
 
     /// Freeze the Host-resolved tool inputs with the Run. A null input
@@ -778,33 +787,34 @@ pub const Session = struct {
         image_input: ?ImageGenerationRunInput,
         delivery_input: ?FileDeliveryInput,
         mcp_input: ?McpManageInput,
-        video_input: ?VideoGenerationRunInput,
+        video_input: ?MediaJobInput,
     ) (Error || std.mem.Allocator.Error)!u64 {
         return self.prepareRunWithVision(input, image_input, delivery_input, mcp_input, video_input, null);
     }
 
-    pub fn prepareRunWithVision(self: *Session, input: RunInput, image_input: ?ImageGenerationRunInput, delivery_input: ?FileDeliveryInput, mcp_input: ?McpManageInput, video_input: ?VideoGenerationRunInput, vision: ?view_image.Input) (Error || std.mem.Allocator.Error)!u64 {
+    pub fn prepareRunWithVision(self: *Session, input: RunInput, image_input: ?ImageGenerationRunInput, delivery_input: ?FileDeliveryInput, mcp_input: ?McpManageInput, video_input: ?MediaJobInput, vision: ?view_image.Input) (Error || std.mem.Allocator.Error)!u64 {
         return self.prepareRunWithReaders(input, image_input, delivery_input, mcp_input, video_input, vision, null);
     }
 
-    pub fn prepareRunWithReaders(self: *Session, input: RunInput, image_input: ?ImageGenerationRunInput, delivery_input: ?FileDeliveryInput, mcp_input: ?McpManageInput, video_input: ?VideoGenerationRunInput, vision: ?view_image.Input, office: ?read_office.Input) (Error || std.mem.Allocator.Error)!u64 {
-        return self.prepareRunWithSchedule(input, image_input, delivery_input, mcp_input, video_input, vision, office, null, null);
+    pub fn prepareRunWithReaders(self: *Session, input: RunInput, image_input: ?ImageGenerationRunInput, delivery_input: ?FileDeliveryInput, mcp_input: ?McpManageInput, video_input: ?MediaJobInput, vision: ?view_image.Input, office: ?read_office.Input) (Error || std.mem.Allocator.Error)!u64 {
+        return self.prepareRunWithSchedule(input, image_input, delivery_input, mcp_input, video_input, null, vision, office, null, null);
     }
 
     /// `memory` is the Run's ManageMemory capability: given, the Run may use
     /// memory; absent, ManageMemory is left out of the Run's tools.
-    pub fn prepareRunWithSchedule(self: *Session, input: RunInput, image_input: ?ImageGenerationRunInput, delivery_input: ?FileDeliveryInput, mcp_input: ?McpManageInput, video_input: ?VideoGenerationRunInput, vision: ?view_image.Input, office: ?read_office.Input, scheduled: ?ScheduledTasksInput, memory: ?ManageMemoryInput) (Error || std.mem.Allocator.Error)!u64 {
-        if (video_input) |video| video.validate() catch return error.InvalidRunInput;
+    pub fn prepareRunWithSchedule(self: *Session, input: RunInput, image_input: ?ImageGenerationRunInput, delivery_input: ?FileDeliveryInput, mcp_input: ?McpManageInput, video_input: ?MediaJobInput, audio_input: ?MediaJobInput, vision: ?view_image.Input, office: ?read_office.Input, scheduled: ?ScheduledTasksInput, memory: ?ManageMemoryInput) (Error || std.mem.Allocator.Error)!u64 {
+        if (video_input) |video| video.validate(generate_video.tool) catch return error.InvalidRunInput;
+        if (audio_input) |audio| audio.validate(generate_audio.tool) catch return error.InvalidRunInput;
         var image: ?RunImage = if (image_input) |value| .{
             .binding = image_generation.OwnedBinding.init(self.agent_runtime.allocator, value.binding) catch |err|
                 return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidRunInput,
             .transport = value.transport,
         } else null;
         defer if (image) |*value| value.deinit(self.agent_runtime.allocator);
-        return self.prepareRunOwnedTools(input, &image, delivery_input, mcp_input, video_input, vision, office, scheduled, memory);
+        return self.prepareRunOwnedTools(input, &image, delivery_input, mcp_input, video_input, audio_input, vision, office, scheduled, memory);
     }
 
-    fn prepareRunOwnedTools(self: *Session, input: RunInput, image: *?RunImage, delivery: ?FileDeliveryInput, mcp_input: ?McpManageInput, video: ?VideoGenerationRunInput, vision: ?view_image.Input, office: ?read_office.Input, scheduled: ?ScheduledTasksInput, memory: ?ManageMemoryInput) (Error || std.mem.Allocator.Error)!u64 {
+    fn prepareRunOwnedTools(self: *Session, input: RunInput, image: *?RunImage, delivery: ?FileDeliveryInput, mcp_input: ?McpManageInput, video: ?MediaJobInput, audio: ?MediaJobInput, vision: ?view_image.Input, office: ?read_office.Input, scheduled: ?ScheduledTasksInput, memory: ?ManageMemoryInput) (Error || std.mem.Allocator.Error)!u64 {
         var owned_input = try OwnedRunInput.init(
             self.agent_runtime.allocator,
             input,
@@ -850,7 +860,8 @@ pub const Session = struct {
         std.debug.assert(!self.core_call_in_progress);
         std.debug.assert(self.abort_calls_in_progress == 0);
         std.debug.assert(self.input_calls_in_progress == 0);
-        std.debug.assert(self.image_calls.first == null and self.video_calls.first == null and self.vision_calls.first == null);
+        std.debug.assert(self.image_calls.first == null and self.vision_calls.first == null);
+        std.debug.assert(self.video_jobs.calls.first == null and self.audio_jobs.calls.first == null);
         for (self.delivery_calls) |call| std.debug.assert(call == null);
         std.debug.assert(self.run_delivery == null);
         std.debug.assert(self.run_image == null);
@@ -872,9 +883,9 @@ pub const Session = struct {
         // listed, and its executor refuses every call.
         if (memory == null and self.agent_runtime.api.session().runInputConstrained() != null)
             self.run_constraints_json = self.memoryOffConstraintsLocked();
-        std.debug.assert(self.run_video == null);
-        self.run_video = video;
-        self.video_uncertain = false;
+        std.debug.assert(self.video_jobs.input == null and self.audio_jobs.input == null);
+        self.video_jobs = .{ .input = video };
+        self.audio_jobs = .{ .input = audio };
         std.debug.assert(self.presenting == 0);
         self.presented_paths.clearRetainingCapacity();
         self.pending_outputs.clearRetainingCapacity();
@@ -3115,7 +3126,8 @@ pub const Session = struct {
     }
 
     fn clearRunToolsLocked(self: *Session) void {
-        std.debug.assert(self.image_calls.first == null and self.video_calls.first == null and self.vision_calls.first == null);
+        std.debug.assert(self.image_calls.first == null and self.vision_calls.first == null);
+        std.debug.assert(self.video_jobs.calls.first == null and self.audio_jobs.calls.first == null);
         for (self.delivery_calls) |call| std.debug.assert(call == null);
         if (self.run_image) |*image| image.deinit(self.agent_runtime.allocator);
         self.run_image = null;
@@ -3127,7 +3139,8 @@ pub const Session = struct {
         self.run_memory = null;
         if (self.run_constraints_json) |json| self.agent_runtime.allocator.free(json);
         self.run_constraints_json = null;
-        self.run_video = null;
+        self.video_jobs.input = null;
+        self.audio_jobs.input = null;
     }
 
     fn imageLimits(self: *const Session) image_generation.Limits {
@@ -3179,7 +3192,6 @@ pub const Session = struct {
         const completion_failure = @FieldType(view_image.Outcome, "completion_failed");
         const tool = comptime switch (T) {
             image_generation.Failure, image_generation.OutputFailure.Code => generate_image.name,
-            generate_video.Failure => generate_video.name,
             view_image.Failure, completion_failure => view_image.name,
             read_office.Failure => read_office.name,
             load_python_runtime.Failure => load_python_runtime.name,
@@ -3211,7 +3223,7 @@ pub const Session = struct {
                 .cancelled => .user,
                 .unavailable => .unknown,
             },
-            generate_video.Failure, view_image.Failure => reason.origin(),
+            view_image.Failure => reason.origin(),
             completion_failure => switch (reason) {
                 .cancelled => .user,
                 .invalid_config, .invalid_request, .resource_limit, .out_of_memory => .internal,
@@ -3495,9 +3507,17 @@ pub const Session = struct {
         return outcome;
     }
 
-    const VideoResultBuffer = [generate_video.result_bytes]u8;
+    const MediaJobResultBuffer = [media_job.result_bytes]u8;
 
     pub fn executeVideo(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        return executeMediaJob(generate_video.tool, "video_jobs", context, raw_run, arguments, out);
+    }
+
+    pub fn executeAudio(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        return executeMediaJob(generate_audio.tool, "audio_jobs", context, raw_run, arguments, out);
+    }
+
+    fn executeMediaJob(comptime tool: media_job.Tool, comptime jobs: []const u8, context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) u32 {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return wire.HOST_FATAL));
         if (out) |result_out| result_out.* = emptyOwnedBytes();
         const self = retainHostCallback(runtime, raw_run) orelse return wire.HOST_FATAL;
@@ -3506,39 +3526,48 @@ pub const Session = struct {
         if (self.rejectClosingHostCallback()) return wire.HOST_FATAL;
         const run_id = raw_run.?.run_id;
         // The owned result, allocated before anything is submitted.
-        const allocation = runtime.allocator.create(VideoResultBuffer) catch {
+        const allocation = runtime.allocator.create(MediaJobResultBuffer) catch {
             const bytes = staticFailure("capacity");
             result_out.* = .{ .ptr = @constCast(bytes.ptr), .len = bytes.len };
-            return self.toolFailed(run_id, @as(generate_video.Failure, .capacity));
+            return self.mediaJobFailed(tool, run_id, .capacity, .{});
         };
-        _ = runtime.video_results_outstanding.fetchAdd(1, .acq_rel);
+        _ = runtime.media_job_results_outstanding.fetchAdd(1, .acq_rel);
         var transferred = false;
         defer if (!transferred) {
             runtime.allocator.destroy(allocation);
-            _ = runtime.video_results_outstanding.fetchSub(1, .acq_rel);
+            _ = runtime.media_job_results_outstanding.fetchSub(1, .acq_rel);
         };
-        var download: generate_video.DownloadEvidence = .{};
+        var download: media_job.DownloadEvidence = .{};
         var reason: ?image_generation.Reason = null;
-        const outcome = self.performVideo(arguments, &download, &reason);
-        const encoded = generate_video.result(allocation, outcome, reason) catch return self.failHostCallback();
-        if (outcome == .saved) self.holdSavedOutput(generate_video.name, outcome.saved.pathView(), encoded);
+        const outcome = self.performMediaJob(tool, &@field(self, jobs), arguments, &download, &reason);
+        const encoded = media_job.result(tool, allocation, outcome, reason) catch return self.failHostCallback();
+        if (outcome == .saved) self.holdSavedOutput(tool.name, outcome.saved.pathView(), encoded);
         result_out.* = .{ .ptr = @constCast(encoded.ptr), .len = encoded.len };
         transferred = true;
-        return if (outcome == .saved) wire.HOST_OK else self.videoToolFailed(run_id, outcome.failed, download);
+        return if (outcome == .saved) wire.HOST_OK else self.mediaJobFailed(tool, run_id, outcome.failed, download);
     }
 
-    /// Once a content request was made, the failure also names what the last
-    /// one got: its HTTP status or its transport error class, never its URL.
-    /// An error status from the gateway makes a download failure the
-    /// external service's.
-    fn videoToolFailed(self: *Session, run_id: u64, reason: generate_video.Failure, download: generate_video.DownloadEvidence) u32 {
-        if (download.attempts == 0) return self.toolFailed(run_id, reason);
+    /// Once a download was made, the failure also names what the last one
+    /// got: its HTTP status or its transport error class, never its URL. An
+    /// error status makes a download failure the external service's.
+    fn mediaJobFailed(self: *Session, comptime job: media_job.Tool, run_id: u64, reason: media_job.Failure, download: media_job.DownloadEvidence) u32 {
         const log = @import("metawork_log_contract");
         const sink = self.agent_runtime.log_sink orelse return wire.HOST_FAILED;
-        const tool = generate_video.name;
+        const tool = job.name;
+        const level: log.Level = if (reason == .cancelled) .info else .@"error";
+        if (download.attempts == 0) {
+            sink.record(level, .@"host_tool.failed", .{
+                .task_id = self.task_id,
+                .run_id = run_id,
+                .tool = log.literal(tool),
+                .reason = std.meta.activeTag(reason),
+                .origin = reason.origin(),
+            });
+            return wire.HOST_FAILED;
+        }
         const answered = download.http_status != null and download.transport_error == null;
         const origin: log.Origin = if (reason == .download_failed and answered) .external_service else reason.origin();
-        sink.record(if (reason == .cancelled) .info else .@"error", .@"host_tool.failed", .{
+        sink.record(level, .@"host_tool.failed", .{
             .task_id = self.task_id,
             .run_id = run_id,
             .tool = log.literal(tool),
@@ -3551,29 +3580,29 @@ pub const Session = struct {
         return wire.HOST_FAILED;
     }
 
-    pub fn releaseVideoResult(context: ?*anyopaque, out: ?*wire.OwnedBytesV1) callconv(.c) void {
+    pub fn releaseMediaJobResult(context: ?*anyopaque, out: ?*wire.OwnedBytesV1) callconv(.c) void {
         const runtime: *Runtime = @ptrCast(@alignCast(context orelse return));
         const result_out = out orelse return;
         const ptr = result_out.ptr orelse return;
         if (!isStaticFailure(ptr)) {
-            runtime.allocator.destroy(@as(*VideoResultBuffer, @ptrCast(ptr)));
-            const previous = runtime.video_results_outstanding.fetchSub(1, .acq_rel);
+            runtime.allocator.destroy(@as(*MediaJobResultBuffer, @ptrCast(ptr)));
+            const previous = runtime.media_job_results_outstanding.fetchSub(1, .acq_rel);
             std.debug.assert(previous > 0);
         }
         result_out.* = emptyOwnedBytes();
     }
 
-    /// GenerateVideo calls run side by side: a video holds no more than its
-    /// JSON buffer and streams to its file, and the gateway bounds an
-    /// account's jobs. Once a call of the Run submitted a job whose video it
-    /// did not get, later calls are not sent rather than submit another that
-    /// may be charged again.
-    fn performVideo(self: *Session, arguments: wire.BytesViewV1, download: *generate_video.DownloadEvidence, reason: *?image_generation.Reason) VideoGenerationOutcome {
-        if (arguments.len > generate_video.max_arguments_bytes) return .{ .failed = .invalid_arguments };
+    /// A job's calls run side by side: each holds no more than its JSON
+    /// buffer and streams to its file, and the gateway bounds an account's
+    /// jobs. Once a call of the Run submitted a job whose file it did not
+    /// get, later calls of the tool are not sent rather than submit another
+    /// that may be charged again.
+    fn performMediaJob(self: *Session, comptime tool: media_job.Tool, jobs: *MediaJobs, arguments: wire.BytesViewV1, download: *media_job.DownloadEvidence, reason: *?image_generation.Reason) MediaJobOutcome {
+        if (arguments.len > tool.maxArgumentsBytes()) return .{ .failed = .invalid_arguments };
         const bytes = sdk.borrowedBytes(arguments) catch return .{ .failed = .invalid_arguments };
         const runtime = self.agent_runtime;
         const allocator = runtime.allocator;
-        const prompt = generate_video.prompt(allocator, bytes) catch |err|
+        const prompt = media_job.prompt(tool, allocator, bytes) catch |err|
             return .{ .failed = if (err == error.OutOfMemory) .capacity else .invalid_arguments };
         defer allocator.free(prompt);
         self.lock();
@@ -3581,11 +3610,11 @@ pub const Session = struct {
             self.unlock();
             return .{ .failed = .cancelled };
         }
-        const input = self.run_video orelse {
+        const input = jobs.input orelse {
             self.unlock();
             return .{ .failed = .unavailable };
         };
-        if (self.video_uncertain) {
+        if (jobs.uncertain) {
             self.unlock();
             reason.* = .previous_outcome_unknown;
             return .{ .failed = .not_sent };
@@ -3596,20 +3625,20 @@ pub const Session = struct {
         }
         var call: image_generation.Call = .{
             .cancellation = image_http.Cancellation.init(input.transport),
-            .deadline_ns = std.Io.Timestamp.now(runtime.io, .awake).nanoseconds + generate_video.timeout_ns,
+            .deadline_ns = std.Io.Timestamp.now(runtime.io, .awake).nanoseconds + media_job.timeout_ns,
             .io = runtime.io,
         };
         defer reason.* = call.reason;
-        self.video_calls.append(&call.node);
+        jobs.calls.append(&call.node);
         self.generated += 1;
         self.unlock();
         var settled: enum { saved, refused, other } = .other;
         defer {
             self.lock();
-            self.video_calls.remove(&call.node);
+            jobs.calls.remove(&call.node);
             if (settled != .saved) self.generated -= 1;
             // A refused job made nothing; any other one may be charged.
-            if (call.sent and settled == .other) self.video_uncertain = true;
+            if (call.sent and settled == .other) jobs.uncertain = true;
             self.unlock();
         }
         const watchdog = std.Thread.spawn(.{}, image_generation.Call.watchdog, .{&call}) catch return .{ .failed = .capacity };
@@ -3617,7 +3646,7 @@ pub const Session = struct {
             call.finished.store(true, .release);
             watchdog.join();
         }
-        const outcome = generate_video.perform(allocator, input, prompt, &call, download);
+        const outcome = media_job.perform(tool, allocator, input, prompt, &call, download);
         settled = switch (outcome) {
             .saved => .saved,
             .failed => |failure| if (failure == .provider_rejected) .refused else .other,
@@ -5269,8 +5298,10 @@ fn setTerminationSignalLocked(self: *Session, signal: TerminationSignal) void {
         runtime.vision_budget.endStop(runtime.io);
     }
     for (self.delivery_calls) |call| if (call) |active| active.store(true, .release);
-    var video_calls = calls(image_generation.Call, &self.video_calls);
-    while (video_calls.next()) |active| active.cancellation.request();
+    for ([_]*MediaJobs{ &self.video_jobs, &self.audio_jobs }) |jobs| {
+        var job_calls = calls(image_generation.Call, &jobs.calls);
+        while (job_calls.next()) |active| active.cancellation.request();
+    }
     // A ManageScheduledTasks or ManageMemory call stops waiting for the
     // Host's answer.
     if (self.scheduled_tasks_wait != null or self.memory_wait != null) self.broadcast();

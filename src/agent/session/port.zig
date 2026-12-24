@@ -23,7 +23,7 @@ const checkpoint_restore = @import("agent_checkpoint_restore");
 const event_pump = @import("event_pump");
 const delivery = @import("agent_present_files");
 const sdk = @import("metask_agentcore");
-const generate_video = @import("../generate_video.zig");
+const media_job = @import("../media_job.zig");
 const mcp_manage = @import("../mcp_manage.zig");
 const scheduled_tasks = @import("../scheduled_tasks.zig");
 const manage_memory = @import("../manage_memory.zig");
@@ -303,7 +303,8 @@ pub const SessionPort = struct {
             ?surface.ImageGenerationRunInput,
             ?delivery.Input,
             ?mcp_manage.Input,
-            ?generate_video.Input,
+            ?media_job.Input,
+            ?media_job.Input,
             ?@import("../view_image.zig").Input,
             ?@import("../read_office.zig").Input,
             ?scheduled_tasks.Input,
@@ -447,22 +448,22 @@ pub const SessionPort = struct {
         image_input: ?surface.ImageGenerationRunInput,
         delivery_input: ?delivery.Input,
         mcp_input: ?mcp_manage.Input,
-        video_input: ?generate_video.Input,
+        video_input: ?media_job.Input,
     ) Allocating!u64 {
         return self.prepareRunWithVision(input, image_input, delivery_input, mcp_input, video_input, null);
     }
 
-    pub fn prepareRunWithVision(self: SessionPort, input: surface.RunInput, image_input: ?surface.ImageGenerationRunInput, delivery_input: ?delivery.Input, mcp_input: ?mcp_manage.Input, video_input: ?generate_video.Input, vision: ?@import("../view_image.zig").Input) Allocating!u64 {
+    pub fn prepareRunWithVision(self: SessionPort, input: surface.RunInput, image_input: ?surface.ImageGenerationRunInput, delivery_input: ?delivery.Input, mcp_input: ?mcp_manage.Input, video_input: ?media_job.Input, vision: ?@import("../view_image.zig").Input) Allocating!u64 {
         return self.prepareRunWithReaders(input, image_input, delivery_input, mcp_input, video_input, vision, null);
     }
 
-    pub fn prepareRunWithReaders(self: SessionPort, input: surface.RunInput, image_input: ?surface.ImageGenerationRunInput, delivery_input: ?delivery.Input, mcp_input: ?mcp_manage.Input, video_input: ?generate_video.Input, vision: ?@import("../view_image.zig").Input, office: ?@import("../read_office.zig").Input) Allocating!u64 {
-        return self.prepareRunWithSchedule(input, image_input, delivery_input, mcp_input, video_input, vision, office, null, null);
+    pub fn prepareRunWithReaders(self: SessionPort, input: surface.RunInput, image_input: ?surface.ImageGenerationRunInput, delivery_input: ?delivery.Input, mcp_input: ?mcp_manage.Input, video_input: ?media_job.Input, vision: ?@import("../view_image.zig").Input, office: ?@import("../read_office.zig").Input) Allocating!u64 {
+        return self.prepareRunWithSchedule(input, image_input, delivery_input, mcp_input, video_input, null, vision, office, null, null);
     }
 
     /// `memory` given, the Run may use memory; absent, ManageMemory is left
     /// out of the Run's tools.
-    pub fn prepareRunWithSchedule(self: SessionPort, input: surface.RunInput, image_input: ?surface.ImageGenerationRunInput, delivery_input: ?delivery.Input, mcp_input: ?mcp_manage.Input, video_input: ?generate_video.Input, vision: ?@import("../view_image.zig").Input, office: ?@import("../read_office.zig").Input, scheduled: ?scheduled_tasks.Input, memory: ?manage_memory.Input) Allocating!u64 {
+    pub fn prepareRunWithSchedule(self: SessionPort, input: surface.RunInput, image_input: ?surface.ImageGenerationRunInput, delivery_input: ?delivery.Input, mcp_input: ?mcp_manage.Input, video_input: ?media_job.Input, audio_input: ?media_job.Input, vision: ?@import("../view_image.zig").Input, office: ?@import("../read_office.zig").Input, scheduled: ?scheduled_tasks.Input, memory: ?manage_memory.Input) Allocating!u64 {
         return self.vtable.prepare_run_with_tools(
             self.context,
             input,
@@ -470,6 +471,7 @@ pub const SessionPort = struct {
             delivery_input,
             mcp_input,
             video_input,
+            audio_input,
             vision,
             office,
             scheduled,
