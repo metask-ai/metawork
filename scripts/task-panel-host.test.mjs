@@ -380,6 +380,48 @@ test("a change the Host does not take as an output is not offered as one", async
   );
 });
 
+test("text selected in the conversation leaves a reviewed file its own menu", async (ctx) => {
+  window.Range.prototype.getClientRects = () => [
+    new window.DOMRect(10, 20, 30, 10),
+  ];
+  ctx.after(() => delete window.Range.prototype.getClientRects);
+  await renderApp(ctx);
+  await openReview();
+  const message = document.querySelector(
+    ".ai-conversation-viewport [data-quote-source]",
+  );
+  assert.ok(message !== null, "the conversation has text to quote");
+  document.getSelection().selectAllChildren(message);
+  const menus = () =>
+    [".selection-quote-menu", ".file-menu"].map(
+      (menu) => document.querySelector(menu) !== null,
+    );
+  const press = (element) =>
+    act(async () => fireEvent.keyDown(element, { key: "F10", shiftKey: true }));
+  // The key alone asks for the menu of the selection.
+  await press(document.body);
+  await waitFor(() => assert.deepEqual(menus(), [true, false]));
+  await act(async () =>
+    fireEvent.keyDown(document.activeElement, { key: "Escape" }),
+  );
+  await waitFor(() => assert.deepEqual(menus(), [false, false]));
+  // On a file it asks for the file's, by the key and by the button.
+  const toggle = changedFile().querySelector(".file-change-toggle");
+  document.getSelection().selectAllChildren(message);
+  await press(toggle);
+  await waitFor(() => assert.deepEqual(menus(), [false, true]));
+  await act(async () =>
+    fireEvent.keyDown(document.activeElement, { key: "Escape" }),
+  );
+  await waitFor(() => assert.deepEqual(menus(), [false, false]));
+  document.getSelection().selectAllChildren(message);
+  await act(async () => {
+    fireEvent.mouseDown(toggle, { button: 2 });
+    fireEvent.contextMenu(toggle, { clientX: 15, clientY: 25 });
+  });
+  await waitFor(() => assert.deepEqual(menus(), [false, true]));
+});
+
 test("while the session takes no commands a reviewed file offers nothing, and does again as soon as it recovers", async (ctx) => {
   const app = await renderApp(ctx);
   await openReview();
