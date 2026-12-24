@@ -329,7 +329,7 @@ Windows 的审批专用真实 Core/桌面链路入口为设置 `METAWORK_APPROVA
 
 ### GenerateAudio 验证
 
-`zig build test-generate-audio` 用同样的组成和 Metask 音频 HTTP fixture 验证 `GenerateAudio`；`zig build test-generate-audio-unit` 用脚本化 transport 覆盖每一种失败的唯一结果。fixture 只接受合同规定的四个请求字段，文件由另一个服务器提供，并断言下载请求不带任何凭据。覆盖提交、查询（含瞬时失败）、下载、读到一半断开后重新下载、网址过期、内容不是 MP3、超过大小上限、写入目录不可用、查询和下载期间停止、结果未知后同 Run 的重复调用，每种情况都断言工作区只有一个完整文件或没有文件，日志和工具结果不出现文件网址；另覆盖停止和超限经执行进程的路径，以及旧 Host Tool 集合 checkpoint 有或无 Write grant 的恢复。Product 入口在人工审批模式下接纳 Run，断言不出审批卡、成果类型是音频、历史里没有执行配置。
+`zig build test-generate-audio` 用同样的组成和 Metask 音频 HTTP fixture 验证 `GenerateAudio`；`zig build test-generate-audio-unit` 用脚本化 transport 覆盖每一种失败的唯一结果。fixture 只接受合同规定的四个请求字段，文件由另一个服务器提供，并断言下载请求不带任何凭据。覆盖提交、查询（含瞬时失败）、下载、读到一半断开后重新下载、网址过期、内容不是 MP3、超过大小上限、写入目录不可用、查询和下载期间停止、结果未知后同 Run 的重复调用，每种情况都断言工作区只有一个完整文件或没有文件，日志和工具结果不出现文件网址；文件名覆盖本机时间、读不到时区时用 UTC、名字已被文件或文件夹占用、同一秒多个和并发保存，已有文件内容不变，视频仍是随机名；另覆盖停止和超限经执行进程的路径，以及旧 Host Tool 集合 checkpoint 有或无 Write grant 的恢复。Product 入口在人工审批模式下接纳 Run，断言不出审批卡、成果类型是音频、历史里没有执行配置。
 
 播放器由 `scripts/reply-audio.test.mjs` 覆盖读取时机、播放、拖动、键盘、互相暂停、失败重试、额度不足、旧版本副本与右栏预览。jsdom 不解码，四种格式能否播放须在真实 WebView2 与 WKWebView 中各播放一次，并检查点击后才读取的那一段能否直接出声。真实服务验收须使用实际 Metask 模型和账号授权，观察生成终态、文件字节和成果记录。
 

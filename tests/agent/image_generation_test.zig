@@ -3003,7 +3003,7 @@ fn mediaJobOutput(main_thread_id: std.Thread.Id, root: []const u8, place: media_
         .kind = .manual,
         .canonical_root = root,
         .trust = .explicitly_trusted,
-    }, place);
+    }, place, .{});
 }
 
 fn onlyVideoPath(h: *Harness) ![]u8 {
@@ -3939,6 +3939,7 @@ fn expectAudioRun(h: *Harness, session: anytype, case: AudioCase) !void {
     defer if (path) |value| std.testing.allocator.free(value);
     try std.testing.expectEqual(case.saved, try savedFiles(h, "generated-audio", ".mp3", &path));
     if (path) |value| {
+        try std.testing.expect(namedByTime(value));
         const original = try std.Io.Dir.cwd().readFileAlloc(io, options.mp3_path, std.testing.allocator, .limited(8192));
         defer std.testing.allocator.free(original);
         const saved = try h.tmp.dir.readFileAlloc(io, value, std.testing.allocator, .limited(8192));
@@ -4032,6 +4033,125 @@ test "GenerateAudio reports a filesystem output failure when its destination dir
     const failure = port.commit_fn(port.context, &bytes, null, &cancel).failed;
     try std.testing.expect(failure == .output_failed);
     try std.testing.expectEqual(.environment, failure.origin());
+}
+
+/// A clock that stands still: a second with as many files in it as wanted.
+const StoppedClock = struct {
+    /// 2026-12-24 03:52:30 UTC.
+    reading: media_job_output.Clock.Reading = .{ .unix_seconds = 1_798_084_350, .utc_offset_seconds = 8 * std.time.s_per_hour },
+
+    fn read(context: ?*anyopaque, _: std.Io) media_job_output.Clock.Reading {
+        const self: *StoppedClock = @ptrCast(@alignCast(context.?));
+        return self.reading;
+    }
+
+    fn save(self: *StoppedClock, root: []const u8, place: media_job_output.Place, body: []const u8) !agent.MediaJobReceipt {
+        var output = try mediaJobOutput(0, root, place);
+        defer output.deinit();
+        output.clock = .{ .context = self, .read_fn = read };
+        var bytes = std.Io.Reader.fixed(body);
+        var cancel: agent.CompletionCancellation = .{};
+        const port = output.port();
+        const outcome = port.commit_fn(port.context, &bytes, null, &cancel);
+        return if (outcome == .saved) outcome.saved else error.TestUnexpectedResult;
+    }
+};
+
+/// Whether `path` is a file GenerateAudio named: its directory, the date and
+/// the time, and nothing after them.
+fn namedByTime(path: []const u8) bool {
+    const shape = "generated-audio/audio-00000000-000000.mp3";
+    if (path.len != shape.len) return false;
+    for (path, shape) |byte, expected| if (if (expected == '0') !std.ascii.isDigit(byte) else byte != expected) return false;
+    return true;
+}
+
+test "GenerateAudio names its file by the local time it was saved, by UTC when that is unknown, and GenerateVideo stays random" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var clock: StoppedClock = .{};
+    for ([_]struct { ?i32, []const u8 }{
+        .{ 8 * std.time.s_per_hour, "generated-audio/audio-20261224-115230.mp3" },
+        // The day before, and a zone that is not a whole hour off.
+        .{ -5 * std.time.s_per_hour, "generated-audio/audio-20261223-225230.mp3" },
+        .{ 5 * std.time.s_per_hour + 45 * std.time.s_per_min, "generated-audio/audio-20261224-093730.mp3" },
+        .{ null, "generated-audio/audio-20261224-035230.mp3" },
+    }) |case| {
+        clock.reading.utc_offset_seconds = case[0];
+        const saved = try clock.save(root, media_job_output.audio, "sixteen bytes or more");
+        try std.testing.expectEqualStrings(case[1], saved.pathView());
+        const contents = try tmp.dir.readFileAlloc(std.testing.io, case[1], std.testing.allocator, .limited(64));
+        defer std.testing.allocator.free(contents);
+        try std.testing.expectEqualStrings("sixteen bytes or more", contents);
+    }
+    // A clock that says nothing sensible still names a file.
+    for ([_]media_job_output.Clock.Reading{
+        .{ .unix_seconds = 0, .utc_offset_seconds = -8 * std.time.s_per_hour },
+        .{ .unix_seconds = std.math.maxInt(u64), .utc_offset_seconds = 14 * std.time.s_per_hour },
+    }, [_][]const u8{ "generated-audio/audio-19700101-000000.mp3", "generated-audio/audio-99991231-235959.mp3" }) |reading, expected| {
+        clock.reading = reading;
+        try std.testing.expectEqualStrings(expected, (try clock.save(root, media_job_output.audio, "sixteen bytes or more")).pathView());
+    }
+    const video = try clock.save(root, media_job_output.videos, "sixteen bytes or more");
+    const name = video.pathView();
+    try std.testing.expectEqual("generated-videos/video-".len + 32 + ".mp4".len, name.len);
+    for (name["generated-videos/video-".len..][0..32]) |byte| try std.testing.expect(std.mem.indexOfScalar(u8, "0123456789abcdef", byte) != null);
+}
+
+test "GenerateAudio gives the files of one second names of their own and replaces none" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    // The user's own file, and a folder, have the first name and the third.
+    try tmp.dir.createDirPath(io, "generated-audio/audio-20261224-115230-3.mp3");
+    try tmp.dir.writeFile(io, .{ .sub_path = "generated-audio/audio-20261224-115230.mp3", .data = "the user's own" });
+    var clock: StoppedClock = .{};
+    try std.testing.expectEqualStrings("generated-audio/audio-20261224-115230-2.mp3", (try clock.save(root, media_job_output.audio, "the second of its second")).pathView());
+    try std.testing.expectEqualStrings("generated-audio/audio-20261224-115230-4.mp3", (try clock.save(root, media_job_output.audio, "the fourth of its second")).pathView());
+
+    // Saved side by side, each has a name nobody else has.
+    const Saver = struct {
+        clock: *StoppedClock,
+        root: []const u8,
+        body: [32]u8,
+        saved: ?agent.MediaJobReceipt = null,
+        fn run(self: *@This()) void {
+            self.saved = self.clock.save(self.root, media_job_output.audio, &self.body) catch null;
+        }
+    };
+    var savers: [4]Saver = undefined;
+    var threads: [savers.len]std.Thread = undefined;
+    for (&savers, 0..) |*saver, index| saver.* = .{ .clock = &clock, .root = root, .body = @splat('a' + @as(u8, @intCast(index))) };
+    for (&threads, &savers) |*thread, *saver| thread.* = try std.Thread.spawn(.{}, Saver.run, .{saver});
+    for (threads) |thread| thread.join();
+    for (&savers) |*saver| {
+        const saved = saver.saved orelse return error.TestUnexpectedResult;
+        const contents = try tmp.dir.readFileAlloc(io, saved.pathView(), std.testing.allocator, .limited(64));
+        defer std.testing.allocator.free(contents);
+        try std.testing.expectEqualStrings(&saver.body, contents);
+    }
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "", "the user's own" },
+        .{ "-2", "the second of its second" },
+        .{ "-4", "the fourth of its second" },
+    }) |kept| {
+        const path = try std.fmt.allocPrint(std.testing.allocator, "generated-audio/audio-20261224-115230{s}.mp3", .{kept[0]});
+        defer std.testing.allocator.free(path);
+        const contents = try tmp.dir.readFileAlloc(io, path, std.testing.allocator, .limited(64));
+        defer std.testing.allocator.free(contents);
+        try std.testing.expectEqualStrings(kept[1], contents);
+    }
+    // Eight names in all, and no temporary file.
+    var directory = try tmp.dir.openDir(io, "generated-audio", .{ .iterate = true });
+    defer directory.close(io);
+    var entries = directory.iterate();
+    var found: usize = 0;
+    while (try entries.next(io)) |entry| : (found += 1) try std.testing.expect(std.mem.endsWith(u8, entry.name, ".mp3"));
+    try std.testing.expectEqual(@as(usize, 8), found);
 }
 
 test "GenerateAudio canonical Core restores the previous nine Host tools with or without a Write grant" {
@@ -4679,7 +4799,10 @@ fn expectProductMediaJob(comptime tool: enum { video, audio }, over_link: bool) 
     } else return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, if (tool == .video) 1 else 0), approvals);
     // The saved file, anchored in the page, and nothing left to answer.
-    if (tool == .video) saved_path = try onlyVideoPath(&h) else try std.testing.expectEqual(@as(usize, 1), try savedFiles(&h, "generated-audio", ".mp3", &saved_path));
+    if (tool == .video) saved_path = try onlyVideoPath(&h) else {
+        try std.testing.expectEqual(@as(usize, 1), try savedFiles(&h, "generated-audio", ".mp3", &saved_path));
+        try std.testing.expect(namedByTime(saved_path.?));
+    }
     try std.testing.expectEqual(bytes.len, (try h.tmp.dir.statFile(std.testing.io, saved_path.?, .{})).size);
     const page = try readMediaTaskPage(&control, task_id, @tagName(tool));
     try std.testing.expect(page.delivery_request == null);

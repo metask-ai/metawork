@@ -1454,6 +1454,12 @@ pub const SystemTimeZone = struct {
         const name = self.read_fn(self.context, &buffer) orelse return null;
         return std.meta.stringToEnum(product_schedule.TimeZone, name);
     }
+
+    /// How far local time is ahead of UTC at that moment. Any thread may ask
+    /// when any may read the name.
+    pub fn utcOffsetSeconds(self: SystemTimeZone, unix_seconds: u64) ?i32 {
+        return product_schedule.localParts(self.zone() orelse return null, unix_seconds).offset_seconds;
+    }
 };
 
 /// A one-shot wall-clock timer for unattended approval waits, armed at a
@@ -14890,6 +14896,8 @@ test "ManageScheduledTasks creates, lists, changes, pauses and deletes through t
         }
     };
     control.system_time_zone = .{ .read_fn = Zones.read };
+    try std.testing.expectEqual(@as(?i32, 8 * 3600), control.system_time_zone.utcOffsetSeconds(clock.now));
+    try std.testing.expectEqual(@as(?i32, null), (SystemTimeZone{}).utcOffsetSeconds(clock.now));
     const binding = TestSupport.scheduledBinding(&control);
     const run: task_runtime.Runtime.ScheduledTasksRun = .{
         .interactive = true,

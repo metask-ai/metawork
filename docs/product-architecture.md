@@ -195,7 +195,7 @@ Manual、Scheduled 首次创建及后续 Run、自动 follow-up 共用图片准�
 
 Product 的每 Run owned 图片 candidate 与输出 effect 在准备失败、回滚或执行结束后按所有权释放。Agent 的执行副本在 callback/I/O 静止后清零；Product 的独立投影清理副本须等该 Task 的 worker 静止且该 Run canonical event drain 已完成，先清洗已知产品投影再清零释放。增量文本、工具字段、权限记录、review、标题及终态诊断同时覆盖对话和图片 credential；未决文本后缀不能因新增凭据类型而提前公开。上述图片配置、secret 和 effect owner 都是临时执行数据，不进入历史或 checkpoint；恢复后的新 Run 重新取得当前配置。
 
-交互 Task 在相同 Run 接纳边界准备视频配置，并与图片、文件交付一同交给 Agent。视频配置、下载 effect 和凭据遵守同一冻结、续期、脱敏和释放规则。成片在 owning Workspace 内限量暂存并排他发布，保存成功后经与呈现相同的 Workspace 文件检查成为所属 Run 的成果；`DeliverFile` 的可信回执进入同一种成果记录。远端任务由 Metask 网关持有，本地等待和下载归当次 Run。音频使用同一种执行配置和落盘方式，固定目录是 `generated-audio/`。它与图片一样不需要有人审批，所以每个 Run 都准备，包括定时任务；视频要先问人，只在交互 Task 准备。
+交互 Task 在相同 Run 接纳边界准备视频配置，并与图片、文件交付一同交给 Agent。视频配置、下载 effect 和凭据遵守同一冻结、续期、脱敏和释放规则。成片在 owning Workspace 内限量暂存并排他发布，保存成功后经与呈现相同的 Workspace 文件检查成为所属 Run 的成果；`DeliverFile` 的可信回执进入同一种成果记录。远端任务由 Metask 网关持有，本地等待和下载归当次 Run。音频使用同一种执行配置和落盘方式，固定目录是 `generated-audio/`。音频按保存时的本机时间命名为 `audio-YYYYMMDD-HHMMSS.mp3`，时区用系统当前的 IANA 时区，读不到时用 UTC；名字已被占用（包括用户自己的文件和并发保存）时依次加 `-2`、`-3`，从不替换已有文件。视频沿用随机名。它与图片一样不需要有人审批，所以每个 Run 都准备，包括定时任务；视频要先问人，只在交互 Task 准备。
 
 图片输出的 Workspace authority 由 Product 在 Run admission 校验并冻结，Application 文件 effect 只复制执行所需的 Workspace identity、epoch 与有界 canonical root，不保存可变 Task/Workspace 指针。捕获不打开目录或预创建文件；Agent 只借用窄 output port，Application 对象必须存活到全部调用与文件 I/O 静止。实际效果在 worker 上按 §4.3 的方式打开 Workspace 根目录，再以 no-follow 打开固定子目录并检查句柄类型，拒绝 symlink/reparse 跳转；Host 在固定 `generated-images/` 内以随机名称独占创建文件，不覆盖既存文件，名称冲突只在同一次落盘中有界换名。文件名和 receipt 在写入前准备，完整写入、同步、命名文件及目录身份复核均在关闭前完成，关闭后返回 committed receipt。该结果不承诺崩溃持久性或对任意 Workspace 写入者的完整原子隔离。
 

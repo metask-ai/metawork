@@ -7,9 +7,77 @@ const workspace = @import("metawork_product_workspace");
 const output_file = @import("app_output_file");
 
 /// Where a tool's files go in the Workspace, and what they are called.
-pub const Place = struct { directory: []const u8, prefix: []const u8, extension: []const u8 };
-pub const videos: Place = .{ .directory = "generated-videos", .prefix = "video", .extension = ".mp4" };
-pub const audio: Place = .{ .directory = "generated-audio", .prefix = "audio", .extension = ".mp3" };
+pub const Place = struct {
+    directory: []const u8,
+    prefix: []const u8,
+    extension: []const u8,
+    name: enum {
+        /// Random, so no two are the same.
+        random,
+        /// When it was saved, by the clock on the wall:
+        /// `audio-20261224-115230.mp3`. Those of one second are told apart by
+        /// `-2`, `-3` and so on after it.
+        saved_at,
+    },
+
+    fn fileName(self: Place, buffer: *[64]u8, random: [16]u8, saved: Clock.Reading, copy: u32) []const u8 {
+        var writer: std.Io.Writer = .fixed(buffer);
+        // The buffer holds the longest name of either kind.
+        self.writeName(&writer, random, saved, copy) catch unreachable;
+        return writer.buffered();
+    }
+
+    fn writeName(self: Place, writer: *std.Io.Writer, random: [16]u8, saved: Clock.Reading, copy: u32) std.Io.Writer.Error!void {
+        switch (self.name) {
+            .random => try writer.print("{s}-{x}", .{ self.prefix, random }),
+            .saved_at => {
+                const wall: std.time.epoch.EpochSeconds = .{ .secs = saved.wallSeconds() };
+                const year_day = wall.getEpochDay().calculateYearDay();
+                const month_day = year_day.calculateMonthDay();
+                const time = wall.getDaySeconds();
+                try writer.print("{s}-{d:0>4}{d:0>2}{d:0>2}-{d:0>2}{d:0>2}{d:0>2}", .{
+                    self.prefix,            year_day.year,             month_day.month.numeric(),   month_day.day_index + 1,
+                    time.getHoursIntoDay(), time.getMinutesIntoHour(), time.getSecondsIntoMinute(),
+                });
+                if (copy > 1) try writer.print("-{d}", .{copy});
+            },
+        }
+        try writer.writeAll(self.extension);
+    }
+};
+pub const videos: Place = .{ .directory = "generated-videos", .prefix = "video", .extension = ".mp4", .name = .random };
+pub const audio: Place = .{ .directory = "generated-audio", .prefix = "audio", .extension = ".mp3", .name = .saved_at };
+
+/// Far more files than one second saves. Past it something else is wrong with
+/// the directory, and the save fails rather than try for ever.
+const max_same_second = 1_000;
+
+/// The clock a file is named by. It is read on the worker that saves.
+pub const Clock = struct {
+    context: ?*anyopaque = null,
+    read_fn: *const fn (?*anyopaque, std.Io) Reading = utc,
+
+    pub const Reading = struct {
+        unix_seconds: u64,
+        /// How far the computer's own time is ahead of UTC at that moment.
+        /// Null when the system does not say, and UTC is used.
+        utc_offset_seconds: ?i32 = null,
+
+        /// What the clock on the wall shows, counted as if it were UTC.
+        fn wallSeconds(self: Reading) u64 {
+            const last_of_9999 = 253_402_300_799;
+            return @intCast(std.math.clamp(@as(i64, @intCast(@min(self.unix_seconds, last_of_9999))) + (self.utc_offset_seconds orelse 0), 0, last_of_9999));
+        }
+    };
+
+    pub fn unixSeconds(io: std.Io) u64 {
+        return @intCast(std.math.clamp(@divFloor(std.Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_s), 0, std.math.maxInt(i64)));
+    }
+
+    fn utc(_: ?*anyopaque, io: std.Io) Reading {
+        return .{ .unix_seconds = unixSeconds(io) };
+    }
+};
 
 pub const Output = struct {
     allocator: std.mem.Allocator,
@@ -17,12 +85,13 @@ pub const Output = struct {
     main_thread_id: std.Thread.Id,
     root: []u8,
     place: Place,
+    clock: Clock,
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, main_thread_id: std.Thread.Id, authority: workspace.TaskAuthority, place: Place) !Output {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, main_thread_id: std.Thread.Id, authority: workspace.TaskAuthority, place: Place, clock: Clock) !Output {
         if (authority.id == 0 or authority.epoch == 0 or authority.canonical_root.len > std.Io.Dir.max_path_bytes or
             !std.fs.path.isAbsolute(authority.canonical_root) or !std.unicode.utf8ValidateSlice(authority.canonical_root)) return error.InvalidAuthority;
         for (authority.canonical_root) |byte| if (std.ascii.isControl(byte)) return error.InvalidAuthority;
-        return .{ .allocator = allocator, .io = io, .main_thread_id = main_thread_id, .root = try allocator.dupe(u8, authority.canonical_root), .place = place };
+        return .{ .allocator = allocator, .io = io, .main_thread_id = main_thread_id, .root = try allocator.dupe(u8, authority.canonical_root), .place = place, .clock = clock };
     }
 
     pub fn port(self: *Output) agent.MediaJobOutput {
@@ -63,12 +132,8 @@ pub const Output = struct {
         if (directory_identity.kind != .directory) return error.DirectoryChanged;
         var random: [16]u8 = undefined;
         try std.Io.randomSecure(self.io, &random);
-        var name_storage: [64]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_storage, "{s}-{x}{s}", .{ self.place.prefix, random, self.place.extension });
         var temp_storage: [72]u8 = undefined;
-        const temp = try std.fmt.bufPrint(&temp_storage, "{s}.partial", .{name});
-        var path_storage: [96]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_storage, "{s}/{s}", .{ directory_name, name });
+        const temp = try std.fmt.bufPrint(&temp_storage, "{s}-{x}{s}.partial", .{ self.place.prefix, random, self.place.extension });
 
         const file = try directory.createFile(self.io, temp, .{ .read = true, .exclusive = true, .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600) });
         const created = file.stat(self.io) catch {
@@ -78,10 +143,22 @@ pub const Output = struct {
         const written = self.write(file, reader, cancellation);
         file.close(self.io);
         const size = written catch |err| return self.cleanup(directory, temp, created, err);
-        const receipt = agent.MediaJobReceipt.init(path, size) catch |err| return self.cleanup(directory, temp, created, err);
-        self.publish(directory, root_identity, directory_identity, temp, name, created, size, cancellation) catch |err|
-            return self.cleanup(directory, temp, created, err);
-        return receipt;
+        const saved = self.clock.read_fn(self.clock.context, self.io);
+        var copy: u32 = 1;
+        while (true) : (copy += 1) {
+            var name_storage: [64]u8 = undefined;
+            const name = self.place.fileName(&name_storage, random, saved, copy);
+            var path_storage: [96]u8 = undefined;
+            const path = std.fmt.bufPrint(&path_storage, "{s}/{s}", .{ directory_name, name }) catch |err| return self.cleanup(directory, temp, created, err);
+            const receipt = agent.MediaJobReceipt.init(path, size) catch |err| return self.cleanup(directory, temp, created, err);
+            self.publish(directory, root_identity, directory_identity, temp, name, created, size, cancellation) catch |err| {
+                // Publishing never replaces a file, so whoever has the name
+                // keeps it, and this one takes the next.
+                if (err == error.PathAlreadyExists and self.place.name == .saved_at and copy < max_same_second) continue;
+                return self.cleanup(directory, temp, created, err);
+            };
+            return receipt;
+        }
     }
 
     fn write(self: *Output, file: std.Io.File, reader: *std.Io.Reader, cancellation: *const agent.CompletionCancellation) !u64 {

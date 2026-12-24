@@ -12,6 +12,9 @@ const product_workspace = @import("metawork_product_workspace");
 const image_output = @import("image_output");
 const media_job_output = @import("media_job_output");
 
+/// What a generated file is named by.
+pub const Clock = media_job_output.Clock;
+
 pub const ProbeNotifier = struct {
     context: *anyopaque,
     notify_fn: *const fn (*anyopaque) void,
@@ -387,6 +390,8 @@ pub const Coordinator = struct {
     host: ?Host = null,
     /// Where a 401 on the Account token goes.
     unauthorized: ?account_contract.UnauthorizedReport = null,
+    /// What generated files are named by; UTC until it is set.
+    clock: Clock = .{},
 
     pub fn init(
         credentials: account_contract.CredentialSource,
@@ -410,6 +415,10 @@ pub const Coordinator = struct {
 
     pub fn setUnauthorizedReport(self: *Coordinator, report: account_contract.UnauthorizedReport) void {
         self.unauthorized = report;
+    }
+
+    pub fn setClock(self: *Coordinator, clock: Clock) void {
+        self.clock = clock;
     }
 
     pub fn setHost(self: *Coordinator, host: Host) void {
@@ -593,7 +602,7 @@ pub const Coordinator = struct {
         var prepared = self.prepareMedia(kind) orelse return null;
         defer prepared.candidate.deinit();
         const allocator = std.heap.c_allocator;
-        const output = media_job_output.Output.init(allocator, self.io, self.main_thread_id, workspace, place) catch return null;
+        const output = media_job_output.Output.init(allocator, self.io, self.main_thread_id, workspace, place, self.clock) catch return null;
         const owner = JobOwner.create(self, output, transport) orelse return null;
         var result: product_task.OwnedMediaJobExecution = .{
             .candidate = prepared.candidate.take(),
