@@ -181,6 +181,18 @@ pub const Cleaner = struct {
         }
     }
 
+    /// Stops the cleaner once it has taken everything it was asked to delete.
+    pub fn finishForTest(self: *Cleaner) !void {
+        while (true) {
+            self.mutex.lockUncancelable(self.io);
+            const left = self.pending.items.len;
+            self.mutex.unlock(self.io);
+            if (left == 0) break;
+            try self.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        self.shutdown();
+    }
+
     fn failed(self: *Cleaner, leftover: Leftover, err: anyerror) void {
         if (self.log_sink) |sink| sink.record(.warn, .@"storage.cleanup_failed", .{
             .leftover = leftover,
@@ -245,17 +257,9 @@ const Site = struct {
         control.setCleanupPort(self.cleaner.port());
     }
 
-    /// Stops the cleaner once it has taken everything it was asked to delete.
     fn stopCleaner(self: *Site, control: *product_control.Runtime) !void {
         control.setCleanupPort(null);
-        while (true) {
-            self.cleaner.mutex.lockUncancelable(io);
-            const left = self.cleaner.pending.items.len;
-            self.cleaner.mutex.unlock(io);
-            if (left == 0) break;
-            try io.sleep(.fromMilliseconds(1), .awake);
-        }
-        self.cleaner.shutdown();
+        try self.cleaner.finishForTest();
     }
 
     /// One start that does nothing but clean up.
@@ -356,19 +360,19 @@ const Site = struct {
         };
         return true;
     }
-
-    /// A link to a directory. Windows needs no privilege for a junction.
-    fn link(target: []const u8, path: []const u8) !void {
-        if (builtin.os.tag != .windows) return std.Io.Dir.symLinkAbsolute(io, target, path, .{ .is_directory = true });
-        const result = try std.process.run(testing.allocator, io, .{
-            .argv = &.{ "cmd.exe", "/d", "/c", "mklink", "/J", path, target },
-            .create_no_window = true,
-        });
-        defer testing.allocator.free(result.stdout);
-        defer testing.allocator.free(result.stderr);
-        try testing.expect(result.term == .exited and result.term.exited == 0);
-    }
 };
+
+/// A link to a directory. Windows needs no privilege for a junction.
+pub fn linkForTest(target: []const u8, path: []const u8) !void {
+    if (builtin.os.tag != .windows) return std.Io.Dir.symLinkAbsolute(io, target, path, .{ .is_directory = true });
+    const result = try std.process.run(testing.allocator, io, .{
+        .argv = &.{ "cmd.exe", "/d", "/c", "mklink", "/J", path, target },
+        .create_no_window = true,
+    });
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+    try testing.expect(result.term == .exited and result.term.exited == 0);
+}
 
 test "storage cleanup deletes with a Task its long results and its empty Workspace, and nothing of another's" {
     var site: Site = undefined;
@@ -533,8 +537,8 @@ test "storage cleanup deletes what earlier releases left, and only the links in 
     try Site.makeFile(updates, "0.3.8", "MetaWork-setup.exe");
     const inner = try std.fs.path.join(testing.allocator, &.{ updates, "0.3.8", "linked" });
     defer testing.allocator.free(inner);
-    try Site.link(outside, inner);
-    try Site.link(outside, site.fixture.paths.directory(.@"builtin-office"));
+    try linkForTest(outside, inner);
+    try linkForTest(outside, site.fixture.paths.directory(.@"builtin-office"));
     // Twice: nothing left to delete is no failure.
     for (0..2) |_| {
         try site.cleanOnce();

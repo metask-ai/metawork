@@ -5711,6 +5711,53 @@ test("transition T7 knows the earlier places of configuration files in one modul
 });
 
 /**
+ * Transition T8 (docs/transition-compatibility.md): the directory 0.3.11 kept
+ * copies of delivered files in is named only by its module, which only
+ * Application's composition reaches, and by the directory register, which
+ * keeps it closed to the Agent. Nothing keeps, reads or lists copies again.
+ */
+const earlierCopies = "src/app/earlier_output_copies.zig";
+
+function earlierCopiesViolations(file, source) {
+  if (file === earlierCopies) return [];
+  const code = zigWithoutTests(source).replace(/\/\/[^\n]*/gu, "");
+  return [
+    ...code.matchAll(
+      /\b(?:directory|get|path)\((?:[^()]*,\s*)?\.outputs\)|\bdata_directories\.Directory\.outputs\b/gu,
+    ),
+    ...(file === "src/app.zig"
+      ? code.matchAll(/\bearlier_output_copies\.(?!directory\(|zig"\);)/gu)
+      : code.matchAll(/\bearlier_output_copies\b/gu)),
+  ].map(([use]) => `${file}: ${use}`);
+}
+
+test("transition T8 names the output copies of 0.3.11 in one module", () => {
+  for (const file of zigFiles("src/"))
+    assert.deepEqual(earlierCopiesViolations(file, read(file)), [], file);
+  assert.match(read(earlierCopies), /return paths\.directory\(\.outputs\);/u);
+  // The cleaner alone is handed it, and it stays registered until it is gone.
+  assert.match(
+    read("src/app.zig"),
+    /const retired_directories = [^;]*earlier_output_copies\.directory\(&paths_state\)[^;]*;/u,
+  );
+  assert.match(read("src/app/data_directories.zig"), /^ {4}outputs,$/mu);
+  for (const [file, source] of [
+    ["src/app/stores.zig", "const root = paths.directory(.outputs);"],
+    ["src/app.zig", "const root = paths_state.directory(.outputs);"],
+    [
+      "src/app/stores.zig",
+      "const path = try data_directories.path(allocator, root, .outputs);",
+    ],
+    [
+      "src/app/stores.zig",
+      'const copies = @import("earlier_output_copies.zig");',
+    ],
+    ["src/app.zig", "earlier_output_copies.keep(io);"],
+  ])
+    assert.notDeepEqual(earlierCopiesViolations(file, source), [], source);
+});
+
+/**
  * Transition T3, the release identity migration
  * (docs/transition-compatibility.md): the identity 0.3.x releases ran as is
  * spelled only in its legacy module, and only Application's composition

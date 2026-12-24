@@ -31,7 +31,8 @@ pub const Directory = enum {
     /// As `account`.
     mcp,
     memory,
-    /// What each Run left in the files it delivered.
+    /// The copies of delivered files 0.3.11 kept; deleted at start
+    /// (earlier_output_copies.zig).
     outputs,
     /// Every user configuration file (config_files.zig).
     settings,

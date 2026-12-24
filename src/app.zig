@@ -90,6 +90,7 @@ const legacy_credentials = @import("app/identity_migration/legacy_import.zig");
 const legacy_credentials_enabled = builtin.os.tag == .macos and app_identity.artifact_kind == .release;
 const drafts_coordinator = @import("app/drafts_coordinator.zig");
 const storage_cleanup = @import("app/storage_cleanup.zig");
+const earlier_output_copies = @import("app/earlier_output_copies.zig");
 const fs_contract = @import("metawork_fs_contract");
 const fs_engine = @import("metawork_fs_engine");
 const product_feedback = @import("metawork_product_feedback");
@@ -1960,7 +1961,7 @@ pub fn run(init: std.process.Init) !void {
     app.platform.web_sites = &web_sites_state;
     app.drafts_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.drafts));
     app.drafts_directory = paths_state.directory(.drafts);
-    const retired_directories = [_][]const u8{ paths_state.directory(.updates), paths_state.directory(.@"builtin-office") };
+    const retired_directories = [_][]const u8{ paths_state.directory(.updates), paths_state.directory(.@"builtin-office"), earlier_output_copies.directory(&paths_state) };
     app.cleanup_places = .{
         .agentcore = paths_state.directory(.agentcore),
         .workspaces = paths_state.automaticWorkspaceSystemRoot(),
@@ -2577,6 +2578,7 @@ test {
     std.testing.refAllDecls(fs_clients);
     std.testing.refAllDecls(drafts_coordinator);
     std.testing.refAllDecls(storage_cleanup);
+    std.testing.refAllDecls(earlier_output_copies);
     std.testing.refAllDecls(office_skill_root);
     std.testing.refAllDecls(account_coordinator);
     std.testing.refAllDecls(metask_http_transport);
