@@ -19,6 +19,7 @@ import {
 } from "../../components/FileMenu.tsx";
 import { contextMenuProps } from "../../components/ui/context-menu-anchor.ts";
 import type { TaskPanelTab } from "./task-panel-state.ts";
+import type { WebPage } from "./web-pages.ts";
 
 function pathSegments(path: string): string[] {
   return path.split(/[\\/]/).filter(Boolean);
@@ -76,6 +77,15 @@ export function taskPanelTabLabels(tabs: TaskPanelTab[]): Map<string, string> {
   return labels;
 }
 
+/** The host an address names, for a page without a title. */
+function addressHost(address: string): string {
+  try {
+    return new URL(address).host || address;
+  } catch {
+    return address;
+  }
+}
+
 type TaskPanelProps = {
   title: string;
   listSearch?: ReactNode;
@@ -83,6 +93,10 @@ type TaskPanelProps = {
   activeTabId: string | null;
   /** The file a tab shows, whose menu its button opens. */
   fileOf?: (tab: TaskPanelTab) => MenuFile | null;
+  /** The web page of a tab that shows one. */
+  webPageOf?: (tab: TaskPanelTab) => WebPage | undefined;
+  /** Opens a tab for a web page; without it there is no button for one. */
+  onOpenWebPage?: (opener: HTMLButtonElement) => void;
   fileTreeOpen: boolean;
   onToggleFileTree: () => void;
   fileTree?: ReactNode;
@@ -110,6 +124,8 @@ function TaskPanelFrame({
   tabs: sessionTabs,
   activeTabId,
   fileOf,
+  webPageOf,
+  onOpenWebPage,
   fileTreeOpen,
   onToggleFileTree,
   fileTree,
@@ -190,6 +206,13 @@ function TaskPanelFrame({
 
   function labelFor(tab: TaskPanelTab): string {
     if (tab.kind === "outputs") return t("outputs.title");
+    if (tab.kind === "web") {
+      const page = webPageOf?.(tab);
+      return (
+        page?.title ||
+        (page?.address ? addressHost(page.address) : t("web_page.new_tab"))
+      );
+    }
     return tab.kind === "review"
       ? t("file_changes.review")
       : (labels.get(tab.tabId) ?? tab.displayPath);
@@ -276,7 +299,8 @@ function TaskPanelFrame({
                         ? t("outputs.all_files")
                         : "displayPath" in tab
                           ? tab.displayPath
-                          : label
+                          : // A page names itself; its address says what it is.
+                            (webPageOf?.(tab)?.address ?? label)
                     }
                     onFocus={() => setFocusedTabId(tab.tabId)}
                     onClick={() => onSelectTab(tab.tabId)}
@@ -298,7 +322,7 @@ function TaskPanelFrame({
                     ) : "displayPath" in tab ? (
                       <FileTypeIcon name={tab.displayPath} />
                     ) : (
-                      <Icon name="file-diff" />
+                      <Icon name={tab.kind === "web" ? "globe" : "file-diff"} />
                     )}
                     {!isList && <span>{label}</span>}
                   </button>
@@ -322,6 +346,27 @@ function TaskPanelFrame({
         <div className="task-panel-header-actions">
           {!listOnly && tabs.length > 0 && (
             <span className="task-panel-context-action-slot">{actions}</span>
+          )}
+          {onOpenWebPage && (
+            <Tooltip.Root>
+              <Tooltip.Trigger
+                render={
+                  <button
+                    type="button"
+                    className="task-panel-header-action focus-ring"
+                    aria-label={t("web_page.open")}
+                    onClick={(event) => onOpenWebPage(event.currentTarget)}
+                  />
+                }
+              >
+                <Icon name="globe" />
+              </Tooltip.Trigger>
+              <Tooltip.Portal>
+                <Tooltip.Positioner side="bottom" align="end">
+                  <Tooltip.Popup>{t("web_page.open")}</Tooltip.Popup>
+                </Tooltip.Positioner>
+              </Tooltip.Portal>
+            </Tooltip.Root>
           )}
           <Tooltip.Root>
             <Tooltip.Trigger

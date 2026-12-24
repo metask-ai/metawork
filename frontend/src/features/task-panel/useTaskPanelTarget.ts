@@ -79,6 +79,7 @@ export function useTaskPanelTarget(
       activeTab.kind !== "workspace" &&
       activeTab.kind !== "output" &&
       activeTab.kind !== "outputs" &&
+      activeTab.kind !== "web" &&
       // The review lists a turn whether or not its history is loaded.
       activeTab.kind !== "review" &&
       !task?.runs.some((run) => run.id === activeTab.runId),

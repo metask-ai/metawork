@@ -10,6 +10,10 @@ export const commands = {
   windowChromeControl: "metawork.host.windowChrome.control",
   windowChromeDisconnect: "metawork.host.windowChrome.disconnect",
   openExternalLink: "metawork.host.links.openExternal",
+  openWebPage: "metawork.host.webPages.open",
+  placeWebPage: "metawork.host.webPages.place",
+  actOnWebPage: "metawork.host.webPages.act",
+  closeWebPage: "metawork.host.webPages.close",
   registerNotificationText: "metawork.host.notifications.registerText",
   inboxRetry: "metawork.inbox.retry",
   inboxMarkRead: "metawork.inbox.markRead",
@@ -171,4 +175,5 @@ export const events = {
   hostSignal: "metawork:host-signal",
   app: "metawork:app-changed",
   openTask: "metawork:open-task",
+  webPage: "metawork:web-page",
 } as const;

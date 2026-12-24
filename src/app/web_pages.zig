@@ -1,0 +1,623 @@
+//! The web pages the Task panel shows. Application owns the native views: a
+//! fixed set of child WebViews of the main window, without a Bridge, that
+//! nothing else creates, moves, shows or closes. The Renderer names a page
+//! by its tab's identity and never a view, so no request reaches the main
+//! WebView. What a page reports is told to the Renderer and kept nowhere
+//! else: no address or title goes to the logs, the Snapshot or history.
+
+const std = @import("std");
+const native_sdk = @import("native_sdk");
+const bridge_api = @import("metawork_bridge");
+const app_window = @import("window.zig");
+
+const web_page = bridge_api.web_page;
+const window_id = app_window.main_window_id;
+
+/// The pages open at once. One more closes the page seen longest ago, which
+/// loads again when its tab is shown.
+pub const capacity = 6;
+
+const labels = init: {
+    var result: [capacity][]const u8 = undefined;
+    for (&result, 1..) |*label, number| label.* = std.fmt.comptimePrint("web-page-{d}", .{number});
+    break :init result;
+};
+
+/// What the pages may open and ask for, which the runner takes with the rest
+/// of its security options. The SDK matches a policy by its view's label:
+/// these reach every web address, and the main WebView's rules stay as they
+/// are.
+pub const policies = init: {
+    var result: [capacity]native_sdk.WebViewPolicy = undefined;
+    for (&result, labels) |*policy, label| policy.* = .{
+        .label = label,
+        .allowed_origins = &.{"*"},
+        .permissions = .{
+            .camera = .deny,
+            .microphone = .deny,
+            .geolocation = .deny,
+            .notifications = .deny,
+            .clipboard_read = .deny,
+        },
+    };
+    break :init result;
+};
+
+fn Text(comptime limit: usize) type {
+    return struct {
+        bytes: [limit]u8 = undefined,
+        len: usize = 0,
+
+        fn set(self: *@This(), value: []const u8) void {
+            self.len = if (value.len <= limit) value.len else 0;
+            @memcpy(self.bytes[0..self.len], value[0..self.len]);
+        }
+
+        fn slice(self: *const @This()) []const u8 {
+            return self.bytes[0..self.len];
+        }
+    };
+}
+
+const Address = Text(native_sdk.platform.max_webview_url_bytes);
+
+const Page = struct {
+    /// The Renderer's identity for the tab; zero while the view is free.
+    id: u64 = 0,
+    /// When the page was last shown, against the others.
+    seen: u64 = 0,
+    frame: native_sdk.geometry.RectF = .init(0, 0, 0, 0),
+    /// The Renderer has room for the page and nothing over it.
+    placed: bool = false,
+    /// The view shows the page itself: something loaded, and not the
+    /// engine's own error page.
+    presentable: bool = false,
+    /// The view is on the screen.
+    visible: bool = false,
+    /// The address asked for and not reached yet.
+    requested: Address = .{},
+    /// The address of the page the view shows.
+    committed: Address = .{},
+    /// The view has shown a page, even one whose address is too long.
+    has_committed: bool = false,
+    failed: Address = .{},
+    title: Text(native_sdk.platform.max_webview_title_bytes) = .{},
+    loading: bool = false,
+    can_go_back: bool = false,
+    can_go_forward: bool = false,
+    problem: ?web_page.Problem = null,
+
+    fn address(self: *const Page) ?[]const u8 {
+        if (self.problem != null and self.failed.len != 0) return self.failed.slice();
+        if (self.requested.len != 0) return self.requested.slice();
+        return if (self.committed.len != 0) self.committed.slice() else null;
+    }
+
+    /// A load the user asked for by address starts.
+    fn request(self: *Page, url: []const u8) void {
+        self.requested.set(url);
+        self.failed.len = 0;
+        self.problem = null;
+        self.loading = true;
+    }
+};
+
+pub const Sink = struct {
+    context: *anyopaque,
+    emit_fn: *const fn (*anyopaque, u64, web_page.Event) void,
+};
+
+pub const Pages = struct {
+    /// Null before the platform starts and after it stops.
+    runtime: *const ?*native_sdk.Runtime,
+    sink: Sink,
+    pages: [capacity]Page = @splat(.{}),
+    shown: u64 = 0,
+
+    pub fn host(self: *Pages) web_page.Host {
+        return .{
+            .context = self,
+            .open_fn = open,
+            .place_fn = place,
+            .act_fn = act,
+            .close_fn = close,
+            .reset_fn = reset,
+        };
+    }
+
+    fn open(context: *anyopaque, id: u64, url: []const u8, bounds: web_page.Bounds) anyerror!web_page.Outcome {
+        const self: *Pages = @ptrCast(@alignCast(context));
+        const runtime = self.runtime.* orelse return error.RuntimeUnavailable;
+        if (self.find(id)) |index| {
+            const page = &self.pages[index];
+            _ = try runtime.updateView(window_id, labels[index], .{ .url = url });
+            page.request(url);
+            self.report(page);
+            return .accepted;
+        }
+        const index = self.vacate(runtime);
+        const page = &self.pages[index];
+        page.frame = try frameOf(runtime, bounds);
+        _ = try runtime.createView(.{
+            .window_id = window_id,
+            .label = labels[index],
+            .kind = .webview,
+            .frame = page.frame,
+            .layer = 1,
+            .visible = false,
+            .url = url,
+            .bridge_enabled = false,
+        });
+        page.id = id;
+        page.request(url);
+        self.touch(page);
+        self.report(page);
+        return .accepted;
+    }
+
+    fn place(context: *anyopaque, id: u64, bounds: ?web_page.Bounds) anyerror!web_page.Outcome {
+        const self: *Pages = @ptrCast(@alignCast(context));
+        const runtime = self.runtime.* orelse return error.RuntimeUnavailable;
+        const index = self.find(id) orelse return .missing;
+        const page = &self.pages[index];
+        page.placed = bounds != null;
+        if (bounds) |area| {
+            // The panel shows one tab, so one page at most is on the window.
+            for (&self.pages, 0..) |*other, at| if (at != index and other.placed) {
+                other.placed = false;
+                try sync(runtime, other, at);
+            };
+            const frame = try frameOf(runtime, area);
+            if (!std.meta.eql(frame, page.frame)) {
+                _ = try runtime.updateView(window_id, labels[index], .{ .frame = frame });
+                page.frame = frame;
+            }
+            self.touch(page);
+        }
+        try sync(runtime, page, index);
+        return .accepted;
+    }
+
+    fn act(context: *anyopaque, id: u64, action: web_page.Action) anyerror!web_page.Outcome {
+        const self: *Pages = @ptrCast(@alignCast(context));
+        const runtime = self.runtime.* orelse return error.RuntimeUnavailable;
+        const index = self.find(id) orelse return .missing;
+        const page = &self.pages[index];
+        // Nothing of the page's own is there to reload: its address loads
+        // again, which also replaces a view whose process ended.
+        if (action == .reload and !page.presentable) if (page.address()) |address| {
+            var buffer: Address = .{};
+            buffer.set(address);
+            _ = try runtime.updateView(window_id, labels[index], .{ .url = buffer.slice() });
+            page.request(buffer.slice());
+            self.report(page);
+            return .accepted;
+        };
+        try runtime.webViewAction(window_id, labels[index], switch (action) {
+            .back => .go_back,
+            .forward => .go_forward,
+            .reload => .reload,
+            .stop => .stop,
+        });
+        return .accepted;
+    }
+
+    fn close(context: *anyopaque, id: u64) void {
+        const self: *Pages = @ptrCast(@alignCast(context));
+        const index = self.find(id) orelse return;
+        self.pages[index] = .{};
+        if (self.runtime.*) |runtime| removeView(runtime, index);
+    }
+
+    fn reset(context: *anyopaque) void {
+        const self: *Pages = @ptrCast(@alignCast(context));
+        self.pages = @splat(.{});
+        // Every view goes, whether or not a page is known to hold it.
+        if (self.runtime.*) |runtime| for (0..capacity) |index| removeView(runtime, index);
+    }
+
+    /// Main thread, from the App's event handler.
+    pub fn navigated(self: *Pages, event: native_sdk.platform.WebViewNavigationEvent) void {
+        const index = self.holder(event.window_id, event.label) orelse return;
+        const page = &self.pages[index];
+        page.loading = event.loading;
+        page.can_go_back = event.can_go_back;
+        page.can_go_forward = event.can_go_forward;
+        page.title.set(event.title);
+        if (event.@"error") |failure| {
+            page.problem = switch (failure.reason) {
+                .network => .network,
+                .host_not_found => .host_not_found,
+                .timeout => .timeout,
+                .certificate => .certificate,
+                .other => .other,
+            };
+            page.failed.set(if (failure.url.len != 0) failure.url else page.requested.slice());
+            page.requested.len = 0;
+            page.presentable = false;
+        } else {
+            page.problem = null;
+            page.failed.len = 0;
+            // The SDK reports the last page shown until the next one takes
+            // its place, and no address when that is too long to report.
+            if (event.url.len != 0 or event.title.len != 0) page.has_committed = true;
+            const arrived = page.has_committed and
+                (!event.loading or !std.mem.eql(u8, event.url, page.committed.slice()));
+            if (page.has_committed) page.committed.set(event.url);
+            if (arrived) {
+                page.requested.len = 0;
+                page.presentable = true;
+            }
+        }
+        self.settle(page, index);
+    }
+
+    pub fn askedForWindow(self: *Pages, event: native_sdk.platform.WebViewNewWindowEvent) void {
+        const index = self.holder(event.window_id, event.label) orelse return;
+        if (bridge_api.validWebAddress(event.url))
+            self.sink.emit_fn(self.sink.context, self.pages[index].id, .{ .new_window = event.url });
+    }
+
+    /// The app's download policy refuses every download, so one that ends
+    /// without a file is one the user has to make elsewhere.
+    pub fn downloaded(self: *Pages, event: native_sdk.platform.WebViewDownloadEvent) void {
+        const index = self.holder(event.window_id, event.label) orelse return;
+        if (event.state == .cancelled or event.state == .failed)
+            self.sink.emit_fn(self.sink.context, self.pages[index].id, .download_refused);
+    }
+
+    /// The process behind the page ended. The page stays, hidden, until the
+    /// user loads it again.
+    pub fn ended(self: *Pages, event: native_sdk.platform.WebViewProcessGoneEvent) void {
+        const index = self.holder(event.window_id, event.label) orelse return;
+        const page = &self.pages[index];
+        const address: Address = if (page.address()) |value| copied: {
+            var copy: Address = .{};
+            copy.set(value);
+            break :copied copy;
+        } else .{};
+        page.failed = address;
+        page.requested.len = 0;
+        page.problem = .ended;
+        page.loading = false;
+        page.presentable = false;
+        self.settle(page, index);
+    }
+
+    fn settle(self: *Pages, page: *Page, index: usize) void {
+        // A view that cannot be shown or hidden now has a process that is
+        // gone or a window that is closing; either is reported on its own.
+        if (self.runtime.*) |runtime| sync(runtime, page, index) catch {};
+        self.report(page);
+    }
+
+    fn report(self: *Pages, page: *const Page) void {
+        self.sink.emit_fn(self.sink.context, page.id, .{ .state = .{
+            .address = page.address(),
+            .title = page.title.slice(),
+            .loading = page.loading,
+            .can_go_back = page.can_go_back,
+            .can_go_forward = page.can_go_forward,
+            .problem = page.problem,
+        } });
+    }
+
+    fn touch(self: *Pages, page: *Page) void {
+        self.shown += 1;
+        page.seen = self.shown;
+    }
+
+    fn find(self: *const Pages, id: u64) ?usize {
+        for (&self.pages, 0..) |*page, index| if (page.id == id) return index;
+        return null;
+    }
+
+    /// The page a view of the main window holds.
+    fn holder(self: *const Pages, window: native_sdk.platform.WindowId, label: []const u8) ?usize {
+        if (window != window_id) return null;
+        for (labels, 0..) |own, index| if (std.mem.eql(u8, own, label))
+            return if (self.pages[index].id != 0) index else null;
+        return null;
+    }
+
+    /// A free view, or the one whose page was seen longest ago.
+    fn vacate(self: *Pages, runtime: *native_sdk.Runtime) usize {
+        var oldest: usize = 0;
+        for (&self.pages, 0..) |*page, index| {
+            if (page.id == 0) return index;
+            if (page.seen < self.pages[oldest].seen) oldest = index;
+        }
+        const released = self.pages[oldest].id;
+        self.pages[oldest] = .{};
+        removeView(runtime, oldest);
+        self.sink.emit_fn(self.sink.context, released, .released);
+        return oldest;
+    }
+};
+
+fn sync(runtime: *native_sdk.Runtime, page: *Page, index: usize) !void {
+    const visible = page.placed and page.presentable;
+    if (visible == page.visible) return;
+    _ = try runtime.updateView(window_id, labels[index], .{ .visible = visible });
+    page.visible = visible;
+}
+
+/// Hidden first: hiding a view that has the keyboard hands it back to the
+/// interface, which closing one does not.
+fn removeView(runtime: *native_sdk.Runtime, index: usize) void {
+    _ = runtime.updateView(window_id, labels[index], .{ .visible = false }) catch {};
+    runtime.closeView(window_id, labels[index]) catch {};
+}
+
+/// The Renderer measures in CSS pixels. They are the window's points except
+/// where the system enlarges the text of the page alone.
+fn frameOf(runtime: *native_sdk.Runtime, bounds: web_page.Bounds) !native_sdk.geometry.RectF {
+    var windows: [1]native_sdk.WindowInfo = undefined;
+    const list = runtime.listWindows(&windows);
+    if (list.len == 0 or list[0].id != window_id) return error.WindowNotFound;
+    const ratio = bounds.scale / @as(f64, if (list[0].scale_factor > 0) list[0].scale_factor else 1);
+    return .init(
+        @floatCast(bounds.x * ratio),
+        @floatCast(bounds.y * ratio),
+        @floatCast(bounds.width * ratio),
+        @floatCast(bounds.height * ratio),
+    );
+}
+
+const Fixture = struct {
+    harness: *native_sdk.TestHarness(),
+    runtime: ?*native_sdk.Runtime,
+    pages: Pages,
+    events: std.ArrayList(struct { page: u64, state: ?web_page.State, kind: std.meta.Tag(web_page.Event) }),
+    arena: std.heap.ArenaAllocator,
+
+    fn create() !*Fixture {
+        const allocator = std.testing.allocator;
+        const self = try allocator.create(Fixture);
+        errdefer allocator.destroy(self);
+        self.harness = try native_sdk.TestHarness().create(allocator, .{});
+        self.harness.runtime.options.security = .{
+            .navigation = .{ .allowed_origins = &.{"zero://app"} },
+            .webviews = &policies,
+        };
+        _ = try self.harness.runtime.createWindow(.{ .id = 1, .label = "main", .source = .html("") });
+        self.runtime = &self.harness.runtime;
+        self.arena = .init(allocator);
+        self.events = .empty;
+        self.pages = .{ .runtime = &self.runtime, .sink = .{ .context = self, .emit_fn = record } };
+        return self;
+    }
+
+    fn destroy(self: *Fixture) void {
+        self.arena.deinit();
+        self.harness.destroy(std.testing.allocator);
+        std.testing.allocator.destroy(self);
+    }
+
+    fn record(context: *anyopaque, page: u64, event: web_page.Event) void {
+        const self: *Fixture = @ptrCast(@alignCast(context));
+        const allocator = self.arena.allocator();
+        var state: ?web_page.State = null;
+        switch (event) {
+            .state => |value| {
+                state = value;
+                if (value.address) |address| state.?.address = allocator.dupe(u8, address) catch unreachable;
+                state.?.title = allocator.dupe(u8, value.title) catch unreachable;
+            },
+            else => {},
+        }
+        self.events.append(allocator, .{ .page = page, .state = state, .kind = event }) catch unreachable;
+    }
+
+    fn open(self: *Fixture, id: u64, url: []const u8) !web_page.Outcome {
+        const host = self.pages.host();
+        return host.open_fn(host.context, id, url, test_bounds);
+    }
+
+    fn place(self: *Fixture, id: u64, bounds: ?web_page.Bounds) !web_page.Outcome {
+        const host = self.pages.host();
+        return host.place_fn(host.context, id, bounds);
+    }
+
+    fn act(self: *Fixture, id: u64, action: web_page.Action) !web_page.Outcome {
+        const host = self.pages.host();
+        return host.act_fn(host.context, id, action);
+    }
+
+    /// What the SDK reports of the view that holds a page.
+    fn report(self: *Fixture, id: u64, url: []const u8, loading: bool, failure: ?native_sdk.platform.WebViewLoadError) void {
+        self.pages.navigated(.{
+            .window_id = window_id,
+            .label = labels[self.pages.find(id).?],
+            .url = url,
+            .can_go_back = false,
+            .can_go_forward = false,
+            .loading = loading,
+            .@"error" = failure,
+        });
+    }
+
+    fn last(self: *const Fixture) web_page.State {
+        return self.events.items[self.events.items.len - 1].state.?;
+    }
+
+    const View = @TypeOf(@as(native_sdk.platform.NullPlatform, undefined).webviews[0]);
+
+    fn view(self: *Fixture, id: u64) ?*const View {
+        const index = self.pages.find(id) orelse return null;
+        for (self.harness.null_platform.webviews[0..self.harness.null_platform.webview_count]) |*candidate|
+            if (std.mem.eql(u8, candidate.label, labels[index])) return candidate;
+        return null;
+    }
+};
+
+const test_bounds: web_page.Bounds = .{ .x = 700, .y = 90, .width = 400, .height = 600, .scale = 1 };
+
+test "web pages open hidden, without a Bridge, and show once they have something to show" {
+    const f = try Fixture.create();
+    defer f.destroy();
+    try std.testing.expectEqual(web_page.Outcome.accepted, try f.open(1, "https://example.com/"));
+    const view = f.view(1).?;
+    try std.testing.expect(!view.bridge_enabled and !view.visible);
+    try std.testing.expectEqualStrings("https://example.com/", view.url);
+    try std.testing.expectEqualStrings("https://example.com/", f.last().address.?);
+    try std.testing.expect(f.last().loading);
+
+    try std.testing.expectEqual(web_page.Outcome.accepted, try f.place(1, test_bounds));
+    try std.testing.expect(!view.visible);
+    // Loading, but still the empty view.
+    f.report(1, "", true, null);
+    try std.testing.expect(!view.visible);
+    try std.testing.expectEqualStrings("https://example.com/", f.last().address.?);
+    f.report(1, "https://example.com/home", true, null);
+    try std.testing.expect(view.visible);
+    try std.testing.expectEqualStrings("https://example.com/home", f.last().address.?);
+
+    try std.testing.expectEqual(web_page.Outcome.accepted, try f.place(1, null));
+    try std.testing.expect(!view.visible);
+    try std.testing.expectEqual(web_page.Outcome.missing, try f.place(9, test_bounds));
+    try std.testing.expectEqual(web_page.Outcome.missing, try f.act(9, .back));
+}
+
+test "web pages stand where the interface measured, in the window's points" {
+    const f = try Fixture.create();
+    defer f.destroy();
+    _ = try f.open(1, "https://example.com/");
+    const view = f.view(1).?;
+    f.harness.runtime.windows[0].info.scale_factor = 1.5;
+    _ = try f.place(1, .{ .x = 700, .y = 90, .width = 400, .height = 600, .scale = 1.5 });
+    try std.testing.expectEqual(native_sdk.geometry.RectF.init(700, 90, 400, 600), view.frame);
+    // The system enlarges text by a quarter: a CSS pixel is 1.25 points.
+    _ = try f.place(1, .{ .x = 400, .y = 80, .width = 400, .height = 480, .scale = 1.875 });
+    try std.testing.expectEqual(native_sdk.geometry.RectF.init(500, 100, 500, 600), view.frame);
+}
+
+test "web pages keep one page on the window" {
+    const f = try Fixture.create();
+    defer f.destroy();
+    for ([_]u64{ 1, 2 }) |id| {
+        _ = try f.open(id, "https://example.com/");
+        f.report(id, "https://example.com/", false, null);
+        _ = try f.place(id, test_bounds);
+    }
+    try std.testing.expect(!f.view(1).?.visible);
+    try std.testing.expect(f.view(2).?.visible);
+}
+
+test "web pages hide a load that failed and show the next one that arrives" {
+    const f = try Fixture.create();
+    defer f.destroy();
+    _ = try f.open(1, "https://example.com/");
+    _ = try f.place(1, test_bounds);
+    f.report(1, "https://example.com/", false, null);
+    const view = f.view(1).?;
+    try std.testing.expect(view.visible);
+
+    // The address the user asked for shows while the old page still does.
+    _ = try f.open(1, "https://missing.example/");
+    f.report(1, "https://example.com/", true, null);
+    try std.testing.expect(view.visible);
+    try std.testing.expectEqualStrings("https://missing.example/", f.last().address.?);
+    f.report(1, "https://example.com/", false, .{ .url = "https://missing.example/", .reason = .host_not_found });
+    try std.testing.expect(!view.visible);
+    try std.testing.expectEqual(web_page.Problem.host_not_found, f.last().problem.?);
+    try std.testing.expectEqualStrings("https://missing.example/", f.last().address.?);
+
+    // Reload has no page to reload: it asks for the address again.
+    _ = try f.act(1, .reload);
+    try std.testing.expect(f.harness.null_platform.last_webview_action == null);
+    try std.testing.expectEqualStrings("https://missing.example/", view.url);
+    try std.testing.expect(f.last().problem == null and f.last().loading);
+    // The engine's error page still stands until the new page takes over.
+    f.report(1, "https://example.com/", true, null);
+    try std.testing.expect(!view.visible);
+    f.report(1, "https://missing.example/", true, null);
+    try std.testing.expect(view.visible);
+    _ = try f.act(1, .reload);
+    try std.testing.expectEqual(native_sdk.WebViewAction.reload, f.harness.null_platform.last_webview_action.?);
+
+    // A link followed in the page keeps the real address until it arrives.
+    f.report(1, "https://missing.example/", true, null);
+    try std.testing.expectEqualStrings("https://missing.example/", f.last().address.?);
+    // An address too long to report is not replaced by the one before it.
+    f.report(1, "", false, null);
+    try std.testing.expect(f.last().address == null);
+    try std.testing.expect(view.visible);
+}
+
+test "web pages report the end of their process and load again in place" {
+    const f = try Fixture.create();
+    defer f.destroy();
+    _ = try f.open(1, "https://example.com/");
+    _ = try f.place(1, test_bounds);
+    f.report(1, "https://example.com/a", false, null);
+    f.pages.ended(.{ .window_id = 1, .label = labels[0], .process = .content, .reason = .crashed, .timestamp_ns = 0 });
+    try std.testing.expect(!f.view(1).?.visible);
+    try std.testing.expectEqual(web_page.Problem.ended, f.last().problem.?);
+    try std.testing.expectEqualStrings("https://example.com/a", f.last().address.?);
+    _ = try f.act(1, .reload);
+    try std.testing.expectEqualStrings("https://example.com/a", f.view(1).?.url);
+    f.report(1, "https://example.com/a", true, null);
+    try std.testing.expect(!f.view(1).?.visible);
+    f.report(1, "https://example.com/a", false, null);
+    try std.testing.expect(f.view(1).?.visible);
+}
+
+test "web pages release the one seen longest ago when the views run out" {
+    const f = try Fixture.create();
+    defer f.destroy();
+    for (1..capacity + 1) |id| {
+        _ = try f.open(id, "https://example.com/");
+        _ = try f.place(id, test_bounds);
+    }
+    _ = try f.place(1, test_bounds);
+    _ = try f.open(capacity + 1, "https://example.com/new");
+    try std.testing.expectEqual(@as(usize, capacity), f.harness.null_platform.webview_count);
+    try std.testing.expect(f.view(1) != null and f.view(2) == null);
+    var released: usize = 0;
+    for (f.events.items) |event| if (event.kind == .released) {
+        released += 1;
+        try std.testing.expectEqual(@as(u64, 2), event.page);
+    };
+    try std.testing.expectEqual(@as(usize, 1), released);
+    // What the view's earlier page still had to say is not the new page's.
+    const told = f.events.items.len;
+    f.pages.navigated(.{ .window_id = 2, .label = labels[0], .url = "https://example.com/", .can_go_back = false, .can_go_forward = false });
+    f.pages.navigated(.{ .window_id = 1, .label = "main", .url = "https://example.com/", .can_go_back = false, .can_go_forward = false });
+    try std.testing.expectEqual(told, f.events.items.len);
+}
+
+test "web pages leave no view behind when a tab or the interface goes" {
+    const f = try Fixture.create();
+    defer f.destroy();
+    const host = f.pages.host();
+    _ = try f.open(1, "https://example.com/");
+    _ = try f.open(2, "https://example.com/");
+    host.close_fn(host.context, 1);
+    host.close_fn(host.context, 1);
+    try std.testing.expectEqual(@as(usize, 1), f.harness.null_platform.webview_count);
+    // A view no page is known to hold goes too.
+    _ = try f.harness.runtime.createView(.{ .label = labels[4], .kind = .webview, .url = "https://example.com/", .frame = .init(0, 0, 10, 10) });
+    host.reset_fn(host.context);
+    try std.testing.expectEqual(@as(usize, 0), f.harness.null_platform.webview_count);
+    const told = f.events.items.len;
+    f.pages.navigated(.{ .window_id = 1, .label = labels[1], .url = "https://example.com/", .can_go_back = false, .can_go_forward = false });
+    try std.testing.expectEqual(told, f.events.items.len);
+    f.runtime = null;
+    host.reset_fn(host.context);
+    try std.testing.expectError(error.RuntimeUnavailable, f.open(1, "https://example.com/"));
+}
+
+test "web pages pass on a new window only for a web address, and a refused download" {
+    const f = try Fixture.create();
+    defer f.destroy();
+    _ = try f.open(1, "https://example.com/");
+    const told = f.events.items.len;
+    for ([_][]const u8{ "https://user:secret@example.com/", "blob:https://example.com/1", "about:blank", "" }) |url|
+        f.pages.askedForWindow(.{ .window_id = 1, .label = labels[0], .url = url });
+    try std.testing.expectEqual(told, f.events.items.len);
+    f.pages.askedForWindow(.{ .window_id = 1, .label = labels[0], .url = "https://example.com/new" });
+    try std.testing.expectEqual(web_page.Event.new_window, f.events.items[told].kind);
+    f.pages.downloaded(.{ .window_id = 1, .label = labels[0], .id = 1, .state = .cancelled, .url = "https://example.com/a.zip" });
+    try std.testing.expectEqual(web_page.Event.download_refused, f.events.items[told + 1].kind);
+}

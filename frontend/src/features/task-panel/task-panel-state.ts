@@ -14,6 +14,7 @@ type OutputTarget = Extract<FileTarget, { kind: "output" }>;
 export type TaskPanelTarget =
   | { kind: "empty" }
   | { kind: "outputs"; taskId: string }
+  | { kind: "web"; taskId: string; pageId: string }
   | OutputTarget
   | {
       kind: "workspace";
@@ -51,14 +52,22 @@ export type TaskPanelWorkspaceTab = {
   title: string;
   displayPath: string;
 };
+/** A web page (web-pages.ts); its address and title are the page's own. */
+export type TaskPanelWebTab = {
+  kind: "web";
+  tabId: string;
+  taskId: string;
+  pageId: string;
+};
 export type TaskPanelTab =
   | TaskPanelPreviewTab
   | TaskPanelReviewTab
   | TaskPanelOutputTab
   | TaskPanelWorkspaceTab
+  | TaskPanelWebTab
   | { kind: "outputs"; taskId: string; tabId: string };
 
-/** The file a tab shows; a review and the outputs list are of no one file. */
+/** The file a tab shows; a review, the outputs list and a web page have none. */
 export function taskPanelFileTarget(tab: TaskPanelTab): FileTarget | null {
   switch (tab.kind) {
     case "output":
@@ -101,6 +110,13 @@ function outputPath(task: TaskView, target: OutputTarget): string | null {
 
 export function createTaskPanelOutputsTab(taskId: string): TaskPanelTab {
   return { kind: "outputs", taskId, tabId: tabId(["outputs", taskId]) };
+}
+
+export function createTaskPanelWebTab(
+  taskId: string,
+  pageId: string,
+): TaskPanelWebTab {
+  return { kind: "web", tabId: tabId(["web", taskId, pageId]), taskId, pageId };
 }
 
 export function createTaskPanelWorkspaceTab(
@@ -168,6 +184,8 @@ export function createTaskPanelReviewTab(
 
 export function taskPanelTabTarget(tab: TaskPanelTab): TaskPanelTarget {
   if (tab.kind === "outputs") return { kind: "outputs", taskId: tab.taskId };
+  if (tab.kind === "web")
+    return { kind: "web", taskId: tab.taskId, pageId: tab.pageId };
   if (tab.kind === "output") return outputTarget(tab);
   if (tab.kind === "workspace")
     return {
@@ -201,6 +219,7 @@ function resolveTaskPanelTab(
 ): TaskPanelTab | null {
   if (!task || tab.taskId !== task.id) return null;
   if (tab.kind === "outputs") return task.conversationOutputs ? tab : null;
+  if (tab.kind === "web") return tab;
   if (tab.kind === "output")
     return outputPath(task, tab) === tab.displayPath ? tab : null;
   if (tab.kind === "workspace")
@@ -226,6 +245,8 @@ function sameTaskPanelTab(left: TaskPanelTab, right: TaskPanelTab): boolean {
   if (
     left.kind === "outputs" ||
     right.kind === "outputs" ||
+    left.kind === "web" ||
+    right.kind === "web" ||
     left.kind === "output" ||
     right.kind === "output"
   )
@@ -364,6 +385,8 @@ export function targetToTaskPanelTab(
 ): TaskPanelTab | null {
   if (!task || task.id !== target.taskId) return null;
   if (target.kind === "outputs") return createTaskPanelOutputsTab(task.id);
+  if (target.kind === "web")
+    return createTaskPanelWebTab(task.id, target.pageId);
   if (target.kind === "output") {
     const displayPath = outputPath(task, target);
     if (!displayPath) return null;

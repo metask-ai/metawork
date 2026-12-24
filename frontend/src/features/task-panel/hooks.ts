@@ -16,6 +16,7 @@ import {
 } from "../../services/react/settled-value.ts";
 import type { FileRequests } from "../../services/requests/files.ts";
 import type { OutputRequests } from "../../services/requests/outputs.ts";
+import type { WebPageRequests } from "../../services/requests/web-pages.ts";
 import { navigationStore } from "../../stores/navigation.ts";
 import { useStore } from "../../stores/react/use-store.ts";
 import type {
@@ -24,6 +25,7 @@ import type {
 } from "../../stores/file-change-groups.ts";
 import { findRunFileReference } from "../../stores/run-file-references.ts";
 import { sidePanelFocusReturnTarget } from "./focus-return.ts";
+import { webPageAddress } from "./web-page-address.ts";
 import {
   createTaskPanelOutputsTab,
   createTaskPanelPreviewTab,
@@ -36,15 +38,21 @@ import { useFileChanges, type FileChangesScope } from "./useFileChanges.ts";
 import { useFilePreviewTabs } from "./useFilePreviewTabs.ts";
 import { useTaskPanelTarget } from "./useTaskPanelTarget.ts";
 import { useTaskPanelViewStates } from "./useTaskPanelViewStates.ts";
+import { WebPages } from "./web-pages.ts";
 import { useWorkspaceFileTree } from "./WorkspaceFileTree.tsx";
 
 /**
- * The Host requests the Task panel sends: `metawork.files` and
- * `metawork.outputs`; none is in `metawork.tasks`.
+ * The Host requests the Task panel sends: `metawork.files`,
+ * `metawork.outputs` and `metawork.host.webPages`; none is in
+ * `metawork.tasks`.
  */
 type TaskPanelHost = {
   files: Pick<FileRequests, "preview" | "diff" | "changes" | "listDirectory">;
   outputs: Pick<OutputRequests, "register">;
+  webPages: Pick<
+    WebPageRequests,
+    "open" | "place" | "act" | "close" | "onEvent"
+  >;
 };
 
 /** The file a tab shows, whose menu its button opens. */
@@ -93,7 +101,7 @@ export function useTaskPanel({
   // Registering a change as an output is the panel's one Host command.
   const registration = useHostCommand<FileActionState>();
   const toggleRef = useRef<HTMLButtonElement>(null);
-  const openers = useRef(new Map<string, HTMLButtonElement>());
+  const openers = useRef(new Map<string, HTMLElement>());
   const activeTaskIdRef = useRef<string | null>(null);
   activeTaskIdRef.current = activeTaskId;
   const focusFrame = useRef(0);
@@ -340,6 +348,67 @@ export function useTaskPanel({
     previews.openFile(tab);
     focusTab(tab.tabId);
   }
+  // The pages of the web tabs. They live as long as their tabs, whether or
+  // not the panel is open.
+  const [webPages] = useState(() => new WebPages(client.webPages));
+  const webPagesAvailable = Boolean(task && !unavailable);
+  /**
+   * Opens a web page in a tab of its own, or an empty tab whose address the
+   * user types. A page already open at that address is shown again. False
+   * when the panel can open none now.
+   */
+  function openWebPage(address: string | null, opener: HTMLElement | null) {
+    if (!webPagesAvailable || !task) return false;
+    const pages = webPages.get();
+    const open = address
+      ? target.session.tabs.find(
+          (tab) => tab.kind === "web" && pages[tab.pageId]?.address === address,
+        )
+      : undefined;
+    if (open) target.selectTab(open.tabId);
+    const tab =
+      open ??
+      target.selectTarget({
+        kind: "web",
+        taskId: task.id,
+        pageId: webPages.create(address),
+      });
+    if (!tab) return false;
+    if (opener) openers.current.set(tab.tabId, opener);
+    setOpen(true);
+    if (address) focusTab(tab.tabId);
+    return true;
+  }
+  useEffect(() => {
+    webPages.onNewWindow = (pageId, address) => {
+      const next = webPageAddress(address);
+      if (
+        next &&
+        target.session.tabs.some(
+          (tab) => tab.kind === "web" && tab.pageId === pageId,
+        )
+      )
+        openWebPage(next, null);
+    };
+  });
+  useEffect(
+    // An event this build cannot read changes nothing the tab shows.
+    () =>
+      client.webPages.onEvent(
+        (event) => webPages.receive(event),
+        () => {},
+      ),
+    [client, webPages],
+  );
+  useEffect(() => {
+    webPages.retain(
+      new Set(
+        target.session.tabs.flatMap((tab) =>
+          tab.kind === "web" ? [tab.pageId] : [],
+        ),
+      ),
+    );
+  }, [target.session.tabs, webPages]);
   const views = useTaskPanelViewStates(tabIds);
   useEffect(() => {
     for (const tabId of openers.current.keys())
@@ -355,6 +424,7 @@ export function useTaskPanel({
     target.clearTarget();
     previews.clear();
     fileChanges.clear();
+    webPages.reset();
     openers.current.clear();
   }, [generation]);
   useEffect(() => {
@@ -470,6 +540,11 @@ export function useTaskPanel({
     openWorkspaceFile: openConversationWorkspaceFile,
     /** A delivered video keeps its output identity while opening and refreshing. */
     openOutputPreview,
+    /** Opens a web page in a tab, or an empty one without an address. */
+    openWebPage,
+    webPagesAvailable,
+    /** The pages of the web tabs, as the store their views read. */
+    webPages,
     /**
      * A security invalidation drops what the previews and the review hold.
      * It uses refs and state setters only, so the acceptance hub may call

@@ -235,6 +235,9 @@ pub fn build(b: *std.Build) void {
     settings_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-settings-bridge", .root_module = test_modules.bridge, .filters = &.{"Dispatcher validates authority"} })).step);
     const web_sites_step = b.step("test-web-sites", "Run the local web site server, its request rules and its port registry");
     web_sites_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-web-sites", .root_module = test_modules.app, .filters = &.{"web site"} })).step);
+    const web_pages_step = b.step("test-web-pages", "Run the Task panel's web pages: their views, policy and Bridge requests");
+    web_pages_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-web-pages", .root_module = test_modules.app, .filters = &.{"web pages"} })).step);
+    web_pages_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-web-pages-bridge", .root_module = test_modules.bridge, .filters = &.{ "web page", "Dispatcher validates authority", "external link validation" } })).step);
     const drafts_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-product-drafts", .root_module = test_modules.product_drafts }));
     const drafts_step = b.step("test-drafts", "Run the drafts format, the Application drafts store and coordinator, and the drafts Bridge commands");
     drafts_step.dependOn(&drafts_tests.step);

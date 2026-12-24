@@ -16,6 +16,7 @@ import {
   ClipboardList,
   Copy,
   Folder,
+  Globe,
   FolderOpen,
   FolderMinus,
   FolderUp,
@@ -125,6 +126,7 @@ type IconName =
   | "paperclip"
   | "download"
   | "external-link"
+  | "globe"
   | "trash"
   | "test"
   | "edit"
@@ -199,6 +201,7 @@ const icons: Record<IconName, LucideIcon> = {
   paperclip: Paperclip,
   download: Download,
   "external-link": ExternalLink,
+  globe: Globe,
   trash: Trash2,
   test: Plug,
   edit: Pencil,
