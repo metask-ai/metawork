@@ -1,23 +1,20 @@
 import type {
   FileReferenceView,
   FileTarget,
-  FileVersion,
   TaskView,
   RunManifest,
 } from "../../contracts/contracts.ts";
 import { findRunFileReference } from "../../stores/run-file-references.ts";
 
 type RunTarget = { taskId: string; runId: string };
+/** The changes of one turn, or of every turn without a Run. */
+type ReviewTarget = { kind: "review"; taskId: string; runId: string | null };
 type OutputTarget = Extract<FileTarget, { kind: "output" }>;
-type OutputVersionTarget = Extract<FileTarget, { kind: "outputVersion" }> & {
-  version: FileVersion;
-};
 
 export type TaskPanelTarget =
   | { kind: "empty" }
   | { kind: "outputs"; taskId: string }
   | OutputTarget
-  | OutputVersionTarget
   | {
       kind: "workspace";
       taskId: string;
@@ -26,7 +23,7 @@ export type TaskPanelTarget =
       path: string;
     }
   | (RunTarget & { kind: "preview"; referenceId: string })
-  | (RunTarget & { kind: "review" });
+  | ReviewTarget;
 
 export type TaskPanelPreviewTab = RunTarget & {
   kind: "preview";
@@ -36,19 +33,9 @@ export type TaskPanelPreviewTab = RunTarget & {
   displayPath: string;
 };
 
-export type TaskPanelReviewTab = RunTarget & {
-  kind: "review";
-  tabId: string;
-};
+export type TaskPanelReviewTab = ReviewTarget & { tabId: string };
 
 export type TaskPanelOutputTab = OutputTarget & {
-  tabId: string;
-  title: string;
-  displayPath: string;
-};
-
-/** An earlier version of an output: the Host's copy, which never changes. */
-export type TaskPanelOutputVersionTab = OutputVersionTarget & {
   tabId: string;
   title: string;
   displayPath: string;
@@ -68,7 +55,6 @@ export type TaskPanelTab =
   | TaskPanelPreviewTab
   | TaskPanelReviewTab
   | TaskPanelOutputTab
-  | TaskPanelOutputVersionTab
   | TaskPanelWorkspaceTab
   | { kind: "outputs"; taskId: string; tabId: string };
 
@@ -77,13 +63,6 @@ export function taskPanelFileTarget(tab: TaskPanelTab): FileTarget | null {
   switch (tab.kind) {
     case "output":
       return outputTarget(tab);
-    case "outputVersion":
-      return {
-        kind: "outputVersion",
-        taskId: tab.taskId,
-        runId: tab.runId,
-        outputId: tab.outputId,
-      };
     case "preview":
       return {
         kind: "reference",
@@ -112,17 +91,10 @@ function outputTarget({
   return { kind: "output", taskId, runId, outputId };
 }
 
-function outputPath(
-  task: TaskView,
-  target: OutputTarget | OutputVersionTarget,
-): string | null {
-  // The output list also includes Runs outside the loaded history page. It
-  // names each output once, under the Run that first showed it: a version
-  // names the Run that left it.
+function outputPath(task: TaskView, target: OutputTarget): string | null {
+  // The output list also includes Runs outside the loaded history page.
   const output = task.conversationOutputs?.find(
-    (item) =>
-      item.id === target.outputId &&
-      (target.kind === "outputVersion" || item.runId === target.runId),
+    (item) => item.runId === target.runId && item.id === target.outputId,
   );
   return output && !output.redacted ? output.displayPath : null;
 }
@@ -184,7 +156,7 @@ export function createTaskPanelPreviewTab(
 
 export function createTaskPanelReviewTab(
   taskId: string,
-  runId: string,
+  runId: string | null,
 ): TaskPanelReviewTab {
   return {
     kind: "review",
@@ -197,14 +169,6 @@ export function createTaskPanelReviewTab(
 export function taskPanelTabTarget(tab: TaskPanelTab): TaskPanelTarget {
   if (tab.kind === "outputs") return { kind: "outputs", taskId: tab.taskId };
   if (tab.kind === "output") return outputTarget(tab);
-  if (tab.kind === "outputVersion")
-    return {
-      kind: "outputVersion",
-      taskId: tab.taskId,
-      runId: tab.runId,
-      outputId: tab.outputId,
-      version: tab.version,
-    };
   if (tab.kind === "workspace")
     return {
       kind: "workspace",
@@ -241,13 +205,11 @@ function resolveTaskPanelTab(
     return outputPath(task, tab) === tab.displayPath ? tab : null;
   if (tab.kind === "workspace")
     return task.workspaceId === tab.workspaceId ? tab : null;
-  if (tab.kind === "outputVersion" && outputPath(task, tab) !== tab.displayPath)
-    return null;
-  const run = task.runs.find((candidate) => candidate.id === tab.runId);
   if (tab.kind === "review" && !typedFileChanges) return null;
+  if (tab.runId === null) return tab;
+  const run = task.runs.find((candidate) => candidate.id === tab.runId);
   if (!run)
     return manifest?.some((entry) => entry.id === tab.runId) ? tab : null;
-  if (tab.kind === "outputVersion") return tab;
   if (tab.kind === "preview") {
     // A reference read from a Tool page is not in the snapshot. The tab keeps
     // what it showed, and the Host decides on each read whether it still exists.
@@ -265,9 +227,7 @@ function sameTaskPanelTab(left: TaskPanelTab, right: TaskPanelTab): boolean {
     left.kind === "outputs" ||
     right.kind === "outputs" ||
     left.kind === "output" ||
-    right.kind === "output" ||
-    left.kind === "outputVersion" ||
-    right.kind === "outputVersion"
+    right.kind === "output"
   )
     return left.tabId === right.tabId;
   if (left.kind === "workspace" || right.kind === "workspace")
@@ -414,22 +374,6 @@ export function targetToTaskPanelTab(
       displayPath,
     };
   }
-  if (target.kind === "outputVersion") {
-    const displayPath = outputPath(task, target);
-    if (!displayPath) return null;
-    return {
-      ...target,
-      // Turns that left the same version share its tab.
-      tabId: tabId([
-        "outputVersion",
-        task.id,
-        target.outputId,
-        String(target.version.number),
-      ]),
-      title: displayPath.split("/").at(-1) ?? displayPath,
-      displayPath,
-    };
-  }
   if (target.kind === "workspace")
     return target.workspaceId === task.workspaceId
       ? createTaskPanelWorkspaceTab(
@@ -439,6 +383,8 @@ export function targetToTaskPanelTab(
           target.path,
         )
       : null;
+  if (target.kind === "review" && target.runId === null)
+    return createTaskPanelReviewTab(target.taskId, null);
   const run = task.runs.find((candidate) => candidate.id === target.runId);
   if (!run) return null;
   if (target.kind === "review")

@@ -20,7 +20,6 @@ import { originalImageCopy } from "../../components/preview-image-copy.ts";
 import { PreviewImageView } from "../../components/PreviewImageView.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { MediaLightbox } from "../../components/MediaLightbox.tsx";
-import { VersionNote } from "../../components/VersionNote.tsx";
 import { MediaChoices } from "./MediaChoices.tsx";
 import { fileName } from "./FileCard.tsx";
 import { DescribedFileCard } from "./DescribedFileCard.tsx";
@@ -32,7 +31,6 @@ import {
   type FileThumbnailLoader,
 } from "./reply-files.ts";
 
-import { useFileDescription } from "./useFileDescription.ts";
 import { itemSlots, navigateMedia, type MediaSlot } from "./media-grid.ts";
 import { MediaStatusTile } from "./MediaStatusTile.tsx";
 
@@ -47,8 +45,6 @@ export type ReplyImageItem = {
   openable?: boolean;
   /** A new one is other content: the picture is read again. */
   contentVersion?: string | null;
-  /** Of an earlier version: opens the file as it is now. */
-  onLatest?: (opener: HTMLButtonElement | null) => void;
 };
 
 type ImageOptions = {
@@ -197,7 +193,7 @@ function ImageRequest({
       (result) => {
         const value = reducedPicture(result);
         if (signal.aborted) return value.release?.();
-        if (previewNotInline(target, value)) {
+        if (previewNotInline(value)) {
           asCard.current = true;
           value.release?.();
           publish(id, value);
@@ -324,11 +320,6 @@ function ImageGroupContent({
   const menu =
     item &&
     menuFile(item.target, item.displayPath, { openable: item.openable });
-  const { t } = useI18n();
-  const version = useFileDescription(
-    expanded && item?.target.kind === "outputVersion" ? item.target : null,
-    describe,
-  )?.version;
   // Only the viewer steps through a group; in the reply it is a grid.
   const choices = () =>
     items.length > 1 ? (
@@ -359,7 +350,7 @@ function ImageGroupContent({
     const size = thumbnail ? (known ?? picture.size ?? image) : undefined;
     if (
       preview &&
-      previewNotInline(picture.target, preview) &&
+      previewNotInline(preview) &&
       (!expanded || index !== selected)
     )
       return (
@@ -457,30 +448,11 @@ function ImageGroupContent({
             )
           : item && figure(selected)}
       </div>
-      {expanded && item && (
+      {expanded && item && menu && (
         <MediaLightbox
           target={{ media: item.target, name: fileName(item.displayPath) }}
           load={load}
-          file={menu ?? undefined}
-          note={
-            version && (
-              <VersionNote
-                version={version}
-                onLatest={
-                  item.onLatest &&
-                  (() => {
-                    setExpanded(false);
-                    item.onLatest?.(opener.current);
-                  })
-                }
-              />
-            )
-          }
-          unavailable={
-            version?.unavailable
-              ? t(`outputs.version.${version.unavailable}`)
-              : undefined
-          }
+          file={menu}
           finalFocus={opener}
           animateFromTrigger
           navigation={choices()}
@@ -527,13 +499,10 @@ function ImageFigure({
   const { target, displayPath, openable } = item;
   const image = preview?.image;
   // The picture is the Host's reduced image: a copy is of the original.
-  const file = menuFile(target, displayPath, { openable });
-  const trigger = useFileMenuTrigger(
-    file && {
-      ...file,
-      ...originalImageCopy(readOriginal, decoded, preview?.source),
-    },
-  );
+  const trigger = useFileMenuTrigger({
+    ...menuFile(target, displayPath, { openable }),
+    ...originalImageCopy(readOriginal, decoded, preview?.source),
+  });
   const state =
     image || preview?.state === "ready" ? undefined : preview?.state;
   const message = !enabled

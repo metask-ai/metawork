@@ -1,7 +1,5 @@
 import type {
   ConversationOutputView,
-  FileVersion,
-  OutputVersionView,
   ProjectPinResult,
   SearchCursor,
   TaskPinnedResult,
@@ -14,7 +12,6 @@ import {
   fileActionStates,
   fileOpenKinds,
   outputKinds,
-  versionGaps,
   audioMediaTypes,
   maxPreviewPlaybackBytes,
   maxPreviewImageBytes,
@@ -228,6 +225,8 @@ import {
   type FileDescriptionResult,
   type FilePreviewResponse,
   type FileChangeDiffResult,
+  type FileChangesPage,
+  type FileChangeView,
   type UiRecord,
   type AppSnapshot,
   type AutomaticWorkspaceRootMutationResult,
@@ -2217,15 +2216,7 @@ export function decodeWorkspaceDirectory(
 export function decodeFileDescription(
   value: unknown,
 ): FileDescriptionResult | { state: "busy"; file: null } {
-  const versioned = Object.hasOwn(record(value, "$"), "version");
-  const item = object(
-    value,
-    "$",
-    versioned ? ["state", "file", "version"] : ["state", "file"],
-  );
-  const version = versioned
-    ? { version: decodeFileVersion(item.version, "$.version") }
-    : undefined;
+  const item = object(value, "$", ["state", "file"]);
   const state = enumValue(item.state, "$.state", [
     "ready",
     "busy",
@@ -2236,7 +2227,7 @@ export function decodeFileDescription(
   ] as const);
   if (state !== "ready") {
     if (item.file !== null) fail("$.file", "only a ready answer has a file");
-    return { state, file: null, ...version };
+    return { state, file: null };
   }
   const kind = enumValue(record(item.file, "$.file").kind, "$.file.kind", [
     "image",
@@ -2253,7 +2244,6 @@ export function decodeFileDescription(
   const sizeBytes = u64WireInteger(file.sizeBytes, "$.file.sizeBytes");
   if (kind === "image")
     return {
-      ...version,
       state,
       file: {
         kind,
@@ -2263,9 +2253,8 @@ export function decodeFileDescription(
       },
     };
   if (kind === "video" || kind === "audio")
-    return { ...version, state, file: { kind, sizeBytes } };
+    return { state, file: { kind, sizeBytes } };
   return {
-    ...version,
     state,
     file: {
       kind,
@@ -2274,36 +2263,47 @@ export function decodeFileDescription(
     },
   };
 }
-function decodeFileVersion(value: unknown, path: string): FileVersion {
-  const item = object(value, path, ["number", "unavailable"]);
-  if (!Number.isSafeInteger(item.number) || Number(item.number) < 1)
-    fail(`${path}.number`, "expected a version number");
-  return {
-    number: Number(item.number),
-    unavailable:
-      item.unavailable === null
-        ? null
-        : enumValue(item.unavailable, `${path}.unavailable`, versionGaps),
-  };
-}
-/// Every version of an output, the first one first; none when the output is
-/// gone or out of reach.
-export function decodeOutputVersions(value: unknown): OutputVersionView[] {
-  const item = object(value, "$", ["versions"]);
-  const versions = arrayValue(item.versions, "$.versions", (raw, path) => {
-    const entry = object(raw, path, ["runId", "sizeBytes", "version"]);
-    return {
-      runId: positiveWireId(entry.runId, `${path}.runId`),
-      sizeBytes:
-        entry.sizeBytes === null
-          ? null
-          : u64WireInteger(entry.sizeBytes, `${path}.sizeBytes`),
-      version: decodeFileVersion(entry.version, `${path}.version`),
-    };
+/// A page of what a Task's Runs changed. A Run that goes on from the page
+/// before is named again, so each page is in order by itself.
+export function decodeFileChangesPage(value: unknown): FileChangesPage {
+  const item = object(value, "$", ["runs", "next"]);
+  const runs = arrayValue(item.runs, "$.runs", (raw, path) => {
+    const run = object(raw, path, ["runId", "changes"]);
+    const changes = arrayValue(
+      run.changes,
+      `${path}.changes`,
+      decodeFileChange,
+    );
+    if (
+      changes.length === 0 ||
+      changes.some(
+        ({ order }, index) =>
+          index > 0 && BigInt(order) <= BigInt(changes[index - 1]!.order),
+      )
+    )
+      fail(`${path}.changes`, "a listed Run has changes, in order");
+    return { runId: positiveWireId(run.runId, `${path}.runId`), changes };
   });
-  if (versions.some(({ version }, index) => version.number !== index + 1))
-    fail("$.versions", "versions are numbered in order");
-  return versions;
+  if (
+    runs.some(
+      ({ runId }, index) =>
+        index > 0 && BigInt(runId) <= BigInt(runs[index - 1]!.runId),
+    )
+  )
+    fail("$.runs", "Runs are listed in order");
+  if (item.next === null) return { runs, next: null };
+  const next = object(item.next, "$.next", ["runId", "order"]);
+  const last = runs.at(-1);
+  if (
+    !last ||
+    next.runId !== last.runId ||
+    next.order !== last.changes.at(-1)!.order
+  )
+    fail("$.next", "a page goes on from its last record");
+  return {
+    runs,
+    next: { runId: last!.runId, order: last!.changes.at(-1)!.order },
+  };
 }
 /// One side of an image the Host derives from: past this it is a file.
 function sourceSide(value: unknown, path: string): number {
@@ -4077,25 +4077,12 @@ function decodeConversationOutputs(
   const ids = new Set<string>();
   const paths = new Set<string>();
   return arrayValue(value, path, (raw, itemPath): ConversationOutputView => {
-    const versioned = Object.hasOwn(record(raw, itemPath), "versionCount");
     const item = object(raw, itemPath, [
       ...presentOutputFields(raw, itemPath),
       "runId",
-      ...(versioned ? ["versionCount"] : []),
     ]);
     const runId = positiveWireId(item.runId, `${itemPath}.runId`);
-    const output = {
-      ...decodeOutputFields(item, itemPath),
-      runId,
-      ...(versioned ? { versionCount: Number(item.versionCount) } : {}),
-    };
-    if (
-      versioned &&
-      (!Number.isSafeInteger(item.versionCount) ||
-        Number(item.versionCount) < 2 ||
-        output.redacted)
-    )
-      fail(itemPath, "invalid output version count");
+    const output = { ...decodeOutputFields(item, itemPath), runId };
     if (
       !runIds.has(runId) ||
       ids.has(output.id) ||
@@ -4106,6 +4093,63 @@ function decodeConversationOutputs(
     if (!output.redacted) paths.add(output.displayPath);
     return output;
   });
+}
+function decodeFileChange(value: unknown, path: string): FileChangeView {
+  const change = object(value, path, [
+    ...(Object.hasOwn(record(value, path), "outputRegistrationAdmitted")
+      ? ["outputRegistrationAdmitted"]
+      : []),
+    "id",
+    "order",
+    "kind",
+    "status",
+    "displayPath",
+    "fromDisplayPath",
+    "beforeBytes",
+    "afterBytes",
+    "diffAvailable",
+    "diffComplete",
+    "redacted",
+  ]);
+  const kind = enumValue(change.kind, `${path}.kind`, [
+    "created",
+    "modified",
+    "deleted",
+    "moved",
+  ] as const);
+  const fromDisplayPath =
+    change.fromDisplayPath === null
+      ? null
+      : stringValue(change.fromDisplayPath, `${path}.fromDisplayPath`);
+  if ((kind === "moved") !== (fromDisplayPath !== null))
+    fail(path, "moved changes alone require a source path");
+  if (
+    Object.hasOwn(change, "outputRegistrationAdmitted") &&
+    (change.outputRegistrationAdmitted !== true ||
+      change.redacted !== false ||
+      change.status !== "applied" ||
+      (kind !== "created" && kind !== "modified"))
+  )
+    fail(path, "invalid output registration eligibility");
+  return {
+    ...(change.outputRegistrationAdmitted === true
+      ? { outputRegistrationAdmitted: true as const }
+      : {}),
+    id: stringValue(change.id, `${path}.id`),
+    order: positiveWireId(change.order, `${path}.order`),
+    kind,
+    status: enumValue(change.status, `${path}.status`, [
+      "applied",
+      "partial",
+    ] as const),
+    displayPath: stringValue(change.displayPath, `${path}.displayPath`),
+    fromDisplayPath,
+    beforeBytes: wireId(change.beforeBytes, `${path}.beforeBytes`),
+    afterBytes: wireId(change.afterBytes, `${path}.afterBytes`),
+    diffAvailable: booleanValue(change.diffAvailable, `${path}.diffAvailable`),
+    diffComplete: booleanValue(change.diffComplete, `${path}.diffComplete`),
+    redacted: booleanValue(change.redacted, `${path}.redacted`),
+  };
 }
 function decodeRunFileChanges(
   value: unknown,
@@ -4118,73 +4162,7 @@ function decodeRunFileChanges(
     "complete",
     "incomplete",
   ] as const);
-  const changes = arrayValue(
-    item.changes,
-    `${path}.changes`,
-    (value, itemPath) => {
-      const change = object(value, itemPath, [
-        ...(Object.hasOwn(record(value, itemPath), "outputRegistrationAdmitted")
-          ? ["outputRegistrationAdmitted"]
-          : []),
-        "id",
-        "order",
-        "kind",
-        "status",
-        "displayPath",
-        "fromDisplayPath",
-        "beforeBytes",
-        "afterBytes",
-        "diffAvailable",
-        "diffComplete",
-        "redacted",
-      ]);
-      const kind = enumValue(change.kind, `${itemPath}.kind`, [
-        "created",
-        "modified",
-        "deleted",
-        "moved",
-      ] as const);
-      const fromDisplayPath =
-        change.fromDisplayPath === null
-          ? null
-          : stringValue(change.fromDisplayPath, `${itemPath}.fromDisplayPath`);
-      if ((kind === "moved") !== (fromDisplayPath !== null))
-        fail(itemPath, "moved changes alone require a source path");
-      if (
-        Object.hasOwn(change, "outputRegistrationAdmitted") &&
-        (change.outputRegistrationAdmitted !== true ||
-          change.redacted !== false ||
-          change.status !== "applied" ||
-          (kind !== "created" && kind !== "modified"))
-      )
-        fail(itemPath, "invalid output registration eligibility");
-      return {
-        ...(change.outputRegistrationAdmitted === true
-          ? { outputRegistrationAdmitted: true as const }
-          : {}),
-        id: stringValue(change.id, `${itemPath}.id`),
-        order: positiveWireId(change.order, `${itemPath}.order`),
-        kind,
-        status: enumValue(change.status, `${itemPath}.status`, [
-          "applied",
-          "partial",
-        ] as const),
-        displayPath: stringValue(change.displayPath, `${itemPath}.displayPath`),
-        fromDisplayPath,
-        beforeBytes: wireId(change.beforeBytes, `${itemPath}.beforeBytes`),
-        afterBytes: wireId(change.afterBytes, `${itemPath}.afterBytes`),
-        diffAvailable: booleanValue(
-          change.diffAvailable,
-          `${itemPath}.diffAvailable`,
-        ),
-        diffComplete: booleanValue(
-          change.diffComplete,
-          `${itemPath}.diffComplete`,
-        ),
-        redacted: booleanValue(change.redacted, `${itemPath}.redacted`),
-      };
-    },
-  );
+  const changes = arrayValue(item.changes, `${path}.changes`, decodeFileChange);
   return { observation, changes };
 }
 function decodeRunActivity(value: unknown, path: string): RunActivity | null {

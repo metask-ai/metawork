@@ -155,8 +155,6 @@ const TASK_CAPABILITIES = [
   "task/state.zig:OwnedMediaJobExecution",
   "task/state.zig:OwnedFileDelivery",
   "task/state.zig:OwnedFileReaders",
-  // OwnedFileDelivery's copy of one file, as the copies store is handed it.
-  "task/output_store.zig:Source",
   "task/view.zig:TextProjection",
   "task/view.zig:CatalogProjection",
   "task/view.zig:PendingUiProjection",
@@ -247,6 +245,8 @@ const TASK_EXPORTS = [
   "ProjectionEffects",
   "ProcessPage",
   "ProcessPageState",
+  "FileChangeCursor",
+  "FileChangesPage",
   "RestoreOrigin",
   "RecoveryWorkspaceTrust",
   "ProjectedText",
@@ -310,7 +310,6 @@ const TASK_EXPORTS = [
   "SessionId",
   "parseSessionId",
   "file_change_store",
-  "output_store",
   "testing",
   "SendInputResult",
   "InputAcceptance",
@@ -528,6 +527,7 @@ const TASK_CALLBACKS = {
   "src/product/task/runtime.zig parameter or local of ExecutorPort.enqueue": 2,
   // The projection's authority query and its output path validator.
   "src/product/task/runtime.zig function type in ProjectionEffects": 2,
+  "src/product/task/view.zig parameter or local of (file).writeFileChange": 1,
   "src/product/task/view.zig parameter or local of (file).writeFileChanges": 1,
   "src/product/task/view.zig parameter or local of (file).writeRun": 1,
   // A Session's process number, for the Run's log.

@@ -89,12 +89,18 @@
     var(--metask-state-complete) 78%
   );
   --ui-content-on-primary: var(--metask-light-panel);
-  --ui-syntax-comment: #626775;
-  --ui-syntax-keyword: #6639ba;
-  --ui-syntax-string: #26734d;
-  --ui-syntax-constant: #8a5515;
-  --ui-syntax-function: #2457a6;
+  --ui-syntax-comment: #565b68;
+  --ui-syntax-keyword: #0550ae;
+  --ui-syntax-string: #7d4b10;
   --ui-syntax-punctuation: #4e5360;
+  /* What a comparison shows as added or removed: a line, the words that
+   * changed in it, and its number and sign. */
+  --ui-diff-added-surface: #e6f4ea;
+  --ui-diff-added-mark: #b5e4c1;
+  --ui-diff-added-ink: #18783a;
+  --ui-diff-removed-surface: #fdecec;
+  --ui-diff-removed-mark: #f7c8ca;
+  --ui-diff-removed-ink: #c0302b;
   --ui-file-code: #6639ba;
   --ui-file-document: #2457a6;
   --ui-file-sheet: #26734d;
@@ -183,11 +189,15 @@
     var(--metask-state-complete) 78%
   );
   --ui-syntax-comment: #a7abb7;
-  --ui-syntax-keyword: #c6a0f6;
-  --ui-syntax-string: #8bd5a5;
-  --ui-syntax-constant: #f5b97a;
-  --ui-syntax-function: #8aadf4;
+  --ui-syntax-keyword: #79b8ff;
+  --ui-syntax-string: #e0b074;
   --ui-syntax-punctuation: #cbd0da;
+  --ui-diff-added-surface: #14261c;
+  --ui-diff-added-mark: #1a4726;
+  --ui-diff-added-ink: #4cc265;
+  --ui-diff-removed-surface: #2d191c;
+  --ui-diff-removed-mark: #662a2a;
+  --ui-diff-removed-ink: #f4776f;
   --ui-file-code: #c6a0f6;
   --ui-file-document: #8aadf4;
   --ui-file-sheet: #8bd5a5;

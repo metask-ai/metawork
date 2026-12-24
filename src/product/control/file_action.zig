@@ -16,8 +16,6 @@ pub const Action = enum {
     check,
 
     pub fn accepts(self: Action, target: file_target.Target) bool {
-        // A kept copy is Product's own file: it is shown, and saved elsewhere.
-        if (target == .output_version) return self == .save;
         return switch (self) {
             // Only a delivery recorded the content there is to compare with.
             .check => target == .output,
@@ -129,7 +127,6 @@ const Job = struct {
     completion_id: u64,
     notifier: Notifier,
     created_at: std.Io.Timestamp,
-    outputs: ?*task.output_store.Store,
     cancelled: std.atomic.Value(bool) = .init(false),
     done: std.atomic.Value(bool) = .init(false),
     awaiting_publication: std.atomic.Value(bool) = .init(false),
@@ -161,8 +158,6 @@ const Job = struct {
         return switch (delivery.input.inspect_fn(delivery.input.context, self.input.location.relative, &self.cancelled)) {
             .verified => |value| verified: {
                 self.inspected = .{ .bytes = .{ .size_bytes = value.size_bytes, .sha256 = value.sha256 }, .kind = value.kind, .modified_ns = value.modified_ns };
-                if (self.input.subject == .registration) if (self.outputs) |store|
-                    delivery.keepCopy(store, self.input.subject.registration.task_id, self.input.location.relative, .{ .size_bytes = value.size_bytes, .sha256 = value.sha256 });
                 const delivered = self.input.location.delivered orelse break :verified .ready;
                 break :verified if (std.meta.eql(delivered, self.inspected.?.bytes)) .ready else .changed;
             },
@@ -323,8 +318,6 @@ pub const Lane = struct {
     executor: ?*executor_impl.Executor = null,
     jobs: [max_in_flight]?*Job = @splat(null),
     stopping: bool = false,
-    /// Where a file the user adds as an output is copied.
-    outputs: ?*task.output_store.Store = null,
 
     /// Takes both owned values only on success. Admission/release are main-loop
     /// operations; the worker sees only the job's immutable input and atomics.
@@ -340,7 +333,7 @@ pub const Lane = struct {
         if (self.executor == null) self.executor = try executor_impl.Executor.create(io, allocator, .{ .worker_count = 1, .queue_capacity = max_in_flight });
         const job = try allocator.create(Job);
         errdefer allocator.destroy(job);
-        job.* = .{ .io = io, .allocator = allocator, .input = input, .work = work, .completion_id = completion_id, .notifier = notifier, .created_at = .now(io, .awake), .outputs = self.outputs };
+        job.* = .{ .io = io, .allocator = allocator, .input = input, .work = work, .completion_id = completion_id, .notifier = notifier, .created_at = .now(io, .awake) };
         slot.* = job;
         errdefer slot.* = null;
         try self.executor.?.enqueue(.{ .identity = job, .context = job, .execute_fn = Job.execute, .cancel_fn = Job.cancelQueued });

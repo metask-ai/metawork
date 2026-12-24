@@ -16,7 +16,6 @@ import {
   useFileMenuTrigger,
 } from "../../components/FileMenu.tsx";
 import { MediaLightboxPopup } from "../../components/MediaLightboxPopup.tsx";
-import { VersionNote } from "../../components/VersionNote.tsx";
 import { Dialog } from "../../components/ui/dialog.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { Icon } from "../../components/ui/Icon.tsx";
@@ -30,7 +29,6 @@ import {
   type FileDescriber,
   type FilePreviewLoader,
 } from "./reply-files.ts";
-import { useFileDescription } from "./useFileDescription.ts";
 import { playbackId, usePlaybackSource, useVisible } from "./playback.ts";
 
 export type ReplyVideoItem = {
@@ -39,8 +37,6 @@ export type ReplyVideoItem = {
   openable?: boolean;
   /** A new one is other content: the video is read again. */
   contentVersion?: string | null;
-  /** Of an earlier version: opens the file as it is now. */
-  onLatest?: (opener: HTMLButtonElement | null) => void;
 };
 type Options = {
   load: FilePreviewLoader;
@@ -537,10 +533,6 @@ function VideoGallery({
     !strip || viewer ? load : undefined,
     !!viewer,
   );
-  const version = useFileDescription(
-    viewer && item.target.kind === "outputVersion" ? item.target : null,
-    describe,
-  )?.version;
   const { media: video } = source;
   const [ready, setReady] = useState<{
     video: FilePreviewPlayback;
@@ -624,20 +616,6 @@ function VideoGallery({
             name={fileName(item.displayPath)}
             motion={viewer}
             finalFocus={opener}
-            note={
-              version && (
-                <VersionNote
-                  version={version}
-                  onLatest={
-                    item.onLatest &&
-                    (() => {
-                      setViewer(null);
-                      item.onLatest?.(opener.current);
-                    })
-                  }
-                />
-              )
-            }
             navigation={
               strip && (
                 <MediaChoices
@@ -699,11 +677,7 @@ function VideoGallery({
               role="status"
             >
               {t(
-                !source.failed
-                  ? "file_preview.loading"
-                  : version?.unavailable
-                    ? `outputs.version.${version.unavailable}`
-                    : "video_preview.failed",
+                source.failed ? "video_preview.failed" : "file_preview.loading",
               )}
             </p>
           </MediaLightboxPopup>

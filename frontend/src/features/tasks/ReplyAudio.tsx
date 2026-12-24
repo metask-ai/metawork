@@ -4,7 +4,6 @@ import {
   FileMenuScope,
   useFileMenuTrigger,
 } from "../../components/FileMenu.tsx";
-import { VersionNote } from "../../components/VersionNote.tsx";
 import type { FilePreviewPlayback } from "../../contracts/contracts.ts";
 import { DescribedFileCard } from "./DescribedFileCard.tsx";
 import { fileName } from "./FileCard.tsx";
@@ -17,7 +16,6 @@ import {
   type FilePreviewLoader,
 } from "./reply-files.ts";
 import type { ReplyVideoItem } from "./ReplyVideo.tsx";
-import { useFileDescription } from "./useFileDescription.ts";
 
 export type ReplyAudioItem = ReplyVideoItem;
 
@@ -164,7 +162,6 @@ function AudioGroup({ items, slots: givenSlots, load, describe }: GroupProps) {
                     // Other content starts anew.
                     key={id}
                     item={items[slot.item]!}
-                    describe={describe}
                     audio={held === id ? source.media : undefined}
                     length={state?.state === "played" ? state.length : null}
                     failed={state?.state === "failed"}
@@ -190,11 +187,9 @@ function AudioGroup({ items, slots: givenSlots, load, describe }: GroupProps) {
 
 function AudioRow({
   item,
-  describe,
   ...player
 }: {
   item: ReplyAudioItem;
-  describe?: FileDescriber;
   audio?: FilePreviewPlayback;
   length: number | null;
   failed: boolean;
@@ -207,33 +202,9 @@ function AudioRow({
   const trigger = useFileMenuTrigger(
     menuFile(item.target, item.displayPath, { openable: item.openable }),
   );
-  const version = useFileDescription(
-    item.target.kind === "outputVersion" ? item.target : null,
-    describe,
-  )?.version;
-  const root = useRef<HTMLDivElement>(null);
   return (
-    <div
-      ref={root}
-      role="group"
-      aria-label={name}
-      className="reply-audio"
-      {...trigger}
-    >
+    <div role="group" aria-label={name} className="reply-audio" {...trigger}>
       <AudioPlayer name={name} {...player} />
-      {version && (
-        <VersionNote
-          version={version}
-          onLatest={
-            item.onLatest &&
-            (() =>
-              item.onLatest?.(
-                root.current?.querySelector<HTMLButtonElement>("button") ??
-                  null,
-              ))
-          }
-        />
-      )}
     </div>
   );
 }

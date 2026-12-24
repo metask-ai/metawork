@@ -90,6 +90,8 @@ pub const ProjectionAuthority = runtime.ProjectionAuthority;
 pub const ProjectionEffects = runtime.ProjectionEffects;
 pub const ProcessPage = runtime.ProcessPage;
 pub const ProcessPageState = runtime.ProcessPageState;
+pub const FileChangeCursor = runtime.FileChangeCursor;
+pub const FileChangesPage = runtime.FileChangesPage;
 pub const RestoreOrigin = runtime.RestoreOrigin;
 pub const RecoveryWorkspaceTrust = runtime.RecoveryWorkspaceTrust;
 pub const ProjectedText = runtime.ProjectedText;
@@ -154,7 +156,6 @@ pub const checkpoint_store = @import("product_task_checkpoint_store");
 pub const SessionId = runtime.SessionId;
 pub const parseSessionId = runtime.parseSessionId;
 pub const file_change_store = @import("product_task_file_change_store");
-pub const output_store = @import("product_task_output_store");
 
 /// Test-only lifecycle seam. Production consumers cannot obtain Task's
 /// Session Binding implementation through the Product root.

@@ -88,7 +88,6 @@ pub const snapshot_chunk = "metawork.app.snapshot.chunk";
 pub const file_action = "metawork.files.action";
 pub const cancel_file_action = "metawork.files.cancelAction";
 pub const register_output = "metawork.outputs.register";
-pub const output_versions = "metawork.outputs.versions";
 pub const read_run_process = "metawork.tasks.process";
 pub const preview_file = "metawork.files.preview";
 pub const describe_file = "metawork.files.describe";
@@ -100,6 +99,7 @@ pub const release_preview = "metawork.files.preview.release";
 pub const media_thumbnail = "metawork.media.thumbnail";
 pub const media_preview = "metawork.media.preview";
 pub const diff_file = "metawork.files.diff";
+pub const file_changes = "metawork.files.changes";
 pub const begin_attachment_add = "metawork.attachments.beginAdd";
 pub const append_attachment_add = "metawork.attachments.appendAdd";
 pub const finish_attachment_add = "metawork.attachments.finishAdd";
@@ -253,7 +253,6 @@ pub const product = [_][]const u8{
     file_action,
     cancel_file_action,
     register_output,
-    output_versions,
     read_run_process,
     preview_file,
     describe_file,
@@ -265,6 +264,7 @@ pub const product = [_][]const u8{
     media_thumbnail,
     media_preview,
     diff_file,
+    file_changes,
     begin_attachment_add,
     append_attachment_add,
     finish_attachment_add,

@@ -6,6 +6,8 @@ import { Select } from "./select.tsx";
 export type SelectionMenuOption = {
   value: string;
   label: string;
+  /** Shown while pointing at the option, for a label that may be cut. */
+  title?: string;
   triggerLabel?: string;
   groupLabel?: string;
   description?: string;
@@ -155,6 +157,7 @@ export function SelectionMenu({
                       value={option.value}
                       disabled={option.disabled}
                       label={option.label}
+                      title={option.title}
                     >
                       <Select.ItemIndicator className="selection-menu-indicator">
                         <Icon name="check" />
@@ -171,7 +174,9 @@ export function SelectionMenu({
                         {option.description && (
                           <small
                             data-kind={option.descriptionKind ?? "code"}
-                            title={option.description}
+                            title={
+                              option.title ? undefined : option.description
+                            }
                           >
                             {option.description}
                           </small>

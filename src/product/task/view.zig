@@ -858,35 +858,48 @@ fn writeFileChanges(
         const change = &(entry.* orelse continue);
         if (count != 0) writer.writeByte(',') catch return error.SnapshotTooLarge;
         count += 1;
-        writer.writeAll("{\"id\":") catch return error.SnapshotTooLarge;
-        try text.writeJson(writer, change.id);
-        writer.print(",\"order\":\"{d}\",\"kind\":\"{s}\",\"status\":\"{s}\",\"displayPath\":", .{
-            change.order,
-            @tagName(change.kind),
-            @tagName(change.status),
-        }) catch return error.SnapshotTooLarge;
-        try text.writeJson(writer, change.display_path);
-        writer.writeAll(",\"fromDisplayPath\":") catch return error.SnapshotTooLarge;
-        if (change.from_display_path) |path|
-            try text.writeJson(writer, path)
-        else
-            writer.writeAll("null") catch return error.SnapshotTooLarge;
-        writer.print(",\"beforeBytes\":\"{d}\",\"afterBytes\":\"{d}\",\"diffAvailable\":{},\"diffComplete\":{},\"redacted\":{}", .{
-            change.before_bytes,
-            change.after_bytes,
-            change.artifact != null,
-            change.diff_complete,
-            change.redacted,
-        }) catch return error.SnapshotTooLarge;
-        if (output_path_validator) |validate| eligibility: {
-            if (!task_policy.outputRegistrationCandidate(task, run, change) or
-                text.containsSensitive(change.display_path)) break :eligibility;
-            validate(change.display_path) catch break :eligibility;
-            writer.writeAll(",\"outputRegistrationAdmitted\":true") catch return error.SnapshotTooLarge;
-        }
-        writer.writeByte('}') catch return error.SnapshotTooLarge;
+        try writeFileChange(writer, text, task, run, change, output_path_validator);
     }
     writer.writeAll("]}") catch return error.SnapshotTooLarge;
+}
+
+/// One recorded change of a file: which file, how it changed and how large it
+/// was before and after. What changed inside it is read on its own.
+pub fn writeFileChange(
+    writer: *std.Io.Writer,
+    text: TextProjection,
+    task: *const task_state.Task,
+    run: *const task_state.RunRecord,
+    change: *const task_state.FileChangeView,
+    output_path_validator: ?*const fn ([]const u8) error{InvalidOutputPath}!void,
+) Error!void {
+    writer.writeAll("{\"id\":") catch return error.SnapshotTooLarge;
+    try text.writeJson(writer, change.id);
+    writer.print(",\"order\":\"{d}\",\"kind\":\"{s}\",\"status\":\"{s}\",\"displayPath\":", .{
+        change.order,
+        @tagName(change.kind),
+        @tagName(change.status),
+    }) catch return error.SnapshotTooLarge;
+    try text.writeJson(writer, change.display_path);
+    writer.writeAll(",\"fromDisplayPath\":") catch return error.SnapshotTooLarge;
+    if (change.from_display_path) |path|
+        try text.writeJson(writer, path)
+    else
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.print(",\"beforeBytes\":\"{d}\",\"afterBytes\":\"{d}\",\"diffAvailable\":{},\"diffComplete\":{},\"redacted\":{}", .{
+        change.before_bytes,
+        change.after_bytes,
+        change.artifact != null,
+        change.diff_complete,
+        change.redacted,
+    }) catch return error.SnapshotTooLarge;
+    if (output_path_validator) |validate| eligibility: {
+        if (!task_policy.outputRegistrationCandidate(task, run, change) or
+            text.containsSensitive(change.display_path)) break :eligibility;
+        validate(change.display_path) catch break :eligibility;
+        writer.writeAll(",\"outputRegistrationAdmitted\":true") catch return error.SnapshotTooLarge;
+    }
+    writer.writeByte('}') catch return error.SnapshotTooLarge;
 }
 
 /// Whether a card may offer to remember an allow (the Task runtime's
@@ -1464,23 +1477,20 @@ fn writeRunOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const ta
 
 /// Every visible Run's outputs, loaded page or not, once per path: under the
 /// first visible showing of the path, in Run order, with the kind of its latest
-/// showing and the content the last Run to touch it left. A Run whose own
-/// content differs from that one holds an earlier version of the file. Of the
-/// versions only their number is here; Control lists them when asked.
+/// showing and the content the last Run to touch it left. A reply whose Run
+/// left other content reads its file again by this one.
 fn writeConversationOutputs(writer: *std.Io.Writer, text: TextProjection, task: *const task_state.Task, file_open: ?FileOpen) Error!void {
     var started = false;
-    for (task.durable.runs, 0..) |*entry, index| if (entry.*) |*run| {
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
         if (!task_policy.runProjected(task, run)) continue;
         for (run.outputs.items) |*output| {
             if (task_policy.conversationOutput(task, output) != output) continue;
-            // No Run before the first showing left anything there.
-            var versions: task_policy.OutputVersions = .{ .task = task, .output = output, .index = index };
             writer.writeAll(if (started) "," else ",\"conversationOutputs\":[") catch return error.SnapshotTooLarge;
             started = true;
             try writeOutputRecord(writer, text, output.id, output, .{
                 .kind = task_policy.latestOutput(task, output).kind,
                 .digest = task_policy.latestOutputContent(task, output, null),
-            }, .{ .run_id = run.id, .versions = versions.count() }, file_open);
+            }, .{ .run_id = run.id }, file_open);
         }
     };
     if (started) writer.writeByte(']') catch return error.SnapshotTooLarge;
@@ -1491,7 +1501,6 @@ const OutputContent = struct { kind: ?task_state.OutputKind, digest: ?task_state
 const OutputPlacement = struct {
     /// Present in the conversation's list, where outputs of every Run meet.
     run_id: ?u64 = null,
-    versions: u32 = 1,
     updated: bool = false,
     /// An earlier Run's output listed with this Run: it has no place here.
     elsewhere: bool = false,
@@ -1499,13 +1508,13 @@ const OutputPlacement = struct {
 
 /// One output, whatever made it: its kind and place say how it shows. The
 /// Renderer never learns how a file became an output. `output` gives the path
-/// and the place in its Run's reply; `content` what the file held then. `contentVersion` is the first 8 bytes of that content's
-/// SHA-256: it tells one content from another, and proves nothing about a file.
+/// and the place in its Run's reply; `content` what the file held then.
+/// `contentVersion` is the first 8 bytes of that content's SHA-256: it tells
+/// one content from another, and proves nothing about a file.
 fn writeOutputRecord(writer: *std.Io.Writer, text: TextProjection, id: [16]u8, output: *const task_state.OutputRecord, content: OutputContent, placement: OutputPlacement, file_open: ?FileOpen) Error!void {
     const hidden = output.redacted or output.locator.len == 0 or text.containsSensitive(output.locator);
     writer.print("{{\"id\":\"{s}\"", .{std.fmt.bytesToHex(id, .lower)}) catch return error.SnapshotTooLarge;
     if (placement.run_id) |run_id| writer.print(",\"runId\":\"{d}\"", .{run_id}) catch return error.SnapshotTooLarge;
-    if (placement.versions > 1 and !hidden) writer.print(",\"versionCount\":{d}", .{placement.versions}) catch return error.SnapshotTooLarge;
     if (placement.updated) writer.writeAll(",\"updated\":true") catch return error.SnapshotTooLarge;
     if (file_open) |open| if (!hidden) if (open.kind_fn(open.context, output.locator)) |kind|
         writer.print(",\"open\":\"{s}\"", .{@tagName(kind)}) catch return error.SnapshotTooLarge;
@@ -3269,13 +3278,13 @@ test "the outputs list shows a path as its latest showing left it, in the place 
     var writer = std.Io.Writer.fixed(&storage);
     try writeConversationOutputs(&writer, text.projection(), &task, null);
     try std.testing.expectEqualStrings(",\"conversationOutputs\":[" ++
-        "{\"id\":\"" ++ "01" ** 16 ++ "\",\"runId\":\"1\",\"versionCount\":2,\"displayPath\":\"weekly.md\",\"kind\":\"file\",\"anchor\":{\"afterOutputCount\":1,\"presentationOrder\":\"7\"},\"sizeBytes\":\"34\",\"contentVersion\":\"0909090909090909\",\"redacted\":false}," ++
-        "{\"id\":\"" ++ "02" ** 16 ++ "\",\"runId\":\"1\",\"versionCount\":2,\"displayPath\":\"old.png\",\"kind\":\"image\",\"anchor\":null,\"sizeBytes\":\"20\",\"contentVersion\":\"0808080808080808\",\"redacted\":false}," ++
+        "{\"id\":\"" ++ "01" ** 16 ++ "\",\"runId\":\"1\",\"displayPath\":\"weekly.md\",\"kind\":\"file\",\"anchor\":{\"afterOutputCount\":1,\"presentationOrder\":\"7\"},\"sizeBytes\":\"34\",\"contentVersion\":\"0909090909090909\",\"redacted\":false}," ++
+        "{\"id\":\"" ++ "02" ** 16 ++ "\",\"runId\":\"1\",\"displayPath\":\"old.png\",\"kind\":\"image\",\"anchor\":null,\"sizeBytes\":\"20\",\"contentVersion\":\"0808080808080808\",\"redacted\":false}," ++
         "{\"id\":\"" ++ "03" ** 16 ++ "\",\"runId\":\"1\",\"displayPath\":\"undone.md\",\"kind\":\"file\",\"anchor\":null,\"sizeBytes\":\"3\",\"contentVersion\":\"0303030303030303\",\"redacted\":false}," ++
         // A record whose path is gone is its own showing.
         "{\"id\":\"" ++ "04" ** 16 ++ "\",\"runId\":\"1\",\"displayPath\":\"\",\"kind\":\"file\",\"anchor\":null,\"sizeBytes\":\"4\",\"contentVersion\":null,\"redacted\":true}," ++
         // Kind and content are of one record: only media may have none.
-        "{\"id\":\"" ++ "05" ** 16 ++ "\",\"runId\":\"1\",\"versionCount\":2,\"displayPath\":\"clip\",\"kind\":\"video\",\"anchor\":null,\"sizeBytes\":null,\"contentVersion\":null,\"redacted\":false}," ++
+        "{\"id\":\"" ++ "05" ** 16 ++ "\",\"runId\":\"1\",\"displayPath\":\"clip\",\"kind\":\"video\",\"anchor\":null,\"sizeBytes\":null,\"contentVersion\":null,\"redacted\":false}," ++
         "{\"id\":\"" ++ "0a" ** 16 ++ "\",\"runId\":\"3\",\"displayPath\":\"\",\"kind\":\"file\",\"anchor\":null,\"sizeBytes\":\"97\",\"contentVersion\":null,\"redacted\":true}]", writer.buffered());
 }
 
@@ -3293,7 +3302,7 @@ test "an output's content version follows its bytes, not their number" {
     task.durable.runs = &runs;
     task.deletion = .idle;
     var storage: [2048]u8 = undefined;
-    // Each Run keeps the version it delivered; the list has the latest one.
+    // Each Run says what it delivered; the list has the latest one.
     var writer = std.Io.Writer.fixed(&storage);
     try writeRunOutputs(&writer, text.projection(), &task, &runs[0].?, null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"sizeBytes\":\"42\",\"contentVersion\":\"0101010101010101\"") != null);
@@ -3304,14 +3313,14 @@ test "an output's content version follows its bytes, not their number" {
     try writeConversationOutputs(&writer, text.projection(), &task, null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"sizeBytes\":\"42\",\"contentVersion\":\"001fabcdef10203a\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "ffff") == null);
-    // Shown again as it was: a new place, the same version.
+    // Shown again as it was: a new place, the same content.
     second[0].digest = first[0].digest;
     writer = std.Io.Writer.fixed(&storage);
     try writeConversationOutputs(&writer, text.projection(), &task, null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"contentVersion\":\"0101010101010101\"") != null);
 }
 
-test "a reply gives each path what its Run left there, so the latest is never taken for an earlier version" {
+test "a reply gives each path the content its Run left there" {
     const text: ExcerptTestText = .{ .secret = "sk-known-secret" };
     // Up to 0.3.9 a Run kept a record for each time it showed a path.
     var first = [_]task_state.OutputRecord{
@@ -3332,7 +3341,7 @@ test "a reply gives each path what its Run left there, so the latest is never ta
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), shown_last) != null);
 
     // Before contents were recorded, a Run said only that it changed a file.
-    // Nothing later is known of it, so its card is of the latest too.
+    // Nothing later is known of it, so it is said to hold what is known.
     runs[1].?.updated_outputs = &.{.{ .id = std.fmt.bytesToHex(@as([16]u8, @splat(1)), .lower), .content = null }};
     writer = std.Io.Writer.fixed(&storage);
     try writeRunOutputs(&writer, text.projection(), &task, &runs[1].?, null);

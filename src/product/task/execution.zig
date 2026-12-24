@@ -8,7 +8,6 @@ const credential_match = @import("product_credential_match");
 const agent = @import("metawork_agent_contract");
 const checkpoint_record = @import("product_task_checkpoint_record");
 const checkpoint_store = @import("product_task_checkpoint_store");
-const output_store = @import("product_task_output_store");
 const agent_session = @import("product_task_agent_session");
 const state = @import("product_task_state");
 const policy = @import("product_task_policy");
@@ -148,7 +147,8 @@ pub const RunJob = struct {
     notifier: Notifier,
     projector: TextProjector,
     checkpoint: CheckpointResources,
-    outputs: ?*output_store.Store = null,
+    /// The application exits: the check of the Run's files is cut short.
+    exiting: *const std.atomic.Value(bool),
     access: ?agent_session.Access = null,
 
     pub fn sessionAccess(self: *RunJob) *agent_session.Access {
@@ -257,13 +257,11 @@ pub fn executeRun(context: *anyopaque) void {
     // Session's begin wake came before the store and Core may say nothing
     // until it ends, so the pass that sees the Run running needs this wake.
     job.notifier.notify();
-    const exiting: *const std.atomic.Value(bool) = if (job.outputs) |store| &store.stopping else &never_exiting;
-    observeOutputs(run, .before, &.{}, exiting);
+    observeOutputs(run, .before, &.{}, job.exiting);
     var terminal = agent_run.execute();
-    const terminal_allocator = terminal.allocator;
     if (terminal.coreWasInvoked()) {
-        refreshShownOutputs(run, terminal.receipts.shown.items, exiting);
-        observeOutputs(run, .after, terminal.receipts.shown.items, exiting);
+        refreshShownOutputs(run, terminal.receipts.shown.items, job.exiting);
+        observeOutputs(run, .after, terminal.receipts.shown.items, job.exiting);
     }
     run.agent_handoff.store(.finishing, .release);
     // Core had nothing to retry: the Conversation never held this Run, so
@@ -272,9 +270,6 @@ pub fn executeRun(context: *anyopaque) void {
     _ = commitAgentTerminal(job.projector, run, &terminal);
     const checkpoint_eligible = terminal.coreWasInvoked() and !terminal.refused_before_admission and
         terminal.session_disposition_at_completion == .reusable;
-    var shown = terminal.receipts.shown;
-    defer shown.deinit(terminal_allocator);
-    terminal.receipts.shown = .empty;
     terminal.deinit();
     agent_run.deinit();
     _ = checkpoint_eligible and postprocessCheckpoint(
@@ -286,21 +281,6 @@ pub fn executeRun(context: *anyopaque) void {
     );
     job.releaseSessionAccess();
     job.notifier.notify();
-    if (job.outputs) |store| keepOutputs(store, job.task_id, run, shown.items);
-}
-
-/// Copies what the Run left in the files it showed or changed, under the
-/// contents its record names. The Run has ended by now: nobody waits for the
-/// copies, and the lease this job still holds keeps the Task's next Run from
-/// changing the files meanwhile.
-fn keepOutputs(store: *output_store.Store, task_id: u64, run: *const state.RunRecord, shown: []const agent.OutputReceipt) void {
-    const delivery = if (run.file_delivery) |*value| value else return;
-    const execution = run.execution orelse return;
-    for (shown) |*receipt|
-        delivery.keepCopy(store, task_id, receipt.pathView(), .{ .size_bytes = receipt.size_bytes, .sha256 = receipt.sha256 });
-    for (execution.tracked_outputs) |*output|
-        if (output.after) |content| delivery.keepCopy(store, task_id, output.locator, content);
-    execution.copies_over_limit = store.overLimit(task_id);
 }
 
 /// Reads every file this Run showed once more as it ended, so its record
@@ -355,9 +335,6 @@ fn observeOutputs(run: *state.RunRecord, phase: enum { before, after }, shown: [
     }
 }
 
-/// Without a store of copies there is no exit to hear of.
-const never_exiting: std.atomic.Value(bool) = .init(false);
-
 /// Whether the check of a Run's files as it ends goes no further: only when
 /// the application exits. A Run stopped before that keeps the reason it was
 /// stopped for, so the exit is asked about on its own too.
@@ -373,6 +350,8 @@ fn mayHaveChanged(delivery: *const state.OwnedFileDelivery, path: []const u8, si
     const now = stamp(delivery.input.context, path, exiting) orelse return false;
     return now.size_bytes != size_bytes or now.modified_ns != modified_ns;
 }
+
+const never_exiting: std.atomic.Value(bool) = .init(false);
 
 test "Run output observation compares against bytes at execution start" {
     const Source = struct {
