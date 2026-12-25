@@ -5835,6 +5835,73 @@ test("transition T8 names the output copies of 0.3.11 in one module", () => {
 });
 
 /**
+ * Transition T9 (docs/transition-compatibility.md): what gives the Tasks and
+ * plans of earlier versions an effort is one module. Only the two stores that
+ * load them reach it, and nothing else looks for a Task without one.
+ */
+const earlierEfforts = "src/product/control/earlier_reasoning_efforts.zig";
+const earlierEffortsUsers = ["src/app/stores.zig", "src/app/history_store.zig"];
+
+function earlierEffortsViolations(file, source) {
+  if (file === earlierEfforts) return [];
+  let code = zigWithoutTests(source).replace(/\/\/[^\n]*/gu, "");
+  // Product Control's surface passes it on, and does nothing else with it.
+  if (file === "src/product/control.zig")
+    code = code
+      .replace(
+        'const earlier_efforts_impl = @import("control/earlier_reasoning_efforts.zig");',
+        "",
+      )
+      .replace(
+        "pub const EarlierReasoningEfforts = earlier_efforts_impl.EarlierReasoningEfforts;",
+        "",
+      );
+  return [
+    ...code.matchAll(/\breasoning_effort\s+IS\s+(?:NOT\s+)?NULL\b/giu),
+    ...(earlierEffortsUsers.includes(file)
+      ? []
+      : code.matchAll(
+          /\bEarlierReasoningEfforts\b|\bearlier_reasoning_efforts\b/gu,
+        )),
+    ...(["src/product/models.zig", "src/product/models/runtime.zig"].includes(
+      file,
+    )
+      ? []
+      : code.matchAll(/\bdecodeReasoningEfforts\b/gu)),
+  ].map(([use]) => `${file}: ${use}`);
+}
+
+test("transition T9 fills the efforts of old Tasks and plans in one module", () => {
+  for (const file of zigFiles("src/"))
+    if (!file.endsWith("_test.zig"))
+      assert.deepEqual(earlierEffortsViolations(file, read(file)), [], file);
+  assert.match(read(earlierEfforts), /WHERE reasoning_effort IS NULL/u);
+  for (const [file, source] of [
+    [
+      "src/product/task/runtime.zig",
+      "const old = product.EarlierReasoningEfforts{};",
+    ],
+    [
+      "src/app.zig",
+      "const efforts: product_control.EarlierReasoningEfforts = .{};",
+    ],
+    [
+      "src/product/control/persistence/codec.zig",
+      '"UPDATE tasks SET reasoning_effort=?1 WHERE reasoning_effort IS NULL",',
+    ],
+    [
+      "src/product/control.zig",
+      'const earlier = @import("control/earlier_reasoning_efforts.zig");',
+    ],
+    [
+      "src/app/stores.zig",
+      "const entries = try models.decodeReasoningEfforts(allocator, bytes);",
+    ],
+  ])
+    assert.notDeepEqual(earlierEffortsViolations(file, source), [], source);
+});
+
+/**
  * Transition T3, the release identity migration
  * (docs/transition-compatibility.md): the identity 0.3.x releases ran as is
  * spelled only in its legacy module, and only Application's composition

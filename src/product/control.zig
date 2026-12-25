@@ -193,3 +193,6 @@ pub const redactHistory = history_impl.repository.redact;
 pub const HistoryRelocation = history_impl.codec.wire.relocation.Relocation;
 pub const HistoryRelocated = history_impl.codec.wire.relocation.Relocated;
 pub const persistenceLimits = runtime_impl.persistenceLimits;
+
+const earlier_efforts_impl = @import("control/earlier_reasoning_efforts.zig");
+pub const EarlierReasoningEfforts = earlier_efforts_impl.EarlierReasoningEfforts;

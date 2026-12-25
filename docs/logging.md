@@ -370,6 +370,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 - 用户把排队的消息「立即插入」当前 Run 时，Task 记一条 info 的 `input.insert_requested`，带 Task、Run 和消息的展示序号，`origin=user`；同一轮重复请求不再记。用户删除排队的消息时记一条 info 的 `input.withdrawn`，带 Task 和展示序号，`origin=user`；取回编辑把它停下时记 `input.stopped`，字段相同。用户删除一条已停止、没有执行过的消息时记一条 info 的 `input.deleted`，字段相同。继续一轮的命令（#701）未被接收时照普通消息记 `input.rejected`，动作为 `recover`。插入没能进行而回到下一轮时不另记事件。
 - 用户要求恢复历史库或定时任务存储而恢复失败时，记一次 `storage.recovery_failed`：`store`、`stage`（历史库分回读、投影、构建、凭据检查、恢复；定时任务分复制、分配、编码、凭据检查、另存、恢复）、步骤返回的 `error`、`origin`。恢复后存储健康状态不变，`storage.health_changed` 不会再记。
 - 后台清理没删掉一个目录，或者列不出要清理的位置时，记 `storage.cleanup_failed`（warn）：`leftover`（`session` 是任务的长输出，`workspace` 是空的自动工作目录，`retired` 是旧版本留下的程序目录）、`error`、`origin`，不带路径和编号。自动工作目录里有东西、目录已经不在不算失败，不记。
+- 存储已经打开，但启动时没能把旧版本的数据补齐，记一次 `storage.upgrade_failed`（warn）：`store`（`history` 或 `schedules`）、`error`、`origin`。这次照原样使用，下次启动再补。
 - Session 关不掉时，Task 记一次 `task.session_close_failed`：`task_id`、`stage`（关闭、关闭后释放、起不了关闭线程）、`error`、关闭结果 `completion`、`origin`。关闭线程把阶段和错误写进附着状态，再发布完成标志；记录在主线程合并完成时做。恢复会话丢弃候选时关不掉，由 `task.recovery_finished` 记，不在这里重复。
 - 删除任务失败时，Product Control 在删除流程得知失败的地方记一次 `task.delete_failed`：`task_id`、`stage`（释放 Session、写历史）、写历史的结果、释放失败的 `error`、`origin`。用户的删除命令和之后的生命周期轮次都在这一处记；命令以 `TaskPersistenceFailed` 或 `TaskPersistenceOutcomeUnknown` 回答时，Bridge 不再记。Session 关不掉导致删除失败的，已由 `task.session_close_failed` 记。
 - 审批模式切换最终失败时，Task 记一次 `task.approval_change_failed`：`task_id`、`revision`、界面得到的 `reason`、恢复前的第一个原因 `first_reason`、遇到错误的步骤 `stage` 与 `error`、`origin`。后台任务把步骤和错误带回主线程；需要先恢复会话的，失败原因和错误先存下，等切换结束时一起记。取消、正忙、需要预算不记。

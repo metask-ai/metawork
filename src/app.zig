@@ -2833,6 +2833,7 @@ test {
     _ = app_stores;
     _ = sensitive_places;
     _ = @import("app/history_store.zig");
+    _ = @import("app/earlier_reasoning_efforts_test.zig");
     _ = @import("app/message_cache.zig");
     _ = @import("app/system_time_zone.zig");
 }

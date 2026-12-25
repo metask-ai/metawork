@@ -3882,6 +3882,9 @@ fn wireAgentCore(
     product_control.addImport("metawork_product_attachment", product_attachment);
     product_control.addImport("metawork_product_workspace", product_workspace);
     product_control.addImport("metawork_product_skill", product_skill);
+    product_control.addImport("metawork_product_models", models);
+    product_control.addImport("metawork_product_models_contract", models_contract);
+    product_control.addImport("product_schedule_persistence", product_schedule_persistence);
 
     const bridge = b.createModule(.{
         .root_source_file = b.path("src/bridge.zig"),
