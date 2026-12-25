@@ -8,6 +8,7 @@ import type {
   SharedTaskAction,
   TaskSharing,
   TaskSharingRow,
+  TaskView,
 } from "../../contracts/contracts.ts";
 import type { MessageId } from "../../i18n/context.ts";
 
@@ -261,9 +262,28 @@ export function sharedPlaceholder(sharing: TaskSharing): MessageId | null {
         : "shared.loading";
     case "unavailable":
       return "shared.checking";
+    case "held_unsupported":
+      // Refused, and nobody looked yet who has it: maybe nobody.
+      return sharing.checking ? "shared.checking" : "shared.placeholder.held";
     default:
       return "shared.placeholder.held";
   }
+}
+
+/**
+ * Whether a message for the Task `taskId` has to wait, because the Task shown
+ * cannot send now: another application has its conversation, or its news is not
+ * here yet. Null: its Task is not made yet, and nobody has that conversation.
+ */
+export function sharedSendHeld(
+  taskId: string | null,
+  shown: Pick<TaskView, "id" | "sharing"> | null,
+): boolean {
+  return (
+    taskId !== null &&
+    shown?.id === taskId &&
+    shown.sharing?.controls.send === false
+  );
 }
 
 /** The mark of a Task's row; null when nothing has to be said. */

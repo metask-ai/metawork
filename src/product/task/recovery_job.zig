@@ -308,6 +308,54 @@ pub const LogCause = union(enum) {
     }
 };
 
+/// What AgentCore answers as a matter of course to one that opens a shared
+/// conversation: other applications open and write it too. Nothing failed, and
+/// the conversation is opened another way or later.
+pub const Declined = enum {
+    in_use,
+    handing_over,
+    /// The checkpoint lacks what somebody wrote since; the shared copy has it.
+    superseded,
+
+    /// Null: a failure like any other. So is a conflict about a conversation
+    /// that is MetaWork's alone, and a status nobody knows.
+    pub fn of(saved: agent.SavedSession, err: anyerror) ?Declined {
+        if (saved == .none) return null;
+        return switch (err) {
+            error.LogicalSessionConflict => .in_use,
+            error.SessionHandoffInProgress => .handing_over,
+            error.CheckpointSuperseded => .superseded,
+            else => null,
+        };
+    }
+};
+
+test "only what a shared conversation is refused for as a matter of course is told apart" {
+    const open: agent.SavedSession = .{ .open = "0123456789abcdef01234567".* };
+    const checkpoint: agent.SavedSession = .{ .resume_checkpoint = .saved_before };
+    const Case = struct { saved: agent.SavedSession = open, err: anyerror, declined: ?Declined = null };
+    for ([_]Case{
+        .{ .err = error.LogicalSessionConflict, .declined = .in_use },
+        .{ .saved = checkpoint, .err = error.LogicalSessionConflict, .declined = .in_use },
+        .{ .err = error.SessionHandoffInProgress, .declined = .handing_over },
+        .{ .saved = checkpoint, .err = error.CheckpointSuperseded, .declined = .superseded },
+        // Nobody else can have a conversation that is not shared.
+        .{ .saved = .none, .err = error.LogicalSessionConflict },
+        .{ .err = error.SavedSessionAnswerUnknown },
+        .{ .err = error.SavedSessionUnavailable },
+        .{ .err = error.SavedSessionRefused },
+        .{ .err = error.TranscriptFormatUnsupported },
+        .{ .saved = checkpoint, .err = error.CheckpointCorrupt },
+        .{ .saved = checkpoint, .err = error.RestoreFailed },
+        .{ .err = error.CoreCallFailed },
+    }) |case| {
+        errdefer std.debug.print("{t}: {t}\n", .{ case.saved, case.err });
+        try std.testing.expectEqual(case.declined, Declined.of(case.saved, case.err));
+        // All of them are one failure to the product.
+        try std.testing.expectEqual(Failure.restore_rejected, mapRestoreError(case.err));
+    }
+}
+
 pub const Candidate = struct {
     binding: agent_session.Binding,
     report: ?agent.CheckpointRestoreReport,
@@ -444,6 +492,8 @@ pub const Job = struct {
     durable_budget: ?agent.SessionOpenOptions.DurableBudget = null,
     /// What AgentCore's refusal means for a shared conversation.
     answered: ?sharing.Answer = null,
+    /// Set where that refusal is no failure.
+    declined: ?Declined = null,
     attempt: PreparedAttempt,
     cancellation: std.atomic.Value(bool) = .init(false),
     state: std.atomic.Value(State) = .init(.queued),
@@ -718,6 +768,7 @@ pub const Job = struct {
 
     fn refused(self: *Job, err: anyerror) Outcome {
         self.answered = sharing.facts.answerOf(err);
+        self.declined = .of(self.attempt.saved_session, err);
         return .{ .failure = mapRestoreError(err) };
     }
 

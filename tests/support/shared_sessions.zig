@@ -253,6 +253,16 @@ pub const Peer = struct {
         try std.testing.expectEqual(wire.STATUS_OK, try self.status(.{ .do = "rewind", .position = position }));
     }
 
+    /// Gives a session nobody has open a title.
+    pub fn rename(self: *Peer, id: []const u8, title: []const u8) !void {
+        try std.testing.expectEqual(wire.STATUS_OK, try self.status(.{ .do = "rename", .id = id, .text = title }));
+    }
+
+    /// Archives a session nobody has open.
+    pub fn archive(self: *Peer, id: []const u8) !void {
+        try std.testing.expectEqual(wire.STATUS_OK, try self.status(.{ .do = "archive", .id = id }));
+    }
+
     pub fn delete(self: *Peer, id: []const u8, content_id: []const u8) !void {
         try std.testing.expectEqual(wire.STATUS_OK, try self.status(.{ .do = "delete", .id = id, .content_id = content_id }));
     }

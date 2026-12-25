@@ -4548,7 +4548,9 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   flex: 1;
   font-weight: 500;
 }
-.feedback-notice[data-pending="true"] .feedback-notice-heading > svg {
+.feedback-notice:is([data-pending="true"], [data-tone="notice"])
+  .feedback-notice-heading
+  > svg {
   color: var(--ui-content-secondary);
 }
 .feedback-notice > p {
@@ -7693,6 +7695,36 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   margin: 8px 0 0;
 }
 
+/* What became of a compaction, on a hairline that closes its turn. */
+.conversation-compaction {
+  display: flex;
+  margin: 12px 0 0;
+  align-items: center;
+  gap: 8px;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+  line-height: 1.5;
+}
+
+.conversation-compaction::before,
+.conversation-compaction::after {
+  min-width: 12px;
+  height: 1px;
+  flex: 1;
+  background: var(--ui-border);
+  content: "";
+}
+
+.conversation-compaction svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.conversation-compaction[data-state="failed"] {
+  color: var(--ui-content-warning);
+}
+
 .ai-intervention {
   position: relative;
   padding: 18px 0 2px;
@@ -10050,7 +10082,34 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   justify-content: center;
   border-radius: 8px;
   color: var(--ui-content-muted);
-  cursor: default;
+}
+
+.context-usage:hover,
+.context-usage[data-popup-open] {
+  background: var(--ui-action-hover-surface);
+}
+
+.context-usage-panel {
+  display: grid;
+  min-width: 200px;
+  max-width: min(280px, calc(100vw - 24px));
+  gap: 4px;
+}
+
+.context-usage-panel button {
+  margin-top: 8px;
+  justify-self: start;
+}
+
+.context-usage-panel button:disabled {
+  opacity: 0.5;
+}
+
+.context-usage-reason {
+  margin: 4px 0 0;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+  line-height: 1.5;
 }
 
 /* The ring takes 28px. The model keeps the room it has without it, and in a
@@ -11612,6 +11671,62 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   }
 }
 
+.web-page {
+  display: flex;
+  height: 100%;
+  min-width: 0;
+  flex-direction: column;
+  background: var(--ui-surface-canvas);
+}
+.web-page-toolbar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--ui-border);
+}
+.web-page-address {
+  min-width: 0;
+  flex: 1;
+  margin: 0 4px;
+}
+.web-page-notice {
+  flex: none;
+  margin: 0;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--ui-border);
+  font-size: var(--text-label);
+  line-height: 1.5;
+  color: var(--ui-content-muted);
+}
+/* The Host shows the page over exactly this box. */
+.web-page-area {
+  display: grid;
+  min-height: 0;
+  flex: 1;
+  place-items: center;
+  overflow: auto;
+}
+.web-page-problem {
+  max-width: 320px;
+  padding: 16px;
+  text-align: center;
+  font-size: var(--text-control);
+  line-height: 1.6;
+  color: var(--ui-content-primary);
+}
+.web-page-problem p {
+  margin: 0;
+}
+.web-page-problem-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
 .task-panel-empty {
   padding: 16px;
   margin: 0;
@@ -12149,12 +12264,23 @@ button.reply-image-open {
 .media-lightbox-video {
   overflow: clip;
 }
+.media-lightbox-video {
+  position: relative;
+}
 .media-lightbox-video video {
   display: block;
   width: 100%;
   height: 100%;
   object-fit: contain;
   background: black;
+}
+/* The cover, until the player has a frame of its own. */
+.media-lightbox-video > canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
 }
 @media (prefers-reduced-motion: no-preference) {
   /* The portal mounts open. Keep the image opaque while the backdrop and
@@ -12192,16 +12318,27 @@ button.reply-image-open {
 .media-lightbox-image[data-pannable="true"]:active {
   cursor: grabbing;
 }
-.media-lightbox-image .file-preview-decoded[data-ready="false"] {
+.media-lightbox-image .file-preview-decoded {
+  height: 100%;
+}
+.media-lightbox-image .file-preview-decoded[data-ready="false"]:not([hidden]) {
   display: contents;
 }
 .media-lightbox-image .file-preview-decoded[data-ready="false"] > img {
   display: none;
 }
+/* The frame has the picture's shape. A reduced one is off by the rounding of
+   its sides, and must not move for it. */
 .media-lightbox-image .file-preview-decoded > img {
   width: 100%;
   height: 100%;
-  object-fit: contain;
+  object-fit: fill;
+}
+.media-lightbox-stand-in {
+  display: contents;
+}
+.media-lightbox-stand-in .file-preview-image-feedback {
+  display: none;
 }
 .media-lightbox-close,
 .media-lightbox-toolbar {

@@ -278,8 +278,9 @@ export function TaskComposer({
         modelsCatalogFeedback,
         membershipFeedback,
       ].map((entry) =>
-        entry && entry.tone === "attention" && !entry.dismissed ? (
+        entry && entry.tone !== "quiet" && !entry.dismissed ? (
           <FeedbackNotice
+            tone={entry.tone}
             key={`${statuses.epoch}:${entry.key}:${entry.cycle}`}
             title={t(entry.id, entry.values)}
             detailsLabel={t("feedback.details")}
@@ -372,7 +373,16 @@ export function TaskComposer({
         sendDisabledReason={inputDisabledReason}
         approvalModeControl={approvalModeControl}
         contextUsage={
-          activeTask && <ContextUsage context={activeTask.context} />
+          activeTask && (
+            <ContextUsage
+              key={activeTask.id}
+              context={activeTask.context}
+              compact={slashCommands.find(
+                (command) => command.name === "compact",
+              )!}
+              onCompact={() => runSlashCommand("compact")}
+            />
+          )
         }
         placeholder={
           newTaskDraftActive ? undefined : sharedInputPlaceholder?.(activeTask)

@@ -1835,7 +1835,7 @@ pub const Runtime = struct {
             .@"continue" => .@"continue",
         };
         if (office_request.refusal(task, run_id, kind, facts)) |why| {
-            if (self.log_sink) |sink| sink.record(.info, .@"office.request_refused", .{ .task_id = task_id, .run_id = run_id, .action = kind, .reason = why, .origin = log.Origin.user });
+            if (self.log_sink) |sink| sink.record(.info, .@"office.request_refused", .{ .task_id = task_id, .run_id = run_id, .action = kind, .reason = why, .origin = if (why == .conversation_held) log.Origin.environment else log.Origin.user });
             return .refused;
         }
         switch (answer) {
@@ -3744,12 +3744,12 @@ pub const Runtime = struct {
     }
 
     /// The next change AgentCore is to be asked for on a shared copy.
-    pub fn prepareNextSharedChange(self: *Runtime) ?PreparedSharedChange {
-        return shared_changes.prepareNext(self);
+    pub fn prepareNextSharedChange(self: *Runtime, now_ms: i64) ?PreparedSharedChange {
+        return shared_changes.prepareNext(self, now_ms);
     }
 
-    pub fn settleSharedChange(self: *Runtime, prepared: *const PreparedSharedChange, outcome: agent.saved_change.Outcome) SharedChangeSettled {
-        return shared_changes.settle(self, prepared, outcome);
+    pub fn settleSharedChange(self: *Runtime, prepared: *const PreparedSharedChange, outcome: agent.saved_change.Outcome, now_ms: i64) SharedChangeSettled {
+        return shared_changes.settle(self, prepared, outcome, now_ms);
     }
 
     pub fn abandonSharedChange(self: *Runtime, prepared: *const PreparedSharedChange) void {
@@ -4628,21 +4628,15 @@ pub const Runtime = struct {
             run.noteProjectionChange();
         };
         if (application_result == .applied) {
-            if (self.log_sink) |sink| {
-                const event = envelope.event.value.known;
-                if (event == .auto_compact) {
-                    const compact = event.auto_compact;
-                    sink.record(.info, .@"run.context_compacted", .{
-                        .task_id = task.durable.id,
-                        .run_id = envelope.run_id,
-                        .before_tokens = compact.before_tokens,
-                        .after_tokens = compact.after_tokens,
-                        .dropped = compact.dropped,
-                        .kept = compact.kept,
-                    });
-                }
-            }
             const run = task_state.findRun(task.durable.runs, envelope.run_id).?;
+            if (self.log_sink) |sink| switch (envelope.event.value.known) {
+                .run_state => |observed| run.compacting_since_ms = if (observed.phase == .compacting)
+                    run.compacting_since_ms orelse self.log_clock.now()
+                else
+                    null,
+                .auto_compact => |compact| run_logging.contextCompacted(sink, task.durable.id, run.id, compact, self.log_clock.elapsed(run.compacting_since_ms)),
+                else => {},
+            };
             for (run.additional_inputs) |*entry| if (entry.*) |*record| {
                 if (record.state != .adopted) continue;
                 if (record.raw_input) |raw| self.releaseInputPayload(raw);
@@ -14601,6 +14595,88 @@ test "a conversation is opened once MetaWork has written its title there, or tha
         // What is not due yet still is, later.
         try std.testing.expectEqual(!case.opens, task.sharing_open_at_ms != null);
     }
+}
+
+test "a title that found the idle conversation busy is asked for every ten seconds, behind all else and without keeping it open" {
+    const allocator = std.testing.allocator;
+    const wait = shared_changes.busy_retry_ms;
+    var runtime = try Runtime.init(allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    var projection: InputTestProjection = .{ .allocator = allocator };
+    defer projection.clear(&runtime);
+    _ = try runtime.receiveInput(1, "op-1", .{ .text = "later" }, projection.effects());
+    task.input_submissions.items[0].state = .cancelled;
+    task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+    defer task.durable.shared.deinit(allocator);
+    task.durable.shared.binding().?.published = true;
+    const idle: task_sharing.State = .{ .writer = .{ .idle = .{ .since_ms = 0 } } };
+    task.sharing = idle;
+
+    const Ask = struct {
+        /// Whether a title was asked for at `now_ms`; it is answered then.
+        fn title(owner: *Runtime, now_ms: i64, outcome: agent.saved_change.Outcome) !bool {
+            var prepared = owner.prepareNextSharedChange(now_ms) orelse return false;
+            defer prepared.deinit();
+            try std.testing.expect(prepared.change == .rename);
+            _ = owner.settleSharedChange(&prepared, outcome, now_ms);
+            return true;
+        }
+    };
+
+    // Always busy: once in ten seconds, however often the app looks.
+    var asked: usize = 0;
+    var now_ms: i64 = 0;
+    while (now_ms < 6 * wait) : (now_ms += 100) asked += @intFromBool(try Ask.title(&runtime, now_ms, .busy));
+    try std.testing.expectEqual(6, asked);
+    try std.testing.expectEqualDeep(idle, task.sharing);
+    try std.testing.expect(!try Ask.title(&runtime, 6 * wait - 1, .busy));
+
+    // What the user waits for goes first, for as long as it takes.
+    now_ms = 6 * wait;
+    task.input_submissions.items[0].state = .waiting;
+    try std.testing.expect(!try Ask.title(&runtime, now_ms, .busy));
+    task.input_submissions.items[0].state = .cancelled;
+    task.runtime.let_go = .archive;
+    try std.testing.expect(!try Ask.title(&runtime, now_ms, .busy));
+    task.runtime.let_go = null;
+    for ([_]@TypeOf(task.deletion){ .deleting, .failed }) |deletion| {
+        task.deletion = deletion;
+        try std.testing.expect(!try Ask.title(&runtime, now_ms, .busy));
+    }
+    task.deletion = .idle;
+    task.shared_progress.archive = true;
+    {
+        var prepared = runtime.prepareNextSharedChange(now_ms).?;
+        defer prepared.deinit();
+        try std.testing.expect(prepared.change == .set_archived);
+        task.shared_progress.asking = null;
+        task.shared_progress.archive = null;
+    }
+
+    // It is let go of when it would have been without any of this.
+    try std.testing.expectEqualDeep(idle, task.sharing);
+    var state = task.sharing;
+    _ = task_sharing.machine.step(&state, .tick, task_sharing.machine.idle_release_ms - 1);
+    try std.testing.expect(state.writer == .idle);
+    _ = task_sharing.machine.step(&state, .tick, task_sharing.machine.idle_release_ms);
+    try std.testing.expect(state.writer == .yielding);
+
+    // Another answer is not asked about again until the Task changes.
+    for ([_]agent.saved_change.Outcome{ .failed, .unknown, .in_use }) |outcome| {
+        errdefer std.debug.print("{t}\n", .{outcome});
+        task.shared_progress.rename_tried = null;
+        try std.testing.expect(try Ask.title(&runtime, now_ms, outcome));
+        try std.testing.expect(!try Ask.title(&runtime, now_ms + 10 * wait, outcome));
+    }
+
+    // Written, it is over.
+    task.shared_progress.rename_tried = null;
+    try std.testing.expect(try Ask.title(&runtime, now_ms, .busy));
+    try std.testing.expect(try Ask.title(&runtime, now_ms + wait, .done));
+    try std.testing.expect(!try Ask.title(&runtime, now_ms + 10 * wait, .done));
 }
 
 test "a shared Task's message waits until the conversation is open, and comes back whole when it is not" {

@@ -107,6 +107,10 @@ const command = {
   connect: "metawork.events.connect",
   diff: "metawork.files.diff",
   registerOutput: "metawork.outputs.register",
+  openLink: "metawork.host.links.openExternal",
+  openPage: "metawork.host.webPages.open",
+  placePage: "metawork.host.webPages.place",
+  closePage: "metawork.host.webPages.close",
 };
 
 function deferred() {
@@ -166,7 +170,7 @@ const change = {
  * a Host connection makes it. `sent` records the panel's commands; each is
  * answered by a deferred the test settles.
  */
-async function renderApp(ctx, recorded = change) {
+async function renderApp(ctx, recorded = change, response = null) {
   const connections = [];
   ctx.mock.method(AppConnection.prototype, "start", function () {
     connections.push(this);
@@ -189,6 +193,7 @@ async function renderApp(ctx, recorded = change) {
   let generation = "1";
   const sent = [];
   const answers = [];
+  const pageEvents = new Set();
   // An answer nobody waits for any more would keep the client's timeout, and
   // with it the process, for half a minute.
   ctx.after(() => {
@@ -206,15 +211,35 @@ async function renderApp(ctx, recorded = change) {
       answers.push([name, answer]);
       return answer.promise;
     },
-    on: () => () => {},
+    on(name, consume) {
+      if (name === "metawork:web-page") pageEvents.add(consume);
+      return () => pageEvents.delete(consume);
+    },
   };
   ctx.mock.method(BridgeClient.prototype, "bridge", () => bridge);
+  // The page's events come through the bridge the window carries.
+  window.zero = bridge;
+  ctx.after(() => delete window.zero);
 
   const snapshot = structuredClone(fixture);
   const task = snapshot.tasks[0];
   task.title = "Review target";
   task.runs[0].fileChanges = { observation: "complete", changes: [recorded] };
   snapshot.capabilities.typedFileChanges = true;
+  if (response !== null) {
+    Object.assign(task, {
+      signal: "idle",
+      activeOperation: null,
+      currentRunId: null,
+      currentRunPhase: null,
+    });
+    Object.assign(task.runs[0], {
+      phase: "completed",
+      activity: null,
+      terminal: { outcome: "completed", cause: null, feedback: {} },
+      output: { ...task.runs[0].output, response, responseKind: "final" },
+    });
+  }
   render(
     createElement(
       I18nContext.Provider,
@@ -260,6 +285,11 @@ async function renderApp(ctx, recorded = change) {
     connect,
     openTask,
     named: (name) => sent.filter(([sentName]) => sentName === name),
+    /** The Host reports a page. */
+    page: (event) =>
+      act(async () => {
+        for (const consume of pageEvents) consume(event);
+      }),
     /** Settles the answer to a command of `name`, the latest unless said. */
     answer: (name, value, index = -1) =>
       act(async () => {
@@ -485,4 +515,177 @@ test("a security invalidation drops the review and what was on its way to it", a
     false,
   );
   assertNotShown(changedFile(), "the review");
+});
+
+const pageTabs = () =>
+  [
+    ...document.querySelectorAll('#task-panel [data-task-panel-tab-id*="web"]'),
+  ].map((tab) => tab.textContent);
+const addressField = () =>
+  document.querySelector(
+    `#task-panel input[aria-label="${t("web_page.address")}"]`,
+  );
+const link = (name) =>
+  waitFor(() => {
+    const found = [...document.querySelectorAll(".task-stage a")].find(
+      (candidate) => candidate.textContent === name,
+    );
+    assert.ok(found, `${name} is a link`);
+    return found;
+  });
+
+/** jsdom lays nothing out: the page's room has a size only here. */
+function layOutPage(ctx) {
+  ctx.mock.method(HTMLElement.prototype, "getBoundingClientRect", function () {
+    const [width, height] = this.classList.contains("web-page-area")
+      ? [400, 600]
+      : [0, 0];
+    return {
+      left: 700,
+      top: 90,
+      right: 700 + width,
+      bottom: 90 + height,
+      width,
+      height,
+    };
+  });
+}
+
+test("a web link of the conversation opens in the panel; Ctrl and mail go to the system", async (ctx) => {
+  const app = await renderApp(
+    ctx,
+    change,
+    "[Guide](https://example.com/guide) and [mail](mailto:a@example.com)",
+  );
+  layOutPage(ctx);
+  const guide = await link("Guide");
+  await act(async () => fireEvent.click(guide, { ctrlKey: true }));
+  await act(async () => fireEvent.click(await link("mail")));
+  assert.deepEqual(
+    app.named(command.openLink).map(([, payload]) => payload.url),
+    ["https://example.com/guide", "mailto:a@example.com"],
+  );
+  assert.deepEqual(pageTabs(), []);
+  for (const index of [0, 1])
+    await app.answer(command.openLink, { outcome: "opened" }, index);
+
+  await act(async () => fireEvent.click(guide));
+  await waitFor(() => assert.equal(app.named(command.openPage).length, 1));
+  const [, opened] = app.named(command.openPage)[0];
+  assert.equal(opened.url, "https://example.com/guide");
+  assert.equal(opened.bounds.width, 400);
+  assert.deepEqual(pageTabs(), ["example.com"]);
+  await app.answer(command.openPage, { outcome: "accepted" });
+  await waitFor(() => assert.equal(app.named(command.placePage).length, 1));
+
+  const page = { generation: "1", pageId: opened.pageId };
+  const state = {
+    ...page,
+    kind: "state",
+    address: "https://login.example/",
+    title: "Example guide",
+    loading: false,
+    canGoBack: true,
+    canGoForward: false,
+    problem: null,
+  };
+  await app.page(state);
+  assert.deepEqual(pageTabs(), ["Example guide"]);
+  // The page's own address, whatever its title says.
+  assert.equal(addressField().value, "https://login.example/");
+  await app.page({ ...state, problem: "certificate" });
+  assert.ok(
+    document
+      .querySelector(".web-page-problem")
+      .textContent.includes(t("web_page.problem.certificate")),
+  );
+
+  await app.page({
+    ...page,
+    kind: "new_window",
+    address: "https://b.example/",
+  });
+  assert.deepEqual(pageTabs(), ["Example guide", "b.example"]);
+  // The same link again shows the page that is open at its address.
+  await app.page({ ...state, address: "https://example.com/guide" });
+  await act(async () => fireEvent.click(guide));
+  assert.deepEqual(pageTabs(), ["Example guide", "b.example"]);
+
+  // A new connection keeps no page and closes none of the Host's.
+  await app.connect("2");
+  await app.openTask();
+  assert.deepEqual(pageTabs(), []);
+  assert.equal(app.named(command.closePage).length, 0);
+});
+
+test("a closed tab gives up its page before the next tab asks for one", async (ctx) => {
+  const app = await renderApp(ctx, change, "[Guide](https://a.example/)");
+  layOutPage(ctx);
+  const guide = await link("Guide");
+  await act(async () => fireEvent.click(guide));
+  await waitFor(() => assert.equal(app.named(command.openPage).length, 1));
+  await app.answer(command.openPage, { outcome: "accepted" });
+  const first = app.named(command.openPage)[0][1].pageId;
+  const page = { generation: "1", pageId: first };
+  await app.page({
+    ...page,
+    kind: "new_window",
+    address: "https://b.example/",
+  });
+  await waitFor(() => assert.equal(app.named(command.openPage).length, 2));
+  await app.answer(command.openPage, { outcome: "accepted" });
+  const second = app.named(command.openPage)[1][1].pageId;
+  // The Host made room by releasing the page not on show.
+  await app.page({ ...page, kind: "released" });
+
+  const from = app.sent.length;
+  await act(async () =>
+    fireEvent.click(
+      document.querySelector(
+        '#task-panel [data-active="true"] .task-panel-tab-close',
+      ),
+    ),
+  );
+  await waitFor(() => assert.equal(app.named(command.openPage).length, 3));
+  assert.deepEqual(
+    app.sent
+      .slice(from)
+      .filter(([name]) => [command.closePage, command.openPage].includes(name))
+      .map(([name, payload]) => [name, payload.pageId]),
+    [
+      [command.closePage, second],
+      [command.openPage, first],
+    ],
+  );
+  assert.deepEqual(pageTabs(), ["a.example"]);
+});
+
+test("the panel's button opens an empty page tab in its address field", async (ctx) => {
+  await renderApp(ctx);
+  const press = (label) =>
+    act(async () =>
+      fireEvent.click(document.querySelector(`button[aria-label="${label}"]`)),
+    );
+  await press(t("task_panel.open"));
+  await press(t("web_page.open"));
+  assert.deepEqual(pageTabs(), [t("web_page.new_tab")]);
+  await waitFor(() => assert.ok(document.activeElement === addressField()));
+  fireEvent.change(addressField(), { target: { value: "weather today" } });
+  await act(async () => fireEvent.submit(addressField().form));
+  assert.equal(
+    document.querySelector(".web-page-notice")?.textContent,
+    t("web_page.not_address"),
+  );
+  assert.equal(addressField().value, "weather today");
+  fireEvent.change(addressField(), { target: { value: "localhost:3000" } });
+  await act(async () => fireEvent.submit(addressField().form));
+  assert.ok(document.querySelector(".web-page-notice") === null);
+  assert.equal(addressField().value, "http://localhost:3000/");
+  // All the interface sees of a press on the page is the keyboard leaving.
+  const menu = () =>
+    document.querySelector('[role="menu"][data-open]') !== null;
+  await press(t("composer.add"));
+  await waitFor(() => assert.ok(menu()));
+  await act(async () => window.dispatchEvent(new dom.window.Event("blur")));
+  await waitFor(() => assert.ok(!menu()));
 });

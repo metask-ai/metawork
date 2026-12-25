@@ -125,7 +125,7 @@ export const enUS = {
   "run.model_error.category.invalid_request":
     "The model service did not accept this request.",
   "run.model_error.category.context_window":
-    "This conversation exceeds the model's context limit.",
+    "The conversation exceeds the model's context limit.",
   "run.model_error.category.rate_limited":
     "The model service is limiting request frequency.",
   "run.model_error.category.overloaded": "The model service is busy.",
@@ -167,7 +167,7 @@ export const enUS = {
     "The turn you edited and everything after it are gone from the shared conversation, in other apps too.",
   "run.refused_input.edit_earlier": "Edit that message",
   "run.guidance.review_context":
-    "Shorten your next message or compact the conversation when available.",
+    "Switch to a model with a larger context, or start a new task.",
   "run.guidance.revise_instruction":
     "Revise the instruction or narrow the request before continuing.",
   "run.guidance.wait": "Please try again later.",
@@ -1001,6 +1001,8 @@ export const enUS = {
   "office.request.repair": "Repair",
   "office.request.decline": "Don't download now",
   "office.request.continue": "Continue",
+  "office.request.conversation_held":
+    "This conversation takes no messages right now. Continue once it does.",
   "office.request.continue_text":
     "I approved the Office component download. Continue the Office task.",
   "office.request.action_failed": "The action could not be completed.",
@@ -1370,7 +1372,7 @@ export const enUS = {
   "run.activity.starting": "Getting started",
   "run.activity.executing_tools": "Processing tool calls",
   "run.activity.retrying_provider": "Retrying the model request",
-  "run.activity.compacting_context": "Organizing context",
+  "run.activity.compacting_context": "Compacting context",
   "run.activity.finishing": "Finishing",
   "run.activity.waiting_model": "Working",
   "run.activity.thinking": "Thinking",
@@ -1439,23 +1441,13 @@ export const enUS = {
   "compact.stop": "Stop compacting",
   "compact.started": "Context compaction started.",
   "compact.start_failed": "Context compaction could not be started.",
+  "compact.no_change": "Nothing to compact right now.",
+  "compact.line.compacting": "Compacting context…",
+  "compact.line.compacted": "Context compacted",
+  "compact.line.failed": "Context compaction failed",
   "compact.stop_requested": "Stopping context compaction…",
   "compact.stop_failed":
     "The stop request could not be confirmed. Refresh and try again.",
-  "compact.timeline.queued": "Context compaction queued",
-  "compact.timeline.compacting": "Compacting context…",
-  "compact.timeline.stopping": "Stopping context compaction…",
-  "compact.timeline.compacted":
-    "Context compacted · about {before} → {after} tokens",
-  "compact.timeline.no_change": "Context was already compact",
-  "compact.timeline.degraded":
-    "Context compacted with reduced fidelity · about {before} → {after} tokens",
-  "compact.timeline.aborted": "Context compaction stopped",
-  "compact.timeline.interrupted": "Context compaction was interrupted",
-  "compact.timeline.failed": "Context compaction failed",
-  "compact.phase.queued": "Compaction queued",
-  "compact.phase.compacting": "Compacting context",
-  "compact.phase.stopping": "Stopping compaction",
   "recovery.start_failed":
     "This conversation cannot continue yet. Your message is saved; send it again to retry.",
   "task.create_failed":
@@ -1974,6 +1966,7 @@ export const enUS = {
   "outputs.copy_image": "Copy image",
   "outputs.copy_image_too_large":
     "The original is too large to copy. Save it or open it in its default app.",
+  "outputs.copy_image_loading": "Available once the original has loaded",
   "outputs.register": "Add to outputs",
   "outputs.state.registered": "Added to outputs",
   "outputs.state.outputs_full": "This turn's outputs are full",
@@ -2228,6 +2221,31 @@ export const enUS = {
     "Connector information reflects tool selection at task creation, not current connection status. Approval mode shows the current conversation setting.",
   "conversation.context_usage": "Context usage",
   "conversation.context_usage_summary": "{percent} used · {used} / {total}",
+  "web_page.open": "Open a web page",
+  "web_page.title": "Web page",
+  "web_page.new_tab": "New page",
+  "web_page.back": "Back",
+  "web_page.forward": "Forward",
+  "web_page.reload": "Reload",
+  "web_page.stop": "Stop loading",
+  "web_page.address": "Web address",
+  "web_page.address_placeholder": "Enter a web address",
+  "web_page.open_in_browser": "Open in browser",
+  "web_page.not_address":
+    "That isn’t a web address. Enter one, such as example.com.",
+  "web_page.download_refused":
+    "Files can’t be downloaded here. Open the page in your browser to download.",
+  "web_page.problem.network":
+    "Couldn’t connect to this site. Check your network and try again.",
+  "web_page.problem.host_not_found":
+    "Couldn’t find this site. Check that the address is right.",
+  "web_page.problem.timeout": "The site took too long to respond.",
+  "web_page.problem.certificate":
+    "This site’s security certificate has a problem, so it wasn’t opened.",
+  "web_page.problem.other": "Couldn’t open this page.",
+  "web_page.problem.ended": "This page closed unexpectedly.",
+  "web_page.retry": "Retry",
+  "web_page.load_again": "Reload",
   "task_panel.tabs": "Open items",
   "task_panel.resize_file_tree": "Resize file tree",
   "task_panel.show_file_tree": "Show file tree",

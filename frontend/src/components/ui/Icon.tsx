@@ -16,6 +16,7 @@ import {
   ClipboardList,
   Copy,
   Folder,
+  Globe,
   FolderOpen,
   FolderMinus,
   FolderUp,
@@ -25,6 +26,7 @@ import {
   Pin,
   PinOff,
   FileDiff,
+  FoldVertical,
   Layers3,
   LayoutGrid,
   History,
@@ -119,12 +121,14 @@ type IconName =
   | "skill-file"
   | "instructions"
   | "file-diff"
+  | "compact"
   | "upload"
   | "folder-up"
   | "package"
   | "paperclip"
   | "download"
   | "external-link"
+  | "globe"
   | "trash"
   | "test"
   | "edit"
@@ -193,12 +197,14 @@ const icons: Record<IconName, LucideIcon> = {
   "skill-file": FileText,
   instructions: FileText,
   "file-diff": FileDiff,
+  compact: FoldVertical,
   upload: FolderUp,
   "folder-up": FolderUp,
   package: Package,
   paperclip: Paperclip,
   download: Download,
   "external-link": ExternalLink,
+  globe: Globe,
   trash: Trash2,
   test: Plug,
   edit: Pencil,

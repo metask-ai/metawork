@@ -113,6 +113,7 @@ pub const entries = [_]Entry{
     .{ .name = "SavedSessionRefused", .code = 80 },
     .{ .name = "SavedSessionDeleted", .code = 81 },
     .{ .name = "SharedDirectoryMissing", .code = 82 },
+    .{ .name = "SavedSessionAnswerUnknown", .code = 83 },
 };
 
 /// The error set every link call can produce: the contract set plus the

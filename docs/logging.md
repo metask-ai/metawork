@@ -116,7 +116,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 | Bridge | Renderer 连接与断开、命令失败、Renderer 错误；Renderer 选定的显示语言（连接后首次上报一条，之后每次变更一条） |
 | Application 计时器 | 心跳观察间隔过长时记录观察者与间隔时长。仅凭计时器间隔不能推断系统睡眠。 |
 | 系统睡眠与唤醒 | 恢复时记录挂起时长，依赖 Native SDK 提供事件 |
-| WebView | Application 记录主视图进程丢失、自动重载决定、同步错误、恢复提示及人工重载结果。页面重新连接由 Bridge 记录 |
+| WebView | Application 记录主视图进程丢失、自动重载决定、同步错误、恢复提示及人工重载结果。页面重新连接由 Bridge 记录。右侧栏网页的进程退出或没能启动记一条 `app.web_page_process_gone`，字段同主视图的进程、原因和平台代码，不含网址和标题 |
 
 周期性或高频事实，例如唤醒、计时器、逐条流事件，不得逐条记录，只能以计数汇总的形式按固定间隔记录一条。
 
@@ -294,11 +294,12 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 - Application 在每次主视图丢失时记录 SDK 的进程类别、原因、可用的平台错误码、距上次自动尝试的间隔及本次决定。首次间隔为空。重载请求返回后，新的拉起失败由后续丢失事件记录，页面握手由 Bridge 记录。原生恢复框的延后、失败、取消及按钮选择与手动重载请求分别可查。
 - 已实现记录格式、有类型字段（含 `Origin`、`OpaqueId`、`BuildCommit`、`RendererText` 和放宽后的 `Model`）、界面与执行进程日志的写入和保留，以及 §8、§9、§11。已接入的事件以 §4.2 的注册表为准。
 - Product 通过 Application 提供的可选日志 Sink 记录 Run 的生命周期。提交、自动压缩、首次请求停止和最终结果可按 Task 与 Run 关联。停止请求的 `reason` 记录触发原因。恢复历史时，上次退出前未结束的 Run 标为 `previous_exit`，并汇总中断数。Run 的失败归属及模型错误分类已接入。
+- 每次压缩记一条：AgentCore 在一轮里自己做的是 `run.context_compacted`，手动的是 `task.compact_finished`。两条都带前后大小和耗时。自动的 `cause` 取自 AgentCore 的原因名，不认识的记为 `other`；`summary_fallback` 和 `context_window_exceeded_trim` 表示丢掉旧消息而没有留下摘要，记 warn。手动的用 `phase` 记结果，`degraded` 同样表示没有摘要，记 warn。自动压缩没有成功时 AgentCore 不发事件，因此没有这条，看所在 Run 的结果。
 - 自动审核结束时记录决定、转人工原因、HTTP 状态和耗时。Run 终态汇总升级到 Host 的审批请求数和自动放行数。模型错误明细以相同的 Task、Run 标识单独记录，包含分类、服务端错误码和类型、脱敏说明（§5.2）、HTTP 状态、请求标识、重试建议与等待时间、尝试次数和来源。
 - 审批模式切换在一次推进里连走的步数超过阶段数时（只有某一步回退才会发生），停在当前阶段留给下一轮，并以 error 记 `task.approval_steps_exhausted`，带 Task 编号、当前阶段和步数。
 - 共享会话的状态要求做一个动作、但没有接手它的实现时，Product Control 以 error 记 `task.sharing_action_unhandled`，带 `task_id`、`action` 和 `origin`，并按没有做成回答状态机，Task 保持只读。没有启用共享时不会出现。
 - 退出时最后一轮没能写进共享目录，Product Control 以 warn 记 `task.shared_copy_unsaved`，带 `task_id` 和 `origin`，并在历史库里标出这一轮；退出照常进行。
-- Host 记录审批最终选项及回应方。用户停止 Run 使审核作废，或排队消息使自动审核转交用户时，分别以 info 记录放弃或跳过。Product 记录任务创建与输入操作被拒的原因、排队输入失败的原因，以及手动压缩和恢复的结果与耗时。排队输入开始等待或等待原因改变时各记一次，带 Task 编号、该输入在 Task 内的展示序号和封闭的原因；同一原因持续期间不重复记，输入开始运行、失败或取消后不再记。恢复开始时记录 Task 编号、尝试序号与方式，恢复迟迟不返回时也能看出它开始于何时。输入准入拒绝和排队失败按同一原因定级，Run 终态导致排队消息批量失败时，每条消息各记一次，携带同一 `run_id`，沿用 `run.finished` 的级别和 `origin`。恢复终态用 `session_state` 标明接回目标、回退到原 Session、保留已有 Session、正在关闭或已脱离。此前没有真实故障时，用户停止或授权变化记 info。真实失败后的停止或授权变化保留先前失败的原因。原 Session 一直可用或回退后仍可用记 warn，Task 已脱离、Session 已损坏或恢复清理失败记 error。
+- Host 记录审批最终选项及回应方。用户停止 Run 使审核作废，或排队消息使自动审核转交用户时，分别以 info 记录放弃或跳过。Product 记录任务创建与输入操作被拒的原因、排队输入失败的原因，以及手动压缩和恢复的结果与耗时。排队输入开始等待或等待原因改变时各记一次，带 Task 编号、该输入在 Task 内的展示序号和封闭的原因；同一原因持续期间不重复记，输入开始运行、失败或取消后不再记。恢复开始时记录 Task 编号、尝试序号与方式，恢复迟迟不返回时也能看出它开始于何时。输入准入拒绝和排队失败按同一原因定级，Run 终态导致排队消息批量失败时，每条消息各记一次，携带同一 `run_id`，沿用 `run.finished` 的级别和 `origin`。恢复终态用 `session_state` 标明接回目标、回退到原 Session、保留已有 Session、正在关闭或已脱离。此前没有真实故障时，用户停止或授权变化记 info。真实失败后的停止或授权变化保留先前失败的原因。原 Session 一直可用或回退后仍可用记 warn，Task 已脱离、Session 已损坏或恢复清理失败记 error。打开共享会话时，AgentCore 的三种回答是正常情况，不是故障：别的应用正占着（`in_use`）、正在移交（`handing_over`）、别人写过新内容所以检查点落后，改从共享副本打开（`superseded`）。它们记 info，`origin=environment`，`declined` 写明是哪一种；`failure` 仍是 `restore_rejected`。其他失败的 `declined` 为 null，照上面定级，包括 AgentCore 回了本版本不认识的状态：产品按正被占着处理，日志按失败记。
 - 界面进程通过 `process_number` 关联执行进程的启动、丢失、回收和子进程启动头。回收时记录原始退出类型、状态值（Windows 为完整退出码，macOS 异常终止为信号编号）及是否由宿主强制结束。心跳观察间隔过长时记 `app.timer_gap` 并重新计时。
 - 执行进程记录服务就绪、异常退出、Runtime 失败以及宿主工具失败。工具事件用同一 Task 和 Run 编号关联，原因取自工具的类型化结果。同一原因有多个来源时，按具体失败处判定 `origin`。例如 ViewImage 的 `size_limit` 在文件过大时归为 `user`，在分配内存失败时归为 `internal`。GenerateVideo 和 GenerateAudio 发出过下载请求时，失败记录还带三项：最后一次下载请求的 HTTP 状态码 `http_status`（没有收到响应为 null）、传输错误类型 `transport_error`（`dns`、`connect`、`tls`、`write`、`read` 或 `other`），以及下载请求次数 `attempts`；不记 URL。对方回了错误状态码导致的 `download_failed` 归为 `external_service`。GenerateImage 的请求收到响应或在传输中失败时，失败记录同样带 `http_status` 和 `transport_error`，取自最后一次请求；另带 `answered_with`（图片怎样返回：`b64_json`、`data_url`、`https_url`，或被拒绝的 `http_url`、`refused_url`；没有取得图片应答为 null）和下载次数 `attempts`（0 表示最后一次请求是生成请求）。图片保存成功时以 info 记 `host_tool.image_saved`，带同样的 `answered_with` 和 `attempts`。两条都不记网址和主机名。ViewImage 的 `completion_failed` 带服务商的 `http_status` 和拒绝类别 `category`，传输失败时带 `transport_error`（取自补全的传输阶段）。图片结果写不进 Host 自己的结果缓冲时，模型看到的仍是 `outcome_unknown`，记录的原因是 `capacity`、`origin=internal`。用户取消记为 info。
 - Foundation HTTP 以 info 记录请求的传输失败和阶段归属，取消时跳过。证书重扫失败后仍能使用旧证书包时记 warn。有请求活动的周期按消费者记录计数与耗时分布的增量，并单列退役连接数，退出时补报。
@@ -386,4 +387,4 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 
 由 UI 进程记录 `component.requested`、`component.state_changed`、`component.retired` 和 `component.unavailable`。阶段变化可带组件、目标、版本、操作、接收字节、耗时及归因。安装或修复失败时，`component.state_changed` 另带安装器遇到的错误名，服务端拒绝下载时带 HTTP 状态码。下载进度不逐块写日志。路径、URL、子进程输出和凭据不进入这些事件。
 
-Task 卡片上的拒绝或继续未被接受时，Task 记 `office.request_refused`，带 Task、轮次、动作和原因（`request_unavailable | not_offered | component_not_ready | run_not_completed | task_busy`）；「继续」的消息未被接收时照普通消息记 `input.rejected`，动作为 `office_continue`。
+Task 卡片上的拒绝或继续未被接受时，Task 记 `office.request_refused`，带 Task、轮次、动作和原因（`request_unavailable | not_offered | component_not_ready | run_not_completed | task_busy | conversation_held`；`conversation_held` 是共享会话现在不能发送，`origin=environment`，其余为 `user`）；「继续」的消息未被接收时照普通消息记 `input.rejected`，动作为 `office_continue`。

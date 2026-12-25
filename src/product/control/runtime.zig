@@ -6445,7 +6445,7 @@ pub const Runtime = struct {
         while (self.shared_change_jobs.reap()) |job| {
             defer shared_change_job.Jobs.destroy(job);
             const task_id = job.work.prepared.task_id;
-            const settled = self.task_runtime.settleSharedChange(&job.work.prepared, job.work.outcome);
+            const settled = self.task_runtime.settleSharedChange(&job.work.prepared, job.work.outcome, shared_tasks.nowMs(self));
             changed = true;
             durable = durable or settled.durable;
             // The copy is gone; the Task goes in the deletion pass.
@@ -6457,7 +6457,7 @@ pub const Runtime = struct {
             self.history_writer.commitProjection();
         }
         while (!self.shutting_down and !self.shared_change_jobs.full()) {
-            const prepared = self.task_runtime.prepareNextSharedChange() orelse break;
+            const prepared = self.task_runtime.prepareNextSharedChange(shared_tasks.nowMs(self)) orelse break;
             changed = true;
             _ = self.shared_change_jobs.start(self.allocator, .{
                 .io = self.io,
@@ -6479,7 +6479,7 @@ pub const Runtime = struct {
     fn shutdownSharedChangeJobs(self: *Runtime) void {
         while (self.shared_change_jobs.stop()) |job| {
             defer shared_change_job.Jobs.destroy(job);
-            if (self.task_runtime.settleSharedChange(&job.work.prepared, job.work.outcome).durable) {
+            if (self.task_runtime.settleSharedChange(&job.work.prepared, job.work.outcome, shared_tasks.nowMs(self)).durable) {
                 self.history_writer.noteDurableChange();
                 self.history_writer.commitProjection();
             }
@@ -10421,6 +10421,28 @@ test "a refused Office answer is logged with its reason, a refused continuation 
     try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"officeRequest\":{\"runId\":\"7\",\"canDecline\":false,\"canContinue\":false,\"continueBlocker\":\"shutting_down\"}") != null);
     control.shutting_down = false;
     control.bumpRevision();
+    // Another application has the conversation. Continuing is refused also when
+    // the card did not know that yet, and the request stays to be answered.
+    {
+        const task = control.testTaskSlots()[0].?;
+        task.durable.shared = .{ .shared = try .init(std.testing.allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+        defer {
+            task.durable.shared.deinit(std.testing.allocator);
+            task.durable.shared = .none;
+            task.shared_shown = null;
+            control.bumpRevision();
+        }
+        task.shared_shown = .{ .state = .held_idle };
+        control.bumpRevision();
+        const held = "\"officeRequest\":{\"runId\":\"7\",\"canDecline\":false,\"canContinue\":false,\"continueBlocker\":\"shared_conversation_unavailable\"}";
+        try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), held) != null);
+        try std.testing.expect(!try control.answerOfficeRequest(3, 7, control.office_python.snapshot().revision, .@"continue", "continue"));
+        try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), held) != null);
+        try std.testing.expectEqual(@as(usize, 0), task.input_submissions.items.len);
+        task.shared_shown = .{ .state = .free, .controls = .{ .send = true } };
+        control.bumpRevision();
+        try std.testing.expect(std.mem.indexOf(u8, try control.writeViewFixture(&snapshot, .{ .task_id = 3 }), "\"canContinue\":true,\"continueBlocker\":null}") != null);
+    }
     // Ready, and the Task would take it, but not this sentence: the
     // message the Task refuses is logged as a refused message.
     try std.testing.expect(!try control.answerOfficeRequest(3, 7, control.office_python.snapshot().revision, .@"continue", "   "));
@@ -19884,7 +19906,8 @@ test "protocol retry is replaced by the next forward activity" {
 
 test "Conversation context observation survives Runs and clears with attachment" {
     var records: TestRunLog = .{ .only = .@"run.context_compacted" };
-    var control = try testRuntimeWith(.{ .log_sink = records.sink() });
+    var clock: TestMillisecondClock = .{};
+    var control = try testRuntimeWith(.{ .log_sink = records.sink(), .run_clock = .{ .context = &clock, .now_ms_fn = TestMillisecondClock.now } });
     defer control.deinit();
     const task = control.testTaskSlots()[0].?;
     const run = &task.durable.runs[0].?;
@@ -19926,20 +19949,21 @@ test "Conversation context observation survives Runs and clears with attachment"
     defer invalid.deinit();
     try control.applyEvent(&invalid);
     try std.testing.expectEqual(0, records.count);
+    try std.testing.expect(!run.context_compacted);
     var compacted = try testEnvelope(
         route,
         run.id,
-        "{\"auto_compact\":{\"dropped\":4,\"kept\":8,\"before_tokens\":110,\"after_tokens\":70}}",
+        "{\"auto_compact\":{\"dropped\":4,\"kept\":8,\"before_tokens\":110,\"after_tokens\":70,\"cause\":\"pre_sampling_pending_turn_threshold\"}}",
     );
     defer compacted.deinit();
+    clock.now_ms += 37;
+    const content_version = run.projection_content_version;
     try control.applyEvent(&compacted);
     try std.testing.expectEqual(1, records.count);
-    try records.expect(0, .@"run.context_compacted", .info, .{ .task_id = task.durable.id, .run_id = run.id, .before_tokens = 110, .after_tokens = 70, .dropped = 4, .kept = 8 });
+    try records.expect(0, .@"run.context_compacted", .info, .{ .task_id = task.durable.id, .run_id = run.id, .cause = "pre_sampling_pending_turn_threshold", .origin = null, .before_tokens = 110, .after_tokens = 70, .dropped = 4, .kept = 8, .duration_ms = 37 });
     try std.testing.expect(task.conversation_observation.pressure == null);
-    try std.testing.expectEqual(
-        @as(u64, 70),
-        task.conversation_observation.last_auto_compact.?.after_tokens,
-    );
+    try std.testing.expect(run.context_compacted);
+    try std.testing.expect(run.projection_content_version != content_version);
     try std.testing.expectEqual(
         task_test_state.RunActivity.compacting_context,
         task_test_state.currentActivity(run).?,
@@ -19948,8 +19972,9 @@ test "Conversation context observation survives Runs and clears with attachment"
     try std.testing.expect(std.mem.indexOf(
         u8,
         context_snapshot,
-        "\"context\":{\"usage\":{\"usedTokens\":\"70\",\"windowTokens\":\"128\"},\"pressure\":null,\"lastAutoCompact\":{\"sourceRunId\":\"7\",\"dropped\":\"4\",\"kept\":\"8\",\"beforeTokens\":\"110\",\"afterTokens\":\"70\"}}",
+        "\"context\":{\"usage\":{\"usedTokens\":\"70\",\"windowTokens\":\"128\"},\"pressure\":null}",
     ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, context_snapshot, "\"contextCompacted\":true") != null);
     var resumed = try testEnvelope(route, run.id, "{\"run_state\":{\"run_id\":7,\"transition_seq\":2,\"phase\":\"generating\",\"turn\":1,\"tool_calls\":0,\"in_flight_tools\":[]}}");
     defer resumed.deinit();
     try control.applyEvent(&resumed);
@@ -19967,12 +19992,24 @@ test "Conversation context observation survives Runs and clears with attachment"
     defer unmeasured.deinit();
     try control.applyEvent(&unmeasured);
     try std.testing.expect(task.conversation_observation.usage == null);
+    // Outside a compacting phase nothing says how long it took, and a cause
+    // Core did not name in time is `other`.
+    try records.expect(1, .@"run.context_compacted", .info, .{ .cause = "other", .duration_ms = null });
+    // Left without a summary, the earlier messages are simply gone.
+    for ([_][]const u8{ "summary_fallback", "context_window_exceeded_trim" }, 2..) |cause, index| {
+        var payload: [160]u8 = undefined;
+        var unsummarized = try testEnvelope(route, run.id, try std.fmt.bufPrint(&payload, "{{\"auto_compact\":{{\"dropped\":4,\"kept\":8,\"before_tokens\":110,\"after_tokens\":70,\"cause\":\"{s}\"}}}}", .{cause}));
+        defer unsummarized.deinit();
+        try control.applyEvent(&unsummarized);
+        try records.expect(index, .@"run.context_compacted", .warn, .{ .cause = cause, .origin = "unknown" });
+    }
 
     task.conversation_observation.read(.{ .used_tokens = 30, .window_tokens = 128 });
     control.releaseTaskAttachmentNoFail(task, .cold_start);
     try std.testing.expect(task.conversation_observation.usage == null);
     try std.testing.expect(task.conversation_observation.pressure == null);
-    try std.testing.expect(task.conversation_observation.last_auto_compact == null);
+    // What the Run did stays with it.
+    try std.testing.expect(run.context_compacted);
 }
 
 test "AgentCore RunState accepts a zero first transition sequence" {

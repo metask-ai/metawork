@@ -285,6 +285,8 @@ async function renderApp(
     deletions,
     projectRemovals,
     historyReads,
+    /** The Host sends a native shortcut (`app.zon`). */
+    shortcut: (id) => act(async () => shortcut({ id })),
     async openRename(taskId = "3", select = true) {
       const row = taskRows(taskId)[0];
       if (select) await user.click(row);
@@ -303,7 +305,7 @@ async function renderApp(
       await act(async () => renames.at(-1).resolve(result));
     },
     async openArchives() {
-      await act(async () => shortcut({ id: "settings.open" }));
+      await this.shortcut("settings.open");
       await user.click(
         await screen.findByRole("link", { name: "Archived tasks" }),
       );
@@ -398,7 +400,8 @@ test("the collapsed sidebar exposes New task after Search and focuses the new dr
 });
 
 test("Global search restores the opener on cancellation and focuses an accepted Task", async (ctx) => {
-  const { user, snapshot } = await renderApp(ctx);
+  const app = await renderApp(ctx);
+  const { user, snapshot } = app;
   snapshot.searchIndex = {
     stale: false,
     results: [
@@ -421,12 +424,12 @@ test("Global search restores the opener on cancellation and focuses an accepted 
   const stage = await screen.findByRole("group", { name: "Archive target" });
   await waitFor(() => assertFocused(stage));
 
-  await user.keyboard("{Control>}k{/Control}");
+  await app.shortcut("search.open");
   await waitFor(() => assertFocused(query()));
   await user.keyboard("{Escape}");
   await waitFor(() => assertFocused(stage));
 
-  await user.keyboard("{Control>}k{/Control}");
+  await app.shortcut("search.open");
   await user.type(query(), "archive");
   await screen.findByRole("option", { name: /Archive target/ });
   await user.keyboard("{Enter}");
@@ -630,7 +633,7 @@ test("Composer recalls only the current Task's saved text after remount and page
       ["3"],
       "reentering recall reuses the App-owned reader",
     );
-    fireEvent.keyDown(window, { key: "n", metaKey: true });
+    await app.shortcut("task.new");
     await waitFor(() => assert.equal(textarea.value, ""));
     assert.equal(
       screen.getByRole("combobox", { name: "Choose working directory" })

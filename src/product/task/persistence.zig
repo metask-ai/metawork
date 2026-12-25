@@ -1054,6 +1054,8 @@ pub const RunWire = struct {
     /// null while unknown and in history from before it was kept.
     core_received_input: ?bool = null,
     shared_copy: []const u8 = "unknown",
+    /// Core compacted the Conversation by itself during this Run.
+    context_compacted: bool = false,
     /// Tools that never reported a result, by name, from history that kept
     /// only their names (#701). `tools` keeps their records now, as running.
     unfinished_tools: []const UnfinishedToolName = &.{},
@@ -2246,6 +2248,7 @@ fn projectRun(
             .not_handed => false,
             .unknown => null,
         },
+        .context_compacted = run.context_compacted,
         .unfinished_tools = unfinished_tools,
         .generation = run.generation,
         .execution_generation = run.execution_generation,
@@ -2730,7 +2733,7 @@ pub fn restoreTask(
         // MetaWork ended between the mark and the record: the deletion goes on
         // with the shared copy, which may be gone already.
         .deletion = if (resumes_deletion) .deleting else .idle,
-        .shared_progress = if (resumes_deletion) .{ .deletion = .marked, .resumed = true } else .{},
+        .shared_progress = if (resumes_deletion) .{ .deletion = .marked, .resumed = true, .title_unseen = true } else .{ .title_unseen = true },
     };
 }
 
@@ -3024,6 +3027,7 @@ fn restoreRun(projection: RestoreProjection, task_id: u64, wire: RunWire) Restor
         .shared_copy = parseEnum(shared_session.RunCopy, wire.shared_copy) orelse return error.TaskStoreCorrupt,
         .core_handoff = .init(core_handoff),
         .core_handoff_saved = true,
+        .context_compacted = wire.context_compacted,
         .unfinished_tools = unfinished_tools,
         .unfinished_tool_names = unfinished_tool_names,
         .generation = wire.generation,

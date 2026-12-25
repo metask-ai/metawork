@@ -148,11 +148,10 @@ pub const Answer = enum {
     failed,
 };
 
-/// The Agent's error for the same. It already read a status nobody knows as
-/// `LogicalSessionConflict`.
+/// The Agent's error for the same.
 pub fn answerOf(err: anyerror) Answer {
     return switch (err) {
-        error.LogicalSessionConflict => .in_use,
+        error.LogicalSessionConflict, error.SavedSessionAnswerUnknown => .in_use,
         error.SessionHandoffInProgress => .handing_over,
         error.CheckpointSuperseded => .superseded,
         error.TranscriptFormatUnsupported => .newer_format,
@@ -170,6 +169,7 @@ test "each error of the Agent keeps its meaning" {
     const Case = struct { err: anyerror, answer: Answer };
     for ([_]Case{
         .{ .err = error.LogicalSessionConflict, .answer = .in_use },
+        .{ .err = error.SavedSessionAnswerUnknown, .answer = .in_use },
         .{ .err = error.SessionHandoffInProgress, .answer = .handing_over },
         .{ .err = error.CheckpointSuperseded, .answer = .superseded },
         .{ .err = error.TranscriptFormatUnsupported, .answer = .newer_format },

@@ -12,7 +12,7 @@ const wire = f.wire;
 const saved_session = f.lifecycle.saved_session;
 
 const Request = struct {
-    do: enum { open, confirm, run, rewind, close, delete, look, ask, withdraw, poll, decline, yield },
+    do: enum { open, confirm, run, rewind, close, delete, rename, archive, look, ask, withdraw, poll, decline, yield },
     id: []const u8 = "",
     how: enum { fresh, transcript } = .transcript,
     /// Behind the sync gate: nothing runs before `confirm`.
@@ -51,6 +51,8 @@ const Peer = struct {
                 const status = try self.open(arena, request, &refusal);
                 return .{ .status = status, .answer = refusal };
             },
+            .rename => return self.call(arena, self.api.transcript().renameSession(), runtime, .{ .cwd = self.workspace, .session_id = request.id, .custom_title = request.text }),
+            .archive => return self.call(arena, self.api.transcript().setArchived(), runtime, .{ .cwd = self.workspace, .session_id = request.id, .archived = true }),
             .look => return self.call(arena, self.api.transcript().sessionOccupancy(), runtime, .{ .cwd = self.workspace, .session_ids = &[_][]const u8{request.id} }),
             .ask => return self.call(arena, self.api.transcript().requestHandoff(), runtime, .{ .cwd = self.workspace, .session_id = request.id, .action = "request" }),
             .withdraw => return self.call(arena, self.api.transcript().requestHandoff(), runtime, .{ .cwd = self.workspace, .session_id = request.id, .action = "cancel", .request_id = request.request_id.? }),
@@ -73,7 +75,7 @@ const Peer = struct {
         const handoff = self.api.sessionControl().handoff().?;
         const held: ?*wire.SessionHandle = session;
         switch (request.do) {
-            .open, .delete, .look, .ask, .withdraw => unreachable,
+            .open, .delete, .rename, .archive, .look, .ask, .withdraw => unreachable,
             .poll => return self.call(arena, handoff, held, .{ .action = "poll", .host_wakeups = request.wakeups }),
             .decline => return self.call(arena, handoff, held, .{ .action = "decline", .request_id = request.request_id.?, .reason = "host_busy" }),
             .yield => return self.call(arena, handoff, held, .{ .action = "prepare_yield", .request_id = request.request_id }),

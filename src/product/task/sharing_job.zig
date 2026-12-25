@@ -10,7 +10,12 @@ const worker_lease = @import("product_task_worker_lease");
 const sharing = @import("product_task_sharing");
 
 pub const Work = union(enum) {
-    confirm: sharing.ContentId,
+    confirm: struct {
+        shown: sharing.ContentId,
+        session_id: [24]u8,
+        /// The Task's directory, the job's own copy.
+        workspace: []const u8,
+    },
     turns: struct {
         session_id: [24]u8,
         /// What MetaWork confirmed last: how many messages, and the digest of
@@ -24,7 +29,12 @@ pub const Work = union(enum) {
 };
 
 pub const Result = union(enum) {
-    confirmed: sharing.machine.Confirmation,
+    confirmed: struct {
+        answer: sharing.machine.Confirmation,
+        /// Who wrote the conversation last, before AgentCore repaired or added
+        /// anything. Null when nobody could say.
+        writer: ?sharing.adoption.Writer,
+    },
     /// Null: they could not be read.
     turns: ?agent.SavedTurns,
 };
@@ -42,11 +52,30 @@ pub const Job = struct {
 
     pub fn run(self: *Job) void {
         self.result = switch (self.work) {
-            .confirm => |content_id| .{ .confirmed = confirm(&self.access, content_id.slice()) },
+            // In this order: confirming may write, and then it is MetaWork.
+            .confirm => |*wanted| .{ .confirmed = .{
+                .writer = self.lastWriter(wanted.workspace, &wanted.session_id),
+                .answer = confirm(&self.access, wanted.shown.slice()),
+            } },
             .turns => .{ .turns = self.read() catch null },
         };
         self.done.store(true, .release);
         _ = self.agent_runtime.notifyEventConsumer();
+    }
+
+    /// MetaWork has the conversation, so it stays whoever this names. Looks
+    /// from before may have found a change of MetaWork's own, or nobody looked.
+    /// Whatever goes wrong here, the conversation is confirmed all the same.
+    fn lastWriter(self: *Job, workspace: []const u8, session_id: *const [24]u8) ?sharing.adoption.Writer {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const looked = (self.agent_runtime.lookAtShared(arena.allocator(), .{ .workspace = workspace, .session_ids = &.{session_id} }) catch return null) orelse return null;
+        if (looked.len != 1 or looked[0] != .present) return null;
+        return switch (looked[0].present.writer orelse return null) {
+            .metacodes => .metacodes,
+            .metawork => .metawork,
+            .other => .other,
+        };
     }
 
     fn read(self: *Job) !?agent.SavedTurns {
@@ -71,6 +100,7 @@ pub const Job = struct {
         self.access.deinit();
         self.lease.deinit();
         const allocator = self.allocator;
+        if (self.work == .confirm) allocator.free(self.work.confirm.workspace);
         allocator.destroy(self);
         return result;
     }

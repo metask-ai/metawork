@@ -4366,17 +4366,14 @@ test("Agent output activity and Conversation context are strict typed facts", ()
   );
   assert.equal(context.usage.windowTokens, "128");
   assert.equal(context.pressure.severity, "warning");
-  observed.tasks[0].context = {
-    ...context,
-    lastAutoCompact: {
-      sourceRunId: "7",
-      dropped: "4",
-      kept: "8",
-      beforeTokens: "110",
-      afterTokens: "70",
-    },
-  };
+  observed.tasks[0].context = context;
+  observed.tasks[0].runs[0].contextCompacted = true;
   assert.deepEqual(decodeAppSnapshot(observed), observed);
+  for (const contextCompacted of [undefined, null, 1]) {
+    const invalid = clone(observed);
+    invalid.tasks[0].runs[0].contextCompacted = contextCompacted;
+    assert.throws(() => decodeAppSnapshot(invalid), /contextCompacted/);
+  }
 
   for (const [usage, expected] of [
     [{ ...context.usage, windowTokens: "0" }, /windowTokens/],
@@ -4443,7 +4440,7 @@ test("Agent output activity and Conversation context are strict typed facts", ()
   );
 
   const foreignContext = clone(observed);
-  foreignContext.tasks[0].context.lastAutoCompact.sourceRunId = "99";
+  foreignContext.tasks[0].context.pressure.sourceRunId = "99";
   assert.throws(
     () => decodeAppSnapshot(foreignContext),
     /must reference projected Run history/,

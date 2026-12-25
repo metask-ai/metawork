@@ -951,6 +951,7 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
     var compact_count: usize = 0;
     for (task.durable.compacts) |*entry| {
         const compact = &(entry.* orelse continue);
+        if (!task_policy.compactProjected(task, compact)) continue;
         if (compact_count != 0) writer.writeByte(',') catch
             return error.SnapshotTooLarge;
         compact_count += 1;
@@ -1496,7 +1497,7 @@ pub fn writeRun(
     try text_projection.writeJson(writer, run.execution_model);
     writer.writeByte('}') catch return error.SnapshotTooLarge;
     try writeRecovery(writer, task, run, recovery_facts);
-    writer.print(",\"forgotten\":{}", .{task_policy.turnForgotten(task, run)}) catch return error.SnapshotTooLarge;
+    writer.print(",\"forgotten\":{},\"contextCompacted\":{}", .{ task_policy.turnForgotten(task, run), run.context_compacted }) catch return error.SnapshotTooLarge;
     if (task_policy.turnOutsideShared(task, run)) |why|
         writer.print(",\"leftConversation\":\"{t}\"", .{why}) catch return error.SnapshotTooLarge;
     if (run.refusedInput()) |kind| try writeRefusedInput(writer, task, run, kind);
@@ -2723,16 +2724,6 @@ fn writeConversationContext(
             pressure.auto_compact_threshold,
             pressure.blocking_limit,
             @tagName(pressure.severity),
-        }) catch return error.SnapshotTooLarge;
-    } else writer.writeAll("null") catch return error.SnapshotTooLarge;
-    writer.writeAll(",\"lastAutoCompact\":") catch return error.SnapshotTooLarge;
-    if (observation.last_auto_compact) |compact| {
-        writer.print("{{\"sourceRunId\":\"{d}\",\"dropped\":\"{d}\",\"kept\":\"{d}\",\"beforeTokens\":\"{d}\",\"afterTokens\":\"{d}\"}}", .{
-            compact.source_run_id,
-            compact.dropped,
-            compact.kept,
-            compact.before_tokens,
-            compact.after_tokens,
         }) catch return error.SnapshotTooLarge;
     } else writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.writeByte('}') catch return error.SnapshotTooLarge;

@@ -169,6 +169,12 @@ pub const default_heartbeat_interval_ms: u64 = 1_000;
 /// that a UI thread waiting on a stopped process is released.
 pub const default_heartbeat_deadline_ms: u64 = 5_000;
 
+/// How long whoever finds that nothing can be written to a process waits for what
+/// it wrote to be read. That is there already, so only a process that cannot be
+/// ended, or one that left its end to another, takes all of it. Requests are made
+/// on the main thread too, so it is too short for a person to notice.
+pub const default_last_words_ms: u64 = 100;
+
 /// Stack for a thread that performs a callback: an MCP exchange over stdio
 /// or HTTP, as an AgentCore tool thread performs it in process. Reserved, and
 /// committed as the thread uses it.
@@ -222,6 +228,7 @@ pub const Options = struct {
     credit_count_override: ?u64 = null,
     heartbeat_interval_ms: u64 = default_heartbeat_interval_ms,
     heartbeat_deadline_ms: u64 = default_heartbeat_deadline_ms,
+    last_words_ms: u64 = default_last_words_ms,
     /// The data root, where a process keeps its fault record. Passed on.
     data_root: ?[]const u8 = null,
     /// The sessions shared with MetaCodes, asked for at every start of a
@@ -232,6 +239,8 @@ pub const Options = struct {
     /// Tests only: called with a started process's `lost` flag before the
     /// process is published, so a test can hold a start there.
     after_start: ?StartHook = null,
+    /// Tests only: called by the reader of a started process before it reads.
+    before_reading: ?StartHook = null,
     /// Tests only: the clock the restart policy reads instead of the awake
     /// clock, so a test can end a hold when it chooses rather than count the
     /// asks that fit into one.
@@ -847,6 +856,9 @@ const Generation = struct {
     pending: agent_link.pending.Table,
     reader: ?std.Thread = null,
     reader_done: std.atomic.Value(bool) = .init(false),
+    /// The reader has come to the end of what the process wrote, and what that
+    /// says of it is noted.
+    read_out: std.Io.Event = .unset,
     lost: std.atomic.Value(bool) = .init(false),
     /// Started beside the process in use and not in its place yet: whatever
     /// becomes of it holds no start back and takes no Session with it.
@@ -1069,6 +1081,18 @@ const Generation = struct {
         });
     }
 
+    /// Nothing can be written to the process any more: it has gone, or closed its
+    /// end. What it wrote before is still to be read and may say why it went, so
+    /// the reader comes first. Ending it ends what there is to read; one whose
+    /// end stays open all the same is given up after `Options.last_words_ms`.
+    fn loseUnwritable(self: *Generation) void {
+        if (!self.stopping.load(.acquire) and !self.lost.load(.acquire)) {
+            _ = self.host.terminate();
+            _ = execution_host.setWithin(self.owner.io, &self.read_out, self.owner.options.last_words_ms);
+        }
+        self.lose(.link_closed);
+    }
+
     /// The process is gone, or is about to be: say so once.
     fn lose(self: *Generation, reason: Loss) void {
         if (self.lost.swap(true, .acq_rel)) return;
@@ -1262,6 +1286,7 @@ fn readerMain(self: *Generation) void {
         self.reader_done.store(true, .release);
         _ = self.owner.options.wake.notify();
     }
+    if (builtin.is_test) if (self.owner.options.before_reading) |hook| hook.call_fn(hook.context, &self.lost);
     var inbound: channel.Inbound = undefined;
     while (true) {
         inbound.init(
@@ -1272,7 +1297,8 @@ fn readerMain(self: *Generation) void {
             .{ .context = self, .deliver_fn = deliverFrame },
         ) catch {
             if (self.owner.shortage.wait(.read_buffer)) continue;
-            return self.lose(.call_failed);
+            self.lose(.call_failed);
+            return self.read_out.set(self.owner.io);
         };
         break;
     }
@@ -1285,6 +1311,9 @@ fn readerMain(self: *Generation) void {
         .violation => self.lose(.protocol_violation),
         .consumer_stopped => {}, // deliverFrame has already recorded the cause.
     }
+    // All it wrote is noted. Ending what served its MCP calls can take a while,
+    // and nobody has to wait for that.
+    self.read_out.set(self.owner.io);
     self.releaseCallees();
 }
 
@@ -2145,7 +2174,7 @@ fn call(
     };
     if (submitted != .queued) {
         generation.pending.discardUnsent(correlation);
-        generation.lose(if (submitted == .closed) .link_closed else .call_failed);
+        if (submitted == .closed) generation.loseUnwritable() else generation.lose(.call_failed);
         return null;
     }
     switch (generation.pending.claim(correlation)) {
@@ -3588,6 +3617,23 @@ pub const TestSupport = struct {
         defer owner.mutex.unlock(owner.io);
         const generation = owner.current orelse return null;
         return generation.host.child.id;
+    }
+
+    /// For `after_start`: waits until the process has gone by itself and a write
+    /// to it has failed, for `limit_ms` at most.
+    pub fn untilUnwritable(lost: *const std.atomic.Value(bool), limit_ms: u64) error{StillWritable}!void {
+        const started: *const Generation = @alignCast(@fieldParentPtr("lost", lost));
+        const generation = @constCast(started);
+        const io = generation.owner.io;
+        const outbound = &generation.host.outbound;
+        if (!execution_host.setWithin(io, &generation.host.reaped, limit_ms)) return error.StillWritable;
+        var bytes: [channel.max_control_payload_bytes]u8 = undefined;
+        const written = payload.encode(rpc.Control, .{ .ping = 0 }, &bytes);
+        for (0..limit_ms) |_| {
+            if (outbound.submitHeartbeat(bytes[0..written]) == .closed) return;
+            std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+        }
+        return error.StillWritable;
     }
 
     /// Ends the running execution process the way a crash would: the UI

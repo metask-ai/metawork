@@ -30,6 +30,7 @@ function run(id, text, assistant, outcome, toolContent = "", cause = null) {
     editAdmitted: false,
     recovery: null,
     forgotten: false,
+    contextCompacted: false,
     phase:
       outcome === null
         ? "running"

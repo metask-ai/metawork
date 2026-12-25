@@ -257,10 +257,14 @@ async function renderSubmissionApp(
     operationIds = [],
     cancellations = [];
   let creations = 0;
+  let shortcut = () => {};
   for (const [name, fn] of Object.entries({
     ...fakeDraftHost(drafts),
     available: () => true,
-    onShortcut: () => () => {},
+    onShortcut: (consume) => {
+      shortcut = consume;
+      return () => {};
+    },
     onHostSignal: () => () => {},
     onTaskOpen: () => () => {},
     onAppRevision: (callback, reject) => {
@@ -363,6 +367,8 @@ async function renderSubmissionApp(
   const textarea = document.querySelector(".composer-bar textarea");
   return {
     textarea,
+    /** The Host sends a native shortcut (`app.zon`). */
+    shortcut: (id) => act(async () => shortcut({ id })),
     drafts,
     snapshot,
     task,
@@ -1856,6 +1862,11 @@ test("App shared creation rejection preserves later edits and resends each refus
   // written and the focus stay as they are.
   const resend = screen.getAllByRole("button", { name: "Resend" });
   assert.equal(resend.length, 2);
+  // Their Task is not made yet, so nobody else can have its conversation.
+  assert.deepEqual(
+    resend.map((button) => button.disabled),
+    [false, false],
+  );
   fireEvent.click(resend[0]);
   assert.equal(fixture.textarea.value, "Newer unsent draft");
   assert.ok(document.activeElement === fixture.textarea);
@@ -2582,7 +2593,7 @@ test("the collapsed sidebar shortcut disappears while the new task page is visib
     if (previous === null) window.localStorage.removeItem(sidebarPreference);
     else window.localStorage.setItem(sidebarPreference, previous);
   });
-  await renderSubmissionApp(ctx);
+  const fixture = await renderSubmissionApp(ctx);
   const user = userEvent.setup({ document });
   const titlebar = within(document.querySelector(".titlebar-leading-actions"));
   const sidebar = within(document.getElementById("workspace-sidebar"));
@@ -2606,7 +2617,7 @@ test("the collapsed sidebar shortcut disappears while the new task page is visib
     true,
   );
   assert.equal(titlebar.queryByRole("button", shortcut), null);
-  fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+  await fixture.shortcut("task.new");
   await screen.findByRole("heading", draftHeading);
   assert.equal(titlebar.queryByRole("button", shortcut), null);
 });

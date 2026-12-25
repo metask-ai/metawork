@@ -24,6 +24,7 @@ const workspace_grant = @import("workspace_grant.zig");
 const skill_grant = @import("skill_grant.zig");
 const attachment_grant = @import("attachment_grant.zig");
 const notification_text = @import("notification_text.zig");
+const web_page = @import("web_page.zig");
 
 const product_handler_count = commands.product.len;
 const async_product_handler_count = 36;
@@ -561,6 +562,7 @@ pub const Dispatcher = struct {
     feedback_host: ?FeedbackHost = null,
     settings_host: ?SettingsHost = null,
     config_recovery_host: ?ConfigRecoveryHost = null,
+    web_page_host: ?web_page.Host = null,
     legacy_credentials_host: ?LegacyCredentialsHost = null,
     drafts_host: ?DraftsHost = null,
     bootstrap_window_id: native_sdk.platform.WindowId,
@@ -650,6 +652,10 @@ pub const Dispatcher = struct {
         self.config_recovery_host = host;
     }
 
+    pub fn setWebPageHost(self: *Dispatcher, host: ?web_page.Host) void {
+        self.web_page_host = host;
+    }
+
     pub fn setSettingsHost(self: *Dispatcher, host: ?SettingsHost) void {
         self.settings_host = host;
     }
@@ -731,6 +737,10 @@ pub const Dispatcher = struct {
             .{ .name = commands.read_preview_video, .function = readPreviewVideo },
             .{ .name = commands.read_preview_audio, .function = readPreviewAudio },
             .{ .name = commands.open_external_link, .function = openExternalLink },
+            .{ .name = commands.web_page_open, .function = openWebPage },
+            .{ .name = commands.web_page_place, .function = placeWebPage },
+            .{ .name = commands.web_page_act, .function = actOnWebPage },
+            .{ .name = commands.web_page_close, .function = closeWebPage },
             .{ .name = commands.register_notification_text, .function = registerNotificationText },
             .{ .name = commands.inbox_retry, .function = retryInbox },
             .{ .name = commands.inbox_load_earlier, .function = loadEarlierInbox },
@@ -962,6 +972,7 @@ pub const Dispatcher = struct {
     pub fn breakConnection(self: *Dispatcher) void {
         self.finishMcpHttpDraft("unavailable");
         self.cancelMcpDraftAdd();
+        self.closeWebPages();
         self.settleMenuReads();
         self.settleDialogs();
         if (self.inbox_host) |host| host.cancel_fn(host.context);
@@ -1206,6 +1217,7 @@ pub const Dispatcher = struct {
             );
         }
         if (self.control) |control| control.cancelSnapshot();
+        self.closeWebPages();
         self.cancelPreviewConnection();
         if (self.inbox_host) |host| host.cancel_fn(host.context);
         self.settleMenuReads();
@@ -1256,6 +1268,9 @@ pub const Dispatcher = struct {
             return error.InvalidBridgeThread;
         var parsed = try handlers.parsePayload(handlers.Empty, invocation.request.payload);
         defer parsed.deinit();
+        // The first request of a new document: one that was reloaded in
+        // place told nobody, and its pages are still on the window.
+        self.closeWebPages();
         self.window_chrome_connected = false;
         self.window_chrome_generation +%= 1;
         if (self.window_chrome_generation == 0) self.window_chrome_generation = 1;
@@ -1752,6 +1767,101 @@ pub const Dispatcher = struct {
             return encodeExternalLinkOutcome(output, "unavailable");
         };
         return encodeExternalLinkOutcome(output, "opened");
+    }
+
+    /// The pages belong to the interface that opened them: a connection that
+    /// ends or is replaced leaves none on the window.
+    fn closeWebPages(self: *Dispatcher) void {
+        if (self.web_page_host) |host| host.reset_fn(host.context);
+    }
+
+    /// Tells the connected Renderer what became of one of its pages.
+    pub fn emitWebPage(self: *Dispatcher, page: u64, event: web_page.Event) void {
+        const window_id = self.delivery.connectedWindow() orelse return;
+        const generation = self.delivery.connectedGeneration() orelse return;
+        var buffer: [native_sdk.platform.max_window_event_detail_bytes]u8 = undefined;
+        const detail = web_page.encodeEvent(&buffer, generation, page, event) catch return;
+        // A window that cannot take the event has no interface to tell.
+        self.platform.emit_fn(self.platform.context, window_id, web_page.event_name, detail) catch {};
+    }
+
+    /// The page a request names, on the connection it was sent on.
+    fn webPage(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, request: anytype) !u64 {
+        try self.delivery.validateConnection(try handlers.parseWireId(request.generation), invocation.source.window_id);
+        const page = try handlers.parseWireId(request.pageId);
+        if (page == 0) return error.InvalidBridgePayload;
+        return page;
+    }
+
+    /// The record of a failure says why, never the address.
+    fn encodeWebPageOutcome(self: *Dispatcher, comptime name: []const u8, output: []u8, result: anyerror!web_page.Outcome) ![]const u8 {
+        const outcome: web_page.Outcome = result catch |err| failed: {
+            if (self.log_sink) |sink| sink.record(.@"error", .@"bridge.command_failed", .{
+                .origin = switch (err) {
+                    error.RuntimeUnavailable, error.WindowNotFound => log.Origin.internal,
+                    else => .environment,
+                },
+                .command = @field(commands.Name, name),
+                .@"error" = err,
+            });
+            break :failed .unavailable;
+        };
+        return std.fmt.bufPrint(output, "{{\"outcome\":\"{s}\"}}", .{@tagName(outcome)});
+    }
+
+    fn openWebPage(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayloadWithLimit(handlers.WebPageOpen, invocation.request.payload, 32 * 1024);
+        defer parsed.deinit();
+        const page = try self.webPage(invocation, parsed.value);
+        const bounds = try web_page.Bounds.parse(parsed.value.bounds);
+        const host = self.web_page_host orelse return error.InvalidBridgePayload;
+        return self.encodeWebPageOutcome(commands.web_page_open, output, if (validWebAddress(parsed.value.url))
+            host.open_fn(host.context, page, parsed.value.url, bounds)
+        else
+            .rejected);
+    }
+
+    fn placeWebPage(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.WebPagePlace, invocation.request.payload);
+        defer parsed.deinit();
+        const page = try self.webPage(invocation, parsed.value);
+        const bounds = if (parsed.value.bounds) |wire| try web_page.Bounds.parse(wire) else null;
+        const host = self.web_page_host orelse return error.InvalidBridgePayload;
+        return self.encodeWebPageOutcome(commands.web_page_place, output, host.place_fn(host.context, page, bounds));
+    }
+
+    fn actOnWebPage(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.WebPageAct, invocation.request.payload);
+        defer parsed.deinit();
+        const page = try self.webPage(invocation, parsed.value);
+        const action = std.meta.stringToEnum(web_page.Action, parsed.value.action) orelse return error.InvalidBridgePayload;
+        const host = self.web_page_host orelse return error.InvalidBridgePayload;
+        return self.encodeWebPageOutcome(commands.web_page_act, output, host.act_fn(host.context, page, action));
+    }
+
+    fn closeWebPage(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireManagementAuthority(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.WebPageClose, invocation.request.payload);
+        defer parsed.deinit();
+        const page = try self.webPage(invocation, parsed.value);
+        const host = self.web_page_host orelse return error.InvalidBridgePayload;
+        host.close_fn(host.context, page);
+        return self.encodeWebPageOutcome(commands.web_page_close, output, .accepted);
     }
 
     /// Installs the Renderer's localized notification strings. Admitted on
@@ -9324,18 +9434,27 @@ fn validExternalLink(value: []const u8) bool {
     for (value) |byte| if (byte <= 0x20 or byte == 0x7f or byte == '\\')
         return false;
     const uri = std.Uri.parse(value) catch return false;
-    if (std.ascii.eqlIgnoreCase(uri.scheme, "http") or
-        std.ascii.eqlIgnoreCase(uri.scheme, "https"))
-    {
+    if (isWebScheme(uri.scheme))
         return uri.host != null and !uri.host.?.isEmpty() and
             uri.user == null and uri.password == null;
-    }
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "mailto")) return false;
     if (uri.host != null or uri.user != null or uri.password != null or
         uri.port != null or uri.path.isEmpty() or uri.fragment != null)
         return false;
     return std.ascii.indexOfIgnoreCase(value, "%0d") == null and
         std.ascii.indexOfIgnoreCase(value, "%0a") == null;
+}
+
+fn isWebScheme(scheme: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(scheme, "http") or std.ascii.eqlIgnoreCase(scheme, "https");
+}
+
+/// An address a page in the Task panel may open: an external link that is
+/// not mail.
+pub fn validWebAddress(value: []const u8) bool {
+    if (!validExternalLink(value)) return false;
+    const uri = std.Uri.parse(value) catch return false;
+    return isWebScheme(uri.scheme);
 }
 
 test "external link validation accepts only bounded credential-free web and mail targets" {
@@ -10739,6 +10858,95 @@ test "Dispatcher validates authority before domain calls and preserves committed
     try std.testing.expectEqual(@as(usize, 1), link_records.count);
     try link_records.expect(0, .@"bridge.command_failed", .@"error", .{ .origin = "environment", .command = commands.open_external_link, .@"error" = "SystemHandlerUnavailable" });
     harness.external_link_error = null;
+    {
+        const WebPages = struct {
+            opened: usize = 0,
+            placed: usize = 0,
+            hidden: usize = 0,
+            acted: ?web_page.Action = null,
+            closed: usize = 0,
+            resets: usize = 0,
+            failure: ?anyerror = null,
+
+            fn from(context: *anyopaque) *@This() {
+                return @ptrCast(@alignCast(context));
+            }
+            fn open(context: *anyopaque, page: u64, url: []const u8, bounds: web_page.Bounds) anyerror!web_page.Outcome {
+                const self = from(context);
+                try std.testing.expectEqual(@as(u64, 7), page);
+                try std.testing.expect(validWebAddress(url));
+                try std.testing.expectEqual(@as(f64, 1.5), bounds.scale);
+                self.opened += 1;
+                return self.failure orelse .accepted;
+            }
+            fn place(context: *anyopaque, _: u64, bounds: ?web_page.Bounds) anyerror!web_page.Outcome {
+                if (bounds == null) from(context).hidden += 1 else from(context).placed += 1;
+                return .missing;
+            }
+            fn act(context: *anyopaque, _: u64, action: web_page.Action) anyerror!web_page.Outcome {
+                from(context).acted = action;
+                return .accepted;
+            }
+            fn close(context: *anyopaque, _: u64) void {
+                from(context).closed += 1;
+            }
+            fn reset(context: *anyopaque) void {
+                from(context).resets += 1;
+            }
+        };
+        var pages: WebPages = .{};
+        dispatcher.setWebPageHost(.{ .context = &pages, .open_fn = WebPages.open, .place_fn = WebPages.place, .act_fn = WebPages.act, .close_fn = WebPages.close, .reset_fn = WebPages.reset });
+        defer dispatcher.setWebPageHost(null);
+        const connected = dispatcher.productDelivery().connectedGeneration().?;
+        const bounds = "{\"x\":700,\"y\":90.5,\"width\":400,\"height\":600,\"scale\":1.5}";
+        const Case = struct { command: []const u8, rest: []const u8, reply: []const u8, stale: bool = false };
+        for ([_]Case{
+            .{ .command = commands.web_page_open, .rest = "\"pageId\":\"7\",\"url\":\"https://example.com/a?b=1\",\"bounds\":" ++ bounds, .reply = "\"outcome\":\"accepted\"" },
+            // The Host judges the address again, whatever the Renderer did.
+            .{ .command = commands.web_page_open, .rest = "\"pageId\":\"7\",\"url\":\"https://user:secret@example.com/\",\"bounds\":" ++ bounds, .reply = "\"outcome\":\"rejected\"" },
+            .{ .command = commands.web_page_open, .rest = "\"pageId\":\"7\",\"url\":\"mailto:test@example.com\",\"bounds\":" ++ bounds, .reply = "\"outcome\":\"rejected\"" },
+            .{ .command = commands.web_page_open, .rest = "\"pageId\":\"7\",\"url\":\"file:///C:/a.html\",\"bounds\":" ++ bounds, .reply = "\"outcome\":\"rejected\"" },
+            .{ .command = commands.web_page_open, .rest = "\"pageId\":\"0\",\"url\":\"https://example.com/\",\"bounds\":" ++ bounds, .reply = "\"handler_failed\"" },
+            // A request names a tab, never a view.
+            .{ .command = commands.web_page_open, .rest = "\"pageId\":\"main\",\"url\":\"https://example.com/\",\"bounds\":" ++ bounds, .reply = "\"handler_failed\"" },
+            .{ .command = commands.web_page_open, .rest = "\"pageId\":\"7\",\"label\":\"main\",\"url\":\"https://example.com/\",\"bounds\":" ++ bounds, .reply = "\"handler_failed\"" },
+            .{ .command = commands.web_page_open, .rest = "\"pageId\":\"7\",\"url\":\"https://example.com/\",\"bounds\":" ++ bounds, .reply = "\"handler_failed\"", .stale = true },
+            .{ .command = commands.web_page_place, .rest = "\"pageId\":\"7\",\"bounds\":" ++ bounds, .reply = "\"outcome\":\"missing\"" },
+            .{ .command = commands.web_page_place, .rest = "\"pageId\":\"7\",\"bounds\":null", .reply = "\"outcome\":\"missing\"" },
+            .{ .command = commands.web_page_place, .rest = "\"pageId\":\"7\"", .reply = "\"handler_failed\"" },
+            .{ .command = commands.web_page_place, .rest = "\"pageId\":\"7\",\"bounds\":{\"x\":-1,\"y\":0,\"width\":1,\"height\":1,\"scale\":1}", .reply = "\"handler_failed\"" },
+            .{ .command = commands.web_page_act, .rest = "\"pageId\":\"7\",\"action\":\"reload\"", .reply = "\"outcome\":\"accepted\"" },
+            .{ .command = commands.web_page_act, .rest = "\"pageId\":\"7\",\"action\":\"print\"", .reply = "\"handler_failed\"" },
+            .{ .command = commands.web_page_close, .rest = "\"pageId\":\"7\"", .reply = "\"outcome\":\"accepted\"" },
+        }) |case| {
+            var request_storage: [512]u8 = undefined;
+            const request = try std.fmt.bufPrint(&request_storage, "{{\"id\":\"web-page\",\"command\":\"{s}\",\"payload\":{{\"generation\":\"{d}\",{s}}}}}", .{ case.command, connected + @intFromBool(case.stale), case.rest });
+            try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(request, source, &response), case.reply) != null);
+        }
+        try std.testing.expectEqual(WebPages{ .opened = 1, .placed = 1, .hidden = 1, .acted = .reload, .closed = 1 }, pages);
+
+        pages.failure = error.CreateFailed;
+        var page_records: log.testing.Records = .{};
+        dispatcher.log_sink = page_records.sink();
+        var request_storage: [512]u8 = undefined;
+        const request = try std.fmt.bufPrint(&request_storage, "{{\"id\":\"web-page\",\"command\":\"" ++ commands.web_page_open ++ "\",\"payload\":{{\"generation\":\"{d}\",\"pageId\":\"7\",\"url\":\"https://example.com/private\",\"bounds\":{s}}}}}", .{ connected, bounds });
+        const failed = native_dispatcher.dispatch(request, source, &response);
+        dispatcher.log_sink = previous_sink;
+        try std.testing.expect(std.mem.indexOf(u8, failed, "\"outcome\":\"unavailable\"") != null);
+        try std.testing.expectEqual(@as(usize, 1), page_records.count);
+        try page_records.expect(0, .@"bridge.command_failed", .@"error", .{ .origin = "environment", .command = commands.web_page_open, .@"error" = "CreateFailed" });
+
+        // A document that starts over leaves no page, before it connects.
+        _ = native_dispatcher.dispatch("{\"id\":\"web-page-document\",\"command\":\"metawork.host.windowChrome.connect\",\"payload\":{}}", source, &response);
+        try std.testing.expectEqual(@as(usize, 1), pages.resets);
+        pages.resets = 0;
+        // Nor does a connection that is replaced or ends.
+        _ = native_dispatcher.dispatch("{\"id\":\"web-page-reconnect\",\"command\":\"metawork.events.connect\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}", source, &response);
+        try std.testing.expectEqual(@as(usize, 1), pages.resets);
+        dispatcher.breakConnection();
+        try std.testing.expectEqual(@as(usize, 2), pages.resets);
+        _ = native_dispatcher.dispatch("{\"id\":\"web-page-reconnect\",\"command\":\"metawork.events.connect\",\"payload\":{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}}", source, &response);
+    }
     var recovery_request_storage: [256]u8 = undefined;
     const task_recovery_request = try std.fmt.bufPrint(
         &recovery_request_storage,

@@ -10,6 +10,7 @@ import {
   sharedPlaceholder,
   sharedRowMark,
   sharedSegmentShown,
+  sharedSendHeld,
 } from "../frontend/src/features/tasks/shared-task.ts";
 import { sharedChangeRefusals } from "../frontend/src/contracts/contracts.ts";
 
@@ -107,6 +108,20 @@ test("each state of a shared conversation says who has it and what can be done",
     [sharing({ state: "held_idle", checking: true }), ["shared.checking", []]],
   ])
     assert.deepEqual(says(value), expected);
+});
+
+test("nobody is named, and nothing is asked of the person, before MetaWork has looked who has it", () => {
+  const unseen = sharing({
+    state: "held_unsupported",
+    product: "other",
+    checking: true,
+    notice: "lost_race",
+  });
+  assert.deepEqual(says(unseen), ["shared.checking", []]);
+  assert.equal(sharedPlaceholder(unseen), "shared.checking");
+  const seen = sharing({ state: "held_unsupported" });
+  assert.deepEqual(says(seen), ["shared.unsupported", []]);
+  assert.equal(sharedPlaceholder(seen), "shared.placeholder.held");
 });
 
 test("letting go of the shared copy is offered for a deleted one, never for a broken folder", () => {
@@ -274,6 +289,24 @@ test("each part goes behind the Run it follows, and waits for Runs that are not 
   ]);
   assert.deepEqual(placed(["10"], true), [["10", [4]]]);
   assert.deepEqual(placed([], false), [[null, [0, 1, 2, 3, 4]]]);
+});
+
+test("a message waits only for the conversation it goes to", () => {
+  const held = { id: "3", sharing: sharing({ state: "held_idle" }) };
+  const free = { id: "3", sharing: sharing({}, { send: true }) };
+  for (const [taskId, task, waits] of [
+    ["3", held, true],
+    ["3", free, false],
+    // A Task that shares nothing, and one that is not shown.
+    ["3", { id: "3" }, false],
+    ["3", null, false],
+    // Another Task's, and one whose Task is not made yet: whoever has the
+    // conversation on screen is no reason to keep it back.
+    ["4", held, false],
+    [null, held, false],
+    [null, null, false],
+  ])
+    assert.equal(sharedSendHeld(taskId, task), waits, JSON.stringify(taskId));
 });
 
 test("a Task another application has can be neither renamed nor archived in the list", () => {

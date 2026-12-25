@@ -16,6 +16,7 @@ const std = @import("std");
 const agent = @import("metawork_agent_contract");
 const task_state = @import("product_task_state");
 const task_deletion = @import("product_task_deletion");
+const task_policy = @import("product_task_policy");
 const sharing = @import("product_task_sharing");
 const runtime_module = @import("runtime.zig");
 const Runtime = runtime_module.Runtime;
@@ -25,6 +26,11 @@ const Task = task_state.Task;
 const manage = sharing.manage;
 const saved_change = agent.saved_change;
 const ContentId = sharing.ContentId;
+
+/// How long after AgentCore found a Session busy, which was idle to the Task, it is
+/// asked again to write the title there. Whoever has a shared conversation open
+/// looks once a second, so no timer is needed for it.
+pub const busy_retry_ms: i64 = 10_000;
 
 /// One change for AgentCore. Transferable: it names a Task by its number.
 pub const Prepared = struct {
@@ -156,25 +162,25 @@ pub const OwnChanges = struct {
 
 /// The next change AgentCore is to be asked for, at most one for each Task at
 /// a time. Null when there is none, or no memory for it now.
-pub fn prepareNext(self: *Runtime) ?Prepared {
+pub fn prepareNext(self: *Runtime, now_ms: i64) ?Prepared {
     for (self.tasks) |entry| {
         const task = entry orelse continue;
         const binding = task.durable.shared.bindingConst() orelse continue;
         if (task.shared_progress.asking != null or task.read_only_history != null) continue;
-        const change = nextChange(task) orelse continue;
+        const change = nextChange(task, now_ms) orelse continue;
         const prepared = prepare(self, task, binding, change) catch return null;
         task.shared_progress.asking = .{ .serial = prepared.serial, .change = switch (change) {
             .rename => .rename,
             .set_archived => .archive,
             .delete => .delete,
-        } };
+        }, .when = .of(task.sharing) };
         task.shared_progress.asked = prepared.serial;
         return prepared;
     }
     return null;
 }
 
-fn nextChange(task: *Task) ?saved_change.Change {
+fn nextChange(task: *Task, now_ms: i64) ?saved_change.Change {
     const progress = &task.shared_progress;
     const binding = task.durable.shared.bindingConst().?;
     if (task.deletion == .deleting) {
@@ -196,7 +202,7 @@ fn nextChange(task: *Task) ?saved_change.Change {
         }
         return .{ .set_archived = archived };
     }
-    const title = renameDue(task) orelse return null;
+    const title = renameDue(task, now_ms) orelse return null;
     return .{ .rename = title };
 }
 
@@ -210,11 +216,13 @@ fn seen(task: *const Task) ?ContentId {
 }
 
 /// The title the shared copy lacks, when it can be written now.
-fn renameDue(task: *const Task) ?[]const u8 {
+fn renameDue(task: *const Task, now_ms: i64) ?[]const u8 {
     const binding = task.durable.shared.bindingConst().?;
     if (!binding.published) return null;
     const title = manage.sharedTitle(task.durable.title);
-    if (binding.synced) |synced| if (std.mem.eql(u8, synced.title, title)) return null;
+    if (binding.synced) |synced| {
+        if (std.mem.eql(u8, synced.title, title)) return null;
+    } else if (task.shared_progress.title_unseen and !titleGiven(task)) return null; // A title given elsewhere goes before it.
     // One that is still being thought of is written once.
     for (task.durable.runs) |*slot| if (slot.*) |*run| if (run.execution) |execution|
         switch (execution.automatic_title.state.load(.acquire)) {
@@ -228,8 +236,26 @@ fn renameDue(task: *const Task) ?[]const u8 {
     };
     if (!free) return null;
     if (task.shared_progress.rename_tried) |tried|
-        if (tried.title == std.hash.Wyhash.hash(0, title) and tried.code == sharing.codeOf(task.sharing)) return null;
+        if (tried.title == std.hash.Wyhash.hash(0, title) and std.meta.eql(tried.when, manage.When.of(task.sharing))) {
+            const again_ms = tried.again_ms orelse return null;
+            if (now_ms < again_ms) return null;
+            // Nothing the user waits for is to wait for this.
+            if (runtime_module.hasWaitingInputs(task) or task.runtime.let_go != null or task.deletion != .idle) return null;
+        };
     return title;
+}
+
+/// Whether somebody gave the Task its title: the user, another application, or
+/// the model that was asked for one. The Task's first message gives it one that
+/// nobody did, or none at all; a user who gives exactly that one is not told
+/// apart from it. Where a credential is masked, it is in both.
+fn titleGiven(task: *const Task) bool {
+    if (task.durable.title.len == 0) return false;
+    const first = for (task.durable.runs) |*slot| {
+        if (slot.*) |*run| if (run.generation == 1) break run;
+    } else return true;
+    const made_up = task_policy.automaticTitleCandidate(&first.input) orelse return true;
+    return !std.mem.eql(u8, task.durable.title, task_policy.boundAutomaticTitle(made_up));
 }
 
 fn prepare(self: *Runtime, task: *const Task, binding: *const task_state.shared_session.Binding, change: saved_change.Change) std.mem.Allocator.Error!Prepared {
@@ -280,7 +306,7 @@ pub fn answerOf(outcome: saved_change.Outcome, published: bool) manage.Answer {
     };
 }
 
-pub fn settle(self: *Runtime, prepared: *const Prepared, outcome: saved_change.Outcome) Settled {
+pub fn settle(self: *Runtime, prepared: *const Prepared, outcome: saved_change.Outcome, now_ms: i64) Settled {
     const task = find(self, prepared.task_id) orelse return .{};
     const progress = &task.shared_progress;
     const asking = progress.asking orelse return .{};
@@ -315,7 +341,13 @@ pub fn settle(self: *Runtime, prepared: *const Prepared, outcome: saved_change.O
                 return .{ .durable = true };
             },
             .not_yet, .wait, .give_up => {
-                progress.rename_tried = .{ .title = std.hash.Wyhash.hash(0, title), .code = sharing.codeOf(task.sharing) };
+                // An answer from before a turn says nothing of the Task now.
+                const now: manage.When = .of(task.sharing);
+                progress.rename_tried = if (std.meta.eql(asking.when, now)) .{
+                    .title = std.hash.Wyhash.hash(0, title),
+                    .when = now,
+                    .again_ms = if (answer == .busy and now.code == .idle) now_ms +| busy_retry_ms else null,
+                } else null;
                 return .{};
             },
         },
@@ -357,7 +389,7 @@ pub fn abandon(self: *Runtime, prepared: *const Prepared) void {
     const task = find(self, prepared.task_id) orelse return;
     const asking = task.shared_progress.asking orelse return;
     if (asking.serial != prepared.serial) return;
-    _ = settle(self, prepared, .unknown);
+    _ = settle(self, prepared, .unknown, 0);
 }
 
 // Following the other side.
@@ -377,18 +409,19 @@ pub fn follow(self: *Runtime, task_id: u64, told: Told, max_title_bytes: usize, 
     const progress = &task.shared_progress;
     // An answer on its way changes what is compared here.
     if (binding.deleting or progress.asking != null or progress.archive != null or task.read_only_history != null) return false;
+    progress.title_unseen = false;
     var changed = false;
     const last_title: ?[]const u8 = if (binding.synced) |synced| synced.title else null;
-    switch (manage.mergeTitle(task.durable.title, last_title, told.title)) {
+    switch (manage.mergeTitle(task.durable.title, titleGiven(task), last_title, told.title)) {
         .none, .push => {},
-        .record => changed = record(self, binding, told.title.?, told.archived) or changed,
+        .record => changed = record(self, task, told.title.?) or changed,
         .take => {
             // As a title the user gives: checked and masked the same.
             const before = std.hash.Wyhash.hash(0, task.durable.title);
             if (self.setTitle(task_id, told.title.?, max_title_bytes, text)) {
                 // One that is masked here reads as another every time.
                 if (std.hash.Wyhash.hash(0, task.durable.title) != before)
-                    changed = record(self, binding, manage.sharedTitle(task.durable.title), told.archived) or changed;
+                    changed = record(self, task, manage.sharedTitle(task.durable.title)) or changed;
             } else |_| {}
         },
     }
@@ -410,9 +443,11 @@ pub fn follow(self: *Runtime, task_id: u64, told: Told, max_title_bytes: usize, 
 }
 
 /// The archive mark both sides last agreed on stays what it was: it is
-/// compared on its own.
-fn record(self: *Runtime, binding: *task_state.shared_session.Binding, title: []const u8, archived: bool) bool {
-    const agreed = if (binding.synced) |synced| synced.archived else archived;
+/// compared on its own. Before that it is the Task's, which changes only once
+/// the shared copy has: another one there is the other side's.
+fn record(self: *Runtime, task: *Task, title: []const u8) bool {
+    const binding = task.durable.shared.binding().?;
+    const agreed = if (binding.synced) |synced| synced.archived else task.durable.archived;
     binding.setSynced(self.allocator, title, agreed) catch return false;
     return true;
 }

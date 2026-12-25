@@ -45,7 +45,10 @@ pub fn takeDue(self: *Runtime, task_id: u64, now_ms: i64) Due {
         task.sharing_job = null;
         const work = job.work;
         switch (job.finish()) {
-            .confirmed => |confirmation| return .{ .event = .{ .confirm_answered = confirmation } },
+            .confirmed => |confirmed| {
+                if (confirmed.writer) |writer| task.sharing_last_writer = writer;
+                return .{ .event = .{ .confirm_answered = confirmed.answer } };
+            },
             .turns => |value| {
                 var turns = value orelse return .{ .event = .{ .adopted = false } };
                 defer turns.deinit(self.allocator);
@@ -163,9 +166,14 @@ pub fn openAt(self: *Runtime, task_id: u64, at_ms: i64) void {
 
 pub const StartError = error{ UnknownTask, SessionClosing, RuntimeShuttingDown, Busy, OutOfMemory, ThreadUnavailable };
 
-/// Asks AgentCore whether what is on screen is what is on disk.
+/// Asks AgentCore who wrote the conversation last, and whether what is on
+/// screen is what is on disk.
 pub fn startConfirm(self: *Runtime, task_id: u64, shown: sharing.ContentId, agent_runtime: agent.RuntimePort) StartError!void {
-    return start(self, task_id, .{ .confirm = shown }, agent_runtime);
+    const task = find(self, task_id) orelse return error.UnknownTask;
+    const binding = task.durable.shared.bindingConst() orelse return error.UnknownTask;
+    const workspace = try self.allocator.dupe(u8, task.durable.workspace_root);
+    errdefer self.allocator.free(workspace);
+    return start(self, task_id, .{ .confirm = .{ .shown = shown, .session_id = binding.session_id, .workspace = workspace } }, agent_runtime);
 }
 
 /// Reads where the turns begin that `takeOver` sorts. `confirmed` is the

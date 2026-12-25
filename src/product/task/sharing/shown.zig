@@ -132,6 +132,7 @@ fn addRemote(shown: *Shown, remote: machine.Remote) void {
 }
 
 const testing = std.testing;
+const sharing_opening = @import("opening.zig");
 
 fn seen(holder: ?facts.Holder, messages: u64) facts.Observation {
     return .{ .present = .{ .holder = holder, .hint = .{ .messages = messages, .bytes = messages * 100 } } };
@@ -160,6 +161,66 @@ test "what is shown follows the conversation from one holder to the next" {
     shown = of(state, 20, null, 2);
     try testing.expect(!shown.loading and shown.controls.send);
     try testing.expectEqual(2, shown.loaded);
+}
+
+test "who has a conversation is not told before anybody looked" {
+    const metacodes: facts.Holder = .{ .product = facts.ProductName.of("metacodes").?, .pid = 7, .phase = .idle, .can_hand_over = true };
+    const way: sharing_opening.Attempt = .init(.checkpoint, true);
+    for ([_][]const machine.Event{
+        &.{.{ .open_planned = .in_use }},
+        &.{ .{ .open_planned = .{ .open = way } }, .{ .open_answered = .in_use } },
+    }) |refused| for ([_]?facts.Holder{ metacodes, .{}, null }) |holder| {
+        var state: machine.State = .closed;
+        _ = machine.step(&state, .viewed, 0);
+        _ = machine.step(&state, .{ .observed = seen(null, 0) }, 0);
+        _ = machine.step(&state, .{ .open = 7 }, 10);
+        for (refused) |event| _ = machine.step(&state, event, 20);
+        try testing.expect(state.viewer.opening == null);
+        var shown = of(state, 20, null, 0);
+        try testing.expect(shown.checking and !shown.controls.send);
+
+        // A look tells the rest, also of an application too old to say much.
+        _ = machine.step(&state, .{ .observed = seen(holder, 0) }, 30);
+        shown = of(state, 30, null, 0);
+        try testing.expect(!shown.checking);
+        // Nobody is said to have let go of what nobody was seen to have.
+        if (holder == null) try testing.expectEqual(machine.Notice.none, shown.notice);
+        try testing.expectEqual(@as(machine.Code, if (holder) |value| (if (value.product == null) .held_unsupported else .held_idle) else .free), shown.state);
+        // Whoever was seen to have it is, once they have.
+        if (holder == null) continue;
+        _ = machine.step(&state, .{ .observed = seen(null, 0) }, 40);
+        try testing.expectEqual(machine.Notice.now_free, of(state, 40, null, 0).notice);
+    };
+}
+
+test "whoever the look an opening waited for has found goes on being named" {
+    const metacodes: facts.Holder = .{ .product = facts.ProductName.of("metacodes").?, .pid = 7, .phase = .idle, .can_hand_over = true };
+    for ([_]facts.Holder{ metacodes, .{ .pid = 7 } }) |holder| {
+        var state: machine.State = .closed;
+        _ = machine.step(&state, .viewed, 0);
+        _ = machine.step(&state, .{ .observed = seen(null, 0) }, 0);
+        _ = machine.step(&state, .{ .open = 7 }, 10);
+        _ = machine.step(&state, .{ .observed = seen(holder, 0) }, 20);
+        _ = machine.step(&state, .{ .open_planned = .in_use }, 20);
+        try testing.expect(state.viewer.opening == null);
+        const shown = of(state, 20, null, 0);
+        try testing.expect(!shown.checking and !shown.controls.send);
+        try testing.expectEqual(7, shown.pid.?);
+        try testing.expectEqual(Product.of(holder.product), shown.product);
+        try testing.expectEqual(@as(machine.Code, if (holder.product == null) .held_unsupported else .held_idle), shown.state);
+        // And so are they when they let go.
+        _ = machine.step(&state, .{ .observed = seen(null, 0) }, 30);
+        try testing.expectEqual(machine.Notice.now_free, of(state, 30, null, 0).notice);
+    }
+    // What a look finds while AgentCore opens it may be that opening itself.
+    var state: machine.State = .closed;
+    _ = machine.step(&state, .viewed, 0);
+    _ = machine.step(&state, .{ .observed = seen(null, 0) }, 0);
+    _ = machine.step(&state, .{ .open = 7 }, 10);
+    _ = machine.step(&state, .{ .open_planned = .{ .open = .init(.checkpoint, true) } }, 10);
+    _ = machine.step(&state, .{ .observed = seen(metacodes, 0) }, 20);
+    _ = machine.step(&state, .{ .open_answered = .in_use }, 20);
+    try testing.expect(of(state, 20, null, 0).checking);
 }
 
 test "a name nobody knows is another application" {

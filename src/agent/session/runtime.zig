@@ -1596,7 +1596,7 @@ pub const Runtime = struct {
             if (options.saved_session == .none or raw_session != null) return error.CoreCallFailed;
             // One this build does not know: someone else has the Session.
             std.debug.assert(root.saved_session.refusalOf(status) == .in_use);
-            return error.LogicalSessionConflict;
+            return error.SavedSessionAnswerUnknown;
         };
         if (typed_status != .ok) {
             // AgentCore must not return a live handle for a rejected create.
@@ -2261,6 +2261,7 @@ fn mapRestoreFailure(failure: checkpoint_restore.Failure) Error {
         .checkpoint_unsupported => error.CheckpointUnsupported,
         .checkpoint_incompatible => error.CheckpointIncompatible,
         .logical_session_conflict => error.LogicalSessionConflict,
+        .unknown_status => error.SavedSessionAnswerUnknown,
         .session_handoff_in_progress => error.SessionHandoffInProgress,
         .checkpoint_superseded => error.CheckpointSuperseded,
         .transcript_format_unsupported => error.TranscriptFormatUnsupported,
@@ -2286,6 +2287,13 @@ test "restore preserves typed MCP freshness rejection" {
             .reason = .mcp_not_refreshed,
         }),
     );
+}
+
+test "a status nobody knows is told apart from a conversation in use" {
+    for ([_]struct { @FieldType(checkpoint_restore.Failure, "reason"), Error }{
+        .{ .logical_session_conflict, error.LogicalSessionConflict },
+        .{ .unknown_status, error.SavedSessionAnswerUnknown },
+    }) |case| try std.testing.expectEqual(case[1], mapRestoreFailure(.{ .stage = .restore, .reason = case[0] }));
 }
 
 fn mapMcpCatalogError(err: anyerror) Error {

@@ -14,6 +14,10 @@ pub const window_chrome_refresh = "metawork.host.windowChrome.refresh";
 pub const window_chrome_control = "metawork.host.windowChrome.control";
 pub const window_chrome_disconnect = "metawork.host.windowChrome.disconnect";
 pub const open_external_link = "metawork.host.links.openExternal";
+pub const web_page_open = "metawork.host.webPages.open";
+pub const web_page_place = "metawork.host.webPages.place";
+pub const web_page_act = "metawork.host.webPages.act";
+pub const web_page_close = "metawork.host.webPages.close";
 pub const register_notification_text = "metawork.host.notifications.registerText";
 pub const inbox_retry = "metawork.inbox.retry";
 pub const inbox_load_earlier = "metawork.inbox.loadEarlier";
@@ -188,6 +192,10 @@ pub const product = [_][]const u8{
     window_chrome_control,
     window_chrome_disconnect,
     open_external_link,
+    web_page_open,
+    web_page_place,
+    web_page_act,
+    web_page_close,
     register_notification_text,
     inbox_retry,
     inbox_load_earlier,

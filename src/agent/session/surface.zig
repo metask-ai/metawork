@@ -606,6 +606,9 @@ pub const Error = error{
     CheckpointUnsupported,
     CheckpointIncompatible,
     LogicalSessionConflict,
+    /// A status this build does not know, to a saved Session that was to be
+    /// opened. It is treated as one somebody else has: `saved_session.refusalOf`.
+    SavedSessionAnswerUnknown,
     /// The saved Session is being handed over; see `saved_session.Refusal`.
     SessionHandoffInProgress,
     /// The saved conversation is not the one the checkpoint was taken from.

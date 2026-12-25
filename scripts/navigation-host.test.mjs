@@ -199,6 +199,7 @@ async function renderApp(ctx, { tasks, markSeen, onCommit } = {}) {
     available: () => true,
     onShortcut: (consume) => {
       shortcut = consume;
+      nativeShortcut = consume;
       return () => {};
     },
     onHostSignal: () => () => {},
@@ -311,10 +312,12 @@ const searchDialog = () =>
   screen.queryByRole("dialog", { name: t("search.title") });
 const searchButton = () =>
   screen.getByRole("button", { name: t("search.open") });
-const keyboard = (key, init = {}) =>
-  act(async () => {
-    fireEvent.keyDown(window, { key, ctrlKey: true, ...init });
-  });
+/** What the Host sends for each native shortcut (`app.zon`). */
+let nativeShortcut = () => {};
+const keyboard = (key) =>
+  act(async () =>
+    nativeShortcut({ id: { k: "search.open", n: "task.new" }[key] }),
+  );
 
 /** Opens a Task from the list, and the Host shows it. */
 async function openTask(app, id) {
@@ -322,6 +325,21 @@ async function openTask(app, id) {
   await app.publish();
   await waitFor(() => assert.ok(openedTask(id), `Task ${id} is open`));
 }
+
+test("a press the interface itself sees opens nothing: each shortcut arrives once, from the Host", async (ctx) => {
+  const app = await renderApp(ctx);
+  await openTask(app, "3");
+  for (const key of ["k", "n", ","])
+    for (const modifier of ["ctrlKey", "metaKey"])
+      await act(async () =>
+        fireEvent.keyDown(window, { key, [modifier]: true }),
+      );
+  assert.ok(searchDialog() === null);
+  assert.ok(settingsDialog() === null);
+  assert.ok(openedTask("3"));
+  await keyboard("k");
+  assert.ok(searchDialog() !== null);
+});
 
 test("Settings opens over the page and keeps it mounted; closing returns focus where it was", async (ctx) => {
   const app = await renderApp(ctx);

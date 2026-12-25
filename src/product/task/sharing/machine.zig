@@ -402,10 +402,17 @@ fn stepViewer(state: *State, viewer: *Viewer, event: Event, now_ms: i64, out: *A
                 return;
             }
             switch (answer) {
-                .free => if (cancelled) {
-                    viewer.notice = .already_free;
-                    out.add(.look);
-                } else beginOpen(viewer, null, out),
+                .free => {
+                    // Whoever was seen to have it has gone since. The opening
+                    // is planned from what is known here, and AgentCore says
+                    // with the lock whether somebody came in between.
+                    viewer.remote = .free;
+                    viewer.observed_at_ms = now_ms;
+                    if (cancelled) {
+                        viewer.notice = .already_free;
+                        out.add(.look);
+                    } else beginOpen(viewer, null, out);
+                },
                 .requested => |id| if (cancelled) {
                     out.add(.{ .withdraw_request = id });
                     out.add(.look);
@@ -446,7 +453,8 @@ fn stepViewer(state: *State, viewer: *Viewer, event: Event, now_ms: i64, out: *A
                 },
                 .not_shared, .deleting => failOpen(viewer, .none, out),
                 .in_use => {
-                    viewer.remote = .{ .held = .{} };
+                    // The look the opening waited for has just said who.
+                    if (viewer.remote != .held or viewer.observed_at_ms == null) refusedUnseen(viewer);
                     failOpen(viewer, .lost_race, out);
                 },
                 .handing_over => {
@@ -508,7 +516,7 @@ fn stepViewer(state: *State, viewer: *Viewer, event: Event, now_ms: i64, out: *A
                     out.add(.{ .open_session = .{ .way = attempt.way, .after_ms = after_ms } });
                 },
                 .in_use => {
-                    viewer.remote = .{ .held = .{} };
+                    refusedUnseen(viewer);
                     failOpen(viewer, .lost_race, out);
                 },
                 .handing_over => {
@@ -557,6 +565,8 @@ fn stepViewer(state: *State, viewer: *Viewer, event: Event, now_ms: i64, out: *A
 
 fn observe(viewer: *Viewer, observation: facts.Observation, now_ms: i64, out: *Actions) void {
     const before = viewer.remote;
+    // Only a refused opening said so, and nobody looked who it was.
+    const unseen = viewer.observed_at_ms == null;
     const remote = remoteOf(observation);
     viewer.remote = if (viewer.format_refused and (remote == .free or remote == .held)) .newer_format else remote;
     viewer.observed_at_ms = now_ms;
@@ -583,7 +593,8 @@ fn observe(viewer: *Viewer, observation: facts.Observation, now_ms: i64, out: *A
                 .taken_over => viewer.notice = .not_taken_over,
                 .withdrawn => viewer.notice = .already_free,
                 .nothing => if (before == .held) {
-                    viewer.notice = .now_free;
+                    // It may have been MetaWork itself: then nobody let go.
+                    viewer.notice = if (unseen) .none else .now_free;
                 },
             }
             viewer.expecting = .nothing;
@@ -729,6 +740,13 @@ fn withdrawOpening(viewer: *Viewer, out: *Actions) void {
         out.add(.{ .withdraw_request = id });
         current.request = null;
     };
+}
+
+/// AgentCore would not open it, and nobody has looked who has it: it may be
+/// nobody any more. Until the look that follows is back, that is being checked.
+fn refusedUnseen(viewer: *Viewer) void {
+    viewer.remote = .{ .held = .{} };
+    viewer.observed_at_ms = null;
 }
 
 fn failOpen(viewer: *Viewer, notice: Notice, out: *Actions) void {
@@ -1589,6 +1607,36 @@ test "scheduled prompts of the holder are asked about before anything is request
     try walk.send(.takeover_cancelled, &.{});
     try walk.send(.{ .takeover_answered = .{ .requested = request_id } }, &.{ .{ .withdraw_request = request_id }, .look });
     try walk.expect(.held_idle);
+}
+
+test "a holder that has gone is not in the way of the opening it was asked for" {
+    var walk = try Walk.free();
+    try walk.send(.{ .observed = seen(other) }, &.{});
+    try walk.send(.takeover_pressed, &.{.write_request});
+    try walk.send(.{ .takeover_answered = .free }, &.{.{ .prepare_open = .{} }});
+    // The opening is planned from this: nobody has it.
+    try testing.expectEqual(null, observationOf(&walk.state.viewer, true).present.holder);
+    try walk.send(.{ .open_planned = .{ .open = .init(.checkpoint, true) } }, &.{.{ .open_session = .{ .way = .checkpoint, .after_ms = 0 } }});
+    // Somebody else came first: AgentCore says so, and nothing is taken over.
+    var refused = walk;
+    try refused.send(.{ .open_answered = .in_use }, &.{.look});
+    try testing.expect(refused.state.viewer.opening == null);
+    try refused.send(.{ .observed = seen(other) }, &.{});
+    try refused.expect(.held_idle);
+    try testing.expect(controlsOf(refused.state, refused.now_ms).take_over.?);
+    // Nobody did.
+    try walk.send(.{ .open_answered = .done }, &.{.{ .confirm_synced = version("4:a:b") }});
+    try walk.expect(.syncing);
+
+    // Taken back before the answer: it says that the way is free.
+    walk = try Walk.free();
+    try walk.send(.{ .observed = seen(other) }, &.{});
+    try walk.send(.takeover_pressed, &.{.write_request});
+    try walk.send(.takeover_cancelled, &.{});
+    try walk.send(.{ .takeover_answered = .free }, &.{.look});
+    try walk.expect(.free);
+    try walk.send(.{ .observed = seen(null) }, &.{});
+    try testing.expectEqual(Notice.already_free, walk.state.viewer.notice);
 }
 
 test "a holder is asked once, however often it is pressed" {

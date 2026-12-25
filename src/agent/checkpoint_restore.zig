@@ -67,6 +67,8 @@ pub const FailureReason = enum {
     checkpoint_unsupported,
     checkpoint_incompatible,
     logical_session_conflict,
+    /// A status this build does not know.
+    unknown_status,
     session_handoff_in_progress,
     checkpoint_superseded,
     transcript_format_unsupported,
@@ -257,7 +259,7 @@ pub fn restore(
     const status = sdk.Status.fromCode(status_code) catch {
         releaseOwned(api, &encoded_report);
         // One this build does not know: somebody else has the saved Session.
-        if (saved != null and raw_session == null) return .{ .failure = reusableFailure(.restore, .logical_session_conflict) };
+        if (saved != null and raw_session == null) return .{ .failure = reusableFailure(.restore, .unknown_status) };
         return failWithCandidate(api, raw_session, dependencyFailure(.restore));
     };
     if (!diagnostic_valid) {

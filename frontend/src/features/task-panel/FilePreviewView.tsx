@@ -170,6 +170,7 @@ function PreviewedImage({
       <MediaLightboxPopup
         fileActions={imageFile && <ImageFileActions file={imageFile} />}
         name={displayPath.split("/").at(-1) || displayPath}
+        identity={image.id}
         image={image}
       />
     </Dialog.Root>

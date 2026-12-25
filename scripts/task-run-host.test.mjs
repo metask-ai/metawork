@@ -805,6 +805,86 @@ test("a compaction the Host refuses reads the view before it says why; one that 
   assert.equal(app.refreshes.length, third + 1);
 });
 
+test("a compaction with nothing to do says so by the input until the Task works again; any other says nothing there", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup(task) {
+      task.runs = [finishedRun()];
+      task.compactBlocker = null;
+    },
+  });
+  const told = () => notices(t("compact.no_change"));
+  const record = (operationId, phase, cause = null) => ({
+    operationId,
+    afterRunId: app.task.runs[0].id,
+    conversationCoverage: "included",
+    phase,
+    cause,
+    beforeContextTokens: "0",
+    afterContextTokens: "0",
+    usage: { input: "0", output: "0", cacheRead: "0", cacheCreation: "0" },
+  });
+  /** Asks for a compaction and publishes it under way, then as `ended`. */
+  const compactTo = async (operationId, ...ended) => {
+    const asked = app.named(command.compact).length;
+    await compact();
+    await waitFor(() =>
+      assert.equal(app.named(command.compact).length, asked + 1),
+    );
+    await app.answer(command.compact, {
+      accepted: true,
+      taskId: "3",
+      operationId,
+      reason: null,
+    });
+    app.task.compacts.push(record(operationId, "compacting"));
+    app.task.activeOperation = { kind: "compact", id: operationId };
+    await app.publish();
+    await app.viewsRead();
+    assert.equal(told(), 0);
+    app.task.compacts.splice(-1, 1, record(operationId, ...ended));
+    app.task.activeOperation = null;
+    await app.publish();
+  };
+  await compactTo("1", "no_change");
+  assert.equal(told(), 1);
+  // It is news, not a fault: the neutral mark, and nothing in the
+  // conversation.
+  assert.equal(
+    document.querySelector(".feedback-notice").dataset.tone,
+    "notice",
+  );
+  const lines = () =>
+    document.querySelectorAll(".conversation-compaction").length;
+  assert.equal(lines(), 0);
+  await app.publish();
+  assert.equal(told(), 1);
+
+  // The next one takes it away as it begins, and its own result reads in the
+  // conversation.
+  await compactTo("2", "compacted");
+  assert.equal(told(), 0);
+  assert.equal(lines(), 1);
+  await compactTo("3", "failed", "agent_failure");
+  assert.equal(told(), 0);
+  assert.equal(lines(), 1);
+
+  // So does any other work of the Task.
+  await compactTo("4", "no_change");
+  assert.equal(told(), 1);
+  app.task.runs.push({
+    ...structuredClone(fixture.tasks[0].runs[0]),
+    id: "8",
+    submission: null,
+  });
+  Object.assign(app.task, {
+    currentRunId: "8",
+    currentRunPhase: "running",
+    activeOperation: { kind: "run", id: "8" },
+  });
+  await app.publish();
+  assert.equal(told(), 0);
+});
+
 // What a new generation does to an answer of an older one.
 
 test("an edit accepted after a new generation began leaves the draft as it is", async (ctx) => {
@@ -1132,6 +1212,66 @@ test("a message to an idle Task brings a scrolled-up conversation to the latest 
   await app.viewsRead();
   assert.equal(view.top(), view.latest);
   assert.equal(screen.getAllByText("Check again").length, 1);
+});
+
+test("a message the Host refused is not sent again while another application has the conversation, and can be deleted", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup: (task) => (task.runs = [finishedRun()]),
+  });
+  typeAndSend("Check again");
+  await waitFor(() => assert.equal(app.named(command.sendInput).length, 1));
+  const [, { operationId }] = app.named(command.sendInput)[0];
+  await app.answer(command.sendInput, refused("3", operationId, "task_busy"));
+  await app.viewsRead();
+  const button = (id) => screen.queryByRole("button", { name: t(id) });
+  assert.equal(button("input.resend").disabled, false);
+
+  const sharing = (send) => ({
+    state: send ? "free" : "held_idle",
+    product: "metacodes",
+    pid: send ? null : 4821,
+    reason: null,
+    sinceMs: null,
+    wakeups: 0,
+    previousExecution: false,
+    checking: false,
+    loading: false,
+    loadFailed: false,
+    newerFormat: false,
+    root: null,
+    takeover: "none",
+    refusal: null,
+    notice: "none",
+    fromCopy: false,
+    wakeupsEnded: 0,
+    messageReturned: false,
+    loaded: 0,
+    content: null,
+    folder: null,
+    controls: {
+      send,
+      takeOver: send ? null : true,
+      rename: send,
+      archive: send,
+      delete: send,
+      change: send,
+      copy: true,
+    },
+  });
+  app.task.sharing = sharing(false);
+  await app.publish();
+  assert.equal(button("input.resend").disabled, true);
+  assert.equal(button("input.delete").disabled, false);
+  fireEvent.click(button("input.resend"));
+  assert.equal(app.named(command.sendInput).length, 1);
+  assert.equal(screen.getAllByText("Check again").length, 1);
+
+  app.task.sharing = sharing(true);
+  await app.publish();
+  assert.equal(button("input.resend").disabled, false);
+  fireEvent.click(button("input.resend"));
+  await waitFor(() => assert.equal(app.named(command.sendInput).length, 2));
+  assert.equal(app.named(command.sendInput)[1][1].input.text, "Check again");
 });
 
 test("text selected in a reply goes along as a quote, with its card in the draft and in the message", async (ctx) => {

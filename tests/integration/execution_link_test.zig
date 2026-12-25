@@ -2236,6 +2236,87 @@ test "a process that will not run with the shared sessions it was given says why
     }
 }
 
+/// A process that refuses to start has gone, and nothing can be written to it,
+/// before the window reads a word of it.
+const GoneUnread = struct {
+    /// How long the reader has not begun by then. Null: until `read`.
+    late_ms: ?i64,
+    read: std.Io.Event = .unset,
+    /// It never came to that.
+    still_writable: std.atomic.Value(bool) = .init(false),
+    /// When it had, which is when the request goes on.
+    since: ?std.Io.Timestamp = null,
+
+    fn started(context: ?*anyopaque, lost: *const std.atomic.Value(bool)) void {
+        const self: *GoneUnread = @ptrCast(@alignCast(context.?));
+        self.untilUnwritable(lost);
+        self.since = .now(io, .awake);
+    }
+
+    fn untilUnwritable(self: *GoneUnread, lost: *const std.atomic.Value(bool)) void {
+        execution_client.TestSupport.untilUnwritable(lost, wait_limit_ms) catch self.still_writable.store(true, .release);
+    }
+
+    fn reading(context: ?*anyopaque, lost: *const std.atomic.Value(bool)) void {
+        const self: *GoneUnread = @ptrCast(@alignCast(context.?));
+        // Only once the request is there to find it gone.
+        self.untilUnwritable(lost);
+        if (self.late_ms) |ms|
+            std.Io.sleep(io, .fromMilliseconds(ms), .awake) catch {}
+        else
+            self.read.waitUncancelable(io);
+    }
+};
+
+test "a request that finds a process gone lets it be read why it went, and does not wait for one that cannot be read" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    // Long enough for the one to be read on any machine, and to be seen of the other.
+    for ([_]?i64{ 100, null }, [_]u64{ wait_limit_ms, 300 }) |late_ms, last_words_ms| {
+        errdefer std.debug.print("read after {?d} ms\n", .{late_ms});
+        var wake: Wake = .{};
+        var answer: SharedAnswer = .{};
+        var gone: GoneUnread = .{ .late_ms = late_ms };
+        var refusals: EventRecorder = .{ .event = .@"execution.start_refused" };
+        var owner: execution_client.Owner = undefined;
+        try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--sessions-closed=/another/**" }, fixture_message_limits, null);
+        owner.options.shared_sessions = .{ .context = &answer, .settle_fn = SharedAnswer.settle };
+        owner.options.log_sink = log.testing.sink(&refusals, EventRecorder.collect);
+        owner.options.last_words_ms = last_words_ms;
+        owner.options.after_start = .{ .context = &gone, .call_fn = GoneUnread.started };
+        owner.options.before_reading = .{ .context = &gone, .call_fn = GoneUnread.reading };
+        defer owner.deinit();
+        defer gone.read.set(io);
+        if (owner.runtimePort().createSessionRoute(plainSessionOptions(root))) |_| return error.ProcessServed else |_| {}
+        const waited_ms = gone.since.?.durationTo(.now(io, .awake)).toMilliseconds();
+        const status = owner.status();
+        try std.testing.expect(!gone.still_writable.load(.acquire));
+        try std.testing.expectEqual(.unexpected, status.last_loss.?);
+        if (late_ms != null) {
+            // Known by the time anyone is told that the process has gone.
+            try std.testing.expectEqual(@as(@TypeOf(status.refusal), .shared_sessions_arguments), status.refusal);
+            try std.testing.expectEqual(.paused, status.availability);
+            continue;
+        }
+        try std.testing.expect(status.refusal == null);
+        try std.testing.expect(waited_ms >= last_words_ms);
+        try std.testing.expect(waited_ms < last_words_ms + wait_limit_ms);
+        // Read after all, it still holds the next start back.
+        gone.read.set(io);
+        var waited: u64 = 0;
+        while (refusals.snapshot().count == 0) : (waited += wait_tick_ms) {
+            if (waited >= wait_limit_ms) return error.RefusalNeverRead;
+            try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
+        }
+        try std.testing.expectEqual(.paused, owner.status().availability);
+        try std.testing.expectEqual(@as(u32, 1), owner.started);
+    }
+}
+
 const late_sessions: execution_host.SharedSessions = .{
     .given = "/home/u/.metask/sessions",
     .closed = &.{"/home/u/.metask/sessions/**"},

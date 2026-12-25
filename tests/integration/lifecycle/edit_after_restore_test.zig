@@ -5,6 +5,8 @@
 //! only evidence that counts is the request the model gets after the edit:
 //! which turns it still carries. The size shown for the Conversation is held
 //! here for the same reason: only canonical Core estimates one it restored.
+//! So is what a Conversation too large for its model needs to go on: only
+//! canonical Core decides that it does not fit.
 const f = @import("lifecycle_fixture");
 const std = f.std;
 const control_api = f.product_control;
@@ -125,15 +127,25 @@ fn configureProvider(control: *control_api.Runtime, endpoint: []const u8) !void 
     const id = try allocator.dupe(u8, created.id);
     defer allocator.free(id);
     const model = "claude-sonnet-4-20250514";
+    try addModel(control, .{ .id = model });
+    try std.testing.expect(control.custom_providers.rememberPreference(.{ .source_id = id, .model_id = model }).accepted);
+}
+
+/// Adds a model to the provider and has its connection tested, which is what
+/// lets a Task choose it.
+fn addModel(control: *control_api.Runtime, model: f.models_contract.CustomModelInput) !void {
+    const created = control.modelsView().custom_providers[0];
+    const id = try allocator.dupe(u8, created.id);
+    defer allocator.free(id);
     try std.testing.expect(control.submitCustomProviderCommand(.{ .add_custom_model = .{
         .source_id = id,
         .expected_provider_revision = created.provider_revision,
         .expected_catalog_generation = created.catalog_generation,
-        .model = .{ .id = model },
+        .model = model,
     } }).accepted);
     const configured = control.modelsView().custom_providers[0];
     const command: f.models_contract.CustomModelTestCommand = .{
-        .model = .{ .source_id = id, .model_id = model },
+        .model = .{ .source_id = id, .model_id = model.id },
         .expected_provider_revision = configured.provider_revision,
         .expected_source_generation = configured.source_generation,
         .expected_catalog_generation = configured.catalog_generation,
@@ -144,7 +156,13 @@ fn configureProvider(control: *control_api.Runtime, endpoint: []const u8) !void 
     };
     candidate.deinit();
     try std.testing.expect(control.completeCustomModelTest(command, .connected).accepted);
-    try std.testing.expect(control.custom_providers.rememberPreference(.{ .source_id = id, .model_id = model }).accepted);
+}
+
+const wide_model = "claude-wide-window-fixture";
+
+/// A model of the same provider and connection with five times the window.
+fn addWideModel(control: *control_api.Runtime) !void {
+    try addModel(control, .{ .id = wide_model, .metadata = .{ .max_input_tokens = 1_000_000, .max_output_tokens = 32_000 } });
 }
 
 const Rig = struct {
@@ -224,6 +242,10 @@ const Rig = struct {
     };
 
     fn init(self: *Rig) !void {
+        return self.initWith(.{});
+    }
+
+    fn initWith(self: *Rig, models: struct { wide: bool = false }) !void {
         self.vault = .{};
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
@@ -239,6 +261,7 @@ const Rig = struct {
         try self.host.open(self);
         errdefer self.host.close();
         try configureProvider(&self.host.control, self.provider.endpoint);
+        if (models.wide) try addWideModel(&self.host.control);
         self.task_id = try self.host.control.createTask(.{
             .workspace_root = self.workspace,
             .trust = .explicitly_trusted,
@@ -290,15 +313,46 @@ const Rig = struct {
 
     /// Sends one turn and answers its Run.
     fn say(self: *Rig, text: []const u8) !u64 {
-        var operation: [32]u8 = undefined;
         const before = self.latestRunId();
+        try self.send(text, before);
+        return self.nextRun(before);
+    }
+
+    fn send(self: *Rig, text: []const u8, before: u64) !void {
+        var operation: [32]u8 = undefined;
         const sent = try self.host.control.sendInput(
             try std.fmt.bufPrint(&operation, "send-{d}", .{before}),
             self.task_id,
             .{ .text = text },
         );
         try std.testing.expectEqual(.accepted, sent.outcome);
-        return self.nextRun(before);
+    }
+
+    /// Sends one turn the model has no room for and answers its Run.
+    fn sayTooMuch(self: *Rig, text: []const u8) !u64 {
+        const before = self.latestRunId();
+        try self.send(text, before);
+        const run = try self.endedRun(before);
+        const facts = state.productTerminalFacts(run).?;
+        try std.testing.expectEqual(task_api.RunOutcome.failed, facts.outcome);
+        try std.testing.expectEqual(.provider_failure, facts.cause.?);
+        try std.testing.expectEqual(.context_window, run.terminal_payload.model_error.?.detail.category);
+        return run.id;
+    }
+
+    fn chooseWideModel(self: *Rig) !void {
+        const control = &self.host.control;
+        const provider = control.modelsView().custom_providers[0];
+        _ = try control.selectTaskModel(self.task_id, .{
+            .expected_selection_revision = if (self.task().durable.model_intent) |intent| intent.revision else 0,
+            .target = .{ .source_id = provider.id, .model_id = wide_model },
+            .expected_source_generation = provider.source_generation,
+            .expected_catalog_generation = provider.catalog_generation,
+        });
+    }
+
+    fn compactedByItself(self: *Rig, run_id: u64) bool {
+        return state.findRun(self.task().durable.runs, run_id).?.context_compacted;
     }
 
     fn sayFrom(self: *Rig, first: usize, runs: []u64) !void {
@@ -323,6 +377,12 @@ const Rig = struct {
     }
 
     fn nextRun(self: *Rig, before: u64) !u64 {
+        const run = try self.endedRun(before);
+        try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(run).?.outcome);
+        return run.id;
+    }
+
+    fn endedRun(self: *Rig, before: u64) !*state.RunRecord {
         var started = self.host.wakes.begin();
         while (true) : (try started.next()) {
             try self.step();
@@ -332,9 +392,7 @@ const Rig = struct {
                 return error.MessageRefused;
             };
         }
-        const run = try self.settle(self.latestRunId());
-        try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(run).?.outcome);
-        return run.id;
+        return self.settle(self.latestRunId());
     }
 
     fn compact(self: *Rig) !void {
@@ -441,6 +499,8 @@ test "an edit after an automatic compaction and a released Session removes that 
     try rig.provider.reportUsage(1);
     runs[7] = try rig.say("Turn 08");
     try rig.provider.expect("Turn 04,Turn 05,Turn 06,Turn 07,Turn 08", 1);
+    // The turn Core compacted in says so, and no other does.
+    for (runs, 0..) |run, index| try std.testing.expectEqual(index == 7, rig.compactedByItself(run));
 
     try rig.release();
     _ = try rig.edit(runs[5], "Edited 06");
@@ -463,7 +523,8 @@ test "a compaction in the middle of a long turn leaves edits exact after a resta
     const long = try rig.say("Turn 07");
     try rig.provider.expect("Turn 07", 1);
     try rig.restart();
-    for (runs) |run| try std.testing.expect(!rig.editable(run));
+    try std.testing.expect(rig.compactedByItself(long));
+    for (runs) |run| try std.testing.expect(!rig.editable(run) and !rig.compactedByItself(run));
     _ = try rig.edit(long, "Edited 07");
     try rig.provider.expect("Edited 07", 1);
 
@@ -511,6 +572,40 @@ test "edits stay exact across a second compaction and every restart after it" {
     try std.testing.expect(rig.editable(tenth));
     _ = try rig.edit(second[0], "Edited 09");
     try rig.provider.expect("Edited 06,Edited 09", 2);
+}
+
+test "a Conversation its model has no room for goes on with a larger model, and loses nothing" {
+    // The larger model was there when the Session was made, so only its model
+    // changes; or it was added since, so the Session is saved and reopened;
+    // or the Session is gone by the time it is chosen.
+    for ([_]enum { in_place, reopened, restored }{ .in_place, .reopened, .restored }) |way| {
+        errdefer std.debug.print("way: {t}\n", .{way});
+        var rig: Rig = undefined;
+        try rig.initWith(.{ .wide = way != .reopened });
+        defer rig.deinit();
+        _ = try rig.say("Turn 01");
+        try rig.provider.reportUsage(auto_compact_usage);
+        _ = try rig.say("Turn 02");
+        // Core never compacts the latest ten messages, so there is nothing to
+        // drop: neither the next message nor a compaction makes room.
+        const refused = try rig.sayTooMuch("Turn 03");
+        try rig.compact();
+        const compacted = rig.task().durable.compacts[0].?;
+        try std.testing.expectEqual(.no_change, state.compactProjectionFacts(&compacted).phase);
+        try std.testing.expect(!rig.compactedByItself(refused));
+        try rig.provider.expect("Turn 01,Turn 02", 0);
+
+        if (way == .reopened) try addWideModel(&rig.host.control);
+        if (way == .restored) try rig.release();
+        const route = rig.task().runtime.routeId();
+        try rig.chooseWideModel();
+        _ = try rig.say("Turn 04");
+        try rig.provider.expect("Turn 01,Turn 02,Turn 03,Turn 04", 0);
+        try std.testing.expectEqualStrings(wide_model, rig.task().durable.execution_model);
+        try std.testing.expectEqual(way == .in_place, rig.task().runtime.routeId() == route);
+        _ = try rig.say("Turn 05");
+        try rig.provider.expect("Turn 01,Turn 02,Turn 03,Turn 04,Turn 05", 0);
+    }
 }
 
 /// Nothing sent before the upgrade offers an edit, before its Conversation is

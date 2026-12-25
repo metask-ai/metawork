@@ -2,6 +2,7 @@ import { Select as BaseSelect } from "@base-ui/react/select";
 import type { ComponentProps, ReactNode } from "react";
 
 import { Icon } from "./Icon.tsx";
+import { useSelectOpen } from "./open-menus.ts";
 import { cn, controlBase, controlFocus } from "./utils.ts";
 
 export type SelectOption = {
@@ -65,8 +66,14 @@ export function SelectField({
   );
 }
 
+function SelectRoot<Value, Multiple extends boolean | undefined = false>(
+  props: BaseSelect.Root.Props<Value, Multiple>,
+) {
+  return <BaseSelect.Root {...props} {...useSelectOpen(props)} />;
+}
+
 export const Select = {
-  Root: BaseSelect.Root,
+  Root: SelectRoot,
   Trigger: ({
     className,
     children,

@@ -131,6 +131,7 @@ pub const Event = enum {
     @"app.launch_result",
     @"app.tray_command",
     @"app.webview_process_gone",
+    @"app.web_page_process_gone",
     @"app.webview_recovery_dialog",
     @"app.webview_manual_reload",
     @"app.window_created",

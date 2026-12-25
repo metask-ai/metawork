@@ -8,11 +8,28 @@ import {
 } from "./PreviewImageView.tsx";
 import { useEventCallback } from "./ui/useEventCallback.ts";
 
+type Size = { width: number; height: number };
+/** The whole picture, smaller, shown until the image itself is decoded. */
+export type StandIn = {
+  image: PreviewImageResource;
+  /** The size of the original it is of. */
+  original: Size;
+  /** The size the image will be: smaller for a fit of the original, and then
+   * only as near as rounding allows. */
+  size: Size;
+};
+
 type Props = {
   name: string;
+  /** What is viewed. Zoom, position and the entry are this one's. */
+  identity: string;
   image?: PreviewImageResource;
+  standIn?: StandIn;
   video?: Size & { content: ReactNode };
+  /** The image itself is shown. */
+  onReady?: () => void;
   onFailure?: () => void;
+  /** What is said while the picture is not there, or not all of it. */
   children?: ReactNode;
   fileActions?: ReactNode;
   navigation?: ReactNode;
@@ -20,10 +37,22 @@ type Props = {
   motion?: "open" | "close";
 };
 
-type Size = { width: number; height: number };
 type Point = { x: number; y: number };
 type View = Point & { scale: number | null };
 const fitView: View = { scale: null, x: 0, y: 0 };
+type Picture = {
+  /** The size of the original it is of. */
+  original: Size;
+  /** Its size at 100%, which is kept as the image replaces its stand-in. */
+  size: Size;
+  /** The scale that shows the image pixel for pixel. */
+  exact: number;
+  view: View;
+  /** The image is shown, not a stand-in. */
+  settled: boolean;
+};
+const sameSize = (a: Size, b: Size) =>
+  a.width === b.width && a.height === b.height;
 const maxScale = 8;
 const step = 1.25;
 // How far a press on the empty stage may travel and still count as a click.
@@ -53,8 +82,11 @@ export function MediaLightboxPopup(props: Props) {
 
 function MediaLightboxContent({
   name,
+  identity,
   image,
+  standIn,
   video,
+  onReady,
   onFailure,
   children,
   fileActions,
@@ -69,15 +101,28 @@ function MediaLightboxContent({
   const animation = useRef<Animation | null>(null);
   const close = useRef<HTMLButtonElement>(null);
   const [viewport, setViewport] = useState<Size>({ width: 0, height: 0 });
-  const [natural, setNatural] = useState<Size | null>(null);
-  const [view, setView] = useState(fitView);
+  const [picture, setPicture] = useState<Picture | null>(null);
+  const [unusable, setUnusable] = useState<PreviewImageResource | null>(null);
+  const view = picture?.view ?? fitView;
+  const setView = (next: View | ((previous: View) => View)) =>
+    setPicture(
+      (current) =>
+        current && {
+          ...current,
+          view: typeof next === "function" ? next(current.view) : next,
+        },
+    );
+  const first =
+    standIn && standIn.image !== unusable && !picture?.settled
+      ? standIn
+      : undefined;
+  const pictured = !!(image || first);
   const drag = useRef<(Point & { id: number }) | null>(null);
   const blankPress = useRef<(Point & { id: number }) | null>(null);
   useLayoutEffect(() => {
-    setNatural(null);
-    setView(fitView);
+    setPicture(null);
     drag.current = null;
-  }, [image]);
+  }, [identity]);
   useLayoutEffect(() => {
     const element = stage.current!;
     function measure() {
@@ -97,7 +142,7 @@ function MediaLightboxContent({
     };
   }, []);
 
-  const size = video ?? natural;
+  const size = video ?? picture?.size;
   const fit =
     size && viewport.width && viewport.height
       ? Math.min(
@@ -109,8 +154,11 @@ function MediaLightboxContent({
   const minScale = Math.min(fit, 0.1);
   // A fit of an original past the WebView limits has no more detail to show
   // than its own pixels: it zooms to its 1:1 and no further.
-  const reduced = image?.original ?? null;
-  const ceiling = reduced ? Math.max(fit, 1) : maxScale;
+  const reduced =
+    image?.original ??
+    (first && !sameSize(first.size, first.original) ? first.original : null);
+  const exact = picture?.exact ?? 1;
+  const ceiling = reduced ? Math.max(fit, exact) : maxScale;
   const scale = view.scale ?? fit;
   const width = (size?.width ?? 0) * scale;
   const height = (size?.height ?? 0) * scale;
@@ -120,10 +168,11 @@ function MediaLightboxContent({
   const x = clamp(view.x, -limitX, limitX);
   const y = clamp(view.y, -limitY, limitY);
 
-  // An explicit zoom, a resize or a different original takes over immediately.
+  // An explicit zoom, a resize or another picture takes over immediately. The
+  // image that replaces its stand-in does not: it is the same picture.
   useLayoutEffect(
     () => () => animation.current?.cancel(),
-    [image, name, view, viewport.width, viewport.height],
+    [identity, name, view, viewport.width, viewport.height],
   );
   useLayoutEffect(() => {
     const element = frame.current;
@@ -192,10 +241,16 @@ function MediaLightboxContent({
   ]);
 
   function zoom(multiplier: number, anchor: Point = { x: 0, y: 0 }) {
+    const natural = picture?.size;
     if (!natural) return;
     setView((previous) => {
       const before = previous.scale ?? fit;
-      const after = clamp(before * multiplier, minScale, ceiling);
+      // A stand-in may have been zoomed past what the image then allows.
+      const after = clamp(
+        before * multiplier,
+        minScale,
+        Math.max(ceiling, before),
+      );
       // Keep the same image pixel under the pointer as its distance from
       // the center grows, while keeping the image within reach.
       function offset(
@@ -221,11 +276,11 @@ function MediaLightboxContent({
     });
   }
   function toggleFit() {
-    setView(view.scale === null ? { scale: 1, x: 0, y: 0 } : fitView);
+    setView(view.scale === null ? { scale: exact, x: 0, y: 0 } : fitView);
   }
   const wheel = useEventCallback((event: WheelEvent) => {
     event.preventDefault();
-    if (!natural || !event.deltaY) return;
+    if (!picture || !event.deltaY) return;
     const bounds = stage.current!.getBoundingClientRect();
     zoom(event.deltaY < 0 ? step : 1 / step, {
       x: event.clientX - bounds.left - bounds.width / 2,
@@ -234,10 +289,10 @@ function MediaLightboxContent({
   });
   useLayoutEffect(() => {
     const element = stage.current!;
-    if (!image) return;
+    if (!pictured) return;
     element.addEventListener("wheel", wheel, { passive: false });
     return () => element.removeEventListener("wheel", wheel);
-  }, [image, wheel]);
+  }, [pictured, wheel]);
   const toggleLabel = t(
     view.scale === null ? "image_view.actual_size" : "image_view.fit",
   );
@@ -282,7 +337,7 @@ function MediaLightboxContent({
           close.current?.click();
       }}
       onKeyDown={(event) => {
-        if (!natural || event.metaKey || event.ctrlKey || event.altKey) return;
+        if (!picture || event.metaKey || event.ctrlKey || event.altKey) return;
         switch (event.key) {
           case "+":
           case "=":
@@ -313,17 +368,17 @@ function MediaLightboxContent({
           >
             {video.content}
           </div>
-        ) : image ? (
+        ) : pictured ? (
           <div
             ref={frame}
             className="media-lightbox-image"
             data-pannable={pannable}
             style={
-              natural
+              picture
                 ? { width, height, transform: `translate(${x}px, ${y}px)` }
                 : undefined
             }
-            onDoubleClick={() => natural && toggleFit()}
+            onDoubleClick={() => picture && toggleFit()}
             onDragStart={(event) => event.preventDefault()}
             onPointerDown={(event) => {
               if (event.button !== 0 || drag.current || !pannable) return;
@@ -350,19 +405,61 @@ function MediaLightboxContent({
               drag.current = null;
             }}
           >
-            <PreviewImageView
-              image={image}
-              alt={name}
-              onReady={(width, height) => setNatural({ width, height })}
-              onFailure={() => {
-                setNatural(null);
-                onFailure?.();
-              }}
-            />
+            {first && (
+              <span className="media-lightbox-stand-in">
+                <PreviewImageView
+                  image={first.image}
+                  alt={name}
+                  onReady={() =>
+                    setPicture(
+                      (current) =>
+                        current ?? {
+                          original: first.original,
+                          size: first.size,
+                          exact: 1,
+                          view: fitView,
+                          settled: false,
+                        },
+                    )
+                  }
+                  onFailure={() => setUnusable(first.image)}
+                />
+              </span>
+            )}
+            {image && (
+              <PreviewImageView
+                image={image}
+                alt={name}
+                hidden={!!first}
+                onReady={(width, height) => {
+                  const own = { width, height };
+                  const original = image.original ?? own;
+                  setPicture((current) =>
+                    current && sameSize(current.original, original)
+                      ? {
+                          ...current,
+                          exact: width / current.size.width,
+                          settled: true,
+                        }
+                      : {
+                          original,
+                          size: own,
+                          exact: 1,
+                          view: fitView,
+                          settled: true,
+                        },
+                  );
+                  onReady?.();
+                }}
+                onFailure={() => {
+                  setPicture(null);
+                  onFailure?.();
+                }}
+              />
+            )}
           </div>
-        ) : (
-          children
-        )}
+        ) : null}
+        {children}
       </div>
       <Dialog.Close
         ref={close}
@@ -375,7 +472,7 @@ function MediaLightboxContent({
       {navigation && (
         <div className="media-lightbox-navigation">{navigation}</div>
       )}
-      {natural && (
+      {pictured && picture && (
         <div
           className="media-lightbox-toolbar"
           role="group"
@@ -398,7 +495,7 @@ function MediaLightboxContent({
           >
             <Icon name="minimize" />
           </button>
-          <output>{Math.round(scale * 100)}%</output>
+          <output>{Math.round((scale / exact) * 100)}%</output>
           <button
             type="button"
             aria-label={t("image_view.zoom_in")}

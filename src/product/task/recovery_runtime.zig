@@ -599,6 +599,24 @@ fn retireRecoveryCheckpoint(self: *Runtime, settling: *const Settling, identity:
         self.retireCheckpoint(store, identity, settling.settle.approval_executor, settling.settle.approval_notifier);
 }
 
+/// How serious the end of an attempt is in the log. What AgentCore declines as
+/// a matter of course is as the message that comes back for it
+/// (`input_queue.inputFailureLevel`).
+pub fn failureLevel(declined: ?recovery_job.Declined, usable: bool) log.Level {
+    if (declined != null) return .info;
+    return if (usable) .warn else .@"error";
+}
+
+pub fn failureOrigin(reason: recovery_job.Failure, declined: ?recovery_job.Declined) log.Origin {
+    if (declined != null) return .environment;
+    return switch (reason) {
+        .cancelled => .user,
+        .checkpoint_io => .environment,
+        .checkpoint_missing, .binding_persistence_failed, .binding_persistence_unknown => .unknown,
+        .checkpoint_mismatch, .runtime_busy, .runtime_refresh_required, .runtime_unavailable, .session_capacity, .restore_rejected, .binding_epoch_exhausted, .candidate_cleanup_failed => .internal,
+    };
+}
+
 pub fn finishRecovery(self: *Runtime, task: *task_state.Task, job: *recovery_job.Job, settling: *Settling) void {
     // Pending/unknown history owns every possible witness. Main must
     // resolve it, or transfer the barrier to Control during shutdown;
@@ -628,6 +646,9 @@ pub fn finishRecovery(self: *Runtime, task: *task_state.Task, job: *recovery_job
     const mode: RecoveryMode = if (job.attempt.checkpoint != null) .checkpoint else .fresh;
     const rebind_failure = if (job.rebind) |rebind| rebind.failure else null;
     const log_cause = job.log_cause;
+    // One that has an original goes back to it, and tells of both in one.
+    const has_original = if (job.rebind) |rebind| rebind.original_execution != null else false;
+    const job_declined = if (has_original) null else job.declined;
     const shared_answer: ?task_state.sharing.Answer = if (job.attempt.saved_session == .none) null else job.answered orelse .failed;
     const session_state: enum { target, original_restored, existing, detached, closing } = if (task.runtime.hasAttachedSession())
         if (job.rebind) |rebind| switch (rebind.phase) {
@@ -669,12 +690,9 @@ pub fn finishRecovery(self: *Runtime, task: *task_state.Task, job: *recovery_job
             .cancelled => .cancelled,
             .none, .authority_changed => null,
         };
-        const origin: ?log.Origin = if (cause == .authority_changed) .user else if (failure) |reason| switch (reason) {
-            .cancelled => .user,
-            .checkpoint_io => .environment,
-            .checkpoint_missing, .binding_persistence_failed, .binding_persistence_unknown => .unknown,
-            .checkpoint_mismatch, .runtime_busy, .runtime_refresh_required, .runtime_unavailable, .session_capacity, .restore_rejected, .binding_epoch_exhausted, .candidate_cleanup_failed => .internal,
-        } else null;
+        // Something worse that came after it is told as ever.
+        const declined = if (cause == .failure and failure == .restore_rejected) job_declined else null;
+        const origin: ?log.Origin = if (cause == .authority_changed) .user else if (failure) |reason| failureOrigin(reason, declined) else null;
         const usable = if (task.runtime.attachedConst()) |attached| attached.health == .available and !self.recovery_poisoned and failure != .candidate_cleanup_failed else false;
         const outcome: enum { recovered, cancelled, invalidated, recovery_required, rolled_back, failed } = switch (cause) {
             .cancelled => .cancelled,
@@ -682,10 +700,7 @@ pub fn finishRecovery(self: *Runtime, task: *task_state.Task, job: *recovery_job
             .failure => if (usable and session_state == .original_restored) .rolled_back else .failed,
             .none => if (session_state == .detached) .recovery_required else .recovered,
         };
-        const level: log.Level = if (cause == .failure)
-            if (usable) .warn else .@"error"
-        else
-            .info;
+        const level: log.Level = if (cause == .failure) failureLevel(declined, usable) else .info;
         sink.record(level, .@"task.recovery_finished", .{
             .session_state = session_state,
             .recovery_poisoned = self.recovery_poisoned,
@@ -695,6 +710,7 @@ pub fn finishRecovery(self: *Runtime, task: *task_state.Task, job: *recovery_job
             .mode = mode,
             .outcome = outcome,
             .failure = failure,
+            .declined = declined,
             .origin = origin,
             .duration_ms = self.log_clock.elapsed(started_ms),
         });

@@ -116,6 +116,7 @@ import {
   type RunReadingEntry,
   hasVisibleFileChanges,
 } from "./assistant-output.ts";
+import { compactionLine, type CompactionLine } from "./compaction-line.ts";
 import {
   formatRunTimestamp,
   modelErrorMessageVisible,
@@ -516,6 +517,7 @@ function RunInputEditor({
   text,
   quotes,
   disabled,
+  sendDisabled,
   onChange,
   onRemoveQuote,
   onCancel,
@@ -526,6 +528,8 @@ function RunInputEditor({
   /** What the message quotes, less what the user took off. */
   quotes: readonly MessageQuote[];
   disabled: boolean;
+  /** Only sending has to wait. */
+  sendDisabled: boolean;
   onChange: (text: string) => void;
   onRemoveQuote: (index: number) => void;
   onCancel: () => void;
@@ -552,7 +556,7 @@ function RunInputEditor({
       data-reading-id={readingId}
       onSubmit={async (event) => {
         event.preventDefault();
-        if (locked || !trimmed) return;
+        if (locked || sendDisabled || !trimmed) return;
         setSending(true);
         try {
           await onSend(trimmed);
@@ -599,7 +603,7 @@ function RunInputEditor({
             size="sm"
             variant="primary"
             className="run-input-edit-send"
-            disabled={locked || !trimmed}
+            disabled={locked || sendDisabled || !trimmed}
           >
             {t("run.submit")}
           </Button>
@@ -1039,6 +1043,13 @@ export function TaskContent({
     !synchronized ||
     Boolean(task?.sessionCloseRetryAvailable) ||
     task?.lifecycle === "closing";
+  // Another application has the conversation, or its news is not here yet: a
+  // message sent again now would only come back again.
+  const resendDisabled =
+    retryDisabled || task?.sharing?.controls.send === false;
+  // The Host says whether the conversation can be changed now: retried, gone
+  // on with, or edited. Only a shared one ever cannot for that.
+  const changeHeld = task?.sharing?.controls.change === false;
   const canEdit =
     !retryDisabled &&
     task?.activeOperation === null &&
@@ -1116,6 +1127,7 @@ export function TaskContent({
             text={editing.text}
             quotes={editing.quotes}
             disabled={editText === null}
+            sendDisabled={changeHeld}
             onChange={(text) => setEditing({ ...editing, text })}
             onRemoveQuote={(index) =>
               setEditing({
@@ -1155,6 +1167,7 @@ export function TaskContent({
                       run.input.kind === "text" ? (run.input.quotes ?? []) : [],
                   })
           }
+          editDisabled={changeHeld}
         />
       );
       const input = (
@@ -1191,6 +1204,7 @@ export function TaskContent({
       taskId,
       onEditInput,
       canEdit,
+      changeHeld,
       editing,
       locale,
       nowUnixMs,
@@ -1285,7 +1299,7 @@ export function TaskContent({
                       type="button"
                       size="sm"
                       variant="secondary"
-                      disabled={retryDisabled}
+                      disabled={resendDisabled}
                       onClick={() =>
                         onRetryInput(taskId, record.submission.operationId)
                       }
@@ -1316,7 +1330,7 @@ export function TaskContent({
                       type="button"
                       size="sm"
                       variant="secondary"
-                      disabled={retryDisabled}
+                      disabled={resendDisabled}
                       onClick={() =>
                         onRetryInput(taskId, record.submission.operationId)
                       }
@@ -1374,7 +1388,7 @@ export function TaskContent({
       onCompact,
       onInspectDraft,
       responseDisabled,
-      retryDisabled,
+      resendDisabled,
       synchronized,
       onRetryInput,
       onDiscardInputRetry,
@@ -2163,6 +2177,7 @@ export function TaskContent({
                 metaskPageFailed={metaskPages?.failedRunId === run.id}
                 onReport={report}
                 localNodes={runPlan.local.length ? localNodes : undefined}
+                compaction={compactionLine(task.compacts, run)}
                 synchronized={synchronized}
                 requestingStop={requestingStop}
                 execution={execution}
@@ -2197,6 +2212,8 @@ export function TaskContent({
                 securityEpoch={securityEpoch}
                 renderRunSupplement={renderRunSupplement}
                 retryDisabled={retryDisabled}
+                resendDisabled={resendDisabled}
+                changeHeld={changeHeld}
                 onOpenMetaskPage={onOpenMetaskPage}
                 renderRunInput={renderRunInput}
                 renderSubmission={renderSubmission}
@@ -2293,6 +2310,8 @@ type RunExchangeProps = Pick<
   pendingUi?: ReactNode;
   reviewingPermission: boolean;
   retryDisabled: boolean;
+  resendDisabled: boolean;
+  changeHeld: boolean;
   /** No operation, approval change or queued message holds the Task. */
   taskIdle: boolean;
   metaskPageAvailable?: boolean;
@@ -2303,6 +2322,8 @@ type RunExchangeProps = Pick<
   renderRunInput: (run: ReturnType<typeof readingInputRun>) => ReactNode;
   renderSubmission: (record: ReadingSubmission) => ReactNode;
   localNodes?: ReadonlyMap<string, ReactNode>;
+  /** What the line under this turn says of a compaction. */
+  compaction: CompactionLine | null;
   toolsCache: RunToolsCache;
   processDisclosure: TaskReadingMemory["processDisclosure"];
   toolDisclosure: TaskReadingMemory["toolDisclosure"];
@@ -2369,6 +2390,8 @@ const RunExchange = memo(function RunExchange({
   pendingUi,
   reviewingPermission,
   retryDisabled,
+  resendDisabled,
+  changeHeld,
   metaskPageAvailable,
   metaskPageBusy,
   metaskPageFailed,
@@ -2378,6 +2401,7 @@ const RunExchange = memo(function RunExchange({
   renderRunInput,
   renderSubmission,
   localNodes,
+  compaction,
   toolsCache,
   processDisclosure,
   toolDisclosure,
@@ -2683,9 +2707,24 @@ const RunExchange = memo(function RunExchange({
       )}
     </span>
   );
-  const supplement = (
-    <>
-      {supplementSlot}
+  const compactionRow = compaction && (
+    <p
+      key="compaction"
+      className="conversation-compaction"
+      data-state={compaction}
+      role={isCurrent ? "status" : undefined}
+    >
+      <Icon name={compaction === "failed" ? "warning" : "compact"} />
+      <span>{t(`compact.line.${compaction}`)}</span>
+    </p>
+  );
+  // The line reads right after the reply: above what the Run does now while
+  // it works, and the last of its turn once it ended. It is the same element
+  // in both places.
+  const supplement = [
+    <Fragment key="slot">{supplementSlot}</Fragment>,
+    presentation.active && compactionRow,
+    <Fragment key="run">
       {presentation.active && (
         <RunStage
           presentation={presentation}
@@ -2734,7 +2773,7 @@ const RunExchange = memo(function RunExchange({
                     <button
                       className="ai-activity-retry focus-ring"
                       data-primary="true"
-                      disabled={responseDisabled || !synchronized}
+                      disabled={responseDisabled || !synchronized || changeHeld}
                       onClick={onEditEarlier}
                     >
                       {t("run.refused_input.edit_earlier")}
@@ -2752,7 +2791,7 @@ const RunExchange = memo(function RunExchange({
                   {unsent && onRetryInput && (
                     <button
                       className="ai-activity-retry focus-ring"
-                      disabled={retryDisabled || !synchronized}
+                      disabled={resendDisabled || !synchronized}
                       onClick={() => onRetryInput(taskId, unsent.operationId)}
                     >
                       {t("input.retry_original")}
@@ -2809,7 +2848,7 @@ const RunExchange = memo(function RunExchange({
                       className="ai-activity-retry focus-ring"
                       data-primary="true"
                       title={recovery.help}
-                      disabled={responseDisabled}
+                      disabled={responseDisabled || changeHeld}
                       onClick={recovery.start}
                     >
                       {recovery.label}
@@ -2848,7 +2887,10 @@ const RunExchange = memo(function RunExchange({
               <Menu.Positioner>
                 <Menu.Popup>
                   {recoveryInMenu && (
-                    <Menu.Item onClick={recoveryInMenu.start}>
+                    <Menu.Item
+                      disabled={changeHeld}
+                      onClick={recoveryInMenu.start}
+                    >
                       {recoveryInMenu.label}
                     </Menu.Item>
                   )}
@@ -2877,8 +2919,9 @@ const RunExchange = memo(function RunExchange({
         </p>
       )}
       {!footerAt && responseFooter}
-    </>
-  );
+    </Fragment>,
+    !presentation.active && compactionRow,
+  ];
   function renderEntry(entry: DisplayEntry): ReactNode {
     if (entry.kind === "fold") {
       const open =
@@ -2999,7 +3042,7 @@ const RunExchange = memo(function RunExchange({
         resend={
           entry.input.retryAvailable && onRetryInput && onDiscardInputRetry
             ? {
-                retryDisabled,
+                retryDisabled: resendDisabled,
                 discardDisabled: !synchronized,
                 onRetry: () => onRetryInput(taskId, entry.input.operationId),
                 onDiscard: () =>

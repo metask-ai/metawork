@@ -224,6 +224,7 @@ function run(overrides = {}) {
     editAdmitted: false,
     recovery: null,
     forgotten: false,
+    contextCompacted: false,
     phase: "completed",
     execution: {
       generation: "7",
@@ -836,7 +837,7 @@ function task(overrides = {}) {
     approvalChange: null,
     currentRunId: "0",
     currentRunPhase: null,
-    context: { usage: null, pressure: null, lastAutoCompact: null },
+    context: { usage: null, pressure: null },
     inputSubmissions: [],
     runs: [],
     compacts: [],
@@ -6274,6 +6275,86 @@ test("a message that waited through a failed model switch offers its resend on t
   assert.deepEqual(retried, [[value.id, "waited"]]);
 });
 
+test("nothing is sent again while another application has the conversation, and all else about it stays", () => {
+  const submission = (operationId) => ({
+    operationId,
+    receivedAtUnixMs: null,
+    presentationOrder: null,
+    anchorRunId: null,
+    afterOutputCount: 0,
+  });
+  const record = (operationId, state, reason) => ({
+    submission: submission(operationId),
+    input: { kind: "text", text: operationId, redacted: false },
+    state,
+    reason,
+    retryAvailable: true,
+  });
+  const runs = [
+    run({
+      phase: "failed",
+      submission: submission("refused"),
+      terminal: {
+        ...terminal("failed", "conversation_too_large"),
+        feedback: {
+          guidance: "compact_conversation",
+          reason: null,
+          retryUnsent: true,
+        },
+      },
+      additionalInputs: [
+        {
+          id: "1",
+          afterOutputCount: 0,
+          operationId: "not-taken-in",
+          text: "not-taken-in",
+          redacted: false,
+          sequence: 1,
+          adoptedTurn: null,
+          order: "6",
+          state: "unadopted",
+          retryAvailable: true,
+        },
+      ],
+    }),
+  ];
+  const inputSubmissions = [
+    record("returned", "failed", "shared_conversation_unavailable"),
+    record("stopped", "cancelled", null),
+  ];
+  const actions = {
+    synchronized: true,
+    onRetryInput() {},
+    onDiscardInputRetry() {},
+    onDeleteInput() {},
+    onCompact() {},
+  };
+  const element = (sharing) =>
+    taskContentElement(
+      task({ runs, inputSubmissions, compactBlocker: null, ...sharing }),
+      "1",
+      actions,
+    );
+  const disabled = (id) =>
+    screen
+      .getAllByRole("button", { name: translate("en-US", id) })
+      .map((button) => button.disabled);
+  const view = render(element({}));
+  for (const [sharing, held] of [
+    [{}, false],
+    [{ sharing: { controls: { send: true } } }, false],
+    [{ sharing: { controls: { send: false } } }, true],
+  ]) {
+    view.rerender(element(sharing));
+    // The message that came back, the refused one, and the one not taken in.
+    assert.deepEqual(disabled("input.retry_original"), [held, held, held]);
+    assert.deepEqual(disabled("input.resend"), [held]);
+    assert.deepEqual(disabled("input.discard_retry"), [false, false, false]);
+    assert.deepEqual(disabled("input.delete"), [false]);
+    assert.deepEqual(disabled("run.compact_conversation"), [false]);
+  }
+});
+
 test("typed Agent failures render accurate recovery guidance", () => {
   for (const [cause, guidance] of [
     ["tool_failure", "review_changes"],
@@ -7798,6 +7879,151 @@ test("a message that is too long says so with AgentCore's sizes, offers no retry
   }
 });
 
+/** A Task whose conversation other applications can have, and whether it can
+ * be changed now, as the Host says. */
+const sharedNow = (change) => ({
+  sharing: { controls: { send: change, change } },
+});
+// Not shared, free, held elsewhere, and free again.
+const changeStates = [
+  [{}, false],
+  [sharedNow(true), false],
+  [sharedNow(false), true],
+  [sharedNow(true), false],
+];
+
+test("a turn is neither retried nor continued nor edited while its conversation takes no change, and is once it does", async () => {
+  const user = userEvent.setup({ document });
+  const button = (id) =>
+    screen.queryByRole("button", { name: translate("en-US", id) });
+  const failed = (action, guidance = "none") =>
+    run({
+      id: "9",
+      phase: "failed",
+      editAdmitted: true,
+      input: { kind: "text", text: "Check the release", redacted: false },
+      terminal: {
+        ...terminal("failed", "agent_failure"),
+        feedback: { guidance, reason: null },
+      },
+      recovery: { action, blocker: null },
+    });
+  const element = (runs, sharing, props = {}) =>
+    taskContentElement(
+      task({ runs, activeOperation: null, currentRunId: "9", ...sharing }),
+      "1",
+      { synchronized: true, ...props },
+    );
+  for (const action of ["retry", "continue"]) {
+    const started = [];
+    const props = {
+      onRetryRun: () => started.push("retry"),
+      onContinueRun: () => started.push("continue"),
+      onEditInput: async () => true,
+    };
+    const runs = [failed(action)];
+    const view = render(element(runs, {}, props));
+    for (const [sharing, held] of changeStates) {
+      view.rerender(element(runs, sharing, props));
+      assert.equal(button(`run.${action}`).disabled, held);
+      assert.equal(button("input.edit").disabled, held);
+      const before = started.length;
+      fireEvent.click(button(`run.${action}`));
+      assert.equal(started.length, held ? before : before + 1);
+    }
+    view.unmount();
+  }
+
+  // Beside a settings action the same is in the turn's menu.
+  const menu = {
+    onRetryRun() {},
+    onOpenSettings() {},
+  };
+  const guided = [failed("retry", "model_settings")];
+  const view = render(element(guided, {}, menu));
+  for (const [sharing, held] of changeStates) {
+    view.rerender(element(guided, sharing, menu));
+    await user.click(button("run.actions"));
+    const item = await screen.findByRole("menuitem", {
+      name: translate("en-US", "run.retry"),
+    });
+    assert.equal(item.getAttribute("aria-disabled") === "true", held);
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      assert.ok(screen.queryByRole("menuitem") === null, "the menu is closed"),
+    );
+  }
+  view.unmount();
+});
+
+test("an edit being written is kept while the conversation takes no change, and is sent once it does", async () => {
+  const edited = [];
+  const props = {
+    synchronized: true,
+    onEditInput: async (...given) => edited.push(given) > 0,
+  };
+  const earlier = run({
+    id: "3",
+    editAdmitted: true,
+    input: { kind: "text", text: "far too long", redacted: false },
+  });
+  const refused = run({
+    id: "9",
+    phase: "failed",
+    input: { kind: "text", text: "short", redacted: false },
+    terminal: {
+      ...terminal("failed", "provider_failure"),
+      feedback: { guidance: "review_context", reason: null },
+    },
+    recovery: null,
+    refusedInput: {
+      kind: "earlier_message_too_long",
+      returned: false,
+      replacedTurnGone: false,
+      goBackTo: "3",
+    },
+  });
+  const element = (sharing) =>
+    taskContentElement(
+      task({
+        runs: [earlier, refused],
+        activeOperation: null,
+        currentRunId: "9",
+        ...sharing,
+      }),
+      "1",
+      props,
+    );
+  const button = (id) =>
+    screen.queryByRole("button", { name: translate("en-US", id) });
+  const view = render(element({}));
+  for (const [sharing, held] of changeStates) {
+    view.rerender(element(sharing));
+    assert.equal(button("run.refused_input.edit_earlier").disabled, held);
+  }
+  view.container.querySelector(".ai-conversation-viewport").scrollTo = () => {};
+  fireEvent.click(button("run.refused_input.edit_earlier"));
+  const editor = view.container.querySelector("textarea");
+  fireEvent.change(editor, { target: { value: "shorter" } });
+
+  view.rerender(element(sharedNow(false)));
+  assert.equal(button("run.submit").disabled, true);
+  assert.equal(button("input.edit_cancel").disabled, false);
+  // Writing goes on; only sending waits.
+  assert.equal(editor.readOnly, false);
+  fireEvent.change(editor, { target: { value: "shorter still" } });
+  fireEvent.submit(editor.closest("form"));
+  assert.equal(edited.length, 0);
+
+  view.rerender(element(sharedNow(true)));
+  assert.equal(editor.value, "shorter still");
+  assert.equal(button("run.submit").disabled, false);
+  fireEvent.submit(editor.closest("form"));
+  await waitFor(() => assert.equal(edited.length, 1));
+  assert.deepEqual(edited[0].slice(1, 3), ["3", "shorter still"]);
+  view.unmount();
+});
+
 test("a lost turn names why its execution process went, and offers Restart only while losses paused starts", () => {
   for (const locale of ["en-US", "zh-CN"])
     for (const loss of ["resource_exhaustion", "unexpected"]) {
@@ -8176,7 +8402,7 @@ test("a compaction that did not take effect puts no notice over the conversation
         operationId: "11",
         afterRunId: "9",
         conversationCoverage: "excluded",
-        phase: "completed",
+        phase: "compacted",
         cause: null,
         beforeContextTokens: "900",
         afterContextTokens: "300",
@@ -8191,7 +8417,92 @@ test("a compaction that did not take effect puts no notice over the conversation
   });
   const view = render(taskContentElement(value));
   assert.deepEqual(runNotes(view), []);
+  assert.equal(
+    view.container.querySelectorAll(".conversation-compaction").length,
+    0,
+  );
   view.unmount();
+});
+
+test("the line a compaction left stays under the reply as the Run ends, and is the last of its turn then", () => {
+  const value = (overrides) =>
+    task({
+      ...(overrides.terminal === null && {
+        currentRunId: "9",
+        currentRunPhase: "running",
+      }),
+      runs: [run({ contextCompacted: true, ...overrides })],
+    });
+  const line = (view, below) => {
+    const lines = view.container.querySelectorAll(".conversation-compaction");
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].nextElementSibling?.className ?? null, below);
+    return lines[0];
+  };
+  const view = render(
+    taskContentElement(
+      value({
+        phase: "running",
+        terminal: null,
+        activity: { kind: "waiting_model" },
+      }),
+    ),
+  );
+  // What the Run does now stays the line at the bottom.
+  const shown = line(view, "run-process run-stage");
+  view.rerender(taskContentElement(value({}), "2"));
+  assert.ok(line(view, null) === shown, "the line was made again");
+  assert.equal(shown.textContent, "Context compacted");
+  view.unmount();
+});
+
+test("a conversation too large for its model says what makes it go on", () => {
+  for (const [locale, title, guidance] of [
+    [
+      "zh-CN",
+      "对话超出了模型的上下文上限。",
+      "请换一个上下文更大的模型，或新建任务。",
+    ],
+    [
+      "en-US",
+      "The conversation exceeds the model's context limit.",
+      "Switch to a model with a larger context, or start a new task.",
+    ],
+  ]) {
+    const container = document.createElement("div");
+    container.innerHTML = renderTaskContent(
+      task({
+        runs: [
+          run({
+            phase: "failed",
+            terminal: {
+              ...terminal("failed", "provider_failure"),
+              feedback: { guidance: "review_context", reason: null },
+              modelError: {
+                source: "custom_provider",
+                category: "context_window",
+                code: null,
+                type: null,
+                message: "",
+                httpStatus: null,
+                requestId: null,
+                retryable: false,
+                retryAfterMs: null,
+                attempts: "1",
+                truncated: false,
+                hostRedacted: false,
+                hostTruncated: false,
+              },
+            },
+          }),
+        ],
+      }),
+      locale,
+    );
+    const notice = container.querySelector(".run-terminal-activity");
+    assert.ok(notice.textContent.includes(title), notice.textContent);
+    assert.ok(notice.textContent.includes(guidance), notice.textContent);
+  }
 });
 
 test("Continue on a lost turn sends the message the user sees, in the interface language", () => {
@@ -8466,7 +8777,7 @@ test("typed Run activity uses safe localized labels", () => {
       { kind: "retrying_provider", attempt: "1", max: "2", delayMs: "50" },
       "正在重试模型请求",
     ],
-    [{ kind: "compacting_context" }, "正在整理上下文"],
+    [{ kind: "compacting_context" }, "正在压缩上下文"],
     [{ kind: "finalizing" }, "正在收尾"],
   ]) {
     const activityTask = task({

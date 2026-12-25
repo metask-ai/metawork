@@ -62,6 +62,7 @@ function run(overrides = {}) {
     editAdmitted: false,
     recovery: null,
     forgotten: false,
+    contextCompacted: false,
     phase: "running",
     permissionProfile: "approval_required",
     permissionInteraction: "interactive",

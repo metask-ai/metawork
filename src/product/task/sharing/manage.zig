@@ -50,11 +50,11 @@ pub const Merge = enum {
     take,
 };
 
-/// `synced` is null before the first agreement: then MetaWork's title, given
-/// by it or by the user, is the one that counts. `shared` is null while the
-/// other side has no title of its own but one AgentCore made up from the
-/// first message, which is nobody's change.
-pub fn mergeTitle(local: []const u8, synced: ?[]const u8, shared: ?[]const u8) Merge {
+/// `synced` is null before the first agreement: then MetaWork's title counts
+/// when it was `given`, by the user or by the model asked for one. One that is
+/// only made up from the first message is nobody's, and neither is AgentCore's
+/// own: `shared` is null while the other side has no other.
+pub fn mergeTitle(local: []const u8, given: bool, synced: ?[]const u8, shared: ?[]const u8) Merge {
     const mine = sharedTitle(local);
     const theirs = shared orelse return if (synced) |last|
         (if (std.mem.eql(u8, mine, last)) .none else .push)
@@ -62,7 +62,7 @@ pub fn mergeTitle(local: []const u8, synced: ?[]const u8, shared: ?[]const u8) M
         .push;
     if (std.mem.eql(u8, mine, theirs))
         return if (synced != null and std.mem.eql(u8, synced.?, mine)) .none else .record;
-    const last = synced orelse return .push;
+    const last = synced orelse return if (given) .push else .take;
     return if (std.mem.eql(u8, mine, last)) .take else .push;
 }
 
@@ -233,6 +233,20 @@ fn whyNot(answer: Answer) Why {
     };
 }
 
+/// What the Task was when AgentCore was asked. A Task that is idle again after
+/// a turn is not as it was before.
+pub const When = struct {
+    code: machine.Code,
+    idle_since_ms: ?i64,
+
+    pub fn of(state: machine.State) When {
+        return .{
+            .code = machine.codeOf(state),
+            .idle_since_ms = if (state == .writer and state.writer == .idle) state.writer.idle.since_ms else null,
+        };
+    }
+};
+
 /// What is under way for one Task. Runtime-only: the history has the mark of
 /// a deletion, and a title or an archive mark that differs from what both
 /// sides agreed on says the rest.
@@ -247,12 +261,16 @@ pub const Progress = struct {
     /// The archive mark the user asked for, until both sides have it.
     archive: ?bool = null,
     /// The change AgentCore is being asked for. `serial` is new for each.
-    asking: ?struct { serial: u64, change: Change } = null,
+    asking: ?struct { serial: u64, change: Change, when: ?When = null } = null,
     /// The `serial` of the last change that was asked for, also once it is over.
     asked: u64 = 0,
     /// The title that could not be written, and what the Task was then. The
-    /// same is not tried twice.
-    rename_tried: ?struct { title: u64, code: machine.Code } = null,
+    /// same is not tried twice, but for a Session that was busy: it is not for
+    /// long, and is asked again from `again_ms` on.
+    rename_tried: ?struct { title: u64, when: When, again_ms: ?i64 = null } = null,
+    /// The Task is from before MetaWork started, and no look has told since
+    /// what title the shared copy has: another application may have given one.
+    title_unseen: bool = false,
     /// The last change that did not happen, for the user.
     refused: ?struct { change: Change, why: Why } = null,
 
@@ -314,7 +332,7 @@ test "a title is cut to what both sides keep, between characters" {
 }
 
 test "who changed the title decides whose counts" {
-    const Case = struct { local: []const u8, synced: ?[]const u8, shared: ?[]const u8, merge: Merge };
+    const Case = struct { local: []const u8, given: bool = true, synced: ?[]const u8, shared: ?[]const u8, merge: Merge };
     for ([_]Case{
         .{ .local = "A", .synced = "A", .shared = "A", .merge = .none },
         .{ .local = "B", .synced = "A", .shared = "A", .merge = .push },
@@ -325,13 +343,18 @@ test "who changed the title decides whose counts" {
         .{ .local = "A", .synced = null, .shared = "A", .merge = .record },
         .{ .local = "A", .synced = null, .shared = "B", .merge = .push },
         .{ .local = "A", .synced = null, .shared = null, .merge = .push },
+        // Only made up from the first message: any title somebody gave counts.
+        .{ .local = "A", .given = false, .synced = null, .shared = "B", .merge = .take },
+        .{ .local = "A", .given = false, .synced = null, .shared = "A", .merge = .record },
+        .{ .local = "A", .given = false, .synced = null, .shared = null, .merge = .push },
+        .{ .local = "A", .given = false, .synced = "A", .shared = "B", .merge = .take },
         .{ .local = "A", .synced = "A", .shared = null, .merge = .none },
         .{ .local = "B", .synced = "A", .shared = null, .merge = .push },
         // Longer than the other side keeps, and nothing changed.
         .{ .local = "a" ** 300, .synced = "a" ** 256, .shared = "a" ** 256, .merge = .none },
     }) |case| {
         errdefer std.debug.print("{any}\n", .{case});
-        try testing.expectEqual(case.merge, mergeTitle(case.local, case.synced, case.shared));
+        try testing.expectEqual(case.merge, mergeTitle(case.local, case.given, case.synced, case.shared));
     }
 }
 

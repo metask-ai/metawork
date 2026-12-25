@@ -97,6 +97,7 @@ const merged_migrations = [_]struct { []const u8, []const u8 }{
     .{ "run_updated_output_contents", "41985c19cd61c97388d9de0cc7a3b18feba7ad8299eadf435e2a0a22a533efca" },
     .{ "audio_outputs", "c2e8c9c2867e1ad7ffbb20f526fb4a4939c61178ca46b5690deacf29541cded4" },
     .{ "message_quotes", "6aa31ee209495fa0847ddd5670b7c53b966786491f34fa735ba7144aeca107a1" },
+    .{ "run_context_compacted", "09b12307d5425eeaf5f97ae953f216f8c562d3fd6f6756dd03fa0e28aab08cf2" },
     .{ "task_shared_session", "4c069cb86676fb58773b70635e294f2648817466eb92c19d03e7f3be669c95f3" },
 };
 
@@ -3293,10 +3294,170 @@ test "messages written at 0035, by 0.3.11, and at 0036 read without quotes, and 
     }
 }
 
+test "Runs written by 0.3.11, at 0035, and at 0037 never say they compacted, and new ones keep it" {
+    try std.testing.expectEqualStrings("run_context_compacted", schema.migrations[37].name);
+    for ([_]usize{ 35, 37 }) |version| {
+        var temporary = std.testing.tmpDir(.{});
+        defer temporary.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try temporaryPath(a, temporary.dir);
+        const state = try history.fixture(a);
+        {
+            const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]);
+            defer old.destroy() catch unreachable;
+            try insertAtVersion(a, old.capability(), state, version);
+        }
+        {
+            const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+            defer db.destroy() catch unreachable;
+            try std.testing.expectEqual(@as(u32, schema.migrations.len), db.schemaVersion());
+            try expectSame(a, db.capability(), state);
+            const upgraded = try history.load(a, db.capability());
+            for (upgraded.tasks) |task| for (task.runs) |run| try std.testing.expect(!run.context_compacted);
+            // The compactions the user asked for were kept all along.
+            try std.testing.expect(upgraded.tasks[0].compacts.len != 0);
+
+            var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+            defer repo.deinit();
+            try repo.seed(state, .{});
+            state.tasks[0].runs[0].context_compacted = true;
+            {
+                var tx = try repo.prepare(state, .{}, @splat(1));
+                defer tx.deinit();
+                try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+            }
+            try expectSame(a, db.capability(), state);
+            try std.testing.expect((try history.load(a, db.capability())).tasks[0].runs[0].context_compacted);
+            for ([_][]const u8{
+                "UPDATE runs SET context_compacted=2",
+                "UPDATE runs SET context_compacted='yes'",
+                "UPDATE runs SET context_compacted=NULL",
+            }) |text| {
+                const mutation: sql.Mutation = .{ .statement = .{ .sql = text } };
+                try std.testing.expectEqual(sql.MutationOutcome.constraint, db.capability().mutate(&.{mutation}));
+            }
+        }
+        // The version before refuses the store and leaves it as it is.
+        try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]));
+    }
+}
+
 fn countWhere(database: sql.Database, text: []const u8) !?i64 {
     var count: Count = .{};
     try std.testing.expectEqual(sql.QueryOutcome.ok, database.query(text, &.{}, count.receiver()));
     return count.value;
+}
+
+/// Trial builds had the migration that is 0039 now in the place of 0038.
+fn trialMigrations() ![38]sql.Migration {
+    var trial = schema.migrations[38];
+    try std.testing.expectEqualStrings("task_shared_session", trial.name);
+    trial.version = 38;
+    return schema.migrations[0..37].* ++ [_]sql.Migration{trial};
+}
+
+test "a history whose 0038 is the one trial builds had for sharing is refused, and nothing of it changes" {
+    var temporary = std.testing.tmpDir(.{ .iterate = true });
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try temporaryPath(a, temporary.dir);
+    const state = try history.fixture(a);
+    const theirs = try trialMigrations();
+    {
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..37]);
+        defer old.destroy() catch unreachable;
+        try insertAtVersion(a, old.capability(), state, 37);
+    }
+    {
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, &theirs);
+        defer old.destroy() catch unreachable;
+        try std.testing.expectEqual(@as(u32, 38), old.schemaVersion());
+        try std.testing.expectEqual(@as(?i64, 0), try countWhere(old.capability(), "SELECT COUNT(*) FROM tasks WHERE share_state<>'none'"));
+    }
+    const before = try filesIn(a, temporary.dir);
+    try std.testing.expect(before.len != 0);
+    for (0..2) |_| {
+        try std.testing.expectError(error.MigrationMismatch, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations));
+        try std.testing.expectEqualDeep(before, try filesIn(a, temporary.dir));
+    }
+}
+
+test "such a history from a build that crashed is refused too, and loses nothing its log alone still has" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const theirs = try trialMigrations();
+    const state = try history.fixture(a);
+    const last = "written right before the crash";
+    const has_last = "SELECT COUNT(*) FROM tasks WHERE title=X'" ++ comptime std.fmt.bytesToHex(last, .lower) ++ "'";
+    const rows = "SELECT (SELECT COUNT(*) FROM tasks)*1000000+(SELECT COUNT(*) FROM runs)";
+    {
+        const path = try temporaryPath(a, temporary.dir);
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..37]);
+        {
+            defer old.destroy() catch unreachable;
+            try insertAtVersion(a, old.capability(), state, 37);
+        }
+        const upgraded = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, &theirs);
+        try upgraded.destroy();
+    }
+    // The files as they are while the database is open: what a crash leaves.
+    try temporary.dir.createDirPath(std.testing.io, "crashed");
+    var crashed = try temporary.dir.openDir(std.testing.io, "crashed", .{ .iterate = true });
+    defer crashed.close(std.testing.io);
+    const kept = kept: {
+        const open = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = try temporaryPath(a, temporary.dir) }, &theirs);
+        defer open.destroy() catch unreachable;
+        const renamed: sql.Mutation = .{
+            .statement = .{ .sql = "UPDATE tasks SET title=? WHERE id=(SELECT MIN(id) FROM tasks)", .params = &.{.{ .blob = last }} },
+            .expected_changes = .{ .exactly = 1 },
+        };
+        try std.testing.expectEqual(sql.MutationOutcome.committed, open.capability().mutate(&.{renamed}));
+        for ([_][]const u8{ "history.db", "history.db-wal" }) |name| try crashed.writeFile(std.testing.io, .{
+            .sub_path = name,
+            .data = try temporary.dir.readFileAlloc(std.testing.io, name, a, .limited(64 * 1024 * 1024)),
+        });
+        break :kept (try countWhere(open.capability(), rows)).?;
+    };
+    const left = try filesIn(a, crashed);
+    try std.testing.expectEqual(2, left.len);
+    try std.testing.expectEqualStrings("history.db", left[0].name);
+    try std.testing.expect(std.mem.indexOf(u8, left[0].bytes, last) == null);
+    try std.testing.expect(std.mem.indexOf(u8, left[1].bytes, last) != null);
+
+    const path = try temporaryPath(a, crashed);
+    for (0..2) |_| try std.testing.expectError(error.MigrationMismatch, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations));
+    // SQLite may have moved the log into the database, so bytes differ. The
+    // build that wrote it still finds everything, and no migration but its own.
+    const again = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, &theirs);
+    defer again.destroy() catch unreachable;
+    try std.testing.expectEqual(@as(u32, 38), again.schemaVersion());
+    try std.testing.expectEqual(@as(?i64, 1), try countWhere(again.capability(), has_last));
+    try std.testing.expectEqual(@as(?i64, kept), try countWhere(again.capability(), rows));
+}
+
+const File = struct { name: []const u8, bytes: []const u8 };
+
+/// Every file of a directory with all it holds, by name.
+fn filesIn(allocator: std.mem.Allocator, dir: std.Io.Dir) ![]const File {
+    var files: std.ArrayList(File) = .empty;
+    var entries = dir.iterate();
+    while (try entries.next(std.testing.io)) |entry| try files.append(allocator, .{
+        .name = try allocator.dupe(u8, entry.name),
+        .bytes = try dir.readFileAlloc(std.testing.io, entry.name, allocator, .limited(64 * 1024 * 1024)),
+    });
+    std.mem.sort(File, files.items, {}, struct {
+        fn less(_: void, one: File, other: File) bool {
+            return std.mem.lessThan(u8, one.name, other.name);
+        }
+    }.less);
+    return files.items;
 }
 
 test "a history from before sharing upgrades with nothing shared, and a binding round trips whole and with one Task" {
@@ -3307,11 +3468,11 @@ test "a history from before sharing upgrades with nothing shared, and a binding 
     const a = arena.allocator();
     const path = try temporaryPath(a, temporary.dir);
     const state = try history.fixture(a);
-    try std.testing.expectEqualStrings("task_shared_session", schema.migrations[37].name);
+    try std.testing.expectEqualStrings("task_shared_session", schema.migrations[38].name);
     {
-        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..37]);
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..38]);
         defer old.destroy() catch unreachable;
-        try insertAtVersion(a, old.capability(), state, 37);
+        try insertAtVersion(a, old.capability(), state, 38);
     }
     const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
     defer db.destroy() catch unreachable;
@@ -3369,7 +3530,7 @@ test "a history from before sharing upgrades with nothing shared, and a binding 
         try expectSame(a, db.capability(), state);
     }
     // An older build cannot open the store any more.
-    try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..37]));
+    try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..38]));
 
     const bound = "UPDATE tasks SET share_state='shared',shared_session_id='" ++ id ++ "',share_origin='metawork',share_root=X'2F72',share_published=0,share_deleting=0";
     for ([_][]const u8{

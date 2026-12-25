@@ -1454,6 +1454,15 @@ pub fn runProjected(task: *const task_state.Task, run: *const task_state.RunReco
     return !runSuperseded(task, run);
 }
 
+/// A compaction stands after the Run it followed, so it is projected only
+/// where that Run is: an edited message replaces the turns after it together
+/// with what was compacted between them. A compaction under way follows the
+/// newest Run of the Conversation, which is always projected.
+pub fn compactProjected(task: *const task_state.Task, compact: *const task_state.CompactRecord) bool {
+    const run = task_state.findRunConst(task.durable.runs, compact.after_run_id) orelse return false;
+    return runProjected(task, run);
+}
+
 /// Runs retain the evidence for a delivery. The first visible registration
 /// supplies the identity of the file in the conversation.
 pub fn conversationOutput(task: *const task_state.Task, delivered: *const task_state.OutputRecord) *const task_state.OutputRecord {

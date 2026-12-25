@@ -60,7 +60,11 @@ const InteractionContext = createContext(true);
 
 export type MarkdownWebLink = {
   failedLabel: string;
-  onOpen: (href: string) => Promise<boolean>;
+  /** `event` is the press on the link: its keys, and where it was. */
+  onOpen: (
+    href: string,
+    event: MouseEvent<HTMLAnchorElement>,
+  ) => Promise<boolean>;
 };
 
 const WebLinkContext = createContext<MarkdownWebLink | undefined>(undefined);
@@ -366,7 +370,7 @@ function safeHref(href: string | undefined): string | null {
 }
 
 /**
- * A web link the Host opens in the system browser; the WebView itself never
+ * A web link its `webLink` opens, outside this WebView, which itself never
  * navigates. Without an opener, from `webLink` or the enclosing Markdown,
  * it is plain text.
  */
@@ -390,7 +394,7 @@ export function WebLink({
       setFailed(false);
       setOpening(true);
       void webLink
-        .onOpen(href)
+        .onOpen(href, event)
         .then((opened) => setFailed(!opened))
         .catch(() => setFailed(true))
         .finally(() => setOpening(false));
