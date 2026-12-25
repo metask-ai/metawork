@@ -165,19 +165,32 @@ export class WebPages {
     this.#place();
   }
 
+  /**
+   * The tab of this page is about to go. The Host hears of it before the
+   * next tab asks for a page: it holds only so many, and would release
+   * another to make room.
+   */
+  close(pageId: string) {
+    if (this.#close(pageId)) this.#publish();
+  }
+
   /** Closes every page whose tab is gone. */
   retain(pageIds: ReadonlySet<string>) {
     let changed = false;
-    for (const [pageId, entry] of this.#entries) {
-      if (pageIds.has(pageId)) continue;
-      changed = true;
-      this.#entries.delete(pageId);
-      if (this.#shown?.pageId === pageId) this.#shown = null;
-      if (this.#placed?.pageId === pageId) this.#placed = null;
-      if (entry.held || entry.asking !== null)
-        void this.#host.close(pageId).catch(() => {});
-    }
+    for (const pageId of [...this.#entries.keys()])
+      if (!pageIds.has(pageId)) changed = this.#close(pageId) || changed;
     if (changed) this.#publish();
+  }
+
+  #close(pageId: string): boolean {
+    const entry = this.#entries.get(pageId);
+    if (!entry) return false;
+    this.#entries.delete(pageId);
+    if (this.#shown?.pageId === pageId) this.#shown = null;
+    if (this.#placed?.pageId === pageId) this.#placed = null;
+    if (entry.held || entry.asking !== null)
+      void this.#host.close(pageId).catch(() => {});
+    return true;
   }
 
   /** The connection was replaced: the Host closed every page of the old one. */

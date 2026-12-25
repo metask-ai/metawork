@@ -465,6 +465,7 @@ export function useTaskPanel({
       : null;
     openers.current.delete(tabId);
     if (tab.kind !== "review") previews.close(tabId);
+    if (tab.kind === "web") webPages.close(tab.pageId);
     target.closeTab(tabId);
     if (closingLastTab) {
       setOpen(false);

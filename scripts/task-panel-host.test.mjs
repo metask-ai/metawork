@@ -534,13 +534,8 @@ const link = (name) =>
     return found;
   });
 
-test("a web link of the conversation opens in the panel; Ctrl and mail go to the system", async (ctx) => {
-  const app = await renderApp(
-    ctx,
-    change,
-    "[Guide](https://example.com/guide) and [mail](mailto:a@example.com)",
-  );
-  // jsdom lays nothing out: the page's room has a size only here.
+/** jsdom lays nothing out: the page's room has a size only here. */
+function layOutPage(ctx) {
   ctx.mock.method(HTMLElement.prototype, "getBoundingClientRect", function () {
     const [width, height] = this.classList.contains("web-page-area")
       ? [400, 600]
@@ -554,6 +549,15 @@ test("a web link of the conversation opens in the panel; Ctrl and mail go to the
       height,
     };
   });
+}
+
+test("a web link of the conversation opens in the panel; Ctrl and mail go to the system", async (ctx) => {
+  const app = await renderApp(
+    ctx,
+    change,
+    "[Guide](https://example.com/guide) and [mail](mailto:a@example.com)",
+  );
+  layOutPage(ctx);
   const guide = await link("Guide");
   await act(async () => fireEvent.click(guide, { ctrlKey: true }));
   await act(async () => fireEvent.click(await link("mail")));
@@ -612,6 +616,48 @@ test("a web link of the conversation opens in the panel; Ctrl and mail go to the
   await app.openTask();
   assert.deepEqual(pageTabs(), []);
   assert.equal(app.named(command.closePage).length, 0);
+});
+
+test("a closed tab gives up its page before the next tab asks for one", async (ctx) => {
+  const app = await renderApp(ctx, change, "[Guide](https://a.example/)");
+  layOutPage(ctx);
+  const guide = await link("Guide");
+  await act(async () => fireEvent.click(guide));
+  await waitFor(() => assert.equal(app.named(command.openPage).length, 1));
+  await app.answer(command.openPage, { outcome: "accepted" });
+  const first = app.named(command.openPage)[0][1].pageId;
+  const page = { generation: "1", pageId: first };
+  await app.page({
+    ...page,
+    kind: "new_window",
+    address: "https://b.example/",
+  });
+  await waitFor(() => assert.equal(app.named(command.openPage).length, 2));
+  await app.answer(command.openPage, { outcome: "accepted" });
+  const second = app.named(command.openPage)[1][1].pageId;
+  // The Host made room by releasing the page not on show.
+  await app.page({ ...page, kind: "released" });
+
+  const from = app.sent.length;
+  await act(async () =>
+    fireEvent.click(
+      document.querySelector(
+        '#task-panel [data-active="true"] .task-panel-tab-close',
+      ),
+    ),
+  );
+  await waitFor(() => assert.equal(app.named(command.openPage).length, 3));
+  assert.deepEqual(
+    app.sent
+      .slice(from)
+      .filter(([name]) => [command.closePage, command.openPage].includes(name))
+      .map(([name, payload]) => [name, payload.pageId]),
+    [
+      [command.closePage, second],
+      [command.openPage, first],
+    ],
+  );
+  assert.deepEqual(pageTabs(), ["a.example"]);
 });
 
 test("the panel's button opens an empty page tab in its address field", async (ctx) => {
