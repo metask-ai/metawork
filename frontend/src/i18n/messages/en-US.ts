@@ -1866,7 +1866,7 @@ export const enUS = {
   "privacy.sensitive_hidden": "Sensitive values were hidden",
   "file_preview.title": "File preview",
   "file_preview.state.capacity":
-    "Image preview limit reached. Close other images and retry.",
+    "Too many previews are open. Close some and retry.",
   "file_preview.state.image_limit":
     "This image is too large to preview in the app.",
   "file_preview.state.animated_image": "Only static images can be previewed.",
