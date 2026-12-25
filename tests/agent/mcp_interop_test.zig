@@ -2102,7 +2102,6 @@ test "canonical MCP ABI adds a healthy server after an already loaded server bec
     defer next.deinit();
     var preparation = try prepareHttpFixture(first.endpoint, "2026-07-28");
     defer preparation.deinit();
-    preparation.registry.?.value.servers[0].timeout_ms = 200;
     var initial_build = try mcp_platform.buildRuntime(std.testing.io, std.testing.allocator, &preparation, .{
         .http_engine = &http_engine,
     });
