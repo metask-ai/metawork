@@ -756,7 +756,7 @@ Custom Provider credential 替换使用 `metawork.models.customProviders.replace
 
 `models.providers[].models[]` 精确包含 `id`、`displayName` 与 `metadata`。metadata 精确包含 `maxInputTokens`、`maxOutputTokens` 和 `capabilities`。capabilities 精确包含 nullable boolean `textInput`、`imageInput`、`pdfInput`、`audioInput`、`videoInput`、`batch`、`citations`、`codeExecution`、`structuredOutputs`，以及 `output = { text, image, audio, video, embedding }`、`thinking = { supported, adaptive, enabled }`、`effort = { supported, low, medium, high, max }`、`contextManagement = { supported, clearThinking20251015, clearToolUses20250919, compact20260112 }`；各成员均为 nullable boolean。Metask 的缺失/null 能力投影为 false，Custom Provider 的未知声明保留 null。服务声明不直接授予产品能力。
 
-Metask 目录模型 `models.providers[].models[]` 另有必需的 `reasoningEffort`：模型没有可选推理强度时为 null，否则精确为 `{ efforts, selected }`。`efforts` 是至少两项、不重复的 `minimal | low | medium | high | xhigh | max`，按目录声明顺序；`selected` 为 null 或其中一项，是 Host 按 [Models 规则](product-architecture.md#21-models-aggregate-与-account-handoff)算好的选中项。Renderer 只显示这两个值，不从 `metadata` 或别的字段推算。自定义服务商的模型没有这个字段。
+Metask 目录模型 `models.providers[].models[]` 另有必需的 `reasoningEffort`：模型没有可选推理强度时为 null，否则精确为 `{ efforts, selected }`。`efforts` 是至少两项、不重复的 `minimal | low | medium | high | xhigh | max`，按目录声明顺序；`selected` 是其中一项，不为 null，是 Host 按 [Models 规则](product-architecture.md#21-models-aggregate-与-account-handoff)算好的选中项，也是这个模型下一轮使用的档位。Renderer 只显示这两个值，不从 `metadata` 或别的字段推算。自定义服务商的模型没有这个字段。
 
 Metask 目录模型另有必需的 `vipLock`：当前账号可以使用时为 null，VIP 等级不够时精确为 `{ minLevel }`，`minLevel` 是 1–99 的整数或 null（服务没有给出要几级）。Renderer 只凭它是否为 null 判断能不能选，`minLevel` 只用来写文字，不与 `account.summary.vipLevel` 比较。自定义服务商的模型没有这个字段。
 

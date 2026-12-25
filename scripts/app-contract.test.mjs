@@ -2043,7 +2043,7 @@ test("model metadata preserves nullable declarations and exact positive u64 limi
 test("a catalog model's reasoning effort is Host's offered efforts and its choice, or nothing", () => {
   for (const reasoningEffort of [
     null,
-    { efforts: ["low", "high"], selected: null },
+    { efforts: ["low", "high"], selected: "low" },
     { efforts: ["low", "high", "max"], selected: "max" },
     { efforts: ["minimal", "medium", "xhigh"], selected: "medium" },
   ]) {
@@ -2054,12 +2054,13 @@ test("a catalog model's reasoning effort is Host's offered efforts and its choic
   for (const reasoningEffort of [
     undefined,
     { efforts: ["high"], selected: "high" },
-    { efforts: ["low", "low"], selected: null },
-    { efforts: ["none", "high"], selected: null },
-    { efforts: ["low", "turbo"], selected: null },
+    { efforts: ["low", "low"], selected: "low" },
+    { efforts: ["none", "high"], selected: "high" },
+    { efforts: ["low", "turbo"], selected: "low" },
     { efforts: ["low", "high"], selected: "max" },
+    { efforts: ["low", "high"], selected: null },
     { efforts: ["low", "high"] },
-    { efforts: ["low", "high"], selected: null, default: "high" },
+    { efforts: ["low", "high"], selected: "high", default: "high" },
   ]) {
     const candidate = clone(fixture);
     const model = candidate.models.providers[0].models[0];

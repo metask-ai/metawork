@@ -3333,20 +3333,6 @@ test("the narrow model menu offers the selected model's efforts inside details",
   assert.deepEqual(chosen, ["low"]);
   cleanup();
 
-  // Nothing preselected without a remembered effort or a default.
-  renderComposer({
-    ...menu,
-    modelOptions: [
-      {
-        ...model,
-        reasoningEffort: { efforts: ["low", "high"], selected: null },
-      },
-    ],
-  });
-  for (const radio of within(await openDetails()).getAllByRole("radio"))
-    assert.equal(radio.getAttribute("aria-checked"), "false");
-  cleanup();
-
   // Busy while the choice is being saved.
   renderComposer({ ...menu, reasoningEffortPending: true });
   for (const radio of within(await openDetails()).getAllByRole("radio"))
