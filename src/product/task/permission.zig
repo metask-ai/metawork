@@ -1290,11 +1290,14 @@ pub const PolicyKeys = struct {
                 else => null,
             } },
             .write => switch (facts.target) {
-                .path => |path| if (path.final.len != 0) {
-                    result.write_final_key = permission_decision.pathKey(&self.final, path.final, null, .{});
-                    // A final name too long to key cannot be shown to stay
-                    // out of the protected directories.
-                    if (result.write_final_key == null) result.write_target_key = null;
+                .path => |path| {
+                    result.write_opened_key = permission_decision.pathKey(&self.opened, path.opened, null, .{});
+                    if (path.final.len != 0) {
+                        result.write_final_key = permission_decision.pathKey(&self.final, path.final, null, .{});
+                        // A final name too long to key cannot be shown to stay
+                        // out of the protected directories.
+                        if (result.write_final_key == null) result.write_target_key = null;
+                    }
                 },
                 else => {},
             },

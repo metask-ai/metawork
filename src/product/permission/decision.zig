@@ -225,13 +225,16 @@ pub const Request = struct {
     hard_to_undo: bool,
     /// A built-in Write or Edit: it changes the file `write_target_key` names.
     writes_file: bool = false,
-    /// Normalized key of Core's `file_target` candidate, when it offered one.
+    /// Normalized key of Core's `file_target` candidate, when it offered one:
+    /// the file itself, every link on the way followed.
     file_target_key: ?[]const u8 = null,
     /// Normalized key of the file a built-in Write or Edit would change; null
     /// when it cannot be keyed, and then no remembered allow answers it.
     write_target_key: ?[]const u8 = null,
     /// Key of the OS's final name for that file, when the Agent resolved it.
     write_final_key: ?[]const u8 = null,
+    /// Key of the path as the call spells it, no link followed.
+    write_opened_key: ?[]const u8 = null,
     /// A read: Read, Grep, Glob, ViewImage or ReadOffice.
     read: ?Read = null,
     /// A WebFetch.
@@ -344,7 +347,7 @@ fn routineHostTool(request: Request) bool {
 }
 
 pub fn decide(request: Request, facts: Facts) Outcome {
-    for ([_]?[]const u8{ request.write_target_key, request.write_final_key }) |candidate| {
+    for ([_]?[]const u8{ request.write_target_key, request.write_final_key, request.write_opened_key }) |candidate| {
         if (candidate) |key| if (protected(key, facts)) return .{ .deny = .hard_limit };
     }
     for (facts.grants) |grant| if (grant.effect == .deny and matches(grant, request)) return .{ .deny = .{ .grant = grant.id } };
@@ -476,7 +479,9 @@ fn matches(grant: Grant, request: Request) bool {
         return false;
     return switch (grant.kind) {
         .exact_call => request.arguments_digest.len != 0 and std.mem.eql(u8, grant.key, request.arguments_digest),
-        .file_target => if (request.file_target_key) |key| std.mem.eql(u8, grant.key, key) else false,
+        // A denial holds for the file and for the path as the call spells it.
+        .file_target => (if (request.file_target_key) |key| std.mem.eql(u8, grant.key, key) else false) or
+            (grant.effect == .deny and if (request.write_opened_key) |key| std.mem.eql(u8, grant.key, key) else false),
         .sensitive_read, .domain => unreachable,
     };
 }
@@ -1198,6 +1203,29 @@ test "a write is held to the hard limit by its final path too" {
     request.write_final_key = "c:/data/workbench/x";
     const roots = [_][]const u8{"c:/data"};
     try testing.expectEqual(Outcome{ .deny = .hard_limit }, decide(request, .{ .mode = .approval_required, .protected_roots = &roots }));
+}
+
+test "a write is held to the hard limit by the path as spelled, where the data directory is a link itself" {
+    var request = testRequest("Write", "aa");
+    request.writes_file = true;
+    request.write_target_key = "d:/moved/data/x";
+    request.write_final_key = "d:/moved/data/x";
+    request.write_opened_key = "c:/data/x";
+    const roots = [_][]const u8{"c:/data"};
+    for ([_]Mode{ .approval_required, .full_access }) |mode|
+        try testing.expectEqual(Outcome{ .deny = .hard_limit }, decide(request, .{ .mode = mode, .protected_roots = &roots }));
+}
+
+test "for a path that leads to another file, a denial of the path still holds and an allow is asked about again" {
+    var request = testRequest("Edit", "digest-1");
+    request.writes_file = true;
+    request.file_target_key = "c:/elsewhere/a.txt";
+    request.write_target_key = request.file_target_key;
+    request.write_opened_key = "c:/w/link/a.txt";
+    const allow = [_]Grant{testGrant(3, .allow, .file_target, "Edit", "c:/w/link/a.txt")};
+    try testing.expectEqual(asked, decide(request, .{ .mode = .approval_required, .grants = &allow }));
+    const deny = [_]Grant{testGrant(4, .deny, .file_target, "Edit", "c:/w/link/a.txt")};
+    try testing.expectEqual(Outcome{ .deny = .{ .grant = 4 } }, decide(request, .{ .mode = .approval_required, .grants = &deny }));
 }
 
 test {

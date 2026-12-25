@@ -12548,6 +12548,7 @@ test "a final name that cannot be keyed leaves a read unverifiable and a write u
     const keyed = try keys.request(std.testing.allocator, root, permission, .{ .target = .{ .path = .{ .opened = root ++ "/link/x.txt", .final = root ++ "/target/x.txt", .state = .missing } } });
     try std.testing.expect(keyed.write_target_key != null);
     try std.testing.expect(keyed.write_final_key != null);
+    try std.testing.expect(std.mem.endsWith(u8, keyed.write_opened_key.?, "/link/x.txt"));
     const write = try keys.request(std.testing.allocator, root, permission, .{ .target = .{ .path = .{ .opened = root ++ "/link/x.txt", .final = long, .state = .missing } } });
     try std.testing.expect(write.write_target_key == null);
     try std.testing.expect(write.write_final_key == null);
