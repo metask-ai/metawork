@@ -1412,9 +1412,10 @@ test "a malformed or oversized load answer is refused whole" {
 
 test "the models' ratios keep each finite positive number exactly and skip every other one" {
     var ratios = try MenuAnswer(.ratio).parse(std.testing.allocator,
-        \\{"base_model":"glm-5.3","models":[
+        \\{"models":[
         \\{"id":"kimi-k3.1-pro","name":"kimi-k3.1-pro","ratio":1.19,"peak":null,"offpeak":null,"peak_hours":null},
-        \\{"id":"small","name":"small","ratio":0.059,"peak":0.118,"offpeak":0.059,"peak_hours":[{"from":"09:00"}]},
+        \\{"id":"small","name":"small","ratio":0.1,"peak":0.2,"offpeak":0.1,"peak_hours":[{"from":"09:00"}]},
+        \\{"id":"finer","ratio":0.059},
         \\{"id":"zero","ratio":0},
         \\{"id":"negative","ratio":-1.5},
         \\{"id":"huge","ratio":1e999},
@@ -1423,13 +1424,14 @@ test "the models' ratios keep each finite positive number exactly and skip every
         \\{"id":"none","ratio":null},
         \\{"id":"left-out"},
         \\{"id":"nested","ratio":{"now":2}},
-        \\{"id":"glm-5.3","ratio":1}]}
+        \\{"id":"glm-5.3","ratio":0.84}]}
     );
     defer ratios.deinit();
     const expected = [_]contract.ModelRatio{
         .{ .model_id = "kimi-k3.1-pro", .ratio = 1.19 },
-        .{ .model_id = "small", .ratio = 0.059 },
-        .{ .model_id = "glm-5.3", .ratio = 1 },
+        .{ .model_id = "small", .ratio = 0.1 },
+        .{ .model_id = "finer", .ratio = 0.059 },
+        .{ .model_id = "glm-5.3", .ratio = 0.84 },
     };
     try std.testing.expectEqual(expected.len, ratios.models.len);
     for (expected, ratios.models) |want, got| {
