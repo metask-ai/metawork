@@ -37,6 +37,7 @@ const sensitive_places = @import("app/sensitive_places.zig");
 const office_skill_root = @import("app/office_skill_root.zig");
 const app_platform = @import("app/platform.zig");
 const web_site = @import("app/web_site.zig");
+const web_pages = @import("app/web_pages.zig");
 const attachment_images = @import("app/attachment_images.zig");
 const instance = @import("metawork_app_instance");
 const instance_lease = @import("app/instance_lease.zig");
@@ -306,6 +307,8 @@ const App = struct {
     instance_lease: ?*instance_lease.Lease = null,
     /// Later launches the SDK hands to this primary.
     launches: ?*instance.Launches = null,
+    /// The web pages the Task panel shows; set by run() with the dispatcher.
+    web_pages: ?web_pages.Pages = null,
     office_component: ?office_component.Coordinator = null,
     component_downloads: ?office_component_download.Http = null,
     inbox_transport: ?inbox_http.Adapter = null,
@@ -1128,11 +1131,35 @@ const App = struct {
         return false;
     }
 
+    /// Tells the connected Renderer what became of a web page it opened.
+    fn emitWebPage(context: *anyopaque, page: u64, news: bridge_api.web_page.Event) void {
+        const dispatcher: *bridge_api.Dispatcher = @ptrCast(@alignCast(context));
+        dispatcher.emitWebPage(page, news);
+    }
+
     fn webViewGone(self: *App, runtime: *native_sdk.Runtime, gone: native_sdk.platform.WebViewProcessGoneEvent) void {
-        if (gone.window_id != app_window.main_window_id or !std.mem.eql(u8, gone.label, "main")) return;
+        if (gone.window_id != app_window.main_window_id) return;
+        const gone_origin = switch (gone.reason) {
+            .unknown => log.Origin.unknown,
+            .crashed, .killed, .out_of_memory, .launch_failed, .exited => log.Origin.environment,
+        };
+        if (!std.mem.eql(u8, gone.label, "main")) {
+            // A web page the panel shows. The browser process is shared, so
+            // its exit ends the interface too, which is recovered below.
+            if (self.web_pages) |*pages| pages.ended(gone);
+            if (logging.sink()) |sink| sink.record(.warn, .@"app.web_page_process_gone", .{
+                .window_id = gone.window_id,
+                .process = gone.process,
+                .reason = gone.reason,
+                .platform_code = gone.platform_code,
+                .origin = gone_origin,
+            });
+            return;
+        }
         if (self.dispatcher) |dispatcher| {
             if (dispatcher.connectedWindow() == gone.window_id) dispatcher.breakConnection();
         }
+        if (self.web_pages) |*pages| pages.closeAll();
         const elapsed: ?u64 = if (self.last_auto_reload_ns) |last| gone.timestamp_ns -| last else null;
         const attempt = elapsed == null or elapsed.? >= 30 * std.time.ns_per_s;
         var failure: ?anyerror = null;
@@ -1140,7 +1167,7 @@ const App = struct {
             self.cancelRecoveryDialog(runtime);
             self.recovery_deferred = null;
             self.last_auto_reload_ns = gone.timestamp_ns;
-            runtime.reloadWindows(self.app()) catch |err| {
+            self.reloadInterface(runtime) catch |err| {
                 failure = err;
             };
         }
@@ -1154,12 +1181,16 @@ const App = struct {
             .since_last_auto_ms = if (elapsed) |ns| @as(?u64, ns / std.time.ns_per_ms) else null,
             .decision = decision,
             .@"error" = failure,
-            .origin = if (failure) |err| reloadFailureOrigin(err) else switch (gone.reason) {
-                .unknown => log.Origin.unknown,
-                .crashed, .killed, .out_of_memory, .launch_failed, .exited => log.Origin.environment,
-            },
+            .origin = if (failure) |err| reloadFailureOrigin(err) else gone_origin,
         });
         self.promptRecovery(runtime);
+    }
+
+    /// Loads the interface again, whoever asked. The SDK reloads the main
+    /// WebView alone, so the web pages beside it are closed first.
+    fn reloadInterface(self: *App, runtime: *native_sdk.Runtime) !void {
+        if (self.web_pages) |*pages| pages.closeAll();
+        try runtime.reloadWindows(self.app());
     }
 
     fn cancelRecoveryDialog(self: *App, runtime: *native_sdk.Runtime) void {
@@ -1235,7 +1266,7 @@ const App = struct {
                 .primary => {
                     logging.record(.@"app.webview_recovery_dialog", .{ .result = .reload, .request_id = result.id, .origin = .user });
                     self.last_auto_reload_ns = null;
-                    runtime.reloadWindows(self.app()) catch |err| {
+                    self.reloadInterface(runtime) catch |err| {
                         if (logging.sink()) |sink| sink.record(.@"error", .@"app.webview_manual_reload", .{ .entry = .dialog, .decision = .reload_failed, .@"error" = err, .origin = reloadFailureOrigin(err) });
                         self.promptRecovery(runtime);
                         return;
@@ -1275,6 +1306,9 @@ const App = struct {
         }
         switch (value) {
             .webview_process_gone => |gone| self.webViewGone(native_runtime, gone),
+            .webview_navigation => |navigation| if (self.web_pages) |*pages| pages.navigated(navigation),
+            .webview_new_window => |request| if (self.web_pages) |*pages| pages.askedForWindow(request),
+            .webview_download => |download| if (self.web_pages) |*pages| pages.downloaded(download),
             .effects_wake => {
                 // The SDK adopts dialog results before this wake, so a
                 // dialog that kept the prompt busy may have settled now.
@@ -2185,6 +2219,8 @@ pub fn run(init: std.process.Init) !void {
     dispatcher.stopIngress();
     defer dispatcher.deinit();
     app.dispatcher = &dispatcher;
+    app.web_pages = .{ .runtime = &app.platform.native_runtime, .sink = .{ .context = &dispatcher, .emit_fn = App.emitWebPage } };
+    dispatcher.setWebPageHost(app.web_pages.?.host());
     const mode = frontend.mode(init.environ_map);
 
     var icon_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -2196,18 +2232,24 @@ pub fn run(init: std.process.Init) !void {
         .bridge = app.bridge(mode),
         .builtin_bridge = app.automation.builtinPolicy(bridge_api.policy.builtin(mode)),
         .js_window_api = false,
-        .security = .{
-            // `filesystem` is only for Runtime.openPath, which hands an HTML
-            // output to the default browser. `updates` lets the built-in
-            // bridge answer the five `native-sdk.updates.*` requests its
-            // policy lists; it lists nothing else, the JavaScript window API
-            // stays off, and MetaWork uses no SDK Effects (architecture guard).
-            .permissions = &.{ native_sdk.security.permission_filesystem, native_sdk.security.permission_updates },
-            .navigation = .{
-                .allowed_origins = app.automation.allowedOrigins(bridge_api.policy.origins(mode)),
-            },
-        },
+        .security = securityPolicy(app.automation.allowedOrigins(bridge_api.policy.origins(mode))),
     }, init);
+}
+
+/// What the runner is given, whole: the manifest's own security block is not
+/// merged into it.
+fn securityPolicy(main_origins: []const []const u8) native_sdk.SecurityPolicy {
+    return .{
+        // `filesystem` is only for Runtime.openPath, which hands an HTML
+        // output to the default browser. `updates` lets the built-in
+        // bridge answer the five `native-sdk.updates.*` requests its
+        // policy lists; it lists nothing else, the JavaScript window API
+        // stays off, and MetaWork uses no SDK Effects (architecture guard).
+        .permissions = &.{ native_sdk.security.permission_filesystem, native_sdk.security.permission_updates },
+        .navigation = .{ .allowed_origins = main_origins },
+        // The Task panel's web pages, and nothing else, reach the web.
+        .webviews = &web_pages.policies,
+    };
 }
 
 /// The computer's own time, in the zone the system names now.
@@ -2279,6 +2321,113 @@ test "identity migration runs only in the release build" {
     try std.testing.expectEqual(@as(usize, 1), startupMigrationsFor(.release).len);
     // This build's own list follows the same rule.
     try std.testing.expectEqual(app_identity.artifact_kind == .release, startup_migrations.len == 1);
+}
+
+test "web pages Application test roots" {
+    std.testing.refAllDecls(web_pages);
+}
+
+test "web pages reach the web under the policy the runner is given, and the main WebView does not" {
+    const allocator = std.testing.allocator;
+    const harness = try native_sdk.TestHarness().create(allocator, .{});
+    defer harness.destroy(allocator);
+    const policy = securityPolicy(bridge_api.policy.origins(.release));
+    harness.runtime.options.security = policy;
+    _ = try harness.runtime.createWindow(.{ .id = 1, .label = "main", .source = .html("") });
+    try std.testing.expectEqual(@as(usize, web_pages.capacity), policy.webviews.len);
+    try std.testing.expect(policy.webView("main") == null);
+    try std.testing.expectEqual(native_sdk.security.ExternalLinkAction.deny, policy.navigation.external_links.action);
+    try std.testing.expectEqual(@as(usize, 1), policy.navigation.allowed_origins.len);
+    try std.testing.expectEqualStrings("zero://app", policy.navigation.allowed_origins[0]);
+    for (policy.webviews) |view| {
+        // Whatever the app-wide answer is, these views refuse.
+        inline for (.{ .ask, .allow, .deny }) |answer| {
+            const resolved = view.permissions.resolve(.{ .camera = answer, .microphone = answer, .geolocation = answer, .notifications = answer, .clipboard_read = answer });
+            inline for (std.meta.fields(@TypeOf(resolved))) |field|
+                try std.testing.expectEqual(native_sdk.security.WebViewPermissionPolicy.deny, @field(resolved, field.name));
+        }
+        for ([_][]const u8{ "file:///C:/Windows/win.ini", "zero://app/index.html", "metawork://settings", "javascript:alert(1)" }) |url|
+            try std.testing.expectError(error.NavigationDenied, harness.runtime.createView(.{ .label = view.label, .kind = .webview, .url = url, .frame = .init(0, 0, 10, 10) }));
+        for ([_][]const u8{ "https://example.com/", "http://127.0.0.1:8080/" }) |url| {
+            _ = try harness.runtime.createView(.{ .label = view.label, .kind = .webview, .url = url, .frame = .init(0, 0, 10, 10) });
+            try harness.runtime.closeView(1, view.label);
+        }
+    }
+    try std.testing.expectError(error.NavigationDenied, harness.runtime.createView(.{ .label = "web-page-7", .kind = .webview, .url = "https://example.com/", .frame = .init(0, 0, 10, 10) }));
+}
+
+test "web pages lose only themselves when their process ends, and are gone before the interface loads again" {
+    const allocator = std.testing.allocator;
+    const harness = try native_sdk.TestHarness().create(allocator, .{});
+    defer harness.destroy(allocator);
+    const runtime = &harness.runtime;
+    runtime.options.security = securityPolicy(bridge_api.policy.origins(.release));
+    _ = try runtime.createWindow(.{ .id = 1, .label = "main", .source = .html("") });
+    harness.null_platform.useAsyncDialogs(&runtime.options.platform.services);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var host: App = .{ .io = std.testing.io, .main_thread_id = std.Thread.getCurrentId(), .env_map = &env, .frontend_asset_root = "dist", .automation = undefined, .completion_transport = undefined, .platform = app_platform.Adapter.init(std.testing.io, std.Thread.getCurrentId()) };
+    host.platform.native_runtime = runtime;
+    const app = host.app();
+    const Spy = struct {
+        var platform: *native_sdk.NullPlatform = undefined;
+        var loads: usize = 0;
+        var beside: usize = 0;
+        var problem: ?bridge_api.web_page.Problem = null;
+        var asked: usize = 0;
+        var refused: usize = 0;
+        fn load(_: ?*anyopaque, _: u64, _: native_sdk.WebViewSource) anyerror!void {
+            loads += 1;
+            beside += platform.webview_count;
+        }
+        fn news(_: *anyopaque, _: u64, event: bridge_api.web_page.Event) void {
+            switch (event) {
+                .state => |state| problem = state.problem,
+                .new_window => asked += 1,
+                .download_refused => refused += 1,
+                .released => {},
+            }
+        }
+    };
+    Spy.platform = &harness.null_platform;
+    Spy.loads = 0;
+    Spy.beside = 0;
+    Spy.problem = null;
+    Spy.asked = 0;
+    Spy.refused = 0;
+    runtime.options.platform.services.load_window_webview_fn = Spy.load;
+    host.web_pages = .{ .runtime = &host.platform.native_runtime, .sink = .{ .context = &host, .emit_fn = Spy.news } };
+    const port = host.web_pages.?.host();
+    const bounds: bridge_api.web_page.Bounds = .{ .x = 0, .y = 0, .width = 400, .height = 600, .scale = 1 };
+    for (1..3) |id| _ = try port.open_fn(port.context, id, "https://example.com/", bounds);
+    const label = web_pages.policies[0].label;
+
+    try runtime.dispatchPlatformEvent(app, .{ .webview_navigation = .{ .window_id = 1, .label = label, .url = "https://example.com/", .can_go_back = false, .can_go_forward = false } });
+    try runtime.dispatchPlatformEvent(app, .{ .webview_new_window = .{ .window_id = 1, .label = label, .url = "https://example.com/new" } });
+    try runtime.dispatchPlatformEvent(app, .{ .webview_download = .{ .window_id = 1, .label = label, .id = 1, .state = .cancelled, .url = "https://example.com/a.zip" } });
+    try std.testing.expectEqual(1, Spy.asked);
+    try std.testing.expectEqual(1, Spy.refused);
+
+    // A page whose engine did not start is reported as the browser's end.
+    try runtime.dispatchPlatformEvent(app, .{ .webview_process_gone = .{ .window_id = 1, .label = label, .process = .browser, .reason = .launch_failed, .timestamp_ns = 1 } });
+    try std.testing.expectEqual(bridge_api.web_page.Problem.ended, Spy.problem.?);
+    try std.testing.expectEqual(0, Spy.loads);
+    try std.testing.expect(host.last_auto_reload_ns == null and !host.recovery_pending);
+    try std.testing.expectEqual(2, harness.null_platform.webview_count);
+
+    const ns = std.time.ns_per_s;
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 2));
+    try std.testing.expectEqual(1, Spy.loads);
+    // Too soon to load again by itself: the user is asked, and does.
+    _ = try port.open_fn(port.context, 3, "https://example.com/", bounds);
+    try runtime.dispatchPlatformEvent(app, harness.null_platform.webViewProcessGone(1, "main", 5 * ns));
+    try std.testing.expectEqual(1, Spy.loads);
+    try std.testing.expectEqual(0, harness.null_platform.webview_count);
+    _ = try port.open_fn(port.context, 4, "https://example.com/", bounds);
+    try harness.null_platform.finishDialog(host.recovery_dialog.?, .selected, "", .primary);
+    runtime.adoptDialogResults();
+    try std.testing.expectEqual(2, Spy.loads);
+    try std.testing.expectEqual(0, Spy.beside);
 }
 
 test "Windows window chrome Application test roots" {

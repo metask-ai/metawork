@@ -4918,7 +4918,9 @@ function instanceEffectsViolations(source) {
 function runnerPermissions(source) {
   const match = source
     .replace(/\/\/[^\n]*/g, "")
-    .match(/\.security\s*=\s*\.\{\s*\.permissions\s*=\s*&\.\{([^}]*)\}/);
+    .match(
+      /fn securityPolicy\([^)]*\) native_sdk\.SecurityPolicy \{\s*return \.\{\s*\.permissions\s*=\s*&\.\{([^}]*)\}/,
+    );
   return match
     ? match[1]
         .split(",")
@@ -4968,6 +4970,11 @@ test("the Runtime grants reach only openPath and the five updater requests", () 
     runnerPermissions(read("src/app.zig")),
   );
   assert.match(read("src/app.zig"), /\.js_window_api = false,/);
+  // The runner is given that policy itself.
+  assert.match(
+    read("src/app.zig"),
+    /runner\.runWithOptions\([\s\S]*?\n        \.security = securityPolicy\(app\.automation\.allowedOrigins\(bridge_api\.policy\.origins\(mode\)\)\),\n    \}, init\);/,
+  );
   const policy = read("src/bridge/policy.zig");
   assert.deepEqual(builtinBridgeCommands(policy), sdkUpdaterRequests);
   assert.match(
@@ -5039,10 +5046,80 @@ test("the Runtime grants reach only openPath and the five updater requests", () 
   );
   assert.deepEqual(
     runnerPermissions(
-      '.security = .{\n    .permissions = &.{ native_sdk.security.permission_filesystem, "window" },',
+      'fn securityPolicy(main_origins: []const []const u8) native_sdk.SecurityPolicy {\n    return .{\n    .permissions = &.{ native_sdk.security.permission_filesystem, "window" },',
     ),
     ["native_sdk.security.permission_filesystem", '"window"'],
   );
+});
+
+test("only Application's web pages are child WebViews, without a Bridge", () => {
+  const owner = "src/app/web_pages.zig";
+  const production = (file) =>
+    read(file)
+      .split(/\n(?:const Fixture = struct|test ")/u, 1)[0]
+      .replace(/\/\/[^\n]*/g, "");
+  // The SDK's view calls take any label, `main` included, so one owner makes
+  // them, and only for its own fixed labels.
+  const viewCalls =
+    /\.(?:createView|updateView|closeView|focusView|webViewAction|createShellViews)\(/u;
+  for (const file of zigFiles("src/"))
+    if (file !== owner)
+      assert.doesNotMatch(read(file).split(/\ntest "/u, 1)[0], viewCalls, file);
+  const pages = production(owner);
+  for (const [, label] of pages.matchAll(
+    /\.(?:updateView|closeView|webViewAction)\(window_id, ([^,)]+)/gu,
+  ))
+    assert.equal(label, "labels[index]");
+  assert.deepEqual(
+    [...pages.matchAll(/\.label = (\S+),/gu)].map(([, label]) => label),
+    ["label", "labels[index]"],
+  );
+  assert.deepEqual(
+    [...pages.matchAll(/\.bridge_enabled = (\w+)/gu)].map(([, on]) => on),
+    ["false"],
+  );
+  assert.match(
+    pages,
+    /std\.fmt\.comptimePrint\("web-page-\{d\}", \.\{number\}\)/u,
+  );
+  // What a page reports is told to the Renderer and recorded nowhere.
+  assert.doesNotMatch(pages, /log|std\.debug|writeFile/u);
+  assert.match(
+    read("src/app.zig"),
+    /\.navigation = \.\{ \.allowed_origins = main_origins \},[\s\S]*?\.webviews = &web_pages\.policies,/u,
+  );
+  // The SDK also tells the main page itself, naming views: the Renderer
+  // takes Application's event alone.
+  const sdkPageEvents =
+    /webview:(?:navigate|new-window)|\bon(?:<[^>]*>)?\(\s*["'`]download["'`]/u;
+  for (const file of filesWithExtensions("frontend/src/", [".ts", ".tsx"]))
+    assert.doesNotMatch(read(file), sdkPageEvents, file);
+  assert.match('bridge.on<unknown>("download", consume)', sdkPageEvents);
+  // A request names a page, never a view.
+  const requests = [
+    ...read("src/bridge/handlers.zig").matchAll(
+      /pub const WebPage\w+ = struct \{([^}]*)\};/gu,
+    ),
+  ];
+  assert.equal(requests.length, 5);
+  for (const [, fields] of requests)
+    for (const [, field] of fields.matchAll(/(\w+):/gu))
+      assert.ok(
+        [
+          "generation",
+          "pageId",
+          "url",
+          "bounds",
+          "action",
+          "x",
+          "y",
+          "width",
+          "height",
+          "scale",
+        ].includes(field),
+        field,
+      );
+  assert.match("runtime.updateView(1, label, patch)", viewCalls);
 });
 
 test("Host URL handoff preserves denied WebView navigation", () => {

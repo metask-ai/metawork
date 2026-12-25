@@ -7,7 +7,7 @@
 
 ## 1. Bridge 定位
 
-Bridge 是 Renderer 与 Host 之间唯一的产品命令和 Product projection 边界，承运两类 surface。产品命令面：验证调用来源与启动窗口 identity、严格解码 payload、把合法输入转换为产品命令、dispatch 给 Product 中对应 owner、编码 typed result，并通过 Snapshot/Event 运输发布产品投影；Bridge 不决定 Task 是否可以运行、Workspace 是否有效、Agent 是否应取消、credential 是否可以替换或历史如何持久化，这些判断必须由 Product 内对应 owner 完成。受限平台 capability 面只承运已登记的 window-chrome bootstrap 与 external-link handoff capability，dispatch 给 Application 执行，原生行为与真实状态由 Native SDK/OS 拥有。两面共用同一 transport、origin policy 与 source/window authority，不共用数据面；新增平台面 command 必须与 capability seam 同级登记（identity、SDK 缺口、删除条件），不因该面已存在而豁免。
+Bridge 是 Renderer 与 Host 之间唯一的产品命令和 Product projection 边界，承运两类 surface。产品命令面：验证调用来源与启动窗口 identity、严格解码 payload、把合法输入转换为产品命令、dispatch 给 Product 中对应 owner、编码 typed result，并通过 Snapshot/Event 运输发布产品投影；Bridge 不决定 Task 是否可以运行、Workspace 是否有效、Agent 是否应取消、credential 是否可以替换或历史如何持久化，这些判断必须由 Product 内对应 owner 完成。受限平台 capability 面只承运已登记的 window-chrome bootstrap、external-link handoff 与右侧栏网页 capability，dispatch 给 Application 执行，原生行为与真实状态由 Native SDK/OS 拥有。两面共用同一 transport、origin policy 与 source/window authority，不共用数据面；新增平台面 command 必须与 capability seam 同级登记（identity、SDK 缺口、删除条件），不因该面已存在而豁免。
 
 Renderer 的可信定位与 Native SDK WebView UI/input 边界以[高层架构](architecture.md#31-renderer)为准。Bridge 的严格 command catalog、runtime decode、source/window 校验、CAS 与 Product admission 用于维护 owner、处理陈旧 UI 状态、隔离实现错误并拒绝畸形输入。本地路径等输入只有在具体领域合同明确登记时才能通过容量有界的 typed command 转交，Host 仍独立校验文件类型、范围、当前 authority 与生命周期；这不形成 generic file、process 或 OS action command。
 
@@ -87,6 +87,26 @@ minimize 使用 Native SDK Runtime API；尚未正式覆盖的 maximize/restore�
 Windows 窗口按钮执行前读取 SDK 当前窗口事实：connect/refresh 要求主窗口仍打开，允许已隐藏；minimize、toggle 与 user-close 还要求未隐藏。Runtime、窗口或 binding 不可用时返回错误，不投影虚假的 maximized=false。旧 generation、错误 identity 仍在 Bridge 拒绝；失败不重试、不重放。disconnect 不新增 Runtime/可见性要求；托盘 Open/Quit 保留 SDK 流程。close ACK 只表示投递，不能撤销此前受理的 OS 请求。这些 Windows 前提不扩展到 macOS 原有按钮路径。SDK 原生标题栏手势的输入与生命周期由 SDK/OS 负责。
 
 外部链接只通过 `metawork.host.links.openExternal` 打开。payload 精确为 `{ url }`，URL 的 UTF-8 长度上限为 4096 bytes；Host 在已连接的启动窗口与主线程上重新校验，只接受不含空白、控制字符、反斜杠或 userinfo 的绝对 `http`/`https` URL，以及非空且不含 CR/LF 注入的 `mailto` URL。结果精确为 `{ outcome: "opened" | "rejected" | "unavailable" }`：`opened` 只表示系统 handler 已接收请求，`rejected` 表示目标不满足闭合策略，`unavailable` 表示平台能力或系统 handler 失败。结构错误、额外字段、不可信 origin、未连接或错误 window 仍是 Bridge error。该命令不允许 `file`、自定义 scheme、相对地址、任意导航、URL 日志、重试或 fallback；Renderer 必须在点击时同步阻止 WebView 默认导航，严格解码结果，并把非 `opened` 与 transport failure 就地呈现。
+
+## 右侧栏的网页
+
+右侧栏的网页由 Application 管理（[高层架构](architecture.md#35-native-sdk)），Renderer 经 `metawork.host.webPages.open/place/act/close` 提请求。四个命令都是同步命令，在当前连接、启动窗口与主线程上执行，payload 都带 `generation` 与 `pageId`：前者是当前连接代次，后者是 Renderer 给标签的非零 canonical decimal u64 string，在一次连接内不重复使用。payload 没有原生视图的字段，多余字段按结构错误拒绝。
+
+- `open`：`{ generation, pageId, url, bounds }`。`url` 按外部链接的规则重新检查，且只收 `http`/`https`。Application 已有这个网页时换到新网址，没有时新建，超过 6 个就先释放最久没看的那个。新建的网页是隐藏的，由 `place` 显示。
+- `place`：`{ generation, pageId, bounds }`。`bounds` 为 null 时隐藏；否则显示在这个位置，并隐藏其他网页。请求按发出的顺序执行，以最后一次为准。网页还没有内容、没能打开或进程已退出时，Application 只记下位置，不显示。
+- `act`：`{ generation, pageId, action }`，`action = back | forward | reload | stop`。没有内容可刷新时，`reload` 重新检查并打开没能打开的那个网址。
+- `close`：`{ generation, pageId }`。
+
+`bounds` 精确为 `{ x, y, width, height, scale }`：前四项是界面的 CSS 像素，有限且非负，宽高至少为 1；`scale` 是界面的 `devicePixelRatio`，Application 用它和窗口的缩放换算成窗口坐标。结果精确为 `{ outcome }`，`outcome = accepted | rejected | missing | unavailable`：已受理、网址不合规则、Application 没有这个网页、平台没做成。`accepted` 只表示受理，结果以事件为准。`unavailable` 时 Host 记一条 `bridge.command_failed`，不含网址。
+
+`metawork:web-page` event 带 `generation`、`pageId` 与 `kind`，字段随 `kind` 精确变化：
+
+- `state`：`{ address, title, loading, canGoBack, canGoForward, problem }`，是这个网页的完整状态。`address` 按顺序取：没能打开或进程退出时是那个网址；`open` 或重试要求的网址还在加载时是目标网址；否则是正在显示的网页的网址，网页自己跳转时等新网页打开后才变。拿不到时为 null，不用旧网址代替。`title` 放不下时为空。`problem = null | network | host_not_found | timeout | certificate | other | ended`，`ended` 表示进程已退出。
+- `new_window`：`{ address }`，网页要开新窗口，网址已按 `open` 的规则检查。
+- `download_refused`：网页要下载文件，已拒绝。Application 只在能确认属于这个网页时发出。
+- `released`：Application 为别的网页腾出位置，已关闭这个网页；Renderer 在再次显示它的标签时重新 `open`。
+
+Renderer 严格解码，只接受当前代次和自己还有的 `pageId`。连接断开、被替换，或新的界面文档调用 `metawork.host.windowChrome.connect` 时，Application 关闭全部网页，不逐个发事件。网址与标题不进日志、Snapshot 和历史。Renderer 不监听 SDK 直接发给界面的 `webview:navigate`、`webview:new-window` 与 `download`。
 
 ## 工作区与项目
 

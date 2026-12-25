@@ -2163,6 +2163,31 @@ export const enUS = {
     "Connector information reflects tool selection at task creation, not current connection status. Approval mode shows the current conversation setting.",
   "conversation.context_usage": "Context usage",
   "conversation.context_usage_summary": "{percent} used · {used} / {total}",
+  "web_page.open": "Open a web page",
+  "web_page.title": "Web page",
+  "web_page.new_tab": "New page",
+  "web_page.back": "Back",
+  "web_page.forward": "Forward",
+  "web_page.reload": "Reload",
+  "web_page.stop": "Stop loading",
+  "web_page.address": "Web address",
+  "web_page.address_placeholder": "Enter a web address",
+  "web_page.open_in_browser": "Open in browser",
+  "web_page.not_address":
+    "That isn’t a web address. Enter one, such as example.com.",
+  "web_page.download_refused":
+    "Files can’t be downloaded here. Open the page in your browser to download.",
+  "web_page.problem.network":
+    "Couldn’t connect to this site. Check your network and try again.",
+  "web_page.problem.host_not_found":
+    "Couldn’t find this site. Check that the address is right.",
+  "web_page.problem.timeout": "The site took too long to respond.",
+  "web_page.problem.certificate":
+    "This site’s security certificate has a problem, so it wasn’t opened.",
+  "web_page.problem.other": "Couldn’t open this page.",
+  "web_page.problem.ended": "This page closed unexpectedly.",
+  "web_page.retry": "Retry",
+  "web_page.load_again": "Reload",
   "task_panel.tabs": "Open items",
   "task_panel.resize_file_tree": "Resize file tree",
   "task_panel.show_file_tree": "Show file tree",

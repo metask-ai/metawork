@@ -11,6 +11,7 @@ import {
   type FileMenuHandler,
 } from "../components/FileMenu.tsx";
 import { performFileMenuAction } from "../features/tasks/reply-files.ts";
+import type { MarkdownWebLink } from "../components/ai/Markdown.tsx";
 import { Message } from "../components/ai/Message.tsx";
 import { InboxHandoffProvider } from "../features/inbox/InboxHandoff.tsx";
 import type { HandoffDraft } from "../stores/handoff-drafts.ts";
@@ -67,6 +68,7 @@ import { Icon } from "../components/ui/Icon.tsx";
 import { DiagnosticDisclosure } from "../components/ui/DiagnosticDisclosure.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { Tooltip } from "../components/ui/tooltip.tsx";
+import { useEventCallback } from "../components/ui/useEventCallback.ts";
 import { AccountAvatar } from "../features/account/AccountAvatar.tsx";
 import { AccountIdentity } from "../features/account/AccountIdentity.tsx";
 import { ConnectionFailureScreen } from "../features/connection/ConnectionFailureScreen.tsx";
@@ -121,6 +123,7 @@ import {
 } from "../features/tasks/OutputFilters.tsx";
 import { useTaskPanel } from "../features/task-panel/hooks.ts";
 import { TaskSidePanel } from "../features/task-panel/TaskSidePanel.tsx";
+import { webPageAddress } from "../features/task-panel/web-page-address.ts";
 import {
   MediaLightbox,
   type MediaViewerTarget,
@@ -145,6 +148,7 @@ import {
   useHostCommandsPending,
 } from "../services/react/host-command.ts";
 import { reportRendererError } from "../services/renderer-errors.ts";
+import { desktopPlatform } from "../platform/keyboard.ts";
 import { snapshotStore } from "../stores/snapshot.ts";
 import { snapshotWriter } from "../stores/snapshot-writer.ts";
 import { AppProvider } from "./provider.tsx";
@@ -472,6 +476,23 @@ function AppContent() {
   const markdownWebLink = useMemo(
     () => ({ failedLabel: t("link.open_failed"), onOpen: openExternalLink }),
     [openExternalLink, t],
+  );
+  // A web link of the conversation opens beside it; with Ctrl (Command on
+  // macOS), and for mail, it goes to the system browser like any other.
+  const openWebPage = useEventCallback(taskPanel.openWebPage);
+  const conversationWebLink = useMemo<MarkdownWebLink>(
+    () => ({
+      failedLabel: t("link.open_failed"),
+      onOpen: (href, event) => {
+        const system =
+          desktopPlatform() === "macos" ? event.metaKey : event.ctrlKey;
+        const address = system ? null : webPageAddress(href);
+        return address && openWebPage(address, event.currentTarget)
+          ? Promise.resolve(true)
+          : openExternalLink(href);
+      },
+    }),
+    [openExternalLink, openWebPage, t],
   );
   useEffect(() => {
     if (typeof document === "undefined" || typeof window === "undefined")
@@ -829,14 +850,11 @@ function AppContent() {
     search.hostQuery,
     search.cursor,
   ]);
-  // The native shortcut that opens Settings (app/navigation.ts).
+  // The native shortcuts (app/navigation.ts).
   useEffect(() => {
     if (!client.available()) return;
-    return client.onShortcut((detail) => {
-      if (detail.id !== "settings.open") return;
-      navigation.settingsShortcut();
-    });
-  }, [client, navigation.settingsShortcut]);
+    return client.onShortcut((detail) => navigation.shortcut(detail.id));
+  }, [client, navigation.shortcut]);
   useEffect(() => {
     if (
       !snapshot.newTaskAdmission.available ||
@@ -1397,6 +1415,7 @@ function AppContent() {
           <TaskSidePanel
             panel={taskPanel}
             webLink={markdownWebLink}
+            onOpenInBrowser={openExternalLink}
             listSearch={listSearch}
             outputs={
               showEmptyOutputs ? (
@@ -1579,7 +1598,7 @@ function AppContent() {
                 renderRunSupplement={renderRunSupplement}
                 connectorNames={connectorNames}
                 localSubmissions={localReadingInputs}
-                webLink={markdownWebLink}
+                webLink={conversationWebLink}
                 snapshotReceivedAt={appState.snapshotReceivedAt}
                 requestingStop={composerState.submission.requestingStop}
                 onShowOutputs={taskPanel.showOutputs}

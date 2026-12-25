@@ -31,6 +31,7 @@ import {
   parseNativePackageMetadata,
   requireSingleMacosExecutableArchitecture,
   verifyMacosMinimumSystemVersion,
+  verifyTransportSecurity,
 } from "./package-macos.mjs";
 
 const fingerprint = "0123456789ABCDEF0123456789ABCDEF01234567";
@@ -204,6 +205,35 @@ test("DMG root permits only the required items", async () => {
   } finally {
     rmSync(mount, { recursive: true, force: true });
   }
+});
+
+test("the package lets web content load http, and nothing else", () => {
+  verifyTransportSecurity('{"NSAllowsArbitraryLoadsInWebContent":true}\n');
+  for (const extracted of [
+    "{}",
+    '{"NSAllowsArbitraryLoadsInWebContent":false}',
+    '{"NSAllowsArbitraryLoads":true}',
+    '{"NSAllowsArbitraryLoadsInWebContent":true,"NSAllowsArbitraryLoads":true}',
+  ])
+    assert.throws(
+      () => verifyTransportSecurity(extracted),
+      /NSAppTransportSecurity is/u,
+    );
+  // The manifest names the file that says so, for the packager to merge.
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  assert.match(
+    readFileSync(path.join(root, "app.zon"), "utf8"),
+    /\.info_plist = \.\{ \.macos = "packaging\/macos\/Info\.plist" \},/u,
+  );
+  const [, body] = readFileSync(
+    path.join(root, "packaging/macos/Info.plist"),
+    "utf8",
+  ).match(/<dict>([\s\S]*)<\/dict>/u);
+  assert.deepEqual(body.match(/<(?:key|true|false|string)[^\n]*/gu), [
+    "<key>NSAppTransportSecurity</key>",
+    "<key>NSAllowsArbitraryLoadsInWebContent</key>",
+    "<true/>",
+  ]);
 });
 
 test(

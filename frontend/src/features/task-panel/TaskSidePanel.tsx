@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import type { MarkdownWebLink } from "../../components/ai/Markdown.tsx";
 import { useI18n } from "../../i18n/context.ts";
+import { useStore } from "../../stores/react/use-store.ts";
 import { FileChangesView } from "./FileChangesView.tsx";
 import {
   FilePreviewRefreshAction,
@@ -9,6 +10,7 @@ import {
 } from "./FilePreviewView.tsx";
 import { taskPanelFile, type TaskPanelControl } from "./hooks.ts";
 import { TaskPanel } from "./TaskPanel.tsx";
+import { WebPageView } from "./WebPageView.tsx";
 import { WorkspaceFileTree } from "./WorkspaceFileTree.tsx";
 
 /**
@@ -20,11 +22,14 @@ import { WorkspaceFileTree } from "./WorkspaceFileTree.tsx";
 export function TaskSidePanel({
   panel,
   webLink,
+  onOpenInBrowser,
   outputs,
   listSearch,
 }: {
   panel: TaskPanelControl;
   webLink: MarkdownWebLink;
+  /** Hands an address to the system browser; false when it could not. */
+  onOpenInBrowser: (address: string) => Promise<boolean>;
   /** Every output of the Task, one kind of row whatever made it. */
   outputs: ReactNode;
   listSearch: ReactNode;
@@ -32,6 +37,7 @@ export function TaskSidePanel({
   const { t } = useI18n();
   const { target, previews, views, fileChanges } = panel;
   const panelTarget = target.target;
+  const webPages = useStore(panel.webPages);
   const activePreview =
     target.activeTab && target.activeTab.kind !== "review"
       ? previews.resources[target.activeTab.tabId]
@@ -78,9 +84,11 @@ export function TaskSidePanel({
         ? t("file_changes.review")
         : panelTarget.kind === "outputs"
           ? t("outputs.title")
-          : previewMatchesTarget && filePreviewViewState
-            ? filePreviewViewState.selected.displayPath
-            : t("file_preview.title");
+          : panelTarget.kind === "web"
+            ? t("web_page.title")
+            : previewMatchesTarget && filePreviewViewState
+              ? filePreviewViewState.selected.displayPath
+              : t("file_preview.title");
   return (
     <TaskPanel
       title={title}
@@ -102,6 +110,14 @@ export function TaskSidePanel({
         />
       }
       fileOf={taskPanelFile}
+      webPageOf={(tab) =>
+        tab.kind === "web" ? webPages[tab.pageId] : undefined
+      }
+      onOpenWebPage={
+        panel.webPagesAvailable
+          ? (opener) => panel.openWebPage(null, opener)
+          : undefined
+      }
       tabs={target.session.tabs}
       activeTabId={target.session.activeTabId}
       actions={
@@ -125,6 +141,13 @@ export function TaskSidePanel({
         outputs
       ) : panelTarget.kind === "empty" ? (
         <p className="task-panel-empty">{t("task_panel.empty")}</p>
+      ) : panelTarget.kind === "web" ? (
+        <WebPageView
+          key={panelTarget.pageId}
+          pages={panel.webPages}
+          pageId={panelTarget.pageId}
+          onOpenInBrowser={onOpenInBrowser}
+        />
       ) : previewMatchesTarget && filePreviewViewState ? (
         <FilePreviewView
           key={activePreview?.tabId}
