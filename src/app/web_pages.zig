@@ -113,6 +113,12 @@ const Page = struct {
         return if (text.len != 0) text.slice() else null;
     }
 
+    /// The title of the page shown, or of the one whose process ended. What
+    /// could not be opened has none, and does not go by the page before.
+    fn name(self: *const Page) []const u8 {
+        return if (self.presentable or self.problem == .ended) self.title.slice() else "";
+    }
+
     /// A load the user asked for by address starts.
     fn request(self: *Page, url: []const u8) void {
         self.requested.set(url);
@@ -330,7 +336,7 @@ pub const Pages = struct {
     fn report(self: *Pages, page: *const Page) void {
         self.sink.emit_fn(self.sink.context, page.id, .{ .state = .{
             .address = page.address(),
-            .title = page.title.slice(),
+            .title = page.name(),
             .loading = page.loading,
             .can_go_back = page.can_go_back,
             .can_go_forward = page.can_go_forward,
@@ -466,6 +472,7 @@ const Fixture = struct {
             .window_id = window_id,
             .label = labels[self.pages.find(id).?],
             .url = url,
+            .title = if (url.len != 0) "Shown" else "",
             .can_go_back = false,
             .can_go_forward = false,
             .loading = loading,
@@ -563,6 +570,8 @@ test "web pages hide a load that failed and show the next one that arrives" {
     try std.testing.expect(!view.visible);
     try std.testing.expectEqual(web_page.Problem.host_not_found, f.last().problem.?);
     try std.testing.expectEqualStrings("https://missing.example/", f.last().address.?);
+    // Nor does its tab go by the title of the page before.
+    try std.testing.expectEqualStrings("", f.last().title);
 
     // Reload has no page to reload: it asks for the address again.
     _ = try f.act(1, .reload);
@@ -574,6 +583,7 @@ test "web pages hide a load that failed and show the next one that arrives" {
     f.report(1, "https://example.com/", true, null);
     try std.testing.expect(!view.visible);
     try std.testing.expectEqualStrings("https://missing.example/", f.last().address.?);
+    try std.testing.expectEqualStrings("", f.last().title);
     _ = try f.act(1, .stop);
     f.report(1, "https://example.com/", false, null);
     try std.testing.expect(!view.visible);
@@ -581,6 +591,7 @@ test "web pages hide a load that failed and show the next one that arrives" {
     f.report(1, "https://example.com/", true, null);
     f.report(1, "https://missing.example/", true, null);
     try std.testing.expect(view.visible);
+    try std.testing.expectEqualStrings("Shown", f.last().title);
     _ = try f.act(1, .reload);
     try std.testing.expectEqual(native_sdk.WebViewAction.reload, f.harness.null_platform.last_webview_action.?);
 
@@ -625,6 +636,7 @@ test "web pages report the end of their process and load again in place" {
     try std.testing.expect(!f.view(1).?.visible);
     try std.testing.expectEqual(web_page.Problem.ended, f.last().problem.?);
     try std.testing.expectEqualStrings("https://example.com/a", f.last().address.?);
+    try std.testing.expectEqualStrings("Shown", f.last().title);
     _ = try f.act(1, .reload);
     try std.testing.expectEqualStrings("https://example.com/a", f.view(1).?.url);
     f.report(1, "https://example.com/a", true, null);
