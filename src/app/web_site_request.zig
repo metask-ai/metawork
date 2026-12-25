@@ -75,17 +75,11 @@ pub const Request = struct {
     loads_page: bool,
 };
 
-/// A file beside the only one a site serves. It is answered as one that is
-/// not there, whether or not it is: a page is not to learn which.
-pub const Beside = struct {
-    /// Decoded, as `Request.path` is.
-    path: []const u8,
-    loads_page: bool,
-};
-
 pub const Outcome = union(enum) {
     serve: Request,
-    beside: Beside,
+    /// A file beside the only one a site serves, answered as one that is not
+    /// there. Whether it is, nobody looks.
+    beside,
     refuse: Status,
 };
 
@@ -128,10 +122,8 @@ pub fn judge(head: []const u8, site: Site, path_storage: *[max_decoded_bytes]u8)
     // The decoded name, whole and to the letter: no other spelling of it,
     // and nothing beside it.
     if (site.only) |name| if (!std.mem.eql(u8, path, name)) {
-        const loads_page = headers.loadsPage() orelse false;
         // A browser asks for this one by itself.
-        if (!loads_page and std.mem.eql(u8, path, "favicon.ico")) return .{ .refuse = .not_found };
-        return .{ .beside = .{ .path = path, .loads_page = loads_page } };
+        return if (std.mem.eql(u8, path, "favicon.ico")) .{ .refuse = .not_found } else .beside;
     };
     return .{
         .serve = .{
@@ -611,8 +603,11 @@ test "web site request: a site of one file serves that name to the letter and no
     }) |target| {
         const head = try std.mem.concat(testing.allocator, u8, &.{ "GET ", target, " HTTP/1.1\r\nHost: 127.0.0.1:20001\r\n\r\n" });
         defer testing.allocator.free(head);
-        const outcome = judge(head, site, &storage);
-        try testing.expect(outcome == .beside or std.meta.eql(outcome, Outcome{ .refuse = .not_found }));
+        switch (judge(head, site, &storage)) {
+            .beside => {},
+            .refuse => |status| try testing.expectEqual(.not_found, status),
+            .serve => return error.TestUnexpectedResult,
+        }
     }
 }
 
@@ -622,13 +617,12 @@ test "web site request: a one-file site tells what its page asks for beside it f
     const image = "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: image\r\n";
     const navigation = "Sec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n";
     const frame = "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: iframe\r\n";
-    try testing.expectEqualStrings("img/图 1.png", judge(headFor("GET /img/%E5%9B%BE%201.png HTTP/1.1", image), site, &storage).beside.path);
-    for ([_]struct { []const u8, bool }{
-        .{ headFor("GET /b.css HTTP/1.1", image), false },
-        .{ headFor("GET /b.html HTTP/1.1", frame), false },
-        .{ headFor("GET /b.html HTTP/1.1", navigation), true },
-        .{ headFor("GET /b.css HTTP/1.1", ""), false },
-    }) |case| try testing.expectEqual(case[1], judge(case[0], site, &storage).beside.loads_page);
+    for ([_][]const u8{
+        headFor("GET /img/%E5%9B%BE%201.png HTTP/1.1", image),
+        headFor("GET /b.html HTTP/1.1", frame),
+        headFor("GET /b.html HTTP/1.1", navigation),
+        headFor("GET /b.css HTTP/1.1", ""),
+    }) |head| try testing.expectEqual(Outcome.beside, judge(head, site, &storage));
     // The browser's own request, and what no site would serve.
     for ([_][]const u8{
         headFor("GET /favicon.ico HTTP/1.1", image),

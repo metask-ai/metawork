@@ -31,13 +31,6 @@ const problems = [
 /** Why a page is not shown; `ended` is a page whose process ended. */
 export type WebPageProblem = (typeof problems)[number];
 
-const besides = ["absent", "withheld"] as const;
-/**
- * What a page that may read its file alone has asked for beside it, and was
- * refused: only files that are not there, or one that is.
- */
-export type WebPageBeside = (typeof besides)[number];
-
 const outcomes = ["accepted", "rejected", "missing", "unavailable"] as const;
 export type WebPageOutcome = (typeof outcomes)[number];
 
@@ -52,8 +45,8 @@ export type WebPageState = {
    * serves it from is not told.
    */
   file: string | null;
-  /** Null while the page has asked for nothing beside its file. */
-  beside: WebPageBeside | null;
+  /** It may read its file alone, and asked for one beside it. */
+  incomplete: boolean;
   title: string;
   loading: boolean;
   canGoBack: boolean;
@@ -97,7 +90,7 @@ export function decodeWebPageEvent(value: unknown): WebPageEvent {
         ...identity,
         "address",
         "file",
-        "beside",
+        "incomplete",
         "title",
         "loading",
         "canGoBack",
@@ -113,10 +106,7 @@ export function decodeWebPageEvent(value: unknown): WebPageEvent {
               ? null
               : stringValue(item.address, "$.address"),
           file: item.file === null ? null : stringValue(item.file, "$.file"),
-          beside:
-            item.beside === null
-              ? null
-              : enumValue(item.beside, "$.beside", besides),
+          incomplete: booleanValue(item.incomplete, "$.incomplete"),
           title: stringValue(item.title, "$.title"),
           loading: booleanValue(item.loading, "$.loading"),
           canGoBack: booleanValue(item.canGoBack, "$.canGoBack"),

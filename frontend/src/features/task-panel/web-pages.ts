@@ -1,7 +1,6 @@
 import type { FileActionState, FileTarget } from "../../contracts/contracts.ts";
 import type {
   WebPageAction,
-  WebPageBeside,
   WebPageBounds,
   WebPageEvent,
   WebPageOutcome,
@@ -50,8 +49,8 @@ export type WebPage = {
   readonly address: string | null;
   /** The Workspace file the page shows, by its path; the Host says which. */
   readonly file: string | null;
-  /** What the page asked for beside that file, which it may not read. */
-  readonly beside: WebPageBeside | null;
+  /** The page asked for a file beside that one, which it may not read. */
+  readonly incomplete: boolean;
   readonly title: string;
   readonly loading: boolean;
   readonly canGoBack: boolean;
@@ -98,7 +97,7 @@ function shownAs(wanted: Wanted): Pick<WebPage, "address" | "file"> {
 const blank: WebPage = {
   address: null,
   file: null,
-  beside: null,
+  incomplete: false,
   title: "",
   loading: false,
   canGoBack: false,
@@ -348,7 +347,7 @@ export class WebPages {
           if (this.#placed?.pageId === pageId) this.#placed = null;
           this.#update(entry, {
             ...shownAs(wanted),
-            beside: null,
+            incomplete: false,
             loading: false,
             canGoBack: false,
             canGoForward: false,

@@ -11595,9 +11595,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   line-height: 1.5;
   color: var(--ui-content-muted);
 }
-.web-page-notice[data-empty] {
-  visibility: hidden;
-}
 /* The Host shows the page over exactly this box. */
 .web-page-area {
   display: grid;

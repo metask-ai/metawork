@@ -102,7 +102,7 @@ Windows 窗口按钮执行前读取 SDK 当前窗口事实：connect/refresh 要
 
 `metawork:web-page` event 带 `generation`、`pageId` 与 `kind`，字段随 `kind` 精确变化：
 
-- `state`：`{ address, file, beside, title, loading, canGoBack, canGoForward, problem }`，是这个网页的完整状态。网页正在显示（或正在加载、没能打开）`openFile` 打开的文件，或者同一网站里的另一个文件时，`file` 是它在 Workspace 里的相对路径，`address` 为 null，`title` 为空；是不是这个文件由 Application 按真实网址判断。其他时候 `file` 为 null。`beside = null | absent | withheld` 只在 `file` 非空、网页没有出错，而且这个网页只能读到它自己时才可能非空：`absent` 表示它向旁边要过文件，但都不存在；`withheld` 表示其中有存在的，网页在这里显示不全。不带文件名、路径和数量。两者分开，是因为 Renderer 要给它们留同样的位置，见 [UI 设计规范](ui-design.md#111-网页标签)。`address` 按顺序取：没能打开或进程退出时是那个网址；`open` 或重试要求的网址还在加载时是目标网址；否则是正在显示的网页的网址，网页自己跳转时等新网页打开后才变。拿不到时为 null，不用旧网址代替。`title` 放不下时为空。`problem = null | network | host_not_found | timeout | certificate | other | ended`，`ended` 表示进程已退出。
+- `state`：`{ address, file, incomplete, title, loading, canGoBack, canGoForward, problem }`，是这个网页的完整状态。网页正在显示（或正在加载、没能打开）`openFile` 打开的文件，或者同一网站里的另一个文件时，`file` 是它在 Workspace 里的相对路径，`address` 为 null，`title` 为空；是不是这个文件由 Application 按真实网址判断。其他时候 `file` 为 null。`incomplete` 只在 `file` 非空、网页没有出错时才可能为 true：这个网页只能读到它自己，并且向旁边要过文件。不表示那个文件存在，也不带文件名、路径和数量。`address` 按顺序取：没能打开或进程退出时是那个网址；`open` 或重试要求的网址还在加载时是目标网址；否则是正在显示的网页的网址，网页自己跳转时等新网页打开后才变。拿不到时为 null，不用旧网址代替。`title` 放不下时为空。`problem = null | network | host_not_found | timeout | certificate | other | ended`，`ended` 表示进程已退出。
 - `new_window`：`{ address }`，网页要开新窗口，网址已按 `open` 的规则检查。
 - `file_window`：`{ file }`，显示文件的网页要为同一网站里的另一个文件开新窗口。`file` 是 Workspace 相对路径，不是授权；Renderer 按打开这个文件重新请求。
 - `download_refused`：网页要下载文件，已拒绝。Application 只在能确认属于这个网页时发出。

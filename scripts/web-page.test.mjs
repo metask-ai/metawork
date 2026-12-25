@@ -139,7 +139,7 @@ const state = (pageId, value = {}) => ({
   state: {
     address: "https://example.com/",
     file: null,
-    beside: null,
+    incomplete: false,
     title: "",
     loading: false,
     canGoBack: false,
@@ -372,8 +372,8 @@ test("a file the Host does not show says why, and is asked for again", async () 
   await settle();
   assert.equal(pages.get()[id].problem, null);
   // What it was told of the file's page before goes with it.
-  pages.receive(onFile(id, "site/report.html", { beside: "withheld" }));
-  assert.equal(pages.get()[id].beside, "withheld");
+  pages.receive(onFile(id, "site/report.html", { incomplete: true }));
+  assert.equal(pages.get()[id].incomplete, true);
   // The Host gave the page up. What a page shows next is judged anew: a file
   // that may no longer be read is refused, and none stays on show.
   fake.take();
@@ -386,7 +386,7 @@ test("a file the Host does not show says why, and is asked for again", async () 
     [["openFile", report]],
   );
   assert.equal(pages.get()[id].problem, "restricted");
-  assert.equal(pages.get()[id].beside, null);
+  assert.equal(pages.get()[id].incomplete, false);
 });
 
 test("a page asks for a window on a file by its path", () => {
@@ -441,7 +441,7 @@ test("web page events are read strictly", () => {
       kind: "state",
       address: null,
       file: "site/季报.html",
-      beside: "withheld",
+      incomplete: true,
       title: "",
       loading: true,
       canGoBack: false,
@@ -455,7 +455,7 @@ test("web page events are read strictly", () => {
       state: {
         address: null,
         file: "site/季报.html",
-        beside: "withheld",
+        incomplete: true,
         title: "",
         loading: true,
         canGoBack: false,
