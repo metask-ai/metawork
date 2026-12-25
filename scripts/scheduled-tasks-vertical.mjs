@@ -51,6 +51,7 @@ export async function runScheduledTasksVertical({
   const definition = async (title, recurrence) => ({
     title,
     modelSelection: await modelSelection(),
+    reasoningEffort: null,
     approvalMode: "manual",
     input: { kind: "text", text: title },
     recurrence,

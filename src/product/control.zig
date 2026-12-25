@@ -53,6 +53,7 @@ pub const ScheduledTaskTimeZone = runtime_impl.ScheduledTaskTimeZone;
 pub const ScheduledTaskCalendarFrequency = runtime_impl.ScheduledTaskCalendarFrequency;
 pub const ScheduledTaskBindingInput = runtime_impl.ScheduledTaskBindingInput;
 pub const ScheduledTaskDefinitionInput = runtime_impl.ScheduledTaskDefinitionInput;
+pub const ScheduledTaskEffort = runtime_impl.ScheduledTaskEffort;
 pub const AppDirectories = runtime_impl.AppDirectories;
 pub const SensitivePlace = runtime_impl.SensitivePlace;
 pub const sensitive_places = runtime_impl.sensitive_places;

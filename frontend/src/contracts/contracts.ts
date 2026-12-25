@@ -928,6 +928,8 @@ export type ScheduledTaskBinding = {
   modelRef: ModelRef;
   sourceGeneration: string;
   protocol: Protocol;
+  /** The effort the plan's next run uses; null when the model offers none. */
+  reasoningEffort: ReasoningEffort | null;
 };
 export type ScheduledTaskStoredBinding = {
   status: "bound";
@@ -997,6 +999,8 @@ export type ScheduledTaskView = {
 export type ScheduledTaskMutation = {
   title: string;
   modelSelection: NewTaskModelSelectionIntent | null;
+  /** The effort picked in the form; null when none was. */
+  reasoningEffort: ReasoningEffort | null;
   approvalMode: ApprovalMode;
   input: { kind: "text"; text: string };
   recurrence: ScheduledTaskRecurrence | ScheduledTaskLocalRecurrence;

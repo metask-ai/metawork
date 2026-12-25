@@ -299,10 +299,17 @@ pub const Definition = struct {
     }
 };
 
+pub const ReasoningEffort = models_contract.ReasoningEffort;
+pub const KeptReasoningEffort = models_contract.KeptReasoningEffort;
+
 pub const Binding = struct {
     model_ref: models_contract.ModelRef,
     source_generation: u64,
     protocol: Protocol,
+    /// What was chosen for the plan's model: each occurrence's Task starts
+    /// with it, and nothing chosen elsewhere changes it. Null as an earlier
+    /// version left it, until a start fills it in; it counts as `unset`.
+    reasoning_effort: ?KeptReasoningEffort = .unset,
 };
 
 const OwnedBinding = struct {
@@ -310,6 +317,7 @@ const OwnedBinding = struct {
     model_id: []u8,
     source_generation: u64,
     protocol: Protocol,
+    reasoning_effort: ?KeptReasoningEffort,
 };
 
 pub const Item = struct {
@@ -355,6 +363,7 @@ pub const Item = struct {
             },
             .source_generation = self.binding.source_generation,
             .protocol = self.binding.protocol,
+            .reasoning_effort = self.binding.reasoning_effort,
         };
     }
 
@@ -926,6 +935,7 @@ pub const Store = struct {
             .model_id = try self.copy(binding.model_ref.model_id),
             .source_generation = binding.source_generation,
             .protocol = binding.protocol,
+            .reasoning_effort = binding.reasoning_effort,
         };
     }
 

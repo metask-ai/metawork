@@ -907,6 +907,18 @@ pub const ScheduledTaskDefinitionInput = struct {
     local_recurrence: ?ScheduledTaskLocalRecurrence = null,
     approval_mode: ApprovalMode,
     timezone: ?ScheduledTaskTimeZone = null,
+    reasoning_effort: ScheduledTaskEffort = .unsaid,
+};
+
+/// Where a plan's effort comes from.
+pub const ScheduledTaskEffort = union(enum) {
+    /// The plan's own while its model stays; for a new plan or another model,
+    /// the one last chosen for that model.
+    unsaid,
+    /// Picked on the page. It is no choice for new Tasks.
+    picked: models_contract.ReasoningEffort,
+    /// The one of the Run that makes the plan, with its model.
+    run: models_contract.KeptReasoningEffort,
 };
 
 pub const WorkspaceAuthorization = product_workspace.Authorization;
@@ -15090,7 +15102,7 @@ test "ManageScheduledTasks creates, lists, changes, pauses and deletes through t
         .cap = .auto_review,
         .source_id = binding.model_ref.source_id,
         .model_id = binding.model_ref.model_id,
-        .reasoning_effort = .unset,
+        .reasoning_effort = .low,
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -15113,6 +15125,8 @@ test "ManageScheduledTasks creates, lists, changes, pauses and deletes through t
     const stored = product_schedule.testing.item(&control.schedule, task.id).?;
     try std.testing.expectEqual(@as(?u64, 1_797_469_200), stored.next_run_at_unix_seconds);
     try std.testing.expectEqual(product_schedule.PermissionProfile.auto_review, control.schedule.itemView(task.id).?.permission_profile);
+    // The Run's own effort goes with its model.
+    try std.testing.expectEqual(@as(?models_contract.KeptReasoningEffort, .low), (try control.schedule.bindingAt(task.id, task.revision)).reasoning_effort);
 
     const listed = try scheduled_task_requests.perform(&control, a, run, try Call.request(a, "{\"action\":\"list\"}"));
     try std.testing.expectEqual(@as(usize, 1), listed.listed.len);
@@ -15131,6 +15145,7 @@ test "ManageScheduledTasks creates, lists, changes, pauses and deletes through t
     try std.testing.expectEqual(@as(?u16, 600), moved.task.schedule.minute);
     try std.testing.expectEqual(task.revision + 1, moved.task.revision);
     try std.testing.expectEqual(@as(?u64, 1_797_472_800), product_schedule.testing.item(&control.schedule, task.id).?.next_run_at_unix_seconds);
+    try std.testing.expectEqual(@as(?models_contract.KeptReasoningEffort, .low), (try control.schedule.bindingAt(task.id, moved.task.revision)).reasoning_effort);
     // The same call again names a revision that is gone.
     try std.testing.expectEqual(tool.Refusal.changed, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, moved_json))).refused.reason);
     try std.testing.expectEqual(tool.Refusal.not_found, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, "{\"action\":\"delete\",\"id\":\"99\",\"revision\":\"1\"}"))).refused.reason);

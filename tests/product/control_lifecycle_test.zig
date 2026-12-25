@@ -10634,6 +10634,15 @@ test "an effort chosen while a Run goes on is the next Run's, and a queued messa
     try control.selectTaskReasoningEffort(task_id, model, .low);
     try std.testing.expectEqual(@as(usize, 1), reasoningEffortUpdates());
     try std.testing.expectEqualStrings("max", fakeSessionEffort(0).?);
+    // A plan this Run makes gets its model and its effort together, neither
+    // of which is the Task's any more.
+    _ = try control.selectTaskModel(task_id, taskModelSelectionInput(&control, 1, "fixture-model-2"));
+    const run_id = control.testTask(task_id).?.runtime.active_run_id;
+    const facts = control.task_runtime.scheduledTasksRun(task_id, run_id).?;
+    try std.testing.expectEqualStrings("fixture-model", facts.model_id);
+    try std.testing.expectEqual(models_contract.KeptReasoningEffort.unset, facts.reasoning_effort);
+    _ = try control.selectTaskModel(task_id, taskModelSelectionInput(&control, 2, "fixture-model"));
+    try control.selectTaskReasoningEffort(task_id, model, .low);
     fake_core.releaseControlled();
     try waitTaskRunSettled(&control, task_id, 0);
     try waitTaskRunSettled(&control, task_id, 1);
@@ -10742,9 +10751,9 @@ test "each Run asks for the effort the menu shows chosen, whatever the catalog d
     }
 }
 
-test "a scheduled Task's Run uses the effort the menu shows chosen for its model" {
+test "a plan's Runs use the plan's own effort, whatever is chosen elsewhere" {
     fake_core.reset();
-    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 2 });
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 3 });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
@@ -10760,7 +10769,7 @@ test "a scheduled Task's Run uses the effort the menu shows chosen for its model
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 1,
-        .max_tasks = 2,
+        .max_tasks = 3,
         .max_scheduled_tasks = 1,
         .max_runs_per_task = 1,
     }, .{
@@ -10784,20 +10793,67 @@ test "a scheduled Task's Run uses the effort the menu shows chosen for its model
         .input = "Summarize",
         .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
     });
-    // Never chosen: the model's default.
+    const model: models_contract.ModelRef = .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" };
+    // Never chosen: the model's default, also once another was chosen for
+    // new Tasks.
     const first = try control.runScheduledTaskNow(schedule_id, 1);
     try waitTaskRunSettled(&control, first, 0);
-    try std.testing.expectEqual(@as(usize, 1), reasoningEffortUpdates());
     try std.testing.expectEqualStrings("max", fakeSessionEffort(0).?);
-
-    try std.testing.expectEqual(models_contract.ReasoningEffortResult.accepted, control.setModelReasoningEffort(
-        .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" },
-        .high,
-    ));
+    try std.testing.expectEqual(models_contract.ReasoningEffortResult.accepted, control.setModelReasoningEffort(model, .low));
     const second = try control.runScheduledTaskNow(schedule_id, 1);
     try waitTaskRunSettled(&control, second, 0);
-    try std.testing.expectEqual(@as(usize, 2), reasoningEffortUpdates());
-    try std.testing.expectEqualStrings("high", fakeSessionEffort(1).?);
+    try std.testing.expectEqualStrings("max", fakeSessionEffort(1).?);
+
+    // Picked for the plan: its Runs use it, and it is no choice for new Tasks.
+    try control.updateScheduledTask(schedule_id, 1, .{
+        .title = "Morning summary",
+        .model_selection = null,
+        .reasoning_effort = .{ .picked = .high },
+        .approval_mode = .manual,
+        .input = "Summarize",
+        .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
+    });
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .low), lastEffort(&control));
+    const third = try control.runScheduledTaskNow(schedule_id, 2);
+    try waitTaskRunSettled(&control, third, 0);
+    try std.testing.expectEqualStrings("high", fakeSessionEffort(2).?);
+    // What the person then chooses in that Task stays in it.
+    try control.selectTaskReasoningEffort(third, model, .low);
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .low), control.taskReasoningEffort(third));
+    try std.testing.expectEqual(@as(?models_contract.KeptReasoningEffort, .high), (try control.schedule.bindingAt(schedule_id, 2)).reasoning_effort);
+
+    // Nothing said about the effort: the same model keeps the plan's, and
+    // another starts at the one last chosen for it.
+    const Edit = struct { model: []const u8, effort: product_control.ScheduledTaskEffort = .unsaid, kept: models_contract.KeptReasoningEffort, shown: ?models_contract.ReasoningEffort };
+    for ([_]Edit{
+        .{ .model = "fixture-model", .kept = .high, .shown = .high },
+        .{ .model = "fixture-model-2", .kept = .unset, .shown = null },
+        .{ .model = "fixture-model", .kept = .low, .shown = .low },
+        .{ .model = "fixture-model", .effort = .{ .picked = .max }, .kept = .max, .shown = .max },
+    }, 2..) |edit, epoch| {
+        try control.updateScheduledTask(schedule_id, epoch, .{
+            .title = "Morning summary",
+            .model_selection = newTaskModelSelectionInput(&control, edit.model),
+            .reasoning_effort = edit.effort,
+            .approval_mode = .manual,
+            .input = "Summarize",
+            .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
+        });
+        const bound = try control.schedule.bindingAt(schedule_id, epoch + 1);
+        try std.testing.expectEqual(@as(?models_contract.KeptReasoningEffort, edit.kept), bound.reasoning_effort);
+        const authority = control.scheduleAuthority();
+        try std.testing.expectEqual(edit.shown, authority.binding().effort(bound));
+    }
+    // An effort the model does not offer is refused, and the plan stays.
+    try std.testing.expectError(error.ModelSelectionChanged, control.updateScheduledTask(schedule_id, 6, .{
+        .title = "Morning summary",
+        .model_selection = newTaskModelSelectionInput(&control, "fixture-model-2"),
+        .reasoning_effort = .{ .picked = .low },
+        .approval_mode = .manual,
+        .input = "Summarize",
+        .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
+    }));
+    try std.testing.expectEqual(@as(?models_contract.KeptReasoningEffort, .max), (try control.schedule.bindingAt(schedule_id, 6)).reasoning_effort);
 }
 
 test "Task model selection save failure preserves installed execution and unknown blocks new admission" {

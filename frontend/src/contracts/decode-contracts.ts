@@ -5821,6 +5821,7 @@ function decodeScheduledTask(value: unknown, path: string): ScheduledTaskView {
     "modelRef",
     "sourceGeneration",
     "protocol",
+    "reasoningEffort",
   ]);
   const bindingStatus = enumValue(
     bindingRoot.status,
@@ -5842,6 +5843,11 @@ function decodeScheduledTask(value: unknown, path: string): ScheduledTaskView {
       `${path}.binding.protocol`,
       protocols,
     ),
+    reasoningEffort: nullableEnum(
+      bindingRoot.reasoningEffort,
+      `${path}.binding.reasoningEffort`,
+      reasoningEfforts,
+    ) as ReasoningEffort | null,
   };
   if (
     typeof item.input !== "object" ||

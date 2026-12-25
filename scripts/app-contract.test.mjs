@@ -2958,6 +2958,7 @@ test("Scheduled Task projection decodes recurrence and occurrence without secret
         modelRef: { sourceId: "metask", modelId: "fixture-model" },
         sourceGeneration: "1",
         protocol: "openai_chat_completions",
+        reasoningEffort: null,
       },
       input: {
         kind: "text",
@@ -2987,6 +2988,18 @@ test("Scheduled Task projection decodes recurrence and occurrence without secret
     },
   ];
   assert.deepEqual(decodeAppSnapshot(scheduled), scheduled);
+  for (const reasoningEffort of ["low", "max"]) {
+    const kept = clone(scheduled);
+    kept.scheduledTasks[0].binding.reasoningEffort = reasoningEffort;
+    assert.deepEqual(decodeAppSnapshot(kept), kept);
+  }
+  for (const reasoningEffort of [undefined, "none", "unset", 1]) {
+    const unknown = clone(scheduled);
+    if (reasoningEffort === undefined)
+      delete unknown.scheduledTasks[0].binding.reasoningEffort;
+    else unknown.scheduledTasks[0].binding.reasoningEffort = reasoningEffort;
+    assert.throws(() => decodeAppSnapshot(unknown), /reasoningEffort/);
+  }
 
   const blockerHistory = clone(scheduled);
   blockerHistory.scheduledTasks[0].occurrences = JSON.parse(

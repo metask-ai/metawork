@@ -89,6 +89,8 @@ const BindingWire = struct {
     model_ref: ModelRefWire,
     source_generation: u64,
     protocol: []const u8,
+    /// Absent as `Binding.reasoning_effort` has null.
+    reasoning_effort: ?[]const u8 = null,
 };
 
 const ModelRefWire = struct {
@@ -236,6 +238,10 @@ fn decodeBinding(wire: BindingWire) Error!scheduled.Binding {
         .source_generation = wire.source_generation,
         .protocol = parseEnum(scheduled.Protocol, wire.protocol) orelse
             return error.ScheduledTaskStoreCorrupt,
+        .reasoning_effort = if (wire.reasoning_effort) |name|
+            parseEnum(scheduled.KeptReasoningEffort, name) orelse return error.ScheduledTaskStoreCorrupt
+        else
+            null,
     };
 }
 
@@ -310,6 +316,10 @@ fn encodeBinding(writer: *std.Io.Writer, binding: scheduled.Binding) !void {
         binding.source_generation,
     });
     try jsonString(writer, @tagName(binding.protocol));
+    if (binding.reasoning_effort) |kept| {
+        try writer.writeAll(",\"reasoning_effort\":");
+        try jsonString(writer, @tagName(kept));
+    }
     try writer.writeByte('}');
 }
 
@@ -901,4 +911,30 @@ test "multiple calendar days survive persistence and legacy anchors retain their
         try std.testing.expectEqual(@as(u32, 1), @as(u32, @popCount(legacy.calendar.selectedDays())));
     }
     try std.testing.expectError(error.ScheduledTaskStoreCorrupt, decodeRecurrence(.{ .kind = "calendar", .start_at_unix_seconds = 1000, .timezone = "UTC", .frequency = "weekly", .days = &.{} }));
+}
+
+test "a plan keeps the effort chosen for its model, and one an earlier version wrote has none yet" {
+    const limits: scheduled.Limits = .{ .max_items = 3, .max_projection_bytes = 16 * 1024 };
+    var store = try scheduled.Store.init(std.testing.allocator, limits);
+    defer store.deinit();
+    const choices = [_]?scheduled.KeptReasoningEffort{ .low, .unset, null };
+    for (choices) |kept| _ = try store.create(.{
+        .title = "Plan",
+        .binding = .{ .model_ref = .{ .source_id = "metask", .model_id = "model" }, .source_generation = 1, .protocol = .anthropic_messages, .reasoning_effort = kept },
+        .permission_profile = .approval_required,
+        .input = "Inspect",
+        .recurrence = .{ .once = .{ .at_unix_seconds = 2000 } },
+    }, 1000);
+    var buffer: [16 * 1024]u8 = undefined;
+    const bytes = try encode(&buffer, &store);
+    // Nothing is written for the last, so the next start still finds it.
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, bytes, "\"reasoning_effort\":"));
+    var restored = try decode(std.testing.allocator, bytes, limits);
+    defer restored.deinit();
+    for (choices, 1..) |kept, id| try std.testing.expectEqual(kept, restored.find(id).?.bindingView().reasoning_effort);
+    for ([_][]const u8{ "\"none\"", "\"\"", "1" }) |value| {
+        const damaged = try std.mem.replaceOwned(u8, std.testing.allocator, bytes, "\"low\"", value);
+        defer std.testing.allocator.free(damaged);
+        try std.testing.expectError(error.ScheduledTaskStoreCorrupt, decode(std.testing.allocator, damaged, limits));
+    }
 }

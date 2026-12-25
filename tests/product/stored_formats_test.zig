@@ -79,12 +79,14 @@ test "released connectors are kept" {
 }
 
 test "released scheduled tasks are kept" {
-    try expectKept("scheduled-tasks-1.json", struct {
+    const save = struct {
         fn save(arena: Allocator, bytes: []const u8) ![]const u8 {
             const store = try schedule.decode(arena, bytes, .{ .max_items = 8, .max_projection_bytes = 64 * 1024 });
             return schedule.encode(try arena.alloc(u8, schedule.max_store_bytes), &store);
         }
-    }.save, &.{});
+    }.save;
+    try expectKept("scheduled-tasks-1.json", save, &.{});
+    try expectKept("scheduled-tasks-effort-1.json", save, &.{});
 }
 
 test "released Skill switches are kept" {

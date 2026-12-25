@@ -7191,6 +7191,7 @@ pub const Dispatcher = struct {
         const definition = try scheduledTaskDefinition(
             parsed.value.title,
             parsed.value.modelSelection,
+            parsed.value.reasoningEffort,
             parsed.value.approvalMode,
             instruction,
             parsed.value.recurrence,
@@ -7230,6 +7231,7 @@ pub const Dispatcher = struct {
         const definition = try scheduledTaskDefinition(
             parsed.value.title,
             parsed.value.modelSelection,
+            parsed.value.reasoningEffort,
             parsed.value.approvalMode,
             instruction,
             parsed.value.recurrence,
@@ -7832,6 +7834,7 @@ fn encodeTaskCreateResult(
 fn scheduledTaskDefinition(
     title: []const u8,
     selection: ?handlers.NewTaskModelSelection,
+    reasoning_effort: ?models_contract.ReasoningEffort,
     approval_mode_wire: []const u8,
     instruction: []const u8,
     recurrence_value: std.json.Value,
@@ -7844,6 +7847,7 @@ fn scheduledTaskDefinition(
             .expected_source_generation = try handlers.parseWireId(value.expectedSourceGeneration),
             .expected_catalog_generation = try handlers.parseWireId(value.expectedCatalogGeneration),
         } else null,
+        .reasoning_effort = if (reasoning_effort) |effort| .{ .picked = effort } else .unsaid,
         .approval_mode = handlers.approvalMode(approval_mode_wire) orelse
             return error.InvalidBridgePayload,
         .input = instruction,
@@ -12099,7 +12103,7 @@ test "Scheduled Task Bridge admits calendars and preserves epoch protection" {
         commands.delete_scheduled_task,
     }) |command| {
         const fields = if (std.mem.eql(u8, command, commands.update_scheduled_task))
-            ",\"title\":\"Overwrite\",\"modelSelection\":null,\"approvalMode\":\"manual\",\"input\":{\"kind\":\"text\",\"text\":\"Inspect\"},\"recurrence\":{\"kind\":\"interval\",\"startAtUnixSeconds\":\"2000\",\"everySeconds\":\"3600\"}"
+            ",\"title\":\"Overwrite\",\"modelSelection\":null,\"reasoningEffort\":null,\"approvalMode\":\"manual\",\"input\":{\"kind\":\"text\",\"text\":\"Inspect\"},\"recurrence\":{\"kind\":\"interval\",\"startAtUnixSeconds\":\"2000\",\"everySeconds\":\"3600\"}"
         else if (std.mem.eql(u8, command, commands.set_scheduled_task_enabled))
             ",\"enabled\":false"
         else
