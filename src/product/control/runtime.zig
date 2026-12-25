@@ -28568,6 +28568,11 @@ test "File actions record what the system refused, and not what Product's rule o
     try std.testing.expect(control.beginFileAction(5, target, .check) == .queued);
     try harness.drainAll(&control);
     try std.testing.expectEqual(FileActionState.failed, harness.lastState());
+    // The user took the Workspace's access away: a page that showed one of
+    // its files asks once more, and is refused by rule.
+    product_workspace.testing.setAuthorization(&control.workspace, 1, .removing);
+    try std.testing.expectEqual(FileActionState.restricted, control.beginFilePage(6, target, .{ .id = 7, .bounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 } }).immediate);
+    try std.testing.expectEqual(FileActionState.restricted, control.beginFileAction(7, target, .open).immediate);
 
     try std.testing.expectEqual(@as(usize, 3), records.count);
     try records.expect(0, .@"file.operation_failed", .@"error", .{ .operation = "copy_path", .stage = "perform", .state = "copy_failed", .@"error" = "ClipboardWriteFailed", .origin = "environment", .completion_id = 1, .task_id = 3, .run_id = 7, .path = test_output_path_features });

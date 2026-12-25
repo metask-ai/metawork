@@ -222,11 +222,14 @@ fn fileActionFailureLevel(state: FileActionState, failure: ?file_action.Failure)
     };
 }
 
-/// Product's own rules refuse links, names it does not write, the source as
-/// its own target, and files that are not regular. Any other refusal comes
-/// from the system: permissions, a lock, the device.
+/// Product's own rules refuse a file its Workspace no longer allows, links,
+/// names it does not write, the source as its own target, and files that are
+/// not regular. Any other refusal comes from the system: permissions, a
+/// lock, the device.
 fn refusedBySystem(err: anyerror) bool {
     return switch (err) {
+        error.RestrictedFile,
+        error.UnsupportedFile,
         error.InvalidOutputPath,
         error.InvalidWorkspaceRoot,
         error.InvalidOutputDestination,
