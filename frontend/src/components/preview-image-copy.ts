@@ -19,7 +19,7 @@ const tooLarge: ImageCopy = {
 };
 
 /** The WebView limits an original is delivered within (Bridge contract). */
-function withinWebView(size: { width: number; height: number }) {
+export function withinWebView(size: { width: number; height: number }) {
   return (
     Math.max(size.width, size.height) <= 8192 &&
     size.width * size.height <= 16777216
@@ -41,6 +41,20 @@ export function previewImageCopy(
   if (image?.original) return tooLarge;
   if (!image || !decoded) return { copyImage: null };
   return { copyImage: (signal) => copyPreviewImage(image, signal) };
+}
+
+/**
+ * The same while a smaller picture stands in for the original: the copy waits
+ * for that, unless it will not be one to copy.
+ */
+export function pendingImageCopy(original: {
+  width: number;
+  height: number;
+}): ImageCopy {
+  if (!imageClipboardAvailable()) return { copyImage: undefined };
+  return withinWebView(original)
+    ? { copyImage: null, copyImageNote: "outputs.copy_image_loading" }
+    : tooLarge;
 }
 
 /** The viewer tier's answer for one image, as the copy below reads it. */
