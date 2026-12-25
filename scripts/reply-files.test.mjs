@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
+import { resolveObjectURL } from "node:buffer";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { JSDOM } from "jsdom";
 import { createElement, Fragment } from "react";
 import { createServer } from "vite";
+import { previewImageCopy } from "../frontend/src/components/preview-image-copy.ts";
 import { deriveTaskReadingPlan } from "../frontend/src/features/tasks/assistant-output.ts";
 import { formatFileSize } from "../frontend/src/i18n/formatters.ts";
+import { PreviewImagePool } from "../frontend/src/services/preview-image-pool.ts";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   pretendToBeVisual: true,
@@ -971,6 +974,41 @@ test("an image is copied within the click, in its own size and as PNG alone", as
   assert.deepEqual([drawn[0].canvas.width, drawn[0].canvas.height], [0, 0]);
   // Neither the Host nor its path took part.
   assert.deepEqual(calls, []);
+});
+
+test("an image let go while it is copied is copied all the same, and nothing of it stays", async (t) => {
+  let finishDecode;
+  const { writes } = installImageEncoding(t, {
+    decode: () =>
+      new Promise((resolve) => {
+        finishDecode = resolve;
+      }),
+  });
+  const made = [];
+  const create = t.mock.method(URL, "createObjectURL");
+  const live = () => made.filter((address) => resolveObjectURL(address));
+  const pool = new PreviewImagePool();
+  const { image, release, setSource } = pool.reserve({
+    id: "image",
+    mediaType: "image/jpeg",
+    sizeBytes: 5,
+    width: 40,
+    height: 20,
+    securityEpoch: "1",
+  });
+  setSource(new Blob(["bytes"], { type: "image/jpeg" }));
+  const { copyImage } = previewImageCopy(image, true);
+  const copied = copyImage(new AbortController().signal);
+  // It scrolls out of view, or its viewer closes.
+  release();
+  assert.equal(image.src, "");
+  made.push(...create.mock.calls.map((call) => call.result));
+  assert.equal(live().length, 1);
+  assert.equal(await resolveObjectURL(live()[0]).text(), "bytes");
+  finishDecode();
+  assert.equal(await copied, null);
+  assert.equal(await (await writes[0].items["image/png"]).text(), "png");
+  assert.deepEqual(live(), []);
 });
 
 test("an image that cannot be copied says why and writes nothing", async (t) => {

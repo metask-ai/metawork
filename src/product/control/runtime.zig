@@ -23088,15 +23088,20 @@ const PreviewCopyFixture = struct {
     }
 
     fn expectServed(self: *PreviewCopyFixture, id: u64, media_type: []const u8, bytes: []const u8) !void {
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const copy = try self.control.filePreviewCopy(id, &buffer);
-        try std.testing.expectEqualStrings(media_type, copy.media_type);
-        try std.testing.expect(std.fs.path.isAbsolute(copy.path));
-        const read = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, copy.path, std.testing.allocator, .limited(4096));
-        defer std.testing.allocator.free(read);
-        try std.testing.expectEqualStrings(bytes, read);
+        try expectPreviewCopy(self.control, id, media_type, bytes);
     }
 };
+
+/// What a load of the preview `id` gets now.
+fn expectPreviewCopy(control: *Runtime, id: u64, media_type: []const u8, bytes: []const u8) !void {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const copy = try control.filePreviewCopy(id, &buffer);
+    try std.testing.expectEqualStrings(media_type, copy.media_type);
+    try std.testing.expect(std.fs.path.isAbsolute(copy.path));
+    const read = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, copy.path, std.testing.allocator, .limited(4096));
+    defer std.testing.allocator.free(read);
+    try std.testing.expectEqualStrings(bytes, read);
+}
 
 test "file preview hands over a copy of what was checked until it is released" {
     var fixture: PreviewCopyFixture = undefined;
@@ -23385,10 +23390,14 @@ test "attachment file preview reads the staged original and loses authority with
     defer std.testing.allocator.free(root);
     var store = try AttachmentFileStore.init(std.testing.io, std.testing.allocator, root);
     defer store.deinit();
+    var copies: file_preview.testing.CopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
     try testAttachmentMediaRuntime(control, &store);
     defer control.deinit();
+    control.preview_lane.copies = copies.copies();
 
     var output: [1]product_attachment.Descriptor = undefined;
     const staged = try control.stageAttachments(&.{.{ .display_name = "shot.jpg", .bytes = staged_jpeg }}, &output);
@@ -23406,12 +23415,14 @@ test "attachment file preview reads the staged original and loses authority with
     const image = capture.image.?;
     try std.testing.expectEqual(staged_jpeg.len, image.size_bytes);
     try std.testing.expectEqualStrings("image/jpeg", image.media_type);
-    try std.testing.expectEqualSlices(u8, staged_jpeg, try control.readFilePreviewMedia(image.id, 0));
+    try expectPreviewCopy(control, image.id, "image/jpeg", staged_jpeg);
 
     // The draft owns this target: releasing the attachment revokes a delivered
-    // grant on the spot instead of reading a file the draft no longer owns.
+    // copy on the spot instead of serving a file the draft no longer owns.
     try std.testing.expect(control.releaseAttachment(staged[0].id));
-    try std.testing.expectError(error.RestrictedPreview, control.readFilePreviewMedia(image.id, 0));
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try std.testing.expectError(error.RestrictedPreview, control.filePreviewCopy(image.id, &path));
+    try std.testing.expectEqual(@as(usize, 0), try copies.count());
     try std.testing.expect(!control.hasFilePreviews());
     try std.testing.expectEqual(
         Runtime.FilePreviewAdmission{ .immediate = .missing },
@@ -23829,10 +23840,14 @@ test "a sent image attachment serves both media tiers from the identity its mess
     defer std.testing.allocator.free(root);
     var store = try AttachmentFileStore.init(std.testing.io, std.testing.allocator, root);
     defer store.deinit();
+    var copies: file_preview.testing.CopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
     try testAttachmentMediaRuntime(control, &store);
     defer control.deinit();
+    control.preview_lane.copies = copies.copies();
 
     // Accept the image the way sending a message does: borrow the batch for
     // the Task, read the identity while it is still borrowed, retain it.
@@ -23907,8 +23922,9 @@ test "a sent image attachment serves both media tiers from the identity its mess
     const image = capture.image.?;
     try std.testing.expectEqual(staged_jpeg.len, image.size_bytes);
     try std.testing.expectEqualStrings("image/jpeg", image.media_type);
-    try std.testing.expectEqualSlices(u8, staged_jpeg, try control.readFilePreviewMedia(image.id, 0));
+    try expectPreviewCopy(control, image.id, "image/jpeg", staged_jpeg);
     try std.testing.expect(control.releaseFilePreview(image.id));
+    try std.testing.expectEqual(@as(usize, 0), try copies.count());
 
     // A redacted record hands out neither tier, and an image sent before the
     // identity existed has nothing to resolve.
