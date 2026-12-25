@@ -1697,6 +1697,7 @@ export const zhCN: Record<MessageId, string> = {
   "outputs.copy_path": "复制路径",
   "outputs.copy_image": "复制图片",
   "outputs.copy_image_too_large": "原图过大，请另存为或用默认应用打开",
+  "outputs.copy_image_loading": "原图加载完后才能复制",
   "outputs.register": "加入交付成果",
   "outputs.state.registered": "已加入交付成果",
   "outputs.state.outputs_full": "这一轮的成果已满",
