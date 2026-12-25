@@ -4,11 +4,17 @@
 //! by its tab's identity and never a view, so no request reaches the main
 //! WebView. What a page reports is told to the Renderer and kept nowhere
 //! else: no address or title goes to the logs, the Snapshot or history.
+//!
+//! A page can show a file of a Workspace, from the file's local web site
+//! (web_site.zig). Product has admitted the file by then. The Renderer is
+//! told the file and never the site: while a page is on its own site, what
+//! is reported of it is the file its address names.
 
 const std = @import("std");
 const native_sdk = @import("native_sdk");
 const bridge_api = @import("metawork_bridge");
 const app_window = @import("window.zig");
+const web_site = @import("web_site.zig");
 
 const web_page = bridge_api.web_page;
 const window_id = app_window.main_window_id;
@@ -61,6 +67,34 @@ fn Text(comptime limit: usize) type {
 
 const Address = Text(native_sdk.platform.max_webview_url_bytes);
 
+/// A file's path in its Workspace, as Product admits one.
+const max_file_bytes = 4096;
+/// Room for the path of any file a site can name.
+const FileName = [max_file_bytes + web_site.max_file_name_bytes]u8;
+
+/// The file a page was opened for, and the site it shows it from.
+const File = struct {
+    /// Held until the page is done with it, so the site keeps serving.
+    site: web_site.Prepared,
+    path: Text(max_file_bytes),
+
+    /// The file at an address of the page's own site; null for any other
+    /// address. An address that names no file is a route a script gave the
+    /// page: that is still the file the page was opened for.
+    fn at(self: *const File, address: []const u8, storage: *FileName) ?[]const u8 {
+        if (!self.site.owns(address)) return null;
+        return self.named(address, storage) orelse self.path.slice();
+    }
+
+    fn named(self: *const File, address: []const u8, storage: *FileName) ?[]const u8 {
+        var below: [web_site.max_file_name_bytes]u8 = undefined;
+        const name = self.site.fileAt(address, &below) orelse return null;
+        const path = self.path.slice();
+        const folder = path[0..if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| slash + 1 else 0];
+        return std.fmt.bufPrint(storage, "{s}{s}", .{ folder, name }) catch null;
+    }
+};
+
 const Page = struct {
     /// The Renderer's identity for the tab; zero while the view is free.
     id: u64 = 0,
@@ -94,6 +128,9 @@ const Page = struct {
     /// The address that could not be opened, or whose process ended.
     failed: Address = .{},
     title: Text(native_sdk.platform.max_webview_title_bytes) = .{},
+    /// The file it was opened for. The page can leave it for the web and
+    /// come back, so it stays until the page closes or shows another.
+    file: ?File = null,
     loading: bool = false,
     can_go_back: bool = false,
     can_go_forward: bool = false,
@@ -138,6 +175,8 @@ pub const Sink = struct {
 pub const Pages = struct {
     /// Null before the platform starts and after it stops.
     runtime: *const ?*native_sdk.Runtime,
+    /// Where the files pages show are served from; none are without it.
+    sites: ?*web_site.Sites = null,
     sink: Sink,
     pages: [capacity]Page = @splat(.{}),
     shown: u64 = 0,
@@ -155,15 +194,32 @@ pub const Pages = struct {
 
     fn open(context: *anyopaque, id: u64, url: []const u8, bounds: web_page.Bounds) anyerror!web_page.Outcome {
         const self: *Pages = @ptrCast(@alignCast(context));
+        self.report(try self.load(id, url, bounds));
+        return .accepted;
+    }
+
+    /// Main thread. Shows a file in a page, a new one or one that is open,
+    /// from `site`, which is active. Once this returns without an error the
+    /// page has taken `site` over, and releases it.
+    pub fn openFile(self: *Pages, id: u64, bounds: web_page.Bounds, site: *const web_site.Prepared, path: []const u8) !void {
+        if (path.len > max_file_bytes) return error.RestrictedOutput;
+        const page = try self.load(id, site.url(), bounds);
+        self.letGo(page);
+        page.file = .{ .site = site.*, .path = .{} };
+        page.file.?.path.set(path);
+        self.report(page);
+    }
+
+    /// Opens an address in a page. What it reports is the caller's to say.
+    fn load(self: *Pages, id: u64, url: []const u8, bounds: web_page.Bounds) !*Page {
         const runtime = self.runtime.* orelse return error.RuntimeUnavailable;
         if (self.find(id)) |index| {
             const page = &self.pages[index];
             _ = try runtime.updateView(window_id, labels[index], .{ .url = url });
             page.request(url);
-            self.report(page);
-            return .accepted;
+            return page;
         }
-        const index = self.vacate(runtime);
+        const index = self.vacate();
         const page = &self.pages[index];
         page.frame = try frameOf(runtime, bounds);
         _ = try runtime.createView(.{
@@ -179,8 +235,7 @@ pub const Pages = struct {
         page.id = id;
         page.request(url);
         self.touch(page);
-        self.report(page);
-        return .accepted;
+        return page;
     }
 
     fn place(context: *anyopaque, id: u64, bounds: ?web_page.Bounds) anyerror!web_page.Outcome {
@@ -236,7 +291,7 @@ pub const Pages = struct {
     fn close(context: *anyopaque, id: u64) void {
         const self: *Pages = @ptrCast(@alignCast(context));
         const index = self.find(id) orelse return;
-        self.pages[index] = .{};
+        self.free(index);
         if (self.runtime.*) |runtime| removeView(runtime, index);
     }
 
@@ -248,9 +303,19 @@ pub const Pages = struct {
     /// Before the interface that opened them is replaced or loaded again,
     /// which itself leaves child views where they are.
     pub fn closeAll(self: *Pages) void {
-        self.pages = @splat(.{});
+        for (0..capacity) |index| self.free(index);
         // Every view goes, whether or not a page is known to hold it.
         if (self.runtime.*) |runtime| for (0..capacity) |index| removeView(runtime, index);
+    }
+
+    /// Main thread, once sites have stopped because their files may no longer
+    /// be read: no page goes on showing one. A page that has since gone
+    /// elsewhere closes too, as its history leads back there.
+    pub fn closeStopped(self: *Pages) void {
+        const sites = self.sites orelse return;
+        for (&self.pages, 0..) |*page, index| if (page.file) |*file| {
+            if (!sites.serving(&file.site)) self.giveUp(index);
+        };
     }
 
     /// Main thread, from the App's event handler.
@@ -295,8 +360,18 @@ pub const Pages = struct {
 
     pub fn askedForWindow(self: *Pages, event: native_sdk.platform.WebViewNewWindowEvent) void {
         const index = self.holder(event.window_id, event.label) orelse return;
+        const page = &self.pages[index];
+        if (page.file) |*file| if (file.site.owns(event.url)) {
+            // Its own pages alone may ask for its files: a web page the user
+            // went on to from here has no say in them.
+            if (!file.site.owns(page.committed.slice())) return;
+            var storage: FileName = undefined;
+            if (file.named(event.url, &storage)) |path|
+                self.sink.emit_fn(self.sink.context, page.id, .{ .file_window = path });
+            return;
+        };
         if (bridge_api.validWebAddress(event.url))
-            self.sink.emit_fn(self.sink.context, self.pages[index].id, .{ .new_window = event.url });
+            self.sink.emit_fn(self.sink.context, page.id, .{ .new_window = event.url });
     }
 
     /// The app's download policy refuses every download, so one that ends
@@ -334,14 +409,22 @@ pub const Pages = struct {
     }
 
     fn report(self: *Pages, page: *const Page) void {
-        self.sink.emit_fn(self.sink.context, page.id, .{ .state = .{
-            .address = page.address(),
-            .title = page.name(),
-            .loading = page.loading,
-            .can_go_back = page.can_go_back,
-            .can_go_forward = page.can_go_forward,
-            .problem = page.problem,
-        } });
+        var storage: FileName = undefined;
+        const address = page.address();
+        const shown = if (page.file) |*file| (if (address) |value| file.at(value, &storage) else null) else null;
+        self.sink.emit_fn(self.sink.context, page.id, .{
+            .state = .{
+                .address = if (shown == null) address else null,
+                .file = shown,
+                // A file goes by its own name. The engine titles a page that has
+                // no title with its address, which is not told.
+                .title = if (shown == null) page.name() else "",
+                .loading = page.loading,
+                .can_go_back = page.can_go_back,
+                .can_go_forward = page.can_go_forward,
+                .problem = page.problem,
+            },
+        });
     }
 
     fn touch(self: *Pages, page: *Page) void {
@@ -363,17 +446,32 @@ pub const Pages = struct {
     }
 
     /// A free view, or the one whose page was seen longest ago.
-    fn vacate(self: *Pages, runtime: *native_sdk.Runtime) usize {
+    fn vacate(self: *Pages) usize {
         var oldest: usize = 0;
         for (&self.pages, 0..) |*page, index| {
             if (page.id == 0) return index;
             if (page.seen < self.pages[oldest].seen) oldest = index;
         }
-        const released = self.pages[oldest].id;
-        self.pages[oldest] = .{};
-        removeView(runtime, oldest);
-        self.sink.emit_fn(self.sink.context, released, .released);
+        self.giveUp(oldest);
         return oldest;
+    }
+
+    /// Closes a page its tab still has, and says so.
+    fn giveUp(self: *Pages, index: usize) void {
+        const id = self.pages[index].id;
+        self.free(index);
+        if (self.runtime.*) |runtime| removeView(runtime, index);
+        self.sink.emit_fn(self.sink.context, id, .released);
+    }
+
+    fn free(self: *Pages, index: usize) void {
+        self.letGo(&self.pages[index]);
+        self.pages[index] = .{};
+    }
+
+    fn letGo(self: *Pages, page: *Page) void {
+        if (page.file) |*file| if (self.sites) |sites| sites.release(&file.site);
+        page.file = null;
     }
 };
 
@@ -410,7 +508,7 @@ const Fixture = struct {
     harness: *native_sdk.TestHarness(),
     runtime: ?*native_sdk.Runtime,
     pages: Pages,
-    events: std.ArrayList(struct { page: u64, state: ?web_page.State, kind: std.meta.Tag(web_page.Event) }),
+    events: std.ArrayList(struct { page: u64, state: ?web_page.State, window: ?[]const u8, kind: std.meta.Tag(web_page.Event) }),
     arena: std.heap.ArenaAllocator,
 
     fn create() !*Fixture {
@@ -440,15 +538,18 @@ const Fixture = struct {
         const self: *Fixture = @ptrCast(@alignCast(context));
         const allocator = self.arena.allocator();
         var state: ?web_page.State = null;
+        var window: ?[]const u8 = null;
         switch (event) {
             .state => |value| {
                 state = value;
                 if (value.address) |address| state.?.address = allocator.dupe(u8, address) catch unreachable;
+                if (value.file) |file| state.?.file = allocator.dupe(u8, file) catch unreachable;
                 state.?.title = allocator.dupe(u8, value.title) catch unreachable;
             },
-            else => {},
+            .new_window, .file_window => |value| window = allocator.dupe(u8, value) catch unreachable,
+            .download_refused, .released => {},
         }
-        self.events.append(allocator, .{ .page = page, .state = state, .kind = event }) catch unreachable;
+        self.events.append(allocator, .{ .page = page, .state = state, .window = window, .kind = event }) catch unreachable;
     }
 
     fn open(self: *Fixture, id: u64, url: []const u8) !web_page.Outcome {
@@ -691,6 +792,94 @@ test "web pages leave no view behind when a tab or the interface goes" {
     f.runtime = null;
     host.reset_fn(host.context);
     try std.testing.expectError(error.RuntimeUnavailable, f.open(1, "https://example.com/"));
+}
+
+/// A site as `web_site.zig` prepares one, without a server behind it.
+fn testSite(url: []const u8) web_site.Prepared {
+    var site: web_site.Prepared = .{ .site = 1, .url_bytes = undefined, .url_len = url.len };
+    @memcpy(site.url_bytes[0..url.len], url);
+    return site;
+}
+
+test "web pages tell the file they show and never where it is served from" {
+    const f = try Fixture.create();
+    defer f.destroy();
+    const site = testSite("http://127.0.0.1:40001/%E5%AD%A3%E6%8A%A5.html");
+    try f.pages.openFile(1, test_bounds, &site, "成果/季报.html");
+    _ = try f.place(1, test_bounds);
+    const view = f.view(1).?;
+    try std.testing.expectEqualStrings(site.url(), view.url);
+    const Shown = struct {
+        fn expect(fixture: *Fixture, address: ?[]const u8, file: ?[]const u8) !void {
+            const state = fixture.last();
+            if (address) |value| try std.testing.expectEqualStrings(value, state.address orelse return error.TestUnexpectedResult) else try std.testing.expect(state.address == null);
+            if (file) |value| {
+                try std.testing.expectEqualStrings(value, state.file orelse return error.TestUnexpectedResult);
+                // The engine would title it with its address.
+                try std.testing.expectEqualStrings("", state.title);
+            } else try std.testing.expect(state.file == null);
+        }
+    };
+    try Shown.expect(f, null, "成果/季报.html");
+    try std.testing.expect(f.last().loading);
+    f.report(1, "http://127.0.0.1:40001/%E5%AD%A3%E6%8A%A5.html", false, null);
+    try std.testing.expect(view.visible);
+    try Shown.expect(f, null, "成果/季报.html");
+    // Another file of the same site, and a route that is no file.
+    f.report(1, "http://127.0.0.1:40001/sub/b.html?x=1#top", false, null);
+    try Shown.expect(f, null, "成果/sub/b.html");
+    f.report(1, "http://127.0.0.1:40001/settings", false, null);
+    try Shown.expect(f, null, "成果/季报.html");
+
+    // The web, at once by its real address, and back.
+    f.report(1, "https://example.com/", true, null);
+    try Shown.expect(f, "https://example.com/", null);
+    try std.testing.expectEqualStrings("Shown", f.last().title);
+    // Another site of this computer is no file of this one.
+    f.report(1, "http://127.0.0.1:4000/a.html", false, null);
+    try Shown.expect(f, "http://127.0.0.1:4000/a.html", null);
+    f.report(1, "http://127.0.0.1:40001/%E5%AD%A3%E6%8A%A5.html", false, null);
+    try Shown.expect(f, null, "成果/季报.html");
+    f.report(1, "", false, .{ .url = "http://127.0.0.1:40001/sub/b.html", .reason = .network });
+    try Shown.expect(f, null, "成果/sub/b.html");
+    try std.testing.expectEqual(web_page.Problem.network, f.last().problem.?);
+
+    // The user types an address, then opens the file again: one page, one view.
+    _ = try f.open(1, "https://example.com/b");
+    try Shown.expect(f, "https://example.com/b", null);
+    try f.pages.openFile(1, test_bounds, &site, "成果/季报.html");
+    try Shown.expect(f, null, "成果/季报.html");
+    try std.testing.expectEqual(@as(usize, 1), f.harness.null_platform.webview_count);
+    for (f.events.items) |event| if (event.state) |state| {
+        try std.testing.expect(std.mem.indexOf(u8, state.address orelse "", "40001") == null);
+    };
+}
+
+test "web pages ask for a file's window by its path, and only for the file's own pages" {
+    const f = try Fixture.create();
+    defer f.destroy();
+    const site = testSite("http://127.0.0.1:40001/a.html");
+    try f.pages.openFile(1, test_bounds, &site, "a.html");
+    const ask = struct {
+        fn ask(fixture: *Fixture, url: []const u8) void {
+            fixture.pages.askedForWindow(.{ .window_id = 1, .label = labels[0], .url = url });
+        }
+    }.ask;
+    f.report(1, site.url(), false, null);
+    ask(f, "http://127.0.0.1:40001/docs/b.html#x");
+    const asked = f.events.items[f.events.items.len - 1];
+    try std.testing.expectEqual(.file_window, asked.kind);
+    try std.testing.expectEqualStrings("docs/b.html", asked.window.?);
+    ask(f, "https://example.com/");
+    try std.testing.expectEqualStrings("https://example.com/", f.events.items[f.events.items.len - 1].window.?);
+    // No file there; and a web page that came after it does not open files.
+    var told = f.events.items.len;
+    ask(f, "http://127.0.0.1:40001/settings");
+    try std.testing.expectEqual(told, f.events.items.len);
+    f.report(1, "https://example.com/", false, null);
+    told = f.events.items.len;
+    ask(f, "http://127.0.0.1:40001/docs/b.html");
+    try std.testing.expectEqual(told, f.events.items.len);
 }
 
 test "web pages pass on a new window only for a web address, and a refused download" {

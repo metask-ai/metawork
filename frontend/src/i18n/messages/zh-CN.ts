@@ -1935,6 +1935,7 @@ export const zhCN: Record<MessageId, string> = {
   "web_page.reload": "刷新",
   "web_page.stop": "停止加载",
   "web_page.address": "网址",
+  "web_page.file": "正在显示的文件",
   "web_page.address_placeholder": "输入网址",
   "web_page.open_in_browser": "用浏览器打开",
   "web_page.not_address": "这不是网址。请输入网址，例如 example.com。",

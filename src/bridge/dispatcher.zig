@@ -27,7 +27,7 @@ const notification_text = @import("notification_text.zig");
 const web_page = @import("web_page.zig");
 
 const product_handler_count = commands.product.len;
-const async_product_handler_count = 35;
+const async_product_handler_count = 36;
 const file_action_timer_id: u64 = 0x4d574f55;
 const renderer_errors_timer_id: u64 = 0x4d575245;
 const preview_timer_id: u64 = 0x4d574950;
@@ -499,6 +499,8 @@ pub const Dispatcher = struct {
         generation: u64,
         operation_id: u64,
         window_id: native_sdk.platform.WindowId,
+        /// The web page the file is to be shown in; zero for the others.
+        page: u64 = 0,
         cancelled: bool = false,
         responder: native_sdk.bridge.AsyncResponder,
         request_id: [native_sdk.bridge.max_id_bytes]u8,
@@ -901,6 +903,7 @@ pub const Dispatcher = struct {
         self.registered_async_handlers[32] = self.asyncHandler(commands.media_thumbnail, beginMediaThumbnail, "Thumbnail rejected");
         self.registered_async_handlers[33] = self.asyncHandler(commands.models_read_load, MenuReader(.load).begin, "Model load is unavailable");
         self.registered_async_handlers[34] = self.asyncHandler(commands.models_read_ratios, MenuReader(.ratio).begin, "Model ratios are unavailable");
+        self.registered_async_handlers[35] = self.asyncHandler(commands.web_page_open_file, openFilePage, "File page rejected");
         return .{
             .policy = policy,
             .registry = .{ .handlers = &self.registered_handlers },
@@ -1812,12 +1815,38 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayloadWithLimit(handlers.WebPageOpen, invocation.request.payload, 32 * 1024);
         defer parsed.deinit();
         const page = try self.webPage(invocation, parsed.value);
-        const bounds = try web_page.Bounds.parse(parsed.value.bounds);
+        const bounds = try web_page.parseBounds(parsed.value.bounds);
         const host = self.web_page_host orelse return error.InvalidBridgePayload;
-        return self.encodeWebPageOutcome(commands.web_page_open, output, if (validWebAddress(parsed.value.url))
-            host.open_fn(host.context, page, parsed.value.url, bounds)
-        else
-            .rejected);
+        if (!validWebAddress(parsed.value.url)) return self.encodeWebPageOutcome(commands.web_page_open, output, .rejected);
+        self.cancelFilePage(page);
+        return self.encodeWebPageOutcome(commands.web_page_open, output, host.open_fn(host.context, page, parsed.value.url, bounds));
+    }
+
+    /// Shows a Workspace file in a page. The Renderer names the file; who may
+    /// read it is Product's to say, and where it is served from is
+    /// Application's. It is a file operation, answered and cancelled as one.
+    fn openFilePage(self: *Dispatcher, invocation: native_sdk.bridge.Invocation, responder: native_sdk.bridge.AsyncResponder) !void {
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        var parsed = try handlers.parsePayload(handlers.WebPageOpenFile, invocation.request.payload);
+        defer parsed.deinit();
+        const request = parsed.value;
+        const page = request.pageId.value;
+        if (page == 0) return error.InvalidBridgePayload;
+        const bounds = try web_page.parseBounds(request.bounds);
+        const control = try self.requireProductControl();
+        const completion = try self.reserveFileAction(invocation, responder, request.generation.value, request.operationId.value) orelse return;
+        self.cancelFilePage(page);
+        self.fileActionSlot(completion).?.page = page;
+        self.adoptFileAction(completion, control.beginFilePage(completion, request.target.value, .{ .id = page, .bounds = bounds }));
+    }
+
+    /// The page closes, or is to show something else: a file still on its
+    /// way to it is not shown.
+    fn cancelFilePage(self: *Dispatcher, page: u64) void {
+        for (self.file_actions_in_flight) |entry| if (entry) |slot| {
+            if (slot.page == page) self.cancelFileOperation(slot.completion_id);
+        };
     }
 
     fn placeWebPage(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
@@ -1828,7 +1857,7 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.WebPagePlace, invocation.request.payload);
         defer parsed.deinit();
         const page = try self.webPage(invocation, parsed.value);
-        const bounds = if (parsed.value.bounds) |wire| try web_page.Bounds.parse(wire) else null;
+        const bounds = if (parsed.value.bounds) |wire| try web_page.parseBounds(wire) else null;
         const host = self.web_page_host orelse return error.InvalidBridgePayload;
         return self.encodeWebPageOutcome(commands.web_page_place, output, host.place_fn(host.context, page, bounds));
     }
@@ -1855,6 +1884,7 @@ pub const Dispatcher = struct {
         defer parsed.deinit();
         const page = try self.webPage(invocation, parsed.value);
         const host = self.web_page_host orelse return error.InvalidBridgePayload;
+        self.cancelFilePage(page);
         host.close_fn(host.context, page);
         return self.encodeWebPageOutcome(commands.web_page_close, output, .accepted);
     }
@@ -12359,6 +12389,75 @@ test "Output action Bridge binds fixture identities and refuses replay cancellat
         try std.testing.expectEqualStrings("path_copied", fields.get("state").?.string);
         try std.testing.expect(std.mem.indexOf(u8, capture.response.?, "metawork-test") == null);
         try std.testing.expect(std.mem.indexOf(u8, capture.response.?, "报告") == null);
+    }
+    // A file shown in a web page is one more operation, whose request names
+    // the page. The page's next request, or its close, ends it.
+    {
+        const Pages = struct {
+            opened: usize = 0,
+            closed: usize = 0,
+
+            fn open(context: *anyopaque, _: u64, _: []const u8, _: web_page.Bounds) anyerror!web_page.Outcome {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                self.opened += 1;
+                return .accepted;
+            }
+            fn close(context: *anyopaque, _: u64) void {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                self.closed += 1;
+            }
+            fn reset(_: *anyopaque) void {}
+        };
+        var pages: Pages = .{};
+        boundary.setWebPageHost(.{ .context = &pages, .open_fn = Pages.open, .place_fn = undefined, .act_fn = undefined, .close_fn = Pages.close, .reset_fn = Pages.reset });
+        defer boundary.setWebPageHost(null);
+        const show = native.async_registry.find(commands.web_page_open_file).?;
+        const panel: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
+        const target = "{\"kind\":\"workspace\",\"taskId\":\"3\",\"workspaceId\":\"2\",\"workspaceEpoch\":\"1\",\"path\":\"results/年度报告.docx\"}";
+        const bounds = "{\"x\":700,\"y\":90,\"width\":400,\"height\":600,\"scale\":1.5}";
+        const End = enum { shown, closed, another_address };
+        for ([_]End{ .shown, .closed, .another_address }, 10..) |end, operation| {
+            const before = capture.count;
+            const shown = effect.pages;
+            effect.entered.store(false, .release);
+            effect.blocked.store(end != .shown, .release);
+            var request_buffer: [512]u8 = undefined;
+            const payload = try std.fmt.bufPrint(&request_buffer, "{{\"generation\":\"1\",\"operationId\":\"{d}\",\"pageId\":\"7\",\"target\":{s},\"bounds\":{s}}}", .{ operation, target, bounds });
+            try show.invoke_fn(show.context, .{ .request = .{ .id = "show", .command = commands.web_page_open_file, .payload = payload }, .source = panel }, .{ .context = &capture, .source = panel, .respond_fn = Capture.receive });
+            if (end != .shown) {
+                try effect.waitEntered();
+                const command, const rest = if (end == .closed) .{ commands.web_page_close, "" } else .{ commands.web_page_open, ",\"url\":\"https://example.com/\",\"bounds\":" ++ bounds };
+                const next = native.registry.find(command).?;
+                // Another page's requests leave it alone.
+                for ([_][]const u8{ "8", "7" }) |page| {
+                    try std.testing.expect(!boundary.fileActionSlot(boundary.next_file_action_completion_id - 1).?.cancelled);
+                    var next_buffer: [256]u8 = undefined;
+                    const next_payload = try std.fmt.bufPrint(&next_buffer, "{{\"generation\":\"1\",\"pageId\":\"{s}\"{s}}}", .{ page, rest });
+                    _ = try next.invoke_fn(next.context, .{ .request = .{ .id = "next", .command = command, .payload = next_payload }, .source = panel }, &output);
+                }
+            }
+            try capture.wait(control, &boundary, before + 1);
+            try std.testing.expectEqual(shown + @intFromBool(end == .shown), effect.pages);
+            try std.testing.expect(std.mem.indexOf(u8, capture.response.?, if (end == .shown) "\"state\":\"opened\"" else "\"state\":\"cancelled\"") != null);
+        }
+        effect.blocked.store(false, .release);
+        try std.testing.expectEqual(@as(u64, 7), effect.kind.page.id);
+        try std.testing.expectEqual(@as(f64, 1.5), effect.kind.page.bounds.scale);
+        try std.testing.expectEqual(Pages{ .opened = 2, .closed = 2 }, pages);
+        // It names a page and a file, and says nothing of how it is served.
+        for ([_][]const u8{
+            "\"pageId\":\"0\",\"target\":" ++ target ++ ",\"bounds\":" ++ bounds,
+            "\"pageId\":\"7\",\"target\":" ++ target,
+            "\"pageId\":\"7\",\"url\":\"http://127.0.0.1:40001/\",\"target\":" ++ target ++ ",\"bounds\":" ++ bounds,
+            "\"pageId\":\"7\",\"ownRoot\":true,\"target\":" ++ target ++ ",\"bounds\":" ++ bounds,
+        }) |rest| {
+            const prepares = effect.prepares;
+            var request_buffer: [512]u8 = undefined;
+            const payload = try std.fmt.bufPrint(&request_buffer, "{{\"generation\":\"1\",\"operationId\":\"20\",{s}}}", .{rest});
+            try show.invoke_fn(show.context, .{ .request = .{ .id = "show", .command = commands.web_page_open_file, .payload = payload }, .source = panel }, .{ .context = &capture, .source = panel, .respond_fn = Capture.receive });
+            try std.testing.expect(std.mem.indexOf(u8, capture.response.?, "\"error\"") != null);
+            try std.testing.expectEqual(prepares, effect.prepares);
+        }
     }
     // Registration spends the same ids: one it already passed is refused.
     const register = native.async_registry.find(commands.register_output).?;

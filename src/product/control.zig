@@ -110,6 +110,7 @@ pub const McpApproval = runtime_impl.McpApproval;
 pub const McpHostOutcome = runtime_impl.McpHostOutcome;
 pub const FileSavePort = runtime_impl.FileSavePort;
 pub const FileSaveInput = runtime_impl.FileSaveInput;
+pub const PageBounds = runtime_impl.PageBounds;
 pub const FileActionCancel = runtime_impl.FileActionCancel;
 pub const FileActionState = runtime_impl.FileActionState;
 pub const FileActionResult = runtime_impl.FileActionResult;

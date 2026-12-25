@@ -90,9 +90,10 @@ Windows 窗口按钮执行前读取 SDK 当前窗口事实：connect/refresh 要
 
 ## 右侧栏的网页
 
-右侧栏的网页由 Application 管理（[高层架构](architecture.md#35-native-sdk)），Renderer 经 `metawork.host.webPages.open/place/act/close` 提请求。四个命令都是同步命令，在当前连接、启动窗口与主线程上执行，payload 都带 `generation` 与 `pageId`：前者是当前连接代次，后者是 Renderer 给标签的非零 canonical decimal u64 string，在一次连接内不重复使用。payload 没有原生视图的字段，多余字段按结构错误拒绝。
+右侧栏的网页由 Application 管理（[高层架构](architecture.md#35-native-sdk)），Renderer 经 `metawork.host.webPages.open/openFile/place/act/close` 提请求，都在当前连接、启动窗口与主线程上执行，除 `openFile` 外都是同步命令。payload 都带 `generation` 与 `pageId`：前者是当前连接代次，后者是 Renderer 给标签的非零 canonical decimal u64 string，在一次连接内不重复使用。payload 没有原生视图的字段，多余字段按结构错误拒绝。
 
 - `open`：`{ generation, pageId, url, bounds }`。`url` 按外部链接的规则重新检查，且只收 `http`/`https`。Application 已有这个网页时换到新网址，没有时新建，超过 6 个就先释放最久没看的那个。新建的网页是隐藏的，由 `place` 显示。
+- `openFile`：`{ generation, operationId, pageId, target, bounds }`，在网页里显示一个工作区文件。`target` 是一个 [File target](#file-target)，只收 HTML 文件。它是一次[文件操作](#file-actions)：异步，与 `metawork.files.action` 共用 operationId 空间、在途名额、取消命令和结果形状，成功为 `opened`；授权、worker 核对与主线程复核也相同。Host 不回答文件从哪里提供。同一个网页随后的 `open`、`openFile` 或 `close` 使还没完成的那次以 `cancelled` 结束。
 - `place`：`{ generation, pageId, bounds }`。`bounds` 为 null 时隐藏；否则显示在这个位置，并隐藏其他网页。请求按发出的顺序执行，以最后一次为准。网页还没有内容、没能打开或进程已退出时，Application 只记下位置，不显示。
 - `act`：`{ generation, pageId, action }`，`action = back | forward | reload | stop`。没有内容可刷新时，`reload` 重新检查并打开没能打开的那个网址。
 - `close`：`{ generation, pageId }`。
@@ -101,12 +102,13 @@ Windows 窗口按钮执行前读取 SDK 当前窗口事实：connect/refresh 要
 
 `metawork:web-page` event 带 `generation`、`pageId` 与 `kind`，字段随 `kind` 精确变化：
 
-- `state`：`{ address, title, loading, canGoBack, canGoForward, problem }`，是这个网页的完整状态。`address` 按顺序取：没能打开或进程退出时是那个网址；`open` 或重试要求的网址还在加载时是目标网址；否则是正在显示的网页的网址，网页自己跳转时等新网页打开后才变。拿不到时为 null，不用旧网址代替。`title` 放不下时为空。`problem = null | network | host_not_found | timeout | certificate | other | ended`，`ended` 表示进程已退出。
+- `state`：`{ address, file, title, loading, canGoBack, canGoForward, problem }`，是这个网页的完整状态。网页正在显示（或正在加载、没能打开）`openFile` 打开的文件，或者同一网站里的另一个文件时，`file` 是它在 Workspace 里的相对路径，`address` 为 null，`title` 为空；是不是这个文件由 Application 按真实网址判断。其他时候 `file` 为 null。`address` 按顺序取：没能打开或进程退出时是那个网址；`open` 或重试要求的网址还在加载时是目标网址；否则是正在显示的网页的网址，网页自己跳转时等新网页打开后才变。拿不到时为 null，不用旧网址代替。`title` 放不下时为空。`problem = null | network | host_not_found | timeout | certificate | other | ended`，`ended` 表示进程已退出。
 - `new_window`：`{ address }`，网页要开新窗口，网址已按 `open` 的规则检查。
+- `file_window`：`{ file }`，显示文件的网页要为同一网站里的另一个文件开新窗口。`file` 是 Workspace 相对路径，不是授权；Renderer 按打开这个文件重新请求。
 - `download_refused`：网页要下载文件，已拒绝。Application 只在能确认属于这个网页时发出。
-- `released`：Application 为别的网页腾出位置，已关闭这个网页；Renderer 在再次显示它的标签时重新 `open`。
+- `released`：Application 已关闭这个网页：为别的网页腾出位置，或者它显示的文件不再允许读取。Renderer 在再次显示它的标签时重新 `open` 或 `openFile`，后者重新判断授权。
 
-Renderer 严格解码，只接受当前代次和自己还有的 `pageId`。连接断开、被替换，或新的界面文档调用 `metawork.host.windowChrome.connect` 时，Application 关闭全部网页，不逐个发事件。网址与标题不进日志、Snapshot 和历史。Renderer 不监听 SDK 直接发给界面的 `webview:navigate`、`webview:new-window` 与 `download`。
+Renderer 严格解码，只接受当前代次和自己还有的 `pageId`。连接断开、被替换，或新的界面文档调用 `metawork.host.windowChrome.connect` 时，Application 关闭全部网页，不逐个发事件。网址、标题与文件路径不进日志、Snapshot 和历史。本机网站的地址和端口不出现在任何命令、结果和事件里。Renderer 不监听 SDK 直接发给界面的 `webview:navigate`、`webview:new-window` 与 `download`。
 
 ## 工作区与项目
 

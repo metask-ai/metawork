@@ -1655,6 +1655,7 @@ pub const McpApproval = control_ports.McpApproval;
 pub const McpHostOutcome = control_ports.McpHostOutcome;
 pub const FileSavePort = control_ports.FileSave;
 pub const FileSaveInput = control_ports.FileSaveInput;
+pub const PageBounds = control_ports.PageBounds;
 pub const FileActionCancel = enum { pending_cancelled, job_cancelling, committed, not_found };
 pub const FileActionState = file_action.State;
 pub const FileActionResult = struct { completion_id: u64, state: FileActionState, committed: bool = false };
@@ -2454,6 +2455,7 @@ pub const Runtime = struct {
     const workspaceLocation = control_files.workspaceLocation;
     pub const beginFileAction = control_files.beginFileAction;
     const registrationLocation = control_files.registrationLocation;
+    pub const beginFilePage = control_files.beginFilePage;
     pub const beginOutputRegistration = control_files.beginOutputRegistration;
     const revalidateFileAction = control_files.revalidateFileAction;
     const revalidateFileLocation = control_files.revalidateFileLocation;
@@ -8153,6 +8155,8 @@ pub const Runtime = struct {
         };
         switch (outcome) {
             .committed => if (removed_workspace) |*removed| {
+                // Before the directory goes: what still serves from it stops.
+                if (self.workspace_revocation) |revocation| revocation.revoke_fn(revocation.context, removed.record.canonical_root);
                 if (self.cleanup_port) |port| port.remove_workspace_fn(port.context, removed.record.canonical_root);
                 std.debug.assert(self.skill.unregisterWorkspace(
                     workspace_id,
@@ -27684,6 +27688,8 @@ const FileActionHarness = struct {
     /// The error the delivery reports behind a failed inspection.
     delivery_error: ?anyerror = null,
     opens: usize = 0,
+    pages: usize = 0,
+    page_error: ?anyerror = null,
     results: [32]?FileActionResult = @splat(null),
     count: usize = 0,
 
@@ -27744,6 +27750,10 @@ const FileActionHarness = struct {
                 self.copies += 1;
             },
             .open => self.opens += 1,
+            .page => {
+                if (self.page_error) |err| return err;
+                self.pages += 1;
+            },
         }
     }
 
@@ -27778,7 +27788,7 @@ const FileActionHarness = struct {
         control.setFileEffects(.{ .context = self, .open_kind_fn = openKind, .prepare_fn = prepareEffect });
     }
 
-    fn waitEntered(self: *FileActionHarness) !void {
+    pub fn waitEntered(self: *FileActionHarness) !void {
         for (0..5000) |_| {
             if (self.entered.load(.acquire)) return;
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
@@ -28136,7 +28146,8 @@ test "File actions drop their effect when anything admitted changed before the m
     const reference: FileTarget = testReference(7, "file-3-1-1-1");
     const workspace: FileTarget = .{ .workspace = testWorkspacePath(3, 1, "image.jpg") };
     const Change = enum { deletion, authorization, security, requester, cancelled };
-    const Request = struct { target: FileTarget, action: FileAction };
+    // Without an action it is shown in a web page.
+    const Request = struct { target: FileTarget, action: ?FileAction = null };
     var id: u64 = 0;
     for ([_]Request{
         .{ .target = reference, .action = .reveal },
@@ -28148,12 +28159,19 @@ test "File actions drop their effect when anything admitted changed before the m
         .{ .target = reference, .action = .open },
         .{ .target = workspace, .action = .open },
         .{ .target = testOutput(@splat(3)), .action = .open },
+        .{ .target = reference },
+        .{ .target = workspace },
+        .{ .target = testOutput(@splat(3)) },
     }) |request| for (std.enums.values(Change)) |change| {
         harness.count = 0;
         harness.entered.store(false, .release);
         harness.blocked.store(true, .release);
         id += 1;
-        try std.testing.expect(control.beginFileAction(id, request.target, request.action) == .queued);
+        const admission = if (request.action) |action|
+            control.beginFileAction(id, request.target, action)
+        else
+            control.beginFilePage(id, request.target, .{ .id = 7, .bounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 } });
+        try std.testing.expect(admission == .queued);
         try harness.waitEntered();
         switch (change) {
             .deletion => task.deletion = .deleting,
@@ -28177,7 +28195,17 @@ test "File actions drop their effect when anything admitted changed before the m
     try std.testing.expectEqual(@as(usize, 0), harness.reveals);
     try std.testing.expectEqual(@as(usize, 0), harness.copies);
     try std.testing.expectEqual(@as(usize, 0), harness.opens);
+    try std.testing.expectEqual(@as(usize, 0), harness.pages);
     try std.testing.expectEqual(id, harness.releases);
+
+    // Unchanged, it is shown in the page asked for, as a file of a
+    // directory the user chose.
+    harness.count = 0;
+    try std.testing.expect(control.beginFilePage(id + 1, workspace, .{ .id = 7, .bounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 }, .own_root = true }) == .queued);
+    try harness.drainAll(control);
+    try std.testing.expectEqual(FileActionState.opened, harness.lastState());
+    try std.testing.expectEqual(@as(usize, 1), harness.pages);
+    try std.testing.expect(harness.kind.page.id == 7 and !harness.kind.page.own_root);
 }
 
 const FileSaveHarness = struct {

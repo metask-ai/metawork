@@ -7,7 +7,10 @@ import {
   webPageAddress,
 } from "../frontend/src/features/task-panel/web-page-address.ts";
 import { webPageStage } from "../frontend/src/features/task-panel/web-page-area.ts";
-import { WebPages } from "../frontend/src/features/task-panel/web-pages.ts";
+import {
+  isWebPageFile,
+  WebPages,
+} from "../frontend/src/features/task-panel/web-pages.ts";
 
 test("what the user types becomes an address only when it is one", () => {
   for (const [typed, address] of [
@@ -121,6 +124,7 @@ function fakeHost(answers = {}) {
     },
     host: {
       open: request("open"),
+      openFile: request("openFile"),
       place: request("place"),
       act: request("act"),
       close: request("close"),
@@ -134,6 +138,7 @@ const state = (pageId, value = {}) => ({
   kind: "state",
   state: {
     address: "https://example.com/",
+    file: null,
     title: "",
     loading: false,
     canGoBack: false,
@@ -292,6 +297,109 @@ test("an address the Host cannot open leaves no page behind and can be tried aga
   assert.equal(pages.get()[id].problem, "unavailable");
 });
 
+const report = {
+  kind: "workspace",
+  taskId: "3",
+  workspaceId: "1",
+  workspaceEpoch: "1",
+  path: "site/report.html",
+};
+const onFile = (pageId, file, value) =>
+  state(pageId, { address: null, file, ...value });
+
+test("only an HTML file is shown as a web page", () => {
+  for (const path of ["a.html", "成果/季报.HTM", "a.b.html"])
+    assert.ok(isWebPageFile(path), path);
+  for (const path of ["a.xhtml", "html", "a.html.txt", "a.md", "a.svg"])
+    assert.ok(!isWebPageFile(path), path);
+});
+
+test("a file opens in its tab's page by its identity, and shows as the Host says", async () => {
+  const fake = fakeHost({ openFile: "opened" });
+  const pages = new WebPages(fake.host);
+  assert.equal(pages.pageOf("tab"), undefined);
+  pages.openFile("tab", report, report.path);
+  const id = pages.pageOf("tab");
+  assert.equal(pages.get()[id].file, report.path);
+  pages.show(id, visible);
+  await settle();
+  assert.deepEqual(fake.take(), [
+    ["openFile", id, report, bounds],
+    ["place", id, bounds],
+  ]);
+  pages.receive(onFile(id, "site/other.html"));
+  assert.equal(pages.get()[id].file, "site/other.html");
+  assert.equal(pages.get()[id].address, null);
+  // It left for the web: the address alone is what it shows.
+  pages.receive(state(id, { address: "https://example.com/" }));
+  assert.equal(pages.get()[id].file, null);
+  assert.equal(pages.get()[id].address, "https://example.com/");
+  // Opened again, it comes back to the file, in the same page.
+  pages.openFile("tab", report, report.path);
+  assert.equal(pages.get()[id].file, report.path);
+  assert.equal(pages.get()[id].address, null);
+  await settle();
+  assert.deepEqual(fake.take(), [["openFile", id, report, bounds]]);
+  assert.equal(pages.pageOf("tab"), id);
+  pages.close(id);
+  assert.equal(pages.pageOf("tab"), undefined);
+});
+
+test("a file the Host does not show says why, and is asked for again", async () => {
+  const fake = fakeHost();
+  const pages = new WebPages(fake.host);
+  pages.openFile("tab", report, report.path);
+  const id = pages.pageOf("tab");
+  pages.show(id, visible);
+  for (const [answer, problem] of [
+    ["missing", "missing"],
+    ["restricted", "restricted"],
+    ["stale_security", "restricted"],
+    ["busy", "busy"],
+    ["changed", "changed"],
+    ["open_failed", "unavailable"],
+    ["cancelled", "unavailable"],
+  ]) {
+    fake.answers.openFile = answer;
+    pages.act(id, "reload");
+    await settle();
+    assert.equal(pages.get()[id].problem, problem, answer);
+    assert.equal(pages.get()[id].file, report.path);
+  }
+  fake.answers.openFile = "opened";
+  pages.act(id, "reload");
+  await settle();
+  assert.equal(pages.get()[id].problem, null);
+  // The Host gave the page up. What a page shows next is judged anew: a file
+  // that may no longer be read is refused, and none stays on show.
+  fake.take();
+  fake.answers.openFile = "restricted";
+  pages.receive(onFile(id, "site/other.html"));
+  pages.receive({ generation: "1", pageId: id, kind: "released" });
+  await settle();
+  assert.deepEqual(
+    fake.take().map(([name, , target]) => [name, target]),
+    [["openFile", report]],
+  );
+  assert.equal(pages.get()[id].problem, "restricted");
+});
+
+test("a page asks for a window on a file by its path", () => {
+  const pages = new WebPages(fakeHost().host);
+  const asked = [];
+  pages.onFileWindow = (...args) => asked.push(args);
+  const id = pages.create(null);
+  const event = {
+    generation: "1",
+    pageId: id,
+    kind: "file_window",
+    file: "site/b.html",
+  };
+  assert.deepEqual(decodeWebPageEvent(event), event);
+  pages.receive(event);
+  assert.deepEqual(asked, [[id, "site/b.html"]]);
+});
+
 test("a refused download is said until the page loads again; a new connection forgets every page", async () => {
   const fake = fakeHost();
   const pages = new WebPages(fake.host);
@@ -327,6 +435,7 @@ test("web page events are read strictly", () => {
       pageId: "2",
       kind: "state",
       address: null,
+      file: "site/季报.html",
       title: "",
       loading: true,
       canGoBack: false,
@@ -339,6 +448,7 @@ test("web page events are read strictly", () => {
       kind: "state",
       state: {
         address: null,
+        file: "site/季报.html",
         title: "",
         loading: true,
         canGoBack: false,
@@ -352,6 +462,7 @@ test("web page events are read strictly", () => {
     { generation: "1", pageId: "0", kind: "released" },
     { generation: "1", pageId: "2", kind: "closed" },
     { generation: "1", pageId: "2", kind: "new_window" },
+    { generation: "1", pageId: "2", kind: "file_window", address: "x" },
   ])
     assert.throws(() => decodeWebPageEvent(value));
 });

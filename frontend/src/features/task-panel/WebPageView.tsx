@@ -5,6 +5,10 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import {
+  useFileMenuHandler,
+  type MenuFile,
+} from "../../components/FileMenu.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { Icon } from "../../components/ui/Icon.tsx";
 import { Input } from "../../components/ui/input.tsx";
@@ -25,6 +29,10 @@ const problemMessages = {
   other: "web_page.problem.other",
   ended: "web_page.problem.ended",
   unavailable: "web_page.problem.other",
+  missing: "outputs.state.missing",
+  restricted: "outputs.state.restricted",
+  busy: "outputs.state.busy",
+  changed: "outputs.state.file_changed",
 } as const satisfies Record<NonNullable<WebPage["problem"]>, MessageId>;
 
 function ToolbarButton({
@@ -64,19 +72,25 @@ function ToolbarButton({
 }
 
 /**
- * A web page's tab: its controls, and the room the Host shows the page in.
- * The page is native and stands above the interface, so what this says
- * about it stays outside that room or takes the page's place.
+ * A web page: its controls, and the room the Host shows the page in. The
+ * page is native and stands above the interface, so what this says about it
+ * stays outside that room or takes the page's place.
+ *
+ * While the page shows a file the address field has the file's name, and is
+ * not one to type in: the file has no address to give.
  */
 export function WebPageView({
   pages,
   pageId,
   onOpenInBrowser,
+  fileAt,
 }: {
   pages: WebPages;
   pageId: string;
   /** Opens the address in the system browser; false when it could not. */
   onOpenInBrowser: (address: string) => Promise<boolean>;
+  /** The Workspace file at a path the page shows; null out of reach. */
+  fileAt?: (path: string) => MenuFile | null;
 }) {
   const { t } = useI18n();
   const page = useStore(pages, (all) => all[pageId]);
@@ -85,7 +99,9 @@ export function WebPageView({
   /** What the user is typing; the page's own address when null. */
   const [typed, setTyped] = useState<string | null>(null);
   const [notAddress, setNotAddress] = useState(false);
-  const [browserFailed, setBrowserFailed] = useState(false);
+  /** Why the system browser did not take the page. */
+  const [browserFailure, setBrowserFailure] = useState<MessageId | null>(null);
+  const fileActions = useFileMenuHandler();
 
   useLayoutEffect(() => {
     const element = area.current;
@@ -108,7 +124,9 @@ export function WebPageView({
   }, []);
 
   // A new tab starts in its address field.
-  const startsEmpty = useRef(page?.address === null && !page.loading);
+  const startsEmpty = useRef(
+    page?.address === null && page.file === null && !page.loading,
+  );
   useEffect(() => {
     if (!startsEmpty.current) return;
     const focus = window.requestAnimationFrame(() =>
@@ -118,22 +136,32 @@ export function WebPageView({
   }, []);
 
   if (!page) return null;
-  const address = page.address;
+  const { address, file } = page;
+  const shown = address !== null || file !== null;
   const openInBrowser = () => {
-    if (!address) return;
-    setBrowserFailed(false);
-    void onOpenInBrowser(address).then(
-      (opened) => setBrowserFailed(!opened),
-      () => setBrowserFailed(true),
-    );
+    setBrowserFailure(null);
+    if (file !== null) {
+      const target = fileAt?.(file);
+      if (!target || !fileActions?.connected) {
+        setBrowserFailure("outputs.state.unavailable");
+        return;
+      }
+      void fileActions
+        .perform(target, "open", new AbortController().signal)
+        .then(
+          (outcome) => setBrowserFailure(outcome?.message ?? null),
+          () => setBrowserFailure("outputs.state.failed"),
+        );
+    } else if (address)
+      void onOpenInBrowser(address).then(
+        (opened) => setBrowserFailure(opened ? null : "link.open_failed"),
+        () => setBrowserFailure("link.open_failed"),
+      );
   };
   const notice: MessageId | null = notAddress
     ? "web_page.not_address"
-    : browserFailed
-      ? "link.open_failed"
-      : page.downloadRefused
-        ? "web_page.download_refused"
-        : null;
+    : (browserFailure ??
+      (page.downloadRefused ? "web_page.download_refused" : null));
 
   return (
     <div className="web-page">
@@ -162,7 +190,7 @@ export function WebPageView({
         ) : (
           <ToolbarButton
             label={t("web_page.reload")}
-            disabled={!address}
+            disabled={!shown}
             onClick={() => pages.act(pageId, "reload")}
           >
             <Icon name="refresh" />
@@ -172,11 +200,12 @@ export function WebPageView({
           className="web-page-address"
           onSubmit={(event) => {
             event.preventDefault();
+            if (file !== null) return;
             const next = typedWebAddress(typed ?? address ?? "");
             setNotAddress(next === null);
             if (next === null) return;
             setTyped(null);
-            setBrowserFailed(false);
+            setBrowserFailure(null);
             pages.navigate(pageId, next);
           }}
         >
@@ -188,10 +217,16 @@ export function WebPageView({
             autoCapitalize="off"
             spellCheck={false}
             className="h-8 text-xs"
-            aria-label={t("web_page.address")}
+            aria-label={t(file !== null ? "web_page.file" : "web_page.address")}
             aria-invalid={notAddress || undefined}
             placeholder={t("web_page.address_placeholder")}
-            value={typed ?? address ?? ""}
+            readOnly={file !== null}
+            title={file ?? undefined}
+            value={
+              file !== null
+                ? (file.split("/").at(-1) ?? file)
+                : (typed ?? address ?? "")
+            }
             onFocus={(event) => event.currentTarget.select()}
             onChange={(event) => {
               setTyped(event.target.value);
@@ -213,7 +248,7 @@ export function WebPageView({
         </form>
         <ToolbarButton
           label={t("web_page.open_in_browser")}
-          disabled={!address}
+          disabled={!shown}
           onClick={openInBrowser}
         >
           <Icon name="external-link" />
@@ -243,7 +278,7 @@ export function WebPageView({
               <Button
                 variant="ghost"
                 size="sm"
-                disabled={!address}
+                disabled={!shown}
                 onClick={openInBrowser}
               >
                 {t("web_page.open_in_browser")}

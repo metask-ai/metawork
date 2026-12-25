@@ -1,10 +1,13 @@
-//! Application's local web sites (#309). An HTML output inside a folder of
-//! its Workspace opens in the default browser from
-//! `http://127.0.0.1:<port>/`, served from that folder, so `fetch`, ES
-//! modules and Service Workers work as they do on any web server. One
-//! folder is one site, one port and one origin; the port is remembered and
-//! never handed to another folder (web_site_registry.zig). An HTML file
-//! directly in the Workspace root is not a site: it still opens as a file.
+//! Application's local web sites (#309). An HTML file opens in the default
+//! browser or in the Task panel from `http://127.0.0.1:<port>/`, served from
+//! its folder, so `fetch`, ES modules and Service Workers work as they do on
+//! any web server. One folder is one site, one port and one origin; the port
+//! is remembered and never handed to another site (web_site_registry.zig).
+//!
+//! An HTML file directly in the root of a directory the user chose is a site
+//! of its own that serves that file alone: the rest of the root is not the
+//! page's to read. A directory MetaWork made for one Task is served whole,
+//! root included, as any folder is.
 //!
 //! What a request may ask for is web_site_request.zig's. This file owns the
 //! listeners and connections: their threads (one std.Io.Threaded of their
@@ -34,6 +37,9 @@ pub const PortRange = registry.PortRange;
 /// Each identity hands out its own ports, so builds that run side by side
 /// never give one port to two folders. All stay below the systems' dynamic
 /// ports (49152 and up).
+///
+/// A site keeps its port for good, so one range is ten thousand folders and
+/// files ever opened as sites on this computer.
 pub fn portsFor(kind: app_identity.ArtifactKind) PortRange {
     return switch (kind) {
         .release => .{ .first = 20000, .last = 29999 },
@@ -70,8 +76,17 @@ pub const Options = struct {
 
 pub const StopReason = enum { workspace_revoked, evicted, shutdown };
 
+/// How much of a Workspace's root a site may serve.
+pub const Root = enum {
+    /// A directory the user chose: an HTML file in it is served alone.
+    chosen,
+    /// A directory MetaWork made for one Task: it is that Task's folder.
+    own,
+};
+
 /// One open prepared on a worker: the site it reached and the URL its
-/// entry page opens at. The main loop activates it or releases it.
+/// entry page opens at. The main loop activates it, and releases it once
+/// it is handed over, or, for a page of the Task panel, once that closes.
 pub const Prepared = struct {
     site: u64,
     url_bytes: [max_url_bytes]u8,
@@ -80,13 +95,46 @@ pub const Prepared = struct {
     pub fn url(self: *const Prepared) []const u8 {
         return self.url_bytes[0..self.url_len];
     }
+
+    /// Whether `address` is on this site.
+    pub fn owns(self: *const Prepared, address: []const u8) bool {
+        return std.mem.startsWith(u8, address, self.url()[0 .. self.entry() + 1]);
+    }
+
+    /// The file an address of this site names, below the site's folder.
+    /// Null when it names none, as a route a script made up does.
+    pub fn fileAt(self: *const Prepared, address: []const u8, storage: *[rules.max_decoded_bytes]u8) ?[]const u8 {
+        return if (self.owns(address)) rules.fileNamed(address[self.entry()..], storage) else null;
+    }
+
+    fn entry(self: *const Prepared) usize {
+        return std.mem.lastIndexOfScalar(u8, self.url(), '/').?;
+    }
+};
+
+pub const max_file_name_bytes = rules.max_decoded_bytes;
+
+/// What a site serves.
+const Extent = struct {
+    identity: registry.Identity,
+    /// The length of the folder's path, which `identity.path` starts with.
+    folder_len: usize,
+
+    fn folder(self: Extent) []const u8 {
+        return self.identity.path[0..self.folder_len];
+    }
+
+    /// The one file, or null for the whole folder.
+    fn only(self: Extent) ?[]const u8 {
+        return if (self.identity.file) std.fs.path.basename(self.identity.path) else null;
+    }
 };
 
 const Site = struct {
     id: u64,
     owner: *Sites,
-    /// The folder's canonical path: the site's identity.
-    path: []u8,
+    /// Its path is the site's own.
+    extent: Extent,
     port: u16,
     listener: net.Server,
     accept: ?std.Io.Future(void) = null,
@@ -94,11 +142,12 @@ const Site = struct {
     /// Places for the connections answered at once. One more waits.
     places: std.Io.Semaphore = .{ .permits = max_site_connections },
     stopping: std.atomic.Value(bool) = .init(false),
-    /// Handed to the browser at least once. Until then every request gets 503.
+    /// Handed over at least once. Until then every request gets 503.
     active: std.atomic.Value(bool) = .init(false),
     last_request_ms: std.atomic.Value(u64) = .init(0),
     refused: std.atomic.Value(u32) = .init(0),
-    /// Opens prepared and not yet released. Under the owner's `lock`.
+    /// Opens prepared and not yet released, those a page shows included.
+    /// Under the owner's `lock`.
     pending: u32 = 0,
 
     /// Waits for a place; false when the site stops. A stop that comes as a
@@ -161,32 +210,33 @@ pub const Sites = struct {
         return self.io_value;
     }
 
-    /// Worker. Makes the folder of `relative` (below the Workspace `root`)
+    /// Worker. Makes what `relative` (below the Workspace `root`) opens from
     /// a serving site, binding its listener if it has none, and returns the
     /// URL its entry page opens at. The site answers 503 until `activate`.
-    pub fn prepare(self: *Sites, root: []const u8, relative: []const u8, cancelled: *const std.atomic.Value(bool)) !Prepared {
-        const slash = std.mem.lastIndexOfScalar(u8, relative, '/') orelse return error.RestrictedOutput;
-        const name = relative[slash + 1 ..];
+    pub fn prepare(self: *Sites, root: []const u8, kind: Root, relative: []const u8, cancelled: *const std.atomic.Value(bool)) !Prepared {
+        const slash = std.mem.lastIndexOfScalar(u8, relative, '/');
+        const name = relative[if (slash) |index| index + 1 else 0..];
         // What the browser would only get a 404 for is refused here.
         if (!rules.entryAllowed(name)) return error.FileOpenFailed;
         var path_buffer: [registry.max_path_bytes]u8 = undefined;
-        const path = self.folderPath(root, relative[0..slash], name, &path_buffer) catch |err| return self.startFailed(.folder, err);
+        const folder = if (slash) |index| relative[0..index] else null;
+        const extent = self.locate(root, folder, name, folder == null and kind == .chosen, &path_buffer) catch |err| return self.startFailed(.folder, err);
         const io_value = self.io();
         self.registry_lock.lockUncancelable(io_value);
         defer self.registry_lock.unlock(io_value);
         if (cancelled.load(.acquire)) return error.Cancelled;
         const current = try self.loadedRegistry();
         const now_ms = clockMs(io_value, .real);
-        if (self.reuse(path)) |live| {
+        if (self.reuse(extent.identity)) |live| {
             // The time only orders which record goes first; the next commit
             // carries it.
-            if (current.find(path)) |index| current.records.items[index].last_opened_ms = now_ms;
+            if (current.find(extent.identity)) |index| current.records.items[index].last_opened_ms = now_ms;
             return prepared(live.id, live.port, name);
         }
         var candidate = current.clone() catch |err| return self.startFailed(.registry, err);
         var adopted = false;
         defer if (!adopted) candidate.deinit();
-        const remembered: ?u16 = if (current.find(path)) |index| current.records.items[index].port else null;
+        const remembered: ?u16 = if (current.find(extent.identity)) |index| current.records.items[index].port else null;
         var bound: Bound = undefined;
         var changed_from: ?u16 = null;
         if (remembered) |port| {
@@ -206,7 +256,7 @@ pub const Sites = struct {
         } else bound = try self.allocate(&candidate);
         var listener_owned = true;
         defer if (listener_owned) loopback_listen.close(&bound.listener, io_value);
-        candidate.put(path, bound.port, now_ms, LiveView{ .sites = self }) catch |err| return self.startFailed(.registry, err);
+        candidate.put(extent.identity, bound.port, now_ms, LiveView{ .sites = self }) catch |err| return self.startFailed(.registry, err);
         var diagnostic: fs.Diagnostic = undefined;
         registry.commit(self.allocator, self.registryFile(), &candidate, &diagnostic) catch |err| return self.startFailed(.commit, err);
         current.deinit();
@@ -215,14 +265,14 @@ pub const Sites = struct {
         if (changed_from) |port| self.record(.warn, .@"web_site.address_changed", .{ .from_port = port, .port = bound.port });
         try self.makeRoom();
         const site = self.allocator.create(Site) catch |err| return self.startFailed(.start, err);
-        const site_path = self.allocator.dupe(u8, path) catch |err| {
+        const site_path = self.allocator.dupe(u8, extent.identity.path) catch |err| {
             self.allocator.destroy(site);
             return self.startFailed(.start, err);
         };
         site.* = .{
             .id = 0,
             .owner = self,
-            .path = site_path,
+            .extent = .{ .identity = .{ .path = site_path, .file = extent.identity.file }, .folder_len = extent.folder_len },
             .port = bound.port,
             .listener = bound.listener,
             .pending = 1,
@@ -273,24 +323,26 @@ pub const Sites = struct {
         self.stopSite(site, null);
     }
 
-    /// Main loop, as Product starts revoking the Workspace at `root`: every
-    /// site whose folder is inside it stops before this returns.
+    /// Whether the site an open reached still serves.
+    pub fn serving(self: *Sites, open: *const Prepared) bool {
+        const io_value = self.io();
+        self.lock.lockUncancelable(io_value);
+        defer self.lock.unlock(io_value);
+        return self.find(open.site) != null;
+    }
+
+    /// Main loop, as the Workspace at `root` goes: every site of it, the
+    /// root's own included, stops before this returns.
     pub fn revokeWorkspace(self: *Sites, root: []const u8) void {
         var stopping: [max_live_sites + 1]?*Site = @splat(null);
         const io_value = self.io();
         self.lock.lockUncancelable(io_value);
-        for (&self.live, &stopping) |*slot, *taken| if (slot.*) |site| if (inside(root, site.path)) {
+        for (&self.live, &stopping) |*slot, *taken| if (slot.*) |site| if (within(root, site.extent.identity.path)) {
             taken.* = site;
             slot.* = null;
         };
         self.lock.unlock(io_value);
         for (stopping) |site| if (site) |value| self.stopSite(value, .workspace_revoked);
-    }
-
-    /// The revocation port Product Control calls (control ports' `WorkspaceRevocation`).
-    pub fn revokeWorkspaceContext(context: *anyopaque, root: []const u8) void {
-        const self: *Sites = @ptrCast(@alignCast(context));
-        self.revokeWorkspace(root);
     }
 
     /// Main loop, as Application exits: nothing serves after this returns,
@@ -345,19 +397,26 @@ pub const Sites = struct {
         return ports.first + @as(u16, @intCast(std.mem.readInt(u16, &random, .little) % ports.count()));
     }
 
-    /// The canonical path of the entry's folder, opened the way every file
-    /// below a Workspace is: no link on the way, and the entry a regular file.
-    fn folderPath(self: *Sites, root: []const u8, folder: []const u8, name: []const u8, buffer: []u8) ![]const u8 {
+    /// What the entry `name` opens from: its folder, or the entry `alone`.
+    /// Opened the way every file below a Workspace is: no link on the way,
+    /// and the entry a regular file. No folder is the root itself.
+    fn locate(self: *Sites, root: []const u8, folder: ?[]const u8, name: []const u8, alone: bool, buffer: []u8) !Extent {
         const io_value = self.io();
         var root_dir = try output_file.openRoot(io_value, root);
         defer root_dir.close(io_value);
-        var folder_dir = try output_file.openScopedDirectory(io_value, root_dir, folder);
-        defer folder_dir.close(io_value);
+        var folder_dir = if (folder) |below| try output_file.openScopedDirectory(io_value, root_dir, below) else root_dir;
+        defer if (folder != null) folder_dir.close(io_value);
         const entry = try output_file.openScopedRegular(io_value, folder_dir, name);
         entry.close(io_value);
-        const path = buffer[0..try folder_dir.realPath(io_value, buffer)];
-        if (!registry.validPath(path)) return error.InvalidOutputPath;
-        return path;
+        const folder_len = try folder_dir.realPath(io_value, buffer);
+        var writer = std.Io.Writer.fixed(buffer);
+        writer.end = folder_len;
+        if (alone) {
+            if (!std.fs.path.isSep(buffer[folder_len - 1])) writer.writeByte(std.fs.path.sep) catch return error.InvalidOutputPath;
+            writer.writeAll(name) catch return error.InvalidOutputPath;
+        }
+        if (!registry.validPath(writer.buffered())) return error.InvalidOutputPath;
+        return .{ .identity = .{ .path = writer.buffered(), .file = alone }, .folder_len = folder_len };
     }
 
     /// Only the loopback address, and only this site: a port another socket
@@ -383,12 +442,12 @@ pub const Sites = struct {
 
     const Live = struct { id: u64, port: u16 };
 
-    /// A live site of this folder, held for one more open.
-    fn reuse(self: *Sites, path: []const u8) ?Live {
+    /// The live site that is `identity`, held for one more open.
+    fn reuse(self: *Sites, identity: registry.Identity) ?Live {
         const io_value = self.io();
         self.lock.lockUncancelable(io_value);
         defer self.lock.unlock(io_value);
-        for (self.live) |slot| if (slot) |site| if (std.mem.eql(u8, site.path, path)) {
+        for (self.live) |slot| if (slot) |site| if (site.extent.identity.eql(identity)) {
             site.pending += 1;
             return .{ .id = site.id, .port = site.port };
         };
@@ -396,7 +455,7 @@ pub const Sites = struct {
     }
 
     /// Keeps the listeners within `max_live_sites`: the site whose last
-    /// request is oldest stops, unless every one has an open in progress.
+    /// request is oldest stops, unless every one is held by an open or a page.
     fn makeRoom(self: *Sites) !void {
         const io_value = self.io();
         while (true) {
@@ -462,7 +521,7 @@ pub const Sites = struct {
         // A site never handed to the browser served nothing.
         if (reason) |why| if (site.active.load(.acquire))
             self.record(.info, .@"web_site.stopped", .{ .port = site.port, .reason = why, .refused = site.refused.load(.monotonic) });
-        self.allocator.free(site.path);
+        self.allocator.free(site.extent.identity.path);
         self.allocator.destroy(site);
     }
 
@@ -491,11 +550,11 @@ pub const Sites = struct {
 const LiveView = struct {
     sites: *Sites,
 
-    pub fn holds(self: LiveView, path: []const u8) bool {
+    pub fn holds(self: LiveView, identity: registry.Identity) bool {
         const io_value = self.sites.io();
         self.sites.lock.lockUncancelable(io_value);
         defer self.sites.lock.unlock(io_value);
-        for (self.sites.live) |slot| if (slot) |site| if (std.mem.eql(u8, site.path, path)) return true;
+        for (self.sites.live) |slot| if (slot) |site| if (site.extent.identity.eql(identity)) return true;
         return false;
     }
 };
@@ -507,15 +566,14 @@ fn prepared(site: u64, port: u16, name: []const u8) Prepared {
     return open;
 }
 
-/// Whether `path` is inside the directory `root`. Both are canonical; on
-/// Windows, where the system ignores case, so does this.
-fn inside(root: []const u8, path: []const u8) bool {
+/// Whether `path` is the directory `root` or inside it. Both are canonical;
+/// on Windows, where the system ignores case, so does this.
+fn within(root: []const u8, path: []const u8) bool {
     const trimmed = std.mem.trimEnd(u8, root, if (builtin.os.tag == .windows) "\\/" else "/");
-    if (path.len <= trimmed.len) return false;
-    const separator = path[trimmed.len];
-    if (separator != '/' and !(builtin.os.tag == .windows and separator == '\\')) return false;
+    if (path.len < trimmed.len) return false;
     const head = path[0..trimmed.len];
-    return if (builtin.os.tag == .windows) std.ascii.eqlIgnoreCase(head, trimmed) else std.mem.eql(u8, head, trimmed);
+    if (!if (builtin.os.tag == .windows) std.ascii.eqlIgnoreCase(head, trimmed) else std.mem.eql(u8, head, trimmed)) return false;
+    return path.len == trimmed.len or std.fs.path.isSep(path[trimmed.len]);
 }
 
 fn clockMs(io: std.Io, clock: std.Io.Clock) u64 {
@@ -654,7 +712,11 @@ fn serveConnection(site: *Site, stream: net.Stream, deadline: std.Io.Clock.Times
         }
     };
     site.last_request_ms.store(clockMs(io, .awake), .monotonic);
-    switch (rules.judge(head, site.port, site.active.load(.acquire), &buffers.path)) {
+    switch (rules.judge(head, .{
+        .port = site.port,
+        .active = site.active.load(.acquire),
+        .only = site.extent.only(),
+    }, &buffers.path)) {
         .refuse => |status| {
             if (status.refusal()) _ = site.refused.fetchAdd(1, .monotonic);
             connection.refuse(status) catch {};
@@ -665,7 +727,7 @@ fn serveConnection(site: *Site, stream: net.Stream, deadline: std.Io.Clock.Times
 
 fn serveFile(connection: *Connection, request: rules.Request, chunk: *[chunk_bytes]u8) !void {
     const io = connection.io;
-    var root = output_file.openRoot(io, connection.site.path) catch return connection.refuse(.not_found);
+    var root = output_file.openRoot(io, connection.site.extent.folder()) catch return connection.refuse(.not_found);
     defer root.close(io);
     const file = output_file.openScopedRegular(io, root, request.path) catch return connection.refuse(.not_found);
     defer file.close(io);
@@ -834,7 +896,7 @@ const Fixture = struct {
     }
 
     fn open(self: *Fixture, relative: []const u8) !Prepared {
-        return self.sites.prepare(self.workspace, relative, &self.cancelled);
+        return self.sites.prepare(self.workspace, .chosen, relative, &self.cancelled);
     }
 
     /// Opens the folder `s<index>` and hands it over, as a performed open does.
@@ -966,10 +1028,8 @@ test "web site: a folder is served on 127.0.0.1 under the request rules, and not
     try fixture.write("site/sub/page.html", "<p>sub</p>");
     try fixture.write("outside.html", "<p>outside</p>");
 
-    // An entry a request could not reach is not opened; HTML in the
-    // Workspace root is no site at all: it opens as a file.
+    // An entry a request could not reach is not opened.
     try testing.expectError(error.FileOpenFailed, fixture.open("site/.hidden.html"));
-    try testing.expectError(error.RestrictedOutput, fixture.open("outside.html"));
 
     const open = try fixture.open("site/index.html");
     const port = portOf(&open);
@@ -1119,6 +1179,97 @@ test "web site: a folder is served on 127.0.0.1 under the request rules, and not
     try testing.expect(std.mem.indexOf(u8, stopped, "\"refused\":3") != null);
     // Nothing listens once it has stopped.
     try expectNotListening(port);
+}
+
+test "web site: a file in the root of a chosen directory is served alone, each from an origin of its own" {
+    const fixture = try Fixture.create(.{});
+    defer fixture.destroy();
+    inline for (.{ "A.html", "B.html", "style.css", "data.json", "site/index.html", "site/data.json" }) |name| try fixture.write(name, name);
+    const a = try fixture.open("A.html");
+    defer fixture.sites.release(&a);
+    const b = try fixture.open("B.html");
+    defer fixture.sites.release(&b);
+    const folder = try fixture.open("site/index.html");
+    defer fixture.sites.release(&folder);
+    // The whole root, for the same directory made by MetaWork.
+    const root = try fixture.sites.prepare(fixture.workspace, .own, "A.html", &fixture.cancelled);
+    defer fixture.sites.release(&root);
+    const opens = [_]*const Prepared{ &a, &b, &folder, &root };
+    for (opens, 0..) |open, index| {
+        _ = try fixture.sites.activate(open);
+        for (opens[index + 1 ..]) |other| try testing.expect(open.site != other.site and portOf(open) != portOf(other));
+    }
+
+    const Case = struct { open: *const Prepared, target: []const u8, served: bool };
+    inline for ([_]struct { []const u8, [4]bool }{
+        // A, B, the folder, the whole root
+        .{ "/A.html", .{ true, false, false, true } },
+        .{ "/B.html", .{ false, true, false, true } },
+        .{ "/%41.html", .{ true, false, false, true } },
+        .{ "/style.css", .{ false, false, false, true } },
+        .{ "/data.json", .{ false, false, true, true } },
+        .{ "/index.html", .{ false, false, true, false } },
+        .{ "/", .{ false, false, true, false } },
+        .{ "/site/index.html", .{ false, false, false, true } },
+        .{ "/site/data.json", .{ false, false, false, true } },
+        .{ "/../B.html", .{ false, false, false, false } },
+    }) |row| for (opens, row[1]) |open, served| {
+        const case: Case = .{ .open = open, .target = row[0], .served = served };
+        const response = try get(portOf(case.open), row[0], "");
+        defer response.deinit();
+        const status: u16 = if (case.served) 200 else 404;
+        testing.expectEqual(status, response.status()) catch |err| {
+            std.debug.print("{s} from port {d}\n", .{ case.target, portOf(case.open) });
+            return err;
+        };
+    };
+
+    // The same file opened again is the same site, and after a restart too.
+    const again = try fixture.open("A.html");
+    try testing.expectEqual(a.site, again.site);
+    fixture.sites.release(&again);
+    const ports = [_]u16{ portOf(&a), portOf(&b), portOf(&folder) };
+    fixture.restart();
+    inline for (.{ "A.html", "B.html", "site/index.html" }, 0..) |name, index| {
+        const reopened = try fixture.open(name);
+        try testing.expectEqual(ports[index], portOf(&reopened));
+        fixture.sites.release(&reopened);
+    }
+}
+
+test "web site: a folder replaced by a file of its name is another site" {
+    const fixture = try Fixture.create(.{});
+    defer fixture.destroy();
+    try fixture.tmp.dir.createDirPath(testing.io, "workspace/page.html");
+    try fixture.write("page.html/index.html", "folder");
+    const folder = try fixture.open("page.html/index.html");
+    fixture.sites.release(&folder);
+    try fixture.tmp.dir.deleteTree(testing.io, "workspace/page.html");
+    try fixture.write("page.html", "file");
+    const file = try fixture.open("page.html");
+    defer fixture.sites.release(&file);
+    try testing.expect(portOf(&folder) != portOf(&file));
+}
+
+test "web site: a page's address tells its file, and only on its own site" {
+    const fixture = try Fixture.create(.{});
+    defer fixture.destroy();
+    try fixture.write("site/季报 A.html", "x");
+    const open = try fixture.open("site/季报 A.html");
+    defer fixture.sites.release(&open);
+    var storage: [max_file_name_bytes]u8 = undefined;
+    var address: [256]u8 = undefined;
+    const port = portOf(&open);
+    try testing.expectEqualStrings("季报 A.html", open.fileAt(open.url(), &storage).?);
+    for ([_][2][]const u8{
+        .{ "sub/b.html?q=1#top", "sub/b.html" },
+        .{ "", "index.html" },
+    }) |case| try testing.expectEqualStrings(case[1], open.fileAt(try std.fmt.bufPrint(&address, "http://127.0.0.1:{d}/{s}", .{ port, case[0] }), &storage).?);
+    const route = try std.fmt.bufPrint(&address, "http://127.0.0.1:{d}/settings/profile", .{port});
+    try testing.expect(open.owns(route) and open.fileAt(route, &storage) == null);
+    for ([_][]const u8{ "https://example.com/a.html", "http://127.0.0.1.example.com/a.html", "http://127.0.0.1:1/a.html", "" }) |other|
+        try testing.expect(!open.owns(other) and open.fileAt(other, &storage) == null);
+    try testing.expect(!open.owns(try std.fmt.bufPrint(&address, "http://127.0.0.1:{d}0/a.html", .{port})));
 }
 
 test "web site: a folder is served without opening the folders above its Workspace" {
@@ -1400,20 +1551,32 @@ test "web site: revoking a Workspace stops the sites inside it and no other" {
     const fixture = try Fixture.create(.{});
     defer fixture.destroy();
     try fixture.write("site/index.html", "x");
+    try fixture.write("page.html", "x");
     const inside_open = try fixture.open("site/index.html");
     _ = try fixture.sites.activate(&inside_open);
     fixture.sites.release(&inside_open);
+    // One file of the root, and the root itself, which a page still shows.
+    const file_open = try fixture.open("page.html");
+    const root_open = try fixture.sites.prepare(fixture.workspace, .own, "page.html", &fixture.cancelled);
+    for ([_]*const Prepared{ &file_open, &root_open }) |open| _ = try fixture.sites.activate(open);
     // A Workspace whose root only starts with the same name is another.
     try fixture.tmp.dir.createDirPath(testing.io, "workspace-2/site");
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "workspace-2/site/index.html", .data = "y" });
     const sibling_root = try fixture.tmp.dir.realPathFileAlloc(testing.io, "workspace-2", testing.allocator);
     defer testing.allocator.free(sibling_root);
-    const sibling_open = try fixture.sites.prepare(sibling_root, "site/index.html", &fixture.cancelled);
+    const sibling_open = try fixture.sites.prepare(sibling_root, .chosen, "site/index.html", &fixture.cancelled);
     _ = try fixture.sites.activate(&sibling_open);
     fixture.sites.release(&sibling_open);
 
     fixture.sites.revokeWorkspace(fixture.workspace);
-    try expectNotListening(portOf(&inside_open));
+    for ([_]*const Prepared{ &inside_open, &file_open, &root_open }) |open| {
+        try expectNotListening(portOf(open));
+        try testing.expect(!fixture.sites.serving(open));
+        try testing.expectError(error.FileOpenFailed, fixture.sites.activate(open));
+    }
+    fixture.sites.release(&file_open);
+    fixture.sites.release(&root_open);
+    try testing.expect(fixture.sites.serving(&sibling_open));
     {
         const response = try get(portOf(&sibling_open), "/", "");
         defer response.deinit();
@@ -1450,6 +1613,27 @@ test "web site: past the live limit the site whose last request is oldest stops 
     var fields: [1024]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, fixture.events.of(.@"web_site.stopped", &fields), "\"reason\":\"evicted\"") != null);
     try testing.expectEqual(ports[1], try fixture.serve(1));
+}
+
+test "web site: a site a page shows is not the one that makes room" {
+    const fixture = try Fixture.create(.{});
+    defer fixture.destroy();
+    try fixture.folder(0);
+    const shown = try fixture.open("s0/index.html");
+    _ = try fixture.sites.activate(&shown);
+    for (1..max_live_sites + 2) |index| {
+        try fixture.folder(index);
+        _ = try fixture.serve(index);
+        // Its last request stays the oldest.
+        fixture.sites.lock.lockUncancelable(fixture.sites.io());
+        fixture.sites.find(shown.site).?.last_request_ms.store(0, .monotonic);
+        fixture.sites.lock.unlock(fixture.sites.io());
+    }
+    try testing.expect(fixture.sites.serving(&shown));
+    fixture.sites.release(&shown);
+    try fixture.folder(max_live_sites + 2);
+    _ = try fixture.serve(max_live_sites + 2);
+    try testing.expect(!fixture.sites.serving(&shown));
 }
 
 test "web site: a request head that stalls is closed at its deadline" {

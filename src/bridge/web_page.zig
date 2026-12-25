@@ -5,28 +5,22 @@
 
 const std = @import("std");
 const handlers = @import("handlers.zig");
+const product_control = @import("metawork_product_control");
 
 pub const event_name = "metawork:web-page";
 
 /// Where the interface leaves room for the page, in its own CSS pixels, and
 /// how many device pixels each of them is.
-pub const Bounds = struct {
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-    scale: f64,
+pub const Bounds = product_control.PageBounds;
 
+pub fn parseBounds(wire: handlers.WebPageBounds) !Bounds {
     const limit = 100_000;
-
-    pub fn parse(wire: handlers.WebPageBounds) !Bounds {
-        const values = [_]f64{ wire.x, wire.y, wire.width, wire.height };
-        for (values) |value| if (!std.math.isFinite(value) or value < 0 or value > limit) return error.InvalidBridgePayload;
-        if (wire.width < 1 or wire.height < 1) return error.InvalidBridgePayload;
-        if (!std.math.isFinite(wire.scale) or wire.scale < 0.1 or wire.scale > 32) return error.InvalidBridgePayload;
-        return .{ .x = wire.x, .y = wire.y, .width = wire.width, .height = wire.height, .scale = wire.scale };
-    }
-};
+    const values = [_]f64{ wire.x, wire.y, wire.width, wire.height };
+    for (values) |value| if (!std.math.isFinite(value) or value < 0 or value > limit) return error.InvalidBridgePayload;
+    if (wire.width < 1 or wire.height < 1) return error.InvalidBridgePayload;
+    if (!std.math.isFinite(wire.scale) or wire.scale < 0.1 or wire.scale > 32) return error.InvalidBridgePayload;
+    return .{ .x = wire.x, .y = wire.y, .width = wire.width, .height = wire.height, .scale = wire.scale };
+}
 
 pub const Action = enum { back, forward, reload, stop };
 
@@ -65,8 +59,12 @@ pub const Problem = enum {
 };
 
 pub const State = struct {
-    /// Null when the page's address is too long to report.
+    /// Null while the page shows a file, and when its address is too long to
+    /// report.
     address: ?[]const u8,
+    /// The Workspace file the page shows, by its path there. Where it is
+    /// served from is Application's, and is never told.
+    file: ?[]const u8 = null,
     title: []const u8 = "",
     loading: bool = false,
     can_go_back: bool = false,
@@ -78,9 +76,12 @@ pub const Event = union(enum) {
     state: State,
     /// The page asked for a window of its own at this address.
     new_window: []const u8,
+    /// The page asked for a window of its own on this file of its Workspace.
+    file_window: []const u8,
     /// The page started a download, which MetaWork does not take.
     download_refused,
-    /// Application closed the page to make room for another.
+    /// Application closed the page: to make room for another, or because the
+    /// file it showed may no longer be read.
     released,
 };
 
@@ -98,6 +99,7 @@ pub fn encodeEvent(buffer: []u8, generation: u64, page: u64, event: Event) std.I
                 shown.title = "";
                 return write(buffer, generation, page, .{ .state = shown }) catch {
                     shown.address = null;
+                    shown.file = null;
                     return write(buffer, generation, page, .{ .state = shown });
                 };
             };
@@ -120,6 +122,8 @@ fn write(buffer: []u8, generation: u64, page: u64, event: Event) std.Io.Writer.E
         .state => |state| {
             try json.objectField("address");
             try json.write(state.address);
+            try json.objectField("file");
+            try json.write(state.file);
             try json.objectField("title");
             try json.write(state.title);
             try json.objectField("loading");
@@ -135,6 +139,10 @@ fn write(buffer: []u8, generation: u64, page: u64, event: Event) std.Io.Writer.E
             try json.objectField("address");
             try json.write(address);
         },
+        .file_window => |file| {
+            try json.objectField("file");
+            try json.write(file);
+        },
         .download_refused, .released => {},
     }
     try json.endObject();
@@ -144,12 +152,20 @@ fn write(buffer: []u8, generation: u64, page: u64, event: Event) std.Io.Writer.E
 test "web page events carry the connection, the page and only what fits" {
     var buffer: [512]u8 = undefined;
     try std.testing.expectEqualStrings(
-        "{\"generation\":\"3\",\"pageId\":\"7\",\"kind\":\"state\",\"address\":\"https://example.com/\",\"title\":\"A \\\"page\\\"\",\"loading\":true,\"canGoBack\":false,\"canGoForward\":true,\"problem\":null}",
+        "{\"generation\":\"3\",\"pageId\":\"7\",\"kind\":\"state\",\"address\":\"https://example.com/\",\"file\":null,\"title\":\"A \\\"page\\\"\",\"loading\":true,\"canGoBack\":false,\"canGoForward\":true,\"problem\":null}",
         try encodeEvent(&buffer, 3, 7, .{ .state = .{ .address = "https://example.com/", .title = "A \"page\"", .loading = true, .can_go_forward = true } }),
     );
     try std.testing.expectEqualStrings(
         "{\"generation\":\"3\",\"pageId\":\"7\",\"kind\":\"new_window\",\"address\":\"https://example.com/b\"}",
         try encodeEvent(&buffer, 3, 7, .{ .new_window = "https://example.com/b" }),
+    );
+    try std.testing.expectEqualStrings(
+        "{\"generation\":\"3\",\"pageId\":\"7\",\"kind\":\"state\",\"address\":null,\"file\":\"site/季报.html\",\"title\":\"\",\"loading\":false,\"canGoBack\":false,\"canGoForward\":false,\"problem\":null}",
+        try encodeEvent(&buffer, 3, 7, .{ .state = .{ .address = null, .file = "site/季报.html" } }),
+    );
+    try std.testing.expectEqualStrings(
+        "{\"generation\":\"3\",\"pageId\":\"7\",\"kind\":\"file_window\",\"file\":\"site/b.html\"}",
+        try encodeEvent(&buffer, 3, 7, .{ .file_window = "site/b.html" }),
     );
     try std.testing.expectEqualStrings(
         "{\"generation\":\"3\",\"pageId\":\"7\",\"kind\":\"download_refused\"}",
@@ -180,10 +196,10 @@ test "web page events carry the connection, the page and only what fits" {
 
 test "web page bounds are finite, on the window and at least a pixel" {
     const good: handlers.WebPageBounds = .{ .x = 0, .y = 44.5, .width = 400, .height = 600, .scale = 1.5 };
-    try std.testing.expectEqual(@as(f64, 44.5), (try Bounds.parse(good)).y);
+    try std.testing.expectEqual(@as(f64, 44.5), (try parseBounds(good)).y);
     inline for (.{ .{ "x", -1 }, .{ "y", std.math.nan(f64) }, .{ "width", 0.5 }, .{ "height", std.math.inf(f64) }, .{ "scale", 0 }, .{ "x", 1e9 } }) |case| {
         var bad = good;
         @field(bad, case[0]) = case[1];
-        try std.testing.expectError(error.InvalidBridgePayload, Bounds.parse(bad));
+        try std.testing.expectError(error.InvalidBridgePayload, parseBounds(bad));
     }
 }

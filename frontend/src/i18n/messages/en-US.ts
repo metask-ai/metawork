@@ -2171,6 +2171,7 @@ export const enUS = {
   "web_page.reload": "Reload",
   "web_page.stop": "Stop loading",
   "web_page.address": "Web address",
+  "web_page.file": "File shown",
   "web_page.address_placeholder": "Enter a web address",
   "web_page.open_in_browser": "Open in browser",
   "web_page.not_address":

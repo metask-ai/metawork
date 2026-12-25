@@ -35,8 +35,16 @@ const outcomes = ["accepted", "rejected", "missing", "unavailable"] as const;
 export type WebPageOutcome = (typeof outcomes)[number];
 
 export type WebPageState = {
-  /** Null when the page's address is too long to report. */
+  /**
+   * Null while the page shows a file, and when its address is too long to
+   * report.
+   */
   address: string | null;
+  /**
+   * The Workspace file the page shows, by its path there. Where the Host
+   * serves it from is not told.
+   */
+  file: string | null;
   title: string;
   loading: boolean;
   canGoBack: boolean;
@@ -49,8 +57,13 @@ export type WebPageEvent = { generation: string; pageId: string } & (
   | { kind: "state"; state: WebPageState }
   /** The page asked for a window of its own at this address. */
   | { kind: "new_window"; address: string }
+  /** The page asked for a window of its own on this file of its Workspace. */
+  | { kind: "file_window"; file: string }
   | { kind: "download_refused" }
-  /** The Host closed the page to make room for another. */
+  /**
+   * The Host closed the page: to make room for another, or because the file
+   * it showed may no longer be read.
+   */
   | { kind: "released" }
 );
 
@@ -74,6 +87,7 @@ export function decodeWebPageEvent(value: unknown): WebPageEvent {
       object(value, "$", [
         ...identity,
         "address",
+        "file",
         "title",
         "loading",
         "canGoBack",
@@ -88,6 +102,7 @@ export function decodeWebPageEvent(value: unknown): WebPageEvent {
             item.address === null
               ? null
               : stringValue(item.address, "$.address"),
+          file: item.file === null ? null : stringValue(item.file, "$.file"),
           title: stringValue(item.title, "$.title"),
           loading: booleanValue(item.loading, "$.loading"),
           canGoBack: booleanValue(item.canGoBack, "$.canGoBack"),
@@ -105,6 +120,13 @@ export function decodeWebPageEvent(value: unknown): WebPageEvent {
         ...page,
         kind: "new_window",
         address: stringValue(item.address, "$.address"),
+      };
+    case "file_window":
+      object(value, "$", [...identity, "file"]);
+      return {
+        ...page,
+        kind: "file_window",
+        file: stringValue(item.file, "$.file"),
       };
     case "download_refused":
     case "released":

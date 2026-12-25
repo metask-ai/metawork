@@ -44,6 +44,12 @@ type OutputPreview = (
   opener: HTMLButtonElement,
   videoTarget?: Extract<FileTarget, { kind: "output" }>,
 ) => void;
+/** Shows the source of a file that a click shows as something else. */
+type OutputSource = (
+  taskId: string,
+  path: string,
+  opener: HTMLButtonElement,
+) => void;
 type Output = ConversationOutputView;
 
 const none: ReadonlyMap<string, FileDescription> = new Map();
@@ -156,6 +162,7 @@ export function RunOutputs({
   taskId,
   disabled = false,
   onPreview,
+  onViewSource,
   describe,
   loadPreview,
   loadThumbnail,
@@ -168,6 +175,7 @@ export function RunOutputs({
   taskId: string;
   disabled?: boolean;
   onPreview?: OutputPreview;
+  onViewSource?: OutputSource;
   /** Asks the Host what each file holds now before enabling its row. */
   describe?: FileDescriber;
   loadPreview?: FilePreviewLoader;
@@ -342,10 +350,15 @@ export function RunOutputs({
                     output={output}
                     taskId={taskId}
                     disabled={disabled}
-                    sourceAvailable={
-                      description?.kind === "file" && description.previewable
-                    }
                     onPreview={open}
+                    onViewSource={
+                      onViewSource &&
+                      description?.kind === "file" &&
+                      description.previewable
+                        ? (opener) =>
+                            onViewSource(taskId, output.displayPath, opener)
+                        : undefined
+                    }
                   />
                 </FileMenuScope>
               </li>
@@ -361,14 +374,14 @@ function OutputRow({
   output,
   taskId,
   disabled,
-  sourceAvailable,
   onPreview,
+  onViewSource,
 }: {
   output: Output;
   taskId: string;
   disabled: boolean;
-  sourceAvailable: boolean;
   onPreview?: (opener: HTMLButtonElement) => void;
+  onViewSource?: (opener: HTMLButtonElement) => void;
 }) {
   const { t, locale } = useI18n();
   const opener = useRef<HTMLButtonElement>(null);
@@ -399,8 +412,10 @@ function OutputRow({
               delivery: {
                 opensInBrowser: output.open === "browser",
                 viewSource:
-                  output.open === "browser" && sourceAvailable && onPreview
-                    ? preview
+                  output.open === "browser" && onViewSource
+                    ? () => {
+                        if (opener.current) onViewSource(opener.current);
+                      }
                     : undefined,
               },
             }),

@@ -8,6 +8,7 @@ const logging = @import("app_logging");
 const app_window = @import("window.zig");
 const output_file = @import("app_output_file");
 const web_site = @import("web_site.zig");
+const web_pages = @import("web_pages.zig");
 
 pub const TrayCommandResult = enum {
     handled,
@@ -78,8 +79,10 @@ pub const Adapter = struct {
     trace_product_delivery: bool = false,
     native_runtime: ?*native_sdk.Runtime = null,
     platform_services: ?native_sdk.platform.PlatformServices = null,
-    /// Serves HTML outputs that sit in a folder of their Workspace.
+    /// Serves the HTML files that open as local web sites.
     web_sites: ?*web_site.Sites = null,
+    /// The Task panel's web pages, which show them.
+    web_pages: ?*web_pages.Pages = null,
     required_wake: ?RequiredWake = null,
     window: app_window.State = .{},
     /// The display language the Renderer reported last. The Host's own text
@@ -247,8 +250,8 @@ pub const Adapter = struct {
         root: []u8,
         relative: []u8,
         proof: ?output_file.Proof = null,
-        /// The site an HTML output in a folder opens from, once its server
-        /// is ready; it serves nothing until `perform` activates it.
+        /// The site an HTML file opens from, once its server is ready; it
+        /// serves nothing until `perform` activates it. A page takes it over.
         site: ?web_site.Prepared = null,
 
         fn request(self: *const FileEffect) output_file.Request {
@@ -259,12 +262,17 @@ pub const Adapter = struct {
             const self: *FileEffect = @ptrCast(@alignCast(context));
             self.proof = switch (self.kind) {
                 .locate, .reveal, .copy_path => try output_file.locate(self.adapter.io, self.request(), cancelled),
-                .open => try output_file.inspectOpen(self.adapter.io, self.request(), cancelled),
+                .open, .page => try output_file.inspectOpen(self.adapter.io, self.request(), cancelled),
             };
-            if (self.kind == .open and output_file.openKind(self.relative) == .browser and inFolder(self.relative)) {
-                const sites = self.adapter.web_sites orelse return error.UnsupportedService;
-                self.site = try sites.prepare(self.root, self.relative, cancelled);
-            }
+            // The system browser gets HTML in the root as a file; a page
+            // cannot open one, so there it comes from a site as well.
+            const root: web_site.Root = switch (self.kind) {
+                .open => if (output_file.openKind(self.relative) == .browser and inFolder(self.relative)) .chosen else return,
+                .page => |page| if (page.own_root) .own else .chosen,
+                else => return,
+            };
+            const sites = self.adapter.web_sites orelse return error.UnsupportedService;
+            self.site = try sites.prepare(self.root, root, self.relative, cancelled);
         }
 
         fn perform(context: *anyopaque) !void {
@@ -276,7 +284,20 @@ pub const Adapter = struct {
                 .reveal => try self.reveal(),
                 .copy_path => try self.copyPath(),
                 .open => try self.open(proof),
+                .page => |page| try self.showIn(page, proof),
             }
+        }
+
+        /// Opens the file in a page of the Task panel, from its site. No
+        /// address leaves Application.
+        fn showIn(self: *FileEffect, page: control_ports.FilePage, proof: output_file.Proof) !void {
+            try output_file.revalidateName(self.adapter.io, self.request(), proof);
+            const sites = self.adapter.web_sites orelse return error.RuntimeUnavailable;
+            const pages = self.adapter.web_pages orelse return error.RuntimeUnavailable;
+            const site = if (self.site) |*prepared| prepared else return error.RestrictedOutput;
+            _ = try sites.activate(site);
+            pages.openFile(page.id, page.bounds, site, self.relative) catch return error.FileOpenFailed;
+            self.site = null;
         }
 
         fn reveal(self: *FileEffect) !void {
@@ -353,7 +374,7 @@ pub const Adapter = struct {
         fn release(context: *anyopaque) void {
             const self: *FileEffect = @ptrCast(@alignCast(context));
             std.debug.assert(std.Thread.getCurrentId() == self.adapter.main_thread_id);
-            // A site this open bound and never handed to the browser stops.
+            // A site this open bound and never handed over stops.
             if (self.site) |*site| if (self.adapter.web_sites) |sites| sites.release(site);
             const allocator = std.heap.c_allocator;
             allocator.free(self.root);
@@ -367,7 +388,14 @@ pub const Adapter = struct {
         if (std.Thread.getCurrentId() != self.main_thread_id) return error.InvalidThread;
         if (!std.fs.path.isAbsolute(root)) return error.InvalidWorkspaceRoot;
         try output_file.validateTargetPath(relative);
-        if (kind == .open and fileOpenKind(self, relative) == null) return error.UnsupportedService;
+        switch (kind) {
+            .open => if (fileOpenKind(self, relative) == null) return error.UnsupportedService,
+            .page => {
+                if (output_file.openKind(relative) != .browser) return error.RestrictedOutput;
+                if (self.web_sites == null or self.web_pages == null) return error.UnsupportedService;
+            },
+            .locate, .reveal, .copy_path => {},
+        }
         const allocator = std.heap.c_allocator;
         const job = try allocator.create(FileEffect);
         errdefer allocator.destroy(job);

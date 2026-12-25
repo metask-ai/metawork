@@ -31,7 +31,9 @@ import {
   createTaskPanelPreviewTab,
   createTaskPanelReviewTab,
   createTaskPanelWorkspaceTab,
+  htmlFileTab,
   taskPanelFileTarget,
+  type TaskPanelFileTab,
   type TaskPanelTab,
 } from "./task-panel-state.ts";
 import { useFileChanges, type FileChangesScope } from "./useFileChanges.ts";
@@ -51,7 +53,7 @@ type TaskPanelHost = {
   outputs: Pick<OutputRequests, "register">;
   webPages: Pick<
     WebPageRequests,
-    "open" | "place" | "act" | "close" | "onEvent"
+    "open" | "openFile" | "place" | "act" | "close" | "onEvent"
   >;
 };
 
@@ -144,25 +146,30 @@ export function useTaskPanel({
   ) {
     const tab = createTaskPanelPreviewTab(taskId, runId, selected);
     setOpen(true);
-    views.showResult(tab.tabId);
     openers.current.set(tab.tabId, opener);
     retainHistory(taskId, runId);
     target.openPreview(taskId, runId, selected);
-    previews.open(taskId, runId, selected);
+    showFile(tab);
     focusTab(tab.tabId);
+  }
+  /**
+   * Shows a file in its tab as the result it is: an HTML file as a web page,
+   * any other as its preview. Either way it is read now.
+   */
+  function showFile(tab: TaskPanelFileTab) {
+    views.showResult(tab.tabId);
+    if (htmlFileTab(tab) && webPagesAvailable)
+      webPages.openFile(tab.tabId, taskPanelFileTarget(tab)!, tab.displayPath);
+    else previews.open(tab);
+  }
+  /** Shows the source of an HTML file. It opens no web page. */
+  function showSource(tab: TaskPanelFileTab) {
+    views.setPreviewMode(tab.tabId, "source");
+    previews.open(tab);
   }
   function refreshPreview() {
     const active = target.activeTab;
-    if (active?.kind === "workspace" || active?.kind === "output") {
-      previews.openFile(active);
-      return;
-    }
-    if (!active || active.kind !== "preview") return;
-    previews.open(active.taskId, active.runId, {
-      id: active.referenceId,
-      title: active.title,
-      displayPath: active.displayPath,
-    });
+    if (active && "displayPath" in active) previews.open(active);
   }
   /**
    * Opens the review at a turn of the Task, and at one of its files if given.
@@ -296,7 +303,11 @@ export function useTaskPanel({
       [client],
     ),
   );
-  function openWorkspaceFile(path: string, opener: HTMLButtonElement) {
+  function openWorkspaceFile(
+    path: string,
+    opener: HTMLButtonElement | null,
+    show: (tab: TaskPanelFileTab) => void = showFile,
+  ) {
     if (!workspaceFilesAvailable || !task || !workspace) return;
     const tab = createTaskPanelWorkspaceTab(
       task.id,
@@ -304,10 +315,9 @@ export function useTaskPanel({
       workspace.epoch,
       path,
     );
-    views.showResult(tab.tabId);
-    openers.current.set(tab.tabId, opener);
+    if (opener) openers.current.set(tab.tabId, opener);
     target.openWorkspace(task.id, workspace.id, workspace.epoch, path);
-    previews.openFile(tab);
+    show(tab);
     focusTab(tab.tabId);
   }
   /** The file at a path of the shown Task's workspace, for its menu. */
@@ -345,11 +355,21 @@ export function useTaskPanel({
     const tab = target.selectTarget(videoTarget);
     if (tab?.kind !== "output") return;
     openers.current.set(tab.tabId, opener);
-    previews.openFile(tab);
+    previews.open(tab);
     focusTab(tab.tabId);
   }
-  // The pages of the web tabs. They live as long as their tabs, whether or
-  // not the panel is open.
+  /** Opens the source of an output that would otherwise show as a web page. */
+  function openOutputSource(
+    taskId: string,
+    path: string,
+    opener: HTMLButtonElement,
+  ) {
+    if (activeTaskIdRef.current !== taskId || task?.id !== taskId) return;
+    setOpen(true);
+    openWorkspaceFile(path, opener, showSource);
+  }
+  // The pages of the web tabs, and of the tabs that show an HTML file. They
+  // live as long as their tabs, whether or not the panel is open.
   const [webPages] = useState(() => new WebPages(client.webPages));
   const webPagesAvailable = Boolean(task && !unavailable);
   /**
@@ -390,6 +410,12 @@ export function useTaskPanel({
       )
         openWebPage(next, null);
     };
+    webPages.onFileWindow = (pageId, path) => {
+      if (
+        target.session.tabs.some((tab) => webPages.pageOf(tab.tabId) === pageId)
+      )
+        openWorkspaceFile(path, null);
+    };
   });
   useEffect(
     // An event this build cannot read changes nothing the tab shows.
@@ -410,13 +436,13 @@ export function useTaskPanel({
   }, [generation, webPages]);
   useEffect(() => {
     webPages.retain(
-      new Set(
-        target.session.tabs.flatMap((tab) =>
-          tab.kind === "web" ? [tab.pageId] : [],
-        ),
-      ),
+      new Set(target.session.tabs.flatMap((tab) => webPageOf(tab) ?? [])),
     );
   }, [target.session.tabs, webPages]);
+  /** The page a tab has: a web tab always, a file tab once it opened one. */
+  function webPageOf(tab: TaskPanelTab): string | undefined {
+    return tab.kind === "web" ? tab.pageId : webPages.pageOf(tab.tabId);
+  }
   const views = useTaskPanelViewStates(tabIds);
   useEffect(() => {
     for (const tabId of openers.current.keys())
@@ -465,7 +491,8 @@ export function useTaskPanel({
       : null;
     openers.current.delete(tabId);
     if (tab.kind !== "review") previews.close(tabId);
-    if (tab.kind === "web") webPages.close(tab.pageId);
+    const page = webPageOf(tab);
+    if (page) webPages.close(page);
     target.closeTab(tabId);
     if (closingLastTab) {
       setOpen(false);
@@ -548,11 +575,29 @@ export function useTaskPanel({
     openWorkspaceFile: openConversationWorkspaceFile,
     /** A delivered video keeps its output identity while opening and refreshing. */
     openOutputPreview,
+    openOutputSource,
     /** Opens a web page in a tab, or an empty one without an address. */
     openWebPage,
     webPagesAvailable,
-    /** The pages of the web tabs, as the store their views read. */
+    /** The pages of the tabs, as the store their views read. */
     webPages,
+    /**
+     * The page an HTML file's tab shows now; undefined while it shows the
+     * source, and for any other tab but a web tab.
+     */
+    webPageShown(tab: TaskPanelTab): string | undefined {
+      return tab.kind === "web" ||
+        views.stateFor(tab.tabId).previewMode === "preview"
+        ? webPageOf(tab)
+        : undefined;
+    },
+    /** Shows an HTML file's page again as it was left, or opens it. */
+    showWebPage(tab: TaskPanelFileTab) {
+      if (webPages.pageOf(tab.tabId))
+        views.setPreviewMode(tab.tabId, "preview");
+      else showFile(tab);
+    },
+    showSource,
     /**
      * A security invalidation drops what the previews and the review hold.
      * It uses refs and state setters only, so the acceptance hub may call

@@ -1,3 +1,4 @@
+import type { FileActionState, FileTarget } from "../../contracts/contracts.ts";
 import type {
   WebPageAction,
   WebPageBounds,
@@ -13,25 +14,47 @@ export type WebPageHost = {
     url: string,
     bounds: WebPageBounds,
   ): Promise<WebPageOutcome>;
+  openFile(
+    pageId: string,
+    target: FileTarget,
+    bounds: WebPageBounds,
+  ): Promise<FileActionState>;
   place(pageId: string, bounds: WebPageBounds | null): Promise<WebPageOutcome>;
   act(pageId: string, action: WebPageAction): Promise<WebPageOutcome>;
   close(pageId: string): Promise<WebPageOutcome>;
 };
 
+/** Whether a file is shown as the web page it is. */
+export function isWebPageFile(path: string): boolean {
+  return /\.html?$/i.test(path);
+}
+
+const fileProblems = {
+  missing: "missing",
+  restricted: "restricted",
+  stale_security: "restricted",
+  busy: "busy",
+  changed: "changed",
+} as const satisfies Partial<Record<FileActionState, string>>;
+/** Why the Host did not show a file. */
+type FileProblem = (typeof fileProblems)[keyof typeof fileProblems];
+
 /** One page as its tab shows it: what the Host said last. */
 export type WebPage = {
   /**
    * What the user asked for while it loads, else the address of the page
-   * shown or of the one that could not be. Null in a new tab, and when the
-   * address is too long to report.
+   * shown or of the one that could not be. Null in a new tab, while the
+   * page shows a file, and when the address is too long to report.
    */
   readonly address: string | null;
+  /** The Workspace file the page shows, by its path; the Host says which. */
+  readonly file: string | null;
   readonly title: string;
   readonly loading: boolean;
   readonly canGoBack: boolean;
   readonly canGoForward: boolean;
   /** Why the page is not shown; `unavailable` is a request that failed. */
-  readonly problem: WebPageProblem | "unavailable" | null;
+  readonly problem: WebPageProblem | FileProblem | "unavailable" | null;
   /** The page last started a download, which MetaWork does not take. */
   readonly downloadRefused: boolean;
 };
@@ -43,23 +66,35 @@ export type WebPageStage = {
   covered: boolean;
 };
 
+/** What a page is to show: a web address, or a file of the Workspace. */
+type Wanted = { address: string } | { target: FileTarget; path: string };
+
 type Entry = {
   page: WebPage;
+  /** The file tab whose file the page was opened for, and that file. */
+  source?: { tabId: string; target: FileTarget; path: string };
   /**
-   * The address to ask the Host for once the page has a place, until the
-   * Host has answered. It is the one shown meanwhile.
+   * What to ask the Host for once the page has a place, until the Host has
+   * answered. It is what is shown meanwhile.
    */
-  wanted: string | null;
-  /** The address asked for now, until the Host answers. */
-  asking: string | null;
+  wanted: Wanted | null;
+  /** What is asked for now, until the Host answers. */
+  asking: Wanted | null;
   /** The Host holds the page. */
   held: boolean;
-  /** What the Host said of the address while another was wanted. */
-  told?: string | null;
+  /** What the Host said the page shows while something else was wanted. */
+  told?: Pick<WebPage, "address" | "file">;
 };
+
+function shownAs(wanted: Wanted): Pick<WebPage, "address" | "file"> {
+  return "address" in wanted
+    ? { address: wanted.address, file: null }
+    : { address: null, file: wanted.path };
+}
 
 const blank: WebPage = {
   address: null,
+  file: null,
   title: "",
   loading: false,
   canGoBack: false,
@@ -99,6 +134,8 @@ export class WebPages {
   #placing = false;
   /** A page asked for a window of its own. */
   onNewWindow: (pageId: string, address: string) => void = () => {};
+  /** A page asked for a window of its own on a file of its Workspace. */
+  onFileWindow: (pageId: string, path: string) => void = () => {};
 
   constructor(host: WebPageHost) {
     this.#host = host;
@@ -114,10 +151,16 @@ export class WebPages {
 
   /** A page for a new tab, at an address or still without one. */
   create(address: string | null): string {
+    const pageId = this.#add();
+    if (address !== null) this.navigate(pageId, address);
+    return pageId;
+  }
+
+  #add(): string {
     const pageId = String(this.#next++);
     this.#entries.set(pageId, {
-      page: { ...blank, address },
-      wanted: address,
+      page: blank,
+      wanted: null,
       asking: null,
       held: false,
     });
@@ -126,10 +169,31 @@ export class WebPages {
   }
 
   navigate(pageId: string, address: string) {
+    this.#want(pageId, { address });
+  }
+
+  /**
+   * Shows the file of a file tab in the tab's page, from the start: opened
+   * again, the file is read again, wherever the page had gone.
+   */
+  openFile(tabId: string, target: FileTarget, path: string) {
+    const pageId = this.pageOf(tabId) ?? this.#add();
+    this.#entries.get(pageId)!.source = { tabId, target, path };
+    this.#want(pageId, { target, path });
+  }
+
+  /** The page of a file tab, once its file was opened in one. */
+  pageOf(tabId: string): string | undefined {
+    for (const [pageId, { source }] of this.#entries)
+      if (source?.tabId === tabId) return pageId;
+    return undefined;
+  }
+
+  #want(pageId: string, wanted: Wanted) {
     const entry = this.#entries.get(pageId);
     if (!entry) return;
-    entry.wanted = address;
-    this.#update(entry, { address, problem: null });
+    entry.wanted = wanted;
+    this.#update(entry, { ...shownAs(wanted), problem: null });
     this.#ask(pageId);
   }
 
@@ -137,8 +201,8 @@ export class WebPages {
     const entry = this.#entries.get(pageId);
     if (!entry) return;
     if (!entry.held) {
-      if (action === "reload" && entry.page.address)
-        this.navigate(pageId, entry.page.address);
+      const last = this.#last(entry);
+      if (action === "reload" && last) this.#want(pageId, last);
       return;
     }
     void this.#host.act(pageId, action).then(
@@ -208,19 +272,21 @@ export class WebPages {
       case "state": {
         // One sent before the Host took the request speaks of the page
         // before; the last one before its answer is of this request.
-        if (entry.wanted !== null) entry.told = event.state.address;
-        const address =
-          entry.wanted === null ? event.state.address : entry.page.address;
+        const { address, file } = event.state;
+        if (entry.wanted !== null) entry.told = { address, file };
         const starts = event.state.loading && !entry.page.loading;
         this.#update(entry, {
           ...event.state,
-          address,
+          ...(entry.wanted === null ? {} : shownAs(entry.wanted)),
           ...(starts ? { downloadRefused: false } : {}),
         });
         return;
       }
       case "new_window":
         this.onNewWindow(event.pageId, event.address);
+        return;
+      case "file_window":
+        this.onFileWindow(event.pageId, event.file);
         return;
       case "download_refused":
         this.#update(entry, { downloadRefused: true });
@@ -230,11 +296,20 @@ export class WebPages {
     }
   }
 
+  /**
+   * What the page showed last, to open again. Of its files the page starts
+   * over at the one it was opened for.
+   */
+  #last({ page, source }: Entry): Wanted | null {
+    if (page.file !== null) return source ?? null;
+    return page.address === null ? null : { address: page.address };
+  }
+
   #lost(pageId: string) {
     const entry = this.#entries.get(pageId);
     if (!entry) return;
     entry.held = false;
-    entry.wanted ??= entry.page.address;
+    entry.wanted ??= this.#last(entry);
     if (this.#placed?.pageId === pageId) this.#placed = null;
     this.#update(entry, {
       loading: false,
@@ -254,34 +329,45 @@ export class WebPages {
     const wanted = entry.wanted;
     entry.asking = wanted;
     delete entry.told;
-    const settle = (outcome: WebPageOutcome) => {
+    const settle = (problem: WebPage["problem"]) => {
       entry.asking = null;
       if (this.#entries.get(pageId) !== entry) return;
-      if (outcome === "accepted") entry.held = true;
+      if (!problem) entry.held = true;
       if (entry.wanted === wanted) {
         entry.wanted = null;
-        if (outcome === "accepted") {
-          if (entry.told !== undefined)
-            this.#update(entry, { address: entry.told });
+        if (!problem) {
+          if (entry.told) this.#update(entry, entry.told);
         } else {
           // The page it was to replace does not stay under another address.
           if (entry.held) void this.#host.close(pageId).catch(() => {});
           entry.held = false;
           if (this.#placed?.pageId === pageId) this.#placed = null;
           this.#update(entry, {
-            address: wanted,
+            ...shownAs(wanted),
             loading: false,
             canGoBack: false,
             canGoForward: false,
-            problem: "unavailable",
+            problem,
           });
         }
       } else this.#ask(pageId);
       this.#place();
     };
-    this.#host
-      .open(pageId, wanted, bounds)
-      .then(settle, () => settle("unavailable"));
+    const asked =
+      "address" in wanted
+        ? this.#host
+            .open(pageId, wanted.address, bounds)
+            .then((outcome) => (outcome === "accepted" ? null : "unavailable"))
+        : this.#host
+            .openFile(pageId, wanted.target, bounds)
+            .then((state) =>
+              state === "opened"
+                ? null
+                : ((fileProblems as Partial<Record<string, FileProblem>>)[
+                    state
+                  ] ?? "unavailable"),
+            );
+    asked.then(settle, () => settle("unavailable"));
   }
 
   /**

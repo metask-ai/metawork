@@ -461,7 +461,27 @@ pub const NativeDialog = struct {
     };
 };
 
-pub const FileEffect = enum { locate, reveal, copy_path, open };
+pub const FileEffect = union(enum) {
+    locate,
+    reveal,
+    copy_path,
+    open,
+    /// Shows it in a web page of the Task panel.
+    page: FilePage,
+};
+/// Where a page stands in the window: the Renderer's own pixels, and how
+/// many device pixels each of them is.
+pub const PageBounds = struct { x: f64, y: f64, width: f64, height: f64, scale: f64 };
+/// The page a file is shown in. Product carries it to Application unread and
+/// adds only what it knows of the Workspace.
+pub const FilePage = struct {
+    /// The Renderer's identity for the page.
+    id: u64,
+    bounds: PageBounds,
+    /// The Workspace is a directory MetaWork made for this one Task, so the
+    /// page may read all of its root, as it may of any folder.
+    own_root: bool = false,
+};
 pub const FileOpenKind = product_task.FileOpenKind;
 
 /// Effects on one currently authorized Workspace file. `inspect_fn` runs on the
@@ -476,8 +496,9 @@ pub const FileEffects = struct {
     prepare_fn: *const fn (*anyopaque, []const u8, []const u8, FileEffect) anyerror!OwnedFileEffect,
 };
 
-/// Application's effect when Product starts revoking a Workspace: whatever
-/// it still serves from files below `root` stops before this returns. A
+/// Application's effect when a Workspace may no longer be read, because
+/// Product revokes it or has deleted the Task it was made for: whatever it
+/// still serves from `root` or shows of it stops before this returns. A
 /// leaf: it answers nothing, cannot refuse, and never calls back into Product.
 pub const WorkspaceRevocation = struct {
     context: *anyopaque,

@@ -2,8 +2,9 @@
 //! heads it gets (docs/architecture.md, HTML 成果). Pure: the bytes of a
 //! request head go in, a decision comes out; `web_site.zig` acts on it.
 //!
-//! The site serves one folder to the default browser on `127.0.0.1` and
-//! guards it only against other web pages (docs/product-architecture.md,
+//! The site serves one folder, or one HTML file, on `127.0.0.1` to the
+//! default browser and the Task panel's web pages, and guards it only
+//! against other web pages (docs/product-architecture.md,
 //! 工作区文件打开): the Host must be this listener, a request another site
 //! starts is refused unless it is a top-level navigation, nothing answers
 //! with CORS, and only the listed static types are served.
@@ -77,9 +78,17 @@ pub const Outcome = union(enum) {
     refuse: Status,
 };
 
-/// What the rules decide for one request head. `active` is whether the
-/// site has been handed to the browser yet; until then it answers 503.
-pub fn judge(head: []const u8, port: u16, active: bool, path_storage: *[max_decoded_bytes]u8) Outcome {
+/// The site a request came to, as the rules know it.
+pub const Site = struct {
+    port: u16,
+    /// Handed to a browser or a page yet; until then it answers 503.
+    active: bool,
+    /// The one file it serves; null when it serves its whole folder.
+    only: ?[]const u8 = null,
+};
+
+/// What the rules decide for one request head.
+pub fn judge(head: []const u8, site: Site, path_storage: *[max_decoded_bytes]u8) Outcome {
     if (!lineEndingsValid(head)) return .{ .refuse = .bad_request };
     const parsed = std.http.Server.Request.Head.parse(head) catch |err| return .{ .refuse = switch (err) {
         error.UnknownHttpMethod => .method_not_allowed,
@@ -92,19 +101,22 @@ pub fn judge(head: []const u8, port: u16, active: bool, path_storage: *[max_deco
         return .{ .refuse = .bad_request };
     var headers: Headers = .{};
     headers.collect(head);
-    if (!headers.hostIs(port)) return .{ .refuse = .bad_request };
+    if (!headers.hostIs(site.port)) return .{ .refuse = .bad_request };
     const method: Method = switch (parsed.method) {
         .GET => .get,
         .HEAD => .head,
         else => return .{ .refuse = .method_not_allowed },
     };
     if (!headers.fetchAllowed()) return .{ .refuse = .forbidden };
-    if (!active) return .{ .refuse = .service_unavailable };
+    if (!site.active) return .{ .refuse = .service_unavailable };
     const path = switch (decodeTarget(parsed.target, path_storage)) {
         .path => |value| value,
         .malformed => return .{ .refuse = .bad_request },
         .not_found => return .{ .refuse = .not_found },
     };
+    // The decoded name, whole and to the letter: no other spelling of it,
+    // and nothing beside it.
+    if (site.only) |name| if (!std.mem.eql(u8, path, name)) return .{ .refuse = .not_found };
     return .{ .serve = .{
         .method = method,
         .path = path,
@@ -227,6 +239,15 @@ fn decodeTarget(target: []const u8, storage: *[max_decoded_bytes]u8) Decoded {
     }
     if (mimeType(name) == null) return .not_found;
     return .{ .path = storage[0..length] };
+}
+
+/// The file a page at `target` shows, named below its site's folder; null
+/// when the target names none a site would serve.
+pub fn fileNamed(target: []const u8, storage: *[max_decoded_bytes]u8) ?[]const u8 {
+    return switch (decodeTarget(target[0 .. std.mem.indexOfScalar(u8, target, '#') orelse target.len], storage)) {
+        .path => |path| path,
+        .malformed, .not_found => null,
+    };
 }
 
 /// Strict percent-decoding: `%` takes exactly two hex digits.
@@ -442,7 +463,7 @@ fn judged(head: []const u8) Outcome {
     const Storage = struct {
         var path: [max_decoded_bytes]u8 = undefined;
     };
-    return judge(head, 20001, true, &Storage.path);
+    return judge(head, .{ .port = 20001, .active = true }, &Storage.path);
 }
 
 fn expectRefused(status: Status, head: []const u8) !void {
@@ -529,9 +550,47 @@ test "web site request: another site's page gets nothing but a top-level navigat
 
 test "web site request: a site not yet handed to the browser answers 503" {
     var storage: [max_decoded_bytes]u8 = undefined;
-    try testing.expectEqual(Outcome{ .refuse = .service_unavailable }, judge(headFor("GET /a.html HTTP/1.1", ""), 20001, false, &storage));
+    try testing.expectEqual(Outcome{ .refuse = .service_unavailable }, judge(headFor("GET /a.html HTTP/1.1", ""), .{ .port = 20001, .active = false }, &storage));
     // The rules that hold for any request still come first.
-    try testing.expectEqual(Outcome{ .refuse = .bad_request }, judge("GET /a.html HTTP/1.1\r\n\r\n", 20001, false, &storage));
+    try testing.expectEqual(Outcome{ .refuse = .bad_request }, judge("GET /a.html HTTP/1.1\r\n\r\n", .{ .port = 20001, .active = false }, &storage));
+}
+
+test "web site request: a site of one file serves that name to the letter and nothing beside it" {
+    var storage: [max_decoded_bytes]u8 = undefined;
+    const site: Site = .{ .port = 20001, .active = true, .only = "季报 A.html" };
+    for ([_][]const u8{
+        "GET /%E5%AD%A3%E6%8A%A5%20A.html HTTP/1.1",
+        "GET /%e5%ad%a3%e6%8a%a5%20%41.html?v=2 HTTP/1.1",
+    }) |line| {
+        const head = try std.mem.concat(testing.allocator, u8, &.{ line, "\r\nHost: 127.0.0.1:20001\r\n\r\n" });
+        defer testing.allocator.free(head);
+        try testing.expectEqualStrings("季报 A.html", judge(head, site, &storage).serve.path);
+    }
+    for ([_][]const u8{
+        "/",
+        "/index.html",
+        "/style.css",
+        "/data.json",
+        "/%E5%AD%A3%E6%8A%A5%20B.html",
+        "/%E5%AD%A3%E6%8A%A5%20a.html",
+        "/%E5%AD%A3%E6%8A%A5%20A.HTML",
+        "/%E5%AD%A3%E6%8A%A5%20A.html/",
+        "/sub/%E5%AD%A3%E6%8A%A5%20A.html",
+        "/../%E5%AD%A3%E6%8A%A5%20A.html",
+        "/%2E%2E/%E5%AD%A3%E6%8A%A5%20A.html",
+    }) |target| {
+        const head = try std.mem.concat(testing.allocator, u8, &.{ "GET ", target, " HTTP/1.1\r\nHost: 127.0.0.1:20001\r\n\r\n" });
+        defer testing.allocator.free(head);
+        try testing.expectEqual(Outcome{ .refuse = .not_found }, judge(head, site, &storage));
+    }
+}
+
+test "web site request: a page's address names its file, whatever follows the path" {
+    var storage: [max_decoded_bytes]u8 = undefined;
+    try testing.expectEqualStrings("docs/季报 A.html", fileNamed("/docs/%E5%AD%A3%E6%8A%A5%20A.html?v=2#top", &storage).?);
+    try testing.expectEqualStrings("index.html", fileNamed("/#/settings", &storage).?);
+    for ([_][]const u8{ "/settings", "/.secret.html", "/%2E%2E/a.html", "", "a.html" }) |target|
+        try testing.expectEqual(@as(?[]const u8, null), fileNamed(target, &storage));
 }
 
 test "web site request: paths decode once, segment by segment, and stay below the folder" {
@@ -593,7 +652,7 @@ test "web site request: the entry URL encodes what a request for it decodes" {
         for (url[prefix.len..]) |byte| try testing.expect(byte > 0x20 and byte < 0x7f and byte != '#' and byte != '?');
         const head = try std.fmt.allocPrint(testing.allocator, "GET {s} HTTP/1.1\r\nHost: 127.0.0.1:20001\r\n\r\n", .{url[prefix.len..]});
         defer testing.allocator.free(head);
-        switch (judge(head, 20001, true, &storage)) {
+        switch (judge(head, .{ .port = 20001, .active = true }, &storage)) {
             .serve => |request| try testing.expectEqualStrings(name, request.path),
             .refuse => return error.TestUnexpectedResult,
         }

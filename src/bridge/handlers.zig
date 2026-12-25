@@ -153,6 +153,7 @@ pub const WindowChromeDisconnect = struct { generation: []const u8 };
 pub const ExternalLinkOpen = struct { url: []const u8 };
 pub const WebPageBounds = struct { x: f64, y: f64, width: f64, height: f64, scale: f64 };
 pub const WebPageOpen = struct { generation: []const u8, pageId: []const u8, url: []const u8, bounds: WebPageBounds };
+pub const WebPageOpenFile = struct { generation: WireId, operationId: WireId, pageId: WireId, target: FileTarget, bounds: WebPageBounds };
 pub const WebPagePlace = struct { generation: []const u8, pageId: []const u8, bounds: ?WebPageBounds };
 pub const WebPageAct = struct { generation: []const u8, pageId: []const u8, action: []const u8 };
 pub const WebPageClose = struct { generation: []const u8, pageId: []const u8 };
