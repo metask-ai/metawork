@@ -464,6 +464,8 @@ pub const SavedTurns = struct {
     before_digest: ?[32]u8,
     last_digest: ?[32]u8,
     turns: []const Turn,
+    /// `saved_session.inputUnclear` of message `from`, which then is in no turn.
+    first_unclear: bool = false,
 
     /// A message somebody typed. `input` is `saved_session.inputDigest`.
     pub const Turn = struct { at: u64, input: [32]u8 };

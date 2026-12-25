@@ -297,6 +297,9 @@ const Stuck = struct {
     title_answer_once: bool = false,
     /// What a look is told instead of what it would find.
     look_answer: enum { truth, failure, none, without_writer } = .truth,
+    /// What reading the turns from this message on is answered instead: nothing,
+    /// or as of another version.
+    turns_answer: ?struct { from: u64, how: enum { none, other_version } } = null,
     /// What a look found is not told before `look_goes`.
     hold_look: std.atomic.Value(bool) = .init(false),
     look_waiting: std.atomic.Value(bool) = .init(false),
@@ -451,7 +454,15 @@ const Stuck = struct {
     }
     fn turns(context: ?*anyopaque, memory: std.mem.Allocator, session_id: []const u8, from: u64) Return(SessionPort, "saved_turns") {
         try stuck.pass(.turns);
-        return stuck.session.?.saved_turns(context, memory, session_id, from);
+        var found = try stuck.session.?.saved_turns(context, memory, session_id, from);
+        if (stuck.turns_answer) |wrong| if (wrong.from == from) if (found) |*read| switch (wrong.how) {
+            .none => {
+                read.deinit(memory);
+                return null;
+            },
+            .other_version => read.content_id = @TypeOf(read.content_id).from("1:ab:cd").?,
+        };
+        return found;
     }
     fn answer(context: ?*anyopaque, given: Parameter(SessionPort, "answer_handoff", 1)) Return(SessionPort, "answer_handoff") {
         try stuck.pass(.yield);
@@ -2706,11 +2717,10 @@ fn editInVain(shared: bool, at: Fault.At) !void {
         const id = rig.binding(task_id).?.session_id;
         try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02", "Turn 03" });
     }
-    if (shared) _ = try rig.watch(task_id, struct {
-        fn known(shown: *const Shown) bool {
-            return shown.controls.send;
-        }
-    }.known);
+    // With the answer lost MetaWork does not know that AgentCore went back, and
+    // a message sent while the old Session is still being closed is given back
+    // (`oneWhileClosing`). This one is written with what is there on screen.
+    if (shared) _ = try rig.watch(task_id, if (at == .answer) Rig.canSend else maySend);
     try rig.say(task_id, "Turn 09");
     try rig.expectLastTurns(if (whole) "Turn 01,Turn 02,Turn 03,Turn 09" else "Turn 01,Turn 09");
     if (shared) {
@@ -3045,6 +3055,169 @@ test "what somebody else wrote after the last look is not said to be MetaWork's"
         try std.testing.expect(segments.len > 0);
         try std.testing.expectEqual(.metacodes, segments[segments.len - 1].kind);
     }
+}
+
+/// Two turns of MetaWork's, the last of which the other application took back
+/// and put `theirs` in its place while MetaWork was closed. The model answers
+/// every turn alike, so the message MetaWork confirmed last still reads the same.
+fn lastTurnReplaced(rig: *Rig, theirs: []const []const u8) !u64 {
+    try rig.init();
+    errdefer rig.deinit();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    for ([_][]const u8{ "Turn 01", "Turn 02" }) |text| try rig.say(task_id, text);
+    rig.close();
+    {
+        const workspace = try std.fs.path.join(allocator, &.{ rig.root, "workspace" });
+        defer allocator.free(workspace);
+        var metacodes: shared_peer.Peer = try .start(options.peer_path, rig.root, workspace, rig.provider.endpoint);
+        defer metacodes.deinit();
+        try rig.openElsewhere(&metacodes, &id);
+        try metacodes.rewind(3);
+        for (theirs, 1..) |text, run_id| try metacodes.run(run_id, text);
+        try metacodes.close();
+        try metacodes.finish();
+    }
+    try rig.open();
+    return task_id;
+}
+
+const replacements = [_][]const []const u8{ &.{"Turn 03"}, &.{ "Turn 03", "Turn 04" } };
+
+test "a turn put in place of MetaWork's last one is seen, also when the answer reads the same" {
+    for (replacements) |theirs| {
+        errdefer std.debug.print("{d} turns of theirs\n", .{theirs.len});
+        var rig: Rig = undefined;
+        const task_id = try lastTurnReplaced(&rig, theirs);
+        defer rig.deinit();
+        const shown = try rig.watch(task_id, struct {
+            fn read(shown: *const Shown) bool {
+                return shown.controls.send and !shown.loading;
+            }
+        }.read);
+        const content = shown.content orelse return error.NothingShown;
+        try rig.expectText(task_id, content.version, theirs, &.{"Turn 02"});
+        try rig.say(task_id, "Turn 09");
+        const segments = rig.task(task_id).durable.foreign_segments.items;
+        try std.testing.expect(segments.len > 0);
+        try std.testing.expectEqual(.metacodes, segments[segments.len - 1].kind);
+    }
+}
+
+test "an edit of a turn that was replaced elsewhere does not take out what was put there" {
+    for (replacements) |theirs| {
+        errdefer std.debug.print("{d} turns of theirs\n", .{theirs.len});
+        var rig: Rig = undefined;
+        const task_id = try lastTurnReplaced(&rig, theirs);
+        defer rig.deinit();
+        _ = try rig.watch(task_id, Rig.canSend);
+        const last = Rig.latestRun(rig.task(task_id));
+        // Refused, or given back: either way nothing of theirs is gone.
+        const edited = try rig.host.control.editTaskInput("edit", task_id, last, .{ .text = "Turn 12" });
+        const taken = edited.outcome == .accepted and try rig.settled(task_id, "edit", last);
+        errdefer std.debug.print("the edit: {t}, its turn ran: {}\n", .{ edited.outcome, taken });
+        const id = rig.binding(task_id).?.session_id;
+        const all = try std.mem.concat(allocator, []const u8, &.{ &.{"Turn 01"}, theirs });
+        defer allocator.free(all);
+        try rig.expectConversation(&id, all);
+    }
+}
+
+test "nothing of MetaWork's is taken for replaced where another application only goes on" {
+    const How = enum { spaces, credential, marked, compacted_here, compacted_elsewhere, named };
+    for (std.enums.values(How)) |how| {
+        errdefer std.debug.print("{t}\n", .{how});
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        const task_id = try rig.create();
+        const id = rig.binding(task_id).?.session_id;
+        switch (how) {
+            .spaces => for ([_][]const u8{ "Turn 01", "  # Turn 02\r\n\n\t with  \u{3000}spaces \n\n" }) |text| try rig.say(task_id, text),
+            .credential => for ([_][]const u8{ "Turn 01", "Turn 02 with " ++ provider_key ++ " in it" }) |text| try rig.say(task_id, text),
+            // AgentCore takes a text that begins so for one of its own.
+            .marked => for ([_][]const u8{ "Turn 01", "[progress update] Turn 02" }) |text| try rig.say(task_id, text),
+            .named => try rig.say(task_id, "Turn 01"),
+            .compacted_here, .compacted_elsewhere => try rig.sayEnough(task_id),
+        }
+        if (how == .compacted_here) try rig.compact(task_id);
+        rig.close();
+        {
+            var metacodes: shared_peer.Peer = try .start(options.peer_path, rig.root, try std.fs.path.join(arena, &.{ rig.root, "workspace" }), rig.provider.endpoint);
+            defer metacodes.deinit();
+            if (how == .named) try metacodes.rename(&id, "Their name");
+            try rig.openElsewhere(&metacodes, &id);
+            if (how == .compacted_elsewhere) {
+                // AgentCore compacts only what has grown long.
+                allocator.free(try rig.provider.tell("usage 120000"));
+                try metacodes.run(1, "Turn 19");
+                allocator.free(try rig.provider.tell("usage 1"));
+                try metacodes.compact();
+            }
+            try metacodes.run(2, "Turn 20");
+            try metacodes.close();
+            try metacodes.finish();
+        }
+        try rig.open();
+        if (how == .compacted_elsewhere) try std.testing.expect((try compactedAt(&rig, arena, task_id)) > 0);
+        const own = rig.binding(task_id).?.own.?.count;
+        const content = (try rig.watch(task_id, contentShown)).content.?;
+        const screen = rig.expectText(task_id, content.version, &.{"Turn 20"}, &.{"Turn 01"});
+        errdefer std.debug.print("the screen has only what is theirs: {any}\n", .{screen});
+        try rig.say(task_id, "Turn 21");
+        const segments = rig.task(task_id).durable.foreign_segments.items;
+        errdefer for (segments) |segment| std.debug.print("said to be somebody else's: {any}\n", .{segment});
+        try std.testing.expectEqual(1, segments.len);
+        try std.testing.expectEqual(own, segments[0].first_message);
+        for (rig.task(task_id).durable.runs) |*slot| if (slot.*) |*run| try std.testing.expectEqual(.saved, run.shared_copy);
+        try screen;
+    }
+}
+
+fn contentShown(shown: *const Shown) bool {
+    return shown.controls.send and !shown.loading and shown.content != null;
+}
+
+test "a conversation that could not be read to its end is not said to be another one" {
+    defer stuck.turns_answer = null;
+    for (std.enums.values(@FieldType(@typeInfo(@FieldType(Stuck, "turns_answer")).optional.child, "how"))) |how| {
+        errdefer std.debug.print("MetaWork's last turn: {t}\n", .{how});
+        stuck.turns_answer = null;
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        const task_id = try rig.create();
+        const id = rig.binding(task_id).?.session_id;
+        for ([_][]const u8{ "Turn 01", "Turn 02" }) |text| try rig.say(task_id, text);
+        const own = rig.binding(task_id).?.own.?.count;
+        try rig.goOnElsewhere(&id, "Turn 03");
+        _ = try rig.watch(task_id, contentShown);
+        const last = Rig.latestRun(rig.task(task_id));
+        stuck.turns_answer = .{ .from = own - 2, .how = how };
+        try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("too-early", task_id, .{ .text = "Turn 04" })).outcome);
+        const ran = try rig.settled(task_id, "too-early", last);
+        const durable = &rig.task(task_id).durable;
+        errdefer std.debug.print("the turn ran: {}, said to be somebody else's: {any}\n", .{ ran, durable.foreign_segments.items });
+        // Given back, with nothing in the history about it.
+        try std.testing.expect(!ran);
+        try std.testing.expectEqual(0, durable.foreign_segments.items.len);
+        for (durable.runs) |*slot| if (slot.*) |*run| try std.testing.expectEqual(.saved, run.shared_copy);
+        stuck.turns_answer = null;
+        _ = try rig.watch(task_id, contentShown);
+        try rig.say(task_id, "Turn 05");
+        const segments = rig.task(task_id).durable.foreign_segments.items;
+        try std.testing.expectEqual(1, segments.len);
+        try std.testing.expectEqual(own, segments[0].first_message);
+        try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02", "Turn 03", "Turn 05" });
+    }
+}
+
+/// Where the shared copy was compacted.
+fn compactedAt(rig: *Rig, arena: std.mem.Allocator, task_id: u64) !u64 {
+    return (try lookedAt(rig, arena, task_id)).compact_boundary;
 }
 
 test "a conversation is opened whether or not anybody can say who wrote it last" {
@@ -3402,7 +3575,10 @@ test "a message for a conversation whose title MetaWork is writing waits for tha
     defer rig.deinit();
     defer stuck.title_goes.set(io);
     const before = Rig.latestRun(rig.task(task_id));
-    for (0..100) |_| {
+    // Well within the five seconds a message waits for a title, also where a
+    // pass takes long.
+    const sent = std.Io.Timestamp.now(io, .awake);
+    while (sent.durationTo(.now(io, .awake)).toMilliseconds() < 1_000) {
         try rig.pass();
         const waiting = rig.task(task_id).input_submissions.items;
         try std.testing.expectEqual(1, waiting.len);

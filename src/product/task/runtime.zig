@@ -2441,6 +2441,11 @@ pub const Runtime = struct {
         };
     }
 
+    /// `sharing_runtime.lastTurn`. Reads the message, so not for every pass.
+    pub fn sharedLastTurn(self: *const Runtime, task_id: u64) ?task_sharing.facts.LastTurn {
+        return sharing_runtime.lastTurn(self.findConst(task_id) orelse return null);
+    }
+
     /// The Task after `after` that shares a conversation; 0 starts over.
     pub fn nextSharedTask(self: *const Runtime, after: u64) ?u64 {
         var next: ?u64 = null;
@@ -14439,6 +14444,57 @@ test "a message that replaced another is known in its place, and nobody's turn i
         try std.testing.expectEqual(@intFromBool(case.foreign), segments.len);
         if (case.foreign) try std.testing.expectEqual(task_state.shared_session.Segment{ .after_run_id = 3, .first_message = 2, .last_message = 3, .kind = .metacodes }, segments[0]);
     }
+}
+
+test "MetaWork's last turn is compared only where what was typed is all there was" {
+    const allocator = std.testing.allocator;
+    var task = testModelIntentTask();
+    var runs = [_]?task_state.RunRecord{ reviewHistoryTestRun(1, "one"), reviewHistoryTestRun(2, "two") };
+    for (&runs, [_]u64{ 1, 3 }) |*run, position| {
+        run.*.?.conversation_position = position;
+        run.*.?.shared_copy = .saved;
+    }
+    task.durable.runs = &runs;
+    task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+    defer task.durable.shared.deinit(allocator);
+    defer task.durable.foreign_segments.deinit(allocator);
+    try std.testing.expectEqual(null, sharing_runtime.lastTurn(&task));
+    try task.durable.shared.binding().?.setOwn(allocator, "120:ab:cd", 4, @splat(7));
+    const last: task_sharing.facts.LastTurn = .{ .at = 2, .input = agent.saved_session.textInputDigest("two") };
+    try std.testing.expectEqual(last, sharing_runtime.lastTurn(&task));
+    try std.testing.expect(last.kept(agent.saved_session.textInputDigest("two"), false));
+    try std.testing.expect(!last.kept(agent.saved_session.textInputDigest("else"), false) and !last.kept(null, false));
+    try std.testing.expect(last.kept(null, true));
+    // Nothing after it is MetaWork's, and nothing it lacks is compared.
+    try task.durable.foreign_segments.append(allocator, .{ .after_run_id = 2, .first_message = 4, .last_message = 5, .kind = .metacodes });
+    try std.testing.expectEqual(null, sharing_runtime.lastTurn(&task));
+    task.durable.foreign_segments.clearRetainingCapacity();
+    const typed = runs[1].?.input;
+    var quoted: [1]std.meta.Elem(@TypeOf(typed.text.quotes)) = undefined;
+    var attached: [1]task_state.AttachmentRecord = undefined;
+    for ([_]enum { quote, credential, skill, file, picture, again }{ .quote, .credential, .skill, .file, .picture, .again }) |kind| {
+        errdefer std.debug.print("{t}\n", .{kind});
+        const input = &runs[1].?.input;
+        input.* = typed;
+        switch (kind) {
+            .quote => input.text.quotes = &quoted,
+            .credential => input.text.redacted = true,
+            .skill => input.* = .{ .skill = undefined },
+            .file, .picture => {
+                attached[0].kind = if (kind == .file) .file else .image;
+                input.* = .{ .multimodal = undefined };
+                input.multimodal.attachments = &attached;
+            },
+            .again => {
+                input.* = .retry;
+                // The turn it took up again is compared instead.
+                try std.testing.expectEqual(0, sharing_runtime.lastTurn(&task).?.at);
+                continue;
+            },
+        }
+        try std.testing.expectEqual(null, sharing_runtime.lastTurn(&task));
+    }
+    runs[1].?.input = typed;
 }
 
 test "an edit that came to nothing is not what another application went back for" {

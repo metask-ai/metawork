@@ -189,6 +189,26 @@ pub fn inputDigest(message: std.json.Value) ?[32]u8 {
     return hash.finalResult();
 }
 
+/// Whether something was said here that has no digest: AgentCore takes a text
+/// for one it added itself also by how it begins, and somebody may have typed
+/// just that. Not so for a message AgentCore names as the Host's.
+pub fn inputUnclear(message: std.json.Value) bool {
+    if (inputDigest(message) != null or message != .object) return false;
+    const role = message.object.get("role") orelse return false;
+    const blocks = message.object.get("blocks") orelse return false;
+    if (role != .string or !std.mem.eql(u8, role.string, "user") or blocks != .array) return false;
+    if (message.object.get("origin")) |origin| if (origin == .string and std.mem.eql(u8, origin.string, "host")) return false;
+    var text = false;
+    for (typedBlocks(blocks.array.items)) |block| {
+        if (block != .object) continue;
+        const kind = block.object.get("type") orelse continue;
+        if (kind != .string) continue;
+        if (std.mem.eql(u8, kind.string, "tool_result")) return false;
+        if (std.mem.eql(u8, kind.string, "text")) text = true;
+    }
+    return text;
+}
+
 /// The same for an input that is only text.
 pub fn textInputDigest(text: []const u8) [32]u8 {
     var digest: [32]u8 = undefined;
@@ -246,6 +266,7 @@ pub fn readTurns(
                 if (at + 1 == from) result.before_digest = digest;
                 if (at + 1 == result.count) result.last_digest = digest;
             }
+            if (at == from) result.first_unclear = inputUnclear(message);
             if (at >= from) if (inputDigest(message)) |input| try turns.append(allocator, .{ .at = at, .input = input });
         }
         const next = page.next_offset orelse break;
@@ -523,6 +544,29 @@ test "an input is told by what was typed, without the context the Host gave with
         for (blocks, case.texts) |*block, text| block.* = .{ .text = text };
         const message = try std.json.parseFromSliceLeaky(std.json.Value, arena, try std.json.Stringify.valueAlloc(arena, .{ .role = "user", .origin = "participant", .blocks = blocks }, .{}), .{});
         try std.testing.expectEqual(textInputDigest(case.input), inputDigest(message).?);
+    }
+}
+
+test "a text AgentCore takes for its own is unclear, unless the message is the Host's" {
+    const marked = "{\"type\":\"text\",\"text\":\"[progress update] and?\",\"host_injected\":true}";
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const with_context = try std.fmt.allocPrint(arena.allocator(), "{{\"role\":\"user\",\"origin\":\"participant\",\"blocks\":[{{\"type\":\"text\",\"text\":{f},\"host_injected\":true}},{s}]}}", .{ std.json.fmt(@as([]const u8, run_context_head ++ "# currentDate" ++ run_context_foot), .{}), marked });
+    for ([_]struct { message: []const u8, unclear: bool }{
+        .{ .message = "{\"role\":\"user\",\"origin\":\"participant\",\"blocks\":[" ++ marked ++ "]}", .unclear = true },
+        .{ .message = "{\"role\":\"user\",\"blocks\":[" ++ marked ++ "]}", .unclear = true },
+        .{ .message = with_context, .unclear = true },
+        .{ .message = "{\"role\":\"user\",\"origin\":\"host\",\"blocks\":[" ++ marked ++ "]}", .unclear = false },
+        .{ .message = "{\"role\":\"assistant\",\"blocks\":[" ++ marked ++ "]}", .unclear = false },
+        .{ .message = "{\"role\":\"user\",\"blocks\":[{\"type\":\"tool_result\",\"content\":\"\"}," ++ marked ++ "]}", .unclear = false },
+        .{ .message = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"hi\",\"host_injected\":false}," ++ marked ++ "]}", .unclear = false },
+        .{ .message = "{\"role\":\"user\",\"blocks\":[]}", .unclear = false },
+        .{ .message = "7", .unclear = false },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.message});
+        const message = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case.message, .{});
+        defer message.deinit();
+        try std.testing.expectEqual(case.unclear, inputUnclear(message.value));
     }
 }
 

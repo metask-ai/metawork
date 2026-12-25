@@ -258,6 +258,10 @@ pub const Peer = struct {
         try std.testing.expectEqual(wire.STATUS_OK, try self.status(.{ .do = "rename", .id = id, .text = title }));
     }
 
+    pub fn compact(self: *Peer) !void {
+        try std.testing.expectEqual(wire.STATUS_OK, try self.status(.{ .do = "compact" }));
+    }
+
     /// Archives a session nobody has open.
     pub fn archive(self: *Peer, id: []const u8) !void {
         try std.testing.expectEqual(wire.STATUS_OK, try self.status(.{ .do = "archive", .id = id }));

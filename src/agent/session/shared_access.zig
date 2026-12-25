@@ -233,6 +233,11 @@ pub const Message = struct {
     digest: [32]u8,
     /// A person wrote it, or an application for one: a turn begins here.
     starts_turn: bool,
+    /// `saved_session.inputDigest`: what such a turn was asked. Null for any
+    /// other message.
+    input: ?[32]u8 = null,
+    /// `saved_session.inputUnclear`.
+    input_unclear: bool = false,
     parts: []const Part,
     /// Something of it was left out for its length.
     truncated: bool,
@@ -326,6 +331,8 @@ fn decodeMessage(arena: Allocator, value: std.json.Value, index: u64) Allocator.
         .role = std.meta.stringToEnum(@FieldType(Message, "role"), role) orelse .other,
         .digest = digest,
         .starts_turn = false,
+        .input = saved_session.inputDigest(value),
+        .input_unclear = saved_session.inputUnclear(value),
         .parts = &.{},
         .truncated = false,
     };

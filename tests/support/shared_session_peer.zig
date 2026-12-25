@@ -12,7 +12,7 @@ const wire = f.wire;
 const saved_session = f.lifecycle.saved_session;
 
 const Request = struct {
-    do: enum { open, confirm, run, rewind, close, delete, rename, archive, look, ask, withdraw, poll, decline, yield },
+    do: enum { open, confirm, run, rewind, close, delete, rename, archive, compact, look, ask, withdraw, poll, decline, yield },
     id: []const u8 = "",
     how: enum { fresh, transcript } = .transcript,
     /// Behind the sync gate: nothing runs before `confirm`.
@@ -95,6 +95,11 @@ const Peer = struct {
                 return .{ .status = self.api.session().runText(session, request.run_id, sdk.bytesView(request.text), &options, &result, null) };
             },
             .rewind => return .{ .status = self.api.sessionControl().rewindToUserMessage()(session, request.position, null) },
+            .compact => {
+                var result = std.mem.zeroes(wire.CompactResultV1);
+                result.struct_size = @sizeOf(wire.CompactResultV1);
+                return .{ .status = self.api.sessionControl().compact()(session, 1, &result, null) };
+            },
             .close => {
                 const status = self.api.session().destroy()(session, null);
                 if (status == wire.STATUS_OK) self.session = null;

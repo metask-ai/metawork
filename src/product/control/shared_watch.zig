@@ -650,7 +650,7 @@ pub fn read(self: *Runtime, task_id: u64) bool {
             .workspace = copied[0],
             .session_id = copied[1],
             .shown = if (entry.content) |*content| (if (content.rewritten or content.total == 0) null else .{ .count = content.total, .tail = content.tail }) else null,
-            .own = if (target.own_count) |count| .{ .count = count, .tail = target.own_tail } else null,
+            .own = if (target.own_count) |count| .{ .count = count, .tail = target.own_tail, .last_turn = self.task_runtime.sharedLastTurn(task_id) } else null,
             .messages = entry.hint.messages,
         },
     } });
@@ -928,7 +928,11 @@ fn keepAdopted(self: *Runtime, adopted: *Adopted, arena: std.heap.ArenaAllocator
 fn followAdopted(self: *Runtime, entry: *Entry, target: *const SharedTarget) void {
     const watch = &self.shared_watch;
     const adopted = &entry.adopted;
-    const taken_in = if (entry.content) |*content| content.takenIn(if (target.own_count) |count| .{ .count = count, .tail = target.own_tail } else null) else false;
+    const taken_in = if (entry.content) |*content| content.takenIn(if (target.own_count) |count| .{
+        .count = count,
+        .tail = target.own_tail,
+        .last_turn = if (content.rewritten) self.task_runtime.sharedLastTurn(target.task_id) else null,
+    } else null) else false;
     // Somebody went back: what was held is of another conversation, even when
     // its places are the same.
     const anew = if (adopted.places) |places| !places.goesOn(target.segments) or (taken_in and entry.content.?.rewritten) else false;

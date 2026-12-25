@@ -185,6 +185,7 @@ pub fn startAdoption(self: *Runtime, task_id: u64, way: sharing.opening.Way, con
         .session_id = binding.session_id,
         .from = if (binding.own) |own| own.count else 0,
         .tail_digest = if (binding.own) |own| own.tail_digest else null,
+        .last_turn = lastTurn(task),
         .way = way,
         .confirmed = confirmed,
     } }, agent_runtime);
@@ -303,6 +304,28 @@ fn inputDigest(run: *const task_state.RunRecord) ?[32]u8 {
         .multimodal => |media| if (media.redacted or media.quotes.len != 0 or media.skill != null or hasFile(media.attachments)) null else agent.saved_session.textInputDigest(media.text orelse ""),
         .retry, .skill => null,
     };
+}
+
+/// MetaWork's own last turn in what it confirmed last. Null when that cannot be
+/// compared, and then only the last message says whether anything changed: what
+/// a file, a Skill or a quote was made of is not in the history, a masked
+/// credential is another text there, and AgentCore may put a text in the place
+/// of a picture. Null too when others wrote after it.
+pub fn lastTurn(task: *const task_state.Task) ?sharing.facts.LastTurn {
+    const binding = task.durable.shared.bindingConst() orelse return null;
+    const own = binding.own orelse return null;
+    var last: ?*const task_state.RunRecord = null;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        const at = (run.conversation_position orelse continue) -| 1;
+        if (at >= own.count or run.shared_copy != .saved or run.input == .retry or run.refusedInput() != null or task_policy.replacedInCopy(task, run)) continue;
+        if (last) |other| if (other.conversation_position.? > at) continue;
+        last = run;
+    };
+    const run = last orelse return null;
+    const at = run.conversation_position.? - 1;
+    if (task.durable.foreign_segments.getLastOrNull()) |segment| if (at <= segment.last_message) return null;
+    if (run.input == .multimodal and run.input.multimodal.attachments.len != 0) return null;
+    return .{ .at = at, .input = inputDigest(run) orelse return null };
 }
 
 /// The edit whose rewind AgentCore could not write at first, and wrote as the

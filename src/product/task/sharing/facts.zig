@@ -33,6 +33,22 @@ pub fn Text(comptime capacity: usize) type {
 /// Names one version of a conversation. AgentCore makes it; Product only
 /// compares it.
 pub const ContentId = Text(shared_session.max_content_id_bytes);
+/// The last turn MetaWork itself has in a conversation: the place of its first
+/// message, and `saved_session.inputDigest` of that. The last message alone does
+/// not say that nothing before it changed: another turn may end with the same
+/// answer.
+pub const LastTurn = struct {
+    at: u64,
+    input: [32]u8,
+
+    /// The one place where that is judged. `there` is what begins a turn at `at`
+    /// now, null when nothing does. Where that is `unclear` it cannot be
+    /// compared, and the last message alone decides.
+    pub fn kept(self: LastTurn, there: ?[32]u8, unclear: bool) bool {
+        return std.mem.eql(u8, &self.input, &(there orelse return unclear));
+    }
+};
+
 /// The version of a conversation that was never saved.
 pub const never_saved: ContentId = ContentId.of("none").?;
 

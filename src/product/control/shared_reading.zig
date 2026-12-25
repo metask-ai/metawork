@@ -6,6 +6,7 @@
 const std = @import("std");
 const agent = @import("metawork_agent_contract");
 const access = agent.shared_access;
+const LastTurn = @import("metawork_product_task").sharing.facts.LastTurn;
 
 const Allocator = std.mem.Allocator;
 
@@ -17,7 +18,12 @@ pub const max_content_bytes = 4 * 1024 * 1024;
 pub const max_restarts = 3;
 
 /// A null digest was never recorded: the message is taken for the same one.
-pub const Known = struct { count: u64, tail: ?[32]u8 };
+pub const Known = struct {
+    count: u64,
+    tail: ?[32]u8,
+    /// MetaWork's own last turn in it, when that can be compared.
+    last_turn: ?LastTurn = null,
+};
 
 pub const Plan = struct {
     workspace: []const u8,
@@ -86,7 +92,14 @@ pub fn load(arena: Allocator, port: anytype, plan: Plan) Error!Content {
                 }
             } else {
                 version = page.content_id;
-                if (checked and (page.messages.len == 0 or !matches(page.messages[0].digest, known.?.tail))) {
+                const kept: Kept = if (!checked) .yes else if (page.messages.len == 0 or !matches(page.messages[0].digest, known.?.tail)) .no else try lastTurnKept(arena, port, plan, known.?, page.content_id);
+                if (kept == .moved) {
+                    if (restarts == max_restarts) return error.KeepsChanging;
+                    restarts += 1;
+                    total = page.total;
+                    continue :restart;
+                }
+                if (kept == .no) {
                     // The last message is another one. What was read
                     // elsewhere is read again behind MetaWork's own, or, when
                     // that is gone too, from the end.
@@ -124,6 +137,25 @@ pub fn load(arena: Allocator, port: anytype, plan: Plan) Error!Content {
             };
         }
     }
+}
+
+const Kept = enum {
+    yes,
+    no,
+    /// Somebody wrote since: neither can be said.
+    moved,
+};
+
+fn lastTurnKept(arena: Allocator, port: anytype, plan: Plan, known: Known, version: []const u8) Error!Kept {
+    const last = known.last_turn orelse return .yes;
+    const page = switch (try port.readShared(arena, .{ .workspace = plan.workspace, .session_id = plan.session_id, .offset = last.at, .limit = 1 })) {
+        .page => |page| page,
+        .missing => return error.SessionMissing,
+        .unreadable => return error.SessionUnreadable,
+    };
+    if (!std.mem.eql(u8, page.content_id, version)) return .moved;
+    if (page.messages.len == 0) return .no;
+    return if (last.kept(page.messages[0].input, page.messages[0].input_unclear)) .yes else .no;
 }
 
 fn matches(digest: [32]u8, recorded: ?[32]u8) bool {
@@ -251,6 +283,8 @@ const Fake = struct {
     /// Before this call, the conversation becomes this one.
     change: ?struct { at: usize, to: []const u8 } = null,
     text: []const u8 = "",
+    /// Of this one nobody can say what was typed.
+    unclear: ?u8 = null,
 
     fn digest(byte: u8) [32]u8 {
         return @splat(byte);
@@ -269,6 +303,8 @@ const Fake = struct {
             .role = .user,
             .digest = digest(byte),
             .starts_turn = true,
+            .input = if (byte == self.unclear) null else digest(byte),
+            .input_unclear = byte == self.unclear,
             .parts = if (self.text.len > 0) try arena.dupe(access.Part, &.{.{ .text = self.text }}) else &.{},
             .truncated = false,
         };
@@ -324,6 +360,21 @@ test "what is new is read behind what is there, in one call" {
     // MetaWork confirmed it before anything was said.
     var empty: Fake = .{ .messages = "ab" };
     try expectRead(&empty, planWith(null, .{ .count = 0, .tail = @splat(0) }, 2), 1, .{ .begins = 0, .first = 0, .count = 2 });
+}
+
+test "another turn that ends with the same answer is told from MetaWork's last one" {
+    // The last two of "abcdef" are such a turn.
+    for ([_]struct { asked: u8, unclear: ?u8 = null, calls: usize, expected: @typeInfo(@TypeOf(expectRead)).@"fn".params[3].type.? }{
+        .{ .asked = 'e', .calls = 2, .expected = .{ .begins = 6, .first = 6, .count = 2 } },
+        .{ .asked = 'x', .unclear = 'e', .calls = 2, .expected = .{ .begins = 6, .first = 6, .count = 2 } },
+        .{ .asked = 'x', .calls = 3, .expected = .{ .rewritten = true, .begins = 0, .first = 0, .count = 8 } },
+    }) |case| {
+        errdefer std.debug.print("asked {c}\n", .{case.asked});
+        var fake: Fake = .{ .messages = "abcdefgh", .unclear = case.unclear };
+        var own = fake.known(6);
+        own.last_turn = .{ .at = 4, .input = Fake.digest(case.asked) };
+        try expectRead(&fake, planWith(null, own, 8), case.calls, case.expected);
+    }
 }
 
 test "a conversation nobody here knows is read from its end" {
