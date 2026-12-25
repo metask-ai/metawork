@@ -625,7 +625,13 @@ test "a message its model cannot take is not sent, and can be made shorter" {
     try rig.untilIdle();
     try std.testing.expect(rig.task().durable.checkpoint.?.anchor.terminal == .approval);
     try std.testing.expectEqual(route, rig.task().runtime.routeId());
+    // The model never saw the message, so there is nothing to continue.
+    try std.testing.expectEqual(policy.RecoveryDecision.none, policy.recoveryDecision(rig.task(), state.findRun(rig.task().durable.runs, unsent).?, .{ .accepts_input = true }));
+    // The next message takes the same place. Editing that one leaves this one.
+    _ = try rig.edit(try rig.say("Turn 03"), "Edited 03");
+    try rig.provider.expect("Turn 01,Edited 03", 0);
     try rig.restart();
+    try std.testing.expect(policy.runProjected(rig.task(), state.findRun(rig.task().durable.runs, unsent).?));
     _ = try rig.edit(unsent, "Edited 02");
     try rig.provider.expect("Turn 01,Edited 02", 0);
 }
