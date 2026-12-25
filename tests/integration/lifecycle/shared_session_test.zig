@@ -1115,10 +1115,32 @@ const Rig = struct {
     /// Gives a Task nobody has a title, until the shared copy has it.
     fn nameAndWait(self: *Rig, task_id: u64, title: []const u8) !void {
         try self.host.control.renameTask(task_id, title);
+        try self.untilTitled(task_id);
+        try std.testing.expectEqualStrings(title, self.binding(task_id).?.synced.?.title);
+    }
+
+    /// Until the shared copy has the Task's title. That is written behind the
+    /// turn, and an app that closes before begins with it after its next start.
+    fn untilTitled(self: *Rig, task_id: u64) !void {
         const began = std.Io.Timestamp.now(io, .awake);
         while (true) : (try self.pass()) {
-            if (self.binding(task_id).?.synced) |synced| if (std.mem.eql(u8, synced.title, title)) return;
-            if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) return error.TitleNotWritten;
+            const title = task_api.sharing.manage.sharedTitle(self.task(task_id).durable.title);
+            const synced = if (self.binding(task_id).?.synced) |synced| synced.title else null;
+            if (synced != null and std.mem.eql(u8, synced.?, title)) return;
+            if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) {
+                std.debug.print("the title is \"{s}\", and the shared copy was given \"{?s}\"\n", .{ title, synced });
+                return error.TitleNotWritten;
+            }
+        }
+    }
+
+    /// Until AgentCore has answered every change of a shared copy.
+    fn untilNothingAsked(self: *Rig) !void {
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (for (self.host.control.testTaskSlots()) |slot| {
+            if (slot) |current| if (current.shared_progress.asking != null) break true;
+        } else false) : (try self.pass()) {
+            if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) return error.ChangeNotSettled;
         }
     }
 
@@ -1158,8 +1180,8 @@ const Rig = struct {
         const asked = try std.json.parseFromSliceLeaky(struct { outcome: []const u8, request_id: ?[]const u8 = null }, arena, reply.answer, .{ .ignore_unknown_fields = true });
         try std.testing.expectEqualStrings("requested", asked.outcome);
         const since = std.Io.Timestamp.now(io, .awake);
+        var rung = since;
         while (true) {
-            // The timers as the app runs them: once a second.
             const waited_ms: i64 = @intCast(since.durationTo(.now(io, .awake)).toMilliseconds());
             try self.host.control.drainAgentEvents();
             self.host.control.syncLifecycle();
@@ -1174,7 +1196,10 @@ const Rig = struct {
                 return error.NeverAnswered;
             }
             try io.sleep(.fromMilliseconds(100), .awake);
-            if (@divFloor(waited_ms, 1_000) != @divFloor(waited_ms + 100, 1_000)) {
+            // The timers as the app runs them: once a second, however long the
+            // look took.
+            if (rung.durationTo(.now(io, .awake)).toMilliseconds() >= 1_000) {
+                rung = .now(io, .awake);
                 self.host.control.onSharedSessionTimer();
                 self.host.control.onSharedWatchTimer();
             }
@@ -1662,6 +1687,9 @@ const Interface = struct {
                 const id = std.mem.sliceTo(rest, ' ');
                 const command = std.mem.sliceTo(rest[id.len + 1 ..], ' ');
                 const payload = rest[id.len + 1 + command.len + 1 ..];
+                // Whoever deletes a Task does not do so while its first title
+                // is being written: one change of a shared copy at a time.
+                if (std.mem.eql(u8, command, "metawork.tasks.delete")) try rig.untilNothingAsked();
                 if (native.async_registry.find(command)) |handler| {
                     try handler.invoke_fn(handler.context, .{ .request = .{ .id = id, .command = command, .payload = payload }, .source = window }, .{ .context = self, .source = window, .respond_fn = respond });
                 } else {
@@ -2708,6 +2736,7 @@ fn closing(rig: *Rig, shared: bool, failed_edit: bool) !u64 {
     const task_id = try rig.create();
     try std.testing.expectEqual(shared, rig.binding(task_id) != null);
     for ([_][]const u8{ "Turn 01", "Turn 02", "Turn 03" }) |text| try rig.say(task_id, text);
+    if (shared) try rig.untilTitled(task_id);
     const control = &rig.host.control;
     const last = Rig.latestRun(rig.task(task_id));
     if (failed_edit) {
@@ -3141,6 +3170,7 @@ fn messageDuringTitle(rig: *Rig) !u64 {
     errdefer rig.deinit();
     const task_id = try rig.create();
     try rig.say(task_id, "Turn 01");
+    try rig.untilTitled(task_id);
     try rig.restart();
     stuck.hold_title = true;
     errdefer stuck.title_goes.set(io);
@@ -3253,6 +3283,7 @@ fn lookIntoTitle(rig: *Rig, arena: std.mem.Allocator) !struct { u64, TitleWrite 
     errdefer rig.deinit();
     const task_id = try rig.create();
     try rig.say(task_id, "Turn 01");
+    try rig.untilTitled(task_id);
     try rig.restart();
     _ = try rig.watch(task_id, Rig.canSend);
     var title: TitleWrite = try .begin(rig, arena, task_id, "A name of my own");
@@ -3310,6 +3341,8 @@ test "a row does not say that another application has what MetaWork gives a titl
     try rig.say(task_id, "Turn 01");
     const other_id = try rig.create();
     try rig.say(other_id, "Turn 01");
+    try rig.untilTitled(task_id);
+    try rig.untilTitled(other_id);
     try rig.restart();
     try rig.lookAtRows(&.{ task_id, other_id });
     try std.testing.expectEqual(.free, rig.task(task_id).shared_shown.?.state);
@@ -3385,6 +3418,7 @@ test "a title that could not be written keeps no message back, and is written la
         defer rig.deinit();
         const task_id = try rig.create();
         try rig.say(task_id, "Turn 01");
+        try rig.untilTitled(task_id);
         try rig.restart();
         _ = try rig.watch(task_id, Rig.canSend);
         // AgentCore is not even asked, so the shared copy keeps what it has.
@@ -3423,6 +3457,7 @@ test "a title whose execution process is gone keeps no later look or message bac
     defer rig.deinit();
     const task_id = try rig.create();
     try rig.say(task_id, "Turn 01");
+    try rig.untilTitled(task_id);
     try rig.restart();
     _ = try rig.watch(task_id, Rig.canSend);
     var title: TitleWrite = try .begin(&rig, arena_state.allocator(), task_id, "A name of my own");
@@ -3450,6 +3485,7 @@ test "what others did while MetaWork was to write its title is seen at once, and
         const task_id = try rig.create();
         const id = rig.binding(task_id).?.session_id;
         try rig.say(task_id, "Turn 01");
+        try rig.untilTitled(task_id);
         try rig.restart();
         _ = try rig.watch(task_id, Rig.canSend);
         const before = Rig.latestRun(rig.task(task_id));
@@ -4138,6 +4174,7 @@ test "a line written only in part is not shown before it is whole" {
     const task_id = try rig.create();
     const id = rig.binding(task_id).?.session_id;
     try rig.say(task_id, "Turn 01");
+    try rig.untilTitled(task_id);
     try rig.goOnElsewhere(&id, "Turn 02");
     const transcript = try std.fs.path.join(arena, &.{ try rig.sessionDirectory(arena, &id), "transcript.jsonl" });
     const question = "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"Turn 03\"}]}";
@@ -5036,6 +5073,7 @@ test "a Task saved in another shared directory than the one in use stays read-on
     const task_id = try rig.create();
     const id = rig.binding(task_id).?.session_id;
     try rig.say(task_id, "Turn 01");
+    try rig.untilTitled(task_id);
     rig.close();
     // Its own is still where it was, and so is a second one.
     try rig.dir.createDirPath(io, "another");
