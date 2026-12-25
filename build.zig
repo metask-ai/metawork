@@ -420,6 +420,14 @@ pub fn build(b: *std.Build) void {
     deleted_task_output_cases.addImport("app_storage_cleanup", storage_cleanup);
     deleted_task_output_cases.addOptions("deleted_task_output_options", deleted_task_output_options);
     const deleted_task_output_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-deleted-task-output", .root_module = deleted_task_output_cases }));
+    // Where Core would keep saved sessions, and look for earlier ones, if the
+    // state directory it is given did not settle that.
+    const core_home = b.pathFromRoot(b.pathJoin(&.{ b.cache_root.path orelse ".zig-cache", "deleted-task-output-home" }));
+    deleted_task_output_options.addOption([]const u8, "core_home", core_home);
+    for ([_][]const u8{ "HOME", "USERPROFILE" }) |name| deleted_task_output_tests.setEnvironmentVariable(name, core_home);
+    deleted_task_output_tests.setEnvironmentVariable("METASK_HOME", b.pathJoin(&.{ core_home, "shared" }));
+    deleted_task_output_tests.setEnvironmentVariable("METACODES_HOME", "");
+    deleted_task_output_tests.setEnvironmentVariable("METACODES_SESSIONS_DIR", "");
     b.step("test-deleted-task-output", "Run canonical Core, Product and the storage cleaner over a deleted Task's long results against a local provider").dependOn(&deleted_task_output_tests.step);
     artifacts.tests.step.dependOn(&deleted_task_output_tests.step);
 

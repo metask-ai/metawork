@@ -420,6 +420,7 @@ fn exportCheckpoint(
         .message_position_compacted,
         .checkpoint_superseded,
         .transcript_format_unsupported,
+        .session_handoff_in_progress,
         .ok,
         => dependencyFailure(.checkpoint_export),
     } };
@@ -490,6 +491,7 @@ pub fn describe(
             .message_position_compacted,
             .checkpoint_superseded,
             .transcript_format_unsupported,
+            .session_handoff_in_progress,
             => dependencyFailure(.describe),
         } };
     }

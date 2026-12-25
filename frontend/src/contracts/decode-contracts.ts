@@ -3077,7 +3077,7 @@ function decodeModelError(value: unknown, path: string): RunModelError | null {
       item.retryAfterMs === null
         ? null
         : u64WireInteger(item.retryAfterMs, `${path}.retryAfterMs`),
-    attempts: positiveU64WireId(item.attempts, `${path}.attempts`),
+    attempts: u64WireInteger(item.attempts, `${path}.attempts`),
     truncated: booleanValue(item.truncated, `${path}.truncated`),
     hostRedacted: booleanValue(item.hostRedacted, `${path}.hostRedacted`),
     hostTruncated: booleanValue(item.hostTruncated, `${path}.hostTruncated`),
@@ -3088,6 +3088,8 @@ function decodeModelError(value: unknown, path: string): RunModelError | null {
   };
   if (BigInt(result.attempts) > 4294967295n)
     fail(`${path}.attempts`, "expected u32");
+  if (result.attempts === "0" && result.httpStatus !== null)
+    fail(`${path}.attempts`, "an answered request was attempted");
   if (!result.message && !result.hostRedacted && !result.hostTruncated)
     fail(`${path}.message`, "expected model failure message");
   return result;

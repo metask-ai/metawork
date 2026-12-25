@@ -272,7 +272,43 @@ const Rig = struct {
     }
 };
 
+/// A home that holds an earlier metacodes session and names a shared place for
+/// sessions, neither of which is MetaWork's to touch.
+const CoreHome = struct {
+    const earlier = ".metacodes/projects/0123456789abcdef/0123456789abcdef01234567/transcript.jsonl";
+
+    fn init() !std.Io.Dir {
+        std.Io.Dir.cwd().deleteTree(io, options.core_home) catch {};
+        const home = try std.Io.Dir.cwd().createDirPathOpen(io, options.core_home, .{});
+        errdefer home.close(io);
+        try home.createDirPath(io, std.fs.path.dirnamePosix(earlier).?);
+        try home.writeFile(io, .{ .sub_path = earlier, .data = "{}\n" });
+        return home;
+    }
+
+    fn expectUntouched(home: std.Io.Dir) !void {
+        for ([_][]const u8{ ".metask", "shared" }) |shared|
+            try std.testing.expectError(error.FileNotFound, home.access(io, shared, .{}));
+        const metacodes = try home.openDir(io, ".metacodes", .{ .iterate = true });
+        defer metacodes.close(io);
+        var walker = try metacodes.walk(allocator);
+        defer walker.deinit();
+        var entries: usize = 0;
+        while (try walker.next(io)) |entry| {
+            errdefer std.debug.print("found {s}\n", .{entry.path});
+            try std.testing.expect(std.mem.startsWith(u8, entry.path, "projects"));
+            entries += 1;
+        }
+        // The file and the directories that lead to it.
+        try std.testing.expectEqual(4, entries);
+        var buffer: [8]u8 = undefined;
+        try std.testing.expectEqualStrings("{}\n", try home.readFile(io, earlier, &buffer));
+    }
+};
+
 test "a deleted Task's long results go with it, now or at the next start, and another Task still reads its own" {
+    const core_home = try CoreHome.init();
+    defer core_home.close(io);
     var rig: Rig = .{ .tmp = std.testing.tmpDir(.{}), .root = undefined, .home = undefined, .provider = undefined };
     defer rig.tmp.cleanup();
     for ([_][]const u8{ "home", "workspace", "automatic", "store", "agentcore" }) |name| try rig.tmp.dir.createDirPath(io, name);
@@ -323,4 +359,5 @@ test "a deleted Task's long results go with it, now or at the next start, and an
     try rig.say(kept, "read two");
     try std.testing.expect(try rig.provider.gotMiddleOf("alpha"));
     try rig.tmp.dir.access(io, "agentcore/models.toml", .{});
+    try CoreHome.expectUntouched(core_home);
 }

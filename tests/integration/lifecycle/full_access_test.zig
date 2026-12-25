@@ -547,6 +547,35 @@ test "a data directory named with `*` closes only the paths its wildcard reaches
     try std.testing.expect(try writtenBeside("what?", "whatX"));
 }
 
+test "an allow remembered before AgentCore followed links still answers for a file no link leads to" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.control.createTask(.{
+        .workspace_root = rig.workspace,
+        .trust = .explicitly_trusted,
+        .approval_mode = .manual,
+    }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+    const task = rig.control.testTask(task_id).?;
+    // As history holds it: the path as the call spelled it, in key form.
+    const key = try allocator.dupe(u8, rig.other_file);
+    if (windows) std.mem.replaceScalar(u8, key, '\\', '/');
+    if (windows or @import("builtin").os.tag == .macos) _ = std.ascii.lowerString(key, key);
+    var grant: state.PermissionGrant = .{ .id = 1, .effect = .allow, .kind = .file_target, .tool_namespace = .builtin, .key = key, .run_id = 1, .request_id = 1 };
+    @memcpy(grant.tool_name[0.."Write".len], "Write");
+    grant.tool_name_len = "Write".len;
+    @memcpy(grant.tool_binding[0..64], "0" ** 64);
+    grant.tool_binding_len = 64;
+    try task.durable.permission_grants.items.append(allocator, grant);
+
+    const run = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Other write." });
+    const done = try rig.settle(task_id, run);
+    try std.testing.expectEqual(task_api.RunOutcome.completed, state.productTerminalFacts(done).?.outcome);
+    try std.testing.expectEqual(@as(?u64, 1), task.durable.ui_history[0].?.grant_id);
+    var buffer: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("beside", try rig.tmp.dir.readFile(io, "elsewhere/note.txt", &buffer));
+}
+
 test "manual mode still prompts on .ssh read and Bash, and idle switches work both ways" {
     var rig: Rig = undefined;
     try rig.init();

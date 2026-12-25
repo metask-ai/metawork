@@ -5362,6 +5362,7 @@ fn compactStatusDisposition(status: sdk.Status) ?SessionStatusDisposition {
         .message_position_compacted,
         .checkpoint_superseded,
         .transcript_format_unsupported,
+        .session_handoff_in_progress,
         => null,
     };
 }
@@ -5400,6 +5401,7 @@ fn isCompactAbortStatus(status: sdk.Status) bool {
         .message_position_compacted,
         .checkpoint_superseded,
         .transcript_format_unsupported,
+        .session_handoff_in_progress,
         => false,
     };
 }
@@ -5443,6 +5445,7 @@ fn skillUpdateStatusDisposition(status: sdk.Status) ?SessionStatusDisposition {
         .message_position_compacted,
         .checkpoint_superseded,
         .transcript_format_unsupported,
+        .session_handoff_in_progress,
         => null,
     };
 }
@@ -5489,6 +5492,7 @@ fn runStatusDisposition(status: sdk.Status, has_images: bool) ?SessionStatusDisp
         .message_position_compacted,
         .checkpoint_superseded,
         .transcript_format_unsupported,
+        .session_handoff_in_progress,
         => null,
     };
 }
@@ -5555,6 +5559,7 @@ fn isAbortStatus(status: sdk.Status) bool {
         .message_position_compacted,
         .checkpoint_superseded,
         .transcript_format_unsupported,
+        .session_handoff_in_progress,
         => false,
     };
 }
@@ -5598,6 +5603,7 @@ fn isSessionDestroyStatus(status: sdk.Status) bool {
         .message_position_compacted,
         .checkpoint_superseded,
         .transcript_format_unsupported,
+        .session_handoff_in_progress,
         => false,
     };
 }
@@ -5641,6 +5647,7 @@ pub fn mcpUpdateStatusDisposition(status: sdk.Status) ?SessionStatusDisposition 
         .message_position_compacted,
         .checkpoint_superseded,
         .transcript_format_unsupported,
+        .session_handoff_in_progress,
         => null,
     };
 }
