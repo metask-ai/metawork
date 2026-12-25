@@ -1854,9 +1854,28 @@ test "production MCP adds healthy B when an already loaded A reaches its configu
     try expectProductionCatalogBudget(true);
 }
 
+/// Waits until the fixture says it holds a request, then moves the transport's
+/// clock on by the timeout that request was given.
+fn reachTimeoutOnceHeld(dir: std.Io.Dir, waiting: []const u8, timeout_ms: u32) std.Io.Cancelable!void {
+    while (true) {
+        if (dir.statFile(std.testing.io, waiting, .{})) |_| break else |err| if (err == error.Canceled) return error.Canceled;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    mcp_platform.testing.Clock.skip(timeout_ms);
+}
+
 fn expectProductionCatalogBudget(hanging_loaded: bool) !void {
+    // A keeps the timeout of its initial configuration when B is added to the
+    // membership, so its healthy first load runs under the same timeout that
+    // later ends its hanging one. The timeout is therefore an ordinary one,
+    // and A reaches it because the test moves the transport's clock on once A
+    // has stopped answering. B's is longer: the same clock times it.
+    const loaded_timeout_ms = 10_000;
+    const candidate_timeout_ms = 30_000;
+    var clock: mcp_platform.testing.Clock = undefined;
+    const io = clock.start(std.testing.io);
     var http_engine: @import("metawork_http_transport").Engine = undefined;
-    http_engine.init(std.testing.allocator, std.testing.io);
+    http_engine.init(std.testing.allocator, io);
     defer http_engine.deinit();
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1880,14 +1899,12 @@ fn expectProductionCatalogBudget(hanging_loaded: bool) !void {
         runtime.shutdown() catch unreachable;
         runtime.deinit();
     }
-    const budget = try mcp_platform.CatalogBudget.init(a, std.testing.io, runtime.runtimePort());
+    const budget = try mcp_platform.CatalogBudget.init(a, io, runtime.runtimePort());
     defer budget.release();
     var preparation = try prepareHttpFixture(source_a.endpoint, "2026-07-28");
     defer preparation.deinit();
-    // Only the server whose gate stays shut needs a short timeout. A keeps
-    // its initial configuration when B is added to the membership.
-    if (hanging_loaded) preparation.registry.?.value.servers[0].timeout_ms = 350;
-    var initial = try mcp_platform.buildRuntime(std.testing.io, a, &preparation, .{ .http_engine = &http_engine, .catalog_budget = budget });
+    if (hanging_loaded) preparation.registry.?.value.servers[0].timeout_ms = loaded_timeout_ms;
+    var initial = try mcp_platform.buildRuntime(io, a, &preparation, .{ .http_engine = &http_engine, .catalog_budget = budget });
     defer initial.deinit();
     try budget.begin(0, false);
     const initial_result = runtime.applyMcpConfiguration(&initial.input.?) catch |err| {
@@ -1908,15 +1925,20 @@ fn expectProductionCatalogBudget(hanging_loaded: bool) !void {
     if (hanging_loaded) try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.release", .data = "release" });
     try appendHttpCandidate(&preparation, source_b.endpoint);
     preparation.registry.?.value.generation = 2;
-    if (!hanging_loaded) preparation.registry.?.value.servers[1].timeout_ms = 350;
+    // B hangs from the start in the other case, so only then is it short.
+    preparation.registry.?.value.servers[1].timeout_ms = if (hanging_loaded) candidate_timeout_ms else 350;
     preparation.server_states[0] = .disabled;
-    var candidate = try mcp_platform.buildRuntime(std.testing.io, a, &preparation, .{ .http_engine = &http_engine, .catalog_budget = budget });
+    var candidate = try mcp_platform.buildRuntime(io, a, &preparation, .{ .http_engine = &http_engine, .catalog_budget = budget });
     defer candidate.deinit();
     var input = try runtime.prepareMcpMembership(2, &candidate.input.?, &.{ "deterministic-http", "candidate-http" });
     defer input.deinit();
     try budget.begin(2, false);
     defer budget.end();
-    const started = std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds;
+    // Activating the new membership asks A for its catalog again, and A holds
+    // that request.
+    var reaching = if (hanging_loaded) try std.testing.io.concurrent(reachTimeoutOnceHeld, .{ tmp.dir, "a.waiting", loaded_timeout_ms }) else null;
+    defer if (reaching) |*waiter| waiter.cancel(std.testing.io) catch {};
+    const started = std.Io.Timestamp.now(io, .awake).nanoseconds;
     const result = try runtime.applyMcpConfiguration(&input);
     if (hanging_loaded) {
         try std.testing.expectEqual(.applied, result);
@@ -1938,7 +1960,10 @@ fn expectProductionCatalogBudget(hanging_loaded: bool) !void {
         // restoring a healthy tool. A shared timeout must not poison tools.
         try std.Io.sleep(std.testing.io, .fromMilliseconds(500), .awake);
     }
-    try std.testing.expect(std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds - started < 3 * std.time.ns_per_s);
+    // A hanging A costs its timeout once, on the clock the test moved. All
+    // the machine still has to do fits well within the same time again.
+    const limit_ms: i96 = if (hanging_loaded) 2 * loaded_timeout_ms else 3_000;
+    try std.testing.expect(std.Io.Timestamp.now(io, .awake).nanoseconds - started < limit_ms * std.time.ns_per_ms);
     var probe: RawMcpAdmissionProbe = .{ .api = runtime.api, .runtime = runtime.runtime.?, .workspace = root, .endpoint = if (hanging_loaded) source_b.provider_endpoint else source_a.provider_endpoint, .selector = std.mem.zeroes(wire.McpSelectorV1), .execute_tool = true, .execute_restored_tool = true };
     defer probe.bytes.bytes.deinit(a);
     probe.selector.struct_size = @sizeOf(wire.McpSelectorV1);
