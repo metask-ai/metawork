@@ -45,6 +45,7 @@ pub fn portsFor(kind: app_identity.ArtifactKind) PortRange {
 /// Sites with a listener. Past it, opening another stops the one whose last
 /// request is oldest; its port stays its own.
 pub const max_live_sites = 16;
+/// Connections answered at once, over every site and by one.
 pub const max_connections = 8;
 pub const max_site_connections = 4;
 /// Every listener's accept, every connection and the two arms of the one
@@ -61,7 +62,7 @@ pub const Options = struct {
     registry: anyerror!config_file.File,
     ports: PortRange,
     log_sink: ?log.Sink = null,
-    /// From accepting a connection to its whole request head.
+    /// From a connection's turn to its whole request head.
     head_timeout_ms: u32 = 10_000,
     /// For each piece of a response to go out.
     write_timeout_ms: u32 = 10_000,
@@ -90,7 +91,9 @@ const Site = struct {
     listener: net.Server,
     accept: ?std.Io.Future(void) = null,
     connections: std.Io.Group = .init,
-    open_connections: std.atomic.Value(u32) = .init(0),
+    /// Places for the connections answered at once. One more waits.
+    places: std.Io.Semaphore = .{ .permits = max_site_connections },
+    stopping: std.atomic.Value(bool) = .init(false),
     /// Handed to the browser at least once. Until then every request gets 503.
     active: std.atomic.Value(bool) = .init(false),
     last_request_ms: std.atomic.Value(u64) = .init(0),
@@ -98,21 +101,21 @@ const Site = struct {
     /// Opens prepared and not yet released. Under the owner's `lock`.
     pending: u32 = 0,
 
-    fn admit(self: *Site) bool {
-        if (self.owner.connections.fetchAdd(1, .acq_rel) >= max_connections) {
-            _ = self.owner.connections.fetchSub(1, .acq_rel);
-            return false;
-        }
-        if (self.open_connections.fetchAdd(1, .acq_rel) >= max_site_connections) {
-            self.leave();
-            return false;
-        }
-        return true;
+    /// Waits for a place; false when the site stops. A stop that comes as a
+    /// place is freed can end the wait as if it had not come, so the place
+    /// is given back.
+    fn enter(self: *Site, places: *std.Io.Semaphore) bool {
+        const io = self.owner.io();
+        places.wait(io) catch return false;
+        if (!self.stopping.load(.acquire)) return true;
+        places.post(io);
+        return false;
     }
 
     fn leave(self: *Site) void {
-        _ = self.open_connections.fetchSub(1, .acq_rel);
-        _ = self.owner.connections.fetchSub(1, .acq_rel);
+        const io = self.owner.io();
+        self.owner.places.post(io);
+        self.places.post(io);
     }
 };
 
@@ -127,7 +130,8 @@ pub const Sites = struct {
     live: [max_live_sites + 1]?*Site = @splat(null),
     next_id: u64 = 1,
     closed: bool = false,
-    connections: std.atomic.Value(u32) = .init(0),
+    /// Places for the connections answered at once, over every site.
+    places: std.Io.Semaphore = .{ .permits = max_connections },
     /// Tests only: answers a bind before the system does.
     test_bind: if (builtin.is_test) ?*const fn (u16) ?anyerror else void = if (builtin.is_test) null else {},
 
@@ -451,6 +455,7 @@ pub const Sites = struct {
     /// waits for them, and closes the listener.
     fn stopSite(self: *Sites, site: *Site, reason: ?StopReason) void {
         const io_value = self.io();
+        site.stopping.store(true, .release);
         if (site.accept) |*accept| accept.cancel(io_value);
         site.connections.cancel(io_value);
         loopback_listen.close(&site.listener, io_value);
@@ -519,26 +524,30 @@ fn clockMs(io: std.Io, clock: std.Io.Clock) u64 {
     return @intCast(@divFloor(nanoseconds, std.time.ns_per_ms));
 }
 
+/// Takes a connection only when the site has a place for it, and answers it
+/// once all sites together have one. The others wait: a browser asks for
+/// what a page needs over more connections than a site answers at once, and
+/// does not ask again for what a closed one did not bring.
 fn acceptLoop(site: *Site) void {
     const io = site.owner.io();
-    while (true) {
-        const stream = site.listener.accept(io) catch |err| switch (err) {
-            error.Canceled => return,
+    while (site.enter(&site.places)) {
+        const stream = site.listener.accept(io) catch |err| {
+            site.places.post(io);
+            if (err == error.Canceled) return;
             // One connection failed; the listener stays. A pause keeps a
             // failure that persists from spinning.
-            else => {
-                io.sleep(.fromMilliseconds(100), .awake) catch return;
-                continue;
-            },
-        };
-        const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromMilliseconds(site.owner.options.head_timeout_ms), .clock = .awake });
-        if (!site.admit()) {
-            stream.close(io);
+            io.sleep(.fromMilliseconds(100), .awake) catch return;
             continue;
-        }
-        site.connections.concurrent(io, serveConnection, .{ site, stream, deadline }) catch {
-            site.leave();
+        };
+        if (!site.enter(&site.owner.places)) {
+            site.places.post(io);
             stream.close(io);
+            return;
+        }
+        const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromMilliseconds(site.owner.options.head_timeout_ms), .clock = .awake });
+        site.connections.concurrent(io, serveConnection, .{ site, stream, deadline }) catch {
+            stream.close(io);
+            site.leave();
         };
     }
 }
@@ -837,15 +846,25 @@ const Fixture = struct {
         return portOf(&opened);
     }
 
-    /// Waits, against a deadline, for the owner to hold `count` connections.
+    fn connections(self: *Fixture) usize {
+        return max_connections - free(&self.sites.places);
+    }
+
+    /// Waits, against a deadline, for the owner to answer `count` connections.
     fn awaitConnections(self: *Fixture, count: u32) !void {
         const started = std.Io.Timestamp.now(testing.io, .awake);
-        while (self.sites.connections.load(.acquire) != count) {
+        while (self.connections() != count) {
             if (started.untilNow(testing.io, .awake).toMilliseconds() > 10_000) return error.ConnectionsNeverSettled;
             try testing.io.sleep(.fromMilliseconds(20), .awake);
         }
     }
 };
+
+fn free(places: *std.Io.Semaphore) usize {
+    places.mutex.lockUncancelable(testing.io);
+    defer places.mutex.unlock(testing.io);
+    return places.permits;
+}
 
 fn portOf(open: *const Prepared) u16 {
     const rest = open.url()["http://127.0.0.1:".len..];
@@ -1455,13 +1474,13 @@ fn hangUpLate(sites: *Sites, clients: []const net.Stream) bool {
     testing.io.sleep(.fromSeconds(60), .awake) catch return false;
     std.debug.print("web site: still stopping after {d} ms, {d} connections open\n", .{
         started.untilNow(testing.io, .awake).toMilliseconds(),
-        sites.connections.load(.acquire),
+        max_connections - free(&sites.places),
     });
     for (clients) |stream| stream.shutdown(testing.io, .send) catch {};
     return true;
 }
 
-test "web site: a site takes four connections at once, all sites eight, and the rest close unanswered" {
+test "web site: a site answers four connections at once, all sites eight, and the rest wait their turn" {
     const fixture = try Fixture.create(.{ .head_timeout_ms = 10 * std.time.ms_per_min });
     defer fixture.destroy();
     var ports: [3]u16 = undefined;
@@ -1475,19 +1494,54 @@ test "web site: a site takes four connections at once, all sites eight, and the 
         stream.* = try connect(ports[index / 4]);
         try fixture.awaitConnections(@intCast(index + 1));
     }
-    defer for (held) |stream| stream.close(testing.io);
-    // A fifth to a full site, and a ninth to any, close at once.
-    inline for (.{ 0, 2 }) |site_index| {
+    var open: [8]bool = @splat(true);
+    defer for (held, open) |stream, still| if (still) stream.close(testing.io);
+    // A fifth to a full site, and one to a site with room while all together
+    // have none, are answered once one of the eight has gone.
+    for ([_]usize{ 0, 2 }, [_]usize{ 0, 4 }) |site_index, leaving| {
         const stream = try connect(ports[site_index]);
         defer stream.close(testing.io);
-        try testing.expectEqual(@as(usize, 0), try drain(stream));
+        var request: [64]u8 = undefined;
+        try send(stream, try std.fmt.bufPrint(&request, "GET / HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{ports[site_index]}));
+        try testing.expectEqual(@as(usize, 8), fixture.connections());
+        held[leaving].close(testing.io);
+        open[leaving] = false;
+        const response: Response = .{ .bytes = try receiveAll(stream) };
+        defer response.deinit();
+        try testing.expectEqual(@as(u16, 200), response.status());
+        held[leaving] = try connect(ports[leaving / 4]);
+        open[leaving] = true;
+        try fixture.awaitConnections(8);
     }
-    // Stopping ends all eight by itself: their clients stay connected and
-    // silent, and no head is due for ten minutes.
+    const waiting = try connect(ports[2]);
+    defer waiting.close(testing.io);
+    // Stopping ends all eight, and the one that waits, by itself: their
+    // clients stay connected and silent, and no head is due for ten minutes.
     var backstop = try testing.io.concurrent(hangUpLate, .{ &fixture.sites, &held });
     fixture.sites.shutdown();
     if (backstop.cancel(testing.io)) return error.StopWaitedForItsClients;
-    try testing.expectEqual(@as(u32, 0), fixture.sites.connections.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), fixture.connections());
+}
+
+test "web site: everything a page asks for at once arrives" {
+    const fixture = try Fixture.create(.{});
+    defer fixture.destroy();
+    try fixture.folder(0);
+    const port = try fixture.serve(0);
+    const Client = struct {
+        port: u16,
+        status: u16 = 0,
+        fn run(self: *@This()) void {
+            const response = get(self.port, "/", "") catch return;
+            defer response.deinit();
+            self.status = response.status();
+        }
+    };
+    var clients: [12]Client = @splat(.{ .port = port });
+    var threads: [clients.len]std.Thread = undefined;
+    for (&threads, &clients) |*thread, *client| thread.* = try std.Thread.spawn(.{}, Client.run, .{client});
+    for (threads) |thread| thread.join();
+    for (clients) |client| try testing.expectEqual(@as(u16, 200), client.status);
 }
 
 test "web site: a response the client stops reading is cancelled at the write deadline" {
