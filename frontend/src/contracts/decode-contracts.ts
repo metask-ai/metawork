@@ -1892,12 +1892,12 @@ function decodeReasoningEffortChoice(
   );
   if (efforts.length < 2 || new Set(efforts).size !== efforts.length)
     fail(`${path}.efforts`, "expected two distinct efforts or more");
-  const selected = nullableEnum(
+  const selected = enumValue(
     choice.selected,
     `${path}.selected`,
     reasoningEfforts,
-  ) as ReasoningEffort | null;
-  if (selected !== null && !efforts.includes(selected))
+  ) as ReasoningEffort;
+  if (!efforts.includes(selected))
     fail(`${path}.selected`, "expected one of the offered efforts");
   return { efforts, selected };
 }

@@ -5347,7 +5347,8 @@ pub const Runtime = struct {
         return result;
     }
 
-    /// The effort Models remembers for the model a Task's next Run uses.
+    /// The effort the menu shows chosen for the model a Task's next Run uses;
+    /// null when that model offers no choice.
     pub fn taskReasoningEffort(self: *Runtime, task_id: u64) ?models_contract.ReasoningEffort {
         const facts = self.task_runtime.modelFacts(task_id) orelse return null;
         return self.custom_providers.reasoningEffortToApply(facts.next_model orelse return null);
@@ -10454,6 +10455,14 @@ pub const TestSupport = if (builtin.is_test) struct {
             default_revision,
             catalog_generation,
         );
+        control.finishModelsCommitNoFail();
+    }
+
+    /// The account's next catalog, as the service sends it.
+    pub fn refreshMetaskCatalogResponse(control: *Runtime, response_body: []const u8) !void {
+        const principal = try std.testing.allocator.dupe(u8, control.modelsView().providers[0].principal_ref);
+        defer std.testing.allocator.free(principal);
+        try std.testing.expectEqual(models_contract.ModelsError.none, try models_aggregate.TestSupport.refreshMetaskCatalogResponse(&control.custom_providers, principal, response_body));
         control.finishModelsCommitNoFail();
     }
 
