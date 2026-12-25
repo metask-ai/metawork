@@ -13605,9 +13605,10 @@ test "a message the Run in flight has no room for is sent as the next one, or co
         try std.testing.expectEqual(.accepted, (try scenario.control.sendInput("one-more", id, .{ .text = "one-more" })).outcome);
         try insertQueued(&scenario.control, id, "one-more");
         var wait = beginControlWait(&scenario.control);
-        while (findSubmission(task, "one-more").?.insert_notice == null) : (try wait.next()) {
+        while (true) : (try wait.next()) {
             try scenario.control.drainAgentEvents();
             scenario.control.syncLifecycle();
+            if (findSubmission(task, "one-more").?.insert_notice != null) break;
         }
         // It keeps its place, says why, and the Run goes on.
         const waiting = findSubmission(task, "one-more").?;

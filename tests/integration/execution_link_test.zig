@@ -2170,6 +2170,16 @@ const SharedAnswer = struct {
     }
 };
 
+/// What a process said of why it went can be read after its loss is counted: a
+/// request that finds it gone counts the loss too.
+fn waitForRefusal(refusals: *EventRecorder, count: usize) !void {
+    var waited: u64 = 0;
+    while (refusals.snapshot().count < count) : (waited += wait_tick_ms) {
+        if (waited >= wait_limit_ms) return error.RefusalNeverRead;
+        try std.Io.sleep(io, .fromMilliseconds(wait_tick_ms), .awake);
+    }
+}
+
 test "a process that will not run with the shared sessions it was given says why and is not started again on its own" {
     const fixture = try fixturePath();
     defer allocator.free(fixture);
@@ -2204,6 +2214,7 @@ test "a process that will not run with the shared sessions it was given says why
         const starts: DyingStarts = .{ .owner = &owner, .root = root };
         const refused: execution_client.Owner.Status = .{ .availability = .paused, .restart_available = true, .last_loss = .unexpected, .refusal = .shared_sessions_arguments };
         try starts.askAndLose();
+        try waitForRefusal(&refusals, 1);
         try std.testing.expectEqual(@as(u32, 1), owner.started);
         try std.testing.expectEqual(refused, owner.status());
         const observed = refusals.snapshot();
@@ -2218,6 +2229,7 @@ test "a process that will not run with the shared sessions it was given says why
         try std.testing.expectEqual(execution_client.Owner.RestartOutcome.resumed, owner.restart());
         try std.testing.expect(owner.status().refusal == null);
         try starts.askAndLose();
+        try waitForRefusal(&refusals, 2);
         try std.testing.expectEqual(@as(u32, 2), owner.started);
         try std.testing.expectEqual(refused, owner.status());
         try std.testing.expectEqual(@as(usize, 2), answer.asked);

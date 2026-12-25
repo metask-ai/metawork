@@ -324,8 +324,9 @@ const Rig = struct {
 
     fn nextRun(self: *Rig, before: u64) !u64 {
         var started = self.host.wakes.begin();
-        while (self.latestRunId() == before) : (try started.next()) {
+        while (true) : (try started.next()) {
             try self.step();
+            if (self.latestRunId() != before) break;
             for (self.task().input_submissions.items) |record| if (record.state == .failed) {
                 std.debug.print("message refused: {any}\n", .{record.reason});
                 return error.MessageRefused;
