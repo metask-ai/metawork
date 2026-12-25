@@ -8,6 +8,8 @@ import type { PreviewImageResource } from "./PreviewImageView.tsx";
 /** An image that also knows whether what it was checked under still holds. */
 export interface CopyableImage extends PreviewImageResource {
   current: () => boolean;
+  /** What `src` is of, where its release revokes that. */
+  readonly bytes?: Blob | null;
 }
 
 /** What a file menu says about copying an image. */
@@ -127,7 +129,8 @@ async function copyPreviewImage(
 ): Promise<FileMenuOutcome> {
   // Its release once it is out of view does not take the pixels back; a change
   // of what it was checked under does.
-  const source = image.src;
+  const held = image.bytes ? URL.createObjectURL(image.bytes) : null;
+  const source = held ?? image.src;
   try {
     await writeImageClipboard(async () => {
       const png = await encodePng(source);
@@ -144,6 +147,8 @@ async function copyPreviewImage(
         ? "outputs.state.copy_failed"
         : "outputs.state.stale_security",
     };
+  } finally {
+    if (held) URL.revokeObjectURL(held);
   }
 }
 

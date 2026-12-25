@@ -75,13 +75,16 @@ async function sameContent(
     shown.content !== read.content ||
     shown.truncated !== read.truncated ||
     shown.redacted !== read.redacted ||
-    shown.image?.src !== read.image?.src
+    (shown.image?.version ?? shown.image?.src) !==
+      (read.image?.version ?? read.image?.src)
   )
     return false;
   const [played, replayed] = [shown, read].map(
     (preview) => preview.video ?? preview.audio,
   );
   if (!played || !replayed) return played === replayed;
+  if (played.version !== undefined || replayed.version !== undefined)
+    return played.version === replayed.version;
   const [before, after] = [played.bytes, replayed.bytes];
   return !!before && !!after && sameBytes(before, after);
 }

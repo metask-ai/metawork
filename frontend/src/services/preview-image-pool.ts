@@ -46,6 +46,7 @@ export class PreviewImagePool {
       height: number;
       /// The original's size when this is the Host's fit of it.
       original?: PreviewSourceSize | null;
+      version?: string;
       securityEpoch: string;
     },
     priority = false,
@@ -63,12 +64,15 @@ export class PreviewImagePool {
     this.bytes += descriptor.sizeBytes;
     this.pixels += pixels;
     let source = "",
+      bytes: Blob | null = null,
       valid = true;
     const listeners = new Set<() => void>();
     const release = () => {
       if (!valid) return;
       valid = false;
+      if (bytes) URL.revokeObjectURL(source);
       source = "";
+      bytes = null;
       this.bytes -= descriptor.sizeBytes;
       this.pixels -= pixels;
       this.resources.delete(release);
@@ -85,6 +89,10 @@ export class PreviewImagePool {
       get src() {
         return source;
       },
+      get bytes() {
+        return bytes;
+      },
+      ...(descriptor.version ? { version: descriptor.version } : {}),
       valid: () => valid,
       current: () => this.epoch === descriptor.securityEpoch,
       subscribe: (listener) => {
@@ -106,8 +114,10 @@ export class PreviewImagePool {
     return {
       image,
       release,
-      setSource: (value: string) => {
-        if (valid) source = value;
+      setSource: (value: string | Blob) => {
+        if (!valid) return;
+        bytes = typeof value === "string" ? null : value;
+        source = typeof value === "string" ? value : URL.createObjectURL(value);
       },
     };
   }

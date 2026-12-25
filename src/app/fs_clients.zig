@@ -17,6 +17,7 @@ pub const Client = enum(fs_engine.Client) {
     config_files = 8,
     /// Makes the directory the message cache is in.
     message_cache = 9,
+    previews = 10,
 };
 
 comptime {

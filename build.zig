@@ -875,6 +875,7 @@ pub fn build(b: *std.Build) void {
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_image_metadata })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_audio_format })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.bridge, .filters = &.{"file preview"} })).step);
+    file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-file-preview", .root_module = test_modules.app, .filters = &.{"file preview"} })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_file_preview })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_file_target })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_media_source })).step);
@@ -3155,6 +3156,7 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     file_preview.addImport("product_control_file_target", file_target);
+    file_preview.addImport("metawork_fs_contract", app_fs_contract);
     const media_source = b.createModule(.{
         .root_source_file = b.path("src/product/control/media_source.zig"),
         .target = target,

@@ -1009,6 +1009,9 @@ pub const Configuration = struct {
     /// The platform image decoder. Attachment staging and File Preview's
     /// derived previews both decode with it, on their own workers.
     attachment_images: product_attachment.ImagePreparation = .{},
+    /// Where checked images, video and audio are copied for the interface to
+    /// load. Borrowed; it outlives Product Control.
+    preview_copies: ?FilePreviewCopies = null,
     attachment_archive_tool: ?AttachmentArchiveTool = null,
     schedule_notifier: ScheduleNotifier = .{},
     run_notifier: RunNotifier = .{},
@@ -1705,7 +1708,30 @@ pub const FilePreviewMedia = struct {
     /// The original's upright size when this image is the Host's fit of an
     /// original past the WebView limits; null when it is the original.
     original: ?@import("metawork_image_pixels").Size = null,
+    /// Of the content, when a copy of it is handed over: the same content has
+    /// the same one.
+    version: ?u64 = null,
 };
+/// One image, video or audio file between its read and its release.
+pub const PreviewMediaSlot = struct {
+    taken: file_preview.Taken,
+    security_epoch: u64,
+    overlap: usize,
+    scanned: usize = 0,
+    next_offset: usize = 0,
+    /// A worker is writing its copy.
+    copying: bool = false,
+    announced: bool = false,
+    /// Handed over to be played.
+    settled: bool = false,
+    cancelled: bool = false,
+    media_type: []const u8 = "",
+    created_at: std.Io.Timestamp,
+    touched_at: std.Io.Timestamp,
+};
+pub const FilePreviewCopies = file_preview.Copies;
+/// Where one load of a preview's copy finds it.
+pub const FilePreviewCopy = struct { path: []const u8, media_type: []const u8 };
 pub const FileDescription = file_preview.Description;
 
 comptime {
@@ -2028,17 +2054,7 @@ pub const Runtime = struct {
     attachment_lane: *attachment_staging.Lane,
     preview_executor: *executor_impl.Executor,
     preview_lane: *file_preview.Lane,
-    preview_media: [file_preview.max_media_slots]?struct {
-        taken: file_preview.Taken,
-        security_epoch: u64,
-        overlap: usize,
-        scanned: usize = 0,
-        next_offset: usize = 0,
-        announced: bool = false,
-        cancelled: bool = false,
-        created_at: std.Io.Timestamp,
-        touched_at: std.Io.Timestamp,
-    } = @splat(null),
+    preview_media: [file_preview.max_media_slots]?PreviewMediaSlot = @splat(null),
     file_change_store: ?*file_change_store.FileStore,
     file_change_executor: ?*executor_impl.Executor,
     file_change_lane: ?*file_change_io.Lane,
@@ -2264,6 +2280,7 @@ pub const Runtime = struct {
             .context = configuration.change_notifier.context,
             .wake_fn = configuration.change_notifier.wake,
         }, filePreviewExecutor(preview_executor), configuration.attachment_images);
+        preview_lane.copies = configuration.preview_copies;
         var preview_lane_owned = true;
         errdefer if (preview_lane_owned) {
             preview_lane.stopAdmission();
@@ -2501,6 +2518,7 @@ pub const Runtime = struct {
     const filePreviewCredentialOverlap = control_files.filePreviewCredentialOverlap;
     pub const releaseFilePreview = control_files.releaseFilePreview;
     pub const readFilePreviewMedia = control_files.readFilePreviewMedia;
+    pub const filePreviewCopy = control_files.filePreviewCopy;
     pub const hasFilePreviews = control_files.hasFilePreviews;
     pub const hasFilePreviewMedia = control_files.hasFilePreviewMedia;
     const enqueueFileChangeDiff = control_files.enqueueFileChangeDiff;
@@ -10240,6 +10258,13 @@ pub const TestSupport = if (builtin.is_test) struct {
     /// Whether the projection would mask, or refuse on, `text`.
     pub fn knowsCredentialText(control: *const Runtime, text: []const u8) bool {
         return control.containsKnownCredential(text);
+    }
+
+    /// Where a test sees what previews hand over.
+    pub const PreviewCopyDirectory = file_preview.testing.CopyDirectory;
+
+    pub fn setPreviewCopies(control: *Runtime, copies: ?FilePreviewCopies) void {
+        control.preview_lane.copies = copies;
     }
 
     pub fn invalidatePreviewSecurity(control: *Runtime) void {
@@ -23006,6 +23031,231 @@ test "file preview immutable original transfer is sequential and revoked by secu
     try std.testing.expectError(error.StaleSecurityEpoch, control.readFilePreviewMedia(image.id, file_preview_chunk_bytes));
     try std.testing.expect(!control.hasFilePreviews());
     try std.testing.expect(control.releaseFilePreview(image.id));
+}
+
+/// A Workspace with `image.jpg` and the MP4 output `clip.mp4`, whose previews
+/// are handed over as copies.
+const PreviewCopyFixture = struct {
+    tmp: std.testing.TmpDir,
+    root: [:0]u8,
+    copies: file_preview.testing.CopyDirectory,
+    control: *Runtime,
+
+    const image: FileTarget = .{ .reference = .{ .task_id = 3, .run_id = 7, .id = "file-3-1-1-1" } };
+    const clip: FileTarget = .{ .output = .{ .task_id = 3, .run_id = 7, .id = @splat(5) } };
+    const clip_bytes = "\x00\x00\x00\x10ftypisom\x00\x00\x00\x00" ++ "f" ** 400;
+
+    fn init(self: *PreviewCopyFixture) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        self.root = try self.tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = staged_jpeg });
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "clip.mp4", .data = clip_bytes });
+        try self.copies.init();
+        self.control = try std.testing.allocator.create(Runtime);
+        try testImagePreviewRuntime(self.control, self.root);
+        self.control.preview_lane.copies = self.copies.copies();
+        var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"generated-video\",\"name\":\"GenerateVideo\",\"input\":\"{}\",\"content\":\"{}\",\"is_error\":false,\"elapsed_ms\":1}}");
+        defer envelope.deinit();
+        try attachTestReceipts(&envelope, &.{try testOutputReceipt(5, "clip.mp4", clip_bytes.len, .video)});
+        try self.control.applyEvent(&envelope);
+    }
+
+    fn deinit(self: *PreviewCopyFixture) void {
+        self.control.deinit();
+        std.testing.allocator.destroy(self.control);
+        self.copies.deinit();
+        std.testing.allocator.free(self.root);
+        self.tmp.cleanup();
+    }
+
+    fn open(self: *PreviewCopyFixture, id: u64, target: FileTarget) !PreviewTestCapture {
+        try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, self.control.beginFilePreview(id, target));
+        var capture: PreviewTestCapture = .{};
+        try capture.wait(self.control);
+        return capture;
+    }
+
+    /// Drains until a worker has the copy of `id` to write.
+    fn writing(self: *PreviewCopyFixture, id: u64, capture: *PreviewTestCapture) !void {
+        for (0..5000) |_| {
+            self.control.drainFilePreviewCompletions(capture.sink());
+            for (self.control.preview_media) |slot| if (slot) |image_slot| {
+                if (image_slot.copying and image_slot.taken.completion.completion_id == id) return;
+            };
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        return error.CopyNotBegun;
+    }
+
+    fn expectServed(self: *PreviewCopyFixture, id: u64, media_type: []const u8, bytes: []const u8) !void {
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const copy = try self.control.filePreviewCopy(id, &buffer);
+        try std.testing.expectEqualStrings(media_type, copy.media_type);
+        try std.testing.expect(std.fs.path.isAbsolute(copy.path));
+        const read = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, copy.path, std.testing.allocator, .limited(4096));
+        defer std.testing.allocator.free(read);
+        try std.testing.expectEqualStrings(bytes, read);
+    }
+};
+
+test "file preview hands over a copy of what was checked until it is released" {
+    var fixture: PreviewCopyFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const control = fixture.control;
+    const picture = try fixture.open(1, PreviewCopyFixture.image);
+    try std.testing.expectEqual(FilePreviewState.ready, picture.state);
+    try std.testing.expectEqual(staged_jpeg.len, picture.image.?.size_bytes);
+    const clip = try fixture.open(2, PreviewCopyFixture.clip);
+    try std.testing.expectEqual(FilePreviewState.ready, clip.state);
+    try std.testing.expect(clip.image.?.version.? != picture.image.?.version.?);
+    // The files themselves may change meanwhile.
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = "other" });
+    try fixture.tmp.dir.deleteFile(std.testing.io, "clip.mp4");
+    try fixture.expectServed(1, "image/jpeg", staged_jpeg);
+    for (0..3) |_| try fixture.expectServed(2, "video/mp4", PreviewCopyFixture.clip_bytes);
+    // Nothing of either is in memory, and neither is read in chunks.
+    for (control.preview_media) |slot| if (slot) |held| try std.testing.expectEqual(@as(usize, 0), held.taken.completion.content.len);
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try std.testing.expect(control.releaseFilePreview(1));
+    try std.testing.expectError(error.MissingPreview, control.filePreviewCopy(1, &buffer));
+    try std.testing.expectEqual(@as(usize, 1), try fixture.copies.count());
+    // What is being played is not in flight, so no timer runs for it.
+    try std.testing.expect(!control.hasFilePreviews());
+    try std.testing.expect(control.releaseFilePreview(2));
+    try std.testing.expectEqual(@as(usize, 0), try fixture.copies.count());
+    // The same content again is known by its version.
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = staged_jpeg });
+    const again = try fixture.open(3, PreviewCopyFixture.image);
+    try std.testing.expectEqual(picture.image.?.version.?, again.image.?.version.?);
+    try std.testing.expect(control.releaseFilePreview(3));
+}
+
+test "file preview writes nothing of a file that holds a known credential" {
+    var fixture: PreviewCopyFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = staged_jpeg ++ " SECRET-KEY" });
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "clip.mp4", .data = PreviewCopyFixture.clip_bytes ++ " SECRET-KEY" });
+    for ([_]FileTarget{ PreviewCopyFixture.image, PreviewCopyFixture.clip }, 1..) |target, id| {
+        const capture = try fixture.open(id, target);
+        try std.testing.expectEqual(FilePreviewState.restricted, capture.state);
+        try std.testing.expect(capture.image == null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fixture.copies.staged);
+}
+
+test "file preview ends a copy with the authority it was handed over under" {
+    const Revoke = struct {
+        fn epoch(control: *Runtime) void {
+            control.invalidateProjectionSecurity();
+        }
+        fn workspace(control: *Runtime) void {
+            control.testTaskSlots()[0].?.durable.workspace_id = 9;
+        }
+    };
+    for ([_]*const fn (*Runtime) void{ Revoke.epoch, Revoke.workspace }, [_]anyerror{ error.StaleSecurityEpoch, error.RestrictedPreview }) |revoke, reason| {
+        // Refused by the next load, or ended by the next drain, whichever is
+        // first.
+        for ([_]bool{ true, false }) |loads| {
+            var fixture: PreviewCopyFixture = undefined;
+            try fixture.init();
+            defer fixture.deinit();
+            const target: FileTarget = .{ .workspace = testWorkspacePath(3, fixture.control.workspace.binding(2).?.epoch, "image.jpg") };
+            try std.testing.expectEqual(FilePreviewState.ready, (try fixture.open(1, target)).state);
+            revoke(fixture.control);
+            if (loads) {
+                var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                try std.testing.expectError(reason, fixture.control.filePreviewCopy(1, &buffer));
+            } else {
+                var ended: PreviewTestCapture = .{};
+                fixture.control.drainFilePreviewCompletions(ended.sink());
+                try std.testing.expectEqual(@as(usize, 0), ended.calls);
+            }
+            try std.testing.expect(!fixture.control.hasFilePreviewMedia(1));
+            try std.testing.expectEqual(@as(usize, 0), try fixture.copies.count());
+        }
+    }
+}
+
+test "file preview keeps what is played past every deadline and ends an image that is not fetched" {
+    var fixture: PreviewCopyFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const control = fixture.control;
+    _ = try fixture.open(1, PreviewCopyFixture.image);
+    _ = try fixture.open(2, PreviewCopyFixture.clip);
+    for (&control.preview_media) |*slot| if (slot.*) |*held| {
+        held.created_at = held.created_at.subDuration(.fromMilliseconds(31_000));
+        held.touched_at = held.created_at;
+    };
+    var capture: PreviewTestCapture = .{};
+    control.drainFilePreviewCompletions(capture.sink());
+    try std.testing.expect(!control.hasFilePreviewMedia(1));
+    try fixture.expectServed(2, "video/mp4", PreviewCopyFixture.clip_bytes);
+    try std.testing.expectEqual(@as(usize, 1), try fixture.copies.count());
+}
+
+test "file preview answers once when its copy fails, is cancelled or is too many" {
+    var fixture: PreviewCopyFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const control = fixture.control;
+    var records: TestSupport.RunLog = .{ .only = .@"file.operation_failed" };
+    control.log_sink = records.sink();
+    defer control.log_sink = null;
+    for ([_]FileTarget{ PreviewCopyFixture.image, PreviewCopyFixture.clip }, 0..) |target, index| {
+        const base = 10 * (index + 1);
+        fixture.copies.fail = .stage;
+        const full = try fixture.open(base, target);
+        try std.testing.expectEqual(FilePreviewState.failed, full.state);
+        fixture.copies.fail = .nothing;
+        try std.testing.expectEqual(index + 1, records.count);
+        // Released while a worker has it: the release waits for the worker,
+        // and the request is answered once, by the drain that ends it.
+        try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(base + 1, target));
+        var capture: PreviewTestCapture = .{};
+        try fixture.writing(base + 1, &capture);
+        try std.testing.expect(!control.releaseFilePreview(base + 1));
+        try capture.wait(control);
+        try std.testing.expectEqual(@as(usize, 1), capture.calls);
+        try std.testing.expectEqual(FilePreviewState.failed, capture.state);
+        try std.testing.expect(!control.hasFilePreviews());
+        try std.testing.expectEqual(@as(usize, 0), try fixture.copies.count());
+        // A cancelled one is no failure to record.
+        try std.testing.expectEqual(index + 1, records.count);
+    }
+    for (0..file_preview.max_playbacks) |index| try std.testing.expectEqual(FilePreviewState.ready, (try fixture.open(100 + index, PreviewCopyFixture.clip)).state);
+    try std.testing.expectEqual(FilePreviewState.capacity, (try fixture.open(110, PreviewCopyFixture.clip)).state);
+    // An image has places of its own.
+    try std.testing.expectEqual(FilePreviewState.ready, (try fixture.open(111, PreviewCopyFixture.image)).state);
+    try std.testing.expect(control.releaseFilePreview(100));
+    try std.testing.expectEqual(FilePreviewState.ready, (try fixture.open(112, PreviewCopyFixture.clip)).state);
+}
+
+test "file preview leaves no copy behind when Product Control ends with some handed over and one being written" {
+    var fixture: PreviewCopyFixture = undefined;
+    try fixture.init();
+    {
+        defer {
+            fixture.control.deinit();
+            std.testing.allocator.destroy(fixture.control);
+        }
+        _ = try fixture.open(1, PreviewCopyFixture.image);
+        _ = try fixture.open(2, PreviewCopyFixture.clip);
+        try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, fixture.control.beginFilePreview(3, PreviewCopyFixture.clip));
+        var capture: PreviewTestCapture = .{};
+        try fixture.writing(3, &capture);
+        fixture.control.stopFilePreviewAdmission();
+        fixture.control.shutdownFilePreviewExecutor();
+        fixture.control.drainFilePreviewCompletions(capture.sink());
+        try std.testing.expectEqual(@as(usize, 1), capture.calls);
+        try std.testing.expectEqual(FilePreviewState.failed, capture.state);
+    }
+    try std.testing.expectEqual(@as(usize, 0), try fixture.copies.count());
+    fixture.copies.deinit();
+    std.testing.allocator.free(fixture.root);
+    fixture.tmp.cleanup();
 }
 
 fn testAttachmentMediaRuntime(control: *Runtime, store: *AttachmentFileStore) !void {

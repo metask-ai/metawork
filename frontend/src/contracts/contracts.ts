@@ -397,6 +397,10 @@ export type FilePreviewImage = {
   /// the original's own size. Null when it is the original.
   readonly original: PreviewSourceSize | null;
   readonly src: string;
+  /** What `src` is of, where that is a blob URL its release revokes. */
+  readonly bytes?: Blob | null;
+  /** Of the content: the same content has the same one. */
+  readonly version?: string;
   readonly securityEpoch: string;
   valid: () => boolean;
   /** Whether what it was checked under still holds, released or not. */
@@ -404,9 +408,12 @@ export type FilePreviewImage = {
   subscribe: (changed: () => void) => () => void;
   beginDecode: (signal: AbortSignal) => Promise<() => void>;
 };
-/// A video or an audio file read whole, to be played from this window.
+/// A video or an audio file to be played from this window: read whole, or at
+/// the address the Host serves it from until its release.
 export type FilePreviewPlayback = {
   readonly src: string;
+  /** Of the content: the same content has the same one. */
+  readonly version?: string;
   /** What was read, until its release. */
   readonly bytes: Blob | null;
   valid: () => boolean;
@@ -450,27 +457,27 @@ export type FilePreviewResponse = Omit<
   "image" | "video" | "audio" | "state" | "reason" | "release"
 > & {
   state: FilePreview["state"] | "busy" | "stale_security";
-  reason?: "image_limit" | "animated_image";
-  image?: {
-    token: string;
+  reason?: "capacity" | "image_limit" | "animated_image";
+  image?: HandedOver & {
     mediaType: PreviewMediaType;
     sizeBytes: number;
     width: number;
     height: number;
     original: PreviewSourceSize | null;
-    chunkBytes: number;
     securityEpoch: string;
   };
   video?: PlaybackDescriptor<"video/mp4">;
   audio?: PlaybackDescriptor<(typeof audioMediaTypes)[number]>;
 };
-type PlaybackDescriptor<MediaType extends string> = {
-  token: string;
+type PlaybackDescriptor<MediaType extends string> = HandedOver & {
   mediaType: MediaType;
   sizeBytes: number;
-  chunkBytes: number;
   securityEpoch: string;
 };
+/// How the content is had: loaded from an address, or read in chunks.
+type HandedOver =
+  | { address: string; version: string }
+  | { address?: undefined; token: string; chunkBytes: number };
 /// One Workspace file, in the shape its kind declares: a file a Run already
 /// refers to, a delivered output, or a path in the Task's Workspace. The Host
 /// alone decides which file that is; no kind carries an absolute path.

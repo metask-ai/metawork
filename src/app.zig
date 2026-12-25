@@ -38,6 +38,7 @@ const office_skill_root = @import("app/office_skill_root.zig");
 const app_platform = @import("app/platform.zig");
 const web_site = @import("app/web_site.zig");
 const web_pages = @import("app/web_pages.zig");
+const preview_resource = @import("app/preview_resource.zig");
 const attachment_images = @import("app/attachment_images.zig");
 const instance = @import("metawork_app_instance");
 const instance_lease = @import("app/instance_lease.zig");
@@ -2011,6 +2012,14 @@ pub fn run(init: std.process.Init) !void {
     defer std.heap.c_allocator.free(inbox_mirror_path);
     app.inbox_mirror_path = inbox_mirror_path;
     app.components_directory = paths_state.directory(.components);
+    // The instance lease is held, so no other launch is showing any of these.
+    const preview_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.previews));
+    const preview_directory: ?std.Io.Dir = data_directories.open(init.io, preview_files, paths_state.directory(.previews), .{}) catch |err| failed: {
+        if (log_sink) |sink| sink.record(.@"error", .@"storage.open_failed", .{ .store = log.literal("previews"), .@"error" = @as(anyerror, err), .origin = log.storageFailureOrigin(err) });
+        break :failed null;
+    };
+    defer if (preview_directory) |directory| directory.close(init.io);
+    if (preview_directory) |directory| _ = preview_files.sweep(init.io, directory, product_control.FilePreviewCopies.prefix);
     app.mcp_configuration_store = if (stores_state.mcp_configuration) |*store| store else null;
 
     // The Application Account coordinator and Dispatcher need stable Product Control addresses before
@@ -2112,6 +2121,11 @@ pub fn run(init: std.process.Init) !void {
         .attachment_store = if (stores_state.attachments) |*store| store else null,
         .file_readers = .{ .decoder = .{ .context = &app.platform, .decode_fn = attachment_images.decode }, .transport = app.completion_transport.transport(), .open_file = output_file.openImageSource, .office_reader = @import("office_reader").read },
         .attachment_images = .{ .context = &app.platform, .decode_fn = attachment_images.decode },
+        .preview_copies = if (preview_directory) |directory| .{
+            .files = preview_files,
+            .dir = directory,
+            .path = paths_state.directory(.previews),
+        } else null,
         .attachment_archive_tool = archive_tool,
         .file_change_store = .{
             .file_store = if (stores_state.file_change) |*store| store else null,
@@ -2222,6 +2236,13 @@ pub fn run(init: std.process.Init) !void {
     app.web_pages = .{ .runtime = &app.platform.native_runtime, .sink = .{ .context = &dispatcher, .emit_fn = App.emitWebPage } };
     dispatcher.setWebPageHost(app.web_pages.?.host());
     const mode = frontend.mode(init.environ_map);
+    var previews: preview_resource.Resource = .{
+        .dispatcher = &dispatcher,
+        .runtime = &app.platform.native_runtime,
+        .page_origin = bridge_api.policy.developmentPageOrigin(mode),
+    };
+    var preview_address_buffer: [128]u8 = undefined;
+    dispatcher.setPreviewAddresses(try previews.handler().absoluteUrl(&preview_address_buffer));
 
     var icon_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     try runner.runWithOptions(app.app(), .{
@@ -2232,6 +2253,7 @@ pub fn run(init: std.process.Init) !void {
         .bridge = app.bridge(mode),
         .builtin_bridge = app.automation.builtinPolicy(bridge_api.policy.builtin(mode)),
         .js_window_api = false,
+        .web_resource = previews.handler(),
         .security = securityPolicy(app.automation.allowedOrigins(bridge_api.policy.origins(mode))),
     }, init);
 }
@@ -2321,6 +2343,10 @@ test "identity migration runs only in the release build" {
     try std.testing.expectEqual(@as(usize, 1), startupMigrationsFor(.release).len);
     // This build's own list follows the same rule.
     try std.testing.expectEqual(app_identity.artifact_kind == .release, startup_migrations.len == 1);
+}
+
+test "file preview resource Application test roots" {
+    std.testing.refAllDecls(preview_resource);
 }
 
 test "web pages Application test roots" {

@@ -289,7 +289,7 @@ fn recordFileActionFailure(self: *const Runtime, operation: FileOperation, state
 fn filePreviewFailureLevel(state: FilePreviewState, failure: ?file_preview.Failure) ?product_log.Level {
     const value = failure orelse return null;
     return switch (state) {
-        .ready, .busy, .stale_security, .missing, .unsupported, .image_limit, .animated_image, .changing => null,
+        .ready, .busy, .stale_security, .missing, .unsupported, .image_limit, .animated_image, .changing, .capacity => null,
         .restricted => if (refusedBySystem(value.err)) .@"error" else null,
         .failed => if (shuttingDown(value.err)) null else .@"error",
     };
@@ -1095,6 +1095,16 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
     self.preview_lane.expireRequests();
     while (self.preview_lane.take()) |taken| {
         const raw = taken.completion;
+        if (raw.copied) {
+            // What was checked is written, or could not be: its slot goes on.
+            for (&self.preview_media) |*slot| if (slot.*) |*image| {
+                if (image.taken.job != taken.job) continue;
+                image.taken = taken;
+                image.copying = false;
+                break;
+            };
+            continue;
+        }
         var state = filePreviewAuthority(self, raw);
         // The worker's failure is the answer only while the file still
         // resolves as it did and the request still stands.
@@ -1221,12 +1231,20 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
     }
     for (&self.preview_media) |*slot| {
         const image = if (slot.*) |*value| value else continue;
+        // Until its copy is written the job is a worker's.
+        if (image.copying) continue;
         const raw = image.taken.completion;
         var failure = filePreviewAuthority(self, raw);
         if (image.security_epoch != self.projection_security_epoch) failure = .stale_security;
         if (image.cancelled or self.shutting_down or self.preview_executor_shutdown or self.preview_lane.wasCancelled(image.taken)) failure = .failed;
         const timestamp: std.Io.Timestamp = .now(self.io, .awake);
-        if (image.created_at.durationTo(timestamp).nanoseconds >= 30 * std.time.ns_per_s or image.touched_at.durationTo(timestamp).nanoseconds >= 15 * std.time.ns_per_s) failure = .failed;
+        // A file handed over to be played has no deadline: it may be paused.
+        if (!image.settled and image.created_at.durationTo(timestamp).nanoseconds >= 30 * std.time.ns_per_s) failure = .failed;
+        if (!raw.copied and image.touched_at.durationTo(timestamp).nanoseconds >= 15 * std.time.ns_per_s) failure = .failed;
+        if (failure == .ready and raw.state != .ready) {
+            failure = raw.state;
+            recordFilePreviewFailure(self, raw.mode, raw.subject, raw.location, raw.completion_id, raw.state, raw.failure);
+        }
         if (failure != .ready) {
             const announced = image.announced;
             self.preview_lane.release(image.taken);
@@ -1235,6 +1253,10 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
             continue;
         }
         if (image.announced) continue;
+        if (raw.copied) {
+            announcePreviewMedia(self, sink, image);
+            continue;
+        }
         // Bound each drain without paying one event-loop wake per 32 KiB.
         const end = @min(raw.content.len, image.scanned + file_preview_scan_bytes);
         const scan_end = end + @min(image.overlap, raw.content.len - end);
@@ -1249,25 +1271,52 @@ pub fn drainFilePreviewCompletions(self: *Runtime, sink: FilePreviewSink) void {
             _ = self.change_notifier.notify();
             continue;
         }
-        image.announced = true;
-        var media: FilePreviewMedia = .{
-            .id = raw.completion_id,
-            .size_bytes = raw.content.len,
-            .media_type = if (raw.audio) |format| format.mediaType() else "video/mp4",
-            .security_epoch = image.security_epoch,
-        };
-        if (raw.derived) |derived| {
-            media.media_type = derived.format.mediaType();
-            media.width = derived.size.width;
-            media.height = derived.size.height;
-            media.original = derived.source;
-        } else if (raw.image_info) |info| {
-            media.media_type = info.format.mediaType();
-            media.width = info.size.width;
-            media.height = info.size.height;
+        if (self.preview_lane.copies == null) {
+            announcePreviewMedia(self, sink, image);
+            continue;
         }
-        sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = .ready, .content = "", .truncated = false, .redacted = false, .media = media });
+        // Only what passed the check reaches the disk.
+        if (self.preview_lane.copy(image.taken)) |_| {
+            image.copying = true;
+        } else |err| {
+            const id = raw.completion_id;
+            self.preview_lane.release(image.taken);
+            slot.* = null;
+            sink.complete_fn(sink.context, .{ .completion_id = id, .state = switch (err) {
+                error.Capacity => .capacity,
+                error.ShuttingDown => .failed,
+            }, .content = "", .truncated = false, .redacted = false });
+        }
     }
+}
+
+/// Hands a checked image, video or audio file over: what was read, or its copy.
+fn announcePreviewMedia(self: *Runtime, sink: FilePreviewSink, image: *runtime_module.PreviewMediaSlot) void {
+    const raw = image.taken.completion;
+    var media: FilePreviewMedia = .{
+        .id = raw.completion_id,
+        .size_bytes = if (raw.copy) |copy| copy.size_bytes else raw.content.len,
+        .media_type = if (raw.audio) |format| format.mediaType() else "video/mp4",
+        .security_epoch = image.security_epoch,
+        .version = if (raw.copy) |copy| copy.version else null,
+    };
+    if (raw.derived) |derived| {
+        media.media_type = derived.format.mediaType();
+        media.width = derived.size.width;
+        media.height = derived.size.height;
+        media.original = derived.source;
+    } else if (raw.image_info) |info| {
+        media.media_type = info.format.mediaType();
+        media.width = info.size.width;
+        media.height = info.size.height;
+    }
+    image.announced = true;
+    image.media_type = media.media_type;
+    if (raw.copied and (raw.video or raw.audio != null)) {
+        image.settled = true;
+        self.preview_lane.settle(image.taken);
+    }
+    sink.complete_fn(sink.context, .{ .completion_id = raw.completion_id, .state = .ready, .content = "", .truncated = false, .redacted = false, .media = media });
 }
 
 pub fn filePreviewCredentialOverlap(self: *Runtime) !usize {
@@ -1295,6 +1344,7 @@ pub fn releaseFilePreview(self: *Runtime, id: u64) bool {
             return true;
         }
         image.cancelled = true;
+        if (image.copying) _ = self.preview_lane.cancelRequest(id);
         _ = self.change_notifier.notify();
         return false;
     };
@@ -1326,6 +1376,30 @@ pub fn readFilePreviewMedia(self: *Runtime, id: u64, offset: usize) error{ Missi
         image.next_offset = end;
         image.touched_at = .now(self.io, .awake);
         return image.taken.completion.content[offset..end];
+    };
+    return error.MissingPreview;
+}
+
+/// The copy a preview handed over, for one load of it. Everything that let the
+/// preview happen is judged again for each: the copy is ended where it no
+/// longer holds.
+pub fn filePreviewCopy(self: *Runtime, id: u64, path_buffer: []u8) error{ MissingPreview, StaleSecurityEpoch, RestrictedPreview }!runtime_module.FilePreviewCopy {
+    const copies = self.preview_lane.copies orelse return error.MissingPreview;
+    for (&self.preview_media) |*slot| if (slot.*) |*image| {
+        const raw = image.taken.completion;
+        if (raw.completion_id != id) continue;
+        if (!image.announced or image.cancelled) return error.MissingPreview;
+        const copy = raw.copy orelse return error.MissingPreview;
+        if (image.security_epoch != self.projection_security_epoch) {
+            _ = releaseFilePreview(self, id);
+            return error.StaleSecurityEpoch;
+        }
+        if (self.shutting_down or filePreviewAuthority(self, raw) != .ready) {
+            _ = releaseFilePreview(self, id);
+            return error.RestrictedPreview;
+        }
+        const path = std.fmt.bufPrint(path_buffer, "{s}" ++ std.fs.path.sep_str ++ "{s}", .{ copies.path, copy.name.slice() }) catch return error.MissingPreview;
+        return .{ .path = path, .media_type = image.media_type };
     };
     return error.MissingPreview;
 }

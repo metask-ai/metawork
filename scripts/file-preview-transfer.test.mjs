@@ -986,3 +986,192 @@ test("a fit of an original past the WebView limits says the original's size", as
   assert.equal(original.image.original, null);
   original.release();
 });
+
+const address = (index) =>
+  `zero://app/preview/${String(index).padStart(48, "0")}`;
+const version = "00000000000000a1";
+const handedOver = (kind, values = {}) => ({
+  ...empty,
+  state: "ready",
+  [kind]: {
+    address: address(1),
+    version,
+    sizeBytes: String(png.length),
+    securityEpoch: "1",
+    ...(kind === "image"
+      ? { mediaType: "image/png", width: 1, height: 1, original: null }
+      : { mediaType: kind === "video" ? "video/mp4" : "audio/mpeg" }),
+    ...values,
+  },
+});
+/** A Host that hands every preview over at an address of its own. */
+function addressLoader(
+  answer,
+  load = async () => new Blob([png], { type: "image/png" }),
+) {
+  const calls = [];
+  const loader = new FilePreviewLoader(
+    async (command, payload) => {
+      calls.push([command, payload.previewId]);
+      if (command === commands.releasePreview)
+        return { ...payload, released: true };
+      assert.ok(
+        [commands.previewFile, commands.mediaPreview].includes(command),
+        `${command} reads what an address stands for`,
+      );
+      return typeof answer === "function" ? answer(payload) : answer;
+    },
+    () => "1",
+    undefined,
+    async (...request) => {
+      calls.push(["load", request[0]]);
+      return load(...request);
+    },
+  );
+  loader.observeSecurityEpoch("1");
+  return { calls, loader };
+}
+
+test("a preview address is the Host's own and says whose content it is", () => {
+  assert.equal(
+    decodeFilePreview(handedOver("image")).image.address,
+    address(1),
+  );
+  assert.equal(
+    decodeFilePreview(
+      handedOver("video", {
+        address: `https://native-sdk-app.localhost/preview/${"a".repeat(48)}`,
+      }),
+    ).video.version,
+    version,
+  );
+  for (const values of [
+    { address: `https://example.com/preview/${"0".repeat(48)}` },
+    { address: `zero://app/preview/${"0".repeat(47)}` },
+    { address: `zero://app/preview/../${"0".repeat(48)}` },
+    { address: `${address(1)}?x` },
+    { version: "1" },
+    { token: "0".repeat(48) },
+  ])
+    for (const kind of ["image", "video", "audio"])
+      assert.throws(() => decodeFilePreview(handedOver(kind, values)));
+  const full = { ...empty, state: "error", reason: "capacity" };
+  assert.equal(decodeFilePreview(full).reason, "capacity");
+  assert.throws(() => decodeFilePreview({ ...full, state: "unsupported" }));
+});
+
+test("an image is loaded from its address, kept as its bytes and given back at once", async () => {
+  const { calls, loader } = addressLoader(handedOver("image"));
+  const result = await loader.load(referenceTarget("7", "a"));
+  assert.deepEqual(calls, [
+    [commands.previewFile, "1"],
+    ["load", address(1)],
+    [commands.releasePreview, "1"],
+  ]);
+  assert.equal(result.image.version, version);
+  assert.equal(result.image.bytes.size, png.length);
+  const { src } = result.image;
+  const shown = await fetch(src);
+  assert.deepEqual(Buffer.from(await shown.arrayBuffer()), png);
+  result.release();
+  assert.equal(result.image.bytes, null);
+  await assert.rejects(fetch(src), "a released picture keeps its URL");
+  assert.equal(calls.length, 3);
+  // An attachment's original takes the same way under its own command.
+  await loader.loadAttachment({ kind: "draftAttachment", token: "a" });
+  assert.equal(calls[3][0], commands.mediaPreview);
+});
+
+test("an image that is refused, cut short or cancelled is given back and shows nothing", async () => {
+  for (const load of [
+    async () => {
+      throw Error("404");
+    },
+    async () => new Blob([png.subarray(1)]),
+  ]) {
+    const { calls, loader } = addressLoader(handedOver("image"), load);
+    const result = await loader.load(referenceTarget("7", "a"));
+    assert.deepEqual(result, { ...empty, state: "error" });
+    assert.deepEqual(calls.at(-1), [commands.releasePreview, "1"]);
+  }
+  const controller = new AbortController();
+  const { calls, loader } = addressLoader(
+    handedOver("image"),
+    (_address, signal) =>
+      new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason));
+        controller.abort();
+      }),
+  );
+  await assert.rejects(
+    loader.load(referenceTarget("7", "a"), { signal: controller.signal }),
+    { name: "AbortError" },
+  );
+  assert.deepEqual(calls.at(-1), [commands.releasePreview, "1"]);
+  assert.equal(
+    calls.filter(([command]) => command === commands.releasePreview).length,
+    1,
+  );
+});
+
+test("a video plays from its address, which the Host keeps until it is let go", async () => {
+  let lost = 0;
+  const released = [];
+  const loader = new FilePreviewLoader(
+    async (command, payload) => {
+      if (command !== commands.releasePreview)
+        return handedOver(payload.target.runId === "8" ? "audio" : "video", {
+          address: address(payload.previewId),
+        });
+      if (lost-- > 0) throw Error("the Bridge lost it");
+      released.push(payload.previewId);
+      return { ...payload, released: true };
+    },
+    () => "1",
+    undefined,
+    async () => assert.fail("nothing is read ahead of the player"),
+  );
+  loader.observeSecurityEpoch("1");
+  const played = [];
+  for (const run of ["7", "8", "7", "7"])
+    played.push(await loader.load(referenceTarget(run, "a")));
+  assert.deepEqual(
+    played.map(({ video, audio }) => (video ?? audio).src),
+    [1, 2, 3, 4].map(address),
+  );
+  assert.equal(played[0].video.version, version);
+  assert.equal(played[0].video.bytes, null);
+  assert.deepEqual(released, []);
+  // A fifth finds no room, and is not kept by the Host either.
+  const fifth = await loader.load(referenceTarget("7", "a"));
+  assert.equal(fifth.reason, "capacity");
+  assert.deepEqual(released, ["5"]);
+  // A release the Bridge lost is asked for again.
+  lost = 1;
+  let told = 0;
+  played[0].video.subscribe(() => told++);
+  played[0].release();
+  played[0].release();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(released, ["5", "1"]);
+  assert.equal(told, 1);
+  assert.equal(played[0].video.src, "");
+  // A new security epoch, and a new connection, let go of every one.
+  loader.observeSecurityEpoch("2");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(released, ["5", "1", "2", "3", "4"]);
+  assert.equal(played[1].audio.valid(), false);
+});
+
+test("a Host with no room left for another file to play says so", async () => {
+  const { loader } = addressLoader({
+    ...empty,
+    state: "error",
+    reason: "capacity",
+  });
+  assert.deepEqual(await loader.load(referenceTarget("7", "a")), {
+    ...empty,
+    state: "error",
+    reason: "capacity",
+  });
+});
