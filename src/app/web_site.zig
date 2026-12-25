@@ -55,9 +55,12 @@ pub const max_live_sites = 16;
 /// Connections answered at once, over every site and by one.
 pub const max_connections = 8;
 pub const max_site_connections = 4;
-/// Every listener's accept, every connection and the two arms of the one
-/// Select a connection waits in: 16 + 8 × (1 + 2).
-pub const concurrent_limit = max_live_sites + max_connections * 3;
+/// Every listener's accept, every one-file site's look at what is beside its
+/// file, every connection and the two arms of the one Select a connection
+/// waits in: 16 × 2 + 8 × (1 + 2).
+pub const concurrent_limit = max_live_sites * 2 + max_connections * 3;
+/// Files beside the one served that wait to be looked for, per site.
+const max_beside = 16;
 pub const stack_bytes = 512 * 1024;
 const chunk_bytes = 64 * 1024;
 /// Ports the system refuses before an open gives up finding one.
@@ -73,6 +76,10 @@ pub const Options = struct {
     head_timeout_ms: u32 = 10_000,
     /// For each piece of a response to go out.
     write_timeout_ms: u32 = 10_000,
+    /// Wakes the main loop once `beside` answers something new.
+    notifier: ?Notifier = null,
+
+    pub const Notifier = struct { context: *anyopaque, wake_fn: *const fn (*anyopaque) void };
 };
 
 pub const StopReason = enum { workspace_revoked, evicted, shutdown };
@@ -123,6 +130,61 @@ const Extent = struct {
     }
 };
 
+/// What the page of a one-file site has asked for beside its file, since it
+/// last loaded.
+pub const Beside = enum {
+    nothing,
+    /// Only files that are not there.
+    absent,
+    /// A file that is there, and that the page may not read.
+    withheld,
+};
+
+/// Which it is, for the Host alone. The page gets one answer for every file
+/// beside its own, and gets it at the same pace: a connection only leaves
+/// the name here, and a task of its own looks for the file.
+const Asked = struct {
+    lock: std.Io.Mutex = .init,
+    state: Beside = .nothing,
+    /// Every name left since the page loaded has been looked for.
+    settled: bool = true,
+    settled_told: bool = false,
+    /// Names of a page that has loaded again since no longer count.
+    load: u32 = 0,
+    names: [max_beside]Name = undefined,
+    count: usize = 0,
+    left: std.Io.Semaphore = .{ .permits = 0 },
+
+    const Name = struct { bytes: [rules.max_decoded_bytes]u8, len: usize };
+
+    fn pageLoads(self: *Asked, io: std.Io) void {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        self.state = .nothing;
+        self.settled = true;
+        self.settled_told = false;
+        self.load +%= 1;
+        self.count = 0;
+    }
+
+    /// Whether the main loop has something new to learn. Past the names that
+    /// fit, one more is not looked for.
+    fn leave(self: *Asked, io: std.Io, path: []const u8) bool {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        const first = self.state == .nothing;
+        if (first) self.state = .absent;
+        if (self.count == self.names.len) return first;
+        const name = &self.names[self.count];
+        @memcpy(name.bytes[0..path.len], path);
+        name.len = path.len;
+        self.count += 1;
+        self.settled = false;
+        self.left.post(io);
+        return first;
+    }
+};
+
 const Site = struct {
     id: u64,
     owner: *Sites,
@@ -139,6 +201,9 @@ const Site = struct {
     active: std.atomic.Value(bool) = .init(false),
     last_request_ms: std.atomic.Value(u64) = .init(0),
     refused: std.atomic.Value(u32) = .init(0),
+    asked: Asked = .{},
+    /// Looks for the files `asked` names; only a one-file site has it.
+    look: ?std.Io.Future(void) = null,
     /// Opens prepared and not yet released, those a page shows included.
     /// Under the owner's `lock`.
     pending: u32 = 0,
@@ -276,6 +341,10 @@ pub const Sites = struct {
             self.stopSite(site, null);
             return self.startFailed(.start, err);
         };
+        if (extent.identity.file) site.look = io_value.concurrent(lookBeside, .{site}) catch |err| {
+            self.stopSite(site, null);
+            return self.startFailed(.start, err);
+        };
         if (!self.insert(site)) {
             self.stopSite(site, null);
             return error.FileOpenFailed;
@@ -322,6 +391,22 @@ pub const Sites = struct {
         self.lock.lockUncancelable(io_value);
         defer self.lock.unlock(io_value);
         return self.find(open.site) != null;
+    }
+
+    /// What the page an open reached has asked for beside its file, and
+    /// whether that is settled. A site of a whole folder withholds nothing.
+    pub fn beside(self: *Sites, open: *const Prepared) struct { state: Beside, settled: bool } {
+        const io_value = self.io();
+        self.lock.lockUncancelable(io_value);
+        defer self.lock.unlock(io_value);
+        const site = self.find(open.site) orelse return .{ .state = .nothing, .settled = true };
+        site.asked.lock.lockUncancelable(io_value);
+        defer site.asked.lock.unlock(io_value);
+        return .{ .state = site.asked.state, .settled = site.asked.settled };
+    }
+
+    fn notify(self: *Sites) void {
+        if (self.options.notifier) |notifier| notifier.wake_fn(notifier.context);
     }
 
     /// Main loop, as the Workspace at `root` goes: every site of it, the
@@ -509,6 +594,7 @@ pub const Sites = struct {
         const io_value = self.io();
         site.stopping.store(true, .release);
         if (site.accept) |*accept| accept.cancel(io_value);
+        if (site.look) |*look| look.cancel(io_value);
         site.connections.cancel(io_value);
         loopback_listen.close(&site.listener, io_value);
         // A site never handed to the browser served nothing.
@@ -601,6 +687,49 @@ fn acceptLoop(site: *Site) void {
             site.leave();
         };
     }
+}
+
+/// Looks for the files a one-file site's page asked for beside it, until the
+/// site stops. A stop that comes as a name is left, or during a look, can
+/// end neither as if it had come, so the flag is read before every wait.
+fn lookBeside(site: *Site) void {
+    const io = site.owner.io();
+    const asked = &site.asked;
+    var name: Asked.Name = undefined;
+    while (!site.stopping.load(.acquire)) {
+        asked.left.wait(io) catch return;
+        const load = taken: {
+            asked.lock.lockUncancelable(io);
+            defer asked.lock.unlock(io);
+            // The page has loaded again since the name was left.
+            if (asked.count == 0) continue;
+            asked.count -= 1;
+            name = asked.names[asked.count];
+            break :taken asked.load;
+        };
+        const there = isThere(io, site.extent.folder(), name.bytes[0..name.len]);
+        const news = settled: {
+            asked.lock.lockUncancelable(io);
+            defer asked.lock.unlock(io);
+            if (asked.load != load) continue;
+            const found = there and asked.state != .withheld;
+            if (found) asked.state = .withheld;
+            asked.settled = asked.count == 0;
+            const first = asked.settled and !asked.settled_told;
+            if (first) asked.settled_told = true;
+            break :settled found or first;
+        };
+        if (news) site.owner.notify();
+    }
+}
+
+/// Whether a site of the whole folder would serve `path`.
+fn isThere(io: std.Io, folder: []const u8, path: []const u8) bool {
+    var root = output_file.openRoot(io, folder) catch return false;
+    defer root.close(io);
+    const file = output_file.openScopedRegular(io, root, path) catch return false;
+    file.close(io);
+    return true;
 }
 
 const Buffers = struct {
@@ -714,7 +843,15 @@ fn serveConnection(site: *Site, stream: net.Stream, deadline: std.Io.Clock.Times
             if (status.refusal()) _ = site.refused.fetchAdd(1, .monotonic);
             connection.refuse(status) catch {};
         },
-        .serve => |request| serveFile(&connection, request, &buffers.chunk) catch {},
+        .beside => |file| {
+            if (file.loads_page) site.asked.pageLoads(io);
+            if (site.asked.leave(io, file.path)) site.owner.notify();
+            connection.refuse(.not_found) catch {};
+        },
+        .serve => |request| {
+            if (request.loads_page) site.asked.pageLoads(io);
+            serveFile(&connection, request, &buffers.chunk) catch {};
+        },
     }
 }
 
@@ -837,6 +974,23 @@ const Fixture = struct {
     options: FixtureOptions,
     sites: Sites,
     cancelled: std.atomic.Value(bool) = .init(false),
+    wakes: std.atomic.Value(usize) = .init(0),
+
+    fn wake(context: *anyopaque) void {
+        const self: *Fixture = @ptrCast(@alignCast(context));
+        _ = self.wakes.fetchAdd(1, .monotonic);
+    }
+
+    /// Waits, against a deadline, until every file asked for was looked for.
+    fn besideSettled(self: *Fixture, site: *const Prepared) !Beside {
+        const started = std.Io.Timestamp.now(testing.io, .awake);
+        while (true) {
+            const now = self.sites.beside(site);
+            if (now.settled) return now.state;
+            if (started.untilNow(testing.io, .awake).toMilliseconds() > 10_000) return error.NeverSettled;
+            try testing.io.sleep(.fromMilliseconds(2), .awake);
+        }
+    }
 
     fn create(options: FixtureOptions) !*Fixture {
         const self = try testing.allocator.create(Fixture);
@@ -859,6 +1013,7 @@ const Fixture = struct {
             .log_sink = self.events.sink(),
             .head_timeout_ms = self.options.head_timeout_ms,
             .write_timeout_ms = self.options.write_timeout_ms,
+            .notifier = .{ .context = self, .wake_fn = wake },
         });
     }
 
@@ -1228,6 +1383,74 @@ test "web site: a file in the root of a chosen directory is served alone, each f
         try testing.expectEqual(ports[index], portOf(&reopened));
         fixture.sites.release(&reopened);
     }
+}
+
+test "web site: the Host learns that a file's page is incomplete, and the page gets one answer for every file beside it" {
+    const fixture = try Fixture.create(.{});
+    defer fixture.destroy();
+    inline for (.{ "A.html", "style.css", "favicon.ico", "report.docx", "site/index.html", "site/a.css" }) |name| try fixture.write(name, name);
+    const page = "Sec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n";
+    const uses = "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: style\r\n";
+    const Ask = struct {
+        fn ask(open: *const Prepared, comptime target: []const u8, comptime headers: []const u8) ![]u8 {
+            return (try get(portOf(open), target, headers)).bytes;
+        }
+    };
+    const a = try fixture.open("A.html");
+    defer fixture.sites.release(&a);
+    _ = try fixture.sites.activate(&a);
+    testing.allocator.free(try Ask.ask(&a, "/A.html", page));
+    try testing.expectEqual(Beside.nothing, try fixture.besideSettled(&a));
+    // The browser's own request, and types no page is served.
+    inline for (.{ "/favicon.ico", "/report.docx" }) |target| testing.allocator.free(try Ask.ask(&a, target, uses));
+    try testing.expectEqual(Beside.nothing, try fixture.besideSettled(&a));
+
+    const absent = try Ask.ask(&a, "/missing.css", uses);
+    defer testing.allocator.free(absent);
+    try testing.expectEqual(Beside.absent, try fixture.besideSettled(&a));
+    const withheld = try Ask.ask(&a, "/style.css", uses);
+    defer testing.allocator.free(withheld);
+    try testing.expectEqual(Beside.withheld, try fixture.besideSettled(&a));
+    // Byte for byte what a file that is not there gets.
+    try testing.expectEqualStrings(absent, withheld);
+    testing.allocator.free(try Ask.ask(&a, "/missing.css", uses));
+    try testing.expectEqual(Beside.withheld, try fixture.besideSettled(&a));
+    // More of the same is no news.
+    const wakes = fixture.wakes.load(.monotonic);
+    for (0..8) |_| testing.allocator.free(try Ask.ask(&a, "/missing.css", uses));
+    _ = try fixture.besideSettled(&a);
+    try testing.expectEqual(wakes, fixture.wakes.load(.monotonic));
+
+    // A page that loads again starts over; one that reads itself does not.
+    testing.allocator.free(try Ask.ask(&a, "/A.html", "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: cors\r\nSec-Fetch-Dest: empty\r\n"));
+    try testing.expectEqual(Beside.withheld, try fixture.besideSettled(&a));
+    testing.allocator.free(try Ask.ask(&a, "/A.html", page));
+    try testing.expectEqual(Beside.nothing, try fixture.besideSettled(&a));
+    // A link to a file beside it leads to a page that is not shown here.
+    testing.allocator.free(try Ask.ask(&a, "/site/index.html", page));
+    try testing.expectEqual(Beside.withheld, try fixture.besideSettled(&a));
+
+    // A site of a whole folder withholds nothing, whatever is missing.
+    const folder = try fixture.open("site/index.html");
+    defer fixture.sites.release(&folder);
+    const own = try fixture.sites.prepare(fixture.workspace, .own, "A.html", &fixture.cancelled);
+    defer fixture.sites.release(&own);
+    for ([_]*const Prepared{ &folder, &own }) |open| {
+        _ = try fixture.sites.activate(open);
+        testing.allocator.free(try Ask.ask(open, "/missing.css", uses));
+        testing.allocator.free(try Ask.ask(open, "/a.css", uses));
+        try testing.expectEqual(Beside.nothing, try fixture.besideSettled(open));
+    }
+    // No log says any of it.
+    var fields: [2048]u8 = undefined;
+    inline for (.{ .@"web_site.serving", .@"web_site.stopped", .@"web_site.start_failed" }) |event| {
+        const text = fixture.events.of(event, &fields);
+        inline for (.{ "css", "withheld", "absent", "beside" }) |word| try testing.expect(std.mem.indexOf(u8, text, word) == null);
+    }
+    // A stop does not wait for names still to be looked for.
+    for (0..max_beside) |_| testing.allocator.free(try Ask.ask(&a, "/style.css", uses));
+    fixture.sites.shutdown();
+    try testing.expectEqual(Beside.nothing, fixture.sites.beside(&a).state);
 }
 
 test "web site: a folder replaced by a file of its name is another site" {

@@ -58,6 +58,15 @@ pub const Problem = enum {
     ended,
 };
 
+/// What a page that may read its file alone has asked for beside it, which
+/// it was refused either way.
+pub const Beside = enum {
+    /// Only files that are not there.
+    absent,
+    /// A file that is there: the page is incomplete here.
+    withheld,
+};
+
 pub const State = struct {
     /// Null while the page shows a file, and when its address is too long to
     /// report.
@@ -65,6 +74,9 @@ pub const State = struct {
     /// The Workspace file the page shows, by its path there. Where it is
     /// served from is Application's, and is never told.
     file: ?[]const u8 = null,
+    /// Null while the page has asked for nothing beside its file. The page
+    /// is not to learn which it is, so the interface gives both one room.
+    beside: ?Beside = null,
     title: []const u8 = "",
     loading: bool = false,
     can_go_back: bool = false,
@@ -124,6 +136,8 @@ fn write(buffer: []u8, generation: u64, page: u64, event: Event) std.Io.Writer.E
             try json.write(state.address);
             try json.objectField("file");
             try json.write(state.file);
+            try json.objectField("beside");
+            try json.write(state.beside);
             try json.objectField("title");
             try json.write(state.title);
             try json.objectField("loading");
@@ -152,7 +166,7 @@ fn write(buffer: []u8, generation: u64, page: u64, event: Event) std.Io.Writer.E
 test "web page events carry the connection, the page and only what fits" {
     var buffer: [512]u8 = undefined;
     try std.testing.expectEqualStrings(
-        "{\"generation\":\"3\",\"pageId\":\"7\",\"kind\":\"state\",\"address\":\"https://example.com/\",\"file\":null,\"title\":\"A \\\"page\\\"\",\"loading\":true,\"canGoBack\":false,\"canGoForward\":true,\"problem\":null}",
+        "{\"generation\":\"3\",\"pageId\":\"7\",\"kind\":\"state\",\"address\":\"https://example.com/\",\"file\":null,\"beside\":null,\"title\":\"A \\\"page\\\"\",\"loading\":true,\"canGoBack\":false,\"canGoForward\":true,\"problem\":null}",
         try encodeEvent(&buffer, 3, 7, .{ .state = .{ .address = "https://example.com/", .title = "A \"page\"", .loading = true, .can_go_forward = true } }),
     );
     try std.testing.expectEqualStrings(
@@ -160,8 +174,8 @@ test "web page events carry the connection, the page and only what fits" {
         try encodeEvent(&buffer, 3, 7, .{ .new_window = "https://example.com/b" }),
     );
     try std.testing.expectEqualStrings(
-        "{\"generation\":\"3\",\"pageId\":\"7\",\"kind\":\"state\",\"address\":null,\"file\":\"site/季报.html\",\"title\":\"\",\"loading\":false,\"canGoBack\":false,\"canGoForward\":false,\"problem\":null}",
-        try encodeEvent(&buffer, 3, 7, .{ .state = .{ .address = null, .file = "site/季报.html" } }),
+        "{\"generation\":\"3\",\"pageId\":\"7\",\"kind\":\"state\",\"address\":null,\"file\":\"site/季报.html\",\"beside\":\"withheld\",\"title\":\"\",\"loading\":false,\"canGoBack\":false,\"canGoForward\":false,\"problem\":null}",
+        try encodeEvent(&buffer, 3, 7, .{ .state = .{ .address = null, .file = "site/季报.html", .beside = .withheld } }),
     );
     try std.testing.expectEqualStrings(
         "{\"generation\":\"3\",\"pageId\":\"7\",\"kind\":\"file_window\",\"file\":\"site/b.html\"}",

@@ -1941,6 +1941,8 @@ export const zhCN: Record<MessageId, string> = {
   "web_page.open_in_browser": "用浏览器打开",
   "web_page.not_address": "这不是网址。请输入网址，例如 example.com。",
   "web_page.download_refused": "这里不能下载文件，请用浏览器打开后下载。",
+  "web_page.incomplete":
+    "这个网页还用到旁边的文件，这里显示不全，请用浏览器打开。",
   "web_page.problem.network": "无法连接到这个网站。请检查网络后重试。",
   "web_page.problem.host_not_found": "找不到这个网站。请检查网址是否正确。",
   "web_page.problem.timeout": "网站太久没有响应。",

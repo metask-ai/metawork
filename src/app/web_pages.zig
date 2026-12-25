@@ -131,6 +131,8 @@ const Page = struct {
     /// The file it was opened for. The page can leave it for the web and
     /// come back, so it stays until the page closes or shows another.
     file: ?File = null,
+    /// What the page asked for beside that file, as last told.
+    beside: web_site.Beside = .nothing,
     loading: bool = false,
     can_go_back: bool = false,
     can_go_forward: bool = false,
@@ -355,7 +357,27 @@ pub const Pages = struct {
             }
             page.started = page.started or event.loading;
         }
+        _ = self.notice(page);
         self.settle(page, index);
+    }
+
+    /// Main thread, once a site has news of what its page asked for.
+    pub fn besideChanged(self: *Pages) void {
+        for (&self.pages) |*page| if (self.notice(page)) self.report(page);
+    }
+
+    /// Takes over what the page's site says it asked for beside its file, and
+    /// whether that is new. A page that loads again starts over: until it has
+    /// loaded, what it was told of before stands unless more is known, so
+    /// nothing comes and goes in between.
+    fn notice(self: *Pages, page: *Page) bool {
+        const sites = self.sites orelse return false;
+        const file = if (page.file) |*value| value else return false;
+        const now = sites.beside(&file.site);
+        const more = @intFromEnum(now.state) > @intFromEnum(page.beside);
+        if (!more and (page.loading or !now.settled)) return false;
+        defer page.beside = now.state;
+        return page.beside != now.state;
     }
 
     pub fn askedForWindow(self: *Pages, event: native_sdk.platform.WebViewNewWindowEvent) void {
@@ -416,6 +438,11 @@ pub const Pages = struct {
             .state = .{
                 .address = if (shown == null) address else null,
                 .file = shown,
+                .beside = if (shown == null or page.problem != null) null else switch (page.beside) {
+                    .nothing => null,
+                    .absent => .absent,
+                    .withheld => .withheld,
+                },
                 // A file goes by its own name. The engine titles a page that has
                 // no title with its address, which is not told.
                 .title = if (shown == null) page.name() else "",

@@ -610,6 +610,7 @@ test("a web link of the conversation opens in the panel; Ctrl and mail go to the
     kind: "state",
     address: "https://login.example/",
     file: null,
+    beside: null,
     title: "Example guide",
     loading: false,
     canGoBack: true,
@@ -749,6 +750,7 @@ test("an HTML output opens as the web page it is, by its identity, and its tab f
     kind: "state",
     address: null,
     file: "site/report.html",
+    beside: null,
     title: "",
     loading: false,
     canGoBack: false,
@@ -819,6 +821,75 @@ test("an HTML output opens as the web page it is, by its identity, and its tab f
     app.named(command.closePage).map(([, payload]) => payload.pageId),
     [other.pageId],
   );
+});
+
+test("a file's page that asked for files beside it says so only when one is there, and takes one line either way", async (ctx) => {
+  const { app, row } = await renderOutputs(ctx);
+  await act(async () => fireEvent.click(await row()));
+  await waitFor(() => assert.equal(app.named(command.openFilePage).length, 1));
+  const [, request] = app.named(command.openFilePage)[0];
+  await app.answer(command.openFilePage, {
+    generation: "1",
+    operationId: request.operationId,
+    state: "opened",
+  });
+  const state = {
+    generation: "1",
+    pageId: request.pageId,
+    kind: "state",
+    address: null,
+    file: "site/report.html",
+    beside: null,
+    title: "",
+    loading: false,
+    canGoBack: false,
+    canGoForward: false,
+    problem: null,
+  };
+  const line = () => {
+    const found = document.querySelector("#task-panel .web-page-notice");
+    return (
+      found && {
+        text: found.textContent,
+        empty: found.hasAttribute("data-empty"),
+        spoken: found.getAttribute("role"),
+        hidden: found.getAttribute("aria-hidden"),
+      }
+    );
+  };
+  await app.page(state);
+  assert.equal(line(), null);
+  // The same words hold the room, so the page cannot tell the two apart.
+  const text = t("web_page.incomplete");
+  await app.page({ ...state, beside: "absent" });
+  assert.deepEqual(line(), {
+    text,
+    empty: true,
+    spoken: null,
+    hidden: "true",
+  });
+  await app.page({ ...state, beside: "withheld" });
+  assert.deepEqual(line(), {
+    text,
+    empty: false,
+    spoken: "alert",
+    hidden: null,
+  });
+  // What the user just asked for and did not get comes first, in that line.
+  await app.page({
+    generation: "1",
+    pageId: request.pageId,
+    kind: "download_refused",
+  });
+  assert.equal(line().text, t("web_page.download_refused"));
+  await app.page({ ...state, beside: "withheld", loading: true });
+  assert.equal(line().text, text);
+  // Loaded again and complete, or gone to the web: nothing stays.
+  await app.page(state);
+  assert.equal(line(), null);
+  await app.page({ ...state, beside: "withheld" });
+  await app.page({ ...state, address: "https://example.com/", file: null });
+  assert.equal(line(), null);
 });
 
 test("the source of an HTML output is read without opening its page", async (ctx) => {

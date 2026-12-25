@@ -71,10 +71,21 @@ pub const Request = struct {
     /// passed `validateName`; it lives in the caller's path storage.
     path: []const u8,
     range: ?RangeSpec,
+    /// A page loads by it, rather than one asking for something it uses.
+    loads_page: bool,
+};
+
+/// A file beside the only one a site serves. It is answered as one that is
+/// not there, whether or not it is: a page is not to learn which.
+pub const Beside = struct {
+    /// Decoded, as `Request.path` is.
+    path: []const u8,
+    loads_page: bool,
 };
 
 pub const Outcome = union(enum) {
     serve: Request,
+    beside: Beside,
     refuse: Status,
 };
 
@@ -116,12 +127,21 @@ pub fn judge(head: []const u8, site: Site, path_storage: *[max_decoded_bytes]u8)
     };
     // The decoded name, whole and to the letter: no other spelling of it,
     // and nothing beside it.
-    if (site.only) |name| if (!std.mem.eql(u8, path, name)) return .{ .refuse = .not_found };
-    return .{ .serve = .{
-        .method = method,
-        .path = path,
-        .range = if (method == .get and headers.range_count == 1 and !headers.if_range) parseRange(headers.range) else null,
-    } };
+    if (site.only) |name| if (!std.mem.eql(u8, path, name)) {
+        const loads_page = headers.loadsPage() orelse false;
+        // A browser asks for this one by itself.
+        if (!loads_page and std.mem.eql(u8, path, "favicon.ico")) return .{ .refuse = .not_found };
+        return .{ .beside = .{ .path = path, .loads_page = loads_page } };
+    };
+    return .{
+        .serve = .{
+            .method = method,
+            .path = path,
+            .range = if (method == .get and headers.range_count == 1 and !headers.if_range) parseRange(headers.range) else null,
+            // A browser that does not say takes the one file for its page.
+            .loads_page = headers.loadsPage() orelse (site.only != null),
+        },
+    };
 }
 
 /// Every line ends in CRLF and the head ends in an empty line. A bare CR or
@@ -197,6 +217,14 @@ const Headers = struct {
         if (!std.mem.eql(u8, mode, "navigate")) return false;
         const dest = self.fetch_dest orelse return true;
         return std.mem.eql(u8, dest, "document");
+    }
+
+    /// Whether a page of its own loads by this request; null from a browser
+    /// that sends no Fetch Metadata.
+    fn loadsPage(self: *const Headers) ?bool {
+        const mode = self.fetch_mode orelse return null;
+        if (!std.mem.eql(u8, mode, "navigate")) return false;
+        return std.mem.eql(u8, self.fetch_dest orelse return true, "document");
     }
 };
 
@@ -470,6 +498,7 @@ fn expectRefused(status: Status, head: []const u8) !void {
     const outcome = judged(head);
     switch (outcome) {
         .refuse => |actual| try testing.expectEqual(status, actual),
+        .beside => return error.TestUnexpectedResult,
         .serve => |request| {
             std.debug.print("served {s} for {s}\n", .{ request.path, head });
             return error.TestUnexpectedResult;
@@ -483,6 +512,7 @@ fn expectServed(path: []const u8, head: []const u8) !Request {
             try testing.expectEqualStrings(path, request.path);
             return request;
         },
+        .beside => return error.TestUnexpectedResult,
         .refuse => |status| {
             std.debug.print("refused {d} for {s}\n", .{ @intFromEnum(status), head });
             return error.TestUnexpectedResult;
@@ -581,8 +611,34 @@ test "web site request: a site of one file serves that name to the letter and no
     }) |target| {
         const head = try std.mem.concat(testing.allocator, u8, &.{ "GET ", target, " HTTP/1.1\r\nHost: 127.0.0.1:20001\r\n\r\n" });
         defer testing.allocator.free(head);
-        try testing.expectEqual(Outcome{ .refuse = .not_found }, judge(head, site, &storage));
+        const outcome = judge(head, site, &storage);
+        try testing.expect(outcome == .beside or std.meta.eql(outcome, Outcome{ .refuse = .not_found }));
     }
+}
+
+test "web site request: a one-file site tells what its page asks for beside it from what the browser does" {
+    var storage: [max_decoded_bytes]u8 = undefined;
+    const site: Site = .{ .port = 20001, .active = true, .only = "A.html" };
+    const image = "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: image\r\n";
+    const navigation = "Sec-Fetch-Site: none\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n";
+    const frame = "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: iframe\r\n";
+    try testing.expectEqualStrings("img/图 1.png", judge(headFor("GET /img/%E5%9B%BE%201.png HTTP/1.1", image), site, &storage).beside.path);
+    for ([_]struct { []const u8, bool }{
+        .{ headFor("GET /b.css HTTP/1.1", image), false },
+        .{ headFor("GET /b.html HTTP/1.1", frame), false },
+        .{ headFor("GET /b.html HTTP/1.1", navigation), true },
+        .{ headFor("GET /b.css HTTP/1.1", ""), false },
+    }) |case| try testing.expectEqual(case[1], judge(case[0], site, &storage).beside.loads_page);
+    // The browser's own request, and what no site would serve.
+    for ([_][]const u8{
+        headFor("GET /favicon.ico HTTP/1.1", image),
+        headFor("GET /report.docx HTTP/1.1", image),
+        headFor("GET /.well-known/a.json HTTP/1.1", image),
+    }) |head| try testing.expectEqual(Outcome{ .refuse = .not_found }, judge(head, site, &storage));
+    // The file itself: loaded as a page, or asked for by one.
+    try testing.expect(judge(headFor("GET /A.html HTTP/1.1", navigation), site, &storage).serve.loads_page);
+    try testing.expect(judge(headFor("GET /A.html HTTP/1.1", ""), site, &storage).serve.loads_page);
+    try testing.expect(!judge(headFor("GET /A.html HTTP/1.1", "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: cors\r\nSec-Fetch-Dest: empty\r\n"), site, &storage).serve.loads_page);
 }
 
 test "web site request: a page's address names its file, whatever follows the path" {
@@ -654,7 +710,7 @@ test "web site request: the entry URL encodes what a request for it decodes" {
         defer testing.allocator.free(head);
         switch (judge(head, .{ .port = 20001, .active = true }, &storage)) {
             .serve => |request| try testing.expectEqualStrings(name, request.path),
-            .refuse => return error.TestUnexpectedResult,
+            .beside, .refuse => return error.TestUnexpectedResult,
         }
     }
     for ([_][]const u8{ ".hidden.html", "CON.html", "a.docx", "a.html.", "a/b.html", "" }) |name|

@@ -1326,6 +1326,7 @@ const App = struct {
                 if (self.inbox) |*coordinator| coordinator.drain();
                 if (self.feedback) |*coordinator| coordinator.drain();
                 if (self.drafts) |*coordinator| coordinator.drain();
+                if (self.web_pages) |*pages| pages.besideChanged();
                 self.drainLaunches();
                 if (self.account_coordinator) |coordinator|
                     coordinator.drain();
@@ -1999,6 +2000,7 @@ pub fn run(init: std.process.Init) !void {
         .registry = configs.file(.web_sites),
         .ports = web_site.portsFor(app_identity.artifact_kind),
         .log_sink = log_sink,
+        .notifier = .{ .context = &app.platform, .wake_fn = app_platform.Adapter.notifySites },
     });
     defer web_sites_state.deinit();
     app.platform.web_sites = &web_sites_state;
@@ -2492,6 +2494,8 @@ test "web pages show a file only as far as its Workspace allows, and end with it
     const Seen = struct {
         states: [8]product_control.FileActionState = undefined,
         count: usize = 0,
+        /// What each page was last told to have asked for beside its file.
+        beside: [4]?bridge_api.web_page.Beside = @splat(null),
         released: [2]u64 = undefined,
         released_count: usize = 0,
         logged: std.ArrayList(u8) = .empty,
@@ -2507,6 +2511,7 @@ test "web pages show a file only as far as its Workspace allows, and end with it
         }
         fn news(context: *anyopaque, page: u64, event: bridge_api.web_page.Event) void {
             const self: *@This() = @ptrCast(@alignCast(context));
+            if (event == .state) self.beside[page] = event.state.beside;
             if (event != .released) return;
             self.released[self.released_count] = page;
             self.released_count += 1;
@@ -2578,6 +2583,41 @@ test "web pages show a file only as far as its Workspace allows, and end with it
         for ([_][]const u8{ "report.html", "other.html", "private.json" }, expected) |name, status|
             try std.testing.expectEqual(status, try Seen.status(pages, index, name));
     }
+    // Page 2 is one of its Workspace's root and just asked for files beside
+    // it that are there; what page 1 shows may read them. Only the page's
+    // own tab is told, and only while it shows the file.
+    const Beside = struct {
+        fn settle(owner: *web_pages.Pages, served_from: *web_site.Sites) !void {
+            for (0..5000) |_| {
+                if (served_from.beside(&owner.pages[1].file.?.site).settled) return owner.besideChanged();
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
+            return error.TestTimeout;
+        }
+        fn at(owner: *web_pages.Pages, url: []const u8, loading: bool) void {
+            owner.navigated(.{ .window_id = 1, .label = web_pages.policies[1].label, .url = url, .loading = loading, .can_go_back = true, .can_go_forward = false });
+        }
+    };
+    try Beside.settle(pages, &sites);
+    try std.testing.expectEqual(null, seen.beside[1]);
+    try std.testing.expectEqual(.withheld, seen.beside[2].?);
+    const file_url = pages.pages[1].file.?.site.url();
+    Beside.at(pages, "https://example.com/", false);
+    try std.testing.expectEqual(null, seen.beside[2]);
+    Beside.at(pages, file_url, true);
+    try std.testing.expectEqual(.withheld, seen.beside[2].?);
+    // It loads again and asks for nothing: what was told stands until it has
+    // loaded, and goes then.
+    try std.testing.expectEqual(200, try Seen.status(pages, 1, "report.html"));
+    pages.besideChanged();
+    Beside.at(pages, file_url, true);
+    try std.testing.expectEqual(.withheld, seen.beside[2].?);
+    Beside.at(pages, file_url, false);
+    try std.testing.expectEqual(null, seen.beside[2]);
+    // A file that is not there is told apart from one that is.
+    try std.testing.expectEqual(404, try Seen.status(pages, 1, "missing.css"));
+    try Beside.settle(pages, &sites);
+    try std.testing.expectEqual(.absent, seen.beside[2].?);
     // The default browser gets Task 1's file from the very site its page is
     // on, and the user's as the file it is.
     try std.testing.expectEqual(.opened, try Open.settle(control, &seen, control.beginFileAction(20, Open.target(1, "report.html"), .open)));
@@ -2612,7 +2652,7 @@ test "web pages show a file only as far as its Workspace allows, and end with it
 
     // The logs say that sites served and stopped, and nothing of what.
     try std.testing.expect(std.mem.indexOf(u8, seen.logged.items, "web_site.serving") != null);
-    for ([_][]const u8{ "127.0.0.1", "http", "report", "other", "private", key, std.fs.path.basename(chosen) }) |secret|
+    for ([_][]const u8{ "127.0.0.1", "http", "report", "other", "private", "missing", "withheld", "absent", key, std.fs.path.basename(chosen) }) |secret|
         try std.testing.expect(std.mem.indexOf(u8, seen.logged.items, secret) == null);
 }
 

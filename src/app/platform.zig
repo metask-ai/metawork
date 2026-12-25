@@ -498,6 +498,13 @@ pub const Adapter = struct {
         return self.requestRequiredWake();
     }
 
+    /// A local web site's own threads: a wake they lose at exit tells nobody
+    /// anything any more.
+    pub fn notifySites(context: *anyopaque) void {
+        const self: *Adapter = @ptrCast(@alignCast(context));
+        _ = self.requestRequiredWake();
+    }
+
     pub fn notifyRequired(context: *anyopaque) void {
         const self: *Adapter = @ptrCast(@alignCast(context));
         if (!self.requestRequiredWake())

@@ -158,10 +158,18 @@ export function WebPageView({
         () => setBrowserFailure("link.open_failed"),
       );
   };
+  // What is beside a file is not the page's to learn, and it can tell how
+  // much room it has. Whatever it asked for beside its file, there or not,
+  // costs it the same line: with nothing to say, an empty one.
+  const beside = file === null ? null : page.beside;
   const notice: MessageId | null = notAddress
     ? "web_page.not_address"
     : (browserFailure ??
-      (page.downloadRefused ? "web_page.download_refused" : null));
+      (page.downloadRefused
+        ? "web_page.download_refused"
+        : beside === "withheld"
+          ? "web_page.incomplete"
+          : null));
 
   return (
     <div className="web-page">
@@ -254,9 +262,16 @@ export function WebPageView({
           <Icon name="external-link" />
         </ToolbarButton>
       </div>
-      {notice && (
-        <p className="web-page-notice" role="alert">
-          {t(notice)}
+      {(notice ?? beside) && (
+        <p
+          // A new element, so that what it says is read out.
+          key={notice ? "notice" : "room"}
+          className="web-page-notice"
+          role={notice ? "alert" : undefined}
+          aria-hidden={notice ? undefined : true}
+          data-empty={notice ? undefined : true}
+        >
+          {t(notice ?? "web_page.incomplete")}
         </p>
       )}
       <div ref={area} className="web-page-area" aria-busy={page.loading}>

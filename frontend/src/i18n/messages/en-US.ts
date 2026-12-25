@@ -2179,6 +2179,8 @@ export const enUS = {
     "That isn’t a web address. Enter one, such as example.com.",
   "web_page.download_refused":
     "Files can’t be downloaded here. Open the page in your browser to download.",
+  "web_page.incomplete":
+    "This page also uses files next to it, so it’s incomplete here. Open it in your browser.",
   "web_page.problem.network":
     "Couldn’t connect to this site. Check your network and try again.",
   "web_page.problem.host_not_found":
