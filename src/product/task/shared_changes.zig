@@ -134,6 +134,24 @@ pub fn retry(task: *Task) bool {
     return true;
 }
 
+/// How far MetaWork has come with its own changes of a shared copy. While
+/// AgentCore makes one it has the session's lock, and what a look finds then
+/// may be MetaWork itself, or what was there before.
+pub const OwnChanges = struct {
+    /// Tells one from the next; 0 before the first.
+    last: u64,
+    going: bool,
+
+    pub fn of(task: *const Task) OwnChanges {
+        return .{ .last = task.shared_progress.asked, .going = task.shared_progress.asking != null };
+    }
+
+    /// Whether one was going on at any time from `self` until `now`.
+    pub fn anyUntil(self: OwnChanges, now: OwnChanges) bool {
+        return self.going or now.going or self.last != now.last;
+    }
+};
+
 // Asking AgentCore.
 
 /// The next change AgentCore is to be asked for, at most one for each Task at
@@ -150,6 +168,7 @@ pub fn prepareNext(self: *Runtime) ?Prepared {
             .set_archived => .archive,
             .delete => .delete,
         } };
+        task.shared_progress.asked = prepared.serial;
         return prepared;
     }
     return null;
@@ -315,6 +334,7 @@ fn settleDeletion(task: *Task, binding: *task_state.shared_session.Binding, answ
             binding.deleting = false;
             task.deletion = .idle;
             progress.* = .{
+                .asked = progress.asked,
                 .refused = .{ .change = .delete, .why = why },
                 .found = if (why == .content_changed) answer.content_changed else null,
             };

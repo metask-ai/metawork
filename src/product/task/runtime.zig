@@ -2394,6 +2394,7 @@ pub const Runtime = struct {
         published: bool,
         /// Being deleted: nobody looks at it any more.
         deleting: bool,
+        own_changes: shared_changes.OwnChanges,
         /// What MetaWork confirmed of it last: how many messages, and the
         /// digest of the last one if it was recorded.
         own_count: ?u64,
@@ -2430,6 +2431,7 @@ pub const Runtime = struct {
             .root = binding.root,
             .published = binding.published,
             .deleting = binding.deleting,
+            .own_changes = .of(task),
             .own_count = if (binding.own) |own| own.count else null,
             .own_tail = if (binding.own) |own| own.tail_digest else null,
             .state = &task.sharing,

@@ -74,6 +74,8 @@ const Entry = struct {
     /// Asked for while one was under way: that one may have come too early.
     look_again: bool = false,
     looked_at: ?i64 = null,
+    /// The last look fell into a change of MetaWork's own and was not taken in.
+    missed: bool = false,
     reading: bool = false,
     read_wanted: bool = false,
     read_not_before: i64 = 0,
@@ -263,6 +265,8 @@ const Target = struct {
     published: bool = false,
     /// Something was said in it, saved or not: a new conversation would lack that.
     begun: bool = true,
+    /// As they were when the look began.
+    own_changes: ?@FieldType(SharedTarget, "own_changes") = null,
 };
 
 /// Whether the folder a Task was saved in is the one in use, `root`, which
@@ -574,6 +578,20 @@ pub fn look(self: *Runtime, task_id: u64) void {
     startLook(self, &.{task_id}) catch {};
 }
 
+/// A change of MetaWork's own is over, whatever came of it. No look was taken
+/// in since it began, so the next one is at once. An opening under way tells by
+/// itself what it finds, unless it waits for a look too; and a row is looked at
+/// again where a look was missed.
+pub fn changeOver(self: *Runtime, task_id: u64) void {
+    const target = self.task_runtime.sharedTarget(task_id) orelse return;
+    const entry = self.shared_watch.entries.getPtr(task_id);
+    switch (target.state.*) {
+        .viewer => |viewer| if (viewer.opening == null or (entry != null and entry.?.waiting != null)) look(self, task_id),
+        .closed => if (entry) |row| if (row.missed) look(self, task_id),
+        .writer => {},
+    }
+}
+
 /// One look at Tasks of one workspace. Those that share nothing are left out.
 fn startLook(self: *Runtime, task_ids: []const u64) !void {
     var arena: std.heap.ArenaAllocator = .init(self.allocator);
@@ -586,7 +604,7 @@ fn startLook(self: *Runtime, task_ids: []const u64) !void {
         const target = self.task_runtime.sharedTarget(task_id) orelse continue;
         if (target.deleting) continue;
         if (targets.items.len == 0) workspace = try memory.dupe(u8, target.workspace);
-        try targets.append(memory, .{ .task_id = task_id, .session_id = target.session_id.*, .root = try memory.dupe(u8, target.root), .published = target.published, .begun = target.published or target.anything_said });
+        try targets.append(memory, .{ .task_id = task_id, .session_id = target.session_id.*, .root = try memory.dupe(u8, target.root), .published = target.published, .begun = target.published or target.anything_said, .own_changes = target.own_changes });
         _ = try self.shared_watch.entryOf(self.allocator, task_id);
     }
     if (targets.items.len == 0) return;
@@ -736,7 +754,12 @@ fn settle(self: *Runtime, job: *Job) bool {
                 const again = entry.look_again;
                 entry.look_again = false;
                 const now = current(self, target) orelse continue;
-                if (looked.seen) |seen| if (seen[index]) |found| {
+                // Whoever seemed to have it may be MetaWork, and its title and
+                // archive mark those from before: it is looked at again once
+                // no change is going on.
+                const missed = target.own_changes.?.anyUntil(now.own_changes);
+                entry.missed = missed;
+                if (!missed) if (looked.seen) |seen| if (seen[index]) |found| {
                     noteFolder(self, found.folder);
                     if (found.place) |place| entry.place = place;
                     if (found.observation == .present) entry.hint = found.observation.present.hint;
@@ -747,7 +770,7 @@ fn settle(self: *Runtime, job: *Job) bool {
                     goOnOpening(self, target.task_id);
                     if (found.named) |named| self.followShared(target.task_id, .{ .title = named.title, .archived = named.archived });
                 };
-                if (again) look(self, target.task_id);
+                if (again or (missed and !now.own_changes.going)) look(self, target.task_id);
             }
             return false;
         },

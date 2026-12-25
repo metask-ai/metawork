@@ -270,8 +270,17 @@ const Stuck = struct {
     hold_title: bool = false,
     title_waiting: std.atomic.Value(bool) = .init(false),
     title_goes: std.Io.Event = .unset,
-    /// How often a Session was asked to be opened.
+    /// What is told of a title instead of writing it.
+    title_answer: ?Return(RuntimePort, "change_saved") = null,
+    /// What a look found is not told before `look_goes`.
+    hold_look: std.atomic.Value(bool) = .init(false),
+    look_waiting: std.atomic.Value(bool) = .init(false),
+    look_goes: std.Io.Event = .unset,
+    /// How often a Session was asked to be opened, how often it was, and why
+    /// not the last time that it was not.
     opens: std.atomic.Value(u32) = .init(0),
+    opened: std.atomic.Value(u32) = .init(0),
+    not_opened: ?anyerror = null,
     /// Asking a holder to let go gets no answer before `request_goes`.
     hold_request: bool = false,
     request_goes: std.Io.Event = .unset,
@@ -332,6 +341,7 @@ const Stuck = struct {
             defer stuck.title_waiting.store(false, .release);
             stuck.title_goes.waitUncancelable(io);
         }
+        if (wanted == .rename) if (stuck.title_answer) |answered| return answered;
         return stuck.port.vtable.change_saved(context, target, wanted);
     }
 
@@ -344,21 +354,30 @@ const Stuck = struct {
 
     fn create(context: ?*anyopaque, given: Parameter(RuntimePort, "create_session_route", 1)) Return(RuntimePort, "create_session_route") {
         try stuck.pass(.open);
+        errdefer |err| stuck.not_opened = err;
         try stuck.opening();
         var route = try stuck.port.vtable.create_session_route(context, given);
+        _ = stuck.opened.fetchAdd(1, .acq_rel);
         route.session = stuck.sessionAround(route.session);
         return route;
     }
     fn restore(context: ?*anyopaque, given: Parameter(RuntimePort, "restore_session_route", 1)) Return(RuntimePort, "restore_session_route") {
         try stuck.pass(.open);
+        errdefer |err| stuck.not_opened = err;
         try stuck.opening();
         var route = try stuck.port.vtable.restore_session_route(context, given);
+        _ = stuck.opened.fetchAdd(1, .acq_rel);
         route.session = stuck.sessionAround(route.session);
         return route;
     }
     fn look(context: ?*anyopaque, arena: std.mem.Allocator, request: Parameter(RuntimePort, "look_at_shared", 2)) Return(RuntimePort, "look_at_shared") {
         try stuck.pass(.look);
-        return stuck.port.vtable.look_at_shared(context, arena, request);
+        const found = try stuck.port.vtable.look_at_shared(context, arena, request);
+        if (stuck.hold_look.load(.acquire)) {
+            stuck.look_waiting.store(true, .release);
+            stuck.look_goes.waitUncancelable(io);
+        }
+        return found;
     }
     fn poll(context: ?*anyopaque, routes: []const u64, memory: std.mem.Allocator) Return(RuntimePort, "poll_handoffs") {
         try stuck.pass(.poll);
@@ -1022,6 +1041,85 @@ const Rig = struct {
         try control.drainAgentEvents();
         control.syncLifecycle();
         try io.sleep(.fromMilliseconds(10), .awake);
+    }
+
+    /// One pass more for something that began to be waited for at `began`.
+    fn passSince(self: *Rig, began: std.Io.Timestamp, task_id: u64, what: []const u8) !void {
+        if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) {
+            const current = self.task(task_id);
+            const entry = self.host.control.shared_watch.entries.getPtr(task_id);
+            std.debug.print("still waiting for {s}: a look under way {any}, asked to change the copy {any}; the conversation: {any}\n", .{ what, if (entry) |value| value.looking else null, current.shared_progress.asking, current.sharing });
+            return error.WaitedTooLong;
+        }
+        try self.pass();
+    }
+
+    /// One pass of an app none of whose timers fires.
+    fn passWithoutTimers(self: *Rig) !void {
+        try self.host.control.drainAgentEvents();
+        self.host.control.syncLifecycle();
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+
+    /// Looks at rows of the list, none of them on screen, all in one go.
+    fn lookAtRows(self: *Rig, rows: []const u64) !void {
+        const control = &self.host.control;
+        try control.watchShared(null, rows);
+        for (rows) |row| if (control.shared_watch.entries.getPtr(row)) |entry| {
+            entry.looked_at = null;
+        };
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (true) : (try self.passWithoutTimers()) {
+            control.onSharedWatchTimer();
+            for (rows) |row| {
+                const entry = control.shared_watch.entries.getPtr(row) orelse break;
+                if (entry.looking or entry.looked_at == null) break;
+            } else return;
+            if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) return error.NeverLooked;
+        }
+    }
+
+    /// A look has read the shared copy, and what it found is not here yet.
+    fn holdLook(self: *Rig, task_id: u64) !void {
+        _ = try self.look(task_id);
+        stuck.look_waiting.store(false, .release);
+        stuck.hold_look.store(true, .release);
+        try std.testing.expect(self.host.control.actOnShared(task_id, .retry));
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (!stuck.look_waiting.load(.acquire)) try self.passSince(began, task_id, "a look to read the shared copy");
+        stuck.hold_look.store(false, .release);
+    }
+
+    /// Now it is; and so is the look that follows it.
+    fn letLookGo(self: *Rig, task_id: u64, check: *const fn (*const state.Task) anyerror!void) !void {
+        stuck.look_goes.set(io);
+        const entry = self.host.control.shared_watch.entries.getPtr(task_id).?;
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (entry.looking) {
+            try self.passWithoutTimers();
+            try check(self.task(task_id));
+            if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) return error.NeverLooked;
+        }
+    }
+
+    /// Another application changes the shared copy: MetaWork knows nothing of it.
+    fn changeElsewhere(self: *Rig, task_id: u64, wanted: Stuck.Parameter(Stuck.RuntimePort, "change_saved", 2)) !void {
+        const bound = self.binding(task_id).?;
+        const outcome = stuck.port.vtable.change_saved(stuck.port.context, .{
+            .place = .{ .cwd = self.task(task_id).durable.workspace_root, .id = bound.session_id },
+            .root = bound.root,
+        }, wanted);
+        try std.testing.expect(outcome == .done);
+    }
+
+    /// Gives a Task nobody has a title, until the shared copy has it.
+    fn nameAndWait(self: *Rig, task_id: u64, title: []const u8) !void {
+        try self.host.control.renameTask(task_id, title);
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (true) : (try self.pass()) {
+            if (self.binding(task_id).?.synced) |synced| if (std.mem.eql(u8, synced.title, title)) return;
+            if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) return error.TitleNotWritten;
+        }
     }
 
     /// The other application asks for the conversation until it is told that
@@ -3097,6 +3195,406 @@ test "a message does not wait for a title that never gets written, and can be se
     try rig.provider.expectTurns("Turn 01,Turn 03");
 }
 
+const LookedAt = @FieldType(std.meta.Elem(@typeInfo(@typeInfo(Stuck.Return(Stuck.RuntimePort, "look_at_shared")).error_union.payload).optional.child), "present");
+
+/// What AgentCore itself says now of the shared copy.
+fn lookedAt(rig: *Rig, arena: std.mem.Allocator, task_id: u64) !LookedAt {
+    const looked = (try stuck.port.lookAtShared(arena, .{
+        .workspace = rig.task(task_id).durable.workspace_root,
+        .session_ids = &.{&rig.binding(task_id).?.session_id},
+    })) orelse return error.NoAnswer;
+    return looked[0].present;
+}
+
+/// AgentCore's own write of a new title, stopped in the middle. It has the
+/// session's lock by then, and waits for whoever writes to the transcript: here
+/// for a file of ours. It would wait for up to ten seconds.
+const TitleWrite = struct {
+    rig: *Rig,
+    path: []const u8,
+    /// The file is ours. Once it is gone AgentCore makes one by that name.
+    held: bool = true,
+
+    fn begin(rig: *Rig, arena: std.mem.Allocator, task_id: u64, title: []const u8) !TitleWrite {
+        const id = rig.binding(task_id).?.session_id;
+        var self: TitleWrite = .{ .rig = rig, .path = try std.fs.path.join(arena, &.{ try rig.sessionDirectory(arena, &id), "transcript.jsonl.lock" }) };
+        const now = std.Io.Timestamp.now(io, .real).toMilliseconds();
+        try rig.dir.writeFile(io, .{ .sub_path = self.path, .data = try std.fmt.allocPrint(arena, "{d} {d}", .{ processId(), now }) });
+        errdefer self.giveUp();
+        try rig.host.control.renameTask(task_id, title);
+        const began = std.Io.Timestamp.now(io, .awake);
+        while ((try lookedAt(rig, arena, task_id)).holder == null) {
+            try rig.pass();
+            if (began.durationTo(.now(io, .awake)).toMilliseconds() > 5_000) return error.TitleNotBegun;
+        }
+        return self;
+    }
+
+    /// Lets AgentCore go on. Not found: it waited no longer, and the title was
+    /// not being written for as long as the test takes it for.
+    fn finish(self: *TitleWrite) !void {
+        self.held = false;
+        self.rig.dir.deleteFile(io, self.path) catch |err| {
+            std.debug.print("the file AgentCore waits for cannot be taken away: {t}\n", .{err});
+            return error.TitleNotLetGo;
+        };
+    }
+
+    /// For a test that ends before.
+    fn giveUp(self: *TitleWrite) void {
+        if (self.held) self.finish() catch {};
+    }
+};
+
+/// A Task nobody has, on screen, and AgentCore in the middle of writing its new
+/// title. A look then finds MetaWork itself.
+fn lookIntoTitle(rig: *Rig, arena: std.mem.Allocator) !struct { u64, TitleWrite } {
+    try rig.init();
+    errdefer rig.deinit();
+    const task_id = try rig.create();
+    try rig.say(task_id, "Turn 01");
+    try rig.restart();
+    _ = try rig.watch(task_id, Rig.canSend);
+    var title: TitleWrite = try .begin(rig, arena, task_id, "A name of my own");
+    errdefer title.giveUp();
+    const holder = (try lookedAt(rig, arena, task_id)).holder.?;
+    try std.testing.expectEqual(processId(), holder.pid.?);
+    return .{ task_id, title };
+}
+
+/// Whether AgentCore is still being asked to change the shared copy.
+fn changesCopy(rig: *Rig, task_id: u64) bool {
+    return rig.task(task_id).shared_progress.asking != null;
+}
+
+/// What passes no time in a test had been looked at just now.
+fn justLooked(rig: *Rig, task_id: u64) void {
+    rig.task(task_id).sharing.viewer.observed_at_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+}
+
+test "a look that falls into MetaWork's own title write keeps no message back" {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    var rig: Rig = undefined;
+    const task_id, var title = try lookIntoTitle(&rig, arena_state.allocator());
+    defer rig.deinit();
+    defer title.giveUp();
+    const before = Rig.latestRun(rig.task(task_id));
+
+    try std.testing.expectEqual(.free, (try rig.look(task_id)).state);
+    try std.testing.expect(changesCopy(&rig, task_id));
+    justLooked(&rig, task_id);
+    try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("two", task_id, .{ .text = "Turn 02" })).outcome);
+    for (0..5) |_| try rig.pass();
+    try std.testing.expectEqual(1, rig.task(task_id).input_submissions.items.len);
+    try std.testing.expectEqual(.waiting, rig.task(task_id).input_submissions.items[0].state);
+    try std.testing.expectEqual(0, stuck.opens.load(.acquire));
+
+    try title.finish();
+    try std.testing.expect(try rig.settled(task_id, "two", before));
+    try std.testing.expectEqual(1, stuck.opens.load(.acquire));
+    try rig.provider.expectTurns("Turn 01,Turn 02");
+    try rig.expectConversation(&rig.binding(task_id).?.session_id, &.{ "Turn 01", "Turn 02" });
+    try std.testing.expectEqualStrings("A name of my own", rig.binding(task_id).?.synced.?.title);
+}
+
+test "a row does not say that another application has what MetaWork gives a title, and says so of the next" {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const control = &rig.host.control;
+    const task_id = try rig.create();
+    try rig.say(task_id, "Turn 01");
+    const other_id = try rig.create();
+    try rig.say(other_id, "Turn 01");
+    try rig.restart();
+    try rig.lookAtRows(&.{ task_id, other_id });
+    try std.testing.expectEqual(.free, rig.task(task_id).shared_shown.?.state);
+    var metacodes = try rig.startElsewhere();
+    defer metacodes.deinit();
+    try rig.openElsewhere(&metacodes, &rig.binding(other_id).?.session_id);
+    var title: TitleWrite = try .begin(&rig, arena, task_id, "A name of my own");
+    defer title.giveUp();
+
+    try rig.lookAtRows(&.{ task_id, other_id });
+    try std.testing.expect(changesCopy(&rig, task_id));
+    try std.testing.expectEqual(.free, rig.task(task_id).shared_shown.?.state);
+    try std.testing.expect(rig.task(other_id).shared_shown.?.pid != null);
+    // It is looked at again when that is over, without waiting for the timer.
+    const last = control.shared_watch.entries.getPtr(task_id).?.looked_at.?;
+    try title.finish();
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (changesCopy(&rig, task_id) or control.shared_watch.entries.getPtr(task_id).?.looking or control.shared_watch.entries.getPtr(task_id).?.looked_at.? == last) {
+        try rig.passWithoutTimers();
+        if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) return error.NotLookedAgain;
+    }
+    try std.testing.expectEqual(.free, rig.task(task_id).shared_shown.?.state);
+    try metacodes.close();
+    try metacodes.finish();
+}
+
+test "while a title takes too long a message comes back and nobody is named, and sending is possible once it is over" {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    var rig: Rig = undefined;
+    const task_id, var title = try lookIntoTitle(&rig, arena_state.allocator());
+    defer rig.deinit();
+    defer title.giveUp();
+    const before = Rig.latestRun(rig.task(task_id));
+    const control = &rig.host.control;
+    justLooked(&rig, task_id);
+    try std.testing.expectEqual(.accepted, (try control.sendInput("two", task_id, .{ .text = "Turn 02" })).outcome);
+    const sent = std.Io.Timestamp.now(io, .awake);
+    while (rig.task(task_id).sharing_open_at_ms == null) try rig.passSince(sent, task_id, "the message to open the conversation");
+    // Its time is over, and as much has passed since the last look.
+    rig.task(task_id).sharing_open_at_ms.? -= 60_000;
+    rig.task(task_id).sharing.viewer.observed_at_ms.? -= 60_000;
+    try std.testing.expect(!try rig.settled(task_id, "two", before));
+    try std.testing.expectEqual(1, stuck.opens.load(.acquire));
+    for (0..2) |_| {
+        _ = try rig.look(task_id);
+        try rig.pass();
+        const shown = rig.task(task_id).shared_shown.?;
+        try std.testing.expect(shown.checking and !shown.controls.send);
+    }
+    // One sent all the same comes back at once.
+    try std.testing.expectEqual(.accepted, (try control.sendInput("three", task_id, .{ .text = "Turn 03" })).outcome);
+    try std.testing.expect(!try rig.settled(task_id, "three", before));
+    try std.testing.expect(changesCopy(&rig, task_id));
+    try std.testing.expectEqual(1, stuck.opens.load(.acquire));
+
+    try title.finish();
+    const shown = try rig.watch(task_id, Rig.canSend);
+    try std.testing.expect(!shown.checking);
+    try rig.say(task_id, "Turn 04");
+    try rig.provider.expectTurns("Turn 01,Turn 04");
+    try rig.expectConversation(&rig.binding(task_id).?.session_id, &.{ "Turn 01", "Turn 04" });
+}
+
+test "a title that could not be written keeps no message back, and is written later" {
+    for ([_]@FieldType(Stuck, "title_answer"){ .failed, .busy, .unknown }) |answer| {
+        errdefer std.debug.print("{t}\n", .{answer.?});
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        const task_id = try rig.create();
+        try rig.say(task_id, "Turn 01");
+        try rig.restart();
+        _ = try rig.watch(task_id, Rig.canSend);
+        // AgentCore is not even asked, so the shared copy keeps what it has.
+        stuck.title_answer = answer;
+        stuck.hold_title = true;
+        defer stuck.title_goes.set(io);
+        try rig.host.control.renameTask(task_id, "A name of my own");
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (!stuck.title_waiting.load(.acquire)) try rig.passSince(began, task_id, "the title to be written");
+        _ = try rig.look(task_id);
+        stuck.title_goes.set(io);
+        while (changesCopy(&rig, task_id)) try rig.passSince(began, task_id, "the title to be given up");
+        const shown = try rig.watch(task_id, Rig.canSend);
+        try std.testing.expect(!shown.checking);
+        if (rig.binding(task_id).?.synced) |synced| try std.testing.expect(!std.mem.eql(u8, "A name of my own", synced.title));
+        if ((try lookedAt(&rig, arena, task_id)).title) |title| try std.testing.expect(!std.mem.eql(u8, "A name of my own", title));
+
+        // Once the conversation is open it is written after all.
+        stuck.title_answer = null;
+        try rig.say(task_id, "Turn 02");
+        const open = std.Io.Timestamp.now(io, .awake);
+        while (true) : (try rig.passSince(open, task_id, "the title to be written after all")) {
+            if (rig.binding(task_id).?.synced) |synced| if (std.mem.eql(u8, "A name of my own", synced.title)) break;
+        }
+        try std.testing.expectEqualStrings("A name of my own", (try lookedAt(&rig, arena, task_id)).title.?);
+        try std.testing.expectEqualStrings("A name of my own", rig.task(task_id).durable.title);
+        try rig.expectConversation(&rig.binding(task_id).?.session_id, &.{ "Turn 01", "Turn 02" });
+    }
+}
+
+test "a title whose execution process is gone keeps no later look or message back" {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    var rig: Rig = undefined;
+    try rig.initWith(true);
+    defer rig.deinit();
+    const task_id = try rig.create();
+    try rig.say(task_id, "Turn 01");
+    try rig.restart();
+    _ = try rig.watch(task_id, Rig.canSend);
+    var title: TitleWrite = try .begin(&rig, arena_state.allocator(), task_id, "A name of my own");
+    defer title.giveUp();
+    _ = try rig.look(task_id);
+    execution_client.TestSupport.killCurrent(&rig.host.core.there);
+    try title.finish();
+    const shown = try rig.watch(task_id, Rig.canSend);
+    try std.testing.expect(!shown.checking);
+    try rig.say(task_id, "Turn 02");
+    try std.testing.expect(!changesCopy(&rig, task_id));
+    try rig.expectConversation(&rig.binding(task_id).?.session_id, &.{ "Turn 01", "Turn 02" });
+}
+
+test "what others did while MetaWork was to write its title is seen at once, and nothing is sent past them" {
+    // Seen by a look alone, refused by AgentCore, gone again after a turn, and
+    // gone with the conversation.
+    for ([_]enum { seen, refused, went_on, deleted }{ .seen, .refused, .went_on, .deleted }) |what| {
+        errdefer std.debug.print("{t}\n", .{what});
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        const task_id = try rig.create();
+        const id = rig.binding(task_id).?.session_id;
+        try rig.say(task_id, "Turn 01");
+        try rig.restart();
+        _ = try rig.watch(task_id, Rig.canSend);
+        const before = Rig.latestRun(rig.task(task_id));
+        // AgentCore has not begun with the title, so the way is free for others.
+        stuck.hold_title = true;
+        defer stuck.title_goes.set(io);
+        try rig.host.control.renameTask(task_id, "A name of my own");
+        const named = std.Io.Timestamp.now(io, .awake);
+        while (!stuck.title_waiting.load(.acquire)) try rig.passSince(named, task_id, "the title to be written");
+        var metacodes = try rig.startElsewhere();
+        defer metacodes.deinit();
+        switch (what) {
+            .seen, .refused => {
+                try rig.openElsewhere(&metacodes, &id);
+                // With the first poll it tells that it can hand over.
+                try std.testing.expectEqual(null, try metacodes.poll(arena_state.allocator(), 0));
+            },
+            .went_on => {
+                try rig.openElsewhere(&metacodes, &id);
+                try metacodes.run(1, "Turn 02");
+                try metacodes.close();
+            },
+            .deleted => try metacodes.delete(&id, (try rig.readCopy(arena_state.allocator(), task_id, 0)).content_id),
+        }
+        // Nothing tells them from MetaWork itself yet.
+        try std.testing.expectEqual(.free, (try rig.look(task_id)).state);
+        if (what == .refused or what == .went_on) {
+            justLooked(&rig, task_id);
+            try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("mine", task_id, .{ .text = "Turn 09" })).outcome);
+            const sent = std.Io.Timestamp.now(io, .awake);
+            while (rig.task(task_id).sharing_open_at_ms == null) try rig.passSince(sent, task_id, "the message to open the conversation");
+        }
+        stuck.title_goes.set(io);
+        if (what == .refused or what == .went_on) {
+            try std.testing.expect(!try rig.settled(task_id, "mine", before));
+            const back = &rig.task(task_id).input_submissions.items[0];
+            try std.testing.expectEqualStrings("Turn 09", back.input.text.value);
+            if (what == .refused) {
+                try std.testing.expectEqual(.shared_conversation_unavailable, back.reason.?);
+                try std.testing.expectEqual(1, stuck.opens.load(.acquire));
+                try std.testing.expectEqual(0, stuck.opened.load(.acquire));
+                try std.testing.expectEqual(@as(?anyerror, error.LogicalSessionConflict), stuck.not_opened);
+            } else {
+                // First from MetaWork's checkpoint, which lacks their turn and
+                // is refused for that, and then from the shared copy.
+                try std.testing.expectEqual(.conversation_moved_on, back.reason.?);
+                try std.testing.expectEqual(2, stuck.opens.load(.acquire));
+                try std.testing.expectEqual(1, stuck.opened.load(.acquire));
+                try std.testing.expectEqual(@as(?anyerror, error.CheckpointSuperseded), stuck.not_opened);
+            }
+        }
+        if (what != .went_on) {
+            // No timer fires: what is seen comes from the look right after.
+            const began = std.Io.Timestamp.now(io, .awake);
+            while (rig.task(task_id).shared_shown.?.state != @as(machine.Code, if (what == .deleted) .deleted else .held_idle)) {
+                try rig.passWithoutTimers();
+                if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) {
+                    std.debug.print("the view stayed at {any}\n", .{rig.task(task_id).shared_shown});
+                    return error.NotSeen;
+                }
+            }
+            const shown = rig.task(task_id).shared_shown.?;
+            try std.testing.expect(!shown.checking and !shown.controls.send);
+            if (what == .deleted) {
+                try metacodes.finish();
+                try rig.provider.expectTurns("Turn 01");
+                continue;
+            }
+            try std.testing.expectEqual(.metacodes, shown.product);
+            try std.testing.expect(shown.pid.? != processId());
+            // They go on undisturbed.
+            try metacodes.run(1, "Turn 02");
+            try metacodes.close();
+        }
+        try metacodes.finish();
+        try rig.provider.expectTurns("Turn 01,Turn 02");
+        try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02" });
+        // A message that came back for what they wrote has opened the
+        // conversation, and it stays open here.
+        _ = try rig.watch(task_id, if (what == .went_on) maySend else news);
+        try rig.say(task_id, "Turn 03");
+        try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02", "Turn 03" });
+    }
+}
+
+test "a look from before MetaWork's own title does not bring the old one back, and one after it follows another's" {
+    for ([_]bool{ false, true }) |others| {
+        errdefer std.debug.print("somebody else gave one after that: {}\n", .{others});
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        const task_id = try rig.create();
+        try rig.say(task_id, "Turn 01");
+        try rig.restart();
+        _ = try rig.watch(task_id, Rig.canSend);
+        try rig.nameAndWait(task_id, "The first name");
+        try rig.holdLook(task_id);
+        defer stuck.look_goes.set(io);
+        try rig.nameAndWait(task_id, "A name of my own");
+        if (others) try rig.changeElsewhere(task_id, .{ .rename = "Their name" });
+        const expected = if (others) "Their name" else "A name of my own";
+        // The old one never shows, not even until the next look.
+        try rig.letLookGo(task_id, struct {
+            fn check(current: *const state.Task) !void {
+                if (std.mem.eql(u8, "The first name", current.durable.title)) return error.OldTitleIsBack;
+            }
+        }.check);
+        try std.testing.expectEqualStrings(expected, rig.task(task_id).durable.title);
+        try std.testing.expectEqualStrings(expected, rig.binding(task_id).?.synced.?.title);
+    }
+}
+
+test "a look from before MetaWork's own archive mark does not bring the old one back" {
+    for ([_]bool{ true, false }) |archives| {
+        errdefer std.debug.print("archived: {}\n", .{archives});
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        const task_id = try rig.create();
+        try rig.say(task_id, "Turn 01");
+        try rig.restart();
+        _ = try rig.watch(task_id, Rig.canSend);
+        try rig.nameAndWait(task_id, "A name of my own");
+        if (!archives) try std.testing.expect(try rig.archive(task_id));
+        try rig.holdLook(task_id);
+        defer stuck.look_goes.set(io);
+        try rig.host.control.setTaskArchived(task_id, archives);
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (rig.task(task_id).durable.archived != archives) {
+            try rig.pass();
+            if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) return error.ArchiveNotSettled;
+        }
+        try rig.letLookGo(task_id, if (archives) struct {
+            fn check(current: *const state.Task) !void {
+                if (!current.durable.archived) return error.OldMarkIsBack;
+            }
+        }.check else struct {
+            fn check(current: *const state.Task) !void {
+                if (current.durable.archived) return error.OldMarkIsBack;
+            }
+        }.check);
+        try std.testing.expectEqual(archives, rig.binding(task_id).?.synced.?.archived);
+    }
+}
+
 test "the approval mode of a shared Task changes while nobody has the conversation" {
     var rig: Rig = undefined;
     try rig.init();
@@ -3990,6 +4488,10 @@ fn processId() u64 {
 
 fn news(shown: *const Shown) bool {
     return shown.state == .free and shown.content != null and shown.controls.send;
+}
+
+fn maySend(shown: *const Shown) bool {
+    return shown.controls.send;
 }
 
 fn free(shown: *const Shown) bool {

@@ -248,6 +248,8 @@ pub const Progress = struct {
     archive: ?bool = null,
     /// The change AgentCore is being asked for. `serial` is new for each.
     asking: ?struct { serial: u64, change: Change } = null,
+    /// The `serial` of the last change that was asked for, also once it is over.
+    asked: u64 = 0,
     /// The title that could not be written, and what the Task was then. The
     /// same is not tried twice.
     rename_tried: ?struct { title: u64, code: machine.Code } = null,

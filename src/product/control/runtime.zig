@@ -6449,7 +6449,7 @@ pub const Runtime = struct {
             changed = true;
             durable = durable or settled.durable;
             // The copy is gone; the Task goes in the deletion pass.
-            if (settled.deletion) _ = shared_tasks.send(self, task_id, .unshared);
+            if (settled.deletion) _ = shared_tasks.send(self, task_id, .unshared) else shared_watch.changeOver(self, task_id);
         }
         if (durable) {
             self.reapTaskInputResources();
@@ -6465,6 +6465,7 @@ pub const Runtime = struct {
                 .agent_runtime = self.agent_runtime.*,
             }, .{}, self.auxiliaryWake()) catch {
                 self.task_runtime.abandonSharedChange(&prepared);
+                shared_watch.changeOver(self, prepared.task_id);
                 var owned = prepared;
                 owned.deinit();
                 break;
