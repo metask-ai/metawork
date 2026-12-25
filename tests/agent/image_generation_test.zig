@@ -4068,6 +4068,117 @@ test "GenerateAudio reports a filesystem output failure when its destination dir
     try std.testing.expectEqual(.environment, failure.origin());
 }
 
+/// `std.testing.io` as a task has it that is stopped just before the `at`-th
+/// thing it asks: that, or the first after it a stop may end, is not done.
+const StoppedIo = struct {
+    var at: usize = 0;
+    var asked: usize = 0;
+    var told = false;
+    var protection: std.Io.CancelProtection = .unblocked;
+    var cancellation: *agent.CompletionCancellation = undefined;
+    var table: std.Io.VTable = undefined;
+
+    fn start(stop_at: usize, stop: *agent.CompletionCancellation) std.Io {
+        at = stop_at;
+        asked = 0;
+        told = false;
+        protection = .unblocked;
+        cancellation = stop;
+        table = std.testing.io.vtable.*;
+        table.swapCancelProtection = swap;
+        table.checkCancel = check;
+        inline for (.{ "dirOpenDir", "dirCreateDir", "dirStat", "dirStatFile", "dirCreateFile", "dirDeleteFile", "dirRenamePreserve", "fileStat", "fileSync", "operate" }) |name|
+            @field(table, name) = Asked(name).ask;
+        return .{ .userdata = std.testing.io.userdata, .vtable = &table };
+    }
+
+    fn check(_: ?*anyopaque) std.Io.Cancelable!void {
+        defer asked += 1;
+        if (asked == at) cancellation.request();
+        if (asked < at or told or protection == .blocked) return;
+        told = true;
+        return error.Canceled;
+    }
+
+    fn swap(_: ?*anyopaque, new: std.Io.CancelProtection) std.Io.CancelProtection {
+        defer protection = new;
+        return protection;
+    }
+
+    fn Asked(comptime name: []const u8) type {
+        const function = @typeInfo(@typeInfo(@FieldType(std.Io.VTable, name)).pointer.child).@"fn";
+        const Parameter = struct {
+            fn at(comptime index: usize) type {
+                return function.params[index].type.?;
+            }
+        }.at;
+        const Answer = function.return_type.?;
+        return struct {
+            const ask = switch (function.params.len) {
+                2 => two,
+                3 => three,
+                4 => four,
+                5 => five,
+                else => unreachable,
+            };
+            fn real(arguments: anytype) Answer {
+                try check(null);
+                return @call(.auto, @field(std.testing.io.vtable, name), arguments);
+            }
+            fn two(a: ?*anyopaque, b: Parameter(1)) Answer {
+                return real(.{ a, b });
+            }
+            fn three(a: ?*anyopaque, b: Parameter(1), c: Parameter(2)) Answer {
+                return real(.{ a, b, c });
+            }
+            fn four(a: ?*anyopaque, b: Parameter(1), c: Parameter(2), d: Parameter(3)) Answer {
+                return real(.{ a, b, c, d });
+            }
+            fn five(a: ?*anyopaque, b: Parameter(1), c: Parameter(2), d: Parameter(3), e: Parameter(4)) Answer {
+                return real(.{ a, b, c, d, e });
+            }
+        };
+    }
+};
+
+test "GenerateAudio and GenerateVideo leave nothing behind and say so, whenever a stop comes as the file is saved" {
+    const io = std.testing.io;
+    var failed: usize = 0;
+    for ([_]media_job_output.Place{ media_job_output.audio, media_job_output.videos }) |place| {
+        for (0..200) |at| {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+            defer std.testing.allocator.free(root);
+            var output = try mediaJobOutput(0, root, place);
+            defer output.deinit();
+            var cancel: agent.CompletionCancellation = .{};
+            output.io = StoppedIo.start(at, &cancel);
+            var bytes = std.Io.Reader.fixed("ID3 and the rest of it");
+            const port = output.port();
+            const outcome = port.commit_fn(port.context, &bytes, null, &cancel);
+            var left: usize = 0;
+            var partial = false;
+            if (tmp.dir.openDir(io, place.directory, .{ .iterate = true })) |opened| {
+                var directory = opened;
+                defer directory.close(io);
+                var entries = directory.iterate();
+                while (try entries.next(io)) |entry| : (left += 1) {
+                    if (std.mem.endsWith(u8, entry.name, ".partial")) partial = true;
+                }
+            } else |err| if (err != error.FileNotFound) return err;
+            // It was saved before anything could stop it.
+            const right = if (outcome == .saved) left == 1 and !partial else outcome.failed == .cancelled and left == 0;
+            if (!right) {
+                failed += 1;
+                std.debug.print("{s}, stopped before {d}: {any}, {d} left\n", .{ place.directory, at, outcome, left });
+            }
+            if (StoppedIo.asked <= at) break;
+        } else return error.SavedWithoutEnd;
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
 /// A clock that stands still: a second with as many files in it as wanted.
 const StoppedClock = struct {
     /// 2026-12-24 03:52:30 UTC.

@@ -1866,6 +1866,30 @@ test("App shared creation rejection preserves later edits and resends each refus
   await fixture.settle();
 });
 
+test("App sends the first message of a Task of whose MCP servers the Host knows nothing yet", async (ctx) => {
+  const fixture = await renderSubmissionApp(ctx, { newTask: true });
+  const { decodeTaskCreateResult } = await vite.ssrLoadModule(
+    "/src/contracts/decode-contracts.ts",
+  );
+  ctx.mock.method(TaskRequests.prototype, "create", async () =>
+    decodeTaskCreateResult({
+      accepted: true,
+      taskId: fixture.task.id,
+      projectId: null,
+      bindingEpoch: fixture.task.binding.epoch,
+      mcpAuthority: null,
+      reason: null,
+    }),
+  );
+  fireEvent.change(fixture.textarea, { target: { value: "first message" } });
+  fireEvent.keyDown(fixture.textarea, { key: "Enter" });
+  await waitFor(() => assert.equal(fixture.inputs.length, 1));
+  assert.deepEqual(fixture.targets, [{ taskId: fixture.task.id }]);
+  assert.equal(fixture.inputs[0][2].text, "first message");
+  await fixture.settle();
+  assert.equal(screen.queryByText(translate("en-US", "input.unknown")), null);
+});
+
 test("App creation retry captures another source and the newly selected Workspace", async (ctx) => {
   const fixture = await renderSubmissionApp(ctx, { newTask: true });
   const user = userEvent.setup({ document });

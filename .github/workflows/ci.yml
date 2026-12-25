@@ -114,7 +114,7 @@ jobs:
       - *cache-node-modules
       - *npm-ci
 
-      # TEMPORARY, NOT FOR MERGE: AgentCore revision 38 from a development
+      # TEMPORARY, NOT FOR MERGE: AgentCore revision 39 from a development
       # bundle, pinned by commit and SHA-256, until its npm package is out.
       - &dev-agentcore
         name: Install the pinned AgentCore development bundle

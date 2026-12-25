@@ -6,7 +6,7 @@ Metask AgentCore 是外部依赖，官方 bundle 的 header、typed SDK 和 mani
 
 MetaWork 从 `@zogien/agent-sdk` 的 npm 平台包直接消费官方 `bindings/zig` 和静态库。支持 macOS 与 Windows MSVC 的 arm64、x64 目标。仓库根 `package.json` 指定 SDK 精确版本，`package-lock.json` 固定各平台包的版本和完整性。
 
-MetaWork 接受 ABI v1 revision 38。Host 将 `RuntimeConfigV1.progress_updates` 保持为 0，关闭工具运行期间的进度提醒。
+MetaWork 接受 ABI v1 revision 39。Host 将 `RuntimeConfigV1.progress_updates` 保持为 0，关闭工具运行期间的进度提醒。
 
 执行进程创建 Runtime 时，通过 `RuntimeConfigV1.settings` 将 `RuntimeSettingsV1.state_dir` 设为应用数据目录下 `agentcore/` 的绝对路径。Core 在此读取 `models.toml`，并把 Session 的工具输出 artifact 保存在 `agentcore/sessions/<Session 编号>/`（即应用数据目录下的 `agentcore/agentcore/sessions/`）。不共享的 Task 不打开 Core 的对话保存；`delete_session` 管不到它们的目录，由 MetaWork 随 Task 删除，规则见 [Product 架构](product-architecture.md#45-checkpoint-transaction)；共享的 Task 见[与 MetaCodes 共用的会话目录](agentcore-integration.md#与-metacodes-共用的会话目录)。历史 artifact 保留在原目录，恢复旧 Task 时，对这些文件的引用可能无法读取。
 

@@ -456,7 +456,18 @@ pub fn build(b: *std.Build) void {
     shared_session_cases.addOptions("shared_session_options", shared_restore_options);
     shared_session_cases.addImport("app_execution_client", test_modules.app_execution_client);
     shared_session_cases.addImport("app_execution_host", test_modules.app_execution_host);
+    // The first message of a new Task comes from the interface itself, through
+    // the Bridge.
+    shared_session_cases.addImport("metawork_bridge", test_modules.bridge);
+    shared_session_cases.addImport("native_sdk", existingImport(test_modules.bridge, "native_sdk"));
+    const shared_renderer_options = b.addOptions();
+    shared_renderer_options.addOption([]const u8, "app_path", b.pathFromRoot("tests/fixtures/renderer_app.mjs"));
+    shared_renderer_options.addOption([]const u8, "commands_path", b.pathFromRoot("tests/fixtures/renderer_commands.mjs"));
+    shared_session_cases.addOptions("shared_renderer_options", shared_renderer_options);
     const shared_session_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-shared-session", .root_module = shared_session_cases }));
+    // What the interface is made of is no input of the build otherwise.
+    for ([_][]const u8{ "tests/fixtures/host_bridge.mjs", "tests/fixtures/renderer_app.mjs", "tests/fixtures/renderer_commands.mjs", "frontend/src/contracts/decode-contracts.ts", "frontend/src/features/composer/hooks/submission.ts" }) |path|
+        shared_session_tests.addFileInput(b.path(path));
     b.step("test-shared-session", "Run canonical Core, Product and a real history over Tasks kept in the shared sessions directory against a local provider").dependOn(&shared_session_tests.step);
     artifacts.tests.step.dependOn(&shared_session_tests.step);
     const storage_cleanup = b.createModule(.{

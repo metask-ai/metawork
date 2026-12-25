@@ -100,6 +100,8 @@ const Fixture = struct {
     stop_at_download: ?usize = null,
     /// What ends the call there is its deadline, not the Run.
     expires: bool = false,
+    /// The Run stops the call as the file's answer begins.
+    stops_as_it_comes: bool = false,
     call: ?*images.Call = null,
     creates: usize = 0,
     queried: usize = 0,
@@ -151,6 +153,7 @@ const Fixture = struct {
             .status => |status| return .{ .status = status, .body = &.{} },
             .failure => |failure| return failure,
             .body => |bytes| {
+                if (self.stops_as_it_comes) self.call.?.cancellation.request();
                 var reader: std.Io.Reader = .fixed(bytes);
                 stream.receive_fn(stream.context, null, null, &reader);
             },
@@ -248,6 +251,7 @@ test "every way GenerateAudio fails has one result, and none names the file's ad
         queries: ?[]const Fixture.Answer = null,
         downloads: []const Fixture.Download = &.{.{ .body = Fixture.mp3 }},
         stop_at_download: ?usize = null,
+        stops_as_it_comes: bool = false,
         deadline_ms: u32 = 60_000,
         text: []const u8,
         creates: usize = 1,
@@ -287,9 +291,10 @@ test "every way GenerateAudio fails has one result, and none names the file's ad
         .{ .downloads = &.{.{ .body = "RIFF\x24\x00\x00\x00WAVEfmt " }}, .text = invalid, .downloaded = 1 },
         .{ .downloads = &.{.{ .body = "ID3" }}, .text = invalid, .downloaded = 1 },
         .{ .stop_at_download = 0, .text = "{\"status\":\"cancelled\"}", .downloaded = 1 },
+        .{ .stops_as_it_comes = true, .text = "{\"status\":\"cancelled\"}", .downloaded = 1 },
     }) |case| {
         errdefer std.debug.print("expected {s}\n", .{case.text});
-        var fixture: Fixture = .{ .downloads = case.downloads, .stop_at_download = case.stop_at_download };
+        var fixture: Fixture = .{ .downloads = case.downloads, .stop_at_download = case.stop_at_download, .stops_as_it_comes = case.stops_as_it_comes };
         defer fixture.saved.deinit(std.testing.allocator);
         if (case.created) |created| fixture.created = created;
         if (case.queries) |queries| fixture.queries = queries;

@@ -28,6 +28,11 @@ pub const Due = union(enum) {
     commit,
 };
 
+/// How long an opening waits for a title MetaWork is writing into the same
+/// conversation. That takes milliseconds; nothing else ends the wait while
+/// AgentCore is there and its disk does not answer.
+pub const title_wait_ms: i64 = 5_000;
+
 /// The next thing due, taken. Main thread.
 pub fn takeDue(self: *Runtime, task_id: u64, now_ms: i64) Due {
     const task = find(self, task_id) orelse return .none;
@@ -50,7 +55,7 @@ pub fn takeDue(self: *Runtime, task_id: u64, now_ms: i64) Due {
         }
     };
     if (task.sharing_commit_pending) return .commit;
-    if (task.sharing_open_at_ms) |at| if (now_ms >= at) {
+    if (task.sharing_open_at_ms) |at| if (now_ms >= at and !waitsForTitle(task, now_ms - at)) {
         task.sharing_open_at_ms = null;
         // A restore would only refuse it, without saying why.
         if (task_policy.sharedWay(task) == .checkpoint and !checkpointUsable(task))
@@ -73,6 +78,14 @@ pub fn takeDue(self: *Runtime, task_id: u64, now_ms: i64) Due {
         return .{ .event = .{ .open = null } };
     }
     return .none;
+}
+
+/// While AgentCore writes MetaWork's own title into the conversation it says that
+/// somebody has it, and the message would come back for nobody's sake. An
+/// archive or a deletion is no reason to wait: no message is for those.
+fn waitsForTitle(task: *const task_state.Task, waited_ms: i64) bool {
+    const asking = task.shared_progress.asking orelse return false;
+    return asking.change == .rename and waited_ms < title_wait_ms;
 }
 
 fn waitingMessage(task: *const task_state.Task) ?machine.MessageId {

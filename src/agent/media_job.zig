@@ -438,7 +438,10 @@ fn Download(comptime tool: Tool) type {
         fn receive(context: *anyopaque, content_type: ?[]const u8, length: ?u64, reader: *std.Io.Reader) void {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.received = true;
-            if (self.cancellation.isRequested()) return;
+            if (self.cancellation.isRequested()) {
+                self.outcome = .{ .failed = .cancelled };
+                return;
+            }
             if (length != null and length.? > max_file_bytes) {
                 self.outcome = .{ .failed = .invalid_response };
                 return;

@@ -3137,7 +3137,8 @@ export type TaskCreateResult =
       projectId: string | null;
       taskId: string;
       bindingEpoch: string;
-      mcpAuthority: TaskMcpAuthority;
+      /** Null while the Task has no Session, so nothing is known of it yet. */
+      mcpAuthority: TaskMcpAuthority | null;
       reason: null;
     }
   | {

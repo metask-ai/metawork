@@ -6290,9 +6290,10 @@ pub const Runtime = struct {
         external: ProjectionAuthority,
     ) task_recovery.Projection {
         // The Session is there, and AgentCore changes nothing through it yet
-        // or any more.
-        if (task.runtime.attachedConst() != null and task.durable.shared.bindingConst() != null and task_policy.sharedInputWaits(task))
-            return .{ .continuation = .{ .unavailable = .session_recovery_in_progress } };
+        // or any more. The next message waits as it does for a recovery, but
+        // none is in progress: that is said only of a restore.
+        if (task.runtime.active_operation == .none and task.runtime.attachedConst() != null and task_policy.sharedInputWaits(task))
+            return .{ .continuation = .{ .unavailable = .session_recovery_required } };
         if (task.runtime.active_operation == .none and task.runtime.attachedConst() != null and
             task.runtime.attachedConst().?.health == .available and external.model_rebind_required)
         {
@@ -8087,7 +8088,7 @@ pub fn idleSessionReleasable(task: *const task_state.Task) bool {
         task.runtime.parked_capabilities != null or task.runtime.pending_ui_request_id != 0 or
         task.model_intent_prepared or task.approval_change != null or task.deletion != .idle or
         task.read_only_history != null or task.durable.model_intent == null or
-        task.initial_catalog_preparation == .loading) return false;
+        firstCatalogHolds(task)) return false;
     // What no checkpoint has, a shared copy may: a conversation too long for
     // one is never in one again. That Session is asked for, not closed, and
     // AgentCore lets go of it only with everything saved.
@@ -8098,6 +8099,14 @@ pub fn idleSessionReleasable(task: *const task_state.Task) bool {
             run.checkpoint.lease != null or run.execution != null) return false;
     };
     return true;
+}
+
+/// The first Skill catalog of an Automatic Task keeps its Session until it is
+/// there. That it loads is not taken back then, which keeps a Session nobody
+/// shares for good; one of a shared conversation others may ask for.
+fn firstCatalogHolds(task: *const task_state.Task) bool {
+    if (task.initial_catalog_preparation != .loading) return false;
+    return task.runtime.pinnedCatalogConst() == null or task.durable.shared.bindingConst() == null;
 }
 
 pub fn canRetryFailedSessionClose(task: *const task_state.Task) bool {
@@ -8871,10 +8880,14 @@ test "without a checkpoint of the last turn AgentCore says whether a shared Sess
         shared: bool = true,
         copy: task_state.shared_session.RunCopy = .saved,
         exporting: task_state.CheckpointPostprocessState = .settled,
+        /// The Skills of an Automatic Task's Workspace.
+        catalog: enum { none, loading, loaded } = .none,
         activity: ?task_sharing.machine.Busy = null,
     };
     for ([_]Case{
         .{},
+        .{ .catalog = .loading, .activity = .host_busy },
+        .{ .catalog = .loaded },
         // Asked to let go, AgentCore saves it or refuses and says why.
         .{ .copy = .unsaved },
         .{ .exporting = .exporting, .activity = .host_busy },
@@ -8896,13 +8909,15 @@ test "without a checkpoint of the last turn AgentCore says whether a shared Sess
         defer task.durable.shared.deinit(std.testing.allocator);
         task.runtime.attachment = .{ .attached = .{
             .binding = task_agent_session.Binding.testFixture(1),
-            .pinned_catalog = null,
+            .pinned_catalog = if (case.catalog == .loaded) @as(product_skill.catalog.Snapshot, undefined) else null,
             .execution = try owned_task_execution.OwnedTaskExecution.clone(std.testing.allocator, .{
                 .execution_generation = 7,
                 .target = .{ .provider_id = "custom_provider:local", .protocol = .openai_chat_completions, .model = "installed-model", .base_url = "http://127.0.0.1:11434/v1/chat/completions" },
                 .api_key = "local-service-key-0001",
             }),
         } };
+        // It is said to be loading from then on, also once it is there.
+        if (case.catalog != .none) task.initial_catalog_preparation = .loading;
         defer task.runtime.execution().?.deinit();
         var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(1, "one")};
         const run = &runs[0].?;
@@ -8916,6 +8931,35 @@ test "without a checkpoint of the last turn AgentCore says whether a shared Sess
         try std.testing.expectEqual(.pending, run.coverage);
         try std.testing.expectEqual(case.activity, holding.activityOf(&task));
         try std.testing.expectEqual(case.activity == null, idleSessionReleasable(&task));
+    }
+}
+
+test "the first Skill catalog keeps a Session until it is there, and one that is not shared as long as it is open" {
+    const allocator = std.testing.allocator;
+    var source_id = "source".*;
+    var model_id = "model".*;
+    const Case = struct { shared: bool, catalog: enum { none, loading, loaded }, releasable: bool };
+    for ([_]Case{
+        .{ .shared = true, .catalog = .none, .releasable = true },
+        .{ .shared = true, .catalog = .loading, .releasable = false },
+        .{ .shared = true, .catalog = .loaded, .releasable = true },
+        .{ .shared = false, .catalog = .none, .releasable = true },
+        .{ .shared = false, .catalog = .loading, .releasable = false },
+        .{ .shared = false, .catalog = .loaded, .releasable = false },
+    }) |case| {
+        errdefer std.debug.print("case: {any}\n", .{case});
+        var task = testModelIntentTask();
+        task.durable.model_intent = .{ .source_id = &source_id, .model_id = &model_id, .revision = 4 };
+        if (case.shared) task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+        defer task.durable.shared.deinit(allocator);
+        task.sharing = if (case.shared) .{ .writer = .{ .idle = .{ .since_ms = 0 } } } else .closed;
+        task.runtime.attachment = .{ .attached = .{
+            .binding = task_agent_session.Binding.testFixture(1),
+            .execution = undefined,
+            .pinned_catalog = if (case.catalog == .loaded) @as(product_skill.catalog.Snapshot, undefined) else null,
+        } };
+        if (case.catalog != .none) task.initial_catalog_preparation = .loading;
+        try std.testing.expectEqual(case.releasable, idleSessionReleasable(&task));
     }
 }
 
@@ -10100,6 +10144,60 @@ test "pending model rebind never hides poisoned or closing attachment truth" {
     const closing = runtime.recoveryProjectionWithAuthority(&task, authority);
     try std.testing.expect(!closing.recovery_available);
     try std.testing.expectEqual(.closing, closing.continuation.unavailable);
+}
+
+test "a shared Task's open Session says a recovery is in progress only during one" {
+    const allocator = std.testing.allocator;
+    var runtime = try Runtime.init(allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+    defer task.durable.shared.deinit(allocator);
+    task.runtime.attachment = .{ .attached = .{
+        .binding = task_agent_session.Binding.testFixture(1),
+        .execution = undefined,
+        .pinned_catalog = null,
+    } };
+    const authority: ProjectionAuthority = .{
+        .shutting_down = false,
+        .task_persistence_ready = true,
+        .checkpoint_store_ready = true,
+        .execution_admission = .available,
+        .workspace_identity_exact = true,
+        .automatic_owner_exact = true,
+        .restore_capacity = .{ .admission = .available },
+        .authority_stable = true,
+        .model_selection_availability = .available,
+    };
+    // The Renderer refuses the whole Task when one is said to be in progress
+    // and none is.
+    for ([_]task_sharing.State{
+        .closed,
+        .{ .viewer = .{} },
+        .{ .writer = .{ .syncing = .{ .way = .fresh, .shown = null, .stage = .confirming, .deadline_ms = 0 } } },
+        .{ .writer = .{ .yielding = .{ .cause = .idle, .idle_since_ms = 0 } } },
+    }) |state| {
+        task.sharing = state;
+        task.runtime.active_operation = .none;
+        const waiting = runtime.recoveryProjectionWithAuthority(&task, authority);
+        try std.testing.expectEqual(.session_recovery_required, waiting.continuation.unavailable);
+        try std.testing.expect(!waiting.recovery_available);
+        task.runtime.active_operation = .{ .restore = .{ .id = 1 } };
+        const restoring = runtime.recoveryProjectionWithAuthority(&task, authority);
+        try std.testing.expectEqual(.session_recovery_in_progress, restoring.continuation.unavailable);
+        try std.testing.expect(!restoring.recovery_available);
+        // Whoever is asked for the conversation as its work begins has not
+        // refused yet. That work is no recovery either, and shows as ever.
+        for ([_]@TypeOf(task.runtime.active_operation){ .{ .run = 1 }, .{ .compact = 1 } }) |working| {
+            task.runtime.active_operation = working;
+            const at_work = runtime.recoveryProjectionWithAuthority(&task, authority);
+            try std.testing.expectEqual(.available, at_work.continuation);
+            try std.testing.expect(!at_work.recovery_available);
+        }
+    }
+    task.runtime.active_operation = .none;
+    task.sharing = .{ .writer = .{ .idle = .{ .since_ms = 0 } } };
+    try std.testing.expectEqual(.available, runtime.recoveryProjectionWithAuthority(&task, authority).continuation);
 }
 
 test "approval intent CAS, no-op, delegation commit and history authority stay distinct" {
@@ -14467,6 +14565,39 @@ test "what the history could not take is not taken over, and changes nothing" {
         try std.testing.expectEqualStrings("120:ab:cd", binding.own.?.content_id);
         try std.testing.expectEqual(.unsaved, runs[0].?.shared_copy);
         try std.testing.expect(!binding.published);
+    }
+}
+
+test "a conversation is opened once MetaWork has written its title there, or that took too long" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    task.durable.shared = .{ .shared = try .init(std.testing.allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+    defer task.durable.shared.deinit(std.testing.allocator);
+    task.sharing = .{ .viewer = .{ .opening = .{ .attempt = .{ .way = .transcript, .published = true } } } };
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    const id = task.durable.id;
+    const Asked = @FieldType(task_sharing.manage.Progress, "asking");
+    const at: i64 = 100;
+    const limit = sharing_runtime.title_wait_ms;
+    for ([_]struct { asking: Asked, now_ms: i64, opens: bool }{
+        .{ .asking = null, .now_ms = at - 1, .opens = false },
+        .{ .asking = null, .now_ms = at, .opens = true },
+        .{ .asking = .{ .serial = 1, .change = .rename }, .now_ms = at, .opens = false },
+        .{ .asking = .{ .serial = 1, .change = .rename }, .now_ms = at + limit - 1, .opens = false },
+        .{ .asking = .{ .serial = 1, .change = .rename }, .now_ms = at + limit, .opens = true },
+        // Those say themselves that the conversation is not for a message now.
+        .{ .asking = .{ .serial = 1, .change = .archive }, .now_ms = at, .opens = true },
+        .{ .asking = .{ .serial = 1, .change = .delete }, .now_ms = at, .opens = true },
+    }) |case| {
+        errdefer std.debug.print("case: {any}\n", .{case});
+        task.shared_progress.asking = case.asking;
+        runtime.openSharedAt(id, at);
+        const due = runtime.takeSharingDue(id, case.now_ms);
+        try std.testing.expectEqual(case.opens, due == .open);
+        // What is not due yet still is, later.
+        try std.testing.expectEqual(!case.opens, task.sharing_open_at_ms != null);
     }
 }
 

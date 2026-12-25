@@ -7733,6 +7733,10 @@ fn validSessionBlocker(accepted: bool, reason: ?[]const u8, task_id: ?u64) bool 
     return if (failed) !accepted and task_id != null and task_id.? != 0 else task_id == null;
 }
 
+/// An accepted Task may have no MCP authority yet: one that shares its
+/// conversation gets its Session with its first message, and one from before a
+/// restart with its next. Null says that nothing is known, as the Task's view
+/// does.
 fn encodeTaskCreateResult(
     output: []u8,
     accepted: bool,
@@ -7745,8 +7749,7 @@ fn encodeTaskCreateResult(
 ) ![]const u8 {
     const valid = if (accepted)
         task_id != null and task_id.? != 0 and
-            binding_epoch != null and binding_epoch.? != 0 and
-            mcp_authority != null and reason == null
+            binding_epoch != null and binding_epoch.? != 0 and reason == null
     else
         project_id == null and task_id == null and binding_epoch == null and
             mcp_authority == null and reason != null;
@@ -9233,7 +9236,20 @@ test "mutation response encoders reject every inconsistent success and rejection
     );
     try std.testing.expectError(
         error.InvalidTaskCreateResult,
-        encodeTaskCreateResult(&output, true, 1, 1, null, null, null, null),
+        encodeTaskCreateResult(&output, true, null, 1, null, null, null, null),
+    );
+    try std.testing.expectError(
+        error.InvalidTaskCreateResult,
+        encodeTaskCreateResult(&output, true, 1, null, null, null, null, null),
+    );
+    try std.testing.expectError(
+        error.InvalidTaskCreateResult,
+        encodeTaskCreateResult(&output, true, 1, 1, null, "unexpected", null, null),
+    );
+    // Nothing is known of the MCP servers of a Task without a Session.
+    try std.testing.expectEqualStrings(
+        "{\"accepted\":true,\"taskId\":\"1\",\"projectId\":null,\"bindingEpoch\":\"1\",\"mcpAuthority\":null,\"reason\":null}",
+        try encodeTaskCreateResult(&output, true, 1, 1, null, null, null, null),
     );
     const task_create = try encodeTaskCreateResult(&output, true, 1, 1, .unavailable, null, null, null);
     try std.testing.expectEqualStrings(
@@ -11689,6 +11705,92 @@ test "unified add async jobs join cancellation and freeze their protocol produce
     try capture.invoke(native, source, commands.cancel_attachment_add, "{\"generation\":\"2\",\"batchId\":\"99\"}");
     try capture.expect("\"status\":\"cleaned\"");
     try std.testing.expect(dispatcher.receive_active == null);
+}
+
+test "a handoff asked for again after a restart is answered with its Task, of whose MCP servers nothing is known" {
+    const fixture = @import("lifecycle_fixture");
+    const a = std.testing.allocator;
+    const Host = struct {
+        fn wake(_: ?*anyopaque) anyerror!void {}
+        fn emit(_: ?*anyopaque, _: u64, _: []const u8, _: []const u8) anyerror!void {}
+        fn timer(_: ?*anyopaque, _: u64, _: u64, _: bool) anyerror!void {}
+        fn cancel(_: ?*anyopaque, _: u64) anyerror!void {}
+        fn main(_: ?*anyopaque) bool {
+            return true;
+        }
+        fn now(_: ?*anyopaque) u64 {
+            return 1;
+        }
+        fn instance(_: ?*anyopaque) ?[32]u8 {
+            return @splat('c');
+        }
+        fn dispatch(n: native_sdk.bridge.Dispatcher, output: []u8, command: []const u8, payload: []const u8) []const u8 {
+            var bytes: [2048]u8 = undefined;
+            const request = std.fmt.bufPrint(&bytes, "{{\"id\":\"q\",\"command\":\"{s}\",\"payload\":{s}}}", .{ command, payload }) catch unreachable;
+            return n.dispatch(request, .{ .origin = "zero://app", .window_id = 3 }, output);
+        }
+    };
+    fixture.fake_core.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    var file_store = try fixture.product_task.history.FileStore.init(std.testing.io, root);
+    defer file_store.deinit();
+    // The reply to the first request was lost, and so was the application.
+    for ([_][]const u8{
+        "\"mcpAuthority\":{\"kind\":\"unavailable\",\"selection\":null},\"reason\":null}",
+        "\"mcpAuthority\":null,\"reason\":null,\"existing\":true}",
+    }) |known| {
+        const runtime = try fixture.createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+        defer {
+            fixture.shutdownTestComposition(runtime) catch unreachable;
+            fixture.deinitTestComposition(runtime);
+        }
+        const persisted = try file_store.loadAlloc(a);
+        defer if (persisted) |bytes| a.free(bytes);
+        var history: fixture.TypedHistory = .{ .file_store = &file_store, .fixture_restore = persisted };
+        defer history.deinit();
+        var configuration = fixture.productControlConfiguration();
+        configuration.task_persistence = history.capability();
+        configuration.task_persistence.instance_fn = Host.instance;
+        var control = try product_control.Runtime.init(a, std.testing.io, runtime.runtimePort(), .{ .worker_count = 1, .queue_capacity = 1, .max_tasks = 1 }, configuration);
+        defer control.deinit();
+        try fixture.installProductControlExecution(&control);
+        const workspace = try control.openWorkspace(fixture.productControlTaskInput());
+        control.inbox.start(true);
+        _ = try control.inbox.bind(0, .{ .server_id = "s", .service = @splat(3), .fingerprint = @splat('a') });
+        _ = try control.inbox.confirmMember(control.inbox.binding, try .init("member"));
+        try std.testing.expect(control.inbox.recordDetail(control.inbox.binding, try .init("101"), try .init("104")));
+        const model = try product_control.TestSupport.fixtureModelSelection(&control);
+        const payload = try std.fmt.allocPrint(
+            a,
+            "{{\"handoff\":{{\"source\":{{\"binding\":\"{d}\",\"account\":\"{s}\",\"referenced\":\"101\",\"canonical\":\"104\"}},\"operationId\":\"create-1\",\"storeId\":\"{s}\"}},\"projectId\":null,\"workspace\":{{\"kind\":\"manual\",\"workspaceId\":\"{d}\",\"expectedWorkspaceEpoch\":\"{d}\"}},\"modelSelection\":{{\"targetModelRef\":{{\"sourceId\":\"{s}\",\"modelId\":\"{s}\"}},\"expectedSourceGeneration\":\"{d}\",\"expectedCatalogGeneration\":\"{d}\"}},\"expectedSkillCatalogRevision\":null,\"expectedSkillSelectionRevision\":null,\"approvalMode\":\"manual\"}}",
+            .{ control.inbox.binding, &control.inbox.account_scope.?, &(try control.handoffInstance()), workspace, try control.workspaceEpoch(workspace), model.target.source_id, model.target.model_id, model.expected_source_generation, model.expected_catalog_generation },
+        );
+        defer a.free(payload);
+        var dispatcher = try Dispatcher.init(a, &control, undefined, undefined, .{
+            .context = null,
+            .wake_fn = Host.wake,
+            .emit_fn = Host.emit,
+            .start_timer_fn = Host.timer,
+            .cancel_timer_fn = Host.cancel,
+            .now_fn = Host.now,
+            .on_main_thread_fn = Host.main,
+            .canonicalize_directory_fn = undefined,
+            .window_chrome_connect_fn = undefined,
+            .window_chrome_refresh_fn = undefined,
+            .window_chrome_control_fn = undefined,
+        }, .{}, 3);
+        defer dispatcher.deinit();
+        const native = dispatcher.register(@import("policy.zig").product(.release));
+        var output: [4096]u8 = undefined;
+        _ = Host.dispatch(native, &output, commands.connect, "{\"contractId\":\"metawork.renderer-bridge\",\"contractRevision\":1}");
+        const reply = Host.dispatch(native, &output, commands.create_task, payload);
+        errdefer std.debug.print("answered: {s}\n", .{reply});
+        try std.testing.expect(std.mem.indexOf(u8, reply, "\"accepted\":true,\"taskId\":\"1\"") != null);
+        try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, reply, "}"), std.mem.trimEnd(u8, known, "}")));
+    }
 }
 
 test "active input dispatch accepts FIFO without waiting for responses and scopes identity" {

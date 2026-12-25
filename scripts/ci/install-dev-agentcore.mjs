@@ -1,9 +1,9 @@
-// TEMPORARY, NOT FOR MERGE. MetaWork needs AgentCore ABI revision 38, which no
+// TEMPORARY, NOT FOR MERGE. MetaWork needs AgentCore ABI revision 39, which no
 // published @zogien/agent-sdk has yet. After `npm ci`, CI puts a development
 // bundle of metask-ai/metacodes in the place of the npm platform package.
 // Removed together with its steps in ci.yml once that package is published.
 //
-// Each bundle is one artifact of one commit, pinned by its SHA-256. The npm
+// Each bundle is one artifact of one run, pinned by its SHA-256. The npm
 // package goes first, so whatever fails here leaves none to fall back to.
 //
 //   GH_TOKEN=<may read Actions of metask-ai/metacodes> node scripts/ci/install-dev-agentcore.mjs
@@ -29,20 +29,17 @@ import {
 } from "../agentcore-package.mjs";
 
 const repository = "metask-ai/metacodes";
-const commit = "dbc9ab0fb69dd39383789c1f284535fcb0fec8a7";
-const revision = 38;
+const run = 51738147948;
+const commit = "ba789a121a56841e0d1e3e95f165fc0feee73a04";
+const revision = 39;
 const artifacts = {
-  // Windows is what this commit is checked on. It has no macOS bundle, so the
-  // macOS jobs stop at this step.
-  "x86_64-windows-msvc": {
-    id: 17763806418,
-    sha256: "48aaa183266dbd1052e42be5cb3f3c4cf53945867dfc58ee8c7d2553a4392c49",
+  "aarch64-macos": {
+    id: 17830244359,
+    sha256: "756744e17b0f88fdb599f32276f2b63b6c2a8eba74ef88e56cbc60bb9a1f2cd5",
   },
-  // For the record: no Linux job of MetaWork uses AgentCore, and
-  // agentCoreLocation refuses the platform.
-  "x86_64-linux-gnu": {
-    id: 17763107829,
-    sha256: "c6607d40dd1de58d1691a54ea311ef8954ef082b01764992ae38d8775193012c",
+  "x86_64-windows-msvc": {
+    id: 17829699354,
+    sha256: "d417191c3d9676b0a46b65e17c6bf167e692ea71727b5cafa048523cf81bf29e",
   },
 };
 
@@ -55,11 +52,12 @@ assert.ok(artifact, `no AgentCore development bundle is pinned for ${target}`);
 const token = process.env.GH_TOKEN;
 assert.ok(token, "GH_TOKEN is not set");
 
-/** The artifact's bytes. Its storage gets no token, and no error names a URL. */
-async function download() {
-  const what = `AgentCore ${commit} for ${target} (artifact ${artifact.id} of ${repository})`;
-  const asked = await fetch(
-    `https://api.github.com/repos/${repository}/actions/artifacts/${artifact.id}/zip`,
+const what = `AgentCore ${commit} for ${target} (artifact ${artifact.id} of ${repository})`;
+
+/** One answer of the GitHub API about the artifact. */
+function ask(suffix) {
+  return fetch(
+    `https://api.github.com/repos/${repository}/actions/artifacts/${artifact.id}${suffix}`,
     {
       headers: {
         accept: "application/vnd.github+json",
@@ -69,11 +67,39 @@ async function download() {
       redirect: "manual",
     },
   );
+}
+
+async function refused(response) {
+  const { message } = await response.json().catch(() => ({}));
+  return new Error(
+    `GitHub refused ${what}: ${response.status} ${message ?? ""}`,
+  );
+}
+
+/** The artifact's bytes. Its storage gets no token, and no error names a URL. */
+async function download() {
+  const listed = await ask("");
+  if (!listed.ok) throw await refused(listed);
+  const about = await listed.json();
+  assert.deepEqual(
+    {
+      run: about.workflow_run?.id,
+      commit: about.workflow_run?.head_sha,
+      name: about.name,
+      digest: about.digest,
+      expired: about.expired,
+    },
+    {
+      run,
+      commit,
+      name: `metask-agentcore-dev-${commit}-${target}`,
+      digest: `sha256:${artifact.sha256}`,
+      expired: false,
+    },
+  );
+  const asked = await ask("/zip");
   const location = asked.headers.get("location");
-  if (asked.status !== 302 || !location) {
-    const { message } = await asked.json().catch(() => ({}));
-    throw new Error(`GitHub refused ${what}: ${asked.status} ${message ?? ""}`);
-  }
+  if (asked.status !== 302 || !location) throw await refused(asked);
   const stored = await fetch(location);
   if (!stored.ok) throw new Error(`cannot download ${what}: ${stored.status}`);
   return Buffer.from(await stored.arrayBuffer());

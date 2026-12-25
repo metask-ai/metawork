@@ -9,7 +9,7 @@ const wire = sdk.types;
 
 // Accepting a new Core ABI revision requires explicit product approval.
 comptime {
-    if (sdk.types.ABI_REVISION != 38) @compileError("MetaWork expects AgentCore ABI revision 38");
+    if (sdk.types.ABI_REVISION != 39) @compileError("MetaWork expects AgentCore ABI revision 39");
 }
 const event_pump = @import("event_pump");
 const catalog = @import("agent_catalog");

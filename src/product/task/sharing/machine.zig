@@ -1591,6 +1591,28 @@ test "scheduled prompts of the holder are asked about before anything is request
     try walk.expect(.held_idle);
 }
 
+test "a holder is asked once, however often it is pressed" {
+    var walk = try Walk.free();
+    try walk.send(.{ .observed = seen(other) }, &.{});
+    try walk.send(.takeover_pressed, &.{.write_request});
+    try walk.send(.takeover_pressed, &.{});
+    try walk.send(.{ .takeover_answered = .{ .requested = request_id } }, &.{});
+    try walk.send(.takeover_pressed, &.{});
+    try walk.send(.{ .observed = seen(other) }, &.{});
+    try walk.send(.takeover_pressed, &.{});
+    try walk.expect(.requesting);
+
+    // So is one whose scheduled prompts end.
+    var looping = other;
+    looping.wakeups = 2;
+    walk = try Walk.free();
+    try walk.send(.{ .observed = seen(looping) }, &.{});
+    try walk.send(.takeover_pressed, &.{});
+    try walk.send(.takeover_pressed, &.{});
+    try walk.send(.takeover_confirmed, &.{.write_request});
+    try walk.send(.takeover_confirmed, &.{});
+}
+
 test "taking over sends nothing by itself" {
     var walk = try Walk.requesting();
     try walk.send(.{ .observed = seen(null) }, &.{.{ .prepare_open = .{} }});

@@ -9642,7 +9642,10 @@ export function decodeTaskCreateResult(value: unknown): TaskCreateResult {
           : positiveWireId(item.projectId, "$.projectId"),
       taskId: positiveWireId(item.taskId, "$.taskId"),
       bindingEpoch: positiveWireId(item.bindingEpoch, "$.bindingEpoch"),
-      mcpAuthority: decodeTaskMcpAuthority(item.mcpAuthority, "$.mcpAuthority"),
+      mcpAuthority:
+        item.mcpAuthority === null
+          ? null
+          : decodeTaskMcpAuthority(item.mcpAuthority, "$.mcpAuthority"),
       reason: null,
     };
   }

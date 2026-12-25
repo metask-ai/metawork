@@ -13,6 +13,9 @@ const state = task_api.testing.state_module;
 const shared_session = state.shared_session;
 const machine = task_api.sharing.machine;
 const options = @import("shared_session_options");
+const renderer_options = @import("shared_renderer_options");
+const bridge = @import("metawork_bridge");
+const native_sdk = @import("native_sdk");
 const shared_peer = @import("shared_sessions");
 const log = @import("metawork_log_contract");
 const execution_client = @import("app_execution_client");
@@ -263,6 +266,17 @@ const Stuck = struct {
     sessions: SessionPort.VTable = undefined,
     /// What goes wrong with the next edit.
     fault: ?*Fault = null,
+    /// A title being written into the shared copy is not done before `title_goes`.
+    hold_title: bool = false,
+    title_waiting: std.atomic.Value(bool) = .init(false),
+    title_goes: std.Io.Event = .unset,
+    /// How often a Session was asked to be opened.
+    opens: std.atomic.Value(u32) = .init(0),
+    /// Asking a holder to let go gets no answer before `request_goes`.
+    hold_request: bool = false,
+    request_goes: std.Io.Event = .unset,
+    /// How often a holder was asked to let go; taking that back is not counted.
+    requests: std.atomic.Value(u32) = .init(0),
 
     const RuntimePort = @typeInfo(@TypeOf(f.lifecycle.Runtime.runtimePort)).@"fn".return_type.?;
     const SessionPort = @FieldType(@typeInfo(Return(RuntimePort, "create_session_route")).error_union.payload, "session");
@@ -279,10 +293,12 @@ const Stuck = struct {
 
     fn around(self: *Stuck, port: RuntimePort) RuntimePort {
         self.* = .{ .what = self.what, .port = port, .ports = port.vtable.* };
+        self.ports.change_saved = change;
         self.ports.create_session_route = create;
         self.ports.restore_session_route = restore;
         self.ports.look_at_shared = look;
         self.ports.poll_handoffs = poll;
+        self.ports.request_shared_handoff = askHolder;
         return .{ .context = port.context, .vtable = &self.ports };
     }
 
@@ -310,14 +326,32 @@ const Stuck = struct {
         stuck.ended.set(io);
     }
 
+    fn change(context: ?*anyopaque, target: Parameter(RuntimePort, "change_saved", 1), wanted: Parameter(RuntimePort, "change_saved", 2)) Return(RuntimePort, "change_saved") {
+        if (wanted == .rename and stuck.hold_title) {
+            stuck.title_waiting.store(true, .release);
+            defer stuck.title_waiting.store(false, .release);
+            stuck.title_goes.waitUncancelable(io);
+        }
+        return stuck.port.vtable.change_saved(context, target, wanted);
+    }
+
+    /// While it writes a title AgentCore says at once that the conversation is
+    /// open, to its own process too.
+    fn opening(_: *Stuck) error{LogicalSessionConflict}!void {
+        _ = stuck.opens.fetchAdd(1, .acq_rel);
+        if (stuck.title_waiting.load(.acquire)) return error.LogicalSessionConflict;
+    }
+
     fn create(context: ?*anyopaque, given: Parameter(RuntimePort, "create_session_route", 1)) Return(RuntimePort, "create_session_route") {
         try stuck.pass(.open);
+        try stuck.opening();
         var route = try stuck.port.vtable.create_session_route(context, given);
         route.session = stuck.sessionAround(route.session);
         return route;
     }
     fn restore(context: ?*anyopaque, given: Parameter(RuntimePort, "restore_session_route", 1)) Return(RuntimePort, "restore_session_route") {
         try stuck.pass(.open);
+        try stuck.opening();
         var route = try stuck.port.vtable.restore_session_route(context, given);
         route.session = stuck.sessionAround(route.session);
         return route;
@@ -329,6 +363,13 @@ const Stuck = struct {
     fn poll(context: ?*anyopaque, routes: []const u64, memory: std.mem.Allocator) Return(RuntimePort, "poll_handoffs") {
         try stuck.pass(.poll);
         return stuck.port.vtable.poll_handoffs(context, routes, memory);
+    }
+    fn askHolder(context: ?*anyopaque, arena: std.mem.Allocator, given: Parameter(RuntimePort, "request_shared_handoff", 2)) Return(RuntimePort, "request_shared_handoff") {
+        if (given.withdraw == null) {
+            _ = stuck.requests.fetchAdd(1, .acq_rel);
+            if (stuck.hold_request) stuck.request_goes.waitUncancelable(io);
+        }
+        return stuck.port.vtable.request_shared_handoff(context, arena, given);
     }
     fn confirm(context: ?*anyopaque, content_id: []const u8) Return(SessionPort, "confirm_synced") {
         try stuck.pass(.confirm);
@@ -460,6 +501,10 @@ const Rig = struct {
     /// What the window says it is, when that is not the one there was.
     window_root: ?[]const u8 = null,
     core_shares: bool = true,
+    /// Whether the app has Skills, from its next start on.
+    skills: bool = false,
+    /// Whether the app takes files with a message, from its next start on.
+    takes_files: bool = false,
     /// Whether AgentCore runs in a process of its own, as in the application,
     /// and all that is said to it crosses the link.
     across_link: bool = false,
@@ -486,9 +531,11 @@ const Rig = struct {
         core: union(enum) { here: *f.lifecycle.Runtime, there: execution_client.Owner },
         history: task_api.history.FileStore,
         configuration: f.config_file.testing.Directory,
+        enablement: f.product_skill.enablement.FileStore,
         typed_history: f.TypedHistory,
         refusing: History,
         checkpoints: task_api.checkpoint_store.FileStore,
+        attachments: control_api.AttachmentFileStore,
         automatic_root: control_api.AutomaticWorkspaceRoot,
         control: control_api.Runtime,
 
@@ -507,6 +554,10 @@ const Rig = struct {
             self.refusing = .{ .inner = self.typed_history.capability() };
             self.checkpoints = try task_api.checkpoint_store.FileStore.init(io, store);
             errdefer self.checkpoints.deinit();
+            const attachments = try std.fs.path.join(allocator, &.{ rig.root, "attachments" });
+            defer allocator.free(attachments);
+            self.attachments = try .init(io, allocator, attachments);
+            errdefer self.attachments.deinit();
             const automatic = try std.fs.path.join(allocator, &.{ rig.root, "automatic" });
             defer allocator.free(automatic);
             self.automatic_root = try control_api.AutomaticWorkspaceRoot.open(io, allocator, automatic);
@@ -517,6 +568,10 @@ const Rig = struct {
             configuration.directories.testing_automatic_workspace_root = &self.automatic_root;
             configuration.task_persistence = self.refusing.capability();
             configuration.checkpoint_store = .{ .file_store = &self.checkpoints };
+            if (rig.takes_files) {
+                configuration.attachment_store = &self.attachments;
+                configuration.attachment_images = .{ .decode_fn = control_api.TestSupport.attachment_images.decode };
+            }
             configuration.log_sink = rig.trouble.sink();
             configuration.end_execution = .{ .end_fn = Stuck.end, .patience_ms = 300 };
             configuration.close_threads = .{ .context = rig, .start_fn = startClose };
@@ -524,6 +579,9 @@ const Rig = struct {
                 configuration.run_clock = .{ .context = rig, .now_unix_ms_fn = nowUnixMs };
                 configuration.unattended_wait_timer = .{ .context = rig, .enabled = true, .arm_at = wakeAt, .cancel = wakeNever };
             }
+            self.configuration = .at(store);
+            self.enablement = .{ .file = self.configuration.file(.skill_enablement) };
+            if (rig.skills) configuration.skill_enablement = .{ .file_store = &self.enablement };
             configuration.shared_watch = .{ .root_context = rig, .root_fn = watchedRoot, .place_wait_ms = rig.place_wait_ms };
             self.control = try control_api.Runtime.init(allocator, io, stuck.around(switch (self.core) {
                 .here => |runtime| runtime.runtimePort(),
@@ -537,7 +595,6 @@ const Rig = struct {
             errdefer self.control.deinit();
             self.typed_history.fixture_restore = null;
             self.control.setSharingPort(.{ .context = rig, .new_task_root_fn = newTaskRoot });
-            self.configuration = .at(store);
             try self.control.startCustomProviders(f.models_ports.testing.files(self.configuration.path()), rig.vault.capability());
         }
 
@@ -547,6 +604,7 @@ const Rig = struct {
             self.control.shutdownExecutor();
             self.control.deinit();
             self.automatic_root.deinit();
+            self.attachments.deinit();
             self.checkpoints.deinit();
             self.typed_history.deinit();
             self.history.deinit();
@@ -1425,6 +1483,289 @@ const Rig = struct {
         } else return error.SessionNotSaved;
     }
 };
+
+/// The interface in a process of its own (tests/fixtures/renderer_app.mjs, or
+/// its client alone in renderer_commands.mjs), over the Bridge's own table of commands. What it asks for is answered by the
+/// application's Dispatcher, and it is told of changes as the window is.
+const Interface = struct {
+    rig: *Rig,
+    child: std.process.Child,
+    dispatcher: bridge.Dispatcher,
+    /// Timers that are to fire at the next pass.
+    armed: [8]?u64 = @splat(null),
+    /// The folder a person picks when asked for one, and the files.
+    folder: []const u8,
+    files: []const u8,
+
+    const sep = std.fs.path.sep_str;
+    const attached_names = [_][]const u8{ "note.txt", "picture.png" };
+    const window: native_sdk.bridge.Source = .{ .origin = "zero://app", .window_id = 3 };
+
+    /// Answers all the interface asks for until it is done. The caller's: what
+    /// was asked and answered.
+    fn serve(self: *Interface, rig: *Rig, script: []const u8, arguments: []const []const u8) !std.json.Parsed(Report) {
+        const workspace = try std.fs.path.join(allocator, &.{ rig.root, "workspace" });
+        defer allocator.free(workspace);
+        self.* = .{ .rig = rig, .child = undefined, .dispatcher = undefined, .folder = workspace, .files = "" };
+        const files = try std.mem.concat(allocator, u8, &.{ rig.root, sep ++ attached_names[0] ++ "\n", rig.root, sep ++ attached_names[1] });
+        defer allocator.free(files);
+        self.files = files;
+        const nothing = struct {
+            fn wake(_: ?*anyopaque) anyerror!void {}
+            fn main(_: ?*anyopaque) bool {
+                return true;
+            }
+            fn now(_: ?*anyopaque) u64 {
+                return @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
+            }
+            fn random(_: ?*anyopaque, out: []u8) bool {
+                io.random(out);
+                return true;
+            }
+        };
+        self.dispatcher = try .init(allocator, &rig.host.control, undefined, undefined, .{
+            .context = self,
+            .wake_fn = nothing.wake,
+            .emit_fn = emit,
+            .start_timer_fn = arm,
+            .cancel_timer_fn = disarm,
+            .request_dialog_fn = pick,
+            .random_fn = nothing.random,
+            .now_fn = nothing.now,
+            .on_main_thread_fn = nothing.main,
+            .canonicalize_directory_fn = canonical,
+            .window_chrome_connect_fn = undefined,
+            .window_chrome_refresh_fn = undefined,
+            .window_chrome_control_fn = undefined,
+        }, .{}, window.window_id);
+        defer self.dispatcher.deinit();
+        const native = self.dispatcher.register(bridge.policy.product(.release));
+        const argv = try std.mem.concat(allocator, []const u8, &.{ &.{ options.node_path, script }, arguments });
+        defer allocator.free(argv);
+        self.child = try std.process.spawn(io, .{
+            .argv = argv,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .inherit,
+            .create_no_window = true,
+        });
+        defer self.child.kill(io);
+        const storage = try allocator.alloc(u8, 2 * native_sdk.bridge.max_message_bytes);
+        defer allocator.free(storage);
+        const response = try allocator.alloc(u8, native_sdk.bridge.max_response_bytes);
+        defer allocator.free(response);
+        var reader = self.child.stdout.?.readerStreaming(io, storage);
+        while (true) {
+            var line = try reader.interface.takeDelimiterInclusive('\n');
+            line = line[0 .. line.len - 1];
+            const kind = std.mem.sliceTo(line, ' ');
+            const rest = line[@min(line.len, kind.len + 1)..];
+            if (std.mem.eql(u8, kind, "invoke")) {
+                const id = std.mem.sliceTo(rest, ' ');
+                const command = std.mem.sliceTo(rest[id.len + 1 ..], ' ');
+                const payload = rest[id.len + 1 + command.len + 1 ..];
+                if (native.async_registry.find(command)) |handler| {
+                    try handler.invoke_fn(handler.context, .{ .request = .{ .id = id, .command = command, .payload = payload }, .source = window }, .{ .context = self, .source = window, .respond_fn = respond });
+                } else {
+                    const request = try std.fmt.allocPrint(allocator, "{{\"id\":\"{s}\",\"command\":\"{s}\",\"payload\":{s}}}", .{ id, command, payload });
+                    defer allocator.free(request);
+                    try self.tell("reply", native.dispatch(request, window, response));
+                }
+            } else if (!std.mem.eql(u8, kind, "pass")) {
+                errdefer {
+                    std.debug.print("the interface: {s}\n", .{rest});
+                    rig.trouble.print();
+                }
+                self.dispatcher.breakConnection();
+                if (!std.mem.eql(u8, kind, "done")) return error.InterfaceFailed;
+                return std.json.parseFromSlice(Report, allocator, rest, .{ .allocate = .alloc_always });
+            }
+            try self.pass();
+        }
+    }
+
+    const Report = struct {
+        exchanged: []const struct { command: []const u8, payload: std.json.Value, reply: std.json.Value },
+        screen: []const u8,
+        /// Of each thing asked in turn, its name and what came of it.
+        outcomes: []const struct { []const u8, std.json.Value } = &.{},
+
+        /// The one time this was asked for.
+        fn only(self: *const Report, command: []const u8) !@typeInfo(@FieldType(Report, "exchanged")).pointer.child {
+            var found: ?@typeInfo(@FieldType(Report, "exchanged")).pointer.child = null;
+            for (self.exchanged) |one| if (std.mem.eql(u8, one.command, command)) {
+                if (found != null) return error.AskedTwice;
+                found = one;
+            };
+            return found orelse error.NeverAsked;
+        }
+    };
+
+    fn pass(self: *Interface) !void {
+        const control = &self.rig.host.control;
+        for (&self.armed) |*slot| if (slot.*) |id| {
+            slot.* = null;
+            _ = self.dispatcher.onTimer(id);
+        };
+        control.onSharedSessionTimer();
+        control.onSharedWatchTimer();
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        control.drainFilePreviewCompletions(self.dispatcher.filePreviewSink());
+        control.drainAttachmentStagingCompletions(self.dispatcher.attachmentStagingSink());
+        if (self.dispatcher.connectedWindow() != null) try self.dispatcher.emitProductChanged();
+    }
+
+    fn tell(self: *Interface, kind: []const u8, what: []const u8) !void {
+        const line = try std.mem.concat(allocator, u8, &.{ kind, " ", what, "\n" });
+        defer allocator.free(line);
+        try self.child.stdin.?.writeStreamingAll(io, line);
+    }
+
+    fn respond(context: *anyopaque, _: native_sdk.bridge.Source, response: []const u8) anyerror!void {
+        const self: *Interface = @ptrCast(@alignCast(context));
+        try self.tell("reply", response);
+    }
+
+    fn emit(context: ?*anyopaque, _: u64, name: []const u8, detail: []const u8) anyerror!void {
+        const self: *Interface = @ptrCast(@alignCast(context.?));
+        const event = try std.mem.concat(allocator, u8, &.{ name, " ", detail });
+        defer allocator.free(event);
+        try self.tell("event", event);
+    }
+
+    fn arm(context: ?*anyopaque, id: u64, _: u64, _: bool) anyerror!void {
+        const self: *Interface = @ptrCast(@alignCast(context.?));
+        for (&self.armed) |*slot| if (slot.* == null or slot.*.? == id) {
+            slot.* = id;
+            return;
+        };
+        return error.TooManyTimers;
+    }
+
+    fn disarm(context: ?*anyopaque, id: u64) anyerror!void {
+        const self: *Interface = @ptrCast(@alignCast(context.?));
+        for (&self.armed) |*slot| if (slot.* != null and slot.*.? == id) {
+            slot.* = null;
+        };
+    }
+
+    fn pick(context: ?*anyopaque, id: u64, _: u64, asked: control_api.NativeDialog.Options, completion: *const control_api.NativeDialog.Completion) anyerror!u64 {
+        const self: *Interface = @ptrCast(@alignCast(context.?));
+        const folder = asked.open.allow_directories;
+        completion.result_fn(completion.context, id, .{ .files = .{ .paths = if (folder) self.folder else self.files, .count = if (folder) 1 else attached_names.len } });
+        return id;
+    }
+
+    fn canonical(_: ?*anyopaque, path: []const u8, output: []u8) anyerror![]const u8 {
+        return output[0..try std.Io.Dir.cwd().realPathFile(io, path, output)];
+    }
+};
+
+/// A person's first message in a new Task that shares its conversation, from
+/// the interface to the model and back to the screen.
+fn firstMessage(folder: []const u8, kind: []const u8, with_files: bool) !void {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    if (with_files) {
+        try rig.dir.writeFile(io, .{ .sub_path = Interface.attached_names[0], .data = "A note to go with it.\n" });
+        try rig.dir.writeFile(io, .{ .sub_path = Interface.attached_names[1], .data = control_api.TestSupport.attachment_images.png });
+        rig.takes_files = true;
+        try rig.restart();
+    }
+    var interface: Interface = undefined;
+    const report = try interface.serve(&rig, renderer_options.app_path, if (with_files) &.{ folder, "Turn 01", "Answered.", Interface.attached_names[0], Interface.attached_names[1] } else &.{ folder, "Turn 01", "Answered." });
+    defer report.deinit();
+    const created = try report.value.only(bridge.commands.create_task);
+    errdefer std.debug.print("asked: {f}\nanswered: {f}\n", .{ std.json.fmt(created.payload, .{}), std.json.fmt(created.reply, .{}) });
+    try std.testing.expectEqualStrings(kind, created.payload.object.get("workspace").?.object.get("kind").?.string);
+    const reply = created.reply.object;
+    try std.testing.expect(reply.get("accepted").?.bool);
+    // No Session is open yet, so nothing is known of its MCP servers.
+    try std.testing.expect(reply.get("mcpAuthority").? == .null);
+    const sent = try report.value.only("metawork.tasks.sendInput");
+    try std.testing.expectEqualStrings(reply.get("taskId").?.string, sent.payload.object.get("taskId").?.string);
+    try std.testing.expectEqualStrings("accepted", sent.reply.object.get("outcome").?.string);
+    if (with_files) try std.testing.expectEqual(Interface.attached_names.len, sent.payload.object.get("input").?.object.get("attachmentTokens").?.array.items.len);
+    const task_id = try std.fmt.parseInt(u64, reply.get("taskId").?.string, 10);
+    try rig.provider.expectTurns("Turn 01");
+    try rig.expectSaved(&.{&rig.binding(task_id).?.session_id});
+}
+
+test "the first message of a new shared Task is sent and answered from the interface, in a folder of MetaWork's own" {
+    try firstMessage("none", "automatic", false);
+}
+
+test "the first message of a new shared Task is sent and answered from the interface, in a folder the person chose" {
+    try firstMessage("chosen", "manual", false);
+}
+
+test "the first message of a new shared Task takes files along from the interface, in a folder of MetaWork's own" {
+    try firstMessage("none", "automatic", true);
+}
+
+test "the first message of a new shared Task takes files along from the interface, in a folder the person chose" {
+    try firstMessage("chosen", "manual", true);
+}
+
+/// What comes of all the interface can ask about a new Task, then about its
+/// first messages. The caller's.
+fn aboutNewTask(shared: bool) !std.json.Parsed(Interface.Report) {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.new_tasks_share = shared;
+    try rig.dir.createDirPath(io, "home/.agents/skills/first-probe");
+    try rig.dir.writeFile(io, .{ .sub_path = "home/.agents/skills/first-probe/SKILL.md", .data = "---\nname: first-probe\ndescription: Say one thing\n---\nTurn 03\n" });
+    rig.skills = true;
+    try rig.restart();
+    var interface: Interface = undefined;
+    return interface.serve(&rig, renderer_options.commands_path, &.{});
+}
+
+test "the interface has every command about a new shared Task answered as about one that is not shared" {
+    const shared = try aboutNewTask(true);
+    defer shared.deinit();
+    const alone = try aboutNewTask(false);
+    defer alone.deinit();
+    try std.testing.expectEqual(alone.value.outcomes.len, shared.value.outcomes.len);
+    for (alone.value.outcomes, shared.value.outcomes) |one, other| {
+        const name = one[0];
+        try std.testing.expectEqualStrings(name, other[0]);
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        defer arena.deinit();
+        const wanted = try std.json.Stringify.valueAlloc(arena.allocator(), one[1], .{});
+        const got = try std.json.Stringify.valueAlloc(arena.allocator(), other[1], .{});
+        errdefer std.debug.print("{s}\n  alone:  {s}\n  shared: {s}\n", .{ name, wanted, got });
+        if (std.mem.endsWith(u8, name, " create")) {
+            // Without a Session nothing is known of its MCP servers.
+            try std.testing.expect(other[1].object.get("accepted").?.bool);
+            try std.testing.expect(other[1].object.get("mcpAuthority").? == .null);
+        } else if (std.mem.endsWith(u8, name, " view")) {
+            // It has no Session yet, which its next message opens. Nothing else
+            // tells the two apart.
+            const differs = .{
+                .compactBlocker = "\"unavailable\"",
+                .mcpAuthority = "null",
+                .continuationAvailable = "false",
+                .continuationUnavailableReason = "\"session_recovery_required\"",
+                .continuationRecoveryAvailable = "true",
+            };
+            var fields = one[1].object.iterator();
+            fields: while (fields.next()) |field| {
+                const value = try std.json.Stringify.valueAlloc(arena.allocator(), other[1].object.get(field.key_ptr.*).?, .{});
+                inline for (@typeInfo(@TypeOf(differs)).@"struct".fields) |known| if (std.mem.eql(u8, known.name, field.key_ptr.*)) {
+                    try std.testing.expectEqualStrings(@field(differs, known.name), value);
+                    continue :fields;
+                };
+                try std.testing.expectEqualStrings(try std.json.Stringify.valueAlloc(arena.allocator(), field.value_ptr.*, .{}), value);
+            }
+        } else if (std.mem.indexOf(u8, name, " actOnShared ") != null) {
+            try std.testing.expect(!one[1].bool and other[1].bool);
+        } else try std.testing.expectEqualStrings(wanted, got);
+    }
+}
 
 test "a shared Task's session is made under the id its history already had, also after a crash in between" {
     var rig: Rig = undefined;
@@ -2651,6 +2992,111 @@ test "a shared Task goes on with a model of another source, open or let go" {
     }
 }
 
+test "a shared conversation is kept until its first Skills are there, and let go of while they are read again" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const skill = "home/.agents/skills/probe/SKILL.md";
+    try rig.dir.createDirPath(io, std.fs.path.dirname(skill).?);
+    try rig.dir.writeFile(io, .{ .sub_path = skill, .data = "---\nname: probe\ndescription: The first\n---\nOne.\n" });
+    rig.skills = true;
+    try rig.restart();
+    const control = &rig.host.control;
+    const task_id = try control.createTaskForWorkspace(.automatic, null, try control_api.TestSupport.fixtureModelSelection(control), null, null, .{ .interactive = .full_access });
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "Turn 01");
+    const task = rig.task(task_id);
+    for (0..3_000) |_| {
+        const there = task.runtime.pinnedCatalogConst() != null;
+        if (task.initial_catalog_preparation == .loading and !there)
+            try std.testing.expectEqual(.host_busy, task_api.holding.activityOf(task));
+        if (there and task_api.holding.activityOf(task) == null) break;
+        try rig.pass();
+    } else return error.StillBusy;
+    const first = try allocator.dupe(u8, task.runtime.pinnedCatalogConst().?.revision);
+    defer allocator.free(first);
+
+    // The Workspace's Skills are read again. The Session keeps the whole copy
+    // it has: another is put in its place in one step, and only for a Run.
+    try rig.dir.writeFile(io, .{ .sub_path = skill, .data = "---\nname: probe\ndescription: The second\n---\nTwo.\n" });
+    try control.refreshWorkspaceCatalog(task.durable.workspace_id, task.durable.workspace_epoch);
+    try std.testing.expectEqualStrings(first, task.runtime.pinnedCatalogConst().?.revision);
+    task_api.holding.requestLetGo(task, .capacity, .{ .context = &rig.host.wakes, .notify_fn = f.ControlWakes.changed });
+    for (0..3_000) |_| {
+        if (task.runtime.attachment == .detached) break;
+        try rig.pass();
+    } else return error.NotLetGo;
+
+    try rig.say(task_id, "Turn 02");
+    try rig.provider.expectTurns("Turn 01,Turn 02");
+    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02" });
+    for (0..3_000) |_| {
+        if (task.runtime.pinnedCatalogConst()) |now| if (!std.mem.eql(u8, first, now.revision)) break;
+        try rig.pass();
+    } else return error.OldSkills;
+}
+
+/// A Task nobody has, whose new title is being written into the shared copy, and
+/// a message for it. The message's operation is "two".
+fn messageDuringTitle(rig: *Rig) !u64 {
+    try rig.init();
+    errdefer rig.deinit();
+    const task_id = try rig.create();
+    try rig.say(task_id, "Turn 01");
+    try rig.restart();
+    stuck.hold_title = true;
+    errdefer stuck.title_goes.set(io);
+    try rig.host.control.renameTask(task_id, "A name of my own");
+    for (0..3_000) |_| {
+        if (stuck.title_waiting.load(.acquire)) break;
+        try rig.pass();
+    } else return error.TitleNotWritten;
+    try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("two", task_id, .{ .text = "Turn 02" })).outcome);
+    return task_id;
+}
+
+test "a message for a conversation whose title MetaWork is writing waits for that, and is sent once" {
+    var rig: Rig = undefined;
+    const task_id = try messageDuringTitle(&rig);
+    defer rig.deinit();
+    defer stuck.title_goes.set(io);
+    const before = Rig.latestRun(rig.task(task_id));
+    for (0..100) |_| {
+        try rig.pass();
+        const waiting = rig.task(task_id).input_submissions.items;
+        try std.testing.expectEqual(1, waiting.len);
+        try std.testing.expectEqual(.waiting, waiting[0].state);
+        try std.testing.expectEqual(0, stuck.opens.load(.acquire));
+    }
+    stuck.title_goes.set(io);
+    try std.testing.expect(try rig.settled(task_id, "two", before));
+    try std.testing.expectEqual(1, stuck.opens.load(.acquire));
+    try std.testing.expectEqual(before + 1, Rig.latestRun(rig.task(task_id)));
+    try std.testing.expectEqual(0, rig.task(task_id).input_submissions.items.len);
+    try rig.provider.expectTurns("Turn 01,Turn 02");
+    try rig.expectConversation(&rig.binding(task_id).?.session_id, &.{ "Turn 01", "Turn 02" });
+    try std.testing.expectEqualStrings("A name of my own", rig.binding(task_id).?.synced.?.title);
+}
+
+test "a message does not wait for a title that never gets written, and can be sent again once it is" {
+    var rig: Rig = undefined;
+    const task_id = try messageDuringTitle(&rig);
+    defer rig.deinit();
+    defer stuck.title_goes.set(io);
+    const before = Rig.latestRun(rig.task(task_id));
+    try std.testing.expect(!try rig.settled(task_id, "two", before));
+    try std.testing.expect(stuck.title_waiting.load(.acquire));
+    const returned = &rig.task(task_id).input_submissions.items[0];
+    try std.testing.expectEqual(.shared_conversation_unavailable, returned.reason.?);
+    try std.testing.expectEqualStrings("Turn 02", returned.input.text.value);
+    try std.testing.expectEqual(before, Rig.latestRun(rig.task(task_id)));
+
+    stuck.title_goes.set(io);
+    _ = try rig.watch(task_id, Rig.canSend);
+    try rig.say(task_id, "Turn 03");
+    try rig.provider.expectTurns("Turn 01,Turn 03");
+}
+
 test "the approval mode of a shared Task changes while nobody has the conversation" {
     var rig: Rig = undefined;
     try rig.init();
@@ -2965,6 +3411,58 @@ test "a request nobody answers is taken back after its time, and nobody lets go 
     try rig.open();
     try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02" });
     try metacodes.close();
+    try metacodes.finish();
+}
+
+test "pressing twice to go on here asks the holder once, before the request is written and after" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const control = &rig.host.control;
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "Turn 01");
+    var metacodes = try rig.startElsewhere();
+    defer metacodes.deinit();
+    try rig.takeElsewhere(&metacodes, &id);
+    try metacodes.run(1, "Turn 02");
+    try std.testing.expectEqual(null, try metacodes.poll(arena, 0));
+    _ = try rig.watch(task_id, Rig.canTakeOver);
+
+    stuck.hold_request = true;
+    defer stuck.request_goes.set(io);
+    for (0..2) |_| {
+        try std.testing.expect(control.actOnShared(task_id, .take_over));
+        try std.testing.expectEqual(.asking, std.meta.activeTag(rig.task(task_id).sharing.viewer.takeover));
+    }
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (stuck.requests.load(.acquire) == 0) {
+        try rig.pass();
+        if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) return error.NeverAsked;
+    }
+    stuck.request_goes.set(io);
+    _ = try rig.watch(task_id, struct {
+        fn requesting(shown: *const Shown) bool {
+            return shown.state == .requesting;
+        }
+    }.requesting);
+    const first = rig.task(task_id).sharing.viewer.takeover.requesting.id;
+    for (0..2) |_| {
+        try std.testing.expect(control.actOnShared(task_id, .take_over));
+        for (0..5) |_| try rig.pass();
+        try std.testing.expectEqual(first, rig.task(task_id).sharing.viewer.takeover.requesting.id);
+    }
+
+    // The holder has that one request, and with it the conversation comes here.
+    const request_id = (try metacodes.poll(arena, 0)) orelse return error.NeverAsked;
+    try metacodes.yield(arena, request_id);
+    _ = try rig.watch(task_id, idle);
+    try std.testing.expectEqual(1, stuck.requests.load(.acquire));
+    try rig.say(task_id, "Turn 03");
+    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02", "Turn 03" });
     try metacodes.finish();
 }
 

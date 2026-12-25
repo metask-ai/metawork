@@ -3886,6 +3886,22 @@ test("Task metadata mutation acknowledgements are identity-checked and exact", (
       reason: null,
     },
   );
+  // The first message of a shared Task opens its Session: until then nothing
+  // is known of its MCP servers.
+  const unopened = {
+    accepted: true,
+    taskId: "3",
+    bindingEpoch: "7",
+    projectId: null,
+    mcpAuthority: null,
+    reason: null,
+  };
+  assert.deepEqual(decodeTaskCreateResult(unopened), unopened);
+  for (const field of ["taskId", "bindingEpoch"])
+    assert.throws(() => decodeTaskCreateResult({ ...unopened, [field]: null }));
+  assert.throws(() =>
+    decodeTaskCreateResult({ ...unopened, reason: "catalog_loading" }),
+  );
   assert.throws(
     () =>
       decodeTaskCreateResult({
