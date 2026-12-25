@@ -10520,11 +10520,11 @@ test "a model's remembered reasoning effort reaches every Task's next Run on it"
     const first = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
     const second = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
 
-    // Never chosen: the Run still sets the effort, and asks for the default.
+    // Never chosen: the Run asks for the default.
     _ = try runPreparedTask(&control, first, .{ .text = "never chosen" });
     try waitTaskRunSettled(&control, first, 0);
     try std.testing.expectEqual(@as(usize, 1), reasoningEffortUpdates());
-    try std.testing.expectEqual(@as(?[]const u8, null), fakeSessionEffort(0));
+    try std.testing.expectEqualStrings("max", fakeSessionEffort(0).?);
 
     // Chosen while working in the first Task, it reaches the second Task's next Run.
     try std.testing.expectEqual(models_contract.ReasoningEffortResult.accepted, control.setModelReasoningEffort(model, .low));
@@ -10540,7 +10540,7 @@ test "a model's remembered reasoning effort reaches every Task's next Run on it"
     try std.testing.expectEqualStrings("low", fakeSessionEffort(0).?);
     try std.testing.expectEqualStrings("low", fakeSessionEffort(1).?);
 
-    // A model that offers no choice asks for its default.
+    // A model that offers no choice is asked for no effort.
     _ = try control.selectTaskModel(second, taskModelSelectionInput(&control, 1, "fixture-model-2"));
     _ = try runPreparedTask(&control, second, .{ .text = "other model" });
     try waitTaskRunSettled(&control, second, 2);
@@ -10558,9 +10558,63 @@ test "a model's remembered reasoning effort reaches every Task's next Run on it"
     try records.expect(0, .@"task.reasoning_effort_update_failed", .warn, .{ .task_id = first, .origin = "internal", .@"error" = "CoreCallFailed" });
 }
 
-test "a scheduled Task's Run uses the effort remembered for its model" {
+test "each Run asks for the effort the menu shows chosen, whatever the catalog declares" {
     fake_core.reset();
     const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const Stage = struct { default: []const u8, choose: ?models_contract.ReasoningEffort = null, expected: models_contract.ReasoningEffort };
+    const stages = [_]Stage{
+        // Never chosen: no default, reasoning off by default, and a default
+        // that comes later and then changes.
+        .{ .default = "", .expected = .high },
+        .{ .default = ",\"default_effort\":\"none\"", .expected = .high },
+        .{ .default = ",\"default_effort\":\"max\"", .expected = .max },
+        .{ .default = ",\"default_effort\":\"low\"", .expected = .low },
+        // Chosen: no default takes its place.
+        .{ .default = "", .choose = .max, .expected = .max },
+        .{ .default = ",\"default_effort\":\"low\"", .expected = .max },
+    };
+    var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+        .worker_count = 1,
+        .queue_capacity = 1,
+        .max_tasks = 1,
+        .max_runs_per_task = stages.len,
+    }, productControlConfiguration());
+    defer control.deinit();
+    var vault: TaskModelsVault = .{};
+    try control.startCustomProviders(fixture.models_ports.testing.files(root), vault.port());
+    defer control.stopCustomProviders();
+    try installControlExecution(&control);
+    try installReasoningCatalog(&control);
+    const task_id = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+    for (stages, 0..) |stage, index| {
+        const body = try std.fmt.allocPrint(std.testing.allocator,
+            \\{{"object":"list","has_more":false,"data":[{{"id":"fixture-model","object":"model","type":"model","display_name":"Fixture model","capabilities":{{"endpoints":{{"messages":{{"supported":true}}}},"reasoning":{{"supported":true,"efforts":["low","high","max"]{s}}}}}}}]}}
+        , .{stage.default});
+        defer std.testing.allocator.free(body);
+        try product_control.TestSupport.refreshMetaskCatalogResponse(&control, body);
+        if (stage.choose) |effort| try std.testing.expectEqual(models_contract.ReasoningEffortResult.accepted, control.setModelReasoningEffort(
+            .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" },
+            effort,
+        ));
+        try std.testing.expectEqual(stage.expected, control.modelsView().providers[0].models[0].reasoning_effort.?.selected);
+        _ = try runPreparedTask(&control, task_id, .{ .text = "go on" });
+        try waitTaskRunSettled(&control, task_id, index);
+        try std.testing.expectEqual(index + 1, reasoningEffortUpdates());
+        try std.testing.expectEqualStrings(@tagName(stage.expected), fakeSessionEffort(0).?);
+    }
+}
+
+test "a scheduled Task's Run uses the effort the menu shows chosen for its model" {
+    fake_core.reset();
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 2 });
     defer {
         shutdownTestComposition(runtime) catch unreachable;
         deinitTestComposition(runtime);
@@ -10576,7 +10630,7 @@ test "a scheduled Task's Run uses the effort remembered for its model" {
     var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
         .worker_count = 1,
         .queue_capacity = 1,
-        .max_tasks = 1,
+        .max_tasks = 2,
         .max_scheduled_tasks = 1,
         .max_runs_per_task = 1,
     }, .{
@@ -10593,10 +10647,6 @@ test "a scheduled Task's Run uses the effort remembered for its model" {
     defer control.stopCustomProviders();
     try installControlExecution(&control);
     try installReasoningCatalog(&control);
-    try std.testing.expectEqual(models_contract.ReasoningEffortResult.accepted, control.setModelReasoningEffort(
-        .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" },
-        .high,
-    ));
     const schedule_id = try control.createScheduledTask(.{
         .title = "Morning summary",
         .model_selection = newTaskModelSelectionInput(&control, "fixture-model"),
@@ -10604,10 +10654,20 @@ test "a scheduled Task's Run uses the effort remembered for its model" {
         .input = "Summarize",
         .recurrence = .{ .once = .{ .at_unix_seconds = 2_000 } },
     });
-    const task_id = try control.runScheduledTaskNow(schedule_id, 1);
-    try waitTaskRunSettled(&control, task_id, 0);
+    // Never chosen: the model's default.
+    const first = try control.runScheduledTaskNow(schedule_id, 1);
+    try waitTaskRunSettled(&control, first, 0);
     try std.testing.expectEqual(@as(usize, 1), reasoningEffortUpdates());
-    try std.testing.expectEqualStrings("high", fakeSessionEffort(0).?);
+    try std.testing.expectEqualStrings("max", fakeSessionEffort(0).?);
+
+    try std.testing.expectEqual(models_contract.ReasoningEffortResult.accepted, control.setModelReasoningEffort(
+        .{ .source_id = models_contract.metask_source_id, .model_id = "fixture-model" },
+        .high,
+    ));
+    const second = try control.runScheduledTaskNow(schedule_id, 1);
+    try waitTaskRunSettled(&control, second, 0);
+    try std.testing.expectEqual(@as(usize, 2), reasoningEffortUpdates());
+    try std.testing.expectEqualStrings("high", fakeSessionEffort(1).?);
 }
 
 test "Task model selection save failure preserves installed execution and unknown blocks new admission" {

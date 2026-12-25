@@ -508,9 +508,9 @@ pub const OperationEffects = struct {
     schedule_tool: ?agent.ScheduledTasksInput = null,
     /// Borrowed only during prepareRun; never retained by PreparedRun or a worker.
     model_target: ?models_contract.SourceCandidateInput = null,
-    /// The effort Models remembers for the model this Run uses, while the
-    /// catalog offers it; null asks for the model's default. Every Run sets
-    /// it on the Session, since a restored Session carries none.
+    /// The effort the menu shows chosen for the model this Run uses; null
+    /// for a model that offers no choice, which keeps its own default. Every
+    /// Run sets it on the Session, since a restored Session carries none.
     reasoning_effort: ?models_contract.ReasoningEffort = null,
     /// The user instruction files as this turn's start found them. Borrowed
     /// only during prepareRun; null when the caller prepared none.

@@ -293,10 +293,10 @@ export const reasoningEfforts = [
   "max",
 ] as const;
 export type ReasoningEffort = (typeof reasoningEfforts)[number];
-/** The efforts a Metask model offers, in catalog order, and the one Host shows chosen. */
+/** The efforts a Metask model offers, in catalog order, and the one its next Run uses. */
 export type ReasoningEffortChoice = {
   efforts: ReasoningEffort[];
-  selected: ReasoningEffort | null;
+  selected: ReasoningEffort;
 };
 export type ReasoningEffortResult = {
   accepted: boolean;
