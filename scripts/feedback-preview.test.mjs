@@ -30,6 +30,7 @@ const tool = (name, connector = {}) => ({
   name,
   mcpToolName: null,
   connectorNamespace: null,
+  approvalRequestId: null,
   ...connector,
 });
 

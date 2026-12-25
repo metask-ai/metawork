@@ -74,6 +74,7 @@ function generation(order, state, values = {}) {
     errorDetail: null,
     mcpToolName: null,
     connectorNamespace: null,
+    approvalRequestId: null,
     id: `call-${order}`,
     order: String(order),
     name: "GenerateImage",

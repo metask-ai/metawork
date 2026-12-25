@@ -10,6 +10,7 @@ import {
 import type {
   RunActivity,
   RunFileChanges,
+  ProcessStep,
   ProcessToolKind,
   ToolView,
 } from "../../contracts/contracts.ts";
@@ -461,7 +462,7 @@ function targetLabel(
     kind,
     target,
     connectorNamespace,
-  }: NonNullable<ProcessSegment["firstTool"]>,
+  }: Pick<ProcessStep, "kind" | "target" | "connectorNamespace">,
   names: ConnectorNames,
   t: I18nValue["t"],
 ) {
@@ -498,10 +499,10 @@ function groupTitle(
     ]
       .filter(Boolean)
       .join(" · ");
-  if (count === 1 && s.firstTool)
+  if (count === 1 && s.lastTool)
     return [
-      t(keyFor(s.firstTool.kind, "completed")),
-      targetLabel(s.firstTool, names, t),
+      t(keyFor(s.lastTool.kind, "completed")),
+      targetLabel(s.lastTool, names, t),
     ]
       .filter(Boolean)
       .join(" ");

@@ -10145,6 +10145,10 @@ pub const TestSupport = if (builtin.is_test) struct {
     pub const officeOpen = @import("file_readers.zig").testOfficeOpen;
     pub const attachment_images = product_attachment.testing;
     pub const viewFixture = testRuntime;
+    /// The same working Run 7 of Task 3, on a store of the caller's.
+    pub const workingFixture = testRuntimeWith;
+    pub const applyWorkingEvent = applyProcessFixture;
+    pub const recordAnswerFixture = recordAnswer;
 
     pub fn snapshotProgress(control: *const Runtime) struct { id: u64, produced: usize } {
         return .{ .id = control.snapshot.plan.id, .produced = control.snapshot.plan.produced };
@@ -18006,10 +18010,10 @@ test "a connector's tool carries the name its server gives it, matched by its ca
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
     defer parsed.deinit();
     const segment = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object.get("process").?.object.get("segments").?.array.items[0].object;
-    inline for (.{ .{ "firstTool", "qa__stamp" }, .{ "running", longest } }) |expected| {
+    inline for (.{ .{ "running", longest }, .{ "lastTool", null } }) |expected| {
         const tool = segment.get(expected[0]).?.object;
         try std.testing.expectEqualStrings("mcp", tool.get("kind").?.string);
-        try std.testing.expectEqualStrings(expected[1], tool.get("target").?.string);
+        if (@as(?[]const u8, expected[1])) |name| try std.testing.expectEqualStrings(name, tool.get("target").?.string) else try std.testing.expect(tool.get("target").? == .null);
         try std.testing.expectEqualStrings("demo", tool.get("connectorNamespace").?.string);
     }
 }
@@ -18074,12 +18078,11 @@ test "a connector tool's name hides a credential, also one learned while it wait
     try std.testing.expectEqual(0, run.pending_mcp_tool_names.capacity);
 }
 
-test "45 continuous tools expose the running call in the third compact group" {
+test "45 continuous calls are one group that says what they did and what runs" {
     var limits = testLimits();
     limits.max_history_bytes = 1024 * 1024;
     var control = try testRuntimeWithLimits(limits, .{});
     defer control.deinit();
-    // The leading thinking block shares the first group without consuming a tool slot.
     try applyProcessFixture(&control, "{\"thinking_chunk\":\"choose\"}");
     for (1..45) |i| try applyLongRunTool(&control, 3, 7, i, "ok", false);
     try applyProcessFixture(&control, "{\"tool_start\":{\"id\":\"last\",\"name\":\"Edit\",\"input\":\"{\\\"file_path\\\":\\\"x.md\\\"}\"}}");
@@ -18089,21 +18092,227 @@ test "45 continuous tools expose the running call in the third compact group" {
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
     defer parsed.deinit();
     const segments = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object.get("process").?.object.get("segments").?.array.items;
-    try std.testing.expectEqual(3, segments.len);
-    for (segments, 0..) |segment, i| {
-        const group = segment.object;
-        try std.testing.expectEqual(if (i == 2) @as(i64, 4) else 20, group.get("tools").?.object.get("read").?.integer);
-        try std.testing.expectEqual(@intFromBool(i == 0), group.get("thinking").?.integer);
-        try std.testing.expectEqualStrings("read", group.get("firstTool").?.object.get("kind").?.string);
-        try std.testing.expectEqual(@intFromBool(i == 2), group.get("runningCount").?.integer);
-        if (i != 2) try std.testing.expect(group.get("running").? == .null);
+    try std.testing.expectEqual(1, segments.len);
+    const group = segments[0].object;
+    try std.testing.expectEqualStrings("1", group.get("firstOrder").?.string);
+    try std.testing.expectEqualStrings("46", group.get("lastOrder").?.string);
+    try std.testing.expectEqual(1, group.get("thinking").?.integer);
+    try std.testing.expectEqual(44, group.get("tools").?.object.get("read").?.integer);
+    try std.testing.expectEqual(1, group.get("tools").?.object.get("edit").?.integer);
+    try std.testing.expectEqual(44, group.get("completed").?.object.get("read").?.integer);
+    try std.testing.expect(group.get("completed").?.object.get("edit") == null);
+    try std.testing.expectEqualStrings("running", group.get("lastTool").?.object.get("state").?.string);
+    try std.testing.expectEqual(1, group.get("runningCount").?.integer);
+    const running = group.get("running").?.object;
+    try std.testing.expectEqualStrings("46", running.get("order").?.string);
+    try std.testing.expectEqualStrings("x.md", running.get("target").?.string);
+}
+
+/// One finished call, with the files its result names.
+fn applyStep(control: *Runtime, id: []const u8, name: []const u8, input: []const u8, files: []const []const u8, failed: bool) !void {
+    const Reference = struct { locator: struct { workspace_path: []const u8 }, title: []const u8 = "", kind: []const u8 = "file" };
+    var references: [4]Reference = undefined;
+    for (files, references[0..files.len]) |path, *reference| reference.* = .{ .locator = .{ .workspace_path = path } };
+    const start = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .tool_start = .{ .id = id, .name = name, .input = input } }, .{});
+    defer std.testing.allocator.free(start);
+    try applyProcessFixture(control, start);
+    const result = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .tool_result = .{ .id = id, .name = name, .input = input, .content = "done", .is_error = failed, .elapsed_ms = 1, .file_refs = references[0..files.len] } }, .{});
+    defer std.testing.allocator.free(result);
+    try applyProcessFixture(control, result);
+}
+
+/// The one Run's groups as the Renderer reads them.
+fn expectProcessGroups(control: *Runtime, expected: []const struct { completed: []const u8, changed: []const u8, last: []const u8 }) !void {
+    var storage: [128 * 1024]u8 = undefined;
+    const view = try control.writeViewFixture(&storage, .{ .task_id = 3 });
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
+    defer parsed.deinit();
+    const segments = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object.get("process").?.object.get("segments").?.array.items;
+    try std.testing.expectEqual(expected.len, segments.len);
+    for (segments, expected) |segment, group| {
+        inline for (.{ .{ "completed", group.completed }, .{ "changedFiles", group.changed } }) |field| {
+            const actual = try std.json.Stringify.valueAlloc(std.testing.allocator, segment.object.get(field[0]).?, .{});
+            defer std.testing.allocator.free(actual);
+            try std.testing.expectEqualStrings(field[1], actual);
+        }
+        const last = segment.object.get("lastTool").?.object;
+        var storage_last: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(group.last, try std.fmt.bufPrint(&storage_last, "{s} {s}", .{ last.get("kind").?.string, last.get("state").?.string }));
     }
-    const last = segments[2].object;
-    try std.testing.expectEqualStrings("42", last.get("firstOrder").?.string);
-    try std.testing.expectEqualStrings("46", last.get("lastOrder").?.string);
-    try std.testing.expectEqual(1, last.get("tools").?.object.get("edit").?.integer);
-    try std.testing.expectEqualStrings("46", last.get("running").?.object.get("order").?.string);
-    try std.testing.expectEqualStrings("x.md", last.get("running").?.object.get("target").?.string);
+}
+
+test "a process group counts what succeeded, a file once, and says how its last call ended" {
+    var control = try testRuntime();
+    defer control.deinit();
+    // The page is written, checked, corrected twice and read again.
+    try applyStep(&control, "write", "Write", "{}", &.{"page.html"}, false);
+    try applyStep(&control, "check", "Bash", "{\"command\":\"check\"}", &.{}, true);
+    try expectProcessGroups(&control, &.{.{ .completed = "{\"write\":1}", .changed = "[{\"kind\":\"write\",\"path\":\"page.html\"}]", .last = "bash failed" }});
+    try applyStep(&control, "edit-1", "Edit", "{}", &.{"page.html"}, false);
+    try applyStep(&control, "edit-2", "Edit", "{}", &.{"page.html"}, false);
+    try applyStep(&control, "read-1", "Read", "{}", &.{"page.html"}, false);
+    try applyStep(&control, "read-2", "Read", "{}", &.{"page.html"}, false);
+    try applyStep(&control, "again", "Bash", "{\"command\":\"check\"}", &.{}, false);
+    try applyStep(&control, "style", "Edit", "{}", &.{"style.css"}, false);
+    // A change that failed changed nothing.
+    try applyStep(&control, "failed", "Edit", "{}", &.{"other.css"}, true);
+    const two = "[{\"kind\":\"write\",\"path\":\"page.html\"},{\"kind\":\"edit\",\"path\":\"style.css\"}]";
+    try expectProcessGroups(&control, &.{.{ .completed = "{\"write\":1,\"read\":1,\"bash\":1,\"edit\":1}", .changed = two, .last = "edit failed" }});
+    // Past two files only their number is told.
+    try applyStep(&control, "third", "Edit", "{}", &.{"third.css"}, false);
+    try expectProcessGroups(&control, &.{.{ .completed = "{\"write\":1,\"read\":1,\"bash\":1,\"edit\":2}", .changed = "[]", .last = "edit completed" }});
+}
+
+test "a process group names no changed file it cannot name whole" {
+    for ([_][]const []const u8{ &.{}, &.{ "a.css", "b.css" }, &.{"SECRET-KEY.css"}, &.{"d/" ** 512 ++ "x"} }) |files| {
+        var control = try testRuntime();
+        defer control.deinit();
+        try applyStep(&control, "named", "Write", "{}", &.{"page.html"}, false);
+        try applyStep(&control, "unnamed", "Edit", "{}", files, false);
+        try expectProcessGroups(&control, &.{.{ .completed = "{\"write\":1,\"edit\":1}", .changed = "[]", .last = "edit completed" }});
+    }
+}
+
+test "many groups of long paths stop naming files at their budget and still tell their number" {
+    var limits = testLimits();
+    limits.max_history_bytes = 8 * 1024 * 1024;
+    limits.max_snapshot_bytes = (Limits{}).max_snapshot_bytes;
+    limits.max_file_ref_field_bytes = 8192;
+    var control = try testRuntimeWithLimits(limits, .{});
+    defer control.deinit();
+    const long = "d" ** 1000;
+    const groups = 300;
+    for (0..groups * 2) |index| {
+        var id: [16]u8 = undefined;
+        var path: [1024]u8 = undefined;
+        try applyStep(&control, try std.fmt.bufPrint(&id, "write-{d}", .{index}), "Write", "{}", &.{try std.fmt.bufPrint(&path, "{s}/{d}", .{ long, index })}, false);
+    }
+    // Every two calls follow a text of their own.
+    for (control.testTaskSlots()[0].?.durable.runs[0].?.tools, 0..) |*slot, index| if (slot.*) |*tool| {
+        tool.after_output_count = @intCast(index / 2);
+    };
+    const storage = try std.testing.allocator.alloc(u8, 4 * 1024 * 1024);
+    defer std.testing.allocator.free(storage);
+    const view = try control.writeViewFixture(storage, .{ .task_id = 3 });
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
+    defer parsed.deinit();
+    const process = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object.get("process").?;
+    const segments = process.object.get("segments").?.array.items;
+    try std.testing.expectEqual(groups, segments.len);
+    var named: usize = 0;
+    var bytes: usize = 0;
+    for (segments, 0..) |segment, index| {
+        try std.testing.expectEqual(2, segment.object.get("completed").?.object.get("write").?.integer);
+        const files = segment.object.get("changedFiles").?.array.items;
+        if (files.len == 0) continue;
+        // Both or none, and never one after a group that went without.
+        try std.testing.expectEqual(2, files.len);
+        try std.testing.expectEqual(named, index);
+        named += 1;
+        for (files) |file| bytes += file.object.get("path").?.string.len;
+    }
+    try std.testing.expect(named > 0 and named < groups);
+    try std.testing.expect(bytes <= task_test_view.run_changed_file_source_bytes);
+    const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, process, .{});
+    defer std.testing.allocator.free(encoded);
+    try std.testing.expect(encoded.len < 256 * 1024);
+}
+
+test "a file handed over divides no process group" {
+    var control = try testRuntime();
+    defer control.deinit();
+    const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
+    try applyStep(&control, "write", "Write", "{}", &.{"page.html"}, false);
+    var delivered = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"verified\",\"is_error\":false}}");
+    defer delivered.deinit();
+    try attachTestReceipts(&delivered, &.{try testOutputReceipt(1, "page.html", 10, .file)});
+    try control.applyEvent(&delivered);
+    try std.testing.expect(run.outputs.items[0].anchor != null);
+    try applyStep(&control, "after", "Read", "{}", &.{"notes.md"}, false);
+    try expectProcessGroups(&control, &.{.{ .completed = "{\"write\":1,\"deliver_file\":1,\"read\":1}", .changed = "[{\"kind\":\"write\",\"path\":\"page.html\"}]", .last = "read completed" }});
+}
+
+/// An answered request of the Run, recorded before its call is reported; the
+/// call is the one `applyStep` reports under the same id.
+fn recordAnswer(control: *Runtime, request_id: u64, state: task_test_state.UiRecordState, call: []const u8, tool: []const u8, arguments: []const u8) *UiRecord {
+    const task = control.testTaskSlots()[0].?;
+    const run = &task.durable.runs[0].?;
+    var record: UiRecord = .{ .request_id = request_id, .run_id = run.id, .order = run.next_activity_order, .kind = .permission, .state = state, .answered_by = if (state == .unanswered) null else .user };
+    run.next_activity_order += 1;
+    var request = testPermissionRequest(tool, arguments);
+    request.tool_call_id = call;
+    task_testing.fillUiRecord(&record, request, &.{});
+    const slot = &task.durable.ui_history[task.durable.ui_history_next];
+    slot.* = record;
+    task.durable.ui_history_next += 1;
+    task.durable.ui_history_count += 1;
+    return &slot.*.?;
+}
+
+test "a call names the request that asked about it, whatever another call looks like" {
+    var control = try testRuntime();
+    defer control.deinit();
+    const long = "{\"file_path\":\"page.html\",\"content\":\"" ++ "x" ** 2048;
+    const check = "{\"command\":\"check\"}";
+    // A batch asks about each of its calls before the first one starts. The
+    // record keeps the start of the arguments, which both writes share.
+    _ = recordAnswer(&control, 11, .allowed_once, "one", "Write", long ++ "a\"}");
+    _ = recordAnswer(&control, 12, .denied, "two", "Bash", check);
+    _ = recordAnswer(&control, 13, .allowed_once, "three", "Bash", check);
+    // From before a record kept its call: nothing is inferred.
+    recordAnswer(&control, 14, .allowed_once, "four", "Bash", check).tool_call = null;
+    // A write like the first one that nobody asked about comes before it.
+    try applyStep(&control, "unasked", "Write", long ++ "b\"}", &.{}, false);
+    try applyStep(&control, "one", "Write", long ++ "a\"}", &.{}, false);
+    try applyStep(&control, "two", "Bash", check, &.{}, true);
+    try applyStep(&control, "three", "Bash", check, &.{}, false);
+    try applyStep(&control, "four", "Bash", check, &.{}, false);
+    try expectStepRequests(&control, &.{ null, "11", "12", "13", null });
+}
+
+test "a call the conversation says did not run is no part of the work around it" {
+    for ([_]task_test_state.UiRecordState{ .denied, .denied_session, .unanswered }) |refusal| for ([_]bool{ true, false }) |refused_first| {
+        var control = try testRuntime();
+        defer control.deinit();
+        const check = "{\"command\":\"check\"}";
+        _ = recordAnswer(&control, 21, if (refused_first) refusal else .allowed_once, "one", "Bash", check);
+        _ = recordAnswer(&control, 22, if (refused_first) .allowed_once else refusal, "two", "Bash", check);
+        // Both are reported, the refused one as failed.
+        try applyStep(&control, "one", "Bash", check, &.{}, refused_first);
+        try applyStep(&control, "two", "Bash", check, &.{}, !refused_first);
+        try expectStepRequests(&control, &.{ "21", "22" });
+        try expectProcessGroups(&control, &.{.{ .completed = "{\"bash\":1}", .changed = "[]", .last = "bash completed" }});
+    };
+    // A call asked about again goes by the last answer.
+    for ([_][2]task_test_state.UiRecordState{ .{ .allowed_once, .denied }, .{ .denied, .allowed_once } }) |answers| {
+        var control = try testRuntime();
+        defer control.deinit();
+        const ran = answers[1] == .allowed_once;
+        for (answers, 24..) |answer, id| _ = recordAnswer(&control, id, answer, "one", "Bash", "{}");
+        try applyStep(&control, "one", "Bash", "{}", &.{}, !ran);
+        try expectStepRequests(&control, &.{"25"});
+        if (ran) try expectProcessGroups(&control, &.{.{ .completed = "{\"bash\":1}", .changed = "[]", .last = "bash completed" }}) else try expectProcessGroups(&control, &.{});
+    }
+    // One recorded before its call was kept counts as any that failed.
+    var control = try testRuntime();
+    defer control.deinit();
+    recordAnswer(&control, 23, .denied, "one", "Bash", "{}").tool_call = null;
+    try applyStep(&control, "one", "Bash", "{}", &.{}, true);
+    try expectProcessGroups(&control, &.{.{ .completed = "{}", .changed = "[]", .last = "bash failed" }});
+}
+
+/// The request each call of the one Run names, in the order of the calls.
+fn expectStepRequests(control: *Runtime, expected: []const ?[]const u8) !void {
+    const storage = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(storage);
+    const page = try control.writeProcessPage(storage, 3, 7, 0, null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, page.json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(expected.len, parsed.value.array.items.len);
+    for (expected, parsed.value.array.items) |request, entry| {
+        const actual = entry.object.get("approvalRequestId").?;
+        if (request) |id| try std.testing.expectEqualStrings(id, actual.string) else try std.testing.expect(actual == .null);
+    }
 }
 
 fn expectBashProcessGroups(control: *Runtime, expected_counts: []const i64, expected_approvals: usize) !void {
@@ -18251,7 +18460,7 @@ test "tool started after a classified final stays after the answer" {
     var storage: [96 * 1024]u8 = undefined;
     const snapshot = try control.writeViewFixture(&storage, .{ .task_id = 3 });
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"segments\":[{\"afterOutputCount\":1,") != null);
-    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"firstTool\":{\"kind\":\"read\",\"target\":null,\"connectorNamespace\":null}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"lastTool\":{\"order\":\"1\",\"kind\":\"read\",\"target\":null,\"connectorNamespace\":null,\"state\":\"running\"}") != null);
 }
 
 test "tools reserve the continued output slot before a withheld suffix becomes visible" {
@@ -18294,7 +18503,7 @@ test "thinking uses chunk clocks and anchors before a continued final response" 
     defer parsed.deinit();
     const group = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object.get("process").?.object.get("segments").?.array.items[0].object;
     try std.testing.expectEqual(0, group.get("afterOutputCount").?.integer);
-    try std.testing.expect(group.get("firstTool").? == .null);
+    try std.testing.expect(group.get("lastTool").? == .null);
     try std.testing.expectEqualStrings("5000", group.get("thinkingElapsedMs").?.string);
     const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
     try std.testing.expectEqual(@as(?u64, 5000), run.thinking.items[0].elapsed_ms);
@@ -21076,7 +21285,7 @@ test "Bash presentation interprets only bounded known evidence and sanitizes dec
             named.order = std.math.maxInt(u64);
             named.after_output_count = std.math.maxInt(u32);
             var writer = std.Io.Writer.fixed(&storage);
-            try task_test_view.writeToolPageEntry(&writer, control.liveViewText().task(), &named, true);
+            try task_test_view.writeToolPageEntry(&writer, control.liveViewText().task(), &named, std.math.maxInt(u64), true);
             try std.testing.expect(writer.end <= tool_snapshot_overhead + json_string_expansion * (named.id.len + named.name.len +
                 named.mcp_tool_name.?.len + named.input.len + named.progress.len + named.content.len));
         }
@@ -24057,15 +24266,15 @@ test "a Run keeps all 1000 Tool records and a cold restore reads the same ones" 
         defer parsed.deinit();
         const process = parsed.value.object.get("tasks").?.array.items[0].object.get("runs").?.array.items[0].object.get("process").?;
         const segments = process.object.get("segments").?.array.items;
-        try std.testing.expectEqual(50, segments.len);
-        for (segments, 0..) |segment, i| {
-            try std.testing.expectEqual(20, segment.object.get("tools").?.object.get("read").?.integer);
-            try std.testing.expectEqual(i * 20 + 1, try std.fmt.parseInt(usize, segment.object.get("firstOrder").?.string, 10));
-            try std.testing.expectEqual((i + 1) * 20, try std.fmt.parseInt(usize, segment.object.get("lastOrder").?.string, 10));
-        }
+        try std.testing.expectEqual(1, segments.len);
+        try std.testing.expectEqual(1000, segments[0].object.get("tools").?.object.get("read").?.integer);
+        try std.testing.expectEqualStrings("1", segments[0].object.get("firstOrder").?.string);
+        try std.testing.expectEqualStrings("1000", segments[0].object.get("lastOrder").?.string);
         const summary = try std.json.Stringify.valueAlloc(std.testing.allocator, process, .{});
         defer std.testing.allocator.free(summary);
-        try std.testing.expect(summary.len < 256 * segments.len);
+        // However many calls, they read as one line of facts, not as their
+        // records.
+        try std.testing.expect(summary.len < 512);
         for ([_]usize{ 33, 1000 }) |position| {
             const entry = records.entry(position);
             var expected: [32]u8 = undefined;

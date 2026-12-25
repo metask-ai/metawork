@@ -322,6 +322,7 @@ function technicalTool(overrides = {}) {
     errorDetail: null,
     mcpToolName: null,
     connectorNamespace: null,
+    approvalRequestId: null,
     input: "",
     progress: "",
     content: "",
@@ -8499,6 +8500,7 @@ function connectorCall(overrides = {}) {
     name: connectorAlias,
     mcpToolName: "qa_stamp",
     connectorNamespace: "mw310qa",
+    approvalRequestId: null,
     ...overrides,
   });
 }
@@ -18065,6 +18067,10 @@ function runWithProcess(segments, overrides = {}) {
   };
   return value;
 }
+/** A step as a group's `lastTool` names it. */
+function step(order, kind, target, state = "completed") {
+  return { order, kind, target, connectorNamespace: null, state };
+}
 const thoughtGroup = {
   afterOutputCount: 0,
   firstOrder: "1",
@@ -18073,7 +18079,9 @@ const thoughtGroup = {
   failed: 0,
   unfinished: 0,
   thinking: 1,
-  firstTool: null,
+  completed: {},
+  changedFiles: [],
+  lastTool: null,
   thinkingElapsedMs: "0",
   runningCount: 0,
   running: null,
@@ -18093,11 +18101,8 @@ for (const afterOutputCount of [undefined, 1]) {
           afterOutputCount: 1,
           thinking: 0,
           tools: { bash: 1 },
-          firstTool: {
-            kind: "bash",
-            target: "Run the approval order fixture",
-            connectorNamespace: null,
-          },
+          completed: { bash: 1 },
+          lastTool: step("2", "bash", "Run the approval order fixture"),
         },
       ],
       { output: { ...run().output, commentary: [commentary], response } },
@@ -18182,11 +18187,8 @@ test("a completed image turn shows elapsed time and keeps both tool groups in on
         afterOutputCount: 1,
         thinking: 0,
         tools: { generate_image: 3 },
-        firstTool: {
-          kind: "generate_image",
-          target: null,
-          connectorNamespace: null,
-        },
+        completed: { generate_image: 3 },
+        lastTool: step("3", "generate_image", null),
       },
       {
         ...thoughtGroup,
@@ -18195,11 +18197,8 @@ test("a completed image turn shows elapsed time and keeps both tool groups in on
         afterOutputCount: 2,
         thinking: 0,
         tools: { read: 2 },
-        firstTool: {
-          kind: "read",
-          target: "west-lake.png",
-          connectorNamespace: null,
-        },
+        completed: { read: 1 },
+        lastTool: step("6", "read", "west-lake.png"),
       },
     ],
     {
@@ -18289,11 +18288,7 @@ test("tool failure details omit thinking text and duration from the process page
       lastOrder: "2",
       tools: { read: 1 },
       failed: 1,
-      firstTool: {
-        kind: "read",
-        target: "release.md",
-        connectorNamespace: null,
-      },
+      lastTool: step("2", "read", "release.md", "failed"),
       thinkingElapsedMs: "5000",
     },
   ]);
@@ -18344,7 +18339,8 @@ test("a tool started after final remains visible after the answer without an ear
     lastOrder: "2",
     thinking: 0,
     tools: { read: 1 },
-    firstTool: { kind: "read", target: "late.md", connectorNamespace: null },
+    completed: { read: 1 },
+    lastTool: step("2", "read", "late.md"),
   };
   const r = runWithProcess([thoughtGroup, late]);
   const view = render(taskContentElement(task({ runs: [r] })));
@@ -18361,7 +18357,8 @@ test("running groups keep their summaries while the last active tool is the curr
     firstOrder: String(n),
     lastOrder: String(n + 19),
     tools: { read: 20 },
-    firstTool: { kind: "read", target: "first", connectorNamespace: null },
+    completed: { read: 19 },
+    lastTool: step(String(n + 19), "read", "last-" + n),
     thinking: 0,
     runningCount: 1,
     running: {
@@ -18438,11 +18435,8 @@ test("a long tool run after commentary keeps its group and action line, then fol
     lastOrder: "2",
     thinking: 0,
     tools: { read: 1, bash: 1 },
-    firstTool: {
-      kind: "read",
-      target: "package.json",
-      connectorNamespace: null,
-    },
+    completed: { read: 1 },
+    lastTool: step("2", "bash", "npm test", "running"),
     runningCount: 1,
     running: {
       order: "2",
@@ -18452,7 +18446,13 @@ test("a long tool run after commentary keeps its group and action line, then fol
       startedAtMs: null,
     },
   };
-  const finished = { ...live, runningCount: 0, running: null };
+  const finished = {
+    ...live,
+    completed: { read: 1, bash: 1 },
+    lastTool: step("2", "bash", "npm test"),
+    runningCount: 0,
+    running: null,
+  };
   const output = {
     commentary: [commentary],
     response: "",
@@ -18554,7 +18554,7 @@ test("stopped, interrupted and failed runs summarize unfinished tool groups", ()
       firstOrder: "2",
       lastOrder: "2",
       tools: { edit: 1 },
-      firstTool: { kind: "edit", target: "file", connectorNamespace: null },
+      lastTool: step("2", "edit", "file", "running"),
       thinking: 0,
       unfinished: 1,
     };

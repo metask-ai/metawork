@@ -163,6 +163,7 @@ pub const testing = if (builtin.is_test) struct {
     pub const findTask = Runtime.testing.findTask;
     pub const findTaskConst = Runtime.testing.findTaskConst;
     pub const slots = Runtime.testing.slots;
+    pub const fillUiRecord = Runtime.testing.fillUiRecord;
     pub const SessionBinding = agent_session.Binding;
     pub const SessionBindingState = agent_session.BindingState;
     pub const agent_session_module = agent_session;

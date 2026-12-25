@@ -588,6 +588,7 @@ test("the conversation, its fault notice and the report's preview follow a conne
       name: alias,
       mcpToolName: "qa_stamp",
       connectorNamespace: "mw310qa",
+      approvalRequestId: null,
       bash: null,
       presentation: null,
       errorDetail: `User denied ${alias}`,

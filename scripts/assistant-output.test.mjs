@@ -56,7 +56,7 @@ test("a denied operation keeps its output slot before later commentary and tools
     [],
     [],
     [],
-    [{ firstOrder: "2", afterOutputCount: 2, firstTool: { kind: "bash" } }],
+    [{ firstOrder: "2", afterOutputCount: 2, lastTool: { kind: "bash" } }],
     [{ requestId: "1", order: "1", afterOutputCount: 1, toolName: "Write" }],
   );
   assert.deepEqual(
@@ -77,18 +77,18 @@ test("a denied operation keeps its output slot before later commentary and tools
 
 test("a handled step reads under the process group whose range holds its order", () => {
   const segments = [
-    { firstOrder: "1", lastOrder: "1", afterOutputCount: 0, firstTool: null },
+    { firstOrder: "1", lastOrder: "1", afterOutputCount: 0, lastTool: null },
     {
       firstOrder: "3",
       lastOrder: "5",
       afterOutputCount: 0,
-      firstTool: { kind: "bash" },
+      lastTool: { kind: "bash" },
     },
     {
       firstOrder: "8",
       lastOrder: "10",
       afterOutputCount: 1,
-      firstTool: { kind: "write" },
+      lastTool: { kind: "write" },
     },
   ];
   const handled = ["2", "4", "6", "12"].map((order) => ({
@@ -825,7 +825,7 @@ function processSegment(order, anchor) {
     lastOrder: order,
     afterOutputCount: anchor,
     tools: { read: 1 },
-    firstTool: { kind: "read", target: null },
+    lastTool: { kind: "read", target: null },
     failed: 0,
     unfinished: 0,
     thinking: 0,
@@ -973,7 +973,7 @@ test("a user interjection stays visible before the single completed fold", () =>
     lastOrder: order,
     afterOutputCount: anchor,
     tools: { read: 1 },
-    firstTool: { kind: "read", target: null },
+    lastTool: { kind: "read", target: null },
     failed: 0,
     unfinished: 0,
     thinking: 0,

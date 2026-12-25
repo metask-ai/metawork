@@ -40,6 +40,41 @@ function fixtureKind(name = "") {
   return hostKinds.get(name) ?? "other";
 }
 
+const fileKinds = new Set(["read", "write", "edit"]);
+const changes = (kind) => kind === "write" || kind === "edit";
+/** The one file a record names, as the Host reads it from its references. */
+function stepFile(tool) {
+  const paths = new Set(
+    (tool.fileRefs ?? []).map((reference) => reference.displayPath),
+  );
+  return paths.size === 1 ? [...paths][0] : null;
+}
+/** What a group's calls achieved, a file once under its first call. */
+function completedSteps(group) {
+  const completed = {};
+  const changedFiles = [];
+  const seen = new Set();
+  let named = true;
+  for (const tool of group) {
+    if (tool.state !== "completed") continue;
+    const kind = fixtureKind(tool.name);
+    const path = fileKinds.has(kind) ? stepFile(tool) : null;
+    if (path !== null) {
+      const key = `${changes(kind)}:${path}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+    }
+    completed[kind] = (completed[kind] ?? 0) + 1;
+    if (!changes(kind)) continue;
+    if (path === null) named = false;
+    else changedFiles.push({ kind, path });
+  }
+  return {
+    completed,
+    changedFiles: named && changedFiles.length <= 2 ? changedFiles : [],
+  };
+}
+
 /** The Run as a task page carries it: summary and references, no records. */
 export function withToolSummary(run) {
   const tools = (run.tools ?? [])
@@ -56,6 +91,7 @@ export function withToolSummary(run) {
     const open = group.filter((tool) => tool.state === "running");
     const running = run.terminal ? [] : open;
     const describe = (tool) => ({
+      order: tool.order,
       kind: fixtureKind(tool.name),
       connectorNamespace: tool.connectorNamespace ?? null,
       target:
@@ -71,7 +107,8 @@ export function withToolSummary(run) {
       firstOrder: group[0].order,
       lastOrder: group.at(-1).order,
       tools: counts,
-      firstTool: describe(group[0]),
+      ...completedSteps(group),
+      lastTool: { ...describe(group.at(-1)), state: group.at(-1).state },
       failed: group.filter((tool) => tool.state === "failed").length,
       unfinished: run.terminal ? open.length : 0,
       thinking: 0,
@@ -80,7 +117,6 @@ export function withToolSummary(run) {
       running: running.length
         ? {
             ...describe(running[0]),
-            order: running[0].order,
             startedAtMs: null,
           }
         : null,

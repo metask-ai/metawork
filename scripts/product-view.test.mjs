@@ -51,7 +51,7 @@ test("process groups accept every Host tool kind, including ManageMcp in flight"
     const [group] =
       decodeAppSnapshot(view).taskPage.task.runs[0].process.segments;
     assert.deepEqual(group.tools, { [kind]: 1 });
-    assert.equal(group.firstTool.kind, kind);
+    assert.equal(group.lastTool.kind, kind);
     assert.equal(group.running.kind, kind);
   }
   process.segments = [{ ...segment, tools: { future_tool: 2 } }];
@@ -67,7 +67,7 @@ test("a connector's calls decode with the names the Host kept for them", () => {
     return decodeAppSnapshot(view).taskPage.task.runs[0].process.segments[0];
   };
   assert.deepEqual(decode(connectorSegment), connectorSegment);
-  for (const entry of ["firstTool", "running"]) {
+  for (const entry of ["lastTool", "running"]) {
     const { connectorNamespace: ignored, ...without } = connectorSegment[entry];
     assert.throws(() => decode({ ...connectorSegment, [entry]: without }));
     assert.throws(() =>

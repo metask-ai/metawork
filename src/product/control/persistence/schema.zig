@@ -41,6 +41,7 @@ pub const migrations: []const sql.Migration = &.{
     .{ .version = 36, .name = "audio_outputs", .sql = @embedFile("migrations/0036_audio_outputs.sql") },
     .{ .version = 37, .name = "message_quotes", .sql = @embedFile("migrations/0037_message_quotes.sql") },
     .{ .version = 38, .name = "run_context_compacted", .sql = @embedFile("migrations/0038_run_context_compacted.sql") },
+    .{ .version = 39, .name = "requested_calls", .sql = @embedFile("migrations/0039_requested_calls.sql") },
 };
 
 pub const codec = @import("codec.zig");

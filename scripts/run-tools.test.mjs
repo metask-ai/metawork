@@ -36,6 +36,7 @@ function tool(order, state = "completed", overrides = {}) {
     errorDetail: null,
     mcpToolName: null,
     connectorNamespace: null,
+    approvalRequestId: null,
     id: `tool-${order}`,
     order: String(order),
     name: "Read",

@@ -734,7 +734,7 @@ export function deriveRunReadingFlow(
   handled: readonly HandledOperation[] = [],
 ): RunReadingEntry[] {
   const parts = deriveAssistantOutputParts(runId, output);
-  const toolSegments = segments.filter((segment) => segment.firstTool);
+  const toolSegments = segments.filter((segment) => segment.lastTool);
   // A handled step reads under the process group whose range holds its
   // order; a request before its group's first tool reads under that group,
   // and one after every group under the last.
