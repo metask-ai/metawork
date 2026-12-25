@@ -69,6 +69,9 @@
 //!     again and never leave: a wedged child whose pipe fills up.
 //!   * `--report-hang` -- if the process still runs after the times
 //!     `HangReport` names, say where its threads are, on stderr.
+//!   * `--trace-turns` -- for one investigation: note what this process is
+//!     asked, and say it on stderr with the stacks of its threads once a file
+//!     `tell-<n>` is in the data root.
 //!   * `--exercise-mcp` -- before applying an MCP configuration, drive each
 //!     member's transport the way AgentCore drives a connector: open, an
 //!     exchange whose answer is echoed back, one carrying a secret, one its
@@ -88,6 +91,7 @@ const agent_link = @import("metawork_agent_link");
 const lifecycle_fixture = @import("lifecycle_fixture");
 const starvation = @import("starvation");
 const HangReport = @import("hang_report").HangReport;
+const turn_trace = @import("turn_trace");
 
 const agent = lifecycle_fixture.lifecycle;
 
@@ -114,6 +118,7 @@ pub const linger_flag = "--linger";
 pub const hang_before_hello_flag = "--hang-before-hello=";
 pub const stop_reading_flag = "--stop-reading";
 pub const report_hang_flag = "--report-hang";
+pub const trace_turns_flag = "--trace-turns";
 /// Once a Session has opened, every allocation the execution half's server
 /// makes fails, as on a machine that has run out of commit: the next one,
 /// registering that Session, ends the process for want of memory.
@@ -155,6 +160,7 @@ const Flags = struct {
     hang_before_hello_ms: u64 = 0,
     stop_reading: bool = false,
     report_hang: bool = false,
+    trace_turns: bool = false,
     refuse_memory_after_open: bool = false,
     session_id_floor: u64 = 0,
 };
@@ -198,6 +204,7 @@ fn readFlags(init: std.process.Init) Flags {
         if (std.mem.eql(u8, argument, linger_flag)) flags.linger = true;
         if (std.mem.eql(u8, argument, stop_reading_flag)) flags.stop_reading = true;
         if (std.mem.eql(u8, argument, report_hang_flag)) flags.report_hang = true;
+        if (std.mem.eql(u8, argument, trace_turns_flag)) flags.trace_turns = true;
         if (std.mem.eql(u8, argument, refuse_memory_after_open_flag)) flags.refuse_memory_after_open = true;
         if (std.mem.startsWith(u8, argument, spawn_grandchild_flag))
             flags.grandchild_pid_path = init.gpa.dupe(u8, argument[spawn_grandchild_flag.len..]) catch null;
@@ -227,6 +234,127 @@ pub const large_message_limits: agent_link.MessageLimits = .{
     .response = 4 << 20,
     .ui_request = 1 << 16,
     .ui_response = 1 << 16,
+};
+
+/// `--trace-turns`.
+const Traced = struct {
+    const wire = lifecycle_fixture.wire;
+    var api: wire.ApiV1 = undefined;
+    var session_api: wire.SessionApiV1 = undefined;
+    var control_api: wire.SessionControlApiV1 = undefined;
+    var run_input: wire.SessionRunInputFnV1 = undefined;
+    var run_input_constrained: wire.SessionRunInputConstrainedFnV1 = undefined;
+    var create_session: wire.SessionCreateFnV1 = undefined;
+    var restore_session: wire.SessionRestoreFnV1 = undefined;
+    var on_event: wire.OnEventFnV1 = undefined;
+    var runtime: ?*agent.Runtime = null;
+    var woken: agent.EventReadyNotifier = undefined;
+
+    /// AgentCore's own table, but for the call a Run is made with and the
+    /// callback its events come through.
+    fn engine() ?*const wire.ApiV1 {
+        const real = (lifecycle_fixture.sdk.Api.discover() catch return null).raw;
+        api = real.*;
+        session_api = real.session.?.*;
+        run_input = session_api.run_input.?;
+        session_api.run_input = runInput;
+        if (session_api.run_input_constrained) |constrained| {
+            run_input_constrained = constrained;
+            session_api.run_input_constrained = runInputConstrained;
+        }
+        create_session = session_api.create.?;
+        session_api.create = create;
+        api.session = &session_api;
+        control_api = real.session_control.?.*;
+        restore_session = control_api.restore.?;
+        control_api.restore = restore;
+        api.session_control = &control_api;
+        return &api;
+    }
+
+    fn create(owner: ?*wire.RuntimeHandle, config: ?*const wire.SessionCreateConfigV1, callbacks: ?*const wire.SessionCallbacksV1, session: ?*?*wire.SessionHandle, diagnostic: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        var noted = noteEvents(callbacks.?);
+        return create_session(owner, config, &noted, session, diagnostic);
+    }
+
+    fn restore(owner: ?*wire.RuntimeHandle, config: ?*const wire.SessionRestoreConfigV1, callbacks: ?*const wire.SessionCallbacksV1, session: ?*?*wire.SessionHandle, report: ?*wire.OwnedBytesV1, diagnostic: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        var noted = noteEvents(callbacks.?);
+        return restore_session(owner, config, &noted, session, report, diagnostic);
+    }
+
+    /// Every Session has the same one.
+    fn noteEvents(callbacks: *const wire.SessionCallbacksV1) wire.SessionCallbacksV1 {
+        on_event = callbacks.on_event.?;
+        var noted = callbacks.*;
+        noted.on_event = event;
+        return noted;
+    }
+
+    fn event(context: ?*anyopaque, run: ?*const wire.RunContextV1, json: wire.BytesViewV1) callconv(.c) u32 {
+        const bytes = if (json.ptr) |start| start[0..@intCast(json.len)] else "";
+        turn_trace.note("AgentCore tells {d} bytes, {d} wait: {s}", .{ bytes.len, waiting(), bytes[0..@min(bytes.len, 34)] });
+        const slot = turn_trace.enter("the event callback");
+        const status = on_event(context, run, json);
+        turn_trace.leave("the event callback", slot);
+        return status;
+    }
+
+    fn waiting() usize {
+        return if (runtime) |value| value.events.stats().count else 0;
+    }
+
+    fn runInput(session: ?*wire.SessionHandle, run_id: u64, input: ?*const wire.RunInputV1, given: ?*const wire.RunOptionsV1, result: ?*wire.RunResultV1, diagnostic: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        const slot = enterCore(run_id);
+        const status = run_input(session, run_id, input, given, result, diagnostic);
+        leaveCore(slot, run_id, status);
+        return status;
+    }
+
+    fn runInputConstrained(session: ?*wire.SessionHandle, run_id: u64, input: ?*const wire.RunInputV1, given: ?*const wire.RunOptionsV1, constraints: ?*const wire.RunConstraintsV1, result: ?*wire.RunResultV1, diagnostic: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        const slot = enterCore(run_id);
+        const status = run_input_constrained(session, run_id, input, given, constraints, result, diagnostic);
+        leaveCore(slot, run_id, status);
+        return status;
+    }
+
+    fn enterCore(run_id: u64) ?*turn_trace.Open {
+        turn_trace.note("AgentCore is given Run {d}", .{run_id});
+        return turn_trace.enter("AgentCore");
+    }
+
+    fn leaveCore(slot: ?*turn_trace.Open, run_id: u64, status: u32) void {
+        turn_trace.leave("AgentCore", slot);
+        turn_trace.note("AgentCore is done with Run {d}: {d}", .{ run_id, status });
+    }
+
+    fn notifier(real: agent.EventReadyNotifier) agent.EventReadyNotifier {
+        woken = real;
+        return .{ .context = null, .notify_fn = notify };
+    }
+
+    fn notify(_: ?*anyopaque) agent.EventReadyNotification {
+        turn_trace.wokenOnce();
+        return woken.notify();
+    }
+
+    fn tellWhenAsked(io: std.Io, data_root: []const u8) void {
+        for (1..100) |number| {
+            var storage: [std.fs.max_path_bytes]u8 = undefined;
+            const path = std.fmt.bufPrint(&storage, "{s}/tell-{d}", .{ data_root, number }) catch return;
+            while (true) {
+                if (std.Io.Dir.cwd().access(io, path, .{})) |_| break else |_| {}
+                std.Io.sleep(io, .fromMilliseconds(200), .awake) catch return;
+            }
+            std.debug.print("turn trace: exec has {d} events waiting to be forwarded\n", .{waiting()});
+            turn_trace.tell("exec");
+            var stacks: HangReport = .{ .io = io, .name = "the execution process", .engine = @intFromPtr(&lifecycle_fixture.sdk.metask_agentcore_get_api) };
+            stacks.started = .now(io, .awake);
+            stacks.atOnce();
+            if (number != 1) continue;
+            std.Io.sleep(io, .fromSeconds(4), .awake) catch return;
+            stacks.atOnce();
+        }
+    }
 };
 
 /// The fake Core's Runtime, made the way the application makes the real one.
@@ -290,7 +418,7 @@ const FakeRuntime = struct {
         var limits: agent.Limits = .{
             .log_sink = logging.sink(),
             .max_sessions = 8,
-            .event_ready_notifier = notifier,
+            .event_ready_notifier = if (self.flags.trace_turns) Traced.notifier(notifier) else notifier,
             .session_id_floor = self.flags.session_id_floor,
         };
         if (self.flags.canonical_core) if (self.shared) |shared| {
@@ -298,10 +426,11 @@ const FakeRuntime = struct {
             limits.shared_sessions = .{ .directory = shared.place(), .writer_product = "metawork", .write_patterns = shared.closed };
         };
         const runtime = if (self.flags.canonical_core)
-            agent.Runtime.init(self.io, std.heap.c_allocator, limits) catch return null
+            (if (self.flags.trace_turns) agent.Runtime.initWithApi(self.io, std.heap.c_allocator, Traced.engine() orelse return null, limits) else agent.Runtime.init(self.io, std.heap.c_allocator, limits)) catch return null
         else
             lifecycle_fixture.createTestRuntime(limits) catch return null;
         self.runtime = runtime;
+        if (self.flags.trace_turns) Traced.runtime = runtime;
         if (self.flags.fail_catalog_release) lifecycle_fixture.fake_core.catalog_release_failures = 1;
         var runtime_port = runtime.runtimePort();
         if (self.flags.exercise_mcp or self.flags.exercise_effects or self.flags.crash_in_run or self.flags.hold_every_run or self.flags.refuse_memory_after_open) {
@@ -314,6 +443,7 @@ const FakeRuntime = struct {
             hold_every_run = self.flags.hold_every_run;
             runtime_port.vtable = &exercising_vtable;
         }
+        if (self.flags.trace_turns) runtime_port = turn_trace.around(runtime_port);
         return .{ .port = runtime_port, .context = self, .shutdown_fn = shutdown };
     }
 
@@ -701,6 +831,10 @@ pub fn main(init: std.process.Init) !void {
     // Never stopped: whatever main does from here on ends the process.
     var hang_report: HangReport = .{ .io = init.io, .name = "the execution process" };
     if (flags.report_hang) try hang_report.start();
+    if (flags.trace_turns) if (flags.data_root) |data_root| {
+        const teller = try std.Thread.spawn(.{}, Traced.tellWhenAsked, .{ init.io, data_root });
+        teller.detach();
+    };
     if (flags.hang_before_hello_ms != 0)
         std.Io.sleep(init.io, .fromMilliseconds(@intCast(flags.hang_before_hello_ms)), .awake) catch {};
     const version = init.environ_map.get("METAWORK_EXEC_LINK_VERSION") orelse "fixture-0";
