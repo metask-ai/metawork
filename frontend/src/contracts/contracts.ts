@@ -1895,6 +1895,8 @@ export type TaskView = {
     selectionRevision: string;
     state: "committed" | "outcome_unknown";
   } | null;
+  /** The effort of the Task's next Run; null when its model offers none. */
+  reasoningEffort: ReasoningEffort | null;
   modelSelectionAvailability: TaskModelSelectionAvailability;
   /** Null until this process creates the Session or a Run replaces its MCP selection. */
   mcpAuthority: TaskMcpAuthority | null;
@@ -2988,6 +2990,9 @@ export type TaskModelSelectionResult =
       selectionRevision: null;
       reason: TaskModelSelectionReason;
     };
+export type TaskReasoningEffortResult =
+  | { accepted: true; taskId: string; reason: null }
+  | { accepted: false; taskId: string; reason: TaskModelSelectionReason };
 export type TaskCompactReason =
   | "binding_changed"
   | "binding_unavailable"

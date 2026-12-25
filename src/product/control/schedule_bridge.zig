@@ -310,7 +310,7 @@ pub fn prepareScheduledAdmission(
     // The catalog generation the due-time judgment admitted, under the
     // Task's own admission.
     const selection: NewTaskModelSelectionInput = .{ .target = input.model_ref, .expected_source_generation = input.source_generation, .expected_catalog_generation = input.catalog_generation };
-    var task = try self.prepareTaskInWorkspaceInternal(workspace.id, workspace.epoch, selection, null, null, .{ .noninteractive = taskModeFromSchedule(input.permission_profile) }, true, .schedule);
+    var task = try self.prepareTaskInWorkspaceInternal(workspace.id, workspace.epoch, selection, null, null, null, .{ .noninteractive = taskModeFromSchedule(input.permission_profile) }, true, .schedule);
     var task_live = true;
     errdefer if (task_live) task.rollback(self);
     self.workspace.setAutomaticOwner(workspace.id, task.id());

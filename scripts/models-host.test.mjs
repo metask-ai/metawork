@@ -212,7 +212,7 @@ async function renderModels(ctx) {
     view,
     /** Chooses an effort for `option`, as the composer asks for it. */
     selectEffort: (option, effort) =>
-      view.result.current.effort.select(option, effort),
+      view.result.current.effort.select(option, effort, null),
   };
 }
 

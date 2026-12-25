@@ -827,6 +827,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.cancel_attachment_receive, .function = cancelAttachmentReceive },
             .{ .name = commands.set_approval_mode, .function = setApprovalMode },
             .{ .name = commands.select_task_model, .function = selectTaskModel },
+            .{ .name = commands.set_task_reasoning_effort, .function = setTaskReasoningEffort },
             .{ .name = commands.restore_task, .function = restoreTask },
             .{ .name = commands.retry_session_close, .function = retrySessionClose },
             .{ .name = commands.compact, .function = compactTask },
@@ -5577,6 +5578,36 @@ pub const Dispatcher = struct {
             revision,
             null,
         );
+    }
+
+    fn setTaskReasoningEffort(
+        context: *anyopaque,
+        invocation: native_sdk.bridge.Invocation,
+        output: []u8,
+    ) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.TaskReasoningEffort, invocation.request.payload);
+        defer parsed.deinit();
+        const task_id = parsed.value.taskId.value;
+        const target: models_contract.ModelRef = .{
+            .source_id = parsed.value.modelRef.sourceId.value,
+            .model_id = parsed.value.modelRef.modelId.value,
+        };
+        if (task_id == 0 or !target.valid()) return error.InvalidBridgePayload;
+        const refused: ?[]const u8 = refused: {
+            (try self.requireProductControl()).selectTaskReasoningEffort(task_id, target, parsed.value.reasoningEffort) catch |err|
+                break :refused product_control.taskModelSelectionRejection(err) orelse return err;
+            break :refused null;
+        };
+        self.notifyCommitted();
+        var writer = std.Io.Writer.fixed(output);
+        writer.print("{{\"accepted\":{},\"taskId\":\"{d}\",\"reason\":", .{ refused == null, task_id }) catch return error.NoSpaceLeft;
+        std.json.Stringify.value(refused, .{}, &writer) catch return error.NoSpaceLeft;
+        writer.writeByte('}') catch return error.NoSpaceLeft;
+        return writer.buffered();
     }
 
     fn compactTask(
@@ -10974,6 +11005,19 @@ test "Dispatcher validates authority before domain calls and preserves committed
         );
         const answer = native_dispatcher.dispatch(effort_request, source, &response);
         try std.testing.expect(std.mem.indexOf(u8, answer, case.answer) != null);
+    }
+    // The same for one Task's own: a refusal names the Task and why.
+    for ([_]struct { payload: []const u8, answer: []const u8 }{
+        .{ .payload = "{\"taskId\":\"99\",\"modelRef\":{\"sourceId\":\"metask\",\"modelId\":\"fixture-model\"},\"reasoningEffort\":\"high\"}", .answer = "{\"accepted\":false,\"taskId\":\"99\",\"reason\":\"task_unavailable\"}" },
+        .{ .payload = "{\"taskId\":\"99\",\"modelRef\":{\"sourceId\":\"metask\",\"modelId\":\"fixture-model\"},\"reasoningEffort\":\"none\"}", .answer = "\"handler_failed\"" },
+        .{ .payload = "{\"taskId\":\"99\",\"modelRef\":{\"sourceId\":\"metask\",\"modelId\":\"fixture-model\"},\"reasoningEffort\":null}", .answer = "\"handler_failed\"" },
+        .{ .payload = "{\"taskId\":\"0\",\"modelRef\":{\"sourceId\":\"metask\",\"modelId\":\"fixture-model\"},\"reasoningEffort\":\"high\"}", .answer = "\"handler_failed\"" },
+        .{ .payload = "{\"taskId\":\"99\",\"modelRef\":{\"sourceId\":\"metask\",\"modelId\":\"\"},\"reasoningEffort\":\"high\"}", .answer = "\"handler_failed\"" },
+        .{ .payload = "{\"taskId\":\"99\",\"reasoningEffort\":\"high\"}", .answer = "\"handler_failed\"" },
+    }) |case| {
+        var request_storage: [256]u8 = undefined;
+        const request = try std.fmt.bufPrint(&request_storage, "{{\"id\":\"task-effort\",\"command\":\"metawork.tasks.setReasoningEffort\",\"payload\":{s}}}", .{case.payload});
+        try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(request, source, &response), case.answer) != null);
     }
     harness.on_main_thread = false;
     _ = native_dispatcher.dispatch(

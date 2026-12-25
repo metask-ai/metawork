@@ -670,6 +670,15 @@ pub const TaskModelSelection = struct {
     expectedSourceGeneration: []const u8,
     expectedCatalogGeneration: []const u8,
 };
+/// The effort chosen in a Task for `modelRef`, the model of its next Run.
+pub const TaskReasoningEffort = struct {
+    taskId: WireId,
+    modelRef: struct {
+        sourceId: WireText,
+        modelId: WireText,
+    },
+    reasoningEffort: models_contract.ReasoningEffort,
+};
 pub const TaskRestore = struct {
     taskId: []const u8,
     expectedBindingEpoch: []const u8,

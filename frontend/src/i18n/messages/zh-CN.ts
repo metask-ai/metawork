@@ -48,6 +48,8 @@ export const zhCN: Record<MessageId, string> = {
   "model_picker.vip_locked": "当前等级暂不可用",
   "model_picker.effort_unavailable": "这个推理强度现在不能设置。",
   "model_picker.effort_not_saved": "推理强度没有保存，仍按原来的设置。",
+  "model_picker.effort_unconfirmed":
+    "推理强度的保存结果尚未确认，请恢复任务历史后再发送。",
   "model_picker.effort_read_failed":
     "暂时无法读取已保存的推理强度，这次不能更改。原文件没有改动，请重启 MetaWork 再试。",
   "task.project_change_body": "更改所属项目会保留这条会话的工作目录。",

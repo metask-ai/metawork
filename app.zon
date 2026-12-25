@@ -201,6 +201,7 @@
             .{ .name = "metawork.tasks.stop", .origins = .{"zero://app"} },
             .{ .name = "metawork.tasks.setApprovalMode", .origins = .{"zero://app"} },
             .{ .name = "metawork.tasks.selectModel", .origins = .{"zero://app"} },
+            .{ .name = "metawork.tasks.setReasoningEffort", .origins = .{"zero://app"} },
             .{ .name = "metawork.tasks.restore", .origins = .{"zero://app"} },
             .{ .name = "metawork.tasks.retrySessionClose", .origins = .{"zero://app"} },
             .{ .name = "metawork.tasks.compact", .origins = .{"zero://app"} },

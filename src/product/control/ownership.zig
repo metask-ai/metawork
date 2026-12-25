@@ -203,6 +203,8 @@ pub const task_port = [_]PortMethod{
     .{ .name = "openTask", .category = .command },
     .{ .name = "planRetry", .category = .command },
     .{ .name = "prepareModelIntent", .category = .command },
+    .{ .name = "prepareReasoningEffort", .category = .command },
+    .{ .name = "reasoningEffortChoice", .category = .query },
     .{ .name = "receiveEditedInput", .category = .command },
     .{ .name = "receiveInputReplacingRetry", .category = .command },
     .{ .name = "rejectInput", .category = .command },

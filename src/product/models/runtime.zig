@@ -1249,26 +1249,41 @@ pub const Runtime = struct {
         self.writeMetaskRecord();
     }
 
-    /// What a Run on this model asks AgentCore for: the effort the menu shows
-    /// chosen, or none for a model that offers no choice.
-    pub fn reasoningEffortToApply(self: *const Runtime, target: contract.ModelRef) ?contract.ReasoningEffort {
+    /// What the current catalog offers for this model; nothing for a Custom
+    /// Provider's.
+    fn reasoningChoices(self: *const Runtime, target: contract.ModelRef) contract.ReasoningEffortChoices {
         self.assertMainThread();
-        if (!std.mem.eql(u8, target.source_id, contract.metask_source_id)) return null;
-        const public_catalog = self.metask_public_catalog orelse return null;
-        return public_catalog.reasoningChoices(target.model_id).selected(
-            contract.rememberedReasoningEffort(self.reasoning_efforts.items, target.model_id),
-        );
+        if (!std.mem.eql(u8, target.source_id, contract.metask_source_id)) return .{};
+        const public_catalog = self.metask_public_catalog orelse return .{};
+        return public_catalog.reasoningChoices(target.model_id);
     }
 
-    /// Remembers the effort a Metask model is chosen at, for every Task's
-    /// later Runs on it. The current catalog must offer it. Each write keeps
-    /// only the models that catalog still lists; one that fails leaves what
-    /// was remembered.
+    /// What a Run on this model asks AgentCore for, and the menu shows
+    /// selected, where a person chose `chosen` or nothing. None for a model
+    /// that offers no choice.
+    pub fn reasoningEffortToApply(self: *const Runtime, target: contract.ModelRef, chosen: ?contract.ReasoningEffort) ?contract.ReasoningEffort {
+        return self.reasoningChoices(target).selected(chosen);
+    }
+
+    pub fn offersReasoningEffort(self: *const Runtime, target: contract.ModelRef, effort: contract.ReasoningEffort) bool {
+        return self.reasoningChoices(target).offers(effort);
+    }
+
+    /// The effort last chosen for this model, for a new Task, a Task switched
+    /// to it or a new plan to start with. Copied as chosen, offered now or not.
+    pub fn lastReasoningEffort(self: *const Runtime, target: contract.ModelRef) contract.KeptReasoningEffort {
+        self.assertMainThread();
+        if (!std.mem.eql(u8, target.source_id, contract.metask_source_id)) return .unset;
+        return .of(contract.rememberedReasoningEffort(self.reasoning_efforts.items, target.model_id));
+    }
+
+    /// Remembers the effort a Metask model was last chosen at. The current
+    /// catalog must offer it. Each write keeps only the models that catalog
+    /// still lists; one that fails leaves what was remembered.
     pub fn setReasoningEffort(self: *Runtime, target: contract.ModelRef, effort: contract.ReasoningEffort) contract.ReasoningEffortResult {
         self.assertMainThread();
-        if (!std.mem.eql(u8, target.source_id, contract.metask_source_id)) return .unavailable;
-        const public_catalog = self.metask_public_catalog orelse return .unavailable;
-        if (!public_catalog.reasoningChoices(target.model_id).offers(effort)) return .unavailable;
+        if (!self.offersReasoningEffort(target, effort)) return .unavailable;
+        const public_catalog = self.metask_public_catalog.?;
         if (contract.rememberedReasoningEffort(self.reasoning_efforts.items, target.model_id) == effort) return .accepted;
         const store = if (self.efforts_store) |*value| value else return .read_failed;
         var next = self.nextReasoningEfforts(public_catalog, target.model_id, effort) catch |err| {
@@ -4400,11 +4415,16 @@ fn testSelectedEffort(runtime: *Runtime, model_id: []const u8) ?contract.Reasoni
     unreachable;
 }
 
+/// What a new Task on `target` would ask AgentCore for.
+fn testLastEffort(runtime: *Runtime, target: contract.ModelRef) ?contract.ReasoningEffort {
+    return runtime.reasoningEffortToApply(target, runtime.lastReasoningEffort(target).chosen());
+}
+
 fn testReadEfforts(dir: std.Io.Dir) ![]u8 {
     return dir.readFileAlloc(std.testing.io, config_file.Config.reasoning_efforts.fileName(), std.testing.allocator, .limited(4096));
 }
 
-test "a model's reasoning effort is remembered for every Task and only where its catalog offers it" {
+test "a model's last chosen reasoning effort is remembered, and only where its catalog offers it" {
     var fixture: MetaskCatalogFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -4419,16 +4439,16 @@ test "a model's reasoning effort is remembered for every Task and only where its
     // Never chosen: the menu shows the default, a Run asks for it, and
     // nothing is remembered.
     try std.testing.expectEqual(@as(?contract.ReasoningEffort, .max), testSelectedEffort(runtime, "kimi"));
-    try std.testing.expectEqual(@as(?contract.ReasoningEffort, .max), runtime.reasoningEffortToApply(kimi));
+    try std.testing.expectEqual(@as(?contract.ReasoningEffort, .max), testLastEffort(runtime, kimi));
     try std.testing.expectEqual(@as(usize, 0), runtime.reasoning_efforts.items.len);
     try std.testing.expectError(error.FileNotFound, testReadEfforts(fixture.tmp.dir));
     try std.testing.expectEqual(@as(?contract.ReasoningEffort, null), testSelectedEffort(runtime, "plain"));
 
     try std.testing.expectEqual(contract.ReasoningEffortResult.accepted, runtime.setReasoningEffort(kimi, .low));
     try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), testSelectedEffort(runtime, "kimi"));
-    try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), runtime.reasoningEffortToApply(kimi));
+    try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), testLastEffort(runtime, kimi));
     // Models do not share a choice.
-    try std.testing.expectEqual(@as(?contract.ReasoningEffort, .high), runtime.reasoningEffortToApply(hy4));
+    try std.testing.expectEqual(@as(?contract.ReasoningEffort, .high), testLastEffort(runtime, hy4));
     {
         const saved = try testReadEfforts(fixture.tmp.dir);
         defer std.testing.allocator.free(saved);
@@ -4462,7 +4482,7 @@ test "a model's reasoning effort is remembered for every Task and only where its
         .@"error" = "Failed",
         .origin = @tagName(log.storageFailureOrigin(error.Failed)),
     });
-    try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), runtime.reasoningEffortToApply(kimi));
+    try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), testLastEffort(runtime, kimi));
     try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), testSelectedEffort(runtime, "kimi"));
     fixture.runtime.efforts_store.?.commit_fault = .none;
     // One nobody could confirm is remembered when the file holds it.
@@ -4473,12 +4493,12 @@ test "a model's reasoning effort is remembered for every Task and only where its
         var interrupted: config_file.testing.Interrupted = .{ .inner = files, .left = 0, .unconfirmed = true };
         file.files = interrupted.files();
         try std.testing.expectEqual(contract.ReasoningEffortResult.accepted, runtime.setReasoningEffort(kimi, .high));
-        try std.testing.expectEqual(@as(?contract.ReasoningEffort, .high), runtime.reasoningEffortToApply(kimi));
+        try std.testing.expectEqual(@as(?contract.ReasoningEffort, .high), testLastEffort(runtime, kimi));
     }
 
     // Kimi leaves the catalog: it asks for nothing, and the next write forgets it.
     try std.testing.expect(try fixture.complete(fixture.begin(.user, 17, 1).outcome.started, &reasoning_catalog_without_kimi, 1));
-    try std.testing.expectEqual(@as(?contract.ReasoningEffort, null), runtime.reasoningEffortToApply(kimi));
+    try std.testing.expectEqual(@as(?contract.ReasoningEffort, null), testLastEffort(runtime, kimi));
     try std.testing.expectEqual(contract.ReasoningEffortResult.accepted, runtime.setReasoningEffort(hy4, .low));
     {
         const saved = try testReadEfforts(fixture.tmp.dir);
@@ -4496,8 +4516,8 @@ test "a model's reasoning effort is remembered for every Task and only where its
     runtime.metask_credentials = fixture.credentials.port();
     _ = runtime.followMetaskPrincipal("principal", 17);
     try std.testing.expect(try fixture.complete(fixture.begin(.due, 17, 2).outcome.started, &reasoning_catalog, 2));
-    try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), runtime.reasoningEffortToApply(hy4));
-    try std.testing.expectEqual(@as(?contract.ReasoningEffort, .max), runtime.reasoningEffortToApply(kimi));
+    try std.testing.expectEqual(@as(?contract.ReasoningEffort, .low), testLastEffort(runtime, hy4));
+    try std.testing.expectEqual(@as(?contract.ReasoningEffort, .max), testLastEffort(runtime, kimi));
 }
 
 test "a damaged reasoning-efforts file is set aside and the next choice starts an empty table" {

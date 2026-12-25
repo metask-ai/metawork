@@ -2070,6 +2070,21 @@ test("a catalog model's reasoning effort is Host's offered efforts and its choic
   }
 });
 
+test("a Task shows the effort of its next Run, or none", () => {
+  for (const reasoningEffort of [null, "minimal", "medium", "max"]) {
+    const candidate = clone(fixture);
+    candidate.tasks[0].reasoningEffort = reasoningEffort;
+    assert.deepEqual(decodeAppSnapshot(candidate), candidate);
+  }
+  for (const reasoningEffort of [undefined, "none", "unset", "", 1]) {
+    const candidate = clone(fixture);
+    if (reasoningEffort === undefined)
+      delete candidate.tasks[0].reasoningEffort;
+    else candidate.tasks[0].reasoningEffort = reasoningEffort;
+    assert.throws(() => decodeAppSnapshot(candidate));
+  }
+});
+
 test("model metadata rejects missing fields, coercion and overflowing limits", () => {
   const changes = [
     (model) => {

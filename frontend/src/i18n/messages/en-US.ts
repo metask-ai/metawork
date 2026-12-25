@@ -52,6 +52,8 @@ export const enUS = {
     "This reasoning effort can't be set right now.",
   "model_picker.effort_not_saved":
     "The reasoning effort wasn't saved; the previous one still applies.",
+  "model_picker.effort_unconfirmed":
+    "It isn't confirmed that the reasoning effort was saved. Recover the task history before you send.",
   "model_picker.effort_read_failed":
     "Your saved reasoning effort cannot be read right now, so it cannot be changed. The original file was not changed. Restart MetaWork to try again.",
   "task.project_change_body":
