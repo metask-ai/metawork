@@ -1126,6 +1126,15 @@ pub const ProjectionEffects = struct {
     ) ProjectionAuthority {
         return self.authority_fn(self.context, query);
     }
+
+    /// What opens the files of a Task whose Workspace is still the one its
+    /// history names; null when none may be opened.
+    fn fileOpen(self: ProjectionEffects, external: ProjectionAuthority) ?task_view.FileOpen {
+        if (!external.workspace_identity_exact or external.shutting_down) return null;
+        var open = self.file_open orelse return null;
+        open.root = external.workspace_root;
+        return open;
+    }
 };
 
 pub const ProcessPageState = enum { ready, missing };
@@ -5387,7 +5396,7 @@ pub const Runtime = struct {
                 .compact_blocker = compactBlocker(task, external.shutting_down, recovery, effects.checkpoint_health),
                 .text = effects.text,
                 .output_path_validator = if (external.workspace_identity_exact and !external.shutting_down) effects.output_path_validator else null,
-                .file_open = if (external.workspace_identity_exact and !external.shutting_down) effects.file_open else null,
+                .file_open = effects.fileOpen(external),
                 .catalog = effects.catalog,
                 .scratch = self.allocator,
                 .pending_ui = .{
@@ -5703,7 +5712,7 @@ pub const Runtime = struct {
                 .{ .accepts_input = self.inputAcceptanceReason(task, external, effects.max_pending_inputs_per_task) == null },
                 effects.now_ms,
                 if (external.workspace_identity_exact and !external.shutting_down) effects.output_path_validator else null,
-                if (external.workspace_identity_exact and !external.shutting_down) effects.file_open else null,
+                effects.fileOpen(external),
                 self.allocator,
                 self.allocator,
             );
@@ -5764,7 +5773,7 @@ pub const Runtime = struct {
             .compact_blocker = compactBlocker(task, external.shutting_down, recovery, effects.checkpoint_health),
             .text = effects.text,
             .output_path_validator = if (external.workspace_identity_exact and !external.shutting_down) effects.output_path_validator else null,
-            .file_open = if (external.workspace_identity_exact and !external.shutting_down) effects.file_open else null,
+            .file_open = effects.fileOpen(external),
             .catalog = effects.catalog,
             .scratch = self.allocator,
             .pending_ui = .{ .context = &pending_ui_context, .write_fn = writePendingUiProjection },

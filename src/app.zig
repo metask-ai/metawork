@@ -2467,7 +2467,17 @@ test "web pages show a file only as far as its Workspace allows, and end with it
     const harness = try native_sdk.TestHarness().create(allocator, .{});
     defer harness.destroy(allocator);
     harness.runtime.options.security = securityPolicy(bridge_api.policy.origins(.release));
+    harness.null_platform.default_app_id = "browser.app";
     _ = try harness.runtime.createWindow(.{ .id = 1, .label = "main", .source = .html("") });
+    const Browser = struct {
+        var url: [web_site.max_url_bytes]u8 = undefined;
+        var url_len: usize = 0;
+        fn open(_: ?*anyopaque, value: []const u8) !void {
+            @memcpy(url[0..value.len], value);
+            url_len = value.len;
+        }
+    };
+    Browser.url_len = 0;
     var env = std.process.Environ.Map.init(allocator);
     defer env.deinit();
     var engine: fs_engine.Engine = undefined;
@@ -2480,7 +2490,7 @@ test "web pages show a file only as far as its Workspace allows, and end with it
     var registry = @import("config_file").testing.file(.web_sites, registry_path);
     registry.files = engine.files(0);
     const Seen = struct {
-        states: [4]product_control.FileActionState = undefined,
+        states: [8]product_control.FileActionState = undefined,
         count: usize = 0,
         released: [2]u64 = undefined,
         released_count: usize = 0,
@@ -2530,6 +2540,8 @@ test "web pages show a file only as far as its Workspace allows, and end with it
     defer sites.deinit();
     var host: App = .{ .io = io, .main_thread_id = std.Thread.getCurrentId(), .env_map = &env, .frontend_asset_root = "dist", .automation = undefined, .completion_transport = undefined, .platform = app_platform.Adapter.init(io, std.Thread.getCurrentId()) };
     host.platform.native_runtime = &harness.runtime;
+    host.platform.platform_services = harness.runtime.options.platform.services;
+    host.platform.platform_services.?.open_external_url_fn = Browser.open;
     host.platform.web_sites = &sites;
     host.web_pages = .{ .runtime = &host.platform.native_runtime, .sites = &sites, .sink = .{ .context = &seen, .emit_fn = Seen.news } };
     const pages = &host.web_pages.?;
@@ -2544,7 +2556,9 @@ test "web pages show a file only as far as its Workspace allows, and end with it
             return .{ .workspace = .{ .task_id = task, .workspace_id = task + 1, .workspace_epoch = 1, .path = path } };
         }
         fn run(runtime: *product_control.Runtime, watcher: *Seen, page: u64, file: product_control.FileTarget) !product_control.FileActionState {
-            const admission = runtime.beginFilePage(page, file, .{ .id = page, .bounds = .{ .x = 0, .y = 0, .width = 400, .height = 600, .scale = 1 } });
+            return settle(runtime, watcher, runtime.beginFilePage(page, file, .{ .id = page, .bounds = .{ .x = 0, .y = 0, .width = 400, .height = 600, .scale = 1 } }));
+        }
+        fn settle(runtime: *product_control.Runtime, watcher: *Seen, admission: product_control.Runtime.FileActionAdmission) !product_control.FileActionState {
             if (admission == .immediate) return admission.immediate;
             const told = watcher.count;
             for (0..5000) |_| {
@@ -2564,6 +2578,16 @@ test "web pages show a file only as far as its Workspace allows, and end with it
         for ([_][]const u8{ "report.html", "other.html", "private.json" }, expected) |name, status|
             try std.testing.expectEqual(status, try Seen.status(pages, index, name));
     }
+    // The default browser gets Task 1's file from the very site its page is
+    // on, and the user's as the file it is.
+    try std.testing.expectEqual(.opened, try Open.settle(control, &seen, control.beginFileAction(20, Open.target(1, "report.html"), .open)));
+    try std.testing.expectEqualStrings(pages.pages[0].file.?.site.url(), Browser.url[0..Browser.url_len]);
+    try std.testing.expectEqual(@as(usize, 0), harness.null_platform.open_path_count);
+    Browser.url_len = 0;
+    try std.testing.expectEqual(.opened, try Open.settle(control, &seen, control.beginFileAction(21, Open.target(2, "report.html"), .open)));
+    try std.testing.expectEqual(@as(usize, 0), Browser.url_len);
+    try std.testing.expectEqual(@as(usize, 1), harness.null_platform.open_path_count);
+    try std.testing.expectEqualStrings("browser.app", harness.null_platform.lastOpenedApp().?);
     // What is no web page is not shown as one, and nothing is outside.
     try std.testing.expectEqual(.restricted, try Open.run(control, &seen, 4, Open.target(2, "private.json")));
     try std.testing.expectEqual(.restricted, try Open.run(control, &seen, 5, Open.target(2, "../report.html")));

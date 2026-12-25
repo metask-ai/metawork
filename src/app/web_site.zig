@@ -31,6 +31,7 @@ const loopback_listen = @import("metawork_loopback_listen");
 const rules = @import("web_site_request.zig");
 const registry = @import("web_site_registry.zig");
 const config_file = @import("config_file");
+const RootKind = @import("metawork_product_control_ports").RootKind;
 
 pub const PortRange = registry.PortRange;
 
@@ -75,14 +76,6 @@ pub const Options = struct {
 };
 
 pub const StopReason = enum { workspace_revoked, evicted, shutdown };
-
-/// How much of a Workspace's root a site may serve.
-pub const Root = enum {
-    /// A directory the user chose: an HTML file in it is served alone.
-    chosen,
-    /// A directory MetaWork made for one Task: it is that Task's folder.
-    own,
-};
 
 /// One open prepared on a worker: the site it reached and the URL its
 /// entry page opens at. The main loop activates it, and releases it once
@@ -213,7 +206,7 @@ pub const Sites = struct {
     /// Worker. Makes what `relative` (below the Workspace `root`) opens from
     /// a serving site, binding its listener if it has none, and returns the
     /// URL its entry page opens at. The site answers 503 until `activate`.
-    pub fn prepare(self: *Sites, root: []const u8, kind: Root, relative: []const u8, cancelled: *const std.atomic.Value(bool)) !Prepared {
+    pub fn prepare(self: *Sites, root: []const u8, kind: RootKind, relative: []const u8, cancelled: *const std.atomic.Value(bool)) !Prepared {
         const slash = std.mem.lastIndexOfScalar(u8, relative, '/');
         const name = relative[if (slash) |index| index + 1 else 0..];
         // What the browser would only get a 404 for is refused here.

@@ -7493,6 +7493,7 @@ pub const Runtime = struct {
                 self.checkpoint_store_health.load(.acquire) == .ready,
             .execution_admission = if (binding == .blocked) .unavailable else .available,
             .workspace_identity_exact = workspace.identity_exact,
+            .workspace_root = control_files.rootKindOf(workspace.kind),
             .automatic_owner_exact = workspace.automatic_owner_exact,
             // What the Agent answers. Whether a full Runtime with an idle
             // Session to yield is enough is Task's to read.
@@ -27682,6 +27683,7 @@ const FileActionHarness = struct {
     releases: usize = 0,
     requester_active: bool = true,
     kind: control_ports.FileEffect = .locate,
+    root: ?control_ports.RootKind = null,
     reveals: usize = 0,
     copies: usize = 0,
     copy_error: ?anyerror = null,
@@ -27715,17 +27717,18 @@ const FileActionHarness = struct {
         return if (cancelled.load(.acquire)) .{ .failed = .cancelled } else self.outcome;
     }
 
-    fn prepareEffect(context: *anyopaque, _: []const u8, relative: []const u8, kind: control_ports.FileEffect) anyerror!control_ports.OwnedFileEffect {
+    fn prepareEffect(context: *anyopaque, _: []const u8, root: control_ports.RootKind, relative: []const u8, kind: control_ports.FileEffect) anyerror!control_ports.OwnedFileEffect {
         const self: *FileActionHarness = @ptrCast(@alignCast(context));
         try std.testing.expectEqual(self.main_thread_id, std.Thread.getCurrentId());
         try std.testing.expectEqualStrings(self.relative, relative);
         self.prepares += 1;
         self.kind = kind;
+        self.root = root;
         return .{ .context = self, .inspect_fn = locate, .perform_fn = perform, .release_fn = release };
     }
 
     /// A list of its own: what it names has nothing to do with the real one.
-    pub fn openKind(_: *anyopaque, relative: []const u8) ?control_ports.FileOpenKind {
+    pub fn openKind(_: *anyopaque, _: control_ports.RootKind, relative: []const u8) ?control_ports.FileOpenKind {
         if (std.mem.endsWith(u8, relative, ".docx") or std.mem.endsWith(u8, relative, ".jpg")) return .default_app;
         return if (std.mem.endsWith(u8, relative, ".html")) .browser else null;
     }
@@ -28130,6 +28133,52 @@ test "File actions refuse to open an unlisted type before any worker exists, and
     }
 }
 
+test "what opens a file in a Workspace's root is asked by whose directory it is, wherever it is asked" {
+    const OwnOnly = struct {
+        fn kind(_: *anyopaque, root: control_ports.RootKind, relative: []const u8) ?control_ports.FileOpenKind {
+            return if (root == .own and std.mem.endsWith(u8, relative, ".html")) .browser else null;
+        }
+        /// `open` of the one output, as the Run and the conversation list it.
+        fn offered(control: *Runtime) !bool {
+            const storage = try std.testing.allocator.alloc(u8, 256 * 1024);
+            defer std.testing.allocator.free(storage);
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, try control.writeAggregateFixture(storage), .{});
+            defer parsed.deinit();
+            const view = parsed.value.object.get("tasks").?.array.items[0].object;
+            const in_run = view.get("runs").?.array.items[0].object.get("outputs").?.array.items[0].object.get("open") != null;
+            const in_conversation = view.get("conversationOutputs").?.array.items[0].object.get("open") != null;
+            try std.testing.expectEqual(in_run, in_conversation);
+            return in_run;
+        }
+    };
+    var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .relative = "report.html" };
+    var control = try testRuntime();
+    defer control.deinit();
+    try recordTestOutput(&control, @splat(3), "report.html");
+    control.setFileEffects(.{ .context = &harness, .open_kind_fn = OwnOnly.kind, .prepare_fn = FileActionHarness.prepareEffect });
+    const bounds: control_ports.PageBounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 };
+
+    try std.testing.expect(!try OwnOnly.offered(&control));
+    try std.testing.expectEqual(FileActionState.open_unsupported, control.beginFileAction(1, testOutput(@splat(3)), .open).immediate);
+    try std.testing.expect(control.beginFilePage(2, testOutput(@splat(3)), .{ .id = 7, .bounds = bounds }) == .queued);
+    try std.testing.expectEqual(control_ports.RootKind.chosen, harness.root.?);
+    try harness.drainAll(&control);
+
+    product_workspace.testing.makeAutomatic(&control.workspace, 1, 3);
+    try std.testing.expect(try OwnOnly.offered(&control));
+    for ([_]enum { browser, page }{ .browser, .page }, 3..) |place, id| {
+        harness.root = null;
+        try std.testing.expect((switch (place) {
+            .browser => control.beginFileAction(id, testOutput(@splat(3)), .open),
+            .page => control.beginFilePage(id, testOutput(@splat(3)), .{ .id = 7, .bounds = bounds }),
+        }) == .queued);
+        try std.testing.expectEqual(control_ports.RootKind.own, harness.root.?);
+        try harness.drainAll(&control);
+    }
+    try std.testing.expectEqual(@as(usize, 1), harness.opens);
+    try std.testing.expectEqual(@as(usize, 2), harness.pages);
+}
+
 test "File actions drop their effect when anything admitted changed before the main loop" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -28201,11 +28250,12 @@ test "File actions drop their effect when anything admitted changed before the m
     // Unchanged, it is shown in the page asked for, as a file of a
     // directory the user chose.
     harness.count = 0;
-    try std.testing.expect(control.beginFilePage(id + 1, workspace, .{ .id = 7, .bounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 }, .own_root = true }) == .queued);
+    try std.testing.expect(control.beginFilePage(id + 1, workspace, .{ .id = 7, .bounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 } }) == .queued);
     try harness.drainAll(control);
     try std.testing.expectEqual(FileActionState.opened, harness.lastState());
     try std.testing.expectEqual(@as(usize, 1), harness.pages);
-    try std.testing.expect(harness.kind.page.id == 7 and !harness.kind.page.own_root);
+    try std.testing.expectEqual(@as(u64, 7), harness.kind.page.id);
+    try std.testing.expectEqual(control_ports.RootKind.chosen, harness.root.?);
 }
 
 const FileSaveHarness = struct {

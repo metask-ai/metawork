@@ -29,6 +29,7 @@ const product_task = @import("metawork_product_task");
 const task_runtime = product_task;
 const file_change_store = product_task.file_change_store;
 const control_ports = @import("metawork_product_control_ports");
+const product_workspace = @import("metawork_product_workspace");
 const AttachmentStagingSink = runtime_module.AttachmentStagingSink;
 const DirectoryEntry = runtime_module.DirectoryEntry;
 const FileAction = runtime_module.FileAction;
@@ -133,6 +134,19 @@ pub fn workspaceLocation(self: *const Runtime, target: FileTarget.Workspace, all
         .workspace_epoch = binding.epoch,
         .root = binding.canonical_root,
         .relative = target.path,
+    };
+}
+
+/// What the root of a Workspace a file was resolved in is.
+fn rootKind(self: *const Runtime, workspace_id: u64) control_ports.RootKind {
+    return rootKindOf(self.workspace.facts(workspace_id).?.kind);
+}
+
+/// An automatic Workspace is made for one Task and holds only its files.
+pub fn rootKindOf(kind: product_workspace.Kind) control_ports.RootKind {
+    return switch (kind) {
+        .automatic => .own,
+        .manual => .chosen,
     };
 }
 
@@ -363,7 +377,7 @@ pub fn beginFileAction(self: *Runtime, completion_id: u64, target: FileTarget, a
     ids.workspace_id = location.workspace_id;
     if (action == .open) {
         const effects = self.file_effects orelse return refuseFileAction(self, operation, ids, location, .unavailable, .{ .stage = .admission });
-        if (effects.open_kind_fn(effects.context, location.relative) == null) return refuseFileAction(self, operation, ids, location, .open_unsupported, null);
+        if (effects.open_kind_fn(effects.context, rootKind(self, location.workspace_id), location.relative) == null) return refuseFileAction(self, operation, ids, location, .open_unsupported, null);
     }
     var input = file_action.Input.init(self.allocator, .{ .file = .{ .target = target, .action = action } }, location, self.projection_security_epoch) catch |err|
         return refuseFileAction(self, operation, ids, location, .failed, .{ .stage = .admission, .err = err });
@@ -404,9 +418,7 @@ pub fn beginFilePage(self: *Runtime, completion_id: u64, target: FileTarget, pag
     const location = resolveFileTarget(self, target, &scratch) catch |err|
         return refuseFileAction(self, .show_page, ids, null, fileActionAuthorityState(err), .{ .stage = .authority, .err = err });
     ids.workspace_id = location.workspace_id;
-    var shown = page;
-    shown.own_root = self.workspace.facts(location.workspace_id).?.kind == .automatic;
-    var input = file_action.Input.init(self.allocator, .{ .page = .{ .target = target, .page = shown } }, location, self.projection_security_epoch) catch |err|
+    var input = file_action.Input.init(self.allocator, .{ .page = .{ .target = target, .page = page } }, location, self.projection_security_epoch) catch |err|
         return refuseFileAction(self, .show_page, ids, location, .failed, .{ .stage = .admission, .err = err });
     const result = queueFileAction(self, completion_id, input);
     if (result != .queued) input.deinit();
@@ -482,7 +494,7 @@ pub fn queueFileAction(self: *Runtime, completion_id: u64, input: file_action.In
     const ids = actionIds(completion_id, &input);
     var work: file_action.Work = if (effect) |kind| prepared: {
         const effects = self.file_effects orelse return refuseFileAction(self, operation, ids, input.location, .unavailable, .{ .stage = .prepare });
-        break :prepared .{ .effect = effects.prepare_fn(effects.context, input.location.root, input.location.relative, kind) catch |err|
+        break :prepared .{ .effect = effects.prepare_fn(effects.context, input.location.root, rootKind(self, input.location.workspace_id), input.location.relative, kind) catch |err|
             return refuseFileAction(self, operation, ids, input.location, file_action.effectFailure(err), .{ .stage = .prepare, .err = err }) };
     } else prepared: {
         const preparation = self.file_delivery_preparation orelse return refuseFileAction(self, operation, ids, input.location, .unavailable, .{ .stage = .prepare });

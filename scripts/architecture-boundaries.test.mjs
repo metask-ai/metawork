@@ -4254,17 +4254,26 @@ test("Native SDK use needs no compatibility seam", () => {
   ])
     assert.ok(!existsSync(new URL(path, root)), `retired: ${path}`);
   assert.doesNotMatch(read("build.zig"), /test-installed-host/);
-  // An HTML file opened in the default browser goes as a file from the
-  // Workspace root, through Runtime.defaultApp and Runtime.openPath, and from
-  // a folder as its local web site, through the system opener and only with
-  // the URL the site owner built: http://127.0.0.1:<port>/<name>.
+  // An HTML file opened in the default browser goes as its local web site,
+  // through the system opener and only with the URL the site owner built:
+  // http://127.0.0.1:<port>/<name>. Only from the root of a directory the
+  // user chose does it go as a file, through Runtime.defaultApp and
+  // Runtime.openPath.
+  const asSite = read("src/app/platform.zig").match(
+    /\n {4}fn opensAsSite\([\s\S]*?\n {4}\}\n/,
+  )?.[0];
+  assert.ok(asSite);
+  assert.match(
+    asSite,
+    /return root == \.own or std\.mem\.indexOfScalar\(u8, relative, '\/'\) != null;/,
+  );
   const platformAdapter = read("src/app/platform.zig");
   assert.doesNotMatch(
     platformAdapter,
     /AssocQueryString|ShellExecute|LSCopyDefaultApplication|LSOpenFromURLSpec|metawork_output_browser_handoff/,
   );
   const browserOpen = platformAdapter.match(
-    /\.browser => if \(inFolder\(self\.relative\)\) try self\.openSite\(\) else \{[\s\S]*?\n {16}\},/,
+    /\.browser => if \(opensAsSite\(self\.root_kind, self\.relative\)\) try self\.openSite\(\) else \{[\s\S]*?\n {16}\},/,
   )?.[0];
   assert.ok(browserOpen);
   assert.match(
@@ -4304,18 +4313,19 @@ test("Native SDK use needs no compatibility seam", () => {
   assert.equal([...platformAdapter.matchAll(/\.activate\(/g)].length, 2);
   assert.match(
     platformAdapter,
-    /self\.site = try sites\.prepare\(self\.root, root, self\.relative, cancelled\)/,
+    /self\.site = try sites\.prepare\(self\.root, self\.root_kind, self\.relative, cancelled\)/,
   );
-  // How much of a Workspace's root a site serves is Product's to say, from
-  // what the Workspace is, and never the Renderer's.
+  // What a Workspace's root is, and so how an HTML file in it opens and how
+  // much of it a site serves, is Product's to say from the Workspace's kind.
+  // The Renderer names none.
   assert.match(
     read("src/product/control/files.zig"),
-    /shown\.own_root = self\.workspace\.facts\(location\.workspace_id\)\.\?\.kind == \.automatic;/,
+    /fn rootKindOf\(kind: product_workspace\.Kind\) control_ports\.RootKind \{\s*return switch \(kind\) \{\s*\.automatic => \.own,\s*\.manual => \.chosen,/,
   );
   assert.doesNotMatch(
     read("src/bridge/dispatcher.zig").split(/\ntest "/u, 1)[0] +
       read("src/bridge/handlers.zig"),
-    /own_root/,
+    /RootKind|root_kind|own_root/,
   );
   // What the files run, before their tests.
   const production = (file) =>
