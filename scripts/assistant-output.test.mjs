@@ -55,7 +55,6 @@ test("a denied operation keeps its output slot before later commentary and tools
     [],
     [],
     [],
-    [],
     [{ firstOrder: "2", afterOutputCount: 2, lastTool: { kind: "bash" } }],
     [{ requestId: "1", order: "1", afterOutputCount: 1, toolName: "Write" }],
   );
@@ -75,7 +74,7 @@ test("a denied operation keeps its output slot before later commentary and tools
   );
 });
 
-test("a handled step reads under the process group whose range holds its order", () => {
+test("a group is given the answered requests its steps may name, by its range or before it", () => {
   const segments = [
     { firstOrder: "1", lastOrder: "1", afterOutputCount: 0, lastTool: null },
     {
@@ -91,51 +90,39 @@ test("a handled step reads under the process group whose range holds its order",
       lastTool: { kind: "write" },
     },
   ];
-  const handled = ["2", "4", "6", "12"].map((order) => ({
-    requestId: `request-${order}`,
-    order,
-  }));
-  const flow = deriveRunReadingFlow(
-    "7",
-    output({ commentary: ["Before", "Between"] }),
-    [],
-    [],
-    [],
-    [],
-    segments,
-    [],
-    null,
-    handled,
-  );
-  const groups = flow.filter((entry) => entry.kind === "group");
-  assert.deepEqual(
-    groups.map((group) => group.handled.map((item) => item.order)),
-    // In its group's range; before its group's first tool; between groups,
-    // under the next; after every group, under the last.
-    [
-      ["2", "4"],
-      ["6", "12"],
-    ],
-  );
+  const flowOf = (shown = segments) =>
+    deriveRunReadingFlow(
+      "7",
+      output({ commentary: ["Before", "Between"] }),
+      [],
+      [],
+      [],
+      shown,
+      [],
+      null,
+      ["2", "4", "6", "12"].map((order) => ({
+        requestId: `request-${order}`,
+        order,
+        toolName: "Bash",
+      })),
+    );
+  const kept = (flow) =>
+    flow
+      .filter((entry) => entry.kind === "group")
+      .map((group) => group.handled.map((item) => item.order));
+  // In its group's range; before its group's first call; between groups,
+  // with the next; after every group, with the last.
+  assert.deepEqual(kept(flowOf()), [
+    ["2", "4"],
+    ["6", "12"],
+  ]);
   assert.equal(
-    flow.some((entry) => entry.kind === "permission-handled"),
+    flowOf().some((entry) => entry.kind === "permission-handled"),
     false,
   );
   // A Run whose process shows no group still shows them, on one line.
-  const loose = deriveRunReadingFlow(
-    "7",
-    output({ commentary: ["Only text"] }),
-    [],
-    [],
-    [],
-    [],
-    [segments[0]],
-    [],
-    null,
-    handled,
-  );
   assert.deepEqual(
-    loose
+    flowOf([segments[0]])
       .filter((entry) => entry.kind === "permission-handled")
       .map((entry) => entry.handled.length),
     [4],
@@ -416,42 +403,50 @@ function projectedRun(id, overrides = {}) {
   return view;
 }
 
-test("an accepted image stays before the interjection when later output arrives, without adoption order", () => {
-  const user = positionedInput("1", 1, "2");
-  const oldImage = image("old", 1, "1");
-  const initial = output({ commentary: ["original"] });
-  assert.deepEqual(
-    flowLabels(deriveRunReadingFlow("7", initial, [user], [], [oldImage])),
-    [[0], "image:old", "user:1"],
-  );
-  const later = { ...initial, provisional: "adjusting" };
-  assert.deepEqual(
-    flowLabels(deriveRunReadingFlow("7", later, [user], [], [oldImage])),
-    [[0], "image:old", "user:1", [1]],
-  );
-  assert.deepEqual(
+test("what a turn showed stays above an interjection until the turn answers it", () => {
+  const shown = image("old", 1, "1");
+  const plan = (state, overrides = {}) =>
     flowLabels(
-      deriveRunReadingFlow(
-        "7",
-        later,
-        [{ ...user, state: "adopted", order: "100" }],
-        [],
-        [oldImage],
-      ),
-    ),
-    [[0], "image:old", "user:1", [1]],
-  );
-  const newImage = image("new", 2, "3");
-  assert.deepEqual(
-    flowLabels(
-      deriveRunReadingFlow("7", later, [user], [], [newImage, oldImage]),
-    ),
-    [[0], "image:old", "user:1", [1], "image:new"],
-  );
+      deriveTaskReadingPlan({
+        runs: [
+          projectedRun("7", {
+            phase: "running",
+            terminal: null,
+            output: output({ commentary: ["original"], ...overrides }),
+            media: [shown],
+            additionalInputs: [
+              { ...positionedInput("1", 1, "2"), state, order: "100" },
+            ],
+          }),
+        ],
+        inputSubmissions: [],
+      }).runs[0].flow,
+    );
+  // Not taken in yet: the turn goes on above it.
+  assert.deepEqual(plan("pending"), [
+    [0],
+    "supplement",
+    "images:old",
+    "user:1",
+  ]);
+  // Taken in: what the turn does now follows it, and moves nothing.
+  assert.deepEqual(plan("adopted"), [
+    [0],
+    "images:old",
+    "user:1",
+    "supplement",
+  ]);
+  // Its answer reads above the picture, which moves once.
+  assert.deepEqual(plan("adopted", { provisional: "adjusting" }), [
+    [0],
+    "user:1",
+    [1],
+    "supplement",
+    "images:old",
+  ]);
 });
 
-test("generated media follows its assistant text in streaming and terminal Runs", () => {
-  const picture = image("picture", 0, "1");
+test("generated media follows its assistant text in terminal Runs", () => {
   const video = {
     id: "clip",
     displayPath: "clip.mp4",
@@ -460,28 +455,14 @@ test("generated media follows its assistant text in streaming and terminal Runs"
     sizeBytes: "1",
     redacted: false,
   };
-  const previews = [video, picture];
-  const commentary = ["Generating"];
-  assert.deepEqual(
-    flowLabels(deriveRunReadingFlow("7", output(), [], [], previews)),
-    ["image:picture", "video:clip"],
-  );
-  assert.deepEqual(
-    flowLabels(
-      deriveRunReadingFlow(
-        "7",
-        output({ commentary, provisional: "Done" }),
-        [],
-        [],
-        previews,
-      ),
-    ),
-    [[0, 1], "image:picture", "video:clip"],
-  );
   for (const responseKind of ["final", "partial"]) {
     const run = projectedRun("7", {
-      output: output({ commentary, response: "Done", responseKind }),
-      media: previews,
+      output: output({
+        commentary: ["Generating"],
+        response: "Done",
+        responseKind,
+      }),
+      media: [video, image("picture", 0, "1")],
       additionalInputs: [positionedInput("1", 2, "3")],
     });
     assert.deepEqual(
@@ -531,20 +512,20 @@ function presentedRun(phase, extra = {}) {
 const readingPlan = (run) =>
   deriveTaskReadingPlan({ runs: [run], inputSubmissions: [] }).runs[0].flow;
 
-test("a file reads where it was shown, and a turn's images and videos after its content, running and done", () => {
+test("a turn's files, images and videos read after everything it wrote, running, stopped and done", () => {
   const working = readingPlan(presentedRun("running"));
-  // A card where the report was presented; the turn's one image component
-  // and one video component after everything it wrote so far.
+  // What the turn does now follows its text; the turn's one image component,
+  // its video component and its files read below, wherever they were shown.
   assert.deepEqual(flowLabels(working), [
     [0],
     "group",
-    "file:report",
     [1],
     "group",
     [2],
+    "supplement",
     "images:shot+chart",
     "videos:clip",
-    "supplement",
+    "file:report",
   ]);
   const done = readingPlan(presentedRun("completed"));
   // Images, then videos, then files, below the answer.
@@ -569,31 +550,80 @@ test("a file reads where it was shown, and a turn's images and videos after its 
     "images:shot+chart",
     "videos:clip",
     "audios:speech",
-    "supplement",
+    "file:report",
   ]);
   // One that is being made has its place before there is a file.
   const making = presentedRun("running");
   making.outputs = [];
   making.process.segments[1].tools = { generate_audio: 1 };
   assert.deepEqual(flowLabels(readingPlan(making)).slice(-2), [
+    "supplement",
     "audios:",
+  ]);
+  for (const entry of done.filter(({ kind }) =>
+    ["media", "outputs"].includes(kind),
+  ))
+    assert.ok(
+      working.some(({ identity }) => identity === entry.identity),
+      `${entry.identity} is another component once the turn ends`,
+    );
+  // A Run that stopped leaves them where they were, then says how it ended.
+  assert.deepEqual(flowLabels(readingPlan(presentedRun("stopped"))).slice(-4), [
+    "images:shot+chart",
+    "videos:clip",
+    "file:report",
     "supplement",
   ]);
-  for (const media of ["image", "video"])
-    assert.equal(
-      done.find((entry) => entry.media === media).identity,
-      working.find((entry) => entry.media === media).identity,
-    );
-  // A Run that stopped keeps its files where they happened.
-  assert.deepEqual(
-    flowLabels(readingPlan(presentedRun("stopped"))).filter((label) =>
-      String(label).includes(":"),
-    ),
-    ["file:report", "images:shot+chart", "videos:clip"],
+});
+
+test("what a turn changed is told only once it ended, and without completing at the end of its work", () => {
+  const fileChanges = { observation: "complete", changes: [{ id: "1" }] };
+  const labels = (phase) =>
+    flowLabels(readingPlan(presentedRun(phase, { fileChanges })));
+  assert.equal(labels("running").includes("changes"), false);
+  // The finished turn tells it inside its fold.
+  assert.equal(labels("completed").includes("changes"), false);
+  for (const phase of ["stopped", "failed", "interrupted", "cancelled"])
+    assert.deepEqual(labels(phase).slice(4, 7), [
+      [2],
+      "changes",
+      "images:shot+chart",
+    ]);
+});
+
+test("the turn knows the group its work ends on, and forgets it once a text or an answered message follows", () => {
+  const work = (overrides) => {
+    const value = presentedRun("running", { media: [], ...overrides });
+    const [plan] = deriveTaskReadingPlan({
+      runs: [value],
+      inputSubmissions: [],
+    }).runs;
+    return plan.lastWork?.identity ?? null;
+  };
+  const commentary = ["Searching", "Drawing"];
+  assert.equal(work({ output: output({ commentary }) }), "7:group:6");
+  assert.equal(
+    work({ output: output({ commentary, provisional: "Here" }) }),
+    "7:output:2",
+  );
+  const message = positionedInput("1", 2, "9");
+  assert.equal(
+    work({
+      output: output({ commentary }),
+      additionalInputs: [{ ...message, state: "pending" }],
+    }),
+    "7:group:6",
+  );
+  assert.notEqual(
+    work({
+      output: output({ commentary }),
+      additionalInputs: [{ ...message, state: "adopted" }],
+    }),
+    "7:group:6",
   );
 });
 
-test("adjacent files read together and keep the first one's identity as more arrive", () => {
+test("a turn's files read together and keep the first one's identity as more arrive", () => {
   const two = [
     { ...image("a", 1, "3"), kind: "file" },
     { ...image("b", 1, "4"), kind: "file" },
@@ -608,10 +638,10 @@ test("adjacent files read together and keep the first one's identity as more arr
   assert.deepEqual(flowLabels(both), [
     [0],
     "group",
-    "file:a+b",
     [1],
     [2],
     "supplement",
+    "file:a+b",
   ]);
   assert.equal(
     both.find((entry) => entry.kind === "outputs").identity,
@@ -624,12 +654,12 @@ test("adjacent files read together and keep the first one's identity as more arr
     flowLabels(readingPlan(run(split))).filter((label) =>
       String(label).includes(":"),
     ),
-    ["file:a+b", "images:c"],
+    ["images:c", "file:a+b"],
   );
 });
 
-test("a file presented twice in one turn reads once, where it was presented last", () => {
-  // The Host keeps one record per path and moves it to the latest place.
+test("a file presented twice in one turn reads once", () => {
+  // The Host keeps one record per path.
   const again = {
     id: "report",
     displayPath: "report.pdf",
@@ -643,13 +673,8 @@ test("a file presented twice in one turn reads once, where it was presented last
   );
   assert.deepEqual(
     flowLabels(working).filter((label) => String(label).includes(":")),
-    ["file:report", "images:shot"],
+    ["images:shot", "file:report"],
   );
-  assert.deepEqual(flowLabels(working).slice(2, 5), [
-    [1],
-    "group",
-    "file:report",
-  ]);
 });
 
 test("two generated and two presented images of one turn read as one component of four", () => {
@@ -704,24 +729,20 @@ test("an output with no place reads at the end of its kind: a file at the end of
   );
 });
 
-test("image and message prefix anchors survive discard followed by slot reuse", () => {
+test("message anchors survive discard followed by slot reuse", () => {
   const user = positionedInput("1", 1, "2");
-  const old = image("old", 3, "1");
-  assert.deepEqual(
-    flowLabels(deriveRunReadingFlow("7", output(), [user], [], [old])),
-    ["image:old", "user:1"],
-  );
+  assert.deepEqual(flowLabels(deriveRunReadingFlow("7", output(), [user])), [
+    "user:1",
+  ]);
   assert.deepEqual(
     flowLabels(
       deriveRunReadingFlow(
         "7",
         output({ commentary: ["a", "b"], provisional: "retry" }),
         [user],
-        [],
-        [old],
       ),
     ),
-    [[0, 1, 2], "image:old", "user:1"],
+    [[0], "user:1", [1, 2]],
   );
 });
 
@@ -735,14 +756,10 @@ test("local confirmation keeps its logical position and operation identity besid
   });
   const task = { runs: [run], inputSubmissions: [] };
   const local = { operationId: "send-1", anchor: localReadingAnchor(task, 0) };
-  const before = deriveRunReadingFlow("7", run.output, [], [], [ref], [local]);
-  const after = deriveRunReadingFlow(
-    "7",
-    run.output,
-    [positionedInput("1", 1, "11")],
-    [],
-    [ref],
-  );
+  const before = deriveRunReadingFlow("7", run.output, [], [], [local]);
+  const after = deriveRunReadingFlow("7", run.output, [
+    positionedInput("1", 1, "11"),
+  ]);
   assert.deepEqual(
     before.map((entry) => entry.identity),
     after.map((entry) => entry.identity),

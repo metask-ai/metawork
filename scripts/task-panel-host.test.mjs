@@ -168,9 +168,10 @@ const change = {
  * with Task 3 ("Review target") open: its Run 7 records one applied change
  * the Host admits as an output. The client is connected at its bridge, as
  * a Host connection makes it. `sent` records the panel's commands; each is
- * answered by a deferred the test settles.
+ * answered by a deferred the test settles. The Task's turn has ended: only
+ * then does it offer its changes for review.
  */
-async function renderApp(ctx, recorded = change, response = null) {
+async function renderApp(ctx, recorded = change, response = "Changed.") {
   const connections = [];
   ctx.mock.method(AppConnection.prototype, "start", function () {
     connections.push(this);
@@ -226,20 +227,18 @@ async function renderApp(ctx, recorded = change, response = null) {
   task.title = "Review target";
   task.runs[0].fileChanges = { observation: "complete", changes: [recorded] };
   snapshot.capabilities.typedFileChanges = true;
-  if (response !== null) {
-    Object.assign(task, {
-      signal: "idle",
-      activeOperation: null,
-      currentRunId: null,
-      currentRunPhase: null,
-    });
-    Object.assign(task.runs[0], {
-      phase: "completed",
-      activity: null,
-      terminal: { outcome: "completed", cause: null, feedback: {} },
-      output: { ...task.runs[0].output, response, responseKind: "final" },
-    });
-  }
+  Object.assign(task, {
+    signal: "idle",
+    activeOperation: null,
+    currentRunId: null,
+    currentRunPhase: null,
+  });
+  Object.assign(task.runs[0], {
+    phase: "completed",
+    activity: null,
+    terminal: { outcome: "completed", cause: null, feedback: {} },
+    output: { ...task.runs[0].output, response, responseKind: "final" },
+  });
   render(
     createElement(
       I18nContext.Provider,

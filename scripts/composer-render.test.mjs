@@ -752,11 +752,11 @@ test("pending UI follows the unified Assistant output without technical history"
   const assistant = markup.indexOf("Review this before continuing");
   const pending = markup.indexOf("Pending decision");
   assert.ok(assistant < pending);
-  assert.match(markup, />Needs attention</);
+  assert.match(markup, />Waiting for you</);
   // The running Run keeps its tool group as a closed summary row.
   assert.match(markup, /run-process-group" data-expanded="false"/);
-  assert.match(markup, /<strong>Read<\/strong>/);
-  assert.doesNotMatch(markup, /run-process-tools/);
+  assert.match(markup, />1 file read</);
+  assert.doesNotMatch(markup, /run-steps/);
   assert.doesNotMatch(markup, /fixture\.txt|>ready<|Resolved decision/);
 });
 

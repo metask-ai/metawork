@@ -96,9 +96,10 @@ import { isRunInFlight } from "../../stores/selectors.ts";
 import {
   RunProcess,
   RunStage,
+  RunStageAnnouncement,
   RunElapsed,
-  formatElapsedDuration,
 } from "./RunProcess.tsx";
+import { liveTarget } from "./live-line.ts";
 import {
   RunToolsCache,
   type RunToolSource,
@@ -114,10 +115,12 @@ import {
   type RunReadingPlan,
   type ProcessFold,
   type RunReadingEntry,
+  type HandledOperation,
   hasVisibleFileChanges,
 } from "./assistant-output.ts";
 import { compactionLine, type CompactionLine } from "./compaction-line.ts";
 import {
+  formatElapsedDuration,
   formatRunTimestamp,
   modelErrorMessageVisible,
 } from "./run-presentation.ts";
@@ -2336,7 +2339,7 @@ const RunExchange = memo(function RunExchange({
   followDeferredOutput,
   onRecordsShown,
 }: RunExchangeProps) {
-  const { run, presentation, flow: readingFlow, showRoot } = plan;
+  const { run, presentation, flow: readingFlow, showRoot, lastWork } = plan;
   const { locale, t } = useI18n();
   const [, setDisclosureRevision] = useState(0);
   const terminal = run.terminal;
@@ -2465,6 +2468,29 @@ const RunExchange = memo(function RunExchange({
       : null;
   const processFold = readingFlow.find((entry) => entry.kind === "fold");
   const changeFoldId = processFold?.identity ?? `run-changes:${run.id}`;
+  // A step names a file only where no card of the reply does.
+  const cards = useMemo(
+    () =>
+      new Set(
+        outputsEnabled
+          ? run.outputs
+              .filter((output) => !output.redacted)
+              .map((output) => output.displayPath)
+          : [],
+      ),
+    [run.outputs, outputsEnabled],
+  );
+  const approvals = useMemo(
+    () =>
+      new Map<string, HandledOperation>(
+        plan.handled.map((operation) => [operation.requestId, operation]),
+      ),
+    [plan.handled],
+  );
+  const refused = useMemo(
+    () => new Set(plan.denials.map((denial) => denial.requestId)),
+    [plan.denials],
+  );
   const changeSummary = visibleChanges && (
     <RunFileChangesSummary
       changes={visibleChanges}
@@ -2489,9 +2515,11 @@ const RunExchange = memo(function RunExchange({
   const lastDeliveryEntry = [...readingFlow]
     .reverse()
     .find(isDelivery)?.identity;
+  // It leads to what the reply does not show already: other turns' outputs.
   const outputsEntry = outputsEnabled &&
-    outputsCount > 0 &&
+    run.terminal !== null &&
     run.outputs.length > 0 &&
+    outputsCount > run.outputs.length &&
     onShowOutputs && (
       <button
         type="button"
@@ -2588,10 +2616,23 @@ const RunExchange = memo(function RunExchange({
     securityEpoch,
     revision: run.process.revision,
   };
-  let runningTool: RunView["process"]["segments"][number]["running"] = null;
-  for (const segment of run.process.segments) {
-    if (segment.running) runningTool = segment.running;
-  }
+  const lastGroup = lastWork?.kind === "group" ? lastWork : null;
+  const live = liveTarget({
+    presentation,
+    synchronized,
+    requestingStop,
+    reviewingPermission,
+    segments: run.process.segments,
+    current: lastGroup?.segment ?? null,
+  });
+  // A text that grows shows its own progress, and one that ended the turn
+  // leaves nothing to say of it being put away.
+  const textIsProgress =
+    lastWork?.kind === "assistant" &&
+    synchronized &&
+    !requestingStop &&
+    (presentation.activity?.kind === "writing_response" ||
+      presentation.activity?.kind === "finalizing");
   const completed = run.phase === "completed";
   const supplementSlot = renderRunSupplement?.({
     taskId,
@@ -2641,16 +2682,15 @@ const RunExchange = memo(function RunExchange({
     <Fragment key="slot">{supplementSlot}</Fragment>,
     presentation.active && compactionRow,
     <Fragment key="run">
-      {presentation.active && (
+      {live && !lastGroup && !textIsProgress && (
         <RunStage
-          presentation={presentation}
-          synchronized={synchronized}
-          requestingStop={requestingStop}
-          reviewingPermission={reviewingPermission}
-          runningTool={runningTool}
+          target={live}
           connectorNames={connectorNames}
+          cards={cards}
+          afterText={lastWork?.kind === "assistant"}
         />
       )}
+      {live && isCurrent && <RunStageAnnouncement target={live} />}
       <div className="run-terminal-feedback">
         {presentation.showTerminalNotice && terminal && (
           <Activity
@@ -2843,11 +2883,7 @@ const RunExchange = memo(function RunExchange({
             onClick={() => toggle(entry.identity, !open)}
           >
             <Icon name="chevron" />
-            {completed ? (
-              terminalHeading
-            ) : (
-              <strong>{t("file_changes.title")}</strong>
-            )}
+            {terminalHeading}
           </button>
           {open && (
             <div className="run-process-body">
@@ -2859,47 +2895,41 @@ const RunExchange = memo(function RunExchange({
       );
     }
     if (entry.kind === "group") {
-      const { segment } = entry;
-      // While the Run works its groups stay in the flow and open on request.
-      // Once it ends they keep their summaries, failure reasons and review
-      // links only.
-      const live = presentation.active;
-      // One root whatever the group holds: a handled step arriving or
-      // leaving must not remount the group (its focus, its loaded tools).
+      const last = entry.identity === lastGroup?.identity;
       return (
-        <Fragment key={entry.identity}>
-          <RunProcess
-            segment={segment}
-            connectorNames={connectorNames}
-            terminal={!live}
-            expanded={
-              live &&
-              (processDisclosure.get(disclosureKey + ":" + entry.identity) ??
-                false)
-            }
-            onExpandedChange={
-              live ? (open) => toggle(entry.identity, open) : undefined
-            }
-            toolSource={toolSource}
-            fileChanges={fileChangesEnabled ? run.fileChanges : null}
-            expandedToolIds={expandedToolIds}
-            onToolExpandedChange={setToolExpanded}
-            onRecordsShown={onRecordsShown}
-            onReviewFileChanges={(path, opener) =>
-              onReviewFileChanges(taskId, run.id, opener, path)
-            }
-          />
-          {/* The steps the reviewer or MetaWork's rules let through read
-            under the group that ran them. */}
-          {entry.handled.length > 0 && (
-            <HandledSteps
-              identity={`${entry.identity}:handled`}
-              handled={entry.handled}
-            />
-          )}
-        </Fragment>
+        <RunProcess
+          key={entry.identity}
+          segment={entry.segment}
+          connectorNames={connectorNames}
+          live={last ? live : null}
+          active={presentation.active}
+          stopped={last && !presentation.active}
+          // What the user opened stays open, whatever the Run does next.
+          expanded={
+            processDisclosure.get(disclosureKey + ":" + entry.identity) ?? false
+          }
+          onExpandedChange={(open) => toggle(entry.identity, open)}
+          toolSource={toolSource}
+          cards={cards}
+          approvals={approvals}
+          refused={refused}
+          handled={entry.handled}
+          fileChanges={fileChangesEnabled ? run.fileChanges : null}
+          expandedToolIds={expandedToolIds}
+          onToolExpandedChange={setToolExpanded}
+          onRecordsShown={onRecordsShown}
+          onReviewFileChanges={(path, opener) =>
+            onReviewFileChanges(taskId, run.id, opener, path)
+          }
+        />
       );
     }
+    if (entry.kind === "changes")
+      return changeSummary ? (
+        <div key={entry.identity} className="run-changes">
+          {changeSummary}
+        </div>
+      ) : null;
     if (entry.kind === "permission-denied")
       return (
         <DeniedStep
@@ -3104,7 +3134,8 @@ const RunExchange = memo(function RunExchange({
         {!completed && terminalHeading}
         {readingFlow.map((entry) => (
           <Fragment key={entry.identity}>
-            {!processFold &&
+            {completed &&
+              !processFold &&
               entry.identity === detailsBefore &&
               (visibleChanges
                 ? renderEntry({
@@ -3112,7 +3143,7 @@ const RunExchange = memo(function RunExchange({
                     identity: changeFoldId,
                     entries: [],
                   })
-                : completed && terminalHeading)}
+                : terminalHeading)}
             {renderEntry(entry)}
           </Fragment>
         ))}

@@ -623,7 +623,9 @@ test("the conversation, its fault notice and the report's preview follow a conne
     document.querySelector(`[data-run-id="${run.id}"]`).textContent;
   const row = (name) =>
     screen.findByRole("button", {
-      name: translate("en-US", "run.process.toggle_tool", { name }),
+      name: translate("en-US", "run.process.toggle_tool", {
+        name: `${translate("en-US", "process.mcp.step")} ${name}`,
+      }),
     });
   const denied = (name) => exchange().includes(`User denied ${name}`);
   await app.user.click(await row("MW310QA · qa_stamp"));

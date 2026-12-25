@@ -5435,7 +5435,16 @@ async function renderReferenceApp(ctx) {
     activeOperation: null,
     currentRunPhase: null,
     inputReady: true,
-    conversationOutputs: [{ ...output, runId: run.id }],
+    // An earlier turn's is what the reply's link leads to.
+    conversationOutputs: [
+      {
+        ...output,
+        id: "0e".repeat(16),
+        runId: "1",
+        displayPath: "earlier.txt",
+      },
+      { ...output, runId: run.id },
+    ],
   });
   await fixture.publish();
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
@@ -5578,7 +5587,7 @@ test("App explains a file menu reference that cannot be added in one place, with
   const app = await renderReferenceApp(ctx);
   app.rejectAddsWith("file_too_large");
   fireEvent.click(
-    await screen.findByRole("button", { name: "View all outputs (1)" }),
+    await screen.findByRole("button", { name: "View all outputs (2)" }),
   );
   const row = await screen
     .findByRole("button", { name: "report.txt" })
@@ -5781,7 +5790,7 @@ test("App capability starter card applies its preset prompt after the morph anim
 test("the reply links to all outputs beneath its files while the header remains an icon", async (ctx) => {
   const app = await renderReferenceApp(ctx);
   const opener = await screen.findByRole("button", {
-    name: "View all outputs (1)",
+    name: "View all outputs (2)",
   });
   assert.ok(opener.classList.contains("run-outputs-link"));
   assert.ok(opener.closest(".ai-exchange"));
@@ -5795,7 +5804,7 @@ test("the reply links to all outputs beneath its files while the header remains 
   await waitFor(() =>
     assert.equal(
       document.querySelectorAll("#task-panel [data-output-id]").length,
-      1,
+      2,
     ),
   );
   fireEvent.click(toggle);
@@ -5803,7 +5812,7 @@ test("the reply links to all outputs beneath its files while the header remains 
   await waitFor(() =>
     assert.equal(
       document.querySelectorAll("#task-panel [data-output-id]").length,
-      1,
+      2,
     ),
   );
   fireEvent.click(toggle);
@@ -5816,14 +5825,14 @@ test("the reply links to all outputs beneath its files while the header remains 
   });
   await app.fixture.publish();
   const updated = await screen.findByRole("button", {
-    name: "View all outputs (2)",
+    name: "View all outputs (3)",
   });
   assert.equal(toggle.getAttribute("aria-expanded"), "false");
   fireEvent.click(updated);
   await waitFor(() =>
     assert.equal(
       document.querySelectorAll("#task-panel [data-output-id]").length,
-      2,
+      3,
     ),
   );
   app.fixture.task.conversationOutputs = [];

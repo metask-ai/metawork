@@ -81,8 +81,10 @@ export function withToolSummary(run) {
     .map((tool, i) => ({ ...tool, order: tool.order ?? String(i + 1) }))
     .sort(byOrder);
   const segments = [];
-  for (let start = 0; start < tools.length; start += 20) {
-    const group = tools.slice(start, start + 20);
+  // Calls after the same text are one group, however many they are.
+  const textOf = (tool) => tool.afterOutputCount ?? 0;
+  for (const text of new Set(tools.map(textOf))) {
+    const group = tools.filter((tool) => textOf(tool) === text);
     const counts = {};
     for (const tool of group) {
       const kind = fixtureKind(tool.name);
@@ -103,7 +105,7 @@ export function withToolSummary(run) {
         null,
     });
     segments.push({
-      afterOutputCount: 0,
+      afterOutputCount: text,
       firstOrder: group[0].order,
       lastOrder: group.at(-1).order,
       tools: counts,

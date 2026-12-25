@@ -5,7 +5,7 @@ import type {
   RunView,
 } from "../../contracts/contracts.ts";
 import { translate, type Locale } from "../../i18n/runtime.ts";
-import { formatDateTime } from "../../i18n/formatters.ts";
+import { formatDateTime, formatInteger } from "../../i18n/formatters.ts";
 
 const nonTerminalPhases = new Set<RunPhase>([
   "queued",
@@ -19,7 +19,6 @@ export type RunPresentation = {
   activity: RunActivity | null;
   responseVisible: boolean;
   showTerminalNotice: boolean;
-  runningToolName: string | null;
 };
 
 /** Host-cleaned model error text is shown unless it is empty or fully masked. */
@@ -40,6 +39,10 @@ export function runElapsedSeconds(
     (BigInt(elapsedMs) + BigInt(Math.floor(Math.max(0, now - receivedAt)))) /
     1000n
   );
+}
+
+export function formatElapsedDuration(locale: Locale, seconds: bigint): string {
+  return `${formatInteger(locale, seconds / 60n)}:${String(seconds % 60n).padStart(2, "0")}`;
 }
 
 export type RunTimestamp = {
@@ -143,10 +146,5 @@ export function deriveRunPresentation(run: RunView): RunPresentation {
         run.output.responseKind === "partial" ||
         run.terminal.outcome !== "completed" ||
         (!responseVisible && !played)),
-    runningToolName:
-      activity?.kind === "executing_tools" && activity.inFlight === "1"
-        ? (run.process.segments.find((s) => s.runningCount === 1)?.running
-            ?.kind ?? null)
-        : null,
   };
 }
