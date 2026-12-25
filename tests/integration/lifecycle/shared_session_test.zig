@@ -20,8 +20,6 @@ const shared_peer = @import("shared_sessions");
 const log = @import("metawork_log_contract");
 const execution_client = @import("app_execution_client");
 const execution_host = @import("app_execution_host");
-const turn_trace = @import("turn_trace");
-const HangReport = @import("hang_report").HangReport;
 const Folder = shared_peer.Folder;
 
 const allocator = std.testing.allocator;
@@ -498,148 +496,6 @@ fn adopting(task: *const state.Task) bool {
     return task.sharing == .writer and task.sharing.writer == .syncing and task.sharing.writer.syncing.stage == .adopting;
 }
 
-/// For one investigation: a turn AgentCore runs in a process of its own that has
-/// not ended in time. Both halves, the model and AgentCore's own log say where
-/// they are, and one such turn in half an hour, of all the test programs, is
-/// watched for two minutes more: does it end by itself, and how.
-const Hung = struct {
-    told: bool = false,
-    again: bool = false,
-    logged: bool = false,
-    watched: bool = false,
-
-    const longest_ms = 150_000;
-
-    /// Whether to wait on.
-    fn goOn(self: *Hung, rig: *Rig, task_id: u64, waited_ms: i64) bool {
-        if (!self.told) {
-            self.told = true;
-            self.watched = mayWatch();
-            std.debug.print("turn trace: not ended after {d} ms; {s}\n", .{ waited_ms, if (self.watched) "watched on" else "not watched on, another one was" });
-            tellExecution(rig, 1);
-            tellOwner(rig);
-            tellRun(rig, task_id);
-            turn_trace.tell("main");
-            rig.provider.child.stdin.?.writeStreamingAll(io, "log\n") catch {};
-            tellStacks();
-        }
-        if (!self.again and waited_ms > 38_000) {
-            self.again = true;
-            tellStacks();
-        }
-        if (!self.logged and waited_ms > 45_000) {
-            self.logged = true;
-            tellEngineLog(rig);
-            if (!self.watched) {
-                self.conclude(rig, task_id);
-                stop(rig, task_id);
-                return false;
-            }
-        }
-        if (waited_ms <= longest_ms) return true;
-        std.debug.print("turn trace: still not ended after {d} ms\n", .{waited_ms});
-        self.conclude(rig, task_id);
-        stop(rig, task_id);
-        return false;
-    }
-
-    /// Whether it ends once it is told to, and then no process is left that
-    /// the end of the test would wait for.
-    fn stop(rig: *Rig, task_id: u64) void {
-        const control = &rig.host.control;
-        const began = std.Io.Timestamp.now(io, .awake);
-        const waited = struct {
-            fn ms(since: std.Io.Timestamp) i64 {
-                return since.durationTo(.now(io, .awake)).toMilliseconds();
-            }
-        }.ms;
-        control.cancel(task_id, Rig.latestRun(rig.task(task_id))) catch |err| std.debug.print("turn trace: it cannot be stopped: {t}\n", .{err});
-        while (rig.task(task_id).runtime.active_operation != .none and waited(began) < 10_000) {
-            control.drainAgentEvents() catch |err| std.debug.print("turn trace: events: {t}\n", .{err});
-            control.syncLifecycle();
-            io.sleep(.fromMilliseconds(5), .awake) catch {};
-        }
-        const ended = rig.task(task_id).runtime.active_operation == .none;
-        std.debug.print("turn trace: told to stop, it {s} {d} ms\n", .{ if (ended) "ended within" else "has not ended after", waited(began) });
-        if (!ended) execution_client.TestSupport.killCurrent(&rig.host.core.there);
-    }
-
-    /// The same once more, and what AgentCore itself says of the shared copy,
-    /// which may not come back either.
-    fn conclude(_: *Hung, rig: *Rig, task_id: u64) void {
-        tellExecution(rig, 2);
-        tellOwner(rig);
-        tellRun(rig, task_id);
-        turn_trace.tell("main");
-        rig.provider.child.stdin.?.writeStreamingAll(io, "log\n") catch {};
-        tellEngineLog(rig);
-        io.sleep(.fromSeconds(5), .awake) catch {};
-        rig.tellWhere(task_id, "in the end");
-    }
-
-    fn tellExecution(rig: *Rig, number: u8) void {
-        var name: [16]u8 = undefined;
-        rig.dir.writeFile(io, .{ .sub_path = std.fmt.bufPrint(&name, "tell-{d}", .{number}) catch unreachable, .data = "" }) catch |err| std.debug.print("turn trace: the execution process cannot be asked: {t}\n", .{err});
-    }
-
-    fn tellOwner(rig: *Rig) void {
-        const owner = &rig.host.core.there;
-        const pump = owner.pump.stats();
-        std.debug.print("turn trace: main has taken in {d} events, {d} of them wait; {d} processes started\n", .{ owner.events_received.load(.acquire), pump.count, owner.started });
-        const process = owner.current orelse return std.debug.print("turn trace: there is no execution process\n", .{});
-        std.debug.print("turn trace: execution process {d}: lost {}, answered a ping {d} ms ago, room given for {d} events and told for {d}, {d} calls under way, {d} frames written\n", .{
-            process.host.pid,
-            process.lost.load(.acquire),
-            std.Io.Timestamp.now(io, .boot).toMilliseconds() - process.answered_ms.load(.acquire),
-            process.granted.count,
-            process.announced.count,
-            process.pending.live,
-            @atomicLoad(u64, &process.host.outbound.fragments_written, .monotonic),
-        });
-    }
-
-    /// Of `tellWhere` what asks nobody.
-    fn tellRun(rig: *Rig, task_id: u64) void {
-        const current = rig.task(task_id);
-        const run = state.findRun(current.durable.runs, Rig.latestRun(current)) orelse return std.debug.print("turn trace: there is no Run\n", .{});
-        std.debug.print("turn trace: Run {d}: phase {t}, handed over {t}, coverage {t}, checkpoint {t}, all events taken in {}, {d} bytes answered\n", .{
-            run.id, state.runPhase(run), run.agent_handoff.load(.acquire), run.coverage, run.checkpoint.state.load(.acquire), run.event_stream_finalized, run.assistant.committed_len,
-        });
-        rig.trouble.print();
-    }
-
-    fn tellStacks() void {
-        var stacks: HangReport = .{ .io = io, .name = "the test", .engine = @intFromPtr(&f.sdk.metask_agentcore_get_api) };
-        stacks.started = .now(io, .awake);
-        stacks.atOnce();
-    }
-
-    /// Its end, when it keeps one: see `EngineLog`.
-    fn tellEngineLog(rig: *Rig) void {
-        const most = 48 * 1024;
-        const bytes = rig.dir.readFileAlloc(io, EngineLog.name, allocator, .limited(64 << 20)) catch |err| return std.debug.print("turn trace: AgentCore kept no log ({t})\n", .{err});
-        defer allocator.free(bytes);
-        std.debug.print("turn trace: AgentCore's log, {d} bytes, the end of it:\n{s}\nturn trace: the end of AgentCore's log\n", .{ bytes.len, bytes[bytes.len -| most..] });
-    }
-
-    /// The first to ask in half an hour, of every program that runs here.
-    fn mayWatch() bool {
-        const path = ".zig-cache/turn-watched";
-        const cwd = std.Io.Dir.cwd();
-        for (0..2) |_| {
-            const file = cwd.createFile(io, path, .{ .exclusive = true }) catch {
-                const found = cwd.statFile(io, path, .{}) catch return false;
-                if (found.mtime.durationTo(.now(io, .real)).toMilliseconds() < 30 * std.time.ms_per_min) return false;
-                cwd.deleteFile(io, path) catch return false;
-                continue;
-            };
-            file.close(io);
-            return true;
-        }
-        return false;
-    }
-};
-
 /// Outlives every Rig: what an app that quits still asks goes through it.
 var stuck: Stuck = .{};
 
@@ -748,7 +604,7 @@ const Rig = struct {
             configuration.shared_watch = .{ .root_context = rig, .root_fn = watchedRoot, .place_wait_ms = rig.place_wait_ms };
             self.control = try control_api.Runtime.init(allocator, io, stuck.around(switch (self.core) {
                 .here => |runtime| runtime.runtimePort(),
-                .there => |*owner| turn_trace.around(owner.runtimePort()),
+                .there => |*owner| owner.runtimePort(),
             }), .{
                 .worker_count = 1,
                 .queue_capacity = 4,
@@ -782,7 +638,7 @@ const Rig = struct {
                     .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
                     .message_limits = .{ .event = 1 << 20, .request = 4 << 20, .response = 4 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
                     .queue_limits = .{ .data_bytes = 4 << 20 },
-                    .spawn = .{ .explicit = &.{ options.execution_path, "--with-runtime", "--canonical-core", "--large-messages", "--trace-turns" } },
+                    .spawn = .{ .explicit = &.{ options.execution_path, "--with-runtime", "--canonical-core", "--large-messages" } },
                     .wake = notifier,
                     .data_root = rig.root,
                     .shared_sessions = .{ .context = rig, .settle_fn = sharedSessions },
@@ -953,21 +809,17 @@ const Rig = struct {
         const sent = try self.host.control.sendInput(operation_id, task_id, .{ .text = text });
         try std.testing.expectEqual(.accepted, sent.outcome);
         const began = std.Io.Timestamp.now(io, .awake);
-        var hung: Hung = .{};
         while (true) : (try self.nextPass()) {
             try self.host.control.drainAgentEvents();
             self.host.control.syncLifecycle();
             const current = self.task(task_id);
             for (current.input_submissions.items) |*submission| if (submission.state == .failed and std.mem.eql(u8, submission.submission.operationId(), operation_id)) {
-                if (hung.told) hung.conclude(self, task_id);
                 std.debug.print("the message was given back: {?t}, last restore {?t}; the conversation: {any}\n", .{ submission.reason, current.runtime.last_restore_failure, current.sharing });
                 return error.MessageNotSent;
             };
-            const waited = began.durationTo(.now(io, .awake)).toMilliseconds();
-            if (waited > 30_000) {
-                if (!hung.told) std.debug.print("the turn did not end: operation {any}, last restore {?t}; the conversation: {any}\n", .{ current.runtime.active_operation, current.runtime.last_restore_failure, current.sharing });
-                // How it goes on is only told: it has not ended in time.
-                if (!self.across_link or !hung.goOn(self, task_id, waited)) return error.TurnNotSettled;
+            if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) {
+                std.debug.print("the turn did not end: operation {any}, last restore {?t}; the conversation: {any}\n", .{ current.runtime.active_operation, current.runtime.last_restore_failure, current.sharing });
+                return error.TurnNotSettled;
             }
             const run_id = latestRun(current);
             if (run_id == before) continue;
@@ -976,11 +828,6 @@ const Rig = struct {
             // Without a checkpoint of it a Run stays pending.
             const checkpointed = run.coverage != .pending or run.checkpoint.state.load(.acquire) == .settled;
             if (!run.event_stream_finalized or !checkpointed or current.runtime.active_operation != .none or current.runtime.worker_leases.hasLive()) continue;
-            if (hung.told) {
-                std.debug.print("turn trace: the turn ended by itself after {d} ms: {t}\n", .{ began.durationTo(.now(io, .awake)).toMilliseconds(), facts.outcome });
-                hung.conclude(self, task_id);
-                return error.TurnNotSettled;
-            }
             return std.testing.expectEqual(task_api.RunOutcome.completed, facts.outcome);
         }
     }
@@ -3588,78 +3435,6 @@ test "a title whose execution process is gone keeps no later look or message bac
     try rig.say(task_id, "Turn 02");
     try std.testing.expect(!changesCopy(&rig, task_id));
     try rig.expectConversation(&rig.binding(task_id).?.session_id, &.{ "Turn 01", "Turn 02" });
-}
-
-/// AgentCore writes all it does into a file of the Rig's. The process it runs in
-/// is told so by what it inherits.
-const EngineLog = struct {
-    const name = "agentcore.log";
-    extern "kernel32" fn SetEnvironmentVariableW([*:0]const u16, ?[*:0]const u16) callconv(.winapi) c_int;
-    extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
-    extern "c" fn unsetenv([*:0]const u8) c_int;
-
-    fn set(variable: [:0]const u8, value: ?[:0]const u8) void {
-        if (builtin.os.tag != .windows) {
-            _ = if (value) |given| setenv(variable, given, 1) else unsetenv(variable);
-            return;
-        }
-        const wide = std.unicode.utf8ToUtf16LeAllocZ(allocator, variable) catch return;
-        defer allocator.free(wide);
-        const given = if (value) |bytes| std.unicode.utf8ToUtf16LeAllocZ(allocator, bytes) catch return else null;
-        defer if (given) |bytes| allocator.free(bytes);
-        _ = SetEnvironmentVariableW(wide, if (given) |bytes| bytes else null);
-    }
-
-    fn keep(rig: *Rig) !void {
-        const path = try std.fs.path.joinZ(allocator, &.{ rig.root, name });
-        defer allocator.free(path);
-        set("METACODES_LOG", "*:debug");
-        set("METACODES_LOG_FILE", path);
-    }
-
-    fn drop() void {
-        set("METACODES_LOG", null);
-        set("METACODES_LOG_FILE", null);
-    }
-};
-
-test "the first turn of a Task ends, time after time, when AgentCore runs in a process of its own" {
-    // For one investigation, not for merge: once, on Windows, it did not.
-    const windows = builtin.os.tag == .windows;
-    const most: usize = if (windows) 400 else 4;
-    const began = std.Io.Timestamp.now(io, .awake);
-    for (0..most) |round| {
-        // One that hangs may take three minutes, and a test has five.
-        if (began.durationTo(.now(io, .awake)).toMilliseconds() > 70_000) break;
-        const shared = round % 2 == 0;
-        // It is long, so of few of them.
-        const logged = round % 10 >= 8 and round < 40;
-        errdefer std.debug.print("turn trace: round {d}, shared {}, with AgentCore's log {}\n", .{ round, shared, logged });
-        var rig: Rig = undefined;
-        try rig.initWith(true);
-        defer rig.deinit();
-        rig.new_tasks_share = shared;
-        if (logged) try EngineLog.keep(&rig);
-        defer EngineLog.drop();
-        const task_id = try rig.create();
-        turn_trace.forget();
-        const sent = turn_trace.nowMs();
-        try rig.say(task_id, "Turn 01");
-        const ended = turn_trace.nowMs();
-        const line = try rig.provider.tell("times");
-        defer allocator.free(line);
-        const Times = struct { times: struct { connected: i64, @"the request is here": i64, @"all of the answer is handed over": i64 } };
-        const told = try std.json.parseFromSlice(Times, allocator, line, .{ .ignore_unknown_fields = true });
-        defer told.deinit();
-        const times = &told.value.times;
-        std.debug.print("first turn {d}{s}{s}: run {d}, connected {d}, asked {d}, answered {d}, run done {d}, all {d} ms\n", .{
-            round,                                            if (shared) ", shared" else ", not shared",
-            if (logged) ", logged" else "",                   (turn_trace.when("> execute") orelse sent) - sent,
-            times.connected - sent,                           times.@"the request is here" - sent,
-            times.@"all of the answer is handed over" - sent, (turn_trace.when("< execute") orelse sent) - sent,
-            ended - sent,
-        });
-    }
 }
 
 test "what others did while MetaWork was to write its title is seen at once, and nothing is sent past them" {

@@ -26,27 +26,10 @@ let summaries = 0;
 let summarized = [];
 let held = null;
 
-// For one investigation: what came and went, when, and over which connection.
-// `log` puts it on stderr, so whoever asks waits for nothing.
-const noted = [];
-const last = {};
-const connections = new WeakMap();
-let connected = 0;
-const note = (what, socket) => {
-  last[what] = Date.now();
-  noted.push(`  ${last[what]} model ${connections.get(socket) ?? "-"} ${what}`);
-  if (noted.length > 200) noted.shift();
-};
-
 const server = createServer((request, response) => {
   const chunks = [];
-  const { socket } = request;
-  note("headers are here", socket);
-  response.on("finish", () => note("all of the answer is handed over", socket));
-  response.on("close", () => note("the exchange is over", socket));
   request.on("data", (chunk) => chunks.push(chunk));
   request.on("end", () => {
-    note("the request is here", socket);
     const body = Buffer.concat(chunks).toString("utf8");
     const { messages = [], tools = [] } = JSON.parse(body);
     response.writeHead(200, { "content-type": "text/event-stream" });
@@ -71,37 +54,21 @@ const server = createServer((request, response) => {
           command: `echo step ${calls}`,
         })
       : protocolTextSse("anthropic", "Answered.");
-    const answer = () => {
-      note("the answer begins", socket);
+    const answer = () =>
       response.end(
         reply.replace(
           '"input_tokens":1',
           `"input_tokens":${reported ? steps.tokens : inputTokens}`,
         ),
       );
-    };
     if (held) held.push(answer);
     else answer();
   });
 });
 
-server.on("connection", (socket) => {
-  connections.set(socket, (connected += 1));
-  note("connected", socket);
-  socket.on("end", () => note("the other side sends no more", socket));
-  socket.on("error", (error) => note(`error ${error.code}`, socket));
-  socket.on("close", () => note("disconnected", socket));
-});
-
 const commands = createInterface({ input: process.stdin });
 commands.on("line", (line) => {
   const [command, ...values] = line.split(" ");
-  if (command === "log") {
-    process.stderr.write(
-      `turn trace: model at ${Date.now()}, ${connected} connections\n${noted.join("\n")}\n`,
-    );
-    return;
-  }
   if (command === "usage") inputTokens = Number(values[0]);
   if (command === "hold") held = [];
   if (command === "release") {
@@ -117,7 +84,6 @@ commands.on("line", (line) => {
     JSON.stringify({
       turns: turns.join(","),
       summaries,
-      ...(command === "times" ? { times: last } : {}),
       ...(command === "request" ? { summarized: summarized.join(",") } : {}),
     }) + "\n",
   );

@@ -19,10 +19,6 @@ pub const HangReport = struct {
     /// Where the reports go instead of stderr.
     capture: ?*Capture = null,
 
-    /// AgentCore's entry point. Its functions have no line information, but how
-    /// far each is from this one is the same in the library, which names them.
-    engine: usize = 0,
-
     started: std.Io.Timestamp = .zero,
     mutex: std.Io.Mutex = .init,
     steps: [16]Step = undefined,
@@ -80,20 +76,12 @@ pub const HangReport = struct {
         }
     }
 
-    /// At once, from the calling thread, whose own stack is left out.
-    pub fn atOnce(self: *HangReport) void {
-        self.report();
-    }
-
     fn report(self: *HangReport) void {
         // Taken before anything is printed: printing takes locks and memory
         // that a stopped thread may hold.
         const stacks = std.heap.page_allocator.create(Stacks) catch null;
         defer if (stacks) |value| std.heap.page_allocator.destroy(value);
-        if (stacks) |value| {
-            value.engine = self.engine;
-            value.take(self.name);
-        }
+        if (stacks) |value| value.take(self.name);
         // The steps go out first: naming the stacks reads the debug
         // information, which takes seconds for a large test.
         self.put(writeSteps, self);
@@ -108,9 +96,7 @@ pub const HangReport = struct {
         defer text.deinit();
         write(value, .{ .writer = &text.writer, .mode = .no_color }) catch {};
         if (self.capture) |capture| return capture.writer.writeAll(text.written()) catch {};
-        const most = 256 * 1024;
-        const kept = text.written()[0..@min(text.written().len, most)];
-        std.debug.print("{s}{s}", .{ kept, if (kept.len == most) "\n(cut off)\n" else "" });
+        std.debug.print("{s}", .{text.written()});
     }
 
     fn writeSteps(self: *HangReport, terminal: std.Io.Terminal) std.Io.Writer.Error!void {
@@ -130,7 +116,6 @@ pub const HangReport = struct {
 /// The stack of every other thread of this process.
 const Stacks = struct {
     owner: []const u8,
-    engine: usize,
     threads: [64]Thread,
     count: usize,
     /// Threads past the last place.
@@ -232,11 +217,6 @@ const Stacks = struct {
                 if (std.mem.eql(usize, later.frames(), thread.frames())) try writer.print(", {d}", .{later.id});
             }
             try writer.writeAll(":\n");
-            if (self.engine != 0) {
-                try writer.writeAll("in AgentCore:");
-                for (thread.frames()) |address| if (address >= self.engine and address - self.engine < 32 << 20) try writer.print(" +{x}", .{address - self.engine});
-                try writer.writeAll("\n");
-            }
             try std.debug.writeStackTrace(&.{
                 .return_addresses = @constCast(thread.frames()),
                 .skipped = if (thread.depth == thread.addresses.len) .unknown else .none,

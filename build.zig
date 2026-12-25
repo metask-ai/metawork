@@ -456,13 +456,6 @@ pub fn build(b: *std.Build) void {
     shared_session_cases.addOptions("shared_session_options", shared_restore_options);
     shared_session_cases.addImport("app_execution_client", test_modules.app_execution_client);
     shared_session_cases.addImport("app_execution_host", test_modules.app_execution_host);
-    const turn_trace = b.createModule(.{
-        .root_source_file = b.path("tests/support/turn_trace.zig"),
-        .target = test_modules.app.resolved_target,
-        .optimize = test_modules.app.optimize,
-    });
-    shared_session_cases.addImport("turn_trace", turn_trace);
-    shared_session_cases.addImport("hang_report", createHangReport(b, shared_session_cases));
     // The first message of a new Task comes from the interface itself, through
     // the Bridge.
     shared_session_cases.addImport("metawork_bridge", test_modules.bridge);
@@ -476,16 +469,6 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{ "tests/fixtures/host_bridge.mjs", "tests/fixtures/renderer_app.mjs", "tests/fixtures/renderer_commands.mjs", "frontend/src/contracts/decode-contracts.ts", "frontend/src/features/composer/hooks/submission.ts" }) |path|
         shared_session_tests.addFileInput(b.path(path));
     b.step("test-shared-session", "Run canonical Core, Product and a real history over Tasks kept in the shared sessions directory against a local provider").dependOn(&shared_session_tests.step);
-    // TEMPORARY, NOT FOR MERGE: a first turn did not end on Windows, once. It is
-    // repeated there in programs of their own, beside everything else that runs.
-    const first_turn_tests = b.addTest(.{ .name = "metawork-first-turn", .root_module = shared_session_cases, .filters = &.{"the first turn of a Task ends, time after time"} });
-    const first_turn_step = b.step("test-first-turn", "Repeat the first turn of a Task");
-    for (0..3) |lane| {
-        const repeated = b.addRunArtifact(first_turn_tests);
-        repeated.setEnvironmentVariable("METAWORK_FIRST_TURN_LANE", b.fmt("{d}", .{lane}));
-        first_turn_step.dependOn(&repeated.step);
-        if (app_target.os.tag == .windows) artifacts.tests.step.dependOn(&repeated.step);
-    }
     artifacts.tests.step.dependOn(&shared_session_tests.step);
     const storage_cleanup = b.createModule(.{
         .root_source_file = b.path("src/app/storage_cleanup.zig"),
@@ -1346,7 +1329,6 @@ pub fn build(b: *std.Build) void {
     });
     execution_link_fixture_module.addImport("starvation", starvation);
     execution_link_fixture_module.addImport("hang_report", createHangReport(b, execution_link_fixture_module));
-    execution_link_fixture_module.addImport("turn_trace", turn_trace);
     const execution_link_fixture = b.addExecutable(.{
         .name = "metawork-execution-link-fixture",
         .root_module = execution_link_fixture_module,
