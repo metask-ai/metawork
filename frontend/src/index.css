@@ -12157,12 +12157,23 @@ button.reply-image-open {
 .media-lightbox-video {
   overflow: clip;
 }
+.media-lightbox-video {
+  position: relative;
+}
 .media-lightbox-video video {
   display: block;
   width: 100%;
   height: 100%;
   object-fit: contain;
   background: black;
+}
+/* The cover, until the player has a frame of its own. */
+.media-lightbox-video > canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
 }
 @media (prefers-reduced-motion: no-preference) {
   /* The portal mounts open. Keep the image opaque while the backdrop and
@@ -12200,16 +12211,27 @@ button.reply-image-open {
 .media-lightbox-image[data-pannable="true"]:active {
   cursor: grabbing;
 }
-.media-lightbox-image .file-preview-decoded[data-ready="false"] {
+.media-lightbox-image .file-preview-decoded {
+  height: 100%;
+}
+.media-lightbox-image .file-preview-decoded[data-ready="false"]:not([hidden]) {
   display: contents;
 }
 .media-lightbox-image .file-preview-decoded[data-ready="false"] > img {
   display: none;
 }
+/* The frame has the picture's shape. A reduced one is off by the rounding of
+   its sides, and must not move for it. */
 .media-lightbox-image .file-preview-decoded > img {
   width: 100%;
   height: 100%;
-  object-fit: contain;
+  object-fit: fill;
+}
+.media-lightbox-stand-in {
+  display: contents;
+}
+.media-lightbox-stand-in .file-preview-image-feedback {
+  display: none;
 }
 .media-lightbox-close,
 .media-lightbox-toolbar {

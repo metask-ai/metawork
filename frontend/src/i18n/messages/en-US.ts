@@ -1909,6 +1909,7 @@ export const enUS = {
   "outputs.copy_image": "Copy image",
   "outputs.copy_image_too_large":
     "The original is too large to copy. Save it or open it in its default app.",
+  "outputs.copy_image_loading": "Available once the original has loaded",
   "outputs.register": "Add to outputs",
   "outputs.state.registered": "Added to outputs",
   "outputs.state.outputs_full": "This turn's outputs are full",

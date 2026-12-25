@@ -6,6 +6,10 @@ import {
   type CSSProperties,
   type RefObject,
 } from "react";
+import {
+  maxFittedImagePixels,
+  maxFittedImageSide,
+} from "../../contracts/contracts.ts";
 import type {
   FilePreview,
   FileTarget,
@@ -16,7 +20,10 @@ import {
   FileMenuScope,
   useFileMenuTrigger,
 } from "../../components/FileMenu.tsx";
-import { originalImageCopy } from "../../components/preview-image-copy.ts";
+import {
+  originalImageCopy,
+  withinWebView,
+} from "../../components/preview-image-copy.ts";
 import { PreviewImageView } from "../../components/PreviewImageView.tsx";
 import { useI18n } from "../../i18n/context.ts";
 import { MediaLightbox } from "../../components/MediaLightbox.tsx";
@@ -101,6 +108,24 @@ function thumbnailBox(size: MediaSize): CSSProperties {
   return {
     width: `${Math.max(1, Math.round(size.width * scale))}px`,
     aspectRatio: `${size.width} / ${size.height}`,
+  };
+}
+
+/**
+ * The size the viewer tier delivers an original at, as its sides tell: its own,
+ * or about that of the Host's fit. One past the limits by its bytes alone comes
+ * smaller, in the same shape.
+ */
+function deliveredSize(original: MediaSize): MediaSize {
+  if (withinWebView(original)) return original;
+  const { width, height } = original;
+  const scale = Math.min(
+    maxFittedImageSide / Math.max(width, height),
+    Math.sqrt(maxFittedImagePixels / (width * height)),
+  );
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
   };
 }
 
@@ -274,6 +299,8 @@ function ImageGroupContent({
   const [viewerRail, setViewerRail] = useState<HTMLDivElement | null>(null);
   const opener = useRef<HTMLButtonElement>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  // The read of the selected picture as it was selected.
+  const [viewed, setViewed] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
   // What each read gave, by the read.
   const [previews, setPreviews] = useState<ReadonlyMap<string, Picture>>(
@@ -317,6 +344,10 @@ function ImageGroupContent({
   const selected = selectedId ? Math.max(0, ids.indexOf(selectedId)) : 0;
   const id = ids[selected];
   const item = items[selected];
+  function select(index: number) {
+    setSelectedId(ids[index]);
+    setViewed(requests[index]);
+  }
   const menu =
     item &&
     menuFile(item.target, item.displayPath, { openable: item.openable });
@@ -335,9 +366,21 @@ function ImageGroupContent({
             <PreviewImageView key={request} image={image} alt="" />
           ) : null;
         }}
-        select={(index) => setSelectedId(ids[index])}
+        select={select}
       />
     ) : null;
+  // The viewer opens on the picture its tile has, but never on one of other
+  // content than the original it is about to read.
+  const shown =
+    viewed === requests[selected] ? previews.get(viewed) : undefined;
+  const standIn =
+    shown?.image && shown.source
+      ? {
+          image: shown.image,
+          original: shown.source,
+          size: deliveredSize(shown.source),
+        }
+      : undefined;
   function figure(index: number) {
     const picture = items[index];
     const key = ids[index];
@@ -388,7 +431,7 @@ function ImageGroupContent({
         onOpen={
           !thumbnail && load
             ? () => {
-                setSelectedId(key);
+                select(index);
                 setExpanded(true);
               }
             : onOpen
@@ -452,6 +495,7 @@ function ImageGroupContent({
         <MediaLightbox
           target={{ media: item.target, name: fileName(item.displayPath) }}
           load={load}
+          standIn={standIn}
           file={menu}
           finalFocus={opener}
           animateFromTrigger
