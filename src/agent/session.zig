@@ -97,6 +97,7 @@ pub const max_media_job_file_bytes = media_job.max_file_bytes;
 const RunImage = struct {
     binding: image_generation.OwnedBinding,
     transport: image_http.Transport,
+    images: ?view_image.Reader = null,
 
     fn deinit(self: *RunImage, allocator: std.mem.Allocator) void {
         self.binding.deinit(allocator);
@@ -586,7 +587,8 @@ pub const Limits = struct {
     max_ui_request_bytes: usize = 256 * 1024,
     max_ui_response_bytes: usize = 256 * 1024,
     /// ViewImage working memory, Runtime-wide: room for two images being
-    /// read at once and many described. A call waits for its share.
+    /// read at once and many described. A call waits for its share, and so
+    /// does a GenerateImage call for each picture it reads.
     vision_memory_bytes: usize = view_image.memory_bytes,
     max_terminal_diagnostic_bytes: usize = 512,
     event_ready_notifier: ?EventReadyNotifier = null,
@@ -865,6 +867,7 @@ pub const Session = struct {
             .binding = image_generation.OwnedBinding.init(self.agent_runtime.allocator, value.binding) catch |err|
                 return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidRunInput,
             .transport = value.transport,
+            .images = value.images,
         } else null;
         defer if (image) |*value| value.deinit(self.agent_runtime.allocator);
         return self.prepareRunOwnedTools(input, &image, delivery_input, mcp_input, video_input, audio_input, vision, office, scheduled, memory);
@@ -3531,7 +3534,7 @@ pub const Session = struct {
         const T = @TypeOf(reason);
         const completion_failure = @FieldType(view_image.Outcome, "completion_failed");
         const tool = comptime switch (T) {
-            image_generation.Failure, image_generation.OutputFailure.Code => generate_image.name,
+            image_generation.Failure, image_generation.Reason, image_generation.OutputFailure.Code => generate_image.name,
             view_image.Failure, completion_failure => view_image.name,
             read_office.Failure => read_office.name,
             load_python_runtime.Failure => load_python_runtime.name,
@@ -3554,6 +3557,7 @@ pub const Session = struct {
                 .provider_rejected, .invalid_response, .unsupported_output => .external_service,
                 .unavailable, .not_sent, .outcome_unknown, .download_failed => .unknown,
             },
+            image_generation.Reason => .user,
             image_generation.OutputFailure.Code => switch (reason) {
                 .cancelled => .user,
                 .write_failed, .cleanup_incomplete => .environment,
@@ -3622,7 +3626,7 @@ pub const Session = struct {
             });
             return wire.HOST_FAILED;
         }
-        sink.record(if (reason == .cancelled) .info else .@"error", .@"host_tool.failed", .{
+        sink.record(if (T != image_generation.Reason and reason == .cancelled) .info else .@"error", .@"host_tool.failed", .{
             .task_id = self.task_id,
             .run_id = run_id,
             .tool = log.literal(tool),
@@ -3636,6 +3640,8 @@ pub const Session = struct {
     /// where that failed, when the call got that far: how the answer carried
     /// the picture, and how often it was downloaded, tell which request it was.
     fn imageToolFailed(self: *Session, run_id: u64, reason: image_generation.Failure, evidence: ImageEvidence) u32 {
+        // What was wrong with a picture the call named, as ViewImage records it.
+        if (evidence.facts.image != null) return self.toolFailed(run_id, evidence.facts.reason.?);
         if (evidence.http_status == null and evidence.transport_error == null and evidence.answered_with == null) return self.toolFailed(run_id, reason);
         const log = @import("metawork_log_contract");
         const sink = self.agent_runtime.log_sink orelse return wire.HOST_FAILED;
@@ -3783,9 +3789,12 @@ pub const Session = struct {
     }
 
     /// A call waits for its memory, first come first served across the
-    /// Runtime's Sessions, before anything else. The wait does not count
-    /// against its deadline; Stop or close ends it. A call that ends before
-    /// it has memory leaves `reservation.result` null.
+    /// Runtime's Sessions, before it reads or sends anything, and then for
+    /// ViewImage's memory while it reads each picture it names. A ViewImage
+    /// call never waits for this tool's memory, so the two waits cannot hold
+    /// each other up. Neither they nor the reads count against its deadline;
+    /// Stop or close ends them. A call that ends before it has memory leaves
+    /// `reservation.result` null.
     fn performImage(self: *Session, arguments: wire.BytesViewV1, reservation: *ImageReservation, evidence: *ImageEvidence) image_generation.Outcome {
         const runtime = self.agent_runtime;
         const limits = self.imageLimits();
@@ -3810,13 +3819,14 @@ pub const Session = struct {
             .deadline_ns = 0,
             .io = runtime.io,
         };
+        var refused_image: ?usize = null;
         defer evidence.* = .{
             .http_status = call.http_status,
             .transport_error = call.transport_error,
             .answered_with = call.answered_with,
             .downloads = call.downloads,
             // The Run keeps its image binding until this callback returns.
-            .facts = .{ .reason = call.reason, .model = image.binding.model, .size = call.size },
+            .facts = .{ .reason = call.reason, .image = refused_image, .model = image.binding.model, .size = call.size },
         };
         self.image_calls.append(&call.node);
         self.generated += 1;
@@ -3828,24 +3838,74 @@ pub const Session = struct {
             if (!saved) self.generated -= 1;
             self.unlock();
         }
-        runtime.image_budget.acquire(runtime.io, limits.workingBytes(), &call.cancellation) catch |err| return .{ .failed = switch (err) {
+        var arena = std.heap.ArenaAllocator.init(runtime.allocator);
+        defer arena.deinit();
+        const request = generate_image.request(arena.allocator(), bytes, limits.prompt_bytes) catch return .{ .failed = .invalid_arguments };
+        const working = limits.workingBytes() + image_generation.Limits.inputBytes(request.images.len);
+        runtime.image_budget.acquire(runtime.io, working, &call.cancellation) catch |err| return .{ .failed = switch (err) {
             error.Cancelled => .cancelled,
             error.TooLarge => .capacity,
         } };
-        reservation.bytes = limits.workingBytes();
+        reservation.bytes = working;
         reservation.result = runtime.allocator.alloc(u8, @sizeOf(ImageResultHeader) + limits.result_bytes) catch
             return .{ .failed = .capacity };
-        const request = generate_image.request(runtime.allocator, bytes, limits.prompt_bytes) catch return .{ .failed = .invalid_arguments };
-        defer runtime.allocator.free(request.prompt);
+        var input_images: [image_generation.max_input_images]image_generation.InputImage = undefined;
+        var read: usize = 0;
+        defer for (input_images[0..read]) |input| runtime.allocator.free(input.bytes);
+        for (request.images, 1..) |path, number| switch (readInputImage(runtime, image.images, path, &call.cancellation)) {
+            .image => |input| {
+                input_images[read] = input;
+                read += 1;
+            },
+            .refused => |reason| {
+                call.reason = reason;
+                refused_image = number;
+                return .{ .failed = .not_sent };
+            },
+            .failed => |failure| return .{ .failed = failure },
+        };
         call.deadline_ns = std.Io.Timestamp.now(runtime.io, .awake).nanoseconds + @as(i96, limits.timeout_ms) * std.time.ns_per_ms;
         const watchdog = std.Thread.spawn(.{}, image_generation.Call.watchdog, .{&call}) catch return .{ .failed = .capacity };
         defer {
             call.finished.store(true, .release);
             watchdog.join();
         }
-        const outcome = image_generation.perform(runtime.allocator, image.transport, &image.binding, request.prompt, request.size, limits, &call);
+        const outcome = image_generation.perform(runtime.allocator, image.transport, &image.binding, .{
+            .prompt = request.prompt,
+            .size = request.size,
+            .images = input_images[0..read],
+        }, limits, &call);
         saved = outcome == .saved;
         return outcome;
+    }
+
+    /// One picture a GenerateImage call names, read within ViewImage's
+    /// memory; the caller frees its bytes. `refused` says what is wrong with
+    /// the picture itself.
+    fn readInputImage(runtime: *Runtime, reader: ?view_image.Reader, path: []const u8, cancellation: *const image_http.Cancellation) union(enum) {
+        image: image_generation.InputImage,
+        refused: image_generation.Reason,
+        failed: image_generation.Failure,
+    } {
+        const images = reader orelse return .{ .failed = .unavailable };
+        runtime.vision_budget.acquire(runtime.io, view_image.read_bytes, cancellation) catch |err| return .{ .failed = switch (err) {
+            error.Cancelled => .cancelled,
+            error.TooLarge => .capacity,
+        } };
+        defer runtime.vision_budget.release(runtime.io, view_image.read_bytes);
+        return switch (images.read_fn(images.context, runtime.allocator, path, cancellation)) {
+            .image => |read| .{ .image = .{
+                .format = std.meta.stringToEnum(image_generation.Format, @tagName(read.format)).?,
+                .bytes = read.bytes,
+            } },
+            .failed => |failure| switch (failure) {
+                .path_denied => .{ .refused = .path_denied },
+                .unsupported_format => .{ .refused = .unsupported_format },
+                .size_limit => |source| if (source == .input) .{ .refused = .size_limit } else .{ .failed = .capacity },
+                .cancelled => .{ .failed = .cancelled },
+                else => .{ .failed = .unavailable },
+            },
+        };
     }
 
     const MediaJobResultBuffer = [media_job.result_bytes]u8;
@@ -5658,20 +5718,19 @@ fn setTerminationSignalLocked(self: *Session, signal: TerminationSignal) void {
     // A call waiting for memory stops waiting. Calls that share a budget are
     // stopped with it held: one that sees its stop gives its room back at
     // once, and that room must not go to a call still waiting before its own
-    // stop is requested. The budgets' locks come after the Session's.
-    if (self.image_calls.first != null) {
+    // stop is requested. A GenerateImage call may wait for either budget. The
+    // budgets' locks come after the Session's, ViewImage's last.
+    if (self.image_calls.first != null or self.vision_calls.first != null) {
         runtime.image_budget.beginStop(runtime.io);
+        runtime.vision_budget.beginStop(runtime.io);
         var image_calls = calls(image_generation.Call, &self.image_calls);
         while (image_calls.next()) |active| active.cancellation.request();
-        runtime.image_budget.endStop(runtime.io);
-    }
-    for (self.office_calls) |call| if (call) |active| active.store(true, .release);
-    if (self.vision_calls.first != null) {
-        runtime.vision_budget.beginStop(runtime.io);
         var vision_calls = calls(VisionCall, &self.vision_calls);
         while (vision_calls.next()) |active| active.cancellation.request();
         runtime.vision_budget.endStop(runtime.io);
+        runtime.image_budget.endStop(runtime.io);
     }
+    for (self.office_calls) |call| if (call) |active| active.store(true, .release);
     for (self.delivery_calls) |call| if (call) |active| active.store(true, .release);
     for ([_]*MediaJobs{ &self.video_jobs, &self.audio_jobs }) |jobs| {
         var job_calls = calls(image_generation.Call, &jobs.calls);

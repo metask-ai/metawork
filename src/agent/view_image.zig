@@ -56,6 +56,13 @@ pub const Failure = union(enum) {
     }
 };
 pub const Read = union(enum) { image: completion.Image, failed: Failure };
+/// Reads the pictures a GenerateImage call names, as the Host prepares them
+/// for an image model. A call holds `read_bytes` of the ViewImage memory for
+/// each read; the bytes belong to the supplied allocator.
+pub const Reader = struct {
+    context: *anyopaque,
+    read_fn: *const fn (*anyopaque, std.mem.Allocator, []const u8, *const completion.Cancellation) Read,
+};
 pub const Input = struct {
     target: Target,
     can_disable_reasoning: bool = false,

@@ -28,7 +28,8 @@ const CoreProbe = struct {
     session_api: sdk.types.SessionApiV1,
     control_api: sdk.types.SessionControlApiV1,
     original: sdk.Api,
-    changed_schema: bool = false,
+    /// A GenerateImage schema to register in place of the current one.
+    image_schema: ?[]const u8 = null,
     /// A ReadOffice declaration to register in place of the current one.
     office_description: ?[]const u8 = null,
     office_schema: ?[]const u8 = null,
@@ -45,7 +46,8 @@ const CoreProbe = struct {
 
     fn init(self: *CoreProbe, changed: bool) !void {
         const original = try sdk.Api.discover();
-        self.* = .{ .api = original.raw.*, .runtime_api = original.raw.runtime.?.*, .session_api = original.raw.session.?.*, .control_api = original.raw.session_control.?.*, .original = original, .changed_schema = changed };
+        self.* = .{ .api = original.raw.*, .runtime_api = original.raw.runtime.?.*, .session_api = original.raw.session.?.*, .control_api = original.raw.session_control.?.*, .original = original };
+        if (changed) self.image_schema = "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"maxLength\":1000},\"aspect_ratio\":{\"type\":\"string\"},\"images\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"prompt\"],\"additionalProperties\":false}";
         self.runtime_api.create = create;
         self.session_api.create = createSession;
         self.control_api.restore = restore;
@@ -90,11 +92,10 @@ const CoreProbe = struct {
             copy.host_tools = &tools;
             return active.original.runtime().create()(&copy, plugins, output, diagnostic);
         }
-        if (active.changed_schema) {
+        if (active.image_schema) |text| {
             std.debug.assert(copy.host_tool_count == current_host_tools);
             var tools = copy.host_tools.?[0..current_host_tools].*;
-            const tool = &tools[0];
-            tool.input_schema_json = sdk.bytesView("{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"maxLength\":1000},\"aspect_ratio\":{\"type\":\"string\"}},\"required\":[\"prompt\"],\"additionalProperties\":false}");
+            tools[0].input_schema_json = sdk.bytesView(text);
             copy.host_tools = &tools;
             return active.original.runtime().create()(&copy, plugins, output, diagnostic);
         }
@@ -561,7 +562,9 @@ const RestoreBytes = struct {
     }
 };
 
-const RestoreTarget = enum { current, changed_image_schema, added_video, added_audio };
+/// `added_images`: the checkpoint's Runtime declared GenerateImage without
+/// `images`.
+const RestoreTarget = enum { current, changed_image_schema, added_images, added_video, added_audio };
 
 fn checkpointTools(old_host_count: usize, grant: bool, target: RestoreTarget) !void {
     return checkpointToolsUnder(old_host_count, grant, target, .{});
@@ -584,7 +587,13 @@ fn checkpointToolsUnder(old_host_count: usize, grant: bool, target: RestoreTarge
         h.runtime = try agent.Runtime.initImageGenerationForTesting(std.testing.io, std.testing.allocator, .{ .max_sessions = 2, .protected_write_patterns = write_rules.before }, .{ .transport = h.network.transport() });
     }
     var legacy_probe: CoreProbe = undefined;
-    if (old_host_count < current_host_tools) {
+    if (target == .added_images) {
+        try h.runtime.shutdown();
+        h.runtime.deinit();
+        try legacy_probe.init(false);
+        legacy_probe.image_schema = "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"},\"aspect_ratio\":{\"type\":\"string\"}},\"required\":[\"prompt\"],\"additionalProperties\":false}";
+        h.runtime = try agent.Runtime.initWithApi(std.testing.io, std.testing.allocator, &legacy_probe.api, .{ .max_sessions = 2 });
+    } else if (old_host_count < current_host_tools) {
         try h.runtime.shutdown();
         h.runtime.deinit();
         try legacy_probe.init(false);
@@ -619,7 +628,10 @@ fn checkpointToolsUnder(old_host_count: usize, grant: bool, target: RestoreTarge
     h.runtime.deinit();
     var probe: CoreProbe = undefined;
     try probe.init(target == .changed_image_schema);
-    h.runtime = try agent.Runtime.initImageGenerationWithApiForTesting(std.testing.io, std.testing.allocator, &probe.api, .{ .max_sessions = 2, .protected_write_patterns = write_rules.after }, .{ .transport = h.network.transport() });
+    h.runtime = try agent.Runtime.initImageGenerationWithApiForTesting(std.testing.io, std.testing.allocator, &probe.api, .{ .max_sessions = 2, .protected_write_patterns = write_rules.after }, .{
+        .transport = h.network.transport(),
+        .limits = if (target == .added_images) agent.image_generation_limits else .{},
+    });
     const restored = try h.runtime.restoreSessionRoute(.{
         .session = .{
             .task_id = test_task_id,
@@ -669,6 +681,14 @@ fn checkpointToolsUnder(old_host_count: usize, grant: bool, target: RestoreTarge
         .added_video => video_prompt,
         .added_audio => audio_prompt,
         .current, .changed_image_schema => "Generate the fixture image.",
+        .added_images => {
+            var gateway: PictureGateway = .{ .harness = &h };
+            var files: NamedPictures = .{};
+            const id = try restored.session.prepareRunWithTools(.{ .text = "Generate the fixture image. images=[\"first.png\"]" }, gateway.input(files.reader()), null, null, null);
+            try std.testing.expectEqual(@as(usize, 1), try permissionRunPrepared(h.runtime, restored.session, id, .allow_once, true));
+            try h.evidence(1, 1, "\"images\":[\"data:image/png;base64,Zmlyc3Q=\"]");
+            return;
+        },
     };
     try std.testing.expectEqual(@as(usize, 1), try permissionRunText(h.runtime, restored.session, prompt, .allow_once, true));
     try h.evidence(0, 0, "unavailable");
@@ -869,6 +889,10 @@ test "GenerateImage canonical checkpoint invalidates changed tool authority and 
     try checkpointTools(0, true, .current);
     try checkpointTools(current_host_tools, true, .current);
     try checkpointTools(current_host_tools, true, .changed_image_schema);
+}
+
+test "GenerateImage sends pictures once in a Session restored from before it took any" {
+    try checkpointTools(current_host_tools, true, .added_images);
 }
 
 test "GenerateImage legacy checkpoint without grants restores complete and requires fresh approval" {
@@ -3173,6 +3197,14 @@ const PictureGateway = struct {
         return .{ .context = self, .perform_fn = send, .signal_cancellation_fn = signal };
     }
 
+    fn input(self: *PictureGateway, images: ?agent.view_image.Reader) agent.ImageGenerationRunInput {
+        return .{
+            .binding = .{ .endpoint = endpoint, .source = "fixture", .model = "fixture-image", .credential = "synthetic-image-key", .output = self.harness.sink.output() },
+            .transport = self.transport(),
+            .images = images,
+        };
+    }
+
     fn send(context: ?*anyopaque, request: agent.CompletionHttpRequest, cancellation: *const agent.CompletionCancellation, output: []u8) agent.CompletionTransportError!agent.CompletionTransportResponse {
         const self: *PictureGateway = @ptrCast(@alignCast(context.?));
         const fixture = self.harness.fixture.endpoint;
@@ -3193,6 +3225,155 @@ const PictureGateway = struct {
         if (network.signal_cancellation_fn) |notify| notify(network.context, cancellation);
     }
 };
+
+/// The Host's side of the pictures a test names: `first.png` and
+/// `second.jpg`, one as large as a picture may be, and nothing else.
+const NamedPictures = struct {
+    reads: std.atomic.Value(usize) = .init(0),
+
+    fn reader(self: *NamedPictures) agent.view_image.Reader {
+        return .{ .context = self, .read_fn = read };
+    }
+
+    fn read(context: *anyopaque, allocator: std.mem.Allocator, path: []const u8, _: *const agent.CompletionCancellation) agent.view_image.Read {
+        const self: *NamedPictures = @ptrCast(@alignCast(context));
+        _ = self.reads.fetchAdd(1, .monotonic);
+        if (std.mem.eql(u8, path, "largest.png")) {
+            const bytes = allocator.alloc(u8, 4 * 1024 * 1024) catch return .{ .failed = .{ .size_limit = .resource } };
+            @memset(bytes, 'x');
+            return .{ .image = .{ .format = .png, .bytes = bytes } };
+        }
+        const first = std.mem.eql(u8, path, "first.png");
+        if (!first and !std.mem.eql(u8, path, "second.jpg")) return .{ .failed = .path_denied };
+        return .{ .image = .{
+            .format = if (first) .png else .jpeg,
+            .bytes = allocator.dupe(u8, if (first) "first" else "second") catch return .{ .failed = .{ .size_limit = .resource } },
+        } };
+    }
+};
+
+test "GenerateImage sends the pictures a call names, in order, through the execution process, and says which one it cannot" {
+    const io = std.testing.io;
+    var h: Harness = undefined;
+    try h.init("success", .{});
+    defer h.deinit();
+    var wake: std.Io.Event = .unset;
+    var execution: @import("app_execution_client").Owner = undefined;
+    try execution.init(io, std.testing.allocator, .{
+        .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
+        .message_limits = .{ .event = 1 << 20, .request = 1 << 20, .response = 1 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
+        .queue_limits = .{},
+        .spawn = .{ .explicit = &.{ options.execution_fixture, "--with-runtime", "--canonical-core" } },
+        .wake = .{ .context = &wake, .notify_fn = notifyVideoTest },
+        .logging = .{ .directory = h.root, .session = @splat(1) },
+    });
+    defer execution.deinit();
+    const port = execution.runtimePort();
+    const route = try port.createSessionRoute(openOptions(h.root, &h.fixture, .full_access));
+    const pid = execution.current.?.host.pid;
+    var gateway: PictureGateway = .{ .harness = &h };
+    var files: NamedPictures = .{};
+    for ([_]struct { names: []const u8, images: ?agent.view_image.Reader, requests: usize, shown: []const u8 }{
+        .{ .names = "[\"first.png\",\"second.jpg\",\"first.png\"]", .images = files.reader(), .requests = 1, .shown = "\"images\":[\"data:image/png;base64,Zmlyc3Q=\",\"data:image/jpeg;base64,c2Vjb25k\",\"data:image/png;base64,Zmlyc3Q=\"]" },
+        // One that cannot be sent: nothing is, and nothing after it is read.
+        .{ .names = "[\"first.png\",\"../secret.png\",\"first.png\"]", .images = files.reader(), .requests = 1, .shown = "{\\\\\\\"status\\\\\\\":\\\\\\\"not_sent\\\\\\\",\\\\\\\"reason\\\\\\\":\\\\\\\"path_denied\\\\\\\",\\\\\\\"image\\\\\\\":2}" },
+        .{ .names = "[\"1\",\"2\",\"3\",\"4\"]", .images = files.reader(), .requests = 1, .shown = "invalid_arguments" },
+        .{ .names = "[\"first.png\"]", .images = null, .requests = 1, .shown = "unavailable" },
+    }) |case| {
+        errdefer std.debug.print("pictures {s}\n", .{case.names});
+        const before = h.trace() catch |err| if (err == error.FileNotFound) try std.testing.allocator.alloc(u8, 0) else return err;
+        defer std.testing.allocator.free(before);
+        var text: [128]u8 = undefined;
+        const id = try route.session.prepareRunWithTools(.{ .text = try std.fmt.bufPrint(&text, "Generate the fixture image. images={s}", .{case.names}) }, gateway.input(case.images), null, null, null);
+        {
+            var run = switch (route.session.beginRunOutcome(id)) {
+                .run => |run| run,
+                .failure => return error.BeginRunFailed,
+            };
+            defer run.deinit();
+            var terminal = run.execute();
+            defer terminal.deinit();
+            try std.testing.expectEqual(@as(?agent.TerminalFailure, null), terminal.failure);
+        }
+        const trace = try h.trace();
+        defer std.testing.allocator.free(trace);
+        try std.testing.expectEqual(@as(usize, 0), count(trace, "fixture_error"));
+        try std.testing.expectEqual(case.requests, count(trace, "\"kind\":\"image\""));
+        try std.testing.expect(std.mem.indexOf(u8, trace[before.len..], case.shown) != null);
+    }
+    try std.testing.expectEqual(@as(usize, 5), files.reads.load(.acquire));
+    try std.testing.expect(route.session.closeOutcome(.session_close) == .closed);
+    try port.releaseClosedSession(route.session);
+    execution.shutdown();
+    var filename: [32]u8 = undefined;
+    const log = try h.tmp.dir.readFileAlloc(io, try std.fmt.bufPrint(&filename, "execution.{d}.log", .{pid}), std.testing.allocator, .limited(64 * 1024));
+    defer std.testing.allocator.free(log);
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"reason\":\"path_denied\",\"origin\":\"user\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "secret.png") == null);
+}
+
+test "GenerateImage waits for memory to read its pictures, and Stop ends either wait at once with nothing sent" {
+    const io = std.testing.io;
+    var h: Harness = undefined;
+    try h.init("success", agent.image_generation_limits);
+    defer h.deinit();
+    const session = try h.session(.full_access, false);
+    var gateway: PictureGateway = .{ .harness = &h };
+    var files: NamedPictures = .{};
+    const viewing = agent.view_image.read_bytes + agent.view_image.call_bytes;
+    for ([_]struct { budget: *agent.view_image.Budget, held: usize, stop: bool }{
+        .{ .budget = &h.runtime.image_budget, .held = h.runtime.image_budget.limit, .stop = true },
+        // No ViewImage call of this Session is there to be stopped with it.
+        .{ .budget = &h.runtime.vision_budget, .held = 2 * viewing, .stop = true },
+        // ViewImage calls hold the memory: its turn comes when one is done.
+        .{ .budget = &h.runtime.vision_budget, .held = 2 * viewing, .stop = false },
+    }) |case| {
+        try std.testing.expect(case.budget.tryAcquire(io, case.held));
+        var held = case.held;
+        defer case.budget.release(io, held);
+        const reads = files.reads.load(.acquire);
+        var work: Work = .{ .session = session, .id = try session.prepareRunWithTools(.{ .text = "Generate the fixture image. images=[\"first.png\"]" }, gateway.input(files.reader()), null, null, null) };
+        const thread = try std.Thread.spawn(.{}, Work.run, .{&work});
+        defer if (work.result) |*result| result.deinit();
+        while (!work.done.load(.acquire)) {
+            case.budget.mutex.lockUncancelable(io);
+            const waits = case.budget.queue.first != null;
+            case.budget.mutex.unlock(io);
+            if (waits) break;
+            io.sleep(.fromMilliseconds(1), .awake) catch {};
+        }
+        try std.testing.expectEqual(reads, files.reads.load(.acquire));
+        if (case.stop) {
+            try session.requestTermination(work.id, .{ .interrupted = .user_cancel });
+        } else {
+            held -= viewing;
+            case.budget.release(io, viewing);
+        }
+        thread.join();
+        try std.testing.expectEqual(case.stop, work.result.?.termination_signal != null);
+        try std.testing.expectEqual(@as(usize, if (case.stop) 0 else 1), h.sink.saved);
+        try std.testing.expectEqual(held, case.budget.used.load(.acquire));
+    }
+    try h.evidence(1, 1, "saved");
+    try std.testing.expectEqual(@as(usize, 0), h.runtime.vision_budget.used.load(.acquire));
+}
+
+test "GenerateImage gives back all its memory after calls that send three of the largest pictures side by side" {
+    var h: Harness = undefined;
+    try h.init("concurrent", agent.image_generation_limits);
+    defer h.deinit();
+    const session = try h.session(.full_access, false);
+    var gateway: PictureGateway = .{ .harness = &h };
+    var files: NamedPictures = .{};
+    var work: Work = .{ .session = session, .id = try session.prepareRunWithTools(.{ .text = "Generate the fixture image. images=[\"largest.png\",\"largest.png\",\"largest.png\"]" }, gateway.input(files.reader()), null, null, null) };
+    const thread = try std.Thread.spawn(.{}, Work.run, .{&work});
+    thread.join();
+    defer work.result.?.deinit();
+    try std.testing.expectEqual(@as(?agent.TerminalFailure, null), work.result.?.failure);
+    try h.evidence(2, 2, "\"active\":2");
+    try std.testing.expectEqual(@as(usize, 6), files.reads.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), h.runtime.vision_budget.used.load(.acquire));
+}
 
 test "GenerateImage downloads the picture an answer names through the execution process, and its log says how" {
     const io = std.testing.io;
@@ -3237,10 +3418,7 @@ test "GenerateImage downloads the picture an answer names through the execution 
         const route = try port.createSessionRoute(openOptions(h.root, &h.fixture, .full_access));
         const pid = execution.current.?.host.pid;
         var gateway: PictureGateway = .{ .harness = &h };
-        const id = try route.session.prepareRunWithTools(.{ .text = "Generate the fixture image." }, .{
-            .binding = .{ .endpoint = PictureGateway.endpoint, .source = "fixture", .model = "fixture-image", .credential = "synthetic-image-key", .output = h.sink.output() },
-            .transport = gateway.transport(),
-        }, null, null, null);
+        const id = try route.session.prepareRunWithTools(.{ .text = "Generate the fixture image." }, gateway.input(null), null, null, null);
         {
             var run = switch (route.session.beginRunOutcome(id)) {
                 .run => |run| run,
