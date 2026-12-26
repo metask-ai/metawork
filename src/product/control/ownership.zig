@@ -208,6 +208,8 @@ pub const task_port = [_]PortMethod{
     .{ .name = "closeShared", .category = .command },
     .{ .name = "keepSharedVersion", .category = .command },
     .{ .name = "takeWantedSharedTail", .category = .command },
+    .{ .name = "passSharedTails", .category = .command },
+    .{ .name = "sharedTailGoesFirst", .category = .command },
     .{ .name = "noteSharedTail", .category = .command },
     .{ .name = "markSharedUnsaved", .category = .command },
     .{ .name = "noteSharedWakeupsEnded", .category = .command },

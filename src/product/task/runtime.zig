@@ -1383,6 +1383,20 @@ pub const Runtime = struct {
     /// Where the next look for a last message to read begins, so that the Tasks
     /// take turns.
     shared_tail_next: usize = 0,
+    /// The time as of the last pass, on a clock that goes on while the machine
+    /// sleeps: what waited for a moment is due when it wakes.
+    shared_tail_ms: i64 = 0,
+    /// How long nothing is said in a shared conversation before its last message
+    /// is read. Messages sent one after the other have only the last one read.
+    /// Less for a test alone, as below.
+    shared_tail_quiet_ms: i64 = 2_000,
+    /// And how long a saved turn stays unread at most, whatever goes on. Until
+    /// then a crash leaves it to be told by what was asked.
+    shared_tail_limit_ms: i64 = 30_000,
+    /// How long whoever wants the conversation, or an edit, waits for a reading. A
+    /// disk that answers takes a fifth of that. A little less than the second
+    /// between two looks at who waits, so that there is one at most.
+    shared_tail_wait_ms: i64 = 900,
     approval_cleanup_leases: worker_lease.WorkerLeaseSet = .{},
     approval_jobs: [approval_job.max_operations]?struct { recipient: ApprovalJobRecipient, job: *approval_job.Job } = @splat(null),
     pending_model_intent: ?PreparedModelIntent = null,
@@ -2608,20 +2622,70 @@ pub const Runtime = struct {
         tail: task_state.SharedTail,
     };
 
+    /// Every pass says what time it is, before it asks what is to be read.
+    pub fn passSharedTails(self: *Runtime, now_ms: i64) void {
+        self.shared_tail_ms = now_ms;
+        for (self.tasks) |entry| {
+            const task = entry orelse continue;
+            const tail = if (task.shared_tail) |*value| value else continue;
+            if (tail.asked) continue;
+            if (tail.saved_ms == null) tail.saved_ms = now_ms;
+            if (task.shared_tail_unread_ms == null) task.shared_tail_unread_ms = now_ms;
+        }
+    }
+
+    /// Whether the last message is read now. AgentCore reads the whole file for
+    /// it, and has its lock meanwhile, which whoever writes there needs too: so
+    /// not between two turns that follow each other. Without the Session nobody
+    /// else keeps others from writing, and nothing wakes a pass every second.
+    fn sharedTailDue(self: *const Runtime, task: *const task_state.Task, tail: *const task_state.SharedTail) bool {
+        // About to leave a copy too large to be read for nothing.
+        if (task.large_copy != null or task.leaves_large_copy) return false;
+        if (tail.now or task.sharing != .writer or holding.lettingGo(task) or task.sharing.writer == .syncing) return true;
+        const saved_ms = tail.saved_ms orelse return false;
+        if (self.shared_tail_ms - (task.shared_tail_unread_ms orelse saved_ms) >= self.shared_tail_limit_ms) return true;
+        return task.sharing.writer == .idle and !hasWaitingInputs(task) and self.shared_tail_ms - saved_ms >= self.shared_tail_quiet_ms;
+    }
+
+    /// Whether `request` waits a moment, so that what MetaWork said last is known
+    /// as its own before somebody else goes on. Only where something is unread,
+    /// and not for longer than `shared_tail_wait_ms`: then it is let go of,
+    /// whatever became of the reading.
+    pub fn sharedTailGoesFirst(self: *Runtime, task_id: u64, request: task_sharing.facts.RequestId) bool {
+        const task = self.find(task_id) orelse return false;
+        if (task.sharing != .writer or task.sharing.writer != .idle or holding.lettingGo(task)) return false;
+        if (task.shared_tail == null and !task.shared_tail_reading) return false;
+        if (task.shared_tail) |*tail| tail.now = true;
+        if (task.shared_tail_waited) |waited| if (std.mem.eql(u8, &waited.by, &request))
+            return self.shared_tail_ms - waited.since_ms < self.shared_tail_wait_ms;
+        task.shared_tail_waited = .{ .by = request, .since_ms = self.shared_tail_ms };
+        return true;
+    }
+
+    /// Whether an edit waits for a reading that is under way. It cuts the copy
+    /// short as it begins: AgentCore would wait for the reading then, on the main
+    /// thread, and after ten seconds leave the longer one there. One that has not
+    /// begun does not while a message waits.
+    pub fn editWaitsForSharedTail(self: *const Runtime, task: *const task_state.Task) bool {
+        return task.shared_tail_reading and self.shared_tail_ms - task.shared_tail_began_ms < self.shared_tail_wait_ms;
+    }
+
     /// The last message of a shared copy that is read from now on, until
     /// `noteSharedTail` is told what became of it. Never two of one Task at a
     /// time, nor while a title is written there, which would have to wait for
     /// it. Until this gives it out, one that is wanted keeps nothing waiting.
-    /// The Tasks take turns.
-    pub fn takeWantedSharedTail(self: *Runtime) ?WantedTail {
+    /// The Tasks take turns. `all`: MetaWork quits, and no moment is waited for.
+    pub fn takeWantedSharedTail(self: *Runtime, all: bool) ?WantedTail {
         for (0..self.tasks.len) |offset| {
             const slot = (self.shared_tail_next + offset) % self.tasks.len;
             const task = self.tasks[slot] orelse continue;
             if (task.shared_tail_reading or task.shared_progress.asking != null) continue;
             const tail = if (task.shared_tail) |*value| value else continue;
-            if (tail.asked) continue;
+            if (tail.asked or !(all or self.sharedTailDue(task, tail))) continue;
             tail.asked = true;
             task.shared_tail_reading = true;
+            task.shared_tail_unread_ms = null;
+            task.shared_tail_began_ms = self.shared_tail_ms;
             self.shared_tail_next = (slot + 1) % self.tasks.len;
             return .{ .task_id = task.durable.id, .workspace_root = task.durable.workspace_root, .tail = tail.* };
         }
@@ -14803,7 +14867,7 @@ test "a version of the shared copy is named with how its checkpoint came out, an
         try std.testing.expect(run.checkpoint.shared_copy == null);
         try saved.expectOwn(if (case.told) "240:cd:ef" else "120:ab:cd", 2, @splat(1));
 
-        const wanted = runtime.takeWantedSharedTail() orelse {
+        const wanted = runtime.takeWantedSharedTail(true) orelse {
             try std.testing.expect(!case.told);
             continue;
         };
@@ -14811,11 +14875,11 @@ test "a version of the shared copy is named with how its checkpoint came out, an
         try std.testing.expectEqual(1, wanted.task_id);
         try std.testing.expectEqual(4, wanted.tail.count);
         try std.testing.expectEqualStrings("240:cd:ef", wanted.tail.content_id.slice());
-        try std.testing.expect(runtime.takeWantedSharedTail() == null);
+        try std.testing.expect(runtime.takeWantedSharedTail(true) == null);
         try std.testing.expect(runtime.noteSharedTail(1, &wanted.tail, @splat(3)));
         try saved.expectOwn("240:cd:ef", 4, @splat(3));
         // Told once, there is nothing left to read.
-        try std.testing.expect(runtime.takeWantedSharedTail() == null);
+        try std.testing.expect(runtime.takeWantedSharedTail(true) == null);
         try std.testing.expect(!runtime.noteSharedTail(1, &wanted.tail, @splat(9)));
         try saved.expectOwn("240:cd:ef", 4, @splat(3));
     }
@@ -14858,7 +14922,7 @@ test "what is read late of the shared copy is taken only while it is still what 
         _ = saved.exported(.{ .failure = .export_size_limit });
         var effects: TailEffects = .{ .task = task };
         try std.testing.expect(runtime.syncCheckpointPostprocesses(effects.effects()));
-        const wanted = runtime.takeWantedSharedTail().?;
+        const wanted = runtime.takeWantedSharedTail(true).?;
         // What the binding is to say after the answer, where it is not taken.
         var left: struct { []const u8, u64, ?[32]u8 } = .{ "240:cd:ef", 2, @splat(1) };
         switch (case.what) {
@@ -14880,7 +14944,7 @@ test "what is read late of the shared copy is taken only while it is still what 
                 try std.testing.expect(task_policy.noteSharedCopy(allocator, task, &again));
                 task.shared_tail = .of(binding, &again, 2);
                 // One at a time.
-                try std.testing.expect(runtime.takeWantedSharedTail() == null);
+                try std.testing.expect(runtime.takeWantedSharedTail(true) == null);
                 left[0] = "360:01:02";
             },
             // By the name of the version that was read, and by another.
@@ -14907,7 +14971,7 @@ test "what is read late of the shared copy is taken only while it is still what 
         if (case.taken) left = .{ "240:cd:ef", 4, @splat(3) };
         try saved.expectOwn(left[0], left[1], left[2]);
         // What came after it is read now, and only that.
-        const next = runtime.takeWantedSharedTail();
+        const next = runtime.takeWantedSharedTail(true);
         try std.testing.expectEqual(case.what == .saved_again, next != null);
         if (next) |*again| {
             try std.testing.expect(runtime.noteSharedTail(1, &again.tail, @splat(6)));
@@ -16420,6 +16484,110 @@ test "an archive mark only the Task has is written once after the start, behind 
     }
 }
 
+test "the last message of a shared copy is read once nothing follows for a moment, and at once where nobody keeps others from writing" {
+    const allocator = std.testing.allocator;
+    var runtime = try Runtime.init(allocator, 1);
+    defer runtime.deinitStorage();
+    const quiet = runtime.shared_tail_quiet_ms;
+    const limit = runtime.shared_tail_limit_ms;
+    try std.testing.expect(quiet == 2_000 and limit == 30_000 and runtime.shared_tail_wait_ms < 1_000);
+    const idle: task_sharing.State = .{ .writer = .{ .idle = .{ .since_ms = 0 } } };
+    const busy: task_sharing.State = .{ .writer = .{ .busy = .run } };
+    const Case = struct {
+        name: []const u8,
+        sharing: task_sharing.State = idle,
+        /// Since the first turn nothing was read of, and since the last one.
+        unread: i64,
+        saved: i64,
+        let_go: ?task_sharing.machine.LetGo = null,
+        too_large: bool = false,
+        message_waits: bool = false,
+        quits: bool = false,
+        read: bool,
+    };
+    for ([_]Case{
+        .{ .name = "just saved", .unread = 0, .saved = 0, .read = false },
+        .{ .name = "saved a moment ago", .unread = quiet - 1, .saved = quiet - 1, .read = false },
+        .{ .name = "quiet since", .unread = quiet, .saved = quiet, .read = true },
+        .{ .name = "another turn since", .unread = limit - 1, .saved = 0, .read = false },
+        .{ .name = "one after the other for long", .unread = limit, .saved = 0, .read = true },
+        .{ .name = "a turn runs", .sharing = busy, .unread = quiet, .saved = quiet, .read = false },
+        .{ .name = "a turn runs for long", .sharing = busy, .unread = limit, .saved = limit, .read = true },
+        .{ .name = "a message is about to go", .unread = quiet, .saved = quiet, .message_waits = true, .read = false },
+        .{ .name = "it is to be let go", .unread = 0, .saved = 0, .let_go = .idle, .read = true },
+        .{ .name = "it is let go", .sharing = .{ .writer = .{ .yielding = .{ .cause = .requested, .request = null, .idle_since_ms = 0 } } }, .unread = 0, .saved = 0, .read = true },
+        .{ .name = "it was let go", .sharing = .{ .viewer = .{ .remote = .free } }, .unread = 0, .saved = 0, .read = true },
+        .{ .name = "somebody has it", .sharing = .{ .viewer = .{ .remote = .{ .held = .{} } } }, .unread = 0, .saved = 0, .read = true },
+        .{ .name = "it is not on screen", .sharing = .closed, .unread = 0, .saved = 0, .read = true },
+        .{ .name = "it is about to be left", .unread = limit, .saved = limit, .let_go = .large_copy, .too_large = true, .read = false },
+        .{ .name = "MetaWork quits", .sharing = busy, .unread = 0, .saved = 0, .quits = true, .read = true },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        var saved: JustSaved = undefined;
+        try saved.init(&runtime);
+        defer saved.deinit(&runtime);
+        const task = &saved.task;
+        var reading = task_state.SharedCopyReading.from(allocator, "240:cd:ef", 4).?;
+        defer reading.deinit(allocator);
+        const tail = task_state.SharedTail.of(task.durable.shared.bindingConst().?, &reading, 2).?;
+        const now: i64 = 1_000_000;
+        // Each turn takes the place of the one before, and the wait goes on.
+        task.shared_tail = tail;
+        runtime.passSharedTails(now - case.unread);
+        task.shared_tail = tail;
+        runtime.passSharedTails(now - case.saved);
+        task.sharing = case.sharing;
+        task.runtime.let_go = case.let_go;
+        if (case.too_large) task.large_copy = task_sharing.ContentId.of("240:cd:ef");
+        var messages = [_]task_state.InputSubmission{.{ .submission = undefined, .input = undefined, .payload = null }};
+        if (case.message_waits) task.input_submissions = .{ .items = &messages, .capacity = 1 };
+        runtime.passSharedTails(now);
+        const wanted = runtime.takeWantedSharedTail(case.quits);
+        try std.testing.expectEqual(case.read, wanted != null);
+        try std.testing.expectEqual(case.read, task.shared_tail_reading);
+        try std.testing.expectEqual(!case.read, task.shared_tail_unread_ms != null);
+    }
+}
+
+test "whoever wants a shared conversation, and an edit, wait a moment for a reading and no longer" {
+    const allocator = std.testing.allocator;
+    var runtime = try Runtime.init(allocator, 1);
+    defer runtime.deinitStorage();
+    var saved: JustSaved = undefined;
+    try saved.init(&runtime);
+    defer saved.deinit(&runtime);
+    const task = &saved.task;
+    const id = task.durable.id;
+    const asked: task_sharing.facts.RequestId = @splat('a');
+    const again: task_sharing.facts.RequestId = @splat('b');
+    task.sharing = .{ .writer = .{ .idle = .{ .since_ms = 0 } } };
+    var reading = task_state.SharedCopyReading.from(allocator, "240:cd:ef", 4).?;
+    defer reading.deinit(allocator);
+    const tail = task_state.SharedTail.of(task.durable.shared.bindingConst().?, &reading, 2).?;
+    // Nothing to read: nobody waits.
+    runtime.passSharedTails(0);
+    try std.testing.expect(!runtime.sharedTailGoesFirst(id, asked));
+    task.shared_tail = tail;
+    runtime.passSharedTails(0);
+    try std.testing.expect(runtime.takeWantedSharedTail(false) == null);
+    try std.testing.expect(!runtime.editWaitsForSharedTail(task));
+    try std.testing.expect(runtime.sharedTailGoesFirst(id, asked));
+    // It begins now, whatever the time is.
+    const wanted = runtime.takeWantedSharedTail(false) orelse return error.NothingToRead;
+    runtime.passSharedTails(runtime.shared_tail_wait_ms - 1);
+    try std.testing.expect(runtime.sharedTailGoesFirst(id, asked) and runtime.editWaitsForSharedTail(task));
+    runtime.passSharedTails(runtime.shared_tail_wait_ms);
+    try std.testing.expect(!runtime.sharedTailGoesFirst(id, asked) and !runtime.editWaitsForSharedTail(task));
+    // Another one that asks has its own moment, and none once it is read.
+    try std.testing.expect(runtime.sharedTailGoesFirst(id, again));
+    try std.testing.expect(runtime.noteSharedTail(id, &wanted.tail, @splat(9)));
+    try std.testing.expect(!runtime.sharedTailGoesFirst(id, again));
+    // At work, it is told at once that it is.
+    task.shared_tail = tail;
+    task.sharing = .{ .writer = .{ .busy = .run } };
+    try std.testing.expect(!runtime.sharedTailGoesFirst(id, again));
+}
+
 test "no title is written into the shared copy while its last message is read, nor that read while one is written" {
     const allocator = std.testing.allocator;
     var runtime = try Runtime.init(allocator, 1);
@@ -16441,11 +16609,11 @@ test "no title is written into the shared copy while its last message is read, n
     var first = runtime.prepareNextSharedChange(0) orelse return error.NothingAsked;
     defer first.deinit();
     try std.testing.expectEqualStrings("A name", first.change.rename.title);
-    try std.testing.expect(runtime.takeWantedSharedTail() == null);
+    try std.testing.expect(runtime.takeWantedSharedTail(true) == null);
     try std.testing.expect(runtime.settleSharedChange(&first, .done, 0).durable);
 
     // While it is read neither the title nor quitting waits for it.
-    const wanted = runtime.takeWantedSharedTail() orelse return error.NothingToRead;
+    const wanted = runtime.takeWantedSharedTail(true) orelse return error.NothingToRead;
     task.durable.title = @constCast("Another name");
     try std.testing.expect(runtime.prepareNextSharedChange(0) == null);
     try std.testing.expect(runtime.prepareLastSharedTitle(id) == null);
@@ -16459,9 +16627,9 @@ test "no title is written into the shared copy while its last message is read, n
     defer again.deinit(allocator);
     try std.testing.expect(task_policy.noteSharedCopy(allocator, task, &again));
     task.shared_tail = .of(task.durable.shared.bindingConst().?, &again, 2);
-    try std.testing.expect(runtime.takeWantedSharedTail() == null);
+    try std.testing.expect(runtime.takeWantedSharedTail(true) == null);
     try std.testing.expect(runtime.settleSharedChange(&prepared, .done, 0).durable);
-    const next = runtime.takeWantedSharedTail() orelse return error.NothingToRead;
+    const next = runtime.takeWantedSharedTail(true) orelse return error.NothingToRead;
     try std.testing.expect(runtime.noteSharedTail(id, &next.tail, @splat(6)));
     try saved.expectOwn("360:01:02", 6, @splat(6));
 }
@@ -16484,7 +16652,7 @@ test "the Tasks take turns to have the last message of their shared copy read" {
     tasks[1].shared_tail = tail;
     for ([_]u64{ 1, 2, 1, 1 }) |expected| {
         if (tasks[0].shared_tail == null) tasks[0].shared_tail = tail;
-        const wanted = runtime.takeWantedSharedTail() orelse return error.NothingToRead;
+        const wanted = runtime.takeWantedSharedTail(true) orelse return error.NothingToRead;
         try std.testing.expectEqual(expected, wanted.task_id);
         try std.testing.expect(!runtime.noteSharedTail(wanted.task_id, &wanted.tail, null));
     }

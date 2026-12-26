@@ -830,10 +830,16 @@ const Stuck = struct {
     hold_last: std.atomic.Value(enum(u8) { no, unread, answered }) = .init(.no),
     last_waiting: std.atomic.Value(bool) = .init(false),
     last_goes: std.Io.Event = .unset,
+    /// What each reading of a last message comes to.
+    last_says: enum { as_it_is, nothing, another_version, failed } = .as_it_is,
     /// How often one message of a shared copy was asked for.
     last_reads: std.atomic.Value(u32) = .init(0),
+    /// Last messages wait for a quiet moment, as in the app (`Rig.waitsToRead`).
+    tail_waits: bool = false,
     /// How often a Session was asked to let go.
     yields: std.atomic.Value(u32) = .init(0),
+    /// How long the next one that is asked to takes for it.
+    yield_takes_ms: i64 = 0,
     /// Asking a holder to let go gets no answer before `request_goes`.
     hold_request: bool = false,
     request_goes: std.Io.Event = .unset,
@@ -860,7 +866,7 @@ const Stuck = struct {
     const OpenError = @typeInfo(Return(RuntimePort, "restore_session_route")).error_union.error_set;
 
     fn around(self: *Stuck, port: RuntimePort) RuntimePort {
-        self.* = .{ .what = self.what, .port = port, .ports = port.vtable.* };
+        self.* = .{ .what = self.what, .last_says = self.last_says, .port = port, .ports = port.vtable.* };
         self.ports.change_saved = change;
         self.ports.create_session_route = create;
         self.ports.restore_session_route = restore;
@@ -902,6 +908,16 @@ const Stuck = struct {
         if (request.limit != 1) return read(context, arena, request);
         _ = stuck.last_reads.fetchAdd(1, .acq_rel);
         const held = stuck.hold_last.swap(.no, .acq_rel);
+        switch (stuck.last_says) {
+            .as_it_is => {},
+            .failed => return error.CoreCallFailed,
+            .nothing => return .missing,
+            .another_version => {
+                var page = try read(context, arena, request);
+                if (page == .page) page.page.content_id = "1:ab:cd";
+                return page;
+            },
+        }
         if (held == .no) return read(context, arena, request);
         const answered: ?@typeInfo(Return(RuntimePort, "read_shared")).error_union.payload = if (held == .answered) try read(context, arena, request) else null;
         stuck.last_waiting.store(true, .release);
@@ -1006,7 +1022,12 @@ const Stuck = struct {
         return found;
     }
     fn answer(context: ?*anyopaque, given: Parameter(SessionPort, "answer_handoff", 1)) Return(SessionPort, "answer_handoff") {
-        if (given == .prepare_yield) _ = stuck.yields.fetchAdd(1, .acq_rel);
+        if (given == .prepare_yield) {
+            _ = stuck.yields.fetchAdd(1, .acq_rel);
+            const takes_ms = stuck.yield_takes_ms;
+            stuck.yield_takes_ms = 0;
+            if (takes_ms != 0) io.sleep(.fromMilliseconds(takes_ms), .awake) catch {};
+        }
         try stuck.pass(.yield);
         return stuck.session.?.answer_handoff(context, given);
     }
@@ -1147,6 +1168,10 @@ const Rig = struct {
     /// From how many bytes on the shared copy is too large to be gone on with,
     /// from the app's next start on.
     large_copy_bytes: u64 = 48 * 1024 * 1024,
+    /// Whether a last message is read once nothing follows for a moment, as in
+    /// the app, or at once. Set by `waitsToRead`.
+    tail_waits: bool = false,
+    max_runs: usize = 8,
     /// Whether the app has Skills, from its next start on.
     skills: bool = false,
     /// Whether the app takes files with a message, from its next start on.
@@ -1270,13 +1295,18 @@ const Rig = struct {
                 .worker_count = 1,
                 .queue_capacity = 4,
                 .max_tasks = 4,
-                .max_runs_per_task = 8,
+                .max_runs_per_task = rig.max_runs,
             }, configuration);
             // Control has it from here on.
             connection = null;
             errdefer self.control.deinit();
             self.typed_history.fixture_restore = null;
             self.control.setSharingPort(.{ .context = rig, .new_task_root_fn = newTaskRoot, .directory_fn = directoryNow });
+            if (!rig.tail_waits) {
+                self.control.task_runtime.shared_tail_quiet_ms = 0;
+                self.control.task_runtime.shared_tail_limit_ms = 0;
+            }
+            stuck.tail_waits = rig.tail_waits;
             if (rig.studio) |studio| studio.opens(&self.control);
             if (self.remembers) {
                 const files = self.files.files(0);
@@ -1583,7 +1613,15 @@ const Rig = struct {
     fn reads(current: *const state.Task) bool {
         const titled = if (current.shared_progress.asking) |asking| asking.change == .rename else false;
         if (stuck.last_waiting.load(.acquire) or (titled and stuck.title_waiting.load(.acquire))) return false;
-        return titled or current.shared_tail != null or current.shared_tail_reading;
+        // Of a copy that is about to be left nothing is read any more.
+        const left = current.large_copy != null or current.leaves_large_copy;
+        return titled or (current.shared_tail != null and !stuck.tail_waits and !left) or current.shared_tail_reading;
+    }
+
+    /// From now on a last message is read when the app would.
+    fn waitsToRead(self: *Rig) !void {
+        self.tail_waits = true;
+        try self.restart();
     }
 
     /// Passes until what was read of the Task's shared copy is taken in.
@@ -2692,10 +2730,16 @@ const Rig = struct {
     }
 
     /// Every message of the shared copy is counted, and none is somebody else's.
+    /// How much of the shared copy is known to be MetaWork's own.
+    fn confirmed(self: *Rig, task_id: u64) !u64 {
+        const bound = self.binding(task_id) orelse return error.NotShared;
+        return (bound.own orelse return error.NothingConfirmed).count;
+    }
+
     fn expectAllOwn(self: *Rig, task_id: u64) !void {
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
-        try std.testing.expectEqual((try self.readCopy(arena.allocator(), task_id, 0)).total, self.binding(task_id).?.own.?.count);
+        try std.testing.expectEqual((try self.readCopy(arena.allocator(), task_id, 0)).total, try self.confirmed(task_id));
         try std.testing.expectEqual(0, self.task(task_id).durable.foreign_segments.items.len);
     }
 
@@ -3292,6 +3336,238 @@ test "the next messages do not wait for a last message that is not read, and no 
     try std.testing.expectEqual(4, rig.binding(other).?.own.?.count);
     try std.testing.expectEqual(asked + 2, stuck.last_reads.load(.acquire));
     try rig.untilTitled(task_id);
+}
+
+test "messages one after the other have the last one read once or twice, and every turn is MetaWork's own" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.max_runs = 32;
+    try rig.waitsToRead();
+    const task_id = try rig.create();
+    var text: [16]u8 = undefined;
+    for (1..21) |turn| try rig.say(task_id, try std.fmt.bufPrint(&text, "Turn {d:0>2}", .{turn}));
+    try rig.untilRead(task_id);
+    const reads = stuck.last_reads.load(.acquire);
+    errdefer std.debug.print("read {d} times\n", .{reads});
+    try std.testing.expect(reads == 1 or reads == 2);
+    try std.testing.expectEqual(40, try rig.confirmed(task_id));
+    try rig.expectAllOwn(task_id);
+    for (rig.task(task_id).durable.runs) |entry| if (entry) |run| try std.testing.expectEqual(.saved, run.shared_copy);
+}
+
+test "what was said just before others get the conversation is known as MetaWork's own, unless the disk does not answer" {
+    for ([_]bool{ true, false }) |answers| {
+        errdefer std.debug.print("the disk answers: {}\n", .{answers});
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        defer stuck.last_goes.set(io);
+        try rig.waitsToRead();
+        const task_id = try rig.create();
+        const id = rig.binding(task_id).?.session_id;
+        if (!answers) stuck.hold_last.store(.unread, .release);
+        try rig.say(task_id, "Turn 01");
+        try std.testing.expectEqual(0, stuck.last_reads.load(.acquire));
+        try std.testing.expect(rig.binding(task_id).?.own == null);
+        var metacodes = try rig.startElsewhere();
+        defer metacodes.deinit();
+        const asked = std.Io.Timestamp.now(io, .awake);
+        try rig.takeElsewhere(&metacodes, &id);
+        const waited = asked.durationTo(.now(io, .awake)).toMilliseconds();
+        try std.testing.expect(waited < 5_000);
+        try std.testing.expectEqual(1, stuck.last_reads.load(.acquire));
+        if (answers) try std.testing.expectEqual(2, try rig.confirmed(task_id)) else {
+            try std.testing.expect(waited >= rig.host.control.task_runtime.shared_tail_wait_ms - 100 and stuck.last_waiting.load(.acquire));
+        }
+        try metacodes.run(1, "Turn 02");
+        try metacodes.close();
+        try metacodes.finish();
+        // What comes back now is of no version there is any more.
+        stuck.last_goes.set(io);
+        while (rig.task(task_id).shared_tail_reading) try rig.pass();
+        try std.testing.expectEqual(@as(?u64, if (answers) 2 else null), if (rig.binding(task_id).?.own) |own| own.count else null);
+        _ = try rig.watch(task_id, news);
+        try rig.say(task_id, "Turn 03");
+        try rig.expectLastTurns("Turn 01,Turn 02,Turn 03");
+        const segments = rig.task(task_id).durable.foreign_segments.items;
+        try std.testing.expectEqual(1, segments.len);
+        try std.testing.expect(segments[0].kind == .metacodes and segments[0].first_message == 2 and segments[0].last_message == 3);
+    }
+}
+
+test "a turn nothing was read of yet is MetaWork's own after quitting, a crash, a new title, and a night's sleep" {
+    for ([_]enum { quits, crashes, crashes_and_others_go_on, renamed, slept }{ .quits, .crashes, .crashes_and_others_go_on, .renamed, .slept }) |next| {
+        errdefer std.debug.print("{t}\n", .{next});
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        defer stuck.last_goes.set(io);
+        try rig.waitsToRead();
+        const task_id = try rig.create();
+        const id = rig.binding(task_id).?.session_id;
+        for ([_][]const u8{ "Turn 01", "Turn 02" }) |text| try rig.say(task_id, text);
+        try std.testing.expectEqual(0, stuck.last_reads.load(.acquire));
+        try rig.untilWritten();
+        switch (next) {
+            .quits => {
+                try rig.restart();
+                // It was read before the history was written for the last time.
+                try std.testing.expectEqual(4, try rig.confirmed(task_id));
+            },
+            .crashes, .crashes_and_others_go_on => {
+                try rig.keepStore();
+                rig.close();
+                try rig.dir.deleteTree(io, "store");
+                try rig.copyStore("kept", "store");
+                if (next == .crashes_and_others_go_on) try rig.writeElsewhere(&id, "Turn 03");
+                try rig.open();
+                _ = try rig.watch(task_id, if (next == .crashes) Rig.canSend else news);
+            },
+            .renamed => {
+                try rig.nameAndWait(task_id, "A name of my own");
+                try std.testing.expectEqual(0, stuck.last_reads.load(.acquire));
+                try rig.untilRead(task_id);
+                try rig.expectAllOwn(task_id);
+            },
+            .slept => {
+                stuck.hold_last.store(.unread, .release);
+                rig.host.control.shared_tails.slept_ms += 8 * std.time.ms_per_hour;
+                try rig.pass();
+                const began = std.Io.Timestamp.now(io, .awake);
+                while (!stuck.last_waiting.load(.acquire)) {
+                    try rig.passSince(began, task_id, "the last message to be asked for");
+                    if (began.durationTo(.now(io, .awake)).toMilliseconds() > 1_000) return error.WaitedForAMoment;
+                }
+                // The next message does not wait for a disk that is not back.
+                try rig.say(task_id, "Turn 03");
+                try std.testing.expect(stuck.last_waiting.load(.acquire));
+                stuck.last_goes.set(io);
+            },
+        }
+        try rig.say(task_id, "Turn 04");
+        const others = rig.task(task_id).durable.foreign_segments.items;
+        try std.testing.expectEqual(@as(usize, if (next == .crashes_and_others_go_on) 1 else 0), others.len);
+        if (others.len == 1) try std.testing.expect(others[0].first_message == 4 and others[0].last_message == 5);
+        try rig.untilRead(task_id);
+        try std.testing.expectEqual(@as(u64, if (next == .crashes_and_others_go_on or next == .slept) 8 else 6), try rig.confirmed(task_id));
+    }
+}
+
+test "a turn nothing was read of yet is read on quitting, also where no time was left to let go of its conversation" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.waitsToRead();
+    const tasks = [_]u64{ try rig.create(), try rig.create() };
+    for (tasks, [_][]const u8{ "Turn 01", "Turn 11" }) |task_id, text| try rig.say(task_id, text);
+    for (tasks) |task_id| try std.testing.expect(rig.binding(task_id).?.own == null);
+    // All of it goes to the first one (`shared_holder.quit_limit_ms`).
+    stuck.yield_takes_ms = 3_100;
+    try rig.restart();
+    for (tasks) |task_id| {
+        errdefer std.debug.print("Task {d}\n", .{task_id});
+        try std.testing.expectEqual(2, try rig.confirmed(task_id));
+    }
+}
+
+test "an edit begins no reading, waits a moment for one under way, and is not held up by one that does not end" {
+    for ([_]enum { not_begun, ends, never_ends }{ .not_begun, .ends, .never_ends }) |reading| {
+        errdefer std.debug.print("the reading: {t}\n", .{reading});
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        defer stuck.last_goes.set(io);
+        try rig.waitsToRead();
+        const task_id = try rig.create();
+        const id = rig.binding(task_id).?.session_id;
+        for ([_][]const u8{ "Turn 01", "Turn 02" }) |text| try rig.say(task_id, text);
+        const edited = Rig.latestRun(rig.task(task_id));
+        if (reading != .not_begun) {
+            stuck.hold_last.store(.unread, .release);
+            const began = std.Io.Timestamp.now(io, .awake);
+            while (!stuck.last_waiting.load(.acquire)) try rig.passSince(began, task_id, "the last message to be asked for");
+        }
+        const asked = std.Io.Timestamp.now(io, .awake);
+        try std.testing.expectEqual(.accepted, (try rig.host.control.editTaskInput("edit", task_id, edited, .{ .text = "Turn 03" })).outcome);
+        if (reading != .not_begun) {
+            for (0..20) |_| try rig.pass();
+            try std.testing.expectEqual(edited, Rig.latestRun(rig.task(task_id)));
+            if (reading == .ends) stuck.last_goes.set(io);
+        }
+        try std.testing.expect(try rig.settled(task_id, "edit", edited));
+        const took = asked.durationTo(.now(io, .awake)).toMilliseconds();
+        errdefer std.debug.print("it took {d} ms\n", .{took});
+        try std.testing.expect(took < 5_000);
+        if (reading == .never_ends) try std.testing.expect(took >= 700 and stuck.last_waiting.load(.acquire));
+        if (reading == .not_begun) try std.testing.expectEqual(0, stuck.last_reads.load(.acquire));
+        try rig.expectLastTurns("Turn 01,Turn 03");
+        stuck.last_goes.set(io);
+        try rig.untilRead(task_id);
+        try rig.expectConversation(&id, &.{ "Turn 01", "Turn 03" });
+        try rig.expectAllOwn(task_id);
+    }
+}
+
+test "an edit, a turn tried again and a Task that leaves a large copy come out the same whatever the last reading said" {
+    for ([_]@FieldType(Stuck, "last_says"){ .as_it_is, .nothing, .another_version, .failed }) |says| {
+        for ([_]enum { edited, tried_again, too_large }{ .edited, .tried_again, .too_large }) |next| {
+            errdefer std.debug.print("the reading: {t}, then {t}\n", .{ says, next });
+            var rig: Rig = undefined;
+            try rig.init();
+            defer rig.deinit();
+            // Opening a conversation reads one message too: none is opened from
+            // here on. The long turn is what crosses the line.
+            if (next == .too_large) {
+                rig.large_copy_bytes = 8 * 1024;
+                try rig.restart();
+            }
+            stuck.last_says = says;
+            defer stuck.last_says = .as_it_is;
+            const task_id = try rig.create();
+            const id = rig.binding(task_id).?.session_id;
+            try rig.say(task_id, "Turn 01");
+            try std.testing.expectEqual(says == .as_it_is, rig.binding(task_id).?.own != null);
+            switch (next) {
+                .edited => {
+                    try rig.say(task_id, "Turn 02");
+                    _ = try rig.edit(task_id, Rig.latestRun(rig.task(task_id)), "Turn 03");
+                    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 03" });
+                },
+                .tried_again => {
+                    try rig.provider.call("Bash", "{\"command\":\"echo once\"}");
+                    try rig.provider.cut();
+                    const failed = try rig.sayAndFail(task_id, "breaks-off", "Turn 03");
+                    try rig.provider.mend();
+                    try std.testing.expectEqual(.accepted, (try rig.host.control.recoverTaskRun(task_id, failed, "again", .retry)).outcome);
+                    try std.testing.expect(try rig.settled(task_id, "again", failed));
+                },
+                .too_large => {
+                    try rig.say(task_id, "Turn 03" ++ " and a good deal more" ** 500);
+                    try rig.untilAlone(task_id);
+                    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 03" });
+                },
+            }
+            try rig.say(task_id, "Turn 04");
+            try rig.expectLastTurns("Turn 01,Turn 03,Turn 04");
+            try std.testing.expectEqual(0, rig.task(task_id).durable.foreign_segments.items.len);
+        }
+    }
+}
+
+test "a shared copy that is about to be left is not read" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.large_copy_bytes = 1;
+    try rig.waitsToRead();
+    const task_id = try rig.create();
+    try rig.say(task_id, "Turn 01");
+    try rig.untilAlone(task_id);
+    for (0..20) |_| try rig.pass();
+    try std.testing.expectEqual(0, stuck.last_reads.load(.acquire));
+    try rig.say(task_id, "Turn 02");
+    try rig.expectLastTurns("Turn 01,Turn 02");
 }
 
 test "a model is changed at once while a last message is still being read" {
@@ -4572,11 +4848,13 @@ test "a conversation summed up before it got too large is known by its newest ve
             try (try made).said(&rig, task_id);
             _ = try rig.watch(task_id, Rig.canSend);
         } else try startWithLittleRoom(&rig);
+        const confirmed = try rig.confirmed(task_id);
         try sayAndStopLeaving(&rig, task_id, "Turn 03");
-        // AgentCore counts what was summed up as well.
-        const own = rig.binding(task_id).?.own.?;
+        // AgentCore counts what was summed up as well, or the version would not
+        // be taken down. How much of it is MetaWork's was not read any more.
+        const own = rig.binding(task_id).?.own orelse return error.NothingConfirmed;
         const there = try rig.readCopy(arena, task_id, 0);
-        try std.testing.expect(own.count == there.total and there.total > count);
+        try std.testing.expect(own.count == confirmed and confirmed >= count and there.total == confirmed + 2);
         try std.testing.expectEqualStrings(there.content_id, own.content_id);
         try rig.keepStore();
         try rig.crashedThen();

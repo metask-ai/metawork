@@ -1,6 +1,7 @@
-//! Reads the last message of a shared conversation after each turn MetaWork
-//! saved there, so that the history knows how much of it is MetaWork's own
-//! (docs/product-architecture.md, "共享会话").
+//! Reads the last message of a shared conversation once MetaWork has saved a turn
+//! there and nothing follows for a moment, so that the history knows how much of
+//! it is MetaWork's own (docs/product-architecture.md, "共享会话"). When that is,
+//! is for the Task to say (`Task.sharedTailDue`).
 //!
 //! AgentCore reads the whole file for it, may wait for the file's lock, and
 //! cannot be interrupted: where the disk does not answer, the call does not
@@ -71,14 +72,23 @@ pub const Tails = struct {
     /// Made for the first reading, joined on quitting.
     lane: ?*executor_impl.Executor = null,
     jobs: std.ArrayList(*Job) = .empty,
+    /// Tests only: how long the machine has slept.
+    slept_ms: i64 = 0,
+
+    /// Unlike the clock of `shared_tasks.nowMs` this one goes on while the machine
+    /// sleeps. Nothing expires by it: what is late is only read at once.
+    fn nowMs(self: *const Tails, control: *const Runtime) i64 {
+        return @as(i64, @intCast(@divFloor(std.Io.Timestamp.now(control.io, .boot).nanoseconds, std.time.ns_per_ms))) + self.slept_ms;
+    }
 
     /// Takes what was read, and begins the next one. Part of the lifecycle
     /// pass, which every answer wakes; what it takes down goes into the write
     /// that ends the pass.
     pub fn sync(self: *Tails, control: *Runtime) void {
         self.take(control);
+        control.task_runtime.passSharedTails(self.nowMs(control));
         while (self.jobs.items.len == 0) {
-            const wanted = control.task_runtime.takeWantedSharedTail() orelse return;
+            const wanted = control.task_runtime.takeWantedSharedTail(false) orelse return;
             self.begin(control, &wanted) catch note(control, wanted.task_id, &wanted, null);
         }
     }
@@ -92,7 +102,7 @@ pub const Tails = struct {
         if (self.lane) |lane| lane.shutdown();
         self.take(control);
         std.debug.assert(self.jobs.items.len == 0);
-        while (control.task_runtime.takeWantedSharedTail()) |wanted|
+        while (control.task_runtime.takeWantedSharedTail(true)) |wanted|
             note(control, wanted.task_id, &wanted, read(control.allocator, control.agent_runtime.*, &wanted));
     }
 

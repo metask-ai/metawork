@@ -467,6 +467,7 @@ fn startWaitingInput(self: *Runtime, task_id: u64, index: usize, facts: *const p
     if (facts.history_blocked) return waitStep(self, task_id, index, .history_blocked);
     // `sharing` opens the conversation and gives the message back if it has to.
     if (task_policy.sharedInputWaits(task)) return waitStep(self, task_id, index, .session_recovering);
+    if (task.input_submissions.items[index].edited_run_id != null and self.editWaitsForSharedTail(task)) return waitStep(self, task_id, index, .session_recovering);
     const authority = facts.authority;
     const continuation = self.recoveryProjectionWithAuthority(task, authority).continuation;
     if (!authority.shutting_down and task_policy.taskLifecycle(task) == .open and
