@@ -9,8 +9,10 @@ import { useTaskListContext } from "./hooks/task-list.ts";
  * the recovery the Host offers for it: none the first time the history could
  * not be read, since a restart usually ends that. Where nobody can tell
  * whether the last change was saved, the Host replaces nothing: it reads the
- * history again at once instead of waiting for its next turn to do so. A
- * degraded history, or none, shows nothing here.
+ * history again at once instead of waiting for its next turn to do so. Each
+ * of the two has its own notice: once the health passes from one to the other,
+ * what was open or said for the earlier is gone. A degraded history, or none,
+ * shows nothing here.
  */
 export function TaskHistoryRecovery({
   capabilities,
@@ -33,6 +35,7 @@ export function TaskHistoryRecovery({
   if (health === "outcome_unknown")
     return (
       <ConfirmationNotice
+        key="recheck"
         className="task-persistence-error"
         message={t("task.persistence.outcome_unknown")}
         actionLabel={t("persistence.recheck.action")}
@@ -49,6 +52,7 @@ export function TaskHistoryRecovery({
     );
   return (
     <ConfirmationNotice
+      key="replace"
       className="task-persistence-error"
       message={t(
         health === "read_failed" && recoverable
