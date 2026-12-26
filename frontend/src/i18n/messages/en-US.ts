@@ -3449,6 +3449,8 @@ export const enUS = {
     "Not archived: this conversation is busy. Try again in a moment.",
   "shared.archive_refused.folder":
     "Not archived: the shared conversation folder is unavailable. Try again when it is back.",
+  "shared.archive_refused.workspace_missing":
+    "Not archived: the task's working folder is gone. Put the folder back and try again.",
   "shared.archive_refused.failed":
     "Not archived: the shared conversation folder could not be written. Try again.",
   "shared.messages.metacodes": "Continued in MetaCodes",

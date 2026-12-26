@@ -15208,6 +15208,16 @@ test "nobody is said to use a conversation before a look has said who has it" {
         try std.testing.expect(!shared_changes.mayDelete(&task));
         try std.testing.expectEqual(case.why, task.shared_progress.refused.?.why);
     }
+    // No look has told anything: whether it may be changed is AgentCore's to say.
+    task.sharing = .{ .viewer = .{} };
+    task.shared_progress = .{};
+    try std.testing.expect(shared_changes.mayDelete(&task));
+    try std.testing.expectEqual(.asked, shared_changes.requestArchive(&task, true));
+    // Not while it is being opened.
+    task.sharing = .{ .viewer = .{ .opening = .{ .message = null } } };
+    task.shared_progress = .{};
+    try std.testing.expectEqual(.refused, shared_changes.requestArchive(&task, true));
+    try std.testing.expectEqual(.busy, task.shared_progress.refused.?.why);
 }
 
 test "a Task the user keeps in MetaWork alone holds no message back for the input any more" {

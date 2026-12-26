@@ -7331,6 +7331,83 @@ test "a look from before MetaWork's own archive mark does not bring the old one 
     }
 }
 
+/// One turn is shared and named, and then the Workspace is gone while the app is
+/// closed. On screen a look has come back since, and could not tell anything.
+fn withoutWorkspace(rig: *Rig, on_screen: bool) !u64 {
+    try rig.init();
+    errdefer rig.deinit();
+    const task_id = try rig.create();
+    try rig.say(task_id, "Turn 01");
+    try rig.untilTitled(task_id);
+    rig.close();
+    try rig.dir.rename("workspace", rig.dir, "away", io);
+    try rig.open();
+    if (on_screen) {
+        try rig.host.control.watchShared(task_id, &.{});
+        try untilLooked(rig, task_id);
+        try std.testing.expect(rig.task(task_id).sharing.viewer.remote == .unobserved);
+    } else try std.testing.expect(rig.task(task_id).sharing == .closed);
+    return task_id;
+}
+
+test "a Task whose Workspace is gone is archived, and the shared copy once that is back" {
+    for ([_]bool{ false, true }) |on_screen| {
+        errdefer std.debug.print("on screen: {}\n", .{on_screen});
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        var rig: Rig = undefined;
+        const task_id = try withoutWorkspace(&rig, on_screen);
+        defer rig.deinit();
+        try std.testing.expect(try rig.archive(task_id));
+        try std.testing.expectEqual(null, rig.task(task_id).shared_progress.refused);
+        // What both sides agreed on stays what it was.
+        try std.testing.expect(!rig.binding(task_id).?.synced.?.archived);
+        rig.close();
+        try rig.dir.rename("away", rig.dir, "workspace", io);
+        try rig.open();
+        try std.testing.expect(rig.task(task_id).durable.archived);
+        try std.testing.expect(!(try lookedAt(&rig, arena_state.allocator(), task_id)).archived);
+        // The next look tells MetaWork's change from one of the other side's.
+        try rig.host.control.watchShared(task_id, &.{});
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (!rig.binding(task_id).?.synced.?.archived) try rig.passSince(began, task_id, "the shared copy to be archived");
+        try std.testing.expect(rig.task(task_id).durable.archived);
+        try std.testing.expect((try lookedAt(&rig, arena_state.allocator(), task_id)).archived);
+    }
+}
+
+test "a Task whose Workspace is gone is deleted once an empty folder of that name is there" {
+    for ([_]bool{ false, true }) |on_screen| {
+        errdefer std.debug.print("on screen: {}\n", .{on_screen});
+        var rig: Rig = undefined;
+        const task_id = try withoutWorkspace(&rig, on_screen);
+        defer rig.deinit();
+        const id = rig.binding(task_id).?.session_id;
+        const control = &rig.host.control;
+        // Nothing is deleted, and it is said why.
+        try control.deleteTask(task_id);
+        const refused = std.Io.Timestamp.now(io, .awake);
+        while (rig.task(task_id).deletion != .idle) try rig.passSince(refused, task_id, "the deletion to be refused");
+        try std.testing.expectEqual(.workspace_missing, rig.task(task_id).shared_progress.refused.?.why);
+        try std.testing.expect(!rig.binding(task_id).?.deleting);
+        try rig.expectSaved(&.{&id});
+        // As the user is told to do it, with the app open. Nothing of what was
+        // in the folder is needed.
+        try rig.dir.createDir(io, "workspace", .default_dir);
+        try control.deleteTask(task_id);
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (control.testTask(task_id) != null) {
+            if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) return error.TaskStillThere;
+            try rig.pass();
+        }
+        // The shared copy went with it, and neither comes back.
+        try rig.expectSaved(&.{});
+        try rig.restart();
+        try std.testing.expect(control.testTask(task_id) == null);
+        try rig.expectSaved(&.{});
+    }
+}
+
 test "what AgentCore declines as a matter of course is no error in the log, and an opening that fails is one" {
     const Case = struct { err: Stuck.OpenError, declined: ?[]const u8 = null, sent: bool = false };
     for ([_]Case{

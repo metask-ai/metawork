@@ -3035,6 +3035,8 @@ export const zhCN: Record<MessageId, string> = {
   "shared.archive_refused.busy": "没有归档：这条会话正忙。请稍后再试。",
   "shared.archive_refused.folder":
     "没有归档：共享会话目录不可用。目录恢复后再试。",
+  "shared.archive_refused.workspace_missing":
+    "没有归档：任务的工作目录不在了。把文件夹放回原处再试。",
   "shared.archive_refused.failed":
     "没有归档：没能写进共享会话目录。请再试一次。",
   "shared.messages.metacodes": "在 MetaCodes 里继续的内容",

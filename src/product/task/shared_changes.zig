@@ -88,7 +88,8 @@ fn whyNow(task: *const Task) manage.Why {
         .viewer => |viewer| switch (viewer.remote) {
             // Until somebody has looked, it may have been MetaWork itself.
             .held => if (viewer.observed_at_ms == null) .busy else .in_use,
-            .unobserved => .in_use,
+            // It is being opened, or changed already.
+            .unobserved => .busy,
             .handing_over => .handing_over,
             .deleted => .deleted,
             .root => |problem| manage.whyRoot(problem),
@@ -373,7 +374,7 @@ pub fn settle(self: *Runtime, prepared: *const Prepared, outcome: saved_change.O
         .set_archived => |archived| {
             if (progress.archive != archived) return .{};
             progress.archive = null;
-            switch (manage.afterArchive(answer)) {
+            switch (manage.afterArchive(answer, binding.synced != null or !prepared.published)) {
                 .refuse => |why| {
                     progress.refused = .{ .change = .archive, .why = why };
                     return .{};

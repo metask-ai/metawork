@@ -19,6 +19,9 @@ pub const Change = enum { rename, archive, delete };
 /// not been looked at: AgentCore, which takes the lock, answers for it.
 pub fn allowed(state: machine.State, change: Change, now_ms: i64) bool {
     if (state == .closed) return true;
+    // Nobody has looked yet, or no look could tell. AgentCore judges with the
+    // lock, and says why not.
+    if (state == .viewer and state.viewer.remote == .unobserved and state.viewer.opening == null) return true;
     const controls = machine.controlsOf(state, now_ms);
     return switch (change) {
         .rename => controls.rename,
@@ -201,12 +204,16 @@ pub fn afterDelete(answer: Answer, asked: ContentId) AfterDelete {
 pub const AfterArchive = union(enum) {
     /// Change the Task's mark and what both agree on, in one commit.
     commit,
-    /// There is no shared copy to agree with: change the Task's mark alone.
+    /// There is no shared copy to agree with, or nobody can get at it now:
+    /// change the Task's mark alone. A copy that is there gets it after the next
+    /// look, as MetaWork's change since both sides agreed (`mergeArchived`).
     commit_local,
     refuse: Why,
 };
 
-pub fn afterArchive(answer: Answer) AfterArchive {
+/// `kept_apart`: the history can tell the Task's mark from the copy's, as both
+/// sides agreed on one before, or no copy was made.
+pub fn afterArchive(answer: Answer, kept_apart: bool) AfterArchive {
     return switch (answer) {
         .done => .commit,
         .missing => |absence| switch (opening.judgeAbsence(absence)) {
@@ -215,6 +222,9 @@ pub fn afterArchive(answer: Answer) AfterArchive {
             .root => |problem| .{ .refuse = whyRoot(problem) },
             .present => unreachable,
         },
+        // Where the marks are not kept apart, the next look would take the
+        // copy's old one for a change of the other side's.
+        .workspace_missing => if (kept_apart) .commit_local else .{ .refuse = .workspace_missing },
         // Had it happened, the next look finds it and the Task follows.
         .unknown => .{ .refuse = .failed },
         else => .{ .refuse = whyNot(answer) },
@@ -477,8 +487,11 @@ test "the Task is archived only after its shared copy" {
         .{ .answer = .unknown, .next = .{ .refuse = .failed } },
     }) |case| {
         errdefer std.debug.print("{any}\n", .{case});
-        try testing.expectEqualDeep(case.next, afterArchive(case.answer));
+        for ([_]bool{ true, false }) |kept_apart| try testing.expectEqualDeep(case.next, afterArchive(case.answer, kept_apart));
     }
+    // Its Workspace is gone, and AgentCore finds a session by that.
+    try testing.expectEqualDeep(AfterArchive.commit_local, afterArchive(.workspace_missing, true));
+    try testing.expectEqualDeep(AfterArchive{ .refuse = .workspace_missing }, afterArchive(.workspace_missing, false));
 }
 
 test "a title that could not be written waits, or is left" {
@@ -522,6 +535,9 @@ test "nothing offers to delete while the whole folder is in question" {
 test "a Task off screen may be changed, and one in use elsewhere may not" {
     for (std.enums.values(Change)) |change| {
         try testing.expect(allowed(.closed, change, 0));
+        // On screen, and no look has told anything: AgentCore is asked.
+        try testing.expect(allowed(.{ .viewer = .{} }, change, 0));
+        try testing.expect(!allowed(.{ .viewer = .{ .opening = .{ .message = null } } }, change, 0));
         try testing.expect(!allowed(.{ .viewer = .{ .remote = .{ .held = .{} }, .observed_at_ms = 0 } }, change, 0));
         try testing.expect(allowed(.{ .viewer = .{ .remote = .free, .observed_at_ms = 0 } }, change, 0));
         try testing.expect(allowed(.{ .writer = .{ .idle = .{ .since_ms = 0 } } }, change, 0));
