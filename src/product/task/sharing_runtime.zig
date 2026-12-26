@@ -22,6 +22,9 @@ pub const Due = union(enum) {
     none,
     /// Tell `sharing`.
     event: sharing.Event,
+    /// Have the history take the id of the session that is to be made: nothing
+    /// is made under it before.
+    record_id,
     /// Start the restore that opens it.
     open,
     /// Write the adoption that is already applied.
@@ -59,6 +62,7 @@ pub fn takeDue(self: *Runtime, task_id: u64, now_ms: i64) Due {
     };
     if (task.sharing_commit_pending) return .commit;
     if (task.sharing_open_at_ms) |at| if (now_ms >= at and !waitsForTitle(task, now_ms - at)) {
+        if (task.shared_id_unrecorded) return .record_id;
         task.sharing_open_at_ms = null;
         // A restore would only refuse it, without saying why.
         if (task_policy.sharedWay(task) == .checkpoint and !checkpointUsable(task))
@@ -185,6 +189,7 @@ pub fn startAdoption(self: *Runtime, task_id: u64, way: sharing.opening.Way, con
         .session_id = binding.session_id,
         .from = if (binding.own) |own| own.count else 0,
         .tail_digest = if (binding.own) |own| own.tail_digest else null,
+        .version = if (binding.own) |own| sharing.ContentId.of(own.content_id) else null,
         .last_turn = lastTurn(task),
         .way = way,
         .confirmed = confirmed,
@@ -272,7 +277,13 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
             // never read.
             if (unchanged) break :tail .same;
             const expected = own.tail_digest orelse break :tail .unknown;
-            const found = turns.before_digest orelse break :tail .changed;
+            const found = turns.before_digest orelse {
+                // All of it was read. It is as long as it was and ends as it
+                // did, so its turns say whether it changed before that or was
+                // only written anew, as a compaction does.
+                const ends_alike = turns.count == own.count and std.meta.eql(turns.last_digest, own.tail_digest);
+                break :tail if (ends_alike and adoption.turnsKept(runs.items, seen, own.count)) .same else .changed;
+            };
             break :tail if (std.mem.eql(u8, &expected, &found)) .same else .changed;
         },
         .count = turns.count,
@@ -349,6 +360,21 @@ pub fn lastTurn(task: *const task_state.Task) ?sharing.facts.LastTurn {
     if (task.durable.foreign_segments.getLastOrNull()) |segment| if (at <= segment.last_message) return null;
     if (run.input == .multimodal and run.input.multimodal.attachments.len != 0) return null;
     return .{ .at = at, .input = inputDigest(run) orelse return null };
+}
+
+/// How many messages the shared copy has at least while every turn is there that
+/// MetaWork saved in it, counted or not. A turn that was sent again has no place
+/// of its own, and of one that was interrupted nothing may be there.
+pub fn leastCount(task: *const task_state.Task) u64 {
+    var least: u64 = 0;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        const position = run.conversation_position orelse continue;
+        if (position <= least or run.shared_copy != .saved or run.input == .retry) continue;
+        const terminal = task_state.terminalPayload(run) orelse continue;
+        if (terminal.phase == .interrupted or run.refusedInput() != null or task_policy.replacedInCopy(task, run)) continue;
+        least = position;
+    };
+    return least;
 }
 
 /// The edit whose rewind AgentCore could not write at first, and wrote as the

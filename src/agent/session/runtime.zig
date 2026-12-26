@@ -546,6 +546,7 @@ pub const Runtime = struct {
         }
         if (limits.shared_sessions) |shared| {
             if (!std.fs.path.isAbsolute(shared.directory) or shared.writer_product.len == 0 or shared.write_patterns.len == 0) return error.InvalidLimits;
+            if (@import("builtin").is_test) root.saved_session.assertTestDirectory(shared.directory);
             settings.sessions_dir = sdk.bytesView(shared.directory);
             settings.writer_product = sdk.bytesView(shared.writer_product);
         }

@@ -22,6 +22,8 @@ pub const Work = union(enum) {
         /// the last one.
         from: u64,
         tail_digest: ?[32]u8,
+        /// The version it had last as far as MetaWork knows.
+        version: ?sharing.ContentId,
         /// Its own last turn before that, when it can be compared.
         last_turn: ?sharing.facts.LastTurn,
         way: sharing.opening.Way,
@@ -90,11 +92,18 @@ pub const Job = struct {
         {
             errdefer turns.deinit(self.allocator);
             if (wanted.tail_digest) |expected| if (turns.before_digest) |found|
-                if (std.mem.eql(u8, &expected, &found) and try self.lastTurnKept(&turns)) return turns;
+                if (std.mem.eql(u8, &expected, &found) and try self.lastTurnKept(&turns) and !changedBefore(wanted, &turns)) return turns;
         }
         // What came before may have changed too: all of it is needed.
         turns.deinit(self.allocator);
         return self.access.savedTurns(self.allocator, &wanted.session_id, 0);
+    }
+
+    /// Whether only what comes before the last turn can say what changed: nothing
+    /// follows it, and this is another version all the same.
+    fn changedBefore(wanted: *const @FieldType(Work, "turns"), turns: *const agent.SavedTurns) bool {
+        const version = if (wanted.version) |*known| known else return false;
+        return turns.count == wanted.from and !std.mem.eql(u8, version.slice(), turns.content_id.slice());
     }
 
     /// Whether MetaWork's last turn is still in the version `turns` is of. When

@@ -6,7 +6,8 @@
 const std = @import("std");
 const agent = @import("metawork_agent_contract");
 const access = agent.shared_access;
-const LastTurn = @import("metawork_product_task").sharing.facts.LastTurn;
+const facts = @import("metawork_product_task").sharing.facts;
+const LastTurn = facts.LastTurn;
 
 const Allocator = std.mem.Allocator;
 
@@ -23,6 +24,18 @@ pub const Known = struct {
     tail: ?[32]u8,
     /// MetaWork's own last turn in it, when that can be compared.
     last_turn: ?LastTurn = null,
+    /// The version it was known in last. That may hold more than `count`: a
+    /// turn is saved before its messages are counted.
+    version: ?facts.ContentId = null,
+    /// How long it is at least while every turn MetaWork saved there is there,
+    /// counted or not.
+    least: u64 = 0,
+
+    pub fn eql(self: Known, other: Known) bool {
+        const same_version = if (self.version) |version| (if (other.version) |theirs| version.eql(theirs) else false) else other.version == null;
+        return same_version and self.count == other.count and self.least == other.least and
+            std.meta.eql(self.tail, other.tail) and std.meta.eql(self.last_turn, other.last_turn);
+    }
 };
 
 pub const Plan = struct {
@@ -92,17 +105,30 @@ pub fn load(arena: Allocator, port: anytype, plan: Plan) Error!Content {
                 }
             } else {
                 version = page.content_id;
-                const kept: Kept = if (!checked) .yes else if (page.messages.len == 0 or !matches(page.messages[0].digest, known.?.tail)) .no else try lastTurnKept(arena, port, plan, known.?, page.content_id);
-                if (kept == .moved) {
+                const kept: Kept = if (known) |before| try judge(arena, port, plan, before, &page) else .yes;
+                const last = if (kept == .same) try lastMessage(arena, port, plan, &page) else null;
+                if (kept == .same and (last != null or page.total == 0)) return .{
+                    .content_id = page.content_id,
+                    .total = page.total,
+                    .compact_boundary = page.compact_boundary,
+                    .tail = last,
+                    .continues = continues,
+                    .rewritten = false,
+                    .begins = page.total,
+                    .first = page.total,
+                    .messages = &.{},
+                };
+                // The same version without its last message was replaced since.
+                if (kept == .moved or kept == .same) {
                     if (restarts == max_restarts) return error.KeepsChanging;
                     restarts += 1;
                     total = page.total;
                     continue :restart;
                 }
                 if (kept == .no) {
-                    // The last message is another one. What was read
+                    // Something of it is gone or another one. What was read
                     // elsewhere is read again behind MetaWork's own, or, when
-                    // that is gone too, from the end.
+                    // that is not as it was either, from the end.
                     total = page.total;
                     if (continues) {
                         continues = false;
@@ -151,11 +177,39 @@ pub fn lastOf(arena: Allocator, port: anytype, workspace: []const u8, session_id
 }
 
 const Kept = enum {
+    /// It is the version that was known: nobody wrote since.
+    same,
     yes,
     no,
     /// Somebody wrote since: neither can be said.
     moved,
 };
+
+/// What of `before` is there still. The version says whether anything changed;
+/// the rest is for telling what is new from what was there.
+fn judge(arena: Allocator, port: anytype, plan: Plan, before: Known, page: *const access.Page) Error!Kept {
+    // Before the version is asked: letting go notes the one that is there, also
+    // where an edit nobody heard of has taken turns out.
+    if (page.total < @max(before.count, before.least)) return .no;
+    if (before.version) |*version| if (std.mem.eql(u8, version.slice(), page.content_id)) return .same;
+    if (before.count == 0) return .yes;
+    if (page.messages.len == 0 or !matches(page.messages[0].digest, before.tail)) return .no;
+    const kept = try lastTurnKept(arena, port, plan, before, page.content_id);
+    if (kept != .yes) return kept;
+    // Another version, as long as it was and with the same end: it changed
+    // before that. A compaction makes another version as well and changes no
+    // message. Without its last message the count is what an edit of MetaWork's
+    // own left, and the version is from before that.
+    if (before.version != null and before.tail != null and page.total == before.count and page.compact_boundary == 0) return .no;
+    return .yes;
+}
+
+/// The digest of the last message of the version `page` is of. Null when there
+/// is none, or another version by now.
+fn lastMessage(arena: Allocator, port: anytype, plan: Plan, page: *const access.Page) Error!?[32]u8 {
+    if (page.next_offset == null and page.messages.len > 0) return page.messages[page.messages.len - 1].digest;
+    return lastOf(arena, port, plan.workspace, plan.session_id, page.content_id, page.total);
+}
 
 fn lastTurnKept(arena: Allocator, port: anytype, plan: Plan, known: Known, version: []const u8) Error!Kept {
     const last = known.last_turn orelse return .yes;
@@ -296,6 +350,7 @@ const Fake = struct {
     text: []const u8 = "",
     /// Of this one nobody can say what was typed.
     unclear: ?u8 = null,
+    compact_boundary: u64 = 0,
 
     fn digest(byte: u8) [32]u8 {
         return @splat(byte);
@@ -323,7 +378,7 @@ const Fake = struct {
             .content_id = self.messages,
             .total = self.messages.len,
             .next_offset = if (end < self.messages.len) end else null,
-            .compact_boundary = 0,
+            .compact_boundary = self.compact_boundary,
             .messages = messages,
         } };
     }
@@ -386,6 +441,105 @@ test "another turn that ends with the same answer is told from MetaWork's last o
         own.last_turn = .{ .at = 4, .input = Fake.digest(case.asked) };
         try expectRead(&fake, planWith(null, own, 8), case.calls, case.expected);
     }
+}
+
+test "whether anything changed is told by the version, not by how many messages there are" {
+    const Case = struct {
+        name: []const u8,
+        now: []const u8,
+        page: usize = access.max_page_messages,
+        compact_boundary: u64 = 0,
+        shown: ?Known = null,
+        own: Known,
+        calls: usize,
+        expected: @typeInfo(@TypeOf(expectRead)).@"fn".params[3].type.?,
+    };
+    const digest = Fake.digest;
+    const whole = versionOf("abcdef");
+    for ([_]Case{
+        .{
+            .name = "another message in the middle, and as many as before",
+            .now = "abXdef",
+            .own = .{ .count = 6, .tail = digest('f'), .last_turn = .{ .at = 4, .input = digest('e') }, .version = whole },
+            .calls = 3,
+            .expected = .{ .rewritten = true, .begins = 0, .first = 0, .count = 6 },
+        },
+        .{
+            .name = "the same in what was read from elsewhere",
+            .now = "abXdef",
+            .shown = .{ .count = 6, .tail = digest('f'), .version = whole },
+            .own = .{ .count = 2, .tail = digest('b'), .version = versionOf("ab") },
+            .calls = 2,
+            .expected = .{ .begins = 2, .first = 2, .count = 4 },
+        },
+        .{
+            .name = "back to just what was counted",
+            .now = "ab",
+            .own = .{ .count = 2, .tail = digest('b'), .version = whole, .least = 5 },
+            .calls = 2,
+            .expected = .{ .rewritten = true, .begins = 0, .first = 0, .count = 2 },
+        },
+        .{
+            .name = "the same, and letting go noted that version",
+            .now = "ab",
+            .own = .{ .count = 2, .tail = digest('b'), .version = versionOf("ab"), .least = 5 },
+            .calls = 2,
+            .expected = .{ .rewritten = true, .begins = 0, .first = 0, .count = 2 },
+        },
+        .{
+            .name = "nobody wrote, and two turns of MetaWork's are not counted",
+            .now = "abcdef",
+            .own = .{ .count = 2, .tail = digest('b'), .version = whole, .least = 5 },
+            .calls = 1,
+            .expected = .{ .begins = 6, .first = 6, .count = 0 },
+        },
+        .{
+            .name = "the same, and its end is not on the first page",
+            .now = "abcdef",
+            .page = 3,
+            .own = .{ .count = 2, .tail = digest('b'), .version = whole, .least = 5 },
+            .calls = 2,
+            .expected = .{ .begins = 6, .first = 6, .count = 0 },
+        },
+        .{
+            .name = "nobody wrote since it was read",
+            .now = "abcdef",
+            .shown = .{ .count = 6, .tail = digest('f'), .version = whole },
+            .own = .{ .count = 2, .tail = digest('b'), .version = versionOf("ab") },
+            .calls = 1,
+            .expected = .{ .continues = true, .begins = 6, .first = 6, .count = 0 },
+        },
+        .{
+            .name = "only compacted",
+            .now = "abcdef",
+            .compact_boundary = 4,
+            .own = .{ .count = 6, .tail = digest('f'), .version = versionOf("before"), .least = 5 },
+            .calls = 1,
+            .expected = .{ .begins = 6, .first = 6, .count = 0 },
+        },
+        .{
+            .name = "cut short by an edit of MetaWork's own that the history knows",
+            .now = "ab",
+            .own = .{ .count = 2, .tail = null, .version = whole, .least = 1 },
+            .calls = 1,
+            .expected = .{ .begins = 2, .first = 2, .count = 0 },
+        },
+        .{
+            .name = "somebody went on",
+            .now = "abcdefgh",
+            .own = .{ .count = 6, .tail = digest('f'), .version = whole, .least = 5 },
+            .calls = 1,
+            .expected = .{ .begins = 6, .first = 6, .count = 2 },
+        },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        var fake: Fake = .{ .messages = case.now, .page = case.page, .compact_boundary = case.compact_boundary };
+        try expectRead(&fake, planWith(case.shown, case.own, case.now.len), case.calls, case.expected);
+    }
+}
+
+fn versionOf(messages: []const u8) facts.ContentId {
+    return facts.ContentId.of(messages).?;
 }
 
 test "a conversation nobody here knows is read from its end" {

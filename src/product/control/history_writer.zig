@@ -250,6 +250,15 @@ pub const Writer = struct {
         return self.ordinary_unknown != null or self.pending_handoff != null;
     }
 
+    /// Whether what a command leaves to be written gets there by itself: now, or
+    /// once the write or the readback under way is over. Not while the store
+    /// takes no write, nor after a readback that could not tell what became of
+    /// one: how many more that takes nobody knows.
+    pub fn willWrite(self: *const Writer) bool {
+        if (!self.controlConst().task_persistence.enabled or !self.health.allowsWrite(.after_readback)) return false;
+        return self.readback_backoff_ms == 0 or self.readbackTarget() == null;
+    }
+
     /// Whether a required commit must wait. Required commits get every wake
     /// before an opportunistic projection.
     pub fn requiredBlocked(self: *const Writer) bool {

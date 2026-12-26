@@ -2454,6 +2454,9 @@ pub const Task = struct {
     sharing_job: ?*sharing_job.Job = null,
     /// The adoption is applied, and history has not confirmed it.
     sharing_commit_pending: bool = false,
+    /// The history is not known to hold the id of its session. Only while the
+    /// Task is new: one that was read from the history is named there.
+    shared_id_unrecorded: bool = false,
     /// What is still to be read of the shared copy, and whether some of it is
     /// being read, not whether it waits for that (control/shared_tail.zig).
     shared_tail: ?SharedTail = null,
@@ -2461,7 +2464,7 @@ pub const Task = struct {
     /// Who wrote the shared copy last, as far as it was seen.
     sharing_last_writer: sharing.adoption.Writer = .other,
     /// The conversation went on from the shared copy instead of the
-    /// checkpoint: what was allowed for the session is asked for again.
+    /// checkpoint, and the user is told so.
     sharing_from_copy: bool = false,
     /// What a view tells of it: Control's, made anew after each event and
     /// look. Null while nothing is known. Runtime-only.

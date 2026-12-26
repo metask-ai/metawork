@@ -340,7 +340,7 @@ const App = struct {
     /// Where the cleaner works once Product Control has read the history.
     cleanup_places: ?storage_cleanup.Places = null,
     cleaner: ?storage_cleanup.Cleaner = null,
-    /// Null while sharing is switched off. Outlives `control`.
+    /// Null when there was no memory to decide with. Outlives `control`.
     sharing: ?*shared_sessions.Decision = null,
     unmade_check: ?unmade_sessions.Check = null,
     late_sharing: ?late_sharing.LateSharing = null,
@@ -2018,7 +2018,7 @@ pub fn run(init: std.process.Init) !void {
     app.crash_fault = previous_run.faultOfLastExit() != null;
     app.faults_directory = fault_options.directory;
 
-    const sharing = shared_sessions.Decision.begin(shared_sessions.switched_on, std.heap.c_allocator, init.io, .{
+    const sharing = shared_sessions.Decision.begin(std.heap.c_allocator, init.io, .{
         .kind = app_identity.artifact_kind,
         .environment = init.environ_map,
         .core_directory = paths_state.directory(.agentcore),
@@ -3804,7 +3804,7 @@ test "SDK consumption app activation restores the main window only on macOS" {
     try std.testing.expect(harness.null_platform.window_minimized[0]);
 }
 
-test "shared sessions: the rules the window checked are the ones the execution process gives, and off they are main's" {
+test "shared sessions: the rules the window checked are the ones the execution process gives, and only its own where nothing is shared" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3813,11 +3813,12 @@ test "shared sessions: the rules the window checked are the ones the execution p
     for ([_][]const u8{ "data (work)", "home (work)", "home" }) |name| try tmp.dir.createDirPath(std.testing.io, name);
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", arena);
     const data_root = try std.fs.path.join(arena, &.{ root, "data (work)" });
-    var environment = std.process.Environ.Map.init(arena);
-    try environment.put("HOME", try std.fs.path.join(arena, &.{ root, "home (work)" }));
     for ([_]bool{ true, false }) |on| {
+        // Without a home there is no directory to share.
+        var environment = std.process.Environ.Map.init(arena);
+        if (on) try environment.put("HOME", try std.fs.path.join(arena, &.{ root, "home (work)" }));
         // The window: what run() hands the decision.
-        const decision = shared_sessions.Decision.begin(on, std.testing.allocator, std.testing.io, .{
+        const decision = shared_sessions.Decision.begin(std.testing.allocator, std.testing.io, .{
             .kind = .release,
             .environment = &environment,
             .describe = shared_sessions.answerFrom(&environment),
@@ -3826,9 +3827,12 @@ test "shared sessions: the rules the window checked are the ones the execution p
             .command_words = sensitiveCommandWords(),
             .sink = null,
             .limit_ms = 60_000,
-        });
-        defer if (decision) |value| value.release();
-        const settled = if (decision) |value| shared_sessions.Decision.settleShared(value) else null;
+        }) orelse return error.NothingDecided;
+        defer {
+            shared_sessions.waitForThread(decision);
+            decision.release();
+        }
+        const settled = shared_sessions.Decision.settleShared(decision);
         try std.testing.expectEqual(on, settled != null);
         const window = try agent.permissionRuleTextsForTesting(arena, .{
             .max_sessions = 1,
@@ -3861,7 +3865,8 @@ test "shared sessions: the rules the window checked are the ones the execution p
         });
         try std.testing.expectEqual(window.len, execution.len);
         for (window, execution) |left, right| try std.testing.expectEqualStrings(left, right);
-        // Every data directory pattern made its rules, and off nothing else did.
+        // Every data directory pattern made its rules, and where nothing is
+        // shared nothing else did.
         const own = data_directories.deny_pattern_count * 2 + sensitiveCommandWords().len + 7;
         try std.testing.expectEqual(own + @as(usize, if (on) 2 else 0), execution.len);
     }

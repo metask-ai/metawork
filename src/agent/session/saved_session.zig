@@ -294,6 +294,18 @@ pub fn readTurns(
     return result;
 }
 
+/// For tests, and the programs they start: shared sessions are kept in a test's
+/// own folder. Anywhere else they could be a person's, so the program ends
+/// before AgentCore is told of the directory.
+pub fn assertTestDirectory(path: []const u8) void {
+    var parts = std.mem.tokenizeAny(u8, path, "/\\");
+    while (parts.next()) |part| if (std.mem.eql(u8, part, ".zig-cache")) {
+        if (std.mem.eql(u8, parts.next() orelse break, "tmp")) return;
+        break;
+    };
+    std.debug.panic("a test would keep shared sessions outside its own folder: {s}", .{path});
+}
+
 /// Whether nobody has made the folder at `path` yet: the system says that it is
 /// not there, and the nearest place above it that is there is a directory that
 /// can be read. A link is never followed: one that leads nowhere stands for a

@@ -222,6 +222,12 @@ test "what is saved is told where no checkpoint is, from memory alone" {
         }
         try closeSession(session, .session_close);
         try runtime.releaseClosedSession(session);
+        // What its Run told would keep the queue's one place for a Session from
+        // the next one, whose Run waits for it.
+        while (runtime.takeEvent()) |event| {
+            var owned = event;
+            owned.deinit();
+        }
     }
 }
 
