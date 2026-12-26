@@ -1019,7 +1019,8 @@ function AppContent() {
       snapshot={snapshot}
       newTaskDraftActive={newTaskDraftActive}
       sharedInputPlaceholder={(task) => {
-        const id = task?.sharing && sharedPlaceholder(task.sharing);
+        const id =
+          task?.sharing && sharedPlaceholder(task.sharing, documentAttention);
         return task?.sharing && id
           ? t(id, { product: t(sharedProductMessage[task.sharing.product]) })
           : undefined;

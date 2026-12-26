@@ -3,6 +3,7 @@
 // the test last asked for, which is what Core decides a compaction by. After
 // `steps <count> <at> <tokens>` the next turn first makes that many Bash
 // calls, and only the call numbered <at> reports <tokens>. After
+// `write <path>` the next turn first makes one Write call for that path. After
 // `refuse summaries` a summary is answered with an error, and between `fail`
 // and `answer` so is every turn. After `hold` a turn is reported at once and
 // answered only by `release`.
@@ -23,6 +24,7 @@ let inputTokens = 1;
 let steps = { count: 0, at: 0, tokens: 0 };
 let step = 0;
 let calls = 0;
+let writing = null;
 let turns = [];
 let summaries = 0;
 let summarized = [];
@@ -62,12 +64,19 @@ const server = createServer((request, response) => {
     summarized = summaryOf(carried);
     const working = step < steps.count;
     const reported = working && (step += 1) === steps.at;
-    if (working) calls += 1;
+    const file_path = working ? null : writing;
+    if (file_path !== null) writing = null;
+    if (working || file_path !== null) calls += 1;
     const reply = working
       ? protocolToolSse("anthropic", calls, "Bash", {
           command: `echo step ${calls}`,
         })
-      : protocolTextSse("anthropic", "Answered.");
+      : file_path !== null
+        ? protocolToolSse("anthropic", calls, "Write", {
+            file_path,
+            content: `step ${calls}`,
+          })
+        : protocolTextSse("anthropic", "Answered.");
     const answer = () =>
       response.end(
         reply.replace(
@@ -90,6 +99,7 @@ commands.on("line", (line) => {
     held = null;
   }
   if (command === "refuse") refuseSummaries = true;
+  if (command === "write") writing = line.slice("write ".length);
   if (command === "fail") failing = true;
   if (command === "answer") failing = false;
   if (command === "steps") {

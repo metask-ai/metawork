@@ -248,8 +248,14 @@ export function sharedArchiveRefusal(
   return archiveRefusals[copy.refused.why] ?? "shared.archive_refused.failed";
 }
 
-/** What the empty input says while a message cannot be sent; else null. */
-export function sharedPlaceholder(sharing: TaskSharing): MessageId | null {
+/**
+ * What the empty input says while a message cannot be sent; else null.
+ * `attention`: whether MetaWork is what the user has in front.
+ */
+export function sharedPlaceholder(
+  sharing: TaskSharing,
+  attention: boolean,
+): MessageId | null {
   if (sharing.controls.send) return null;
   if (sharing.root !== null) return "shared.placeholder.root";
   switch (sharing.state) {
@@ -258,10 +264,17 @@ export function sharedPlaceholder(sharing: TaskSharing): MessageId | null {
     case "syncing":
       return "shared.placeholder.syncing";
     case "free":
+      // It was let go while MetaWork was about to ask for it.
+      if (sharing.takeover === "asking") return "shared.requesting";
       if (sharing.loadFailed) return "shared.placeholder.load_failed";
       // Too long since anybody looked: that says nothing of new messages.
       if (sharing.checking) return "shared.checking";
-      return sharing.loading ? "shared.loading" : null;
+      if (sharing.loading) return "shared.loading";
+      // Nobody has it and everything new is on screen. In front it is being
+      // opened then. Behind another application MetaWork looks less often, and
+      // every last look is for a while too old to send by: said each time, that
+      // would come and go. Nobody types there.
+      return attention ? "shared.placeholder.syncing" : null;
     case "unavailable":
       return "shared.checking";
     case "held_unsupported":

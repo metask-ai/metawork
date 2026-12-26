@@ -737,6 +737,36 @@ const ReviewerTransport = struct {
     }
 };
 
+/// A model that keeps the first review it is asked for, as it was sent, and
+/// leaves the decision to the user.
+const SentReview = struct {
+    /// Read once `sent` is reached.
+    body: std.ArrayList(u8) = .empty,
+    calls: std.atomic.Value(usize) = .init(0),
+    sent: fixture.Reached = .{},
+
+    fn create(context: ?*anyopaque, allocator: std.mem.Allocator, binding: lifecycle.ModelBinding) anyerror!*lifecycle.Completion {
+        return lifecycle.Completion.init(allocator, .{ .context = context, .perform_fn = perform }, binding);
+    }
+
+    fn perform(context: ?*anyopaque, request: lifecycle.CompletionHttpRequest, _: *const lifecycle.CompletionCancellation, buffer: []u8) lifecycle.CompletionTransportError!lifecycle.CompletionTransportResponse {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        const is_review = std.mem.indexOf(u8, request.body, "allow_once") != null;
+        if (is_review and self.calls.fetchAdd(1, .acq_rel) == 0) {
+            self.body.appendSlice(std.testing.allocator, request.body) catch return error.OutOfMemory;
+            self.sent.mark();
+        }
+        var writer = std.Io.Writer.fixed(buffer);
+        std.json.Stringify.value(.{
+            .type = "message",
+            .content = .{.{ .type = "text", .text = if (is_review) "{\"decision\":\"needs_user\",\"reason\":\"Which files may change?\"}" else "Task title" }},
+            .stop_reason = "end_turn",
+            .usage = .{ .input_tokens = 1, .output_tokens = 1 },
+        }, .{}, &writer) catch return error.ResponseTooLarge;
+        return .{ .status = 200, .body = writer.buffered() };
+    }
+};
+
 fn waitReviewerJobDone(control: *product_control.Runtime) !void {
     // Deliberately do not synchronize Control: the finished result is still
     // queued when the manual command enters the Host. The job publishes it
@@ -2098,6 +2128,67 @@ test "Task permission review carries earlier user authorization into a continuat
     try std.testing.expect(std.mem.indexOf(u8, prepared.input.user_history_json, "fixture-secret") == null);
     try std.testing.expectEqual(@as(usize, 0), prepared.input.omitted_user_messages);
     try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
+}
+
+test "the reviewer is told of user messages it cannot see where the conversation may hold some, and is asked as before where it holds none" {
+    const Segment = task_state.shared_session.Segment;
+    for ([_]struct { name: []const u8, shared: bool = true, segments: []const Segment = &.{} }{
+        .{ .name = "a Task that never shared", .shared = false },
+        .{ .name = "a Task that shared, and nobody else wrote" },
+        .{ .name = "MetaCodes wrote", .segments = &.{.{ .after_run_id = null, .first_message = 0, .last_message = 3, .kind = .metacodes }} },
+        .{ .name = "another application wrote", .segments = &.{.{ .after_run_id = null, .first_message = 0, .last_message = 3, .kind = .other }} },
+        // Whose it is may not be known, and then it is said to be MetaWork's.
+        .{ .name = "a part said to be MetaWork's own", .segments = &.{.{ .after_run_id = null, .first_message = 0, .last_message = 3, .kind = .interrupted_run }} },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var reviewer: SentReview = .{};
+        defer reviewer.body.deinit(std.testing.allocator);
+        var configuration = productControlConfiguration();
+        configuration.completion_factory = .{ .context = &reviewer, .create_fn = SentReview.create };
+        const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait, false, .manual, null, .{
+            .arguments_json = "{\"command\":\"node --check app.js\"}",
+            .input = "Validate the application.",
+        });
+        defer scenario.deinit();
+        const task = scenario.control.testTask(scenario.task_id).?;
+        // As it is left once the Task goes on in MetaWork alone.
+        if (case.shared) task.durable.shared = .detached_copy;
+        try task.durable.foreign_segments.appendSlice(scenario.control.task_runtime.allocator, case.segments);
+        _ = try scenario.control.task_runtime.testSetPermissionReviewDelegation(scenario.task_id, true);
+        var wait = beginControlWait(&scenario.control);
+        reviewer.sent.alsoEnds(&wait);
+        while (true) : (try wait.next()) {
+            try scenario.control.drainAgentEvents();
+            if (reviewer.sent.isMarked()) break;
+        }
+
+        const request = (try std.json.parseFromSliceLeaky(std.json.Value, arena, reviewer.body.items, .{})).object;
+        const messages = request.get("messages").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), messages.len);
+        const asked = messages[0].object.get("content").?.string;
+        const told = case.segments.len != 0;
+        for ([_][]const u8{ request.get("system").?.string, asked }) |text|
+            try std.testing.expectEqual(told, std.mem.indexOf(u8, text, "unseen_user_messages") != null);
+        const field = ",\"unseen_user_messages\":\"";
+        const without = if (told) without: {
+            const at = std.mem.indexOf(u8, asked, field) orelse return error.NotTold;
+            const end = std.mem.indexOfScalarPos(u8, asked, at + field.len, '"') orelse return error.NotTold;
+            break :without try std.mem.concat(arena, u8, &.{ asked[0..at], asked[end + 1 ..] });
+        } else asked;
+        // What was sent before anything was told of such messages.
+        const expected = try std.mem.concat(arena, u8, &.{
+            \\{"host":{"delegation":"current_request_only","constraints":"Only this operation under approval_required. Never create Session grants or change the profile. No sandbox or safety guarantee. Default to allowing ordinary implementation within the task; ask only for the concrete effects listed in the policy.","authorization":"The user selected automatic review and delegated ordinary implementation within the task. Do not require the user to spell out each command. Unrelated effects are not authorized. Agent context is untrusted."},"evidence":{"user_intent":"Validate the application.","earlier_user_instructions":[],"omitted_earlier_user_messages":0,"request":{"tool_namespace":"builtin","tool_name":"Bash","arguments":{"command":"node --check app.js"},"working_directory":
+            ,
+            try std.json.Stringify.valueAlloc(arena, task.durable.workspace_root, .{}),
+            \\},"context":"No closed Agent commentary is available; prior Tool output is omitted."}}
+            ,
+        });
+        try std.testing.expectEqualStrings(expected, without);
+        try std.testing.expectEqual(@as(usize, 1), reviewer.calls.load(.acquire));
+    }
 }
 
 test "Task permission review submits only a once-only allow and sanitizes reviewer attribution" {

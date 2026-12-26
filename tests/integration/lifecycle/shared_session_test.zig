@@ -84,6 +84,16 @@ const Provider = struct {
         try std.testing.expectEqualStrings("#01", report.value.summarized);
     }
 
+    /// The next turn first asks to write this file.
+    fn write(self: *Provider, path: []const u8) !void {
+        const line = try std.mem.concat(allocator, u8, &.{ "write ", path, "\n" });
+        defer allocator.free(line);
+        try self.child.stdin.?.writeStreamingAll(io, line);
+        var storage: [1024]u8 = undefined;
+        var reader = self.child.stdout.?.readerStreaming(io, &storage);
+        _ = try reader.interface.takeDelimiterExclusive('\n');
+    }
+
     /// From now on a turn is not answered, until `release`.
     fn hold(self: *Provider) !void {
         allocator.free(try self.tell("hold"));
@@ -115,6 +125,69 @@ const Provider = struct {
     fn deinit(self: *Provider) void {
         self.child.kill(io);
         allocator.free(self.endpoint);
+    }
+};
+
+/// The model that reviews what a Task asks permission for. It allows
+/// everything once, and keeps what it was sent. Anything else the app asks a
+/// model outside a turn, a title, gets a short text.
+const Reviewer = struct {
+    mutex: std.Io.Mutex = .init,
+    /// The reviews nobody has taken yet.
+    sent: std.ArrayList([]u8) = .empty,
+
+    fn create(context: ?*anyopaque, a: std.mem.Allocator, binding: f.lifecycle.ModelBinding) anyerror!*f.lifecycle.Completion {
+        return f.lifecycle.Completion.init(a, .{ .context = context, .perform_fn = perform }, binding);
+    }
+
+    fn perform(context: ?*anyopaque, request: f.lifecycle.CompletionHttpRequest, _: *const f.lifecycle.CompletionCancellation, output: []u8) f.lifecycle.CompletionTransportError!f.lifecycle.CompletionTransportResponse {
+        const self: *Reviewer = @ptrCast(@alignCast(context.?));
+        const is_review = std.mem.indexOf(u8, request.body, "allow_once") != null;
+        if (is_review) {
+            const body = allocator.dupe(u8, request.body) catch return error.OutOfMemory;
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            self.sent.append(allocator, body) catch {
+                allocator.free(body);
+                return error.OutOfMemory;
+            };
+        }
+        var writer = std.Io.Writer.fixed(output);
+        std.json.Stringify.value(.{
+            .type = "message",
+            .content = .{.{ .type = "text", .text = if (is_review) "{\"decision\":\"allow_once\",\"reason\":\"Asked for.\"}" else "Shared session fixture" }},
+            .stop_reason = "end_turn",
+            .usage = .{ .input_tokens = 1, .output_tokens = 1 },
+        }, .{}, &writer) catch return error.ResponseTooLarge;
+        return .{ .status = 200, .body = writer.buffered() };
+    }
+
+    /// The one review sent since the last call, which must have told of
+    /// messages out of its sight, or not, and holds nothing of theirs.
+    fn expectOne(self: *Reviewer, told: bool, intent: []const u8, theirs: []const []const u8) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        try std.testing.expectEqual(1, self.sent.items.len);
+        const body = self.sent.pop().?;
+        defer allocator.free(body);
+        errdefer std.debug.print("the reviewer got {s}\n", .{body});
+        for (theirs) |text| try std.testing.expect(std.mem.indexOf(u8, body, text) == null);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+        defer parsed.deinit();
+        const system = parsed.value.object.get("system").?.string;
+        try std.testing.expectEqual(told, std.mem.indexOf(u8, system, "unseen_user_messages") != null);
+        const asked = try std.json.parseFromSlice(std.json.Value, allocator, parsed.value.object.get("messages").?.array.items[0].object.get("content").?.string, .{});
+        defer asked.deinit();
+        try std.testing.expectEqual(told, asked.value.object.get("host").?.object.contains("unseen_user_messages"));
+        const evidence = asked.value.object.get("evidence").?.object;
+        try std.testing.expectEqualStrings(intent, evidence.get("user_intent").?.string);
+        // MetaWork's own messages are all there, so none of them is counted.
+        try std.testing.expectEqual(0, evidence.get("omitted_earlier_user_messages").?.integer);
+    }
+
+    fn deinit(self: *Reviewer) void {
+        for (self.sent.items) |body| allocator.free(body);
+        self.sent.deinit(allocator);
     }
 };
 
@@ -604,6 +677,8 @@ const Rig = struct {
     skills: bool = false,
     /// Whether the app takes files with a message, from its next start on.
     takes_files: bool = false,
+    /// Who reviews what a Task asks permission for, from the app's next start on.
+    reviewer: ?*Reviewer = null,
     /// Whether AgentCore runs in a process of its own, as in the application,
     /// and all that is said to it crosses the link.
     across_link: bool = false,
@@ -673,6 +748,7 @@ const Rig = struct {
                 configuration.attachment_store = &self.attachments;
                 configuration.attachment_images = .{ .decode_fn = control_api.TestSupport.attachment_images.decode };
             }
+            if (rig.reviewer) |reviewer| configuration.completion_factory = .{ .context = reviewer, .create_fn = Reviewer.create };
             configuration.log_sink = rig.trouble.sink();
             configuration.end_execution = .{ .end_fn = Stuck.end, .patience_ms = 300 };
             configuration.close_threads = .{ .context = rig, .start_fn = startClose };
@@ -912,6 +988,17 @@ const Rig = struct {
             if (!run.event_stream_finalized or !checkpointed or current.runtime.active_operation != .none or current.runtime.worker_leases.hasLive()) continue;
             return std.testing.expectEqual(task_api.RunOutcome.completed, facts.outcome);
         }
+    }
+
+    /// The same for a turn that first writes `name` beside the workspace, for
+    /// which the Task asks permission.
+    fn sayAndWrite(self: *Rig, task_id: u64, text: []const u8, name: []const u8) !void {
+        const path = try std.fs.path.join(allocator, &.{ self.root, name });
+        defer allocator.free(path);
+        try self.provider.write(path);
+        try self.say(task_id, text);
+        // It was allowed, and so it was done.
+        try self.dir.access(io, name, .{});
     }
 
     /// Sends another message in place of the one of `run_id`, and waits for its
@@ -3688,7 +3775,16 @@ test "a Skill the user ran is told from its text in the shared copy as AgentCore
     const task = rig.task(task_id);
     const began = std.Io.Timestamp.now(io, .awake);
     while (task.runtime.pinnedCatalogConst() == null) try rig.passSince(began, task_id, "the Skills to be there");
-    const catalog = try control.workspaceCatalog(task.durable.workspace_id);
+    // What is sent is checked against the Workspace's Skills. They are let go of
+    // once no Task waits for them, unless the input reads them, as on screen.
+    const workspace_id = task.durable.workspace_id;
+    _ = try control.selectSkillScope(.composer, .{ .project = .{ .workspace_id = workspace_id, .workspace_epoch = try control.workspaceEpoch(workspace_id) } });
+    const reading = std.Io.Timestamp.now(io, .awake);
+    while (switch ((try control.workspaceCatalog(workspace_id)).availability) {
+        .ready, .degraded => false,
+        else => true,
+    }) try rig.passSince(reading, task_id, "the Skills to be read");
+    const catalog = try control.workspaceCatalog(workspace_id);
     const skill = for (catalog.skills) |*one| {
         if (std.mem.eql(u8, one.invocation_name, "probe")) break one;
     } else return error.NoSkill;
@@ -5523,6 +5619,56 @@ test "a Task that was shared goes on in MetaWork alone from a checkpoint of what
         }
         try rig.expectSaved(&.{});
     }
+}
+
+test "the reviewer is told that a conversation holds messages it cannot see, also after a restart and once its Task shares nothing any more" {
+    var reviewer: Reviewer = .{};
+    defer reviewer.deinit();
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.reviewer = &reviewer;
+    try rig.restart();
+    const workspace = try std.fs.path.join(allocator, &.{ rig.root, "workspace" });
+    defer allocator.free(workspace);
+    const task_id = try rig.host.control.createTask(.{
+        .workspace_root = workspace,
+        .trust = .explicitly_trusted,
+        .approval_mode = .auto_review,
+    }, try control_api.TestSupport.fixtureModelSelection(&rig.host.control));
+    const id = rig.binding(task_id).?.session_id;
+    // Shared, and all of it MetaWork's own.
+    try rig.sayAndWrite(task_id, "Turn 01", "first.txt");
+    try reviewer.expectOne(false, "Turn 01", &.{});
+
+    // Their message, and what they were answered.
+    const theirs = [_][]const u8{ "Turn 02", "Answered." };
+    try rig.goOnElsewhere(&id, "Turn 02");
+    _ = try rig.watch(task_id, news);
+    try rig.sayAndWrite(task_id, "Turn 03", "second.txt");
+    try reviewer.expectOne(true, "Turn 03", &theirs);
+    // It is in the history by now, and nothing new was written.
+    try rig.restart();
+    _ = try rig.watch(task_id, Rig.canSend);
+    try rig.sayAndWrite(task_id, "Turn 04", "third.txt");
+    try reviewer.expectOne(true, "Turn 04", &theirs);
+
+    const content_id = try allocator.dupe(u8, rig.binding(task_id).?.own.?.content_id);
+    defer allocator.free(content_id);
+    rig.close();
+    const deleted = rig.deleteElsewhere(&id, content_id);
+    try rig.open();
+    try deleted;
+    _ = try rig.watch(task_id, struct {
+        fn gone(shown: *const Shown) bool {
+            return shown.state == .deleted;
+        }
+    }.gone);
+    try rig.host.control.keepTaskUnshared(task_id);
+    try std.testing.expectEqual(null, rig.binding(task_id));
+    try rig.restart();
+    try rig.sayAndWrite(task_id, "Turn 05", "fourth.txt");
+    try reviewer.expectOne(true, "Turn 05", &theirs);
 }
 
 test "a shared Task goes on from its checkpoints when AgentCore runs in a process of its own" {

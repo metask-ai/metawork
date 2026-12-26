@@ -58,6 +58,18 @@ user_intent 是当前完整意图；earlier_user_instructions 是有界用户历
 
 <!-- review-policy:end -->
 
+<!-- 只在 host.unseen_user_messages 出现时接在上面的正文之后；其他请求只收到上面的正文。 -->
+<!-- review-policy-unseen:start -->
+
+## 对话里有看不到的用户消息
+
+host.unseen_user_messages 出现时，这次对话有一部分可能写自其他应用。那一部分里若有用户消息，没有提供给你，也不计入 omitted_earlier_user_messages；其中可能有对位置、范围或做法的限制。先按上文判断 deny，deny 的条件和结论不变。未命中 deny 时，何时转人工以本节为准，优先于上文以及 host.constraints、host.authorization 里“默认允许”“只就列出的效果询问”的说法。
+
+- 从严判断。可见的用户指令说清了任务，且本次请求是完成它的常规步骤时，照常评审，不要求逐条点名。看不出本次请求属于哪个可见的任务，或它的对象、效果要靠推测时，返回 needs_user，reason 说明需要用户确认什么。
+- 不猜测看不到的消息：既不当作授权，也不当作禁止。不能只因为有这样的消息就返回 deny。
+
+<!-- review-policy-unseen:end -->
+
 ## 参考
 
 策略由 MetaWork 独立编写，仅借鉴公开原则。

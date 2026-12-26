@@ -3334,7 +3334,7 @@ export const enUS = {
   "shared.message_returned":
     "New content was just written in {product} and it is loaded. Your message was not sent; read it, then send.",
   "shared.edit_returned":
-    "That message cannot be replaced: something written elsewhere is in its place or after it, or it is no longer in the conversation. Your edited text goes back into the input; the conversation was not changed.",
+    "That message cannot be replaced: something written elsewhere is in its place or after it, or it is no longer in the conversation. Your edited text is not lost: it is in the input or in the conversation. The conversation was not changed.",
   "shared.not_taken_over":
     "Not taken over by {product}. You can continue here.",
   "shared.already_free": "Already released by {product}; you can send here.",

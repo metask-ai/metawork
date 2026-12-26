@@ -119,10 +119,10 @@ test("nobody is named, and nothing is asked of the person, before MetaWork has l
     notice: "lost_race",
   });
   assert.deepEqual(says(unseen), ["shared.checking", []]);
-  assert.equal(sharedPlaceholder(unseen), "shared.checking");
+  assert.equal(sharedPlaceholder(unseen, true), "shared.checking");
   const seen = sharing({ state: "held_unsupported" });
   assert.deepEqual(says(seen), ["shared.unsupported", []]);
-  assert.equal(sharedPlaceholder(seen), "shared.placeholder.held");
+  assert.equal(sharedPlaceholder(seen, true), "shared.placeholder.held");
 });
 
 test("letting go of the shared copy is offered for a deleted one, never for a broken folder", () => {
@@ -160,28 +160,50 @@ test("a folder MetaWork is not using is not tried again: it comes by itself, or 
 });
 
 test("the input says why sending waits, and nothing once it does not", () => {
-  assert.equal(sharedPlaceholder(sharing({}, { send: true })), null);
-  assert.equal(
-    sharedPlaceholder(sharing({ state: "held_idle" })),
-    "shared.placeholder.held",
-  );
-  assert.equal(
-    sharedPlaceholder(sharing({ state: "unavailable", root: "moved" })),
-    "shared.placeholder.root",
-  );
-  assert.equal(sharedPlaceholder(sharing({ loading: true })), "shared.loading");
-  // Only too old, also where there is something new: the banner says the same.
-  for (const loading of [false, true]) {
-    const old = sharing({ checking: true, loading });
-    assert.deepEqual(says(old), ["shared.checking", []]);
-    assert.equal(sharedPlaceholder(old), "shared.checking");
+  for (const attention of [true, false]) {
+    const input = (value) => sharedPlaceholder(value, attention);
+    for (const state of ["free", "idle", "busy"])
+      assert.equal(input(sharing({ state }, { send: true })), null);
+    assert.equal(
+      input(sharing({ state: "held_idle" })),
+      "shared.placeholder.held",
+    );
+    assert.equal(
+      input(sharing({ state: "unavailable", root: "moved" })),
+      "shared.placeholder.root",
+    );
+    assert.equal(input(sharing({ loading: true })), "shared.loading");
+    // Only too old, also where there is something new: the banner says the same.
+    for (const loading of [false, true]) {
+      const old = sharing({ checking: true, loading });
+      assert.deepEqual(says(old), ["shared.checking", []]);
+      assert.equal(input(old), "shared.checking");
+    }
+    assert.equal(
+      input(sharing({ checking: true, loadFailed: true })),
+      "shared.placeholder.load_failed",
+    );
+    // Let go while it was about to be asked for: the banner says the same.
+    const asking = sharing({ takeover: "asking" });
+    assert.deepEqual(says(asking), ["shared.requesting", ["cancel"]]);
+    assert.equal(input(asking), "shared.requesting");
   }
+});
+
+test("the input says that a conversation is being opened, and nothing of a look that is not old yet", () => {
+  // Nobody has it, everything new is on screen, and nothing can be sent.
+  const waits = sharing();
+  assert.equal(says(waits), null);
+  // It is being opened.
+  assert.equal(sharedPlaceholder(waits, true), "shared.placeholder.syncing");
+  // MetaWork is behind another application, and looked more than five seconds
+  // ago and not yet fifteen: that comes and goes, and is not said.
+  assert.equal(sharedPlaceholder(waits, false), null);
+  // From fifteen on the Host says that it is checking.
   assert.equal(
-    sharedPlaceholder(sharing({ checking: true, loadFailed: true })),
-    "shared.placeholder.load_failed",
+    sharedPlaceholder(sharing({ checking: true }), false),
+    "shared.checking",
   );
-  // Behind another application sending waits before anything is said of it.
-  assert.equal(sharedPlaceholder(sharing()), null);
 });
 
 test("a row is marked only while something is to be said", () => {

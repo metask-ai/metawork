@@ -2931,7 +2931,7 @@ export const zhCN: Record<MessageId, string> = {
   "shared.message_returned":
     "{product} 刚写了新内容，已载入。你的消息没有发出，看过后再发送。",
   "shared.edit_returned":
-    "那条消息不能替换：它的位置或后面有别处写的内容，或者它已不在对话里。改好的文字会放回输入框，对话没有改动。",
+    "那条消息不能替换：它的位置或后面有别处写的内容，或者它已不在对话里。改好的文字没有丢，在输入框或对话里。对话没有改动。",
   "shared.not_taken_over": "{product} 没有接手，可以在这里继续。",
   "shared.already_free": "{product} 已经放开这条会话，可以直接在这里发送。",
   "shared.checkpoint_unusable": "这条任务的会话没能恢复。",
