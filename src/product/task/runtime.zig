@@ -4698,6 +4698,8 @@ pub const Runtime = struct {
         for (execution.terminal_receipts.shown.items) |*receipt| {
             if (try refreshOutput(run, receipt)) changed = true;
         }
+        // Last, those whose files were no longer where they were shown.
+        if (task_events.adoptMissingOutputs(&context, task, run, execution.missing_outputs.items)) changed = true;
         execution.terminal_receipts.deinit(execution.allocator);
         return changed;
     }
@@ -5055,6 +5057,7 @@ pub const Runtime = struct {
                 releaseRunEffects(self, run, effects);
                 releaseAutomaticTitle(&execution.automatic_title);
                 freeTrackedOutputs(self.allocator, execution.tracked_outputs);
+                execution.missing_outputs.deinit();
                 execution.terminal_receipts.deinit(execution.allocator);
                 self.allocator.destroy(execution);
                 run.execution = null;
@@ -7362,7 +7365,7 @@ const reserveToolSlot = task_events.reserveToolSlot;
 const findToolByRouteDigest = task_events.findToolByRouteDigest;
 const formatFileReferenceId = task_events.formatFileReferenceId;
 
-pub fn replaceToolFileReferences(context: *EventContext, tool: *task_state.ToolView, values: []const CoreFileReference, credential: []const u8, task_id: u64, run_generation: u64) task_state.EventProjectionError!void {
+pub fn replaceToolFileReferences(context: *EventContext, tool: *task_state.ToolView, values: []const CoreFileReference, own_id: ?[]const u8, credential: []const u8, task_id: u64, run_generation: u64) task_state.EventProjectionError!void {
     var candidate = tool.*;
     candidate.file_refs = null;
     errdefer {
@@ -7393,7 +7396,7 @@ pub fn replaceToolFileReferences(context: *EventContext, tool: *task_state.ToolV
             reference.kind.len > context.effects.max_file_ref_field_bytes)
             return error.ToolCapacity;
         var id_storage: [96]u8 = undefined;
-        const id = formatFileReferenceId(
+        const id = own_id orelse formatFileReferenceId(
             &id_storage,
             task_id,
             run_generation,
@@ -8502,6 +8505,7 @@ pub fn deinitRun(
     if (run.execution) |execution| {
         releaseAutomaticTitle(&execution.automatic_title);
         freeTrackedOutputs(self.allocator, execution.tracked_outputs);
+        execution.missing_outputs.deinit();
         execution.terminal_receipts.deinit(execution.allocator);
         self.allocator.destroy(execution);
         run.execution = null;

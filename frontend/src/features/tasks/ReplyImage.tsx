@@ -136,9 +136,14 @@ const failure: Picture = {
   redacted: false,
 };
 
-/** One read of a picture: its file, the content it is read for, and the try. */
+/** One read of a picture: its file, where it is, the content, and the try. */
 function imageRequest(item: ReplyImageItem, attempt: number): string {
-  return JSON.stringify([item.target, item.contentVersion ?? null, attempt]);
+  return JSON.stringify([
+    item.target,
+    item.displayPath,
+    item.contentVersion ?? null,
+    attempt,
+  ]);
 }
 
 // The inline picture and the viewer's thumbnail share one prefetch lease of

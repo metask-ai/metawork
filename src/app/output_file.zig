@@ -43,6 +43,9 @@ pub const Inspection = struct {
     }
 };
 
+/// Entries of one folder that are looked through for a file.
+const max_folder_entries = 4096;
+
 pub const Request = struct {
     workspace_root: []const u8,
     relative_path: []const u8,
@@ -156,6 +159,47 @@ pub fn revalidateName(io: std.Io, request: Request, proof: Proof) !void {
     var file = try openScopedFile(io, root, request.relative_path);
     defer file.close(io);
     if (!stable(proof.file, try file.stat(io))) return error.OutputChanged;
+}
+
+/// Whether a file could not be opened because it is not there: the Workspace
+/// itself opens, so its disk is present, and the file or a folder on the way
+/// to it is not in it.
+pub fn isGone(io: std.Io, workspace_root: []const u8, err: anyerror) bool {
+    if (err != error.FileNotFound) return false;
+    var root = openRoot(io, workspace_root) catch return false;
+    root.close(io);
+    return true;
+}
+
+/// The regular files right in the folder a request names, empty for the root,
+/// that have one of these sizes. A folder that cannot be looked through to the
+/// end is an error. The names are the caller's arena's.
+pub fn filesOfSize(io: std.Io, arena: std.mem.Allocator, request: Request, sizes: []const u64, cancelled: *const std.atomic.Value(bool)) ![]const []const u8 {
+    if (std.Thread.getCurrentId() == request.main_thread_id) return error.MainThreadFileEffect;
+    if (request.relative_path.len != 0) try validateTargetPath(request.relative_path);
+    var root = try openRoot(io, request.workspace_root);
+    defer root.close(io);
+    const walk = if (request.relative_path.len != 0) try walkDirectories(io, root, request.relative_path) else Walk{ .dir = root, .owned = false };
+    defer walk.close(io);
+    // The handle that leads to a folder on macOS cannot list it.
+    var folder = try walk.dir.openDir(io, ".", .{ .iterate = true, .follow_symlinks = false });
+    defer folder.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var entries = folder.iterate();
+    var seen: usize = 0;
+    while (try entries.next(io)) |entry| {
+        if (cancelled.load(.acquire)) return error.Cancelled;
+        seen += 1;
+        if (seen > max_folder_entries) return error.OutputFolderTooLarge;
+        if (entry.kind != .file and entry.kind != .unknown) continue;
+        const stat = folder.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        if (stat.kind == .file and std.mem.indexOfScalar(u64, sizes, stat.size) != null)
+            try names.append(arena, try arena.dupe(u8, entry.name));
+    }
+    return names.items;
 }
 
 fn inspectOfficeParts(io: std.Io, file: std.Io.File, kind: OfficeKind, size: u64, cancelled: *const std.atomic.Value(bool)) !void {

@@ -201,17 +201,27 @@ const FrozenFileDelivery = struct {
             return null;
         };
         self.* = .{ .io = io, .main_thread_id = main_thread_id, .root = owned };
-        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .last_error_fn = lastError, .stamp_fn = stamp };
+        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .last_error_fn = lastError, .stamp_fn = stamp, .files_of_size_fn = filesOfSize };
     }
 
-    fn stamp(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) ?product_task.OwnedFileDelivery.OutputStamp {
+    fn stamp(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) product_task.OwnedFileDelivery.OutputStamp {
         const self: *FrozenFileDelivery = @ptrCast(@alignCast(context));
         const proof = output_file.locate(self.io, .{
             .workspace_root = self.root,
             .relative_path = path,
             .main_thread_id = self.main_thread_id,
-        }, cancelled) catch return null;
-        return .{ .size_bytes = proof.file.size, .modified_ns = proof.file.mtime.nanoseconds };
+        }, cancelled) catch |err| return if (output_file.isGone(self.io, self.root, err)) .gone else .unknown;
+        return .{ .file = .{ .size_bytes = proof.file.size, .modified_ns = proof.file.mtime.nanoseconds } };
+    }
+
+    /// A folder that is gone holds no file.
+    fn filesOfSize(context: *anyopaque, arena: std.mem.Allocator, folder: []const u8, sizes: []const u64, cancelled: *const std.atomic.Value(bool)) ?[]const []const u8 {
+        const self: *FrozenFileDelivery = @ptrCast(@alignCast(context));
+        return output_file.filesOfSize(self.io, arena, .{
+            .workspace_root = self.root,
+            .relative_path = folder,
+            .main_thread_id = self.main_thread_id,
+        }, sizes, cancelled) catch |err| if (output_file.isGone(self.io, self.root, err)) &.{} else null;
     }
 
     fn lastError(context: *anyopaque) ?anyerror {
@@ -3172,6 +3182,89 @@ test "Application file delivery freezes Workspace root and keeps all file reads 
     const stopped = try std.Thread.spawn(.{}, Work.run, .{&work});
     stopped.join();
     try std.testing.expectEqual(.cancelled, work.outcome.?.failed);
+}
+
+test "Application file delivery follows renamed outputs and gives up only what is certainly gone" {
+    const io = std.testing.io;
+    const TrackedOutput = product_task.testing.state_module.TrackedOutput;
+    // What a Run's worker does, off the main thread.
+    const Work = struct {
+        delivery: *const product_task.OwnedFileDelivery,
+        path: []const u8 = "",
+        shown: []const agent.OutputReceipt = &.{},
+        tracked: []const TrackedOutput = &.{},
+        read: agent.FileDeliveryInspection = .{ .failed = .unavailable },
+        arena: std.heap.ArenaAllocator = .init(std.testing.allocator),
+        missing: anyerror![]const product_task.testing.state_module.MissingOutputs.Entry = error.NotStarted,
+
+        const never: std.atomic.Value(bool) = .init(false);
+        fn check(self: *@This()) void {
+            if (self.path.len != 0) self.read = self.delivery.input.inspect_fn(self.delivery.input.context, self.path, &never);
+            self.missing = product_task.testing.execution_module.missing_outputs.find(self.arena.allocator(), self.delivery, self.shown, self.tracked, &never);
+        }
+        fn execute(self: *@This()) !void {
+            const thread = try std.Thread.spawn(.{}, check, .{self});
+            thread.join();
+        }
+        fn expect(self: *@This(), expected: []const struct { []const u8, ?[]const u8 }) !void {
+            try self.execute();
+            defer _ = self.arena.reset(.free_all);
+            const missing = try self.missing;
+            try std.testing.expectEqual(expected.len, missing.len);
+            for (expected, missing) |wanted, entry| {
+                try std.testing.expectEqualStrings(wanted[0], entry.path);
+                try std.testing.expectEqualStrings(wanted[1] orelse "", entry.now orelse "");
+            }
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "workspace/images");
+    try tmp.dir.createDirPath(io, "workspace/site");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(base);
+    const root = try std.fs.path.join(std.testing.allocator, &.{ base, "workspace" });
+    defer std.testing.allocator.free(root);
+    var delivery = FrozenFileDelivery.prepare(io, std.Thread.getCurrentId(), root).?;
+    defer delivery.deinit();
+
+    // Two pictures of one size, and a document in the Workspace itself.
+    const names = [_][]const u8{ "images/one.png", "images/two.png", "report.docx" };
+    var shown: [names.len]agent.OutputReceipt = undefined;
+    var tracked: [names.len]TrackedOutput = undefined;
+    for (names, &shown, &tracked) |name, *receipt, *output| {
+        var path: [64]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&path, "workspace/{s}", .{name}), .data = name });
+        var reading: Work = .{ .delivery = &delivery, .path = name };
+        try reading.execute();
+        defer reading.arena.deinit();
+        receipt.* = try .init(@splat(1), name, reading.read.verified);
+        output.* = .{ .id = @splat('1'), .locator = @constCast(name), .recorded = .{ .size_bytes = receipt.size_bytes, .sha256 = receipt.sha256 } };
+    }
+    var turn: Work = .{ .delivery = &delivery, .shown = &shown };
+    var later: Work = .{ .delivery = &delivery, .tracked = &tracked };
+    try turn.expect(&.{});
+    try later.expect(&.{});
+
+    try tmp.dir.rename("workspace/images/two.png", tmp.dir, "workspace/images/menu.png", io);
+    try tmp.dir.rename("workspace/report.docx", tmp.dir, "workspace/年度报告.docx", io);
+    for ([_]*Work{ &turn, &later }) |work|
+        try work.expect(&.{ .{ "images/two.png", "images/menu.png" }, .{ "report.docx", "年度报告.docx" } });
+
+    // Moved to another folder: the turn's own output is given up, an earlier
+    // one is left as it is.
+    try tmp.dir.rename("workspace/images/one.png", tmp.dir, "workspace/site/one.png", io);
+    try turn.expect(&.{ .{ "images/one.png", null }, .{ "images/two.png", "images/menu.png" }, .{ "report.docx", "年度报告.docx" } });
+    try later.expect(&.{ .{ "images/two.png", "images/menu.png" }, .{ "report.docx", "年度报告.docx" } });
+
+    // A Workspace that is not there says nothing of its files.
+    try tmp.dir.rename("workspace", tmp.dir, "elsewhere", io);
+    try turn.expect(&.{});
+    try tmp.dir.rename("elsewhere", tmp.dir, "workspace", io);
+
+    // A folder that is gone holds none of its files.
+    try tmp.dir.deleteTree(io, "workspace/images");
+    try turn.expect(&.{ .{ "images/one.png", null }, .{ "images/two.png", null }, .{ "report.docx", "年度报告.docx" } });
 }
 
 // Compiled only by the explicit account-evaluation build entry.
