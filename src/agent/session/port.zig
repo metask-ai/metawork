@@ -318,6 +318,7 @@ pub const SessionPort = struct {
         request_compact_cancellation: *const fn (?*anyopaque, u64, session_control.ExternalInterruption) CompactCancellation!void,
         respond_permission: *const fn (?*anyopaque, u64, u64, sdk.protocol.PermissionChoice) Allocating!void,
         release_ui_unanswered: *const fn (?*anyopaque, u64, u64) Error!void,
+        cancel_ui_request: *const fn (?*anyopaque, u64, u64) Error!void,
         /// The Host's result for a Run's ManageScheduledTasks call.
         answer_scheduled_tasks: *const fn (?*anyopaque, u64, u64, bool, []const u8) Allocating!void,
         /// The Host's result for a Run's ManageMemory call.
@@ -528,6 +529,12 @@ pub const SessionPort = struct {
     /// denies the step as one nobody could be asked about.
     pub fn releaseUiUnanswered(self: SessionPort, run_id: u64, request_id: u64) Error!void {
         return self.vtable.release_ui_unanswered(self.context, run_id, request_id);
+    }
+
+    /// Ends the pending request's wait as cancelled; AgentCore then reports
+    /// the step as not run and not declined, and the Run goes on.
+    pub fn cancelUiRequest(self: SessionPort, run_id: u64, request_id: u64) Error!void {
+        return self.vtable.cancel_ui_request(self.context, run_id, request_id);
     }
 
     pub fn failUiRequestIdentityContract(self: SessionPort, run_id: u64) Error!void {
