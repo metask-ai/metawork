@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -1223,6 +1223,32 @@ function typeAndSend(text, keys = {}) {
   fireEvent.change(composerInput(), { target: { value: text } });
   fireEvent.keyDown(composerInput(), { key: "Enter", ...keys });
 }
+
+// WebKit lays a size container out before nodes just inserted in it have
+// boxes, which pulls the position up from the bottom; jsdom has no layout.
+test("neither the conversation's scroller nor anything around it is a size container", async (ctx) => {
+  await renderApp(ctx, {});
+  const css = readdirSync("frontend/src", { recursive: true })
+    .filter((file) => file.endsWith(".css"))
+    .map((file) => readFileSync(join("frontend/src", file), "utf8"))
+    .join("\n")
+    .replace(/\/\*[\s\S]*?\*\//g, "");
+  const declared = /(?<![\w-])container(?:-type)?\s*:/g;
+  const containers = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, , body]) => body.search(declared) >= 0)
+    .map(([, selector]) => selector.trim());
+  assert.ok(containers.length > 0);
+  assert.equal(containers.length, css.match(declared).length);
+  const found = [];
+  let element = document.querySelector(".ai-conversation-viewport");
+  assert.ok(element !== null);
+  for (; element; element = element.parentElement)
+    found.push(
+      ...containers.filter((selector) => element.matches(selector)),
+      ...[...element.classList].filter((name) => name.startsWith("@container")),
+    );
+  assert.deepEqual(found, []);
+});
 
 test("a message to an idle Task brings a scrolled-up conversation to the latest at once, and a refusal leaves it there", async (ctx) => {
   const view = layOutConversation(ctx, 2000);
