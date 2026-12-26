@@ -1123,6 +1123,65 @@ test("an edit whose model was not taken comes back to the input, and it says tha
   );
 });
 
+test("why the model stays and that nothing was sent with it are both told, until another model is chosen", async (ctx) => {
+  const app = await renderApp(ctx, { files: true, setup: secondModel });
+  await app.answer(fileCommand.draftsDescribe, {
+    available: true,
+    store: "1".repeat(32),
+    tasks: [],
+    projects: [],
+    handoffs: [],
+  });
+  await chooseModel("Second model");
+  await app.sent(command.selectModel);
+  await app.answer(command.selectModel, modelRefused("history_busy"));
+  await app.viewsRead();
+  const why = () => notices(t("mutation.reason.history_busy"));
+  const nothingSent = () => notices(t("task.model.messages_returned"));
+  await until(() => why() === 1, "why the model stays");
+  assert.equal(nothingSent(), 0);
+
+  app.task.inputSubmissions = [
+    {
+      submission: {
+        operationId: "one",
+        receivedAtUnixMs: null,
+        presentationOrder: null,
+        anchorRunId: null,
+        afterOutputCount: 0,
+      },
+      input: { kind: "text", text: "first", redacted: false },
+      state: "failed",
+      reason: "model_not_changed",
+      retryAvailable: true,
+    },
+  ];
+  await app.publish();
+  await until(() => composerInput().value === "first", "its text");
+  await app.sent(fileCommand.draftsWrite);
+  const write = app.named(fileCommand.draftsWrite)[0][1];
+  await app.answer(fileCommand.draftsWrite, {
+    requestId: write.requestId,
+    outcome: "saved",
+  });
+  await app.sent(fileCommand.deleteInput);
+  await app.answer(fileCommand.deleteInput, {
+    taskId: "3",
+    operationId: "one",
+    deleted: true,
+    reason: null,
+  });
+  await until(() => nothingSent() === 1, "that nothing was sent");
+  assert.equal(why(), 1);
+
+  app.task.inputSubmissions = [];
+  await app.publish();
+  await app.viewsRead();
+  await chooseModel("Second model");
+  await app.sent(command.selectModel, 2);
+  await until(() => nothingSent() === 0, "the old notice to go");
+});
+
 test("a message that was too long waits for a Skill draft to go, then comes back", async (ctx) => {
   const app = await renderApp(ctx, {
     files: true,

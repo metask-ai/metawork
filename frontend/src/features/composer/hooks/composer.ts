@@ -197,6 +197,9 @@ export type ComposerInput = {
   ): void;
 };
 
+/** Under which it is told that a model not taken left the messages unsent. */
+const returnedForModelKey = (taskId: string) => `task-model-returned:${taskId}`;
+
 /**
  * The Composer: what the next message is, which model and
  * approval mode it goes with, the files it holds, whether it can be sent,
@@ -492,6 +495,7 @@ export function useComposer(input: ComposerInput) {
       scope: "task",
       taskId: task.id,
     });
+    observeLocalFeedback(returnedForModelKey(task.id), null);
     try {
       const result = await client.tasks.selectModel(
         task.id,
@@ -814,7 +818,8 @@ export function useComposer(input: ComposerInput) {
         await client.tasks
           .deleteInput(taskId, operationId)
           .catch(() => undefined);
-      // That nothing was sent with the model that stays is told here. Sent
+      // Why the model stays is told by the choice itself. That nothing was
+      // sent with it is told here, beside that and never in place of it. Sent
       // again an edit is a message like any other, and that is told too.
       const reasons = waiting
         .filter(({ submission }) =>
@@ -824,8 +829,8 @@ export function useComposer(input: ComposerInput) {
       const edited = reasons.includes("edit_model_not_changed");
       if (edited || reasons.includes("model_not_changed")) {
         const audience: StatusAudience = { scope: "task", taskId };
-        settleOperationFeedback(
-          beginOperationFeedback(`task-model:${taskId}`, audience),
+        observeLocalFeedback(
+          returnedForModelKey(taskId),
           attentionStatus(
             edited
               ? "task.model.edit_returned"
