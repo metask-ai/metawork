@@ -240,6 +240,7 @@ pub const task_port = [_]PortMethod{
     .{ .name = "planRetry", .category = .command },
     .{ .name = "prepareModelIntent", .category = .command },
     .{ .name = "holdInputsForModel", .category = .command },
+    .{ .name = "returnInputsForModel", .category = .command },
     .{ .name = "approvalModeChanging", .category = .query },
     .{ .name = "modelIntentPending", .category = .query },
     .{ .name = "prepareReasoningEffort", .category = .command },

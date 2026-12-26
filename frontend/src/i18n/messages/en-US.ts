@@ -2922,6 +2922,10 @@ export const enUS = {
   "mutation.reason.approval_mode_changing":
     "The approval mode is being changed, so the model wasn't. Try again when that is done.",
   "task.model.changing": "Changing the model…",
+  "task.model.messages_returned":
+    "The model or effort was not changed, so the waiting messages were not sent. Their text is back in the input.",
+  "mutation.reason.model_not_changed":
+    "The model or effort was not changed, so this message was not sent. You can send it again.",
   "mutation.reason.no_history": "Run this task once before compacting context.",
   "mutation.reason.catalog_loading":
     "Capabilities are refreshing. Please wait a moment and try again.",

@@ -3068,6 +3068,10 @@ pub const Runtime = struct {
         if (self.find(task_id)) |task| task.model_choice_waits = held;
     }
 
+    pub fn returnInputsForModel(self: *Runtime, task_id: u64) void {
+        input_queue.returnInputsForModel(self, task_id);
+    }
+
     /// Whether this Task's approval mode is being changed: its model is not
     /// changed under that.
     pub fn approvalModeChanging(self: *const Runtime, task_id: u64) bool {
@@ -11687,6 +11691,31 @@ test "a Run makes way for a queued message only while it is the Run the user saw
     try std.testing.expectError(error.TaskClosing, runtime.interruptWithInput(1, 9, "B", false, effects));
     try std.testing.expect(!runs[0].?.input_stop_requested);
     try std.testing.expectEqualStrings("A", task.input_submissions.items[0].submission.operationId());
+}
+
+test "what waits for a Run of its own is given back where the model chosen for it was not taken, once that is known" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    const task = runtime.find(1).?;
+    for ([_][]const u8{ "A", "B", "C" }) |message| _ = try runtime.receiveInput(1, message, .{ .text = message }, projection.effects());
+    // The user inserted it into the Run in flight, which has its model.
+    task.input_submissions.items[1].delivery = .{ .current_run = 9 };
+    task.model_intent_prepared = true;
+    runtime.returnInputsForModel(1);
+    for (task.input_submissions.items) |record| try std.testing.expectEqual(.waiting, record.state);
+    task.model_intent_prepared = false;
+    runtime.returnInputsForModel(1);
+    for (task.input_submissions.items, [_][]const u8{ "A", "B", "C" }, [_]bool{ true, false, true }) |*record, message, returned| {
+        try std.testing.expectEqualStrings(message, record.submission.operationId());
+        try std.testing.expectEqual(returned, record.state == .failed and record.reason == .model_not_changed and record.retry_payload != null);
+        try std.testing.expectEqual(!returned, record.state == .waiting);
+    }
+    // Once the input has its text, the copy here can go.
+    try std.testing.expectEqual(.deleted, runtime.deleteStoppedInput(1, "A", projection.effects().release));
 }
 
 test "messages wait on behind a Run stopped for one of them only when it ended as stopped" {

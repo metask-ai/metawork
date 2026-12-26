@@ -1127,6 +1127,10 @@ pub const SendInputReason = enum {
     edit_continued_elsewhere,
     /// The shared conversation could not be opened or was in use. Runtime-only.
     shared_conversation_unavailable,
+    /// The model, or the effort for it, that the user chose was not taken. The
+    /// message is not sent with the one the Task has instead; its text goes back
+    /// into the input. Runtime-only.
+    model_not_changed,
 };
 
 pub const SendInputResult = struct {

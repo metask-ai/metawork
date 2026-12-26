@@ -764,7 +764,7 @@ Task 的下一轮模型意图是可空的 `ModelRef` 与非零 selection revisio
 
 Task 当前模型的推理强度和模型意图存在同一条记录里（`tasks.reasoning_effort`）：六档之一是用户选的，`unset` 是没选过，空是 0.3.11 及之前写的、还没[补上](transition-compatibility.md#旧任务和旧计划的推理强度)，按没选过处理。它没有自己的 revision，也不推进意图的 revision。选档位（`selectTaskReasoningEffort`）沿用选模型的事务：同一个 history overlay、confirmed commit、回滚与读回，一次只有一个；命令带着所选的模型，它已经不是 Task 下一轮的模型时拒绝（`TaskModelMismatch`），什么都不改。换模型时，意图和档位在同一次提交里一起换。提交确认后才更新 Models 的“上次选的”；那一步写不成只记日志，不影响 Task。
 
-用户选模型或档位时，审批 lane 可能正在写历史，不论为哪个 Task。这时 Product Control 留下这次选择（`model_choices.zig`），写完后先于历史的下一次写入提交，不要用户再选一次；从收下起最多等 10 秒。只等会自己结束的写入：较早一次写入结果未知，或这个 Task 正在切换审批模式，立即拒绝并说明。读共享会话最后一条消息不占历史，不用等它，只有随后的写入算。没有确认之前 Task 仍是原来的模型。这个 Task 的消息等选择有了结果再开始；没换成时按原来的模型运行，与意图保存失败时相同。同一 Task 后一次选择取代前一次；等待中 Task 归档或删除、来源或目录变了、应用退出，选择都以相应原因结束，什么都不改。
+用户选模型或档位时，审批 lane 可能正在写历史，不论为哪个 Task。这时 Product Control 留下这次选择（`model_choices.zig`），写完后先于历史的下一次写入提交，不要用户再选一次；从收下起最多等 10 秒。只等会自己结束的写入：较早一次写入结果未知，或这个 Task 正在切换审批模式，立即拒绝并说明。读共享会话最后一条消息不占历史，不用等它，只有随后的写入算。没有确认之前 Task 仍是原来的模型。这个 Task 的消息等选择有了结果再开始。没换成时，等着开跑的消息全部退回（`model_not_changed`），次序不变，不自动用原来的模型发出：用户在意花费。写入明确失败、或读回后确定没写进去时同样；结果还没查清时继续等。已请求插入当前这一轮的不退，那一轮有自己的模型。当场就被拒绝的选择没有让消息等，不退；应用退出时按退出处理。同一 Task 后一次选择取代前一次；等待中 Task 归档或删除、来源或目录变了、应用退出，选择都以相应原因结束，什么都不改。
 
 两个运行入口（交互准入与 Scheduled occurrence）用 Task 记着的档位，按这一轮所用模型（有意图时取意图目标，否则取已安装的模型）向 Models 取值，`prepareRun` 在应用模型意图之后、安装用户指令之前，每一轮都调用 Session 的 idle-only `setReasoningEffort`，不指定时也调用：检查点不带推理强度，新建与恢复的 Session 都从模型默认开始，跟踪“Session 当前是哪一档”的状态省掉，代价是每轮一次跨进程调用。Session 忙时按 `TaskBusy` 让排队稍后再来；Session 在调用中失效按用户指令同样的 poisoned 流程处理；其他拒绝（包括 provider 不接受推理强度的 `effort_unsupported`）记一条 warn 日志 `task.reasoning_effort_update_failed`，这一轮照常以 Session 已有的设置运行。推理强度不阻止用户的消息。
 

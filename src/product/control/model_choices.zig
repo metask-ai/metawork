@@ -15,7 +15,8 @@
 //!
 //! Until a choice is written the Task's messages wait, as they do while one is
 //! being confirmed (`model_intent_prepared`). One that comes to nothing leaves the
-//! Task as it was, and they go on with the model it has.
+//! Task as it was, and gives them back: none goes out with the model the user
+//! meant to leave (`input_queue.returnInputsForModel`).
 
 const std = @import("std");
 const control_runtime = @import("runtime.zig");
@@ -161,7 +162,10 @@ pub fn advance(self: *Runtime) bool {
             index += 1;
             continue;
         };
-        if (result) |_| {} else |err| self.recordCommandRejected(.select_model, err, entry.task_id);
+        if (result) |_| {} else |err| {
+            self.recordCommandRejected(.select_model, err, entry.task_id);
+            if (!self.shutting_down) self.task_runtime.returnInputsForModel(entry.task_id);
+        }
         finish(self, index, result);
         ended = true;
     }

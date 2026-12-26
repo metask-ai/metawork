@@ -2581,6 +2581,10 @@ export const zhCN: Record<MessageId, string> = {
   "mutation.reason.approval_mode_changing":
     "正在切换审批模式，模型没有换成，请等切换完成后再试。",
   "task.model.changing": "正在换模型…",
+  "task.model.messages_returned":
+    "模型或推理强度没有换成，等着的消息没有发出，文字已放回输入框。",
+  "mutation.reason.model_not_changed":
+    "模型或推理强度没有换成，这条消息没有发出，可以重发。",
   "mutation.reason.no_history": "请先运行一次任务，再压缩上下文。",
   "mutation.reason.catalog_loading": "相关能力目录正在刷新，请稍后重试。",
   "mutation.reason.catalog_unavailable": "当前工作区或任务无法使用技能。",

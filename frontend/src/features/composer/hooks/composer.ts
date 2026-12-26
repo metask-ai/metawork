@@ -762,7 +762,8 @@ export function useComposer(input: ComposerInput) {
 
   /**
    * Messages the Host gave back, because another application had written
-   * meanwhile or the model has no room for them, go back into the input, before what was typed since. As with a
+   * meanwhile, the model chosen for them was not taken, or the model has no
+   * room for them, go back into the input, before what was typed since. As with a
    * stopped message, the copy in the conversation goes only once the Host has
    * recorded the draft: a failure in between leaves the text twice, never not
    * at all.
@@ -813,6 +814,21 @@ export function useComposer(input: ComposerInput) {
         await client.tasks
           .deleteInput(taskId, operationId)
           .catch(() => undefined);
+      // The model button says why the model stays. That nothing was sent with
+      // it is told here, in place of that.
+      if (
+        waiting.some(
+          ({ reason, submission }) =>
+            reason === "model_not_changed" &&
+            next.operationIds.includes(submission.operationId),
+        )
+      ) {
+        const audience: StatusAudience = { scope: "task", taskId };
+        settleOperationFeedback(
+          beginOperationFeedback(`task-model:${taskId}`, audience),
+          attentionStatus("task.model.messages_returned", audience),
+        );
+      }
       await refreshSnapshot().catch(() => undefined);
     })();
     // The key names the messages; the rest of them follows the key.

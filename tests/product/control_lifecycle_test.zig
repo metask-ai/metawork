@@ -11082,7 +11082,23 @@ const HeldHistoryProbe = struct {
     }
 };
 
-test "a message sent after a model was chosen runs with that one, or with the Task's own where it could not be changed" {
+/// These messages, in this order, were given back whole for a model that was not
+/// taken.
+fn expectReturnedForModel(task: *task_state.Task, expected: []const []const u8) !void {
+    try std.testing.expectEqual(expected.len, task.input_submissions.items.len);
+    var shown: ?u64 = null;
+    for (task.input_submissions.items, expected) |*record, text| {
+        try std.testing.expectEqualStrings(text, record.submission.operationId());
+        try std.testing.expectEqual(.failed, record.state);
+        try std.testing.expectEqual(.model_not_changed, record.reason.?);
+        try std.testing.expectEqualStrings(text, record.input.text.value);
+        try std.testing.expect(record.retry_payload != null);
+        if (shown) |before| try std.testing.expect(record.submission.presentation_order.? > before);
+        shown = record.submission.presentation_order;
+    }
+}
+
+test "messages sent after a model was chosen run with that one, and are given back where it could not be changed" {
     for ([_]bool{ true, false }) |in_time| {
         errdefer std.debug.print("in time: {}\n", .{in_time});
         fake_core.reset();
@@ -11110,7 +11126,8 @@ test "a message sent after a model was chosen runs with that one, or with the Ta
         const task = control.testTask(task_id).?;
         try history.hold(&control);
         try std.testing.expect(try control.chooseTaskModel(task_id, .{ .model = taskModelSelectionInput(&control, 1, "fixture-model-2") }) == .waiting);
-        try std.testing.expectEqual(.accepted, (try control.sendInput("follow-up", task_id, .{ .text = "go on" })).outcome);
+        const messages = [_][]const u8{ "one", "two" };
+        for (messages) |message| try std.testing.expectEqual(.accepted, (try control.sendInput(message, task_id, .{ .text = message })).outcome);
         for (0..3) |_| {
             try control.drainAgentEvents();
             control.syncLifecycle();
@@ -11120,15 +11137,94 @@ test "a message sent after a model was chosen runs with that one, or with the Ta
             clock_ms += 10_000;
             control.syncLifecycle();
             try std.testing.expectError(error.HistoryBusy, (control.takeModelChoiceAnswer() orelse return error.NotAnswered).result);
+            try expectReturnedForModel(task, &messages);
         }
 
         history.release();
+        if (!in_time) {
+            // Nothing goes out by itself with the model that stayed.
+            for (0..10) |_| {
+                try control.drainAgentEvents();
+                control.syncLifecycle();
+                try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+            }
+            try std.testing.expect(task.durable.runs[0] == null);
+            try expectReturnedForModel(task, &messages);
+            // The user sends one again, knowing that.
+            try std.testing.expectEqual(.accepted, (try control.retryTaskInput(task_id, "one", "again")).outcome);
+        }
         try waitTaskRunSettled(&control, task_id, 0);
+        if (in_time) try waitTaskRunSettled(&control, task_id, 1);
         if (in_time) try std.testing.expectEqual(@as(u64, 2), try (control.takeModelChoiceAnswer() orelse return error.NotAnswered).result);
         try std.testing.expect(control.takeModelChoiceAnswer() == null);
         const expected = if (in_time) "fixture-model-2" else "fixture-model";
         try std.testing.expectEqualStrings(expected, task.durable.model_intent.?.model_id);
         try expectFakeSessionModel(0, expected);
+    }
+}
+
+test "messages that wait behind a Run are given back where the model chosen for them was not saved, also where that is known only later" {
+    for ([_]product_task.history.Commit{ .failed, .outcome_unknown }) |write| {
+        errdefer std.debug.print("the write: {t}\n", .{write});
+        fake_core.reset();
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 2, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        var persistence: TaskPersistenceProbe = .{};
+        var configuration = productControlConfiguration();
+        configuration.task_persistence = persistence.capability();
+        var control = try product_control.Runtime.init(std.testing.allocator, std.testing.io, runtime.runtimePort(), .{
+            .worker_count = 1,
+            .queue_capacity = 2,
+            .max_tasks = 1,
+            .max_runs_per_task = 3,
+        }, configuration);
+        defer control.deinit();
+        try installControlExecution(&control);
+        installTwoModelCatalog(&control);
+        const task_id = try control.createTask(productControlTaskInput(), newTaskModelSelectionInput(&control, "fixture-model"));
+        const task = control.testTask(task_id).?;
+        fake_core.setSessionPlan(.controlled);
+        fake_core.rearmControlled();
+        defer fake_core.releaseControlled();
+        _ = try runPreparedTask(&control, task_id, .{ .text = "first" });
+        try waitControlSnapshot(&control, "\"currentRunPhase\":\"running\"");
+        const messages = [_][]const u8{ "one", "two" };
+        for (messages) |message| try std.testing.expectEqual(.accepted, (try control.sendInput(message, task_id, .{ .text = message })).outcome);
+        // Nothing else is left to be written then.
+        var quiet = beginControlWait(&control);
+        while (true) : (try quiet.next()) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (!control.history_writer.dirty and !control.task_runtime.approvalHistoryWorkerActive()) break;
+        }
+        persistence.result = write;
+        const failed = control.selectTaskModel(task_id, taskModelSelectionInput(&control, 1, "fixture-model-2"));
+        persistence.result = .committed;
+        if (write == .outcome_unknown) {
+            try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, failed);
+            // Until it is read back it may have been saved.
+            for (messages) |message| try std.testing.expectEqual(.waiting, findSubmission(task, message).?.state);
+            _ = control.recoverTaskHistory(control.currentRevision());
+            var wait = beginControlWait(&control);
+            while (true) : (try wait.next()) {
+                control.syncLifecycle();
+                if (!control.task_runtime.modelIntentPending()) break;
+            }
+        } else try std.testing.expectError(error.TaskPersistenceFailed, failed);
+        try expectReturnedForModel(task, &messages);
+
+        fake_core.releaseControlled();
+        try waitTaskRunSettled(&control, task_id, 0);
+        for (0..5) |_| {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+        }
+        try std.testing.expect(task.durable.runs[1] == null);
+        try std.testing.expectEqualStrings("fixture-model", task.durable.model_intent.?.model_id);
+        try expectReturnedForModel(task, &messages);
     }
 }
 

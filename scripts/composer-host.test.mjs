@@ -985,6 +985,87 @@ test("an edit that can replace nothing any more comes back to the input, and the
   assert.equal(composerInput().value, "as it was edited");
 });
 
+test("messages whose model was not taken come back to the input in their order, and it says that nothing was sent", async (ctx) => {
+  const waited = (operationId, input) => ({
+    submission: {
+      operationId,
+      receivedAtUnixMs: null,
+      presentationOrder: null,
+      anchorRunId: "9",
+      afterOutputCount: 0,
+    },
+    input,
+    state: "failed",
+    reason: "model_not_changed",
+    retryAvailable: true,
+  });
+  const text = (value) => ({ kind: "text", text: value, redacted: false });
+  const app = await renderApp(ctx, {
+    files: true,
+    setup: (task) => {
+      task.runs = [finishedRun({ id: "9", input: text("before") })];
+      task.inputSubmissions = [
+        waited("one", text("first")),
+        waited("file", {
+          kind: "multimodal",
+          text: "with a file",
+          redacted: false,
+          skill: null,
+          attachments: [
+            {
+              kind: "file",
+              displayName: "one.txt",
+              sizeBytes: "3",
+              redacted: false,
+              canReference: false,
+            },
+          ],
+        }),
+        waited("two", text("second")),
+      ];
+    },
+  });
+  await app.answer(fileCommand.draftsDescribe, {
+    available: true,
+    store: "1".repeat(32),
+    tasks: [],
+    projects: [],
+    handoffs: [],
+  });
+  await until(
+    () => composerInput().value === "first\n\nsecond",
+    "both texts, in their order",
+  );
+  // The one with a file stays in the conversation, and says why.
+  assert.ok(
+    screen.queryAllByText(t("mutation.reason.model_not_changed")).length > 0,
+  );
+  await app.sent(fileCommand.draftsWrite);
+  const write = app.named(fileCommand.draftsWrite)[0][1];
+  await app.answer(fileCommand.draftsWrite, {
+    requestId: write.requestId,
+    outcome: "saved",
+  });
+  for (const [index, operationId] of ["one", "two"].entries()) {
+    await app.sent(fileCommand.deleteInput, index + 1);
+    assert.deepEqual(app.named(fileCommand.deleteInput)[index][1], {
+      taskId: "3",
+      operationId,
+    });
+    await app.answer(fileCommand.deleteInput, {
+      taskId: "3",
+      operationId,
+      deleted: true,
+      reason: null,
+    });
+  }
+  await until(
+    () => notices(t("task.model.messages_returned")) === 1,
+    "that nothing was sent",
+  );
+  assert.equal(app.named(fileCommand.deleteInput).length, 2);
+});
+
 test("a message that was too long waits for a Skill draft to go, then comes back", async (ctx) => {
   const app = await renderApp(ctx, {
     files: true,

@@ -5621,7 +5621,7 @@ pub const Runtime = struct {
         // the model just left is refused, whatever that one offers.
         try self.task_runtime.prepareReasoningEffort(task_id, target, effort);
         if (!self.custom_providers.offersReasoningEffort(target, effort)) {
-            _ = self.task_runtime.settleModelIntent(.failed);
+            _ = self.task_runtime.settleModelIntent(.refused);
             return error.ModelSelectionChanged;
         }
         try self.commitPreparedModelIntent(gate);
