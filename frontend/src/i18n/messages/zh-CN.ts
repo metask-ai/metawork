@@ -2117,7 +2117,7 @@ export const zhCN: Record<MessageId, string> = {
   "approval.place.browser_profiles": "浏览器资料（Cookie、密码、浏览记录）",
   "approval.place.os_credentials": "系统凭据库",
   "approval.place.metawork_data":
-    "MetaWork 的数据（其他任务的记录、设置和日志）",
+    "MetaWork 或 MetaCodes 的数据（其他对话的记录、设置和日志）",
   "approval.why_again": "为什么 MetaWork 再次询问",
   "approval.reason_allowed_once": "上次批准仅对当次请求有效。",
   "approval.reason_denied_once": "上次拒绝仅对当次请求有效。",

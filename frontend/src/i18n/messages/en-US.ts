@@ -2400,7 +2400,7 @@ export const enUS = {
     "Browser profiles (cookies, passwords, history)",
   "approval.place.os_credentials": "System credential store",
   "approval.place.metawork_data":
-    "MetaWork data (other tasks' records, settings and logs)",
+    "MetaWork or MetaCodes data (records of other conversations, settings and logs)",
   "approval.why_again": "Why MetaWork is asking again",
   "approval.reason_allowed_once":
     "The previous approval applied only to that request.",
