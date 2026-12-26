@@ -17761,10 +17761,6 @@ const CrashProfileCase = enum { single_switch, round_trip, refresh_failure, no_s
 
 fn checkLiveApprovalCrash(case: CrashProfileCase) !void {
     fake_core.reset();
-    // Real Core announces every Run it admits, and that event wakes Control.
-    // A change asked for after the worker's handoff and before the Run enters
-    // Core is answered `busy`; this wake is what moves it on.
-    fake_core.input_enabled = true;
     fake_core.persist_synthetic_session_rule = true;
     fake_core.setCheckpointGeneration(1);
     var tmp = std.testing.tmpDir(.{});
@@ -17810,8 +17806,18 @@ fn checkLiveApprovalCrash(case: CrashProfileCase) !void {
     const baseline = task.durable.checkpoint.?.blob;
     fake_core.setSessionPlan(.controlled);
     fake_core.rearmControlled();
+    // Like real Core, announce this Run: once `first` has taken `starting`, the
+    // Run is in Core and a mode change is not answered `busy`. It is taken
+    // before `restored` exists, which drains the same composition's queue and
+    // knows none of `first`'s Sessions.
+    fake_core.input_enabled = true;
     const active = try runPreparedTask(&first, id, .{ .text = "still running at restart" });
-    try waitControlSnapshot(&first, "\"currentRunPhase\":\"running\"");
+    var announced = beginControlWait(&first);
+    while (true) : (try announced.next()) {
+        try first.drainAgentEvents();
+        if (task.durable.runs[1].?.agent_phase == .starting) break;
+    }
+    fake_core.input_enabled = false;
     var revision = task.durable.approval_revision;
     const changes: []const task_state.ApprovalMode = switch (case) {
         .no_switch => &.{},
