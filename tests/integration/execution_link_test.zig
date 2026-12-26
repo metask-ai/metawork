@@ -918,6 +918,34 @@ test "an inserted message ends requests waiting in the execution process, the on
     try std.testing.expect(session.pendingUiObservation() == null);
 }
 
+test "a stop ends a batch in the execution process, whether the next request comes after it or already waits" {
+    for ([_]bool{ false, true }) |waits| {
+        const fixture = try fixturePath();
+        defer allocator.free(fixture);
+        var wake: Wake = .{};
+        var owner: execution_client.Owner = undefined;
+        try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--repeated-approval" }, fixture_message_limits, null);
+        defer owner.deinit();
+        var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, lifecycle.productControlConfiguration());
+        defer control.deinit();
+        try lifecycle.installProductControlExecution(&control);
+        var input = lifecycle.productControlTaskInput();
+        input.approval_mode = .manual;
+        const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+        const run_id = try lifecycle.runPreparedTask(&control, task_id, .{ .text = "Request permission twice" });
+        const session = control.testTask(task_id).?.runtime.attached().?.binding.owner.?.session;
+        _ = try waitApproval(&wake, session, 1, true);
+        try control.drainAgentEvents();
+        if (waits) {
+            // Only the execution process knows of the second request yet.
+            try control.respondUi(task_id, run_id, 1, .{ .permission = .deny_once });
+            _ = try waitApproval(&wake, session, 2, true);
+        }
+        try control.cancel(task_id, run_id);
+        try waitSnapshot(&control, &owner, "\"terminal\":{\"outcome\":\"cancelled\"");
+    }
+}
+
 test "a live approval update crosses the execution link with Run identity and returns terminal verification" {
     const fixture = try fixturePath();
     defer allocator.free(fixture);

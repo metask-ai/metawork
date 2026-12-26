@@ -5008,6 +5008,15 @@ pub const Session = struct {
             self.agent_runtime.allocator.free(owned_request);
             return wire.UI_FATAL;
         }
+        if (self.termination_signal != null) {
+            // The Run was already asked to end, and Core still asks about
+            // the rest of its batch. That request woke whatever waited then;
+            // nothing would wake this one. The signal, not `cancel_requested`:
+            // a Host failure recorded in a callback sets only the signal.
+            self.unlock();
+            self.agent_runtime.allocator.free(owned_request);
+            return wire.UI_CANCELLED;
+        }
         if (self.state != .running or self.ui_active) {
             self.recordCallbackRejectionLocked(.{ .boundary = .ui_admission, .reason = .invalid_state, .encoded_bytes = encoded_request.len });
             setTerminationSignalLocked(self, .{ .callback_failure = .ui });

@@ -467,3 +467,28 @@ test "a message inserted while a batch waits for approval drops both of its writ
     try std.testing.expectEqual(@as(usize, 2), task.durable.ui_history_count);
     for (task.durable.ui_history[0..2]) |record| try std.testing.expectEqual(state.UiRecordState.skipped_for_input, record.?.state);
 }
+
+test "stopping on the first request of a batch ends the Run as stopped, and nothing of the batch runs" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.tmp.dir.writeFile(io, .{ .sub_path = "workspace/notes.txt", .data = "kept notes" });
+    const task_id = try rig.control.createTask(.{
+        .workspace_root = rig.workspace,
+        .trust = .explicitly_trusted,
+        .approval_mode = .manual,
+    }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+    const run_id = try f.runPreparedTask(&rig.control, task_id, .{ .text = "Review handoff batch." });
+    const task = rig.control.testTask(task_id).?;
+    var asked = rig.wakes.begin();
+    while (true) : (try asked.next()) {
+        try rig.turn();
+        if (task.runtime.pending_ui_request_id != 0) break;
+    }
+    try rig.control.cancel(task_id, run_id);
+    const run = try rig.settle(task_id, run_id);
+    try std.testing.expectEqual(task_api.RunOutcome.cancelled, state.productTerminalFacts(run).?.outcome);
+    for (1..3) |step| try std.testing.expect(try rig.written(step) == null);
+    try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
+    try std.testing.expectEqual(state.UiRecordState.cancelled, task.durable.ui_history[0].?.state);
+}

@@ -1823,6 +1823,52 @@ test "an inserted message drops each step asked about before the model saw it, a
     }
 }
 
+test "stopping on one request of a batch stops the Run, though Core goes on to ask about the next" {
+    // A stop on a lone request is what the batch has to match.
+    for ([_]usize{ 1, 2 }) |requests| for ([_]product_control.ApprovalMode{ .manual, .auto_review }) |mode| {
+        errdefer std.debug.print("{d} requests, approval mode {t}\n", .{ requests, mode });
+        var wakes: ControlWakes = .{};
+        var transport: ReviewerTransport = .{};
+        var configuration = productControlConfiguration();
+        configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+        configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
+        const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait_repeated, true, mode, "\"currentRunPhase\":\"waiting_ui\"", .{ .wakes = &wakes, .requests = requests });
+        defer scenario.deinit();
+        defer transport.released.store(true, .release);
+        const control = &scenario.control;
+        const task = control.testTask(scenario.task_id).?;
+        if (mode == .auto_review) try transport.awaitEntered(control);
+        const run_id = task.runtime.active_run_id;
+        const first = task.runtime.pending_ui_request_id;
+        try control.cancel(scenario.task_id, run_id);
+        // The stop came first: a message can no longer join this Run, so
+        // nothing reads as dropped for one.
+        _ = try control.sendInput("late", scenario.task_id, .{ .text = "never mind, leave it" });
+        try std.testing.expectEqual(.run_stopping, control.insertTaskInput(scenario.task_id, "late").blocked);
+
+        var ended = wakes.begin();
+        const run = while (true) : (try ended.next()) {
+            try control.drainAgentEvents();
+            const run = task_state.findRun(task.durable.runs, run_id).?;
+            if (task_state.productTerminalFacts(run)) |_| break run;
+            // Nobody answers a request of a stopping Run, so one that waits
+            // now would keep it from ending.
+            var access = task.runtime.acquireAccess() catch continue;
+            defer access.deinit();
+            if (access.pendingUiObservation()) |waiting| if (waiting.request_id != first) {
+                // Let the Run end, so that this failure is reported.
+                access.cancelUiRequest(run_id, waiting.request_id) catch {};
+                return error.RequestWaitsInAStoppedRun;
+            };
+        };
+        try std.testing.expectEqual(.cancelled, task_state.productTerminalFacts(run).?.outcome);
+        try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
+        try std.testing.expectEqual(.cancelled, task.durable.ui_history[0].?.state);
+        try std.testing.expectEqual(requests, fake_core.ui_cancelled_callbacks);
+        try std.testing.expectEqual(@as(usize, 0), fake_core.decoded_permission_answers);
+    };
+}
+
 /// Holds an inserted message's receipt until the Run has adopted the message
 /// and asked about its next step.
 const ReceiptAfterRequest = struct {
