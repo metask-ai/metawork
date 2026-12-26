@@ -4,6 +4,7 @@ import { localReadingAnchor } from "../features/tasks/assistant-output.ts";
 import {
   conversationFileReferable,
   conversationFiles,
+  messageFiles,
 } from "./conversation-files.ts";
 import { notificationTextRegistration } from "../features/tasks/notification-text.ts";
 import {
@@ -36,6 +37,13 @@ import {
   TaskListProvider,
   useTaskList,
 } from "../features/tasks/hooks/task-list.ts";
+import { useSharedActions } from "../features/tasks/hooks/shared-actions.ts";
+import { useSharedWatch } from "../features/tasks/hooks/shared-watch.ts";
+import {
+  sharedPlaceholder,
+  sharedProductMessage,
+  sharedSendHeld,
+} from "../features/tasks/shared-task.ts";
 import { TaskArchiveNotice } from "../features/tasks/TaskArchiveNotice.tsx";
 import { TaskDeleteDialog } from "../features/tasks/TaskDeleteDialog.tsx";
 import { TaskHistoryRecovery } from "../features/tasks/TaskHistoryRecovery.tsx";
@@ -511,6 +519,11 @@ function AppContent() {
     documentAttention,
     bridgeAvailable: !bridgeUnavailable,
   });
+  const sharedActions = useSharedActions();
+  useSharedWatch({
+    task: newTaskDraftActive || route !== "workbench" ? null : activeTask,
+    tasks: snapshot.taskIndex,
+  });
   const appMutationDisabled = bridgeUnavailable;
   const taskMutationPending =
     (activeTask !== null && taskOperationPending(`task:${activeTask.id}`)) ||
@@ -547,6 +560,7 @@ function AppContent() {
     feedback: feedbackWriter,
     workspaceChoices,
     conversationFileReferable,
+    messageFiles,
     // Navigation's and the Run's own, below; called only once this render
     // is done.
     slash: {
@@ -962,6 +976,7 @@ function AppContent() {
             ? () => void composerState.submission.resend(entry)
             : undefined
         }
+        resendDisabled={sharedSendHeld(entry.taskId, activeTask)}
         onDelete={() => composerState.submission.remove(entry)}
       />
     ),
@@ -1003,6 +1018,13 @@ function AppContent() {
       task={activeTask}
       snapshot={snapshot}
       newTaskDraftActive={newTaskDraftActive}
+      sharedInputPlaceholder={(task) => {
+        const id =
+          task?.sharing && sharedPlaceholder(task.sharing, documentAttention);
+        return task?.sharing && id
+          ? t(id, { product: t(sharedProductMessage[task.sharing.product]) })
+          : undefined;
+      }}
       approvalModeControl={
         newTaskDraftActive ? (
           <NewTaskApprovalModeMenu
@@ -1348,6 +1370,7 @@ function AppContent() {
                         onSetTaskPinned={(task, pinned) =>
                           void taskList.setPinned(task, pinned)
                         }
+                        onRetryShared={sharedActions.retry}
                         renderProjectFeedback={(task) => (
                           <TaskProjectFeedback task={task} />
                         )}

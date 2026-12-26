@@ -94,6 +94,8 @@ pub const file_action = "metawork.files.action";
 pub const cancel_file_action = "metawork.files.cancelAction";
 pub const register_output = "metawork.outputs.register";
 pub const read_run_process = "metawork.tasks.process";
+/// What others wrote into the conversation a Task shares, page by page.
+pub const read_shared_messages = "metawork.tasks.sharedMessages";
 pub const preview_file = "metawork.files.preview";
 pub const describe_file = "metawork.files.describe";
 pub const list_directory = "metawork.files.listDirectory";
@@ -164,7 +166,13 @@ pub const set_task_pinned = "metawork.tasks.setPinned";
 pub const rename_task = "metawork.tasks.rename";
 pub const archive_task = "metawork.tasks.archive";
 pub const mark_task_completion_seen = "metawork.tasks.markCompletionSeen";
+/// Which shared conversations are in sight, so that those are watched.
+pub const watch_shared_tasks = "metawork.tasks.watchShared";
+/// What the user does about one another application has.
+pub const act_on_shared_task = "metawork.tasks.actOnShared";
 pub const delete_task = "metawork.tasks.delete";
+pub const retry_shared_deletion = "metawork.tasks.retrySharedDeletion";
+pub const keep_task_unshared = "metawork.tasks.keepUnshared";
 pub const recover_task_history = "metawork.tasks.recoverHistory";
 pub const create_scheduled_task = "metawork.scheduledTasks.create";
 pub const update_scheduled_task = "metawork.scheduledTasks.update";
@@ -262,6 +270,7 @@ pub const product = [_][]const u8{
     cancel_file_action,
     register_output,
     read_run_process,
+    read_shared_messages,
     preview_file,
     describe_file,
     list_directory,
@@ -332,7 +341,11 @@ pub const product = [_][]const u8{
     set_task_pinned,
     archive_task,
     mark_task_completion_seen,
+    watch_shared_tasks,
+    act_on_shared_task,
     delete_task,
+    retry_shared_deletion,
+    keep_task_unshared,
     recover_task_history,
     create_scheduled_task,
     update_scheduled_task,

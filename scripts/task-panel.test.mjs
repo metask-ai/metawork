@@ -62,6 +62,7 @@ if (!HTMLElement.prototype.scrollIntoView)
   HTMLElement.prototype.scrollIntoView = () => undefined;
 if (!HTMLElement.prototype.scrollTo)
   HTMLElement.prototype.scrollTo = () => undefined;
+globalThis.CSS ??= { escape: (value) => value.replace(/["\\]/g, "\\$&") };
 
 const { act, cleanup, fireEvent, render, screen, waitFor, within } =
   await import("./renderer-testing-library.mjs");
@@ -6609,6 +6610,86 @@ test("a message that waited through a failed model switch offers its resend on t
   assert.deepEqual(retried, [[value.id, "waited"]]);
 });
 
+test("nothing is sent again while another application has the conversation, and all else about it stays", () => {
+  const submission = (operationId) => ({
+    operationId,
+    receivedAtUnixMs: null,
+    presentationOrder: null,
+    anchorRunId: null,
+    afterOutputCount: 0,
+  });
+  const record = (operationId, state, reason) => ({
+    submission: submission(operationId),
+    input: { kind: "text", text: operationId, redacted: false },
+    state,
+    reason,
+    retryAvailable: true,
+  });
+  const runs = [
+    run({
+      phase: "failed",
+      submission: submission("refused"),
+      terminal: {
+        ...terminal("failed", "conversation_too_large"),
+        feedback: {
+          guidance: "compact_conversation",
+          reason: null,
+          retryUnsent: true,
+        },
+      },
+      additionalInputs: [
+        {
+          id: "1",
+          afterOutputCount: 0,
+          operationId: "not-taken-in",
+          text: "not-taken-in",
+          redacted: false,
+          sequence: 1,
+          adoptedTurn: null,
+          order: "6",
+          state: "unadopted",
+          retryAvailable: true,
+        },
+      ],
+    }),
+  ];
+  const inputSubmissions = [
+    record("returned", "failed", "shared_conversation_unavailable"),
+    record("stopped", "cancelled", null),
+  ];
+  const actions = {
+    synchronized: true,
+    onRetryInput() {},
+    onDiscardInputRetry() {},
+    onDeleteInput() {},
+    onCompact() {},
+  };
+  const element = (sharing) =>
+    taskContentElement(
+      task({ runs, inputSubmissions, compactBlocker: null, ...sharing }),
+      "1",
+      actions,
+    );
+  const disabled = (id) =>
+    screen
+      .getAllByRole("button", { name: translate("en-US", id) })
+      .map((button) => button.disabled);
+  const view = render(element({}));
+  for (const [sharing, held] of [
+    [{}, false],
+    [{ sharing: { controls: { send: true } } }, false],
+    [{ sharing: { controls: { send: false } } }, true],
+  ]) {
+    view.rerender(element(sharing));
+    // The message that came back, the refused one, and the one not taken in.
+    assert.deepEqual(disabled("input.retry_original"), [held, held, held]);
+    assert.deepEqual(disabled("input.resend"), [held]);
+    assert.deepEqual(disabled("input.discard_retry"), [false, false, false]);
+    assert.deepEqual(disabled("input.delete"), [false]);
+    assert.deepEqual(disabled("run.compact_conversation"), [false]);
+  }
+});
+
 test("typed Agent failures render accurate recovery guidance", () => {
   for (const [cause, guidance] of [
     ["tool_failure", "review_changes"],
@@ -7963,6 +8044,321 @@ function lostRun(executionLoss, overrides = {}) {
   });
 }
 
+test("a message that is too long says so with AgentCore's sizes, offers no retry, and leads to the one in the way", async () => {
+  const sizes = "about 402K tokens, at most 197K tokens";
+  const refused = (kind, goBackTo, overrides = {}) =>
+    lostRun(null, {
+      id: "9",
+      phase: "failed",
+      input: { kind: "text", text: "short", redacted: false },
+      terminal: {
+        ...terminal("failed", "provider_failure"),
+        environmentFault: null,
+        modelError: {
+          agentRunId: "9",
+          category: "context_window",
+          message: sizes,
+          code: "message_exceeds_context_window",
+          type: null,
+          requestId: null,
+          httpStatus: null,
+          retry: "not_retryable",
+          retryAfterMs: null,
+          attempts: "0",
+          truncated: false,
+          hostRedacted: false,
+          hostTruncated: false,
+          source: null,
+        },
+        feedback: { guidance: "review_context", reason: null },
+      },
+      recovery: null,
+      refusedInput: {
+        kind,
+        returned: false,
+        replacedTurnGone: false,
+        goBackTo,
+      },
+      ...overrides,
+    });
+  const earlier = lostRun(null, {
+    id: "3",
+    editAdmitted: true,
+    input: { kind: "text", text: "far too long", redacted: false },
+  });
+  const edited = [];
+  const props = {
+    onEditInput: async (...given) => edited.push(given) > 0,
+  };
+  for (const locale of ["en-US", "zh-CN"]) {
+    const say = (id) => translate(locale, id);
+    const idle = { activeOperation: null, currentRunId: "9" };
+    const view = render(
+      taskContentElement(
+        task({ ...idle, runs: [earlier, refused("message_too_long", null)] }),
+        "1",
+        props,
+        locale,
+      ),
+    );
+    const notice = () =>
+      [...view.container.querySelectorAll(".run-terminal-feedback")].at(-1);
+    for (const text of [
+      say("run.refused_input.message_too_long"),
+      sizes,
+      say("run.refused_input.message_too_long_help"),
+    ])
+      assert.ok(notice().textContent.includes(text), text);
+    // Only an edit in a shared conversation costs the turn it was to replace.
+    const gone = say("run.refused_input.replaced_turn_gone");
+    assert.ok(!notice().textContent.includes(gone));
+    view.rerender(
+      taskContentElement(
+        task({
+          ...idle,
+          runs: [
+            earlier,
+            refused("message_too_long", null, {
+              refusedInput: {
+                kind: "message_too_long",
+                returned: false,
+                replacedTurnGone: true,
+                goBackTo: null,
+              },
+            }),
+          ],
+        }),
+        "1b",
+        props,
+        locale,
+      ),
+    );
+    assert.ok(notice().textContent.includes(gone));
+    // Then it is not said that nothing happened to the conversation.
+    assert.ok(
+      !notice().textContent.includes(
+        say("run.refused_input.message_too_long_help"),
+      ),
+    );
+    assert.ok(notice().textContent.includes(say("run.refused_input.shorten")));
+    view.rerender(
+      taskContentElement(
+        task({
+          ...idle,
+          runs: [
+            earlier,
+            refused("earlier_message_too_long", null, {
+              refusedInput: {
+                kind: "earlier_message_too_long",
+                returned: false,
+                replacedTurnGone: true,
+                goBackTo: null,
+              },
+            }),
+          ],
+        }),
+        "1c",
+        props,
+        locale,
+      ),
+    );
+    for (const text of [
+      gone,
+      say("run.refused_input.earlier_message_too_long_help"),
+    ])
+      assert.ok(notice().textContent.includes(text));
+    assert.ok(!notice().textContent.includes(say("run.refused_input.shorten")));
+    // Not what is said of a conversation that grew too long.
+    assert.ok(
+      !notice().textContent.includes(
+        say("run.model_error.category.context_window"),
+      ),
+    );
+    const buttons = () =>
+      [...notice().querySelectorAll("button")].map((one) => one.textContent);
+    for (const id of ["run.retry", "run.continue", "input.retry_original"])
+      assert.ok(!buttons().includes(say(id)), id);
+    assert.ok(!buttons().includes(say("run.refused_input.edit_earlier")));
+
+    const stuck = (goBackTo) =>
+      taskContentElement(
+        task({
+          ...idle,
+          runs: [earlier, refused("earlier_message_too_long", goBackTo)],
+        }),
+        "2",
+        props,
+        locale,
+      );
+    view.rerender(stuck(null));
+    assert.ok(
+      notice().textContent.includes(
+        say("run.refused_input.earlier_message_too_long_help"),
+      ),
+    );
+    assert.ok(!buttons().includes(say("run.refused_input.edit_earlier")));
+    view.rerender(stuck("3"));
+    const scrolled = [];
+    const viewport = view.container.querySelector(".ai-conversation-viewport");
+    viewport.scrollTo = (to) => scrolled.push(to);
+    fireEvent.click(
+      within(notice()).getByRole("button", {
+        name: say("run.refused_input.edit_earlier"),
+      }),
+    );
+    assert.equal(scrolled.length, 1);
+    const editor = view.container.querySelector("textarea");
+    assert.equal(editor.value, "far too long");
+    assert.equal(document.activeElement, editor);
+    view.unmount();
+  }
+});
+
+/** A Task whose conversation other applications can have, and whether it can
+ * be changed now, as the Host says. */
+const sharedNow = (change) => ({
+  sharing: { controls: { send: change, change } },
+});
+// Not shared, free, held elsewhere, and free again.
+const changeStates = [
+  [{}, false],
+  [sharedNow(true), false],
+  [sharedNow(false), true],
+  [sharedNow(true), false],
+];
+
+test("a turn is neither retried nor continued nor edited while its conversation takes no change, and is once it does", async () => {
+  const user = userEvent.setup({ document });
+  const button = (id) =>
+    screen.queryByRole("button", { name: translate("en-US", id) });
+  const failed = (action, guidance = "none") =>
+    run({
+      id: "9",
+      phase: "failed",
+      editAdmitted: true,
+      input: { kind: "text", text: "Check the release", redacted: false },
+      terminal: {
+        ...terminal("failed", "agent_failure"),
+        feedback: { guidance, reason: null },
+      },
+      recovery: { action, blocker: null },
+    });
+  const element = (runs, sharing, props = {}) =>
+    taskContentElement(
+      task({ runs, activeOperation: null, currentRunId: "9", ...sharing }),
+      "1",
+      { synchronized: true, ...props },
+    );
+  for (const action of ["retry", "continue"]) {
+    const started = [];
+    const props = {
+      onRetryRun: () => started.push("retry"),
+      onContinueRun: () => started.push("continue"),
+      onEditInput: async () => true,
+    };
+    const runs = [failed(action)];
+    const view = render(element(runs, {}, props));
+    for (const [sharing, held] of changeStates) {
+      view.rerender(element(runs, sharing, props));
+      assert.equal(button(`run.${action}`).disabled, held);
+      assert.equal(button("input.edit").disabled, held);
+      const before = started.length;
+      fireEvent.click(button(`run.${action}`));
+      assert.equal(started.length, held ? before : before + 1);
+    }
+    view.unmount();
+  }
+
+  // Beside a settings action the same is in the turn's menu.
+  const menu = {
+    onRetryRun() {},
+    onOpenSettings() {},
+  };
+  const guided = [failed("retry", "model_settings")];
+  const view = render(element(guided, {}, menu));
+  for (const [sharing, held] of changeStates) {
+    view.rerender(element(guided, sharing, menu));
+    await user.click(button("run.actions"));
+    const item = await screen.findByRole("menuitem", {
+      name: translate("en-US", "run.retry"),
+    });
+    assert.equal(item.getAttribute("aria-disabled") === "true", held);
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      assert.ok(screen.queryByRole("menuitem") === null, "the menu is closed"),
+    );
+  }
+  view.unmount();
+});
+
+test("an edit being written is kept while the conversation takes no change, and is sent once it does", async () => {
+  const edited = [];
+  const props = {
+    synchronized: true,
+    onEditInput: async (...given) => edited.push(given) > 0,
+  };
+  const earlier = run({
+    id: "3",
+    editAdmitted: true,
+    input: { kind: "text", text: "far too long", redacted: false },
+  });
+  const refused = run({
+    id: "9",
+    phase: "failed",
+    input: { kind: "text", text: "short", redacted: false },
+    terminal: {
+      ...terminal("failed", "provider_failure"),
+      feedback: { guidance: "review_context", reason: null },
+    },
+    recovery: null,
+    refusedInput: {
+      kind: "earlier_message_too_long",
+      returned: false,
+      replacedTurnGone: false,
+      goBackTo: "3",
+    },
+  });
+  const element = (sharing) =>
+    taskContentElement(
+      task({
+        runs: [earlier, refused],
+        activeOperation: null,
+        currentRunId: "9",
+        ...sharing,
+      }),
+      "1",
+      props,
+    );
+  const button = (id) =>
+    screen.queryByRole("button", { name: translate("en-US", id) });
+  const view = render(element({}));
+  for (const [sharing, held] of changeStates) {
+    view.rerender(element(sharing));
+    assert.equal(button("run.refused_input.edit_earlier").disabled, held);
+  }
+  view.container.querySelector(".ai-conversation-viewport").scrollTo = () => {};
+  fireEvent.click(button("run.refused_input.edit_earlier"));
+  const editor = view.container.querySelector("textarea");
+  fireEvent.change(editor, { target: { value: "shorter" } });
+
+  view.rerender(element(sharedNow(false)));
+  assert.equal(button("run.submit").disabled, true);
+  assert.equal(button("input.edit_cancel").disabled, false);
+  // Writing goes on; only sending waits.
+  assert.equal(editor.readOnly, false);
+  fireEvent.change(editor, { target: { value: "shorter still" } });
+  fireEvent.submit(editor.closest("form"));
+  assert.equal(edited.length, 0);
+
+  view.rerender(element(sharedNow(true)));
+  assert.equal(editor.value, "shorter still");
+  assert.equal(button("run.submit").disabled, false);
+  fireEvent.submit(editor.closest("form"));
+  await waitFor(() => assert.equal(edited.length, 1));
+  assert.deepEqual(edited[0].slice(1, 3), ["3", "shorter still"]);
+  view.unmount();
+});
+
 test("a lost turn names why its execution process went, and offers Restart only while losses paused starts", () => {
   for (const locale of ["en-US", "zh-CN"])
     for (const loss of ["resource_exhaustion", "unexpected"]) {
@@ -8277,6 +8673,61 @@ test("a lost turn says at most one thing: how to continue it, or that the model 
     );
     view.unmount();
   }
+});
+
+test("a turn the shared conversation does not have says why, and the two reasons are told apart", () => {
+  const notes = {
+    rewound: {
+      "zh-CN":
+        "这一轮已从共享会话里回退掉，模型不再记得它的内容，需要时请重新说明。",
+      "en-US":
+        "This turn was rewound in the shared conversation. The model does not remember it. If it still matters, describe it again.",
+    },
+    not_saved: {
+      "zh-CN": "这一轮没有存进共享会话，模型不记得它的内容，需要时请重新说明。",
+      "en-US":
+        "This turn was never saved to the shared conversation. The model does not remember it. If it still matters, describe it again.",
+    },
+  };
+  const ended = (overrides) =>
+    run({
+      phase: "completed",
+      terminal: terminal("completed"),
+      ...overrides,
+    });
+  for (const locale of ["en-US", "zh-CN"])
+    for (const [leftConversation, note] of Object.entries(notes)) {
+      const view = render(
+        taskContentElement(
+          task({
+            runs: [ended({ leftConversation }), ended({ id: "10" })],
+          }),
+          "1",
+          {},
+          locale,
+        ),
+      );
+      // Said once, of that turn only, and in place of the general sentence.
+      assert.deepEqual(runNotes(view), [note[locale]]);
+      view.rerender(
+        taskContentElement(
+          task({
+            runs: [
+              ended({
+                leftConversation,
+                conversationCoverage: "excluded",
+                forgotten: true,
+              }),
+            ],
+          }),
+          "1",
+          {},
+          locale,
+        ),
+      );
+      assert.deepEqual(runNotes(view), [note[locale]]);
+      view.unmount();
+    }
 });
 
 test("a compaction that did not take effect puts no notice over the conversation", () => {
@@ -12010,7 +12461,6 @@ async function renderAppFixture(
     addEventListener() {},
     removeEventListener() {},
   });
-  globalThis.CSS ??= { escape: (value) => value.replace(/["\\]/g, "\\$&") };
   const { default: App } = await vite.ssrLoadModule("/src/app/App.tsx");
   const { BridgeClient } = await vite.ssrLoadModule("/src/services/client.ts");
   let snapshot = JSON.parse(

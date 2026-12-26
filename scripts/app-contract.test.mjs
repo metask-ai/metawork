@@ -202,6 +202,56 @@ function clone(value) {
   return structuredClone(value);
 }
 
+test("a Task says that it stopped sharing only with true, and only when the Host does", () => {
+  const decode = (told) => {
+    const value = clone(productViewFixture(fixture));
+    Object.assign(value.taskPage.task, told);
+    return decodeScopedSnapshot(value).taskPage.task;
+  };
+  assert.equal("sharingEnded" in decode({}), false);
+  assert.equal(decode({ sharingEnded: true }).sharingEnded, true);
+  for (const wrong of [false, null, "true"])
+    assert.throws(() => decode({ sharingEnded: wrong }), /sharingEnded/);
+});
+
+test("a Task tells where others wrote in its history, in order", () => {
+  const view = productViewFixture(fixture);
+  assert.equal(
+    "sharedSegments" in decodeScopedSnapshot(view).taskPage.task,
+    false,
+  );
+  const segments = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/shared-segments.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const decode = (change = () => {}) => {
+    const value = clone(productViewFixture(fixture));
+    value.taskPage.task.sharedSegments = clone(segments);
+    change(value.taskPage.task.sharedSegments);
+    return decodeScopedSnapshot(value).taskPage.task.sharedSegments;
+  };
+  assert.deepEqual(decode(), segments);
+  assert.equal(
+    decode((value) => Object.assign(value, { state: "gone", version: null }))
+      .state,
+    "gone",
+  );
+  for (const change of [
+    (value) => value.items.reverse(),
+    (value) => (value.items[1].first = 3),
+    (value) => (value.items[1].last = 7),
+    (value) => (value.items = []),
+    (value) => (value.items[0].kind = "someone"),
+    (value) => (value.state = "later"),
+  ])
+    assert.throws(() => decode(change), /sharedSegments/);
+});
+
 test("Task index and detail require their Host action blockers", () => {
   const view = productViewFixture(fixture);
   const decoded = decodeScopedSnapshot(view);
@@ -1009,6 +1059,74 @@ test("model error details accept the Host fixture and reject malformed or author
     run.terminal.modelError = { ...detail, ...patch };
     assert.throws(() => decodeAppSnapshot(value), /modelError/);
   }
+  // Nothing was sent, so nobody answered.
+  const answered = run.terminal;
+  run.terminal = {
+    ...run.terminal,
+    modelError: {
+      ...detail,
+      category: "context_window",
+      code: "message_exceeds_context_window",
+      httpStatus: null,
+      attempts: "0",
+    },
+    feedback: { guidance: "review_context", reason: null },
+  };
+  assert.equal(
+    decodeAppSnapshot(value).tasks[0].runs[0].terminal.modelError.attempts,
+    "0",
+  );
+  assert.equal(
+    "refusedInput" in decodeAppSnapshot(value).tasks[0].runs[0],
+    false,
+  );
+  for (const refusedInput of [
+    {
+      kind: "message_too_long",
+      returned: true,
+      replacedTurnGone: false,
+      goBackTo: null,
+    },
+    {
+      kind: "earlier_message_too_long",
+      returned: false,
+      replacedTurnGone: true,
+      goBackTo: "7",
+    },
+  ]) {
+    run.refusedInput = refusedInput;
+    assert.deepEqual(
+      decodeAppSnapshot(value).tasks[0].runs[0].refusedInput,
+      refusedInput,
+    );
+  }
+  for (const refusedInput of [
+    null,
+    { kind: "message_too_long", returned: true },
+    {
+      kind: "too_long",
+      returned: true,
+      replacedTurnGone: false,
+      goBackTo: null,
+    },
+    {
+      kind: "message_too_long",
+      returned: true,
+      replacedTurnGone: false,
+      goBackTo: "7",
+    },
+    {
+      kind: "earlier_message_too_long",
+      returned: true,
+      replacedTurnGone: false,
+      goBackTo: "0",
+    },
+  ]) {
+    run.refusedInput = refusedInput;
+    assert.throws(() => decodeAppSnapshot(value), /refusedInput/);
+  }
+  delete run.refusedInput;
+  run.terminal = answered;
   run.terminal.modelError = { ...detail, source: "custom_provider" };
   assert.throws(() => decodeAppSnapshot(value), /Metask/);
   run.terminal = {
@@ -2700,6 +2818,27 @@ test("a Run says whether the model has lost it for good, and only one the Conver
   );
 });
 
+test("a Run says how it left the shared conversation, and nothing when it did not", () => {
+  const value = endedFixture("completed", terminal("completed"));
+  const run = value.tasks[0].runs[0];
+  assert.equal(
+    "leftConversation" in decodeAppSnapshot(value).tasks[0].runs[0],
+    false,
+  );
+  for (const conversationCoverage of ["included", "excluded"])
+    for (const leftConversation of ["rewound", "not_saved"]) {
+      Object.assign(run, { conversationCoverage, leftConversation });
+      assert.equal(
+        decodeAppSnapshot(value).tasks[0].runs[0].leftConversation,
+        leftConversation,
+      );
+    }
+  for (const leftConversation of [null, "saved", true]) {
+    run.leftConversation = leftConversation;
+    assert.throws(() => decodeAppSnapshot(value), /leftConversation/);
+  }
+});
+
 test("the snapshot context says what starting the execution process meets now", () => {
   for (const availability of ["available", "held", "deferred", "paused"])
     for (const restartAvailable of availability === "available"
@@ -2709,6 +2848,15 @@ test("the snapshot context says what starting the execution process meets now", 
       value.execution = { availability, restartAvailable };
       assert.deepEqual(decodeAppSnapshot(value).execution, value.execution);
     }
+  for (const refusal of ["shared_folder_moved", "shared_folder_unusable"]) {
+    const value = clone(fixture);
+    value.execution = {
+      availability: "paused",
+      restartAvailable: true,
+      refusal,
+    };
+    assert.deepEqual(decodeAppSnapshot(value).execution, value.execution);
+  }
   for (const [execution, pattern] of [
     // Nothing holds starts back, so there is nothing to restart.
     [
@@ -2724,6 +2872,19 @@ test("the snapshot context says what starting the execution process meets now", 
       /execution\.restartAvailable: expected boolean/,
     ],
     [{ availability: "paused" }, /execution: expected keys/],
+    // Only a refusal pauses starts for a reason, and only a known one.
+    [
+      {
+        availability: "held",
+        restartAvailable: true,
+        refusal: "shared_folder_moved",
+      },
+      /execution: a refusal pauses starts/,
+    ],
+    [
+      { availability: "paused", restartAvailable: true, refusal: null },
+      /execution\.refusal/,
+    ],
     [
       { availability: "paused", restartAvailable: true, reason: "lost" },
       /execution: expected keys/,
@@ -3804,6 +3965,22 @@ test("Task metadata mutation acknowledgements are identity-checked and exact", (
       mcpAuthority: { kind: "ready", selection: "none" },
       reason: null,
     },
+  );
+  // The first message of a shared Task opens its Session: until then nothing
+  // is known of its MCP servers.
+  const unopened = {
+    accepted: true,
+    taskId: "3",
+    bindingEpoch: "7",
+    projectId: null,
+    mcpAuthority: null,
+    reason: null,
+  };
+  assert.deepEqual(decodeTaskCreateResult(unopened), unopened);
+  for (const field of ["taskId", "bindingEpoch"])
+    assert.throws(() => decodeTaskCreateResult({ ...unopened, [field]: null }));
+  assert.throws(() =>
+    decodeTaskCreateResult({ ...unopened, reason: "catalog_loading" }),
   );
   assert.throws(
     () =>

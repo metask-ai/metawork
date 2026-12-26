@@ -536,6 +536,34 @@ test("an edit leaves the draft as it is: a refused one says why, an accepted one
   );
 });
 
+test("an edit refused for what others wrote keeps its text on screen, also once the message cannot be edited any more", async (ctx) => {
+  const app = await renderApp(ctx, { setup: editableTask });
+  await edit("Edited request");
+  await waitFor(() => assert.equal(app.named(command.editInput).length, 1));
+  await app.answer(
+    command.editInput,
+    refused(
+      "3",
+      app.named(command.editInput)[0][1].operationId,
+      "edit_continued_elsewhere",
+    ),
+  );
+  assert.equal(notices(t("mutation.reason.edit_continued_elsewhere")), 1);
+  await app.viewsRead();
+  app.task.runs[0] = { ...app.task.runs[0], editAdmitted: false };
+  await app.publish();
+  const editor = screen.getByRole("textbox", { name: t("input.edit") });
+  assert.equal(editor.value, "Edited request");
+  // To be copied, and not to be sent.
+  assert.equal(editor.readOnly, true);
+  assert.equal(
+    screen.getByRole("button", { name: t("run.submit") }).disabled,
+    true,
+  );
+  assert.equal(app.named(command.editInput).length, 1);
+  assert.equal(composerInput().value, "");
+});
+
 test("a stopped message resends from its kept copy or is deleted; each reads the view, a lost delete is unconfirmed", async (ctx) => {
   const app = await renderApp(ctx, {
     setup: (task) => (task.inputSubmissions = [stoppedInput()]),
@@ -691,6 +719,31 @@ test("Restart lets the execution process start again and continues nothing; shut
   assert.equal(app.named(command.recover).length, 0);
   assert.equal(notices(t("feedback.unconfirmed")), 0);
 });
+
+for (const [refusal, restarts] of [
+  ["shared_folder_moved", 1],
+  ["shared_folder_unusable", 0],
+])
+  test(`${refusal}: why nothing runs is said over the conversation, with what helps`, async (ctx) => {
+    const app = await renderApp(ctx, {
+      setup: (task, snapshot) => {
+        lostTask(task, snapshot);
+        snapshot.execution.refusal = refusal;
+      },
+    });
+    await screen.findByText(t(`run.execution_refused.${refusal}`));
+    screen.getByText(t(`run.execution_refused.${refusal}_help`));
+    const buttons = screen.queryAllByRole("button", {
+      name: t("run.restart_execution"),
+    });
+    assert.equal(buttons.length, restarts);
+    if (restarts === 0) return;
+    fireEvent.click(buttons[0]);
+    await waitFor(() =>
+      assert.equal(app.named(command.restartExecution).length, 1),
+    );
+    await app.answer(command.restartExecution, { outcome: "resumed" });
+  });
 
 test("an edit whose answer is lost says it is unconfirmed and leaves the draft", async (ctx) => {
   const app = await renderApp(ctx, { setup: editableTask });
@@ -1187,6 +1240,67 @@ test("a message to an idle Task brings a scrolled-up conversation to the latest 
   await app.viewsRead();
   assert.equal(view.top(), view.latest);
   assert.equal(screen.getAllByText("Check again").length, 1);
+});
+
+test("a message the Host refused is not sent again while another application has the conversation, and can be deleted", async (ctx) => {
+  const app = await renderApp(ctx, {
+    setup: (task) => (task.runs = [finishedRun()]),
+  });
+  typeAndSend("Check again");
+  await waitFor(() => assert.equal(app.named(command.sendInput).length, 1));
+  const [, { operationId }] = app.named(command.sendInput)[0];
+  await app.answer(command.sendInput, refused("3", operationId, "task_busy"));
+  await app.viewsRead();
+  const button = (id) => screen.queryByRole("button", { name: t(id) });
+  assert.equal(button("input.resend").disabled, false);
+
+  const sharing = (send) => ({
+    state: send ? "free" : "held_idle",
+    product: "metacodes",
+    pid: send ? null : 4821,
+    reason: null,
+    sinceMs: null,
+    wakeups: 0,
+    previousExecution: false,
+    checking: false,
+    loading: false,
+    loadFailed: false,
+    newerFormat: false,
+    root: null,
+    takeover: "none",
+    refusal: null,
+    notice: "none",
+    fromCopy: false,
+    wakeupsEnded: 0,
+    messageReturned: false,
+    editReturned: false,
+    loaded: 0,
+    content: null,
+    folder: null,
+    controls: {
+      send,
+      takeOver: send ? null : true,
+      rename: send,
+      archive: send,
+      delete: send,
+      change: send,
+      copy: true,
+    },
+  });
+  app.task.sharing = sharing(false);
+  await app.publish();
+  assert.equal(button("input.resend").disabled, true);
+  assert.equal(button("input.delete").disabled, false);
+  fireEvent.click(button("input.resend"));
+  assert.equal(app.named(command.sendInput).length, 1);
+  assert.equal(screen.getAllByText("Check again").length, 1);
+
+  app.task.sharing = sharing(true);
+  await app.publish();
+  assert.equal(button("input.resend").disabled, false);
+  fireEvent.click(button("input.resend"));
+  await waitFor(() => assert.equal(app.named(command.sendInput).length, 2));
+  assert.equal(app.named(command.sendInput)[1][1].input.text, "Check again");
 });
 
 test("text selected in a reply goes along as a quote, with its card in the draft and in the message", async (ctx) => {

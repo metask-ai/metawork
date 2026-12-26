@@ -70,6 +70,10 @@ export function taskSummary(task) {
     "unreadCompletionRunId",
   ])
     if (Object.hasOwn(task, key)) summary[key] = task[key];
+  // A row tells less of a shared conversation than its Task, so a test gives
+  // it by itself.
+  if (task.sharedCopy) summary.sharedCopy = task.sharedCopy;
+  if (task.rowSharing) summary.sharing = task.rowSharing;
   const compact = task.compacts?.find(
     (entry) => entry.operationId === task.activeOperation?.id,
   );

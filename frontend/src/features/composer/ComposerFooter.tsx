@@ -158,6 +158,7 @@ export function ComposerFooter({
   slashCommands,
   composeDisabled,
   canSubmit,
+  placeholder,
   runInFlight,
   accessRequired,
   workspaceLabel,
@@ -238,6 +239,8 @@ export function ComposerFooter({
   slashCommands: readonly SlashCommandState[];
   composeDisabled: boolean;
   canSubmit: boolean;
+  /** Said by the empty input instead of its own. */
+  placeholder?: string;
   runInFlight: boolean;
   accessRequired: boolean;
   workspaceLabel: string;
@@ -1034,7 +1037,8 @@ export function ComposerFooter({
                   : undefined
               }
               placeholder={
-                closing
+                placeholder ??
+                (closing
                   ? t("run.placeholder_closing")
                   : unavailable
                     ? t(
@@ -1051,7 +1055,7 @@ export function ComposerFooter({
                       )
                     : archived
                       ? t("run.placeholder_archived")
-                      : t("run.placeholder")
+                      : t("run.placeholder"))
               }
               onCompositionEnd={(event) => {
                 updateText(event.currentTarget.value);

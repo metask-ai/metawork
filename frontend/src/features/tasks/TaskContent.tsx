@@ -125,6 +125,7 @@ import {
   modelErrorMessageVisible,
 } from "./run-presentation.ts";
 import { DeniedStep, HandledSteps } from "./PermissionSteps.tsx";
+import { placeAmongRuns } from "./shared-task.ts";
 import {
   copyCodeText,
   copyResponseMarkdown,
@@ -392,8 +393,9 @@ function terminalNoticeLabel(
   const terminal = run.terminal;
   if (!terminal) return "";
   const { modelError, feedback, environmentFault } = terminal;
-  const reason =
-    terminal.cause === "provider_failure"
+  const reason = run.refusedInput
+    ? t(`run.refused_input.${run.refusedInput.kind}`)
+    : terminal.cause === "provider_failure"
       ? t(
           feedback.reason
             ? `run.model_error.reason.${feedback.reason}`
@@ -518,6 +520,7 @@ function RunInputEditor({
   text,
   quotes,
   disabled,
+  sendDisabled,
   onChange,
   onRemoveQuote,
   onCancel,
@@ -528,6 +531,8 @@ function RunInputEditor({
   /** What the message quotes, less what the user took off. */
   quotes: readonly MessageQuote[];
   disabled: boolean;
+  /** Only sending has to wait. */
+  sendDisabled: boolean;
   onChange: (text: string) => void;
   onRemoveQuote: (index: number) => void;
   onCancel: () => void;
@@ -554,7 +559,7 @@ function RunInputEditor({
       data-reading-id={readingId}
       onSubmit={async (event) => {
         event.preventDefault();
-        if (locked || !trimmed) return;
+        if (locked || sendDisabled || !trimmed) return;
         setSending(true);
         try {
           await onSend(trimmed);
@@ -601,7 +606,7 @@ function RunInputEditor({
             size="sm"
             variant="primary"
             className="run-input-edit-send"
-            disabled={locked || !trimmed}
+            disabled={locked || sendDisabled || !trimmed}
           >
             {t("run.submit")}
           </Button>
@@ -748,6 +753,12 @@ type TaskContentProps = {
     onRelease?: (taskId: string, runId: string) => void;
   };
   localSubmissions?: readonly (LocalReadingInput & { content: ReactNode })[];
+  /** What other applications wrote, in order, and the Run each part follows. */
+  writtenElsewhere?: readonly {
+    key: string;
+    afterRunId: string | null;
+    content: ReactNode;
+  }[];
   snapshotReceivedAt: number | null;
   synchronized: boolean;
   requestingStop: boolean;
@@ -873,6 +884,7 @@ export function TaskContent({
   onRetryRun: onRetryRunProp,
   onContinueRun: onContinueRunProp,
   onRestartExecution: onRestartExecutionProp,
+  writtenElsewhere,
   onRetryInput: onRetryInputProp,
   onDiscardInputRetry: onDiscardInputRetryProp,
   onDeleteInput: onDeleteInputProp,
@@ -1034,6 +1046,13 @@ export function TaskContent({
     !synchronized ||
     Boolean(task?.sessionCloseRetryAvailable) ||
     task?.lifecycle === "closing";
+  // Another application has the conversation, or its news is not here yet: a
+  // message sent again now would only come back again.
+  const resendDisabled =
+    retryDisabled || task?.sharing?.controls.send === false;
+  // The Host says whether the conversation can be changed now: retried, gone
+  // on with, or edited. Only a shared one ever cannot for that.
+  const changeHeld = task?.sharing?.controls.change === false;
   const canEdit =
     !retryDisabled &&
     task?.activeOperation === null &&
@@ -1071,6 +1090,28 @@ export function TaskContent({
           (run.input.kind !== "retry" && !plan?.transferred.has(run.id)),
       )
       .at(-1)?.id ?? null;
+  /** The message in the way may be on a page that is not loaded, or hold what
+   * cannot be edited here; then the notice alone says what to do. */
+  const editEarlier = (refused: RunView) => {
+    const id = refused.refusedInput?.goBackTo;
+    const earlier = id ? task?.runs.find((run) => run.id === id) : undefined;
+    const text =
+      taskId && onEditInput && canEdit && earlier?.editAdmitted
+        ? editableRunText(earlier.input)
+        : null;
+    if (!taskId || !earlier || text === null) return undefined;
+    return () => {
+      // The editor takes the focus where it is; it may be far above.
+      scrollToRun(earlier.id);
+      setEditing({
+        taskId,
+        runId: earlier.id,
+        text,
+        quotes:
+          earlier.input.kind === "text" ? (earlier.input.quotes ?? []) : [],
+      });
+    };
+  };
   const renderRunInput = useCallback(
     (run: ReturnType<typeof readingInputRun>, anchoredOperationId?: string) => {
       // A retry has no message: its reply follows the turn it retried.
@@ -1089,6 +1130,7 @@ export function TaskContent({
             text={editing.text}
             quotes={editing.quotes}
             disabled={editText === null}
+            sendDisabled={changeHeld}
             onChange={(text) => setEditing({ ...editing, text })}
             onRemoveQuote={(index) =>
               setEditing({
@@ -1128,6 +1170,7 @@ export function TaskContent({
                       run.input.kind === "text" ? (run.input.quotes ?? []) : [],
                   })
           }
+          editDisabled={changeHeld}
         />
       );
       const input = (
@@ -1164,6 +1207,7 @@ export function TaskContent({
       taskId,
       onEditInput,
       canEdit,
+      changeHeld,
       editing,
       locale,
       nowUnixMs,
@@ -1258,7 +1302,7 @@ export function TaskContent({
                       type="button"
                       size="sm"
                       variant="secondary"
-                      disabled={retryDisabled}
+                      disabled={resendDisabled}
                       onClick={() =>
                         onRetryInput(taskId, record.submission.operationId)
                       }
@@ -1289,7 +1333,7 @@ export function TaskContent({
                       type="button"
                       size="sm"
                       variant="secondary"
-                      disabled={retryDisabled}
+                      disabled={resendDisabled}
                       onClick={() =>
                         onRetryInput(taskId, record.submission.operationId)
                       }
@@ -1347,7 +1391,7 @@ export function TaskContent({
       onCompact,
       onInspectDraft,
       responseDisabled,
-      retryDisabled,
+      resendDisabled,
       synchronized,
       onRetryInput,
       onDiscardInputRetry,
@@ -1961,6 +2005,15 @@ export function TaskContent({
     return () => observer.disconnect();
   }, [task?.id, reading]);
   useEffect(() => () => cancelReaderScroll(), []);
+  const elsewhere = placeAmongRuns(
+    task ? (writtenElsewhere ?? []) : [],
+    plan?.runs.map(({ run }) => run.id) ?? [],
+    Boolean(history?.available),
+  );
+  const renderElsewhere = (afterRunId: string | null) =>
+    elsewhere
+      .get(afterRunId)
+      ?.map(({ key, content }) => <Fragment key={key}>{content}</Fragment>);
   return (
     <>
       <Conversation
@@ -2090,11 +2143,12 @@ export function TaskContent({
           </p>
         )}
         {plan?.before.map(renderOutside)}
+        {renderElsewhere(null)}
         {task &&
           plan?.runs.map((runPlan) => {
             const { run } = runPlan;
             const isCurrent = run.id === currentRun?.id;
-            return (
+            const exchange = (
               <RunExchange
                 key={`${task.id}:${run.id}`}
                 taskId={task.id}
@@ -2102,6 +2156,7 @@ export function TaskContent({
                 isCurrent={isCurrent}
                 latestRunInfo={run.id === latestRunInfoId}
                 latestInput={run.id === latestInputId}
+                onEditEarlier={editEarlier(run)}
                 pendingUi={
                   isCurrent &&
                   runPlan.pendingOrder !== null &&
@@ -2160,6 +2215,8 @@ export function TaskContent({
                 securityEpoch={securityEpoch}
                 renderRunSupplement={renderRunSupplement}
                 retryDisabled={retryDisabled}
+                resendDisabled={resendDisabled}
+                changeHeld={changeHeld}
                 onOpenMetaskPage={onOpenMetaskPage}
                 renderRunInput={renderRunInput}
                 renderSubmission={renderSubmission}
@@ -2171,9 +2228,18 @@ export function TaskContent({
                 onRecordsShown={onRecordsShown}
               />
             );
+            return elsewhere.has(run.id) ? (
+              <Fragment key={`${task.id}:${run.id}`}>
+                {exchange}
+                {renderElsewhere(run.id)}
+              </Fragment>
+            ) : (
+              exchange
+            );
           })}
         {task &&
           task.runs.length === 0 &&
+          elsewhere.size === 0 &&
           (plan?.before.length ?? 0) === 0 &&
           (plan?.after.length ?? 0) === 0 &&
           !localSubmissions?.length && (
@@ -2242,9 +2308,13 @@ type RunExchangeProps = Pick<
   isCurrent: boolean;
   latestRunInfo: boolean;
   latestInput: boolean;
+  /** Opens the earlier message that keeps this one from being sent. */
+  onEditEarlier?: () => void;
   pendingUi?: ReactNode;
   reviewingPermission: boolean;
   retryDisabled: boolean;
+  resendDisabled: boolean;
+  changeHeld: boolean;
   /** No operation, approval change or queued message holds the Task. */
   taskIdle: boolean;
   metaskPageAvailable?: boolean;
@@ -2319,9 +2389,12 @@ const RunExchange = memo(function RunExchange({
   isCurrent,
   latestRunInfo,
   latestInput,
+  onEditEarlier,
   pendingUi,
   reviewingPermission,
   retryDisabled,
+  resendDisabled,
+  changeHeld,
   metaskPageAvailable,
   metaskPageBusy,
   metaskPageFailed,
@@ -2394,16 +2467,19 @@ const RunExchange = memo(function RunExchange({
   const recoveryInMenu = primarySettingsAction ? recovery : null;
   const recoveryBlocker = isCurrent ? (run.recovery?.blocker ?? null) : null;
   // At most one sentence about a turn the Conversation left out (#694): why it
-  // cannot go on, how it can, or that the model has lost it.
+  // cannot go on, how it can, or that the model has lost it, with how it left
+  // the shared conversation when that is why.
   const lostTurnNote: MessageId | null = recoveryBlocker
     ? `run.recovery_blocker.${recoveryBlocker}`
     : run.conversationCoverage === "excluded" &&
         recovery &&
         offered === "continue"
       ? "run.lost_turn.continue"
-      : run.forgotten
-        ? "run.lost_turn.forgotten"
-        : null;
+      : run.leftConversation
+        ? `run.lost_turn.${run.leftConversation}`
+        : run.forgotten
+          ? "run.lost_turn.forgotten"
+          : null;
   // The turn's own record of why its process went; a paused start policy
   // is lifted from here, which starts nothing by itself.
   const restartExecution =
@@ -2411,6 +2487,8 @@ const RunExchange = memo(function RunExchange({
     terminal?.executionLoss != null &&
     execution?.availability === "paused" &&
     execution.restartAvailable &&
+    // Said over the conversation, with what has to be put right first.
+    execution.refusal === undefined &&
     onRestartExecution !== undefined;
   // Stop does not hold back the tools of a batch that had not started yet:
   // they may still have run, so the card says to look before continuing.
@@ -2418,13 +2496,19 @@ const RunExchange = memo(function RunExchange({
     terminal?.outcome === "cancelled" &&
     terminal.cause === "user_cancel" &&
     run.toolLog.count !== "0";
-  const guidanceText =
-    guidance &&
-    guidance !== "none" &&
-    guidance !== "account_settings" &&
-    guidance !== "model_settings" &&
-    guidance !== "recharge" &&
-    guidance !== "membership"
+  const guidanceText = run.refusedInput
+    ? t(
+        run.refusedInput.replacedTurnGone &&
+          run.refusedInput.kind === "message_too_long"
+          ? "run.refused_input.shorten"
+          : `run.refused_input.${run.refusedInput.kind}_help`,
+      )
+    : guidance &&
+        guidance !== "none" &&
+        guidance !== "account_settings" &&
+        guidance !== "model_settings" &&
+        guidance !== "recharge" &&
+        guidance !== "membership"
       ? guidance === "review_connector" && terminal?.environmentFault
         ? t("run.guidance.review_connector", {
             name: faultConnectorName(terminal.environmentFault, connectorNames),
@@ -2708,6 +2792,9 @@ const RunExchange = memo(function RunExchange({
                     {modelError.message}
                   </span>
                   {guidanceText && <span>{guidanceText}</span>}
+                  {run.refusedInput?.replacedTurnGone && (
+                    <span>{t("run.refused_input.replaced_turn_gone")}</span>
+                  )}
                 </>
               ) : (
                 guidanceText
@@ -2719,8 +2806,19 @@ const RunExchange = memo(function RunExchange({
               recovery ||
               restartExecution ||
               compact ||
+              onEditEarlier ||
               unsent ? (
                 <div className="run-terminal-actions">
+                  {onEditEarlier && (
+                    <button
+                      className="ai-activity-retry focus-ring"
+                      data-primary="true"
+                      disabled={responseDisabled || !synchronized || changeHeld}
+                      onClick={onEditEarlier}
+                    >
+                      {t("run.refused_input.edit_earlier")}
+                    </button>
+                  )}
                   {compact && (
                     <button
                       className="ai-activity-retry focus-ring"
@@ -2733,7 +2831,7 @@ const RunExchange = memo(function RunExchange({
                   {unsent && onRetryInput && (
                     <button
                       className="ai-activity-retry focus-ring"
-                      disabled={retryDisabled || !synchronized}
+                      disabled={resendDisabled || !synchronized}
                       onClick={() => onRetryInput(taskId, unsent.operationId)}
                     >
                       {t("input.retry_original")}
@@ -2790,7 +2888,7 @@ const RunExchange = memo(function RunExchange({
                       className="ai-activity-retry focus-ring"
                       data-primary="true"
                       title={recovery.help}
-                      disabled={responseDisabled}
+                      disabled={responseDisabled || changeHeld}
                       onClick={recovery.start}
                     >
                       {recovery.label}
@@ -2829,7 +2927,10 @@ const RunExchange = memo(function RunExchange({
               <Menu.Positioner>
                 <Menu.Popup>
                   {recoveryInMenu && (
-                    <Menu.Item onClick={recoveryInMenu.start}>
+                    <Menu.Item
+                      disabled={changeHeld}
+                      onClick={recoveryInMenu.start}
+                    >
                       {recoveryInMenu.label}
                     </Menu.Item>
                   )}
@@ -2971,7 +3072,7 @@ const RunExchange = memo(function RunExchange({
         resend={
           entry.input.retryAvailable && onRetryInput && onDiscardInputRetry
             ? {
-                retryDisabled,
+                retryDisabled: resendDisabled,
                 discardDisabled: !synchronized,
                 onRetry: () => onRetryInput(taskId, entry.input.operationId),
                 onDiscard: () =>

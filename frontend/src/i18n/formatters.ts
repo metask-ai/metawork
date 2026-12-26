@@ -1,4 +1,7 @@
-import type { TaskActionBlocker } from "../contracts/contracts.ts";
+import type {
+  SharedChangeRefusal,
+  TaskActionBlocker,
+} from "../contracts/contracts.ts";
 import type { MessageId } from "./context.ts";
 import type { Locale } from "./runtime.ts";
 
@@ -13,6 +16,13 @@ const taskActionBlockerMessages: Record<TaskActionBlocker, MessageId> = {
 
 export function taskActionBlockerMessageId(blocker: TaskActionBlocker) {
   return taskActionBlockerMessages[blocker];
+}
+
+/** Why a shared Task was not deleted, and what to do about it. */
+export function sharedDeletionRefusalMessageId(
+  why: SharedChangeRefusal,
+): MessageId {
+  return `task.shared_delete.${why}`;
 }
 
 export function formatInteger(locale: string, value: bigint | number): string {

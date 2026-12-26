@@ -11,6 +11,8 @@ import type {
   NewTaskModelSelectionIntent,
   ReasoningEffort,
   RunProcessPage,
+  SharedMessagesPage,
+  SharedTaskAction,
   TaskRunInput,
   TaskWorkspaceIntent,
   UiResponsePayload,
@@ -27,6 +29,8 @@ import {
   decodeTaskApprovalModeResult,
   decodeTaskCompletionSeenResult,
   decodeRunProcessPage,
+  decodeSharedMessagesPage,
+  decodeSharedTaskActionResult,
   decodeSendInputResult,
   decodeTaskCompactResult,
   decodeTaskCreateResult,
@@ -95,6 +99,17 @@ export class TaskRequests {
       runId,
     );
   }
+  /** Which shared conversations are in sight: the Host watches those. */
+  async watchShared(taskId: string | null, rows: string[]) {
+    await this.#invoke(commands.watchSharedTasks, { taskId, rows });
+  }
+  /** False when the Task shares no conversation any more. */
+  async actOnShared(taskId: string, action: SharedTaskAction) {
+    return decodeSharedTaskActionResult(
+      await this.#invoke(commands.actOnSharedTask, { taskId, action }),
+      taskId,
+    );
+  }
   async respondUi(
     taskId: string,
     runId: string,
@@ -134,6 +149,20 @@ export class TaskRequests {
       "deleting",
     );
   }
+  async retrySharedDeletion(taskId: string) {
+    assertTaskFlag(
+      await this.#invoke(commands.retrySharedDeletion, { taskId }),
+      taskId,
+      "retried",
+    );
+  }
+  async keepUnshared(taskId: string) {
+    assertTaskFlag(
+      await this.#invoke(commands.keepTaskUnshared, { taskId }),
+      taskId,
+      "kept",
+    );
+  }
   async setPinned(taskId: string, pinned: boolean) {
     return decodeTaskPinnedResult(
       await this.#invoke(commands.setTaskPinned, { taskId, pinned }),
@@ -156,6 +185,29 @@ export class TaskRequests {
    * `throughOrder` when given. The response must answer this connection and
    * request; the caller compares its security epoch.
    */
+  /** One page of what others wrote, of the version the view names. */
+  async sharedMessages(
+    taskId: string,
+    version: number,
+    from: number,
+  ): Promise<SharedMessagesPage> {
+    const key = this.#processIdentity();
+    const page = decodeSharedMessagesPage(
+      await this.#invoke(commands.readSharedMessages, {
+        ...key,
+        taskId,
+        version,
+        from,
+      }),
+      from,
+    );
+    if (page.generation !== key.generation || page.requestId !== key.requestId)
+      throw new RendererBridgeContractError(
+        "invalid_response",
+        "Shared messages page identity mismatch",
+      );
+    return page;
+  }
   async process(
     taskId: string,
     runId: string,

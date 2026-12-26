@@ -3,6 +3,7 @@ import type {
   AppSnapshot,
   ApprovalMode,
   InputDelivery,
+  MessageIdentity,
   ModelRef,
   RunInputSkillView,
   RunInputView,
@@ -51,6 +52,7 @@ import {
 import { newComposerOperationId, unscopedNewTaskDraftId } from "../drafts.ts";
 import { createTaskInputHistoryReader } from "../input-history.ts";
 import { queuedMessageEdit, type QueuedMessage } from "../message-queue.ts";
+import { draftWithReturned, returnedMessages } from "../returned-messages.ts";
 import {
   composerDraftHasContent,
   composerDraftText,
@@ -169,6 +171,12 @@ export type ComposerInput = {
       scope: string;
     },
   ): boolean;
+  /** The files kept of a sent message (app layer). */
+  messageFiles(
+    taskId: string,
+    message: MessageIdentity,
+    input: RunInputView,
+  ): ConversationFile[];
   /** The slash commands that act elsewhere: a new task, the compaction. */
   slash: { newTask(): void; compact(): void };
   /** Opens the unscoped new task's draft (App's navigation). */
@@ -416,6 +424,9 @@ export function useComposer(input: ComposerInput) {
     );
   const canSubmit =
     taskCanCompose &&
+    // Another application has the conversation, or its news is not here yet:
+    // writing goes on, only sending waits.
+    (newTaskDraftActive || activeTask?.sharing?.controls.send !== false) &&
     !handoffBlocksSubmission &&
     !checkingReferences &&
     composerContentReady &&
@@ -724,6 +735,65 @@ export function useComposer(input: ComposerInput) {
     await client.tasks.deleteInput(taskId, operationId).catch(() => undefined);
   }
 
+  /**
+   * Messages the Host gave back, because another application had written
+   * meanwhile or the model has no room for them, go back into the input, before what was typed since. As with a
+   * stopped message, the copy in the conversation goes only once the Host has
+   * recorded the draft: a failure in between leaves the text twice, never not
+   * at all.
+   */
+  const returnedToDraft = useRef(new Set<string>());
+  const returnFileRef = useRef<
+    (file: ConversationFile) => Promise<FileReferenceResult>
+  >(async () => "edit_unavailable");
+  const returned = newTaskDraftActive ? [] : returnedMessages(activeTask);
+  const returnedKey = returned
+    .map((record) => record.submission.operationId)
+    .join(",");
+  // A Skill's draft holds arguments, and takes no text before them: what comes
+  // back waits until it has gone.
+  const returnedReady =
+    returnedKey !== "" &&
+    taskDrafts.ready &&
+    !bridgeUnavailable &&
+    composerDraft.kind !== "skill";
+  useEffect(() => {
+    const taskId = activeTask?.id;
+    if (!returnedReady || !taskId) return;
+    const held = returnedToDraft.current;
+    const mark = (operationId: string) => `${taskId}:${operationId}`;
+    const waiting = returned.filter(
+      (record) => !held.has(mark(record.submission.operationId)),
+    );
+    const next = draftWithReturned(waiting, taskDrafts.getDraft(taskId));
+    if (!next) return;
+    for (const operationId of next.operationIds) held.add(mark(operationId));
+    void (async () => {
+      const recorded = await taskDrafts
+        .persistDraft(taskId, next.draft)
+        .catch(() => false);
+      if (!recorded) return;
+      // A refused message's files go in after its text, each a copy the Host
+      // makes of the one it kept. Until then, and for one that cannot be had
+      // any more, the draft says that they are to be chosen again.
+      for (const { refusedInput, input: sent, submission } of waiting)
+        if (refusedInput && next.operationIds.includes(submission.operationId))
+          for (const file of input.messageFiles(
+            taskId,
+            { kind: "submission", operationId: submission.operationId },
+            sent,
+          ))
+            await returnFileRef.current(file);
+      for (const operationId of next.operationIds)
+        await client.tasks
+          .deleteInput(taskId, operationId)
+          .catch(() => undefined);
+      await refreshSnapshot().catch(() => undefined);
+    })();
+    // The key names the messages; the rest of them follows the key.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [client, activeTask?.id, returnedKey, returnedReady]);
+
   function composerDraftFromRunInput(
     input: RunInputView,
   ): ComposerDraft | null {
@@ -945,6 +1015,7 @@ export function useComposer(input: ComposerInput) {
       signal,
     );
   }
+  returnFileRef.current = (file) => chooseConversationFile(file, file.name);
   const prepareFileReferenceRef = useRef(prepareFileReference);
   prepareFileReferenceRef.current = prepareFileReference;
   /** Sends the draft; `delivery` is the user's choice while a Run runs. */

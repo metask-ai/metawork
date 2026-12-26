@@ -380,6 +380,39 @@ test("continuing sends the sentence of the interface language, or shows why it c
   );
 });
 
+test("Continue waits on the card while the conversation takes no message, and goes once it does", async (ctx) => {
+  const ready = { ...notInstalled, phase: "ready", actions: [] };
+  const free = { ...request, canDecline: false, canContinue: true };
+  const held = {
+    ...free,
+    canContinue: false,
+    continueBlocker: "shared_conversation_unavailable",
+  };
+  const { rerender, sent } = await renderCard(ctx, {
+    component: ready,
+    request: held,
+  });
+  const why = translate("en-US", "office.request.conversation_held");
+  assert.deepEqual(buttons(), ["Continue"]);
+  assert.equal(button("Continue").disabled, true);
+  assert.ok(card().textContent.includes(why));
+  // Not what is said of a message that came back.
+  assert.ok(
+    !card().textContent.includes(
+      translate("en-US", "mutation.reason.shared_conversation_unavailable"),
+    ),
+  );
+  fireEvent.click(button("Continue"));
+  assert.deepEqual(sent, []);
+
+  rerender({ request: free });
+  assert.ok(!card().textContent.includes(why));
+  assert.equal(button("Continue").disabled, false);
+  fireEvent.click(button("Continue"));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0][3], "continue");
+});
+
 test("an answer the Host does not take says so, and a failed one too", async (ctx) => {
   let outcome = Promise.resolve({ accepted: false });
   const { refreshes, sent } = await renderCard(
