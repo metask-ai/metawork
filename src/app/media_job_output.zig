@@ -108,7 +108,7 @@ pub const Output = struct {
         if (std.Thread.getCurrentId() == self.main_thread_id) return .{ .failed = .unavailable };
         const receipt = self.save(reader, cancellation) catch |err| return .{ .failed = switch (err) {
             error.CleanupIncomplete => .cleanup_incomplete,
-            error.Cancelled => .cancelled,
+            error.Cancelled, error.Canceled => .cancelled,
             error.DownloadReadFailed => if (cancellation.isRequested()) .cancelled else .download_failed,
             error.InvalidFileSize => .invalid_response,
             error.OutOfMemory => .{ .output_failed = .resource },
@@ -135,10 +135,16 @@ pub const Output = struct {
         var temp_storage: [72]u8 = undefined;
         const temp = try std.fmt.bufPrint(&temp_storage, "{s}-{x}{s}.partial", .{ self.place.prefix, random, self.place.extension });
 
-        const file = try directory.createFile(self.io, temp, .{ .read = true, .exclusive = true, .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600) });
-        const created = file.stat(self.io) catch {
-            file.close(self.io);
-            return error.CleanupIncomplete;
+        const file, const created = made: {
+            // A stop between the two would leave a file nobody knows for ours.
+            const previous = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(previous);
+            const file = try directory.createFile(self.io, temp, .{ .read = true, .exclusive = true, .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600) });
+            const created = file.stat(self.io) catch {
+                file.close(self.io);
+                return error.CleanupIncomplete;
+            };
+            break :made .{ file, created };
         };
         const written = self.write(file, reader, cancellation);
         file.close(self.io);
