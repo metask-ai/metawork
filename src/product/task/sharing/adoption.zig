@@ -263,7 +263,7 @@ fn keepsOwn(input: Input) bool {
     // what is stored of those is their place.
     for (input.runs) |run| {
         const at = run.at orelse continue;
-        if (at >= input.own_count or !run.finished or run.retries or run.unbegun or isOutside(run)) continue;
+        if (at >= input.own_count or !run.finished or run.retries or isOutside(run) or passedOver(input, run)) continue;
         if (turnOf(input.turns, run) == null) return false;
     }
     return true;
@@ -280,7 +280,7 @@ fn shortenedTo(input: Input) ?u64 {
     var last: ?OwnRun = null;
     const end = for (input.runs) |run| {
         const at = run.at orelse continue;
-        if (!run.finished or run.retries or run.unbegun or isOutside(run)) continue;
+        if (!run.finished or run.retries or isOutside(run) or passedOver(input, run)) continue;
         // The first that is not there.
         if (run.copy != .saved or turnOf(input.turns, run) == null) break at;
         last = run;
@@ -308,6 +308,17 @@ fn questionBefore(input: Input, own_count: u64) ?u64 {
     const run = last orelse return null;
     if (!run.finished or run.at.? < input.placed_to) return null;
     return if (run.input == null and !run.retries) run.at.? else run.at.? + 1;
+}
+
+/// Whether nothing is to be looked for of `run`: AgentCore never had it, and the
+/// Run that took its place is known there by what was asked. Where that cannot
+/// be compared, whether others replaced it cannot be told either.
+fn passedOver(input: Input, run: OwnRun) bool {
+    if (run.unbegun) for (input.runs) |other| {
+        if (other.id == run.id or other.at != run.at or other.input == null or other.copy != .saved) continue;
+        if (turnOf(input.turns, other) != null) return true;
+    };
+    return false;
 }
 
 fn isOutside(run: OwnRun) bool {
@@ -604,6 +615,13 @@ test "each part of the conversation is shown once, and as whose it is" {
             .name = "the same, and others replaced the one that is in its place",
             .input = .{ .way = .transcript, .runs = &.{ ran(1, 0, .saved), unbegun(2, 2), ran(3, 2, .saved) }, .own_count = 4, .own_tail = .unknown, .count = 6, .turns = &.{ .{ .at = 0, .input = said(1) }, .{ .at = 2, .input = said(50) }, .{ .at = 4, .input = said(51) } }, .last_writer = .metacodes },
             .marks = &.{ .{ .run = 2, .copy = .left_out }, .{ .run = 3, .copy = .rewound } },
+            .segments = &.{.{ .after_run_id = 3, .first_message = 0, .last_message = 5, .kind = .metacodes }},
+            .drop = true,
+        },
+        .{
+            .name = "the same, and the one that is in its place cannot be compared",
+            .input = .{ .way = .transcript, .runs = &.{ ran(1, 0, .saved), unbegun(2, 2), attached(3, 2, .saved) }, .own_count = 4, .own_tail = .unknown, .count = 6, .turns = &.{ .{ .at = 0, .input = said(1) }, .{ .at = 2, .input = said(77) }, .{ .at = 4, .input = said(50) } }, .last_writer = .metacodes },
+            .marks = &.{.{ .run = 2, .copy = .left_out }},
             .segments = &.{.{ .after_run_id = 3, .first_message = 0, .last_message = 5, .kind = .metacodes }},
             .drop = true,
         },
