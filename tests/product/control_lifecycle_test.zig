@@ -17761,6 +17761,10 @@ const CrashProfileCase = enum { single_switch, round_trip, refresh_failure, no_s
 
 fn checkLiveApprovalCrash(case: CrashProfileCase) !void {
     fake_core.reset();
+    // Real Core announces every Run it admits, and that event wakes Control.
+    // A change asked for after the worker's handoff and before the Run enters
+    // Core is answered `busy`; this wake is what moves it on.
+    fake_core.input_enabled = true;
     fake_core.persist_synthetic_session_rule = true;
     fake_core.setCheckpointGeneration(1);
     var tmp = std.testing.tmpDir(.{});
