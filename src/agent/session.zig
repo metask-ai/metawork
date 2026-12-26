@@ -3336,7 +3336,7 @@ pub const Session = struct {
         transport_error: ?image_generation.TransportError = null,
         answered_with: ?image_generation.AnsweredWith = null,
         downloads: u8 = 0,
-        reason: ?image_generation.Reason = null,
+        facts: generate_image.Facts = .{},
     };
 
     pub fn executeImage(context: ?*anyopaque, raw_run: ?*const wire.RunContextV1, arguments: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
@@ -3361,7 +3361,7 @@ pub const Session = struct {
         const allocation = reservation.result orelse return self.staticImageFailure(run_id, result_out, outcome.failed);
         // The Host's own result buffer could not hold the answer: the model
         // hears the outcome is unknown, and the record says it was MetaWork's.
-        const encoded = generate_image.result(allocation[@sizeOf(ImageResultHeader)..], outcome, evidence.reason) catch
+        const encoded = generate_image.result(allocation[@sizeOf(ImageResultHeader)..], outcome, evidence.facts) catch
             return self.staticImageFailureRecorded(run_id, result_out, .outcome_unknown, .capacity);
         if (outcome == .saved) self.holdSavedOutput(generate_image.name, outcome.saved.pathView(), encoded);
         reservation.bytes -= allocation.len;
@@ -3449,7 +3449,7 @@ pub const Session = struct {
     fn performImage(self: *Session, arguments: wire.BytesViewV1, reservation: *ImageReservation, evidence: *ImageEvidence) image_generation.Outcome {
         const runtime = self.agent_runtime;
         const limits = self.imageLimits();
-        if (arguments.len > limits.prompt_bytes * 6 + 64) return .{ .failed = .invalid_arguments };
+        if (arguments.len > generate_image.maxArgumentsBytes(limits.prompt_bytes)) return .{ .failed = .invalid_arguments };
         const bytes = sdk.borrowedBytes(arguments) catch return .{ .failed = .invalid_arguments };
         self.lock();
         if (self.generationsEndedLocked()) {
@@ -3475,7 +3475,8 @@ pub const Session = struct {
             .transport_error = call.transport_error,
             .answered_with = call.answered_with,
             .downloads = call.downloads,
-            .reason = call.reason,
+            // The Run keeps its image binding until this callback returns.
+            .facts = .{ .reason = call.reason, .model = image.binding.model, .size = call.size },
         };
         self.image_calls.append(&call.node);
         self.generated += 1;
@@ -3494,15 +3495,15 @@ pub const Session = struct {
         reservation.bytes = limits.workingBytes();
         reservation.result = runtime.allocator.alloc(u8, @sizeOf(ImageResultHeader) + limits.result_bytes) catch
             return .{ .failed = .capacity };
-        const prompt = generate_image.prompt(runtime.allocator, bytes, limits.prompt_bytes) catch return .{ .failed = .invalid_arguments };
-        defer runtime.allocator.free(prompt);
+        const request = generate_image.request(runtime.allocator, bytes, limits.prompt_bytes) catch return .{ .failed = .invalid_arguments };
+        defer runtime.allocator.free(request.prompt);
         call.deadline_ns = std.Io.Timestamp.now(runtime.io, .awake).nanoseconds + @as(i96, limits.timeout_ms) * std.time.ns_per_ms;
         const watchdog = std.Thread.spawn(.{}, image_generation.Call.watchdog, .{&call}) catch return .{ .failed = .capacity };
         defer {
             call.finished.store(true, .release);
             watchdog.join();
         }
-        const outcome = image_generation.perform(runtime.allocator, image.transport, &image.binding, prompt, limits, &call);
+        const outcome = image_generation.perform(runtime.allocator, image.transport, &image.binding, request.prompt, request.size, limits, &call);
         saved = outcome == .saved;
         return outcome;
     }
@@ -5773,7 +5774,7 @@ test "an output receipt crosses only with the exact successful result of the cal
     const image = try OutputReceipt.init(@splat(1), "generated-images/real.jpg", facts);
     const delivered = try OutputReceipt.init(@splat(3), "outputs/final.docx", .{ .size_bytes = 9, .sha256 = @splat(4), .kind = .file, .modified_ns = 8 });
     var buffer: [4096]u8 = undefined;
-    const content = try generate_image.result(&buffer, .{ .saved = try image_generation.Receipt.init(image.pathView(), 123, .jpeg) }, null);
+    const content = try generate_image.result(&buffer, .{ .saved = try image_generation.Receipt.init(image.pathView(), 123, .jpeg) }, .{});
     var event: sdk.DecodedCoreEvent = .{ .known = .{ .tool_result = .{ .id = "call", .name = generate_image.name, .input = "{}", .content = content, .is_error = false } } };
     try std.testing.expect((try session.matchOutputs(event)) == null);
     try session.holdOutputsLocked(generate_image.name, content, &.{image});

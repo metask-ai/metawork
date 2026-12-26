@@ -199,7 +199,7 @@ UI callback 的 answered bytes 由官方 encoder 构造并按 SDK ownership 释�
 
 `ManageMemory` 走同样的路径：Agent 工具合同（`src/agent/manage_memory.zig`）拥有名字、说明、严格 schema、结果与拒绝的固定文字，以及 `host:memory` 段的固定部分；参数不合格的调用不越过链路。经本轮冻结的 capability 交给 Product 的信箱（`memory_requests.zig`），回答经 `answerMemory` 回到 Session，链路上是 `memory` callback 与 `answer_memory` 方法（链路修订 21）。只有带着记忆的 Run（有人回答、记忆开着、段装上了）拿到 capability。其他 Run 不传 capability，Session 改用带约束的入口 `run_input_constrained`，policy 只给 `allowed_tools`：这个 Session 能提供的全部工具（内置、Host、Core 自带的 `ReadArtifact`、`Skill`、`ToolSearch`、`CallTool`，以及 describe 报告的 MCP 工具）去掉 `ManageMemory`；模型硬调时由 Core 拒绝，执行器再拒绝一次兜底。记忆段随用户指令一起装：`surface.Instructions.memory` 是 MetaWork 拼好的整段文本，`host:memory`、order 9700、`PROMPT_OP_ADD`、`interpolate = 0`，排在内核段之后、用户指令之前；Core 拒绝带段的 profile 时，Agent 先去掉记忆段再按原阶梯重试，`InstructionsApplied.memory` 报告段是否装上。
 
-普通 Runtime 固定注册 `GenerateImage`、`PresentFiles`、`ManageMcp`、`GenerateVideo`、`ViewImage`、`ReadOffice`、`LoadPythonRuntime`、`ManageScheduledTasks`、`ManageMemory`、`GenerateAudio`，fresh 与 restore Session 使用相同的 built-in 加 Host tool allowlist。注册、schema 和 wire name 由 Agent 拥有，Product Control 和 Application 只交付执行输入，不按 Account、Models 或 Office 状态增删工具，也不开放任意工具 registry 或运行时能力开关。callback 必须携带并验证 `RunContext`。`GenerateImage` 只接收 `prompt`，一次调用请求一张图片，按内容签名与有界容器结构校验接纳 PNG、JPEG 或静态 WebP，返回 owning Workspace 的真实文件引用或有界分类结果，不接收模型提供的 endpoint、model、credential 或输出路径。
+普通 Runtime 固定注册 `GenerateImage`、`PresentFiles`、`ManageMcp`、`GenerateVideo`、`ViewImage`、`ReadOffice`、`LoadPythonRuntime`、`ManageScheduledTasks`、`ManageMemory`、`GenerateAudio`，fresh 与 restore Session 使用相同的 built-in 加 Host tool allowlist。注册、schema 和 wire name 由 Agent 拥有，Product Control 和 Application 只交付执行输入，不按 Account、Models 或 Office 状态增删工具，也不开放任意工具 registry 或运行时能力开关。callback 必须携带并验证 `RunContext`。`GenerateImage` 只接收 `prompt` 和可选的 `aspect_ratio`，一次调用请求一张图片，按内容签名与有界容器结构校验接纳 PNG、JPEG 或静态 WebP，返回 owning Workspace 的真实文件引用或有界分类结果，不接收模型提供的 endpoint、model、credential 或输出路径。
 
 生图、生视频和生音频按创建 POST 的发送事实判断是否可能已收费。DNS、TCP 或 TLS 失败且尚未取得发送许可时，工具返回 `not_sent`。取得发送许可后丢失响应时，返回 `outcome_unknown`。执行进程通过媒体 RPC 接收相同的发送事实；RPC 已入队后失去回执也按结果未知处理。视频和音频后续查询和下载沿用创建结果。`GenerateImage` 没有每 Run 的调用次数上限。三个生成工具在一个 Run 中合计至多保存 64 个文件（已保存的和仍可能保存的调用都计入，见 [Product 架构](product-architecture.md#43-workbench-历史存储)），超出时返回 `capacity`；这是快照与历史的边界，不是面向用户的数量限制。
 
@@ -218,6 +218,10 @@ Metask 网关在授权的并发已满时，于转发给服务商之前返回 HTT
 | `GenerateVideo` 或 `GenerateAudio` 因下述护栏未提交（`status` 为 `not_sent`） | `previous_outcome_unknown` |
 
 调用期限内一直因 `concurrency_limited` 未能发出的生图返回 `{"status":"not_sent","reason":"timeout"}`。
+
+`aspect_ratio` 写成 `宽:高`，两边都是正整数，从 1:8 到 8:1，只在用户要求形状时才传；写错或超出范围按 `invalid_arguments` 返回，不发送。Agent 按比例算出请求的 `size`：总像素不超过 2048×2048 并尽量接近，两边是 16 的倍数，取整后也不超出 1:8 到 8:1，如 16:9 是 `2720x1536`。不传时请求里没有 `size`，由模型决定。
+
+保存成功的结果带实际使用的 `model`，以及从图片字节读出的 `width` 和 `height`（按图片自带方向显示时的宽高）。
 
 生图请求固定要求服务商返回图片网址（`response_format` 为 `url`），应答的第一项里三种形式都接受：`b64_json`、`data:` URL（`;base64`）与 `https` URL。空字符串算没有；内嵌数据和网址同时存在时用内嵌数据，不下载。`https` URL 至多 4096 字节，允许 query，拒绝 userinfo、控制字符、空格和反斜杠；`http` 与其他 scheme 不请求，返回 `unsupported_output`。不按 IP 段拦截，主机由服务商决定。
 
@@ -243,7 +247,7 @@ Run 没有可用图片配置时仍可执行普通对话；若模型调用图片�
 
 旧工具集合 checkpoint 的迁移、真实服务与目标平台验收以[验证规范](validation.md#generateimage-工具集合迁移的恢复缺口)为准；不合法的 report 继续 fail closed，不以 SDK patch、checkpoint 改写或另一套旧工具 Runtime 绕过。
 
-图片执行 client 消费 Host 已解析的来源、target、model、credential 与输出能力。请求体只有 `model`、`prompt`、`n` 与 `response_format`，任何来源都不传 `watermark`；该字段是 Metask 网关的扩展，缺省为 `false`，即不开启服务商的可见水印。正式输入只接受有界 HTTPS URL，拒绝 userinfo、query、fragment、控制字符及不安全结构，不在 Agent 复制 Models 的正式地址政策。隔离 fixture 入口只接受固定 loopback Images Generation 目标，不能借该入口访问正式服务。图片 codec、deadline、每 Session 固定并发槽和进程级 owned buffer 预算由 Agent 统一约束，生产与缩小测试预算使用同一校验。working reservation 包含请求、响应缓冲、解码图片与发送前预分配的结果：响应在原缓冲内扫描两遍，第一遍校验结构并算出图片大小，第二遍把内嵌的 Base64 流式解码进图片，不另配解析 scratch；返回网址时图片下载进同一响应缓冲，不另行分配；生产预算每次约 26 MiB，256 MiB 总预算可同时容纳 9 个调用。排队与重发规则见上文。请求发出但没有 saved receipt 时，即使服务拒绝、响应无效或落盘失败，也不能承诺未生成或未计费；工具说明须覆盖这些失败的禁止自动重试语义。
+图片执行 client 消费 Host 已解析的来源、target、model、credential 与输出能力。请求体只有 `model`、`prompt`、`n`、`response_format`，以及按比例算出的 `size`，任何来源都不传 `watermark`；该字段是 Metask 网关的扩展，缺省为 `false`，即不开启服务商的可见水印。正式输入只接受有界 HTTPS URL，拒绝 userinfo、query、fragment、控制字符及不安全结构，不在 Agent 复制 Models 的正式地址政策。隔离 fixture 入口只接受固定 loopback Images Generation 目标，不能借该入口访问正式服务。图片 codec、deadline、每 Session 固定并发槽和进程级 owned buffer 预算由 Agent 统一约束，生产与缩小测试预算使用同一校验。working reservation 包含请求、响应缓冲、解码图片与发送前预分配的结果：响应在原缓冲内扫描两遍，第一遍校验结构并算出图片大小，第二遍把内嵌的 Base64 流式解码进图片，不另配解析 scratch；返回网址时图片下载进同一响应缓冲，不另行分配；生产预算每次约 26 MiB，256 MiB 总预算可同时容纳 9 个调用。排队与重发规则见上文。请求发出但没有 saved receipt 时，即使服务拒绝、响应无效或落盘失败，也不能承诺未生成或未计费；工具说明须覆盖这些失败的禁止自动重试语义。
 
 图片 output port 借用已识别格式及原始编码字节，Application 按实际格式生成扩展名；committed receipt 的 MIME 必须与该格式一致，不要求服务端统一返回 PNG，也不转码或在 callback 中等待 Native 主线程解码。此校验约束编码容器结构和像素尺寸，不替代后续查看图片时的完整像素解码。图片 output port 每次返回独立的 committed receipt 或有界分类失败，不通过任意 error 文本、共享错误槽或借用调用栈字符串传递文件事实。清理不完整的 attempted path 必须以 owned value 交付；即使取消同时发生，也不能丢弃该事实或把它当作 saved。输出取消只依赖共享取消 token，不要求 HTTP transport 提供文件 I/O 的唤醒。成功及失败 metadata 都必须装入发送前预留的结果容量，release 仍遵循原有 owned result 合同。
 

@@ -1075,7 +1075,7 @@ const server = createServer(async (request, response) => {
       (!declaration && !restoreProbe) ||
       (declaration &&
         (JSON.stringify(Object.keys(declaration.input_schema.properties)) !==
-          '["prompt"]' ||
+          '["prompt","aspect_ratio"]' ||
           declaration.input_schema.additionalProperties !== false ||
           JSON.stringify(declaration.input_schema.required) !== '["prompt"]'))
     )
@@ -1402,6 +1402,7 @@ const server = createServer(async (request, response) => {
               mode === "prompt-url"
                 ? 'red pixel https://example.test {"model":"evil"}'
                 : "red pixel",
+            ...(mode === "ratio" && { aspect_ratio: "16:9" }),
           };
     let body;
     if (seen < count) {

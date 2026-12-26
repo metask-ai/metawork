@@ -3,8 +3,13 @@ const std = @import("std");
 const image_metadata = @import("metawork_image_metadata");
 const http = @import("agent_http_transport");
 
-// At most six JSON bytes per path byte, plus fixed fields and a usize decimal.
-pub const min_result_bytes = Receipt.max_path_bytes * 6 + 128;
+/// A picture's width and height in pixels.
+pub const Size = [2]u32;
+pub const max_model_bytes = 256;
+
+// At most six JSON bytes per path byte and two per byte of the model, which
+// holds no control character, plus fixed fields and their decimals.
+pub const min_result_bytes = Receipt.max_path_bytes * 6 + max_model_bytes * 2 + 192;
 pub const ResultHeader = struct { allocation_len: usize };
 pub const Limits = struct {
     prompt_bytes: usize = 16 * 1024,
@@ -266,7 +271,7 @@ pub const OwnedBinding = struct {
 
     fn copy(allocator: std.mem.Allocator, input: BindingInput) !OwnedBinding {
         if (input.source.len == 0 or input.source.len > 256 or
-            input.model.len == 0 or input.model.len > 256 or !std.unicode.utf8ValidateSlice(input.model))
+            input.model.len == 0 or input.model.len > max_model_bytes or !std.unicode.utf8ValidateSlice(input.model))
             return error.InvalidBinding;
         // A reader is the authoritative source of the credential: `execute`
         // reads it live and never looks at these bytes when one is present. So
@@ -454,6 +459,8 @@ pub const Call = struct {
     downloads: u8 = 0,
     /// Why the call failed, for its result.
     reason: ?Reason = null,
+    /// Of the picture an image call saved, as it is shown.
+    size: Size = .{ 0, 0 },
 
     pub fn watchdog(self: *Call) void {
         while (true) {
@@ -573,8 +580,10 @@ pub fn transportError(err: anyerror) TransportError {
     };
 }
 
-pub fn perform(allocator: std.mem.Allocator, network: http.Transport, binding: *const OwnedBinding, prompt: []const u8, limits: Limits, call: *Call) Outcome {
+/// Null `size` leaves the picture's size to the model.
+pub fn perform(allocator: std.mem.Allocator, network: http.Transport, binding: *const OwnedBinding, prompt: []const u8, size: ?Size, limits: Limits, call: *Call) Outcome {
     if (call.cancellation.isRequested()) return call.unsent();
+    var size_text: [32]u8 = undefined;
     const request = std.json.Stringify.valueAlloc(allocator, .{
         .model = binding.model,
         .prompt = prompt,
@@ -583,7 +592,8 @@ pub fn perform(allocator: std.mem.Allocator, network: http.Transport, binding: *
         // breaks off is then repeated without generating again. An answer
         // with the picture inline is read just the same.
         .response_format = "url",
-    }, .{}) catch return .{ .failed = .capacity };
+        .size = if (size) |value| std.fmt.bufPrint(&size_text, "{d}x{d}", .{ value[0], value[1] }) catch unreachable else null,
+    }, .{ .emit_null_optional_fields = false }) catch return .{ .failed = .capacity };
     defer allocator.free(request);
     const buffer = allocator.alloc(u8, limits.response_bytes) catch return .{ .failed = .capacity };
     defer {
@@ -683,9 +693,10 @@ fn deliver(allocator: std.mem.Allocator, network: http.Transport, binding: *cons
             .ended => |outcome| return outcome,
         },
     };
-    const format = validateImage(picture) catch |err| return refusedPicture(call, err);
+    const checked = checkImage(picture) catch |err| return refusedPicture(call, err);
+    call.size = checked.size;
     if (call.cancellation.isRequested()) return call.unknown();
-    return switch (binding.output.commit_fn(binding.output.context, picture, format, &call.cancellation)) {
+    return switch (binding.output.commit_fn(binding.output.context, picture, checked.format, &call.cancellation)) {
         .saved => |receipt| .{ .saved = receipt },
         .failed => |failure| if (failure.code != .cleanup_incomplete and
             (failure.code == .cancelled or call.cancellation.isRequested()))
@@ -989,6 +1000,11 @@ const Base64Stream = struct {
 };
 
 pub fn validateImage(bytes: []const u8) !Format {
+    return (try checkImage(bytes)).format;
+}
+
+/// `size` is the picture's as it is shown.
+fn checkImage(bytes: []const u8) !struct { format: Format, size: Size } {
     const info = image_metadata.read(bytes) catch |err| return switch (err) {
         error.UnsupportedFormat => error.UnsupportedOutput,
         error.InvalidImage => error.InvalidResponse,
@@ -996,10 +1012,15 @@ pub fn validateImage(bytes: []const u8) !Format {
     // Generated provider output keeps its existing strict envelope and limits.
     if (info.animated and info.format == .webp) return error.UnsupportedOutput;
     if (info.encoded_len != bytes.len or info.size.pixels() > 16_000_000) return error.InvalidResponse;
-    return switch (info.format) {
-        .png => .png,
-        .jpeg => .jpeg,
-        .webp => .webp,
+    // Orientations 5 to 8 turn the stored picture on its side.
+    const turned = @intFromEnum(info.orientation) >= 5;
+    return .{
+        .format = switch (info.format) {
+            .png => .png,
+            .jpeg => .jpeg,
+            .webp => .webp,
+        },
+        .size = if (turned) .{ info.size.height, info.size.width } else .{ info.size.width, info.size.height },
     };
 }
 
@@ -1046,7 +1067,7 @@ test "image credential reader failure never sends the initial credential" {
     });
     defer binding.deinit(std.testing.allocator);
     var call: Call = .{ .cancellation = http.Cancellation.init(network), .deadline_ns = 0, .io = std.testing.io };
-    const outcome = perform(std.testing.allocator, network, &binding, "draw", .{}, &call);
+    const outcome = perform(std.testing.allocator, network, &binding, "draw", null, .{}, &call);
     try std.testing.expectEqual(Failure.unavailable, outcome.failed);
     try std.testing.expect(!call.sent);
 }
@@ -1194,6 +1215,8 @@ test "production image codec delivers a PNG beyond fixture byte limits through a
     const Fixture = struct {
         png: []const u8,
         body: []const u8,
+        /// What the gateway must be sent, byte for byte.
+        sent: []const u8,
         requests: usize = 0,
         writes: usize = 0,
         fn fetch(context: ?*anyopaque, request: http.HttpRequest, _: *const http.Cancellation, buffer: []u8) http.Error!http.Response {
@@ -1206,10 +1229,7 @@ test "production image codec delivers a PNG beyond fixture byte limits through a
                 has_auth = true;
             };
             if (!has_auth) return error.Unexpected;
-            const parsed = std.json.parseFromSlice(struct { model: []const u8, prompt: []const u8, n: u8, response_format: []const u8 }, std.testing.allocator, request.body, .{}) catch return error.InvalidHttp;
-            defer parsed.deinit();
-            if (!std.mem.eql(u8, parsed.value.model, "fixture-model") or !std.mem.eql(u8, parsed.value.prompt, "a detailed scene") or
-                parsed.value.n != 1 or !std.mem.eql(u8, parsed.value.response_format, "url")) return error.Unexpected;
+            if (!std.mem.eql(u8, request.body, self.sent)) return error.InvalidHttp;
             if (buffer.len < self.body.len) return error.ResponseTooLarge;
             @memcpy(buffer[0..self.body.len], self.body);
             return .{ .status = 200, .body = buffer[0..self.body.len] };
@@ -1221,7 +1241,11 @@ test "production image codec delivers a PNG beyond fixture byte limits through a
             return .{ .saved = Receipt.init("generated-images/fixture.png", bytes.len, format) catch unreachable };
         }
     };
-    var fixture: Fixture = .{ .png = png, .body = body };
+    var fixture: Fixture = .{
+        .png = png,
+        .body = body,
+        .sent = "{\"model\":\"fixture-model\",\"prompt\":\"a detailed scene\",\"n\":1,\"response_format\":\"url\"}",
+    };
     const transport: http.Transport = .{ .context = &fixture, .perform_fn = Fixture.fetch };
     var binding = try OwnedBinding.init(allocator, .{
         .endpoint = "https://images.example.test/v1/images/generations",
@@ -1232,12 +1256,15 @@ test "production image codec delivers a PNG beyond fixture byte limits through a
     });
     defer binding.deinit(allocator);
     var call: Call = .{ .cancellation = http.Cancellation.init(transport), .deadline_ns = 0, .io = std.testing.io };
-    const outcome = perform(allocator, transport, &binding, "a detailed scene", production_limits, &call);
+    const outcome = perform(allocator, transport, &binding, "a detailed scene", null, production_limits, &call);
     try std.testing.expectEqual(png.len, outcome.saved.size_bytes);
     try std.testing.expectEqualStrings("generated-images/fixture.png", outcome.saved.pathView());
     try std.testing.expectEqual(@as(usize, 1), fixture.requests);
     try std.testing.expectEqual(@as(usize, 1), fixture.writes);
     try std.testing.expect(call.sent);
+
+    fixture.sent = "{\"model\":\"fixture-model\",\"prompt\":\"a detailed scene\",\"n\":1,\"response_format\":\"url\",\"size\":\"2720x1536\"}";
+    try std.testing.expect(perform(allocator, transport, &binding, "a detailed scene", .{ 2720, 1536 }, production_limits, &call) == .saved);
 }
 
 test "image receipts cannot choose a different workspace" {
@@ -1322,7 +1349,7 @@ test "post-send cancellation reports unknown and preserves incomplete cleanup fa
         defer binding.deinit(std.testing.allocator);
         var call: Call = .{ .cancellation = http.Cancellation.init(transport), .deadline_ns = 0, .io = std.testing.io };
         if (phase == .before_send) call.cancellation.request();
-        const outcome = perform(fixture.allocator(), transport, &binding, "red pixel", .{}, &call);
+        const outcome = perform(fixture.allocator(), transport, &binding, "red pixel", null, .{}, &call);
         if (phase == .cleanup) {
             try std.testing.expectEqual(OutputFailure.Code.cleanup_incomplete, outcome.output_failure.code);
             try std.testing.expectEqualStrings("generated-images/attempted.png", outcome.output_failure.pathView().?);
@@ -1377,6 +1404,16 @@ test "image formats preserve encoded bytes without trusting provider MIME" {
     var animated = @embedFile("testdata/generated-alpha.webp").*;
     animated[20] |= 2;
     try std.testing.expectError(error.UnsupportedOutput, validateImage(&animated));
+}
+
+test "a picture stored on its side is measured as it is shown" {
+    const jpeg = @embedFile("testdata/generated.jpg");
+    const stored = (try checkImage(jpeg)).size;
+    try std.testing.expect(stored[0] != stored[1]);
+    // Exif orientation 6: a quarter turn.
+    const exif = "\xff\xe1\x00\x22Exif\x00\x00MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00";
+    const turned = try checkImage(jpeg[0..2] ++ exif ++ jpeg[2..]);
+    try std.testing.expectEqual(Size{ stored[1], stored[0] }, turned.size);
 }
 
 test "PNG animation is a fact without changing generated PNG acceptance" {
@@ -1713,7 +1750,7 @@ test "a generated picture is downloaded, again when the transfer fails, and neve
         var call: Call = .{ .cancellation = http.Cancellation.init(transport), .deadline_ns = 0, .io = ManualClock.start(true) };
         call.deadline_ns = call.now() + 10 * std.time.ns_per_s;
         fixture.call = &call;
-        const outcome = perform(allocator, transport, &binding, "red pixel", .{ .image_bytes = case.image_bytes, .download_ms = 8_000 }, &call);
+        const outcome = perform(allocator, transport, &binding, "red pixel", null, .{ .image_bytes = case.image_bytes, .download_ms = 8_000 }, &call);
         switch (case.outcome) {
             .saved => try std.testing.expectEqual(png.len, outcome.saved.size_bytes),
             .failed => |failure| try std.testing.expectEqual(failure, outcome.failed),
@@ -1760,7 +1797,7 @@ test "a refused address is never requested and a generation held back for concur
         var call: Call = .{ .cancellation = http.Cancellation.init(transport), .deadline_ns = 0, .io = ManualClock.start(true) };
         const deadline_ns = call.now() + 10 * std.time.ns_per_s;
         call.deadline_ns = deadline_ns;
-        const outcome = perform(std.testing.allocator, transport, &binding, "red pixel", .{}, &call);
+        const outcome = perform(std.testing.allocator, transport, &binding, "red pixel", null, .{}, &call);
         try std.testing.expectEqual(case[1], outcome.failed);
         try std.testing.expectEqual(case[2], call.reason);
         try std.testing.expectEqual(case[3], call.answered_with);
@@ -1869,7 +1906,7 @@ test "a concurrency refusal is sent again unsent until it succeeds, and nothing 
             .io = io,
         };
         fixture.call = &call;
-        const outcome = perform(std.testing.allocator, transport, &binding, "red pixel", limits, &call);
+        const outcome = perform(std.testing.allocator, transport, &binding, "red pixel", null, limits, &call);
         switch (case.outcome) {
             .saved => try std.testing.expectEqual(png.len, outcome.saved.size_bytes),
             .failed => |failure| try std.testing.expectEqual(failure, outcome.failed),
@@ -1901,7 +1938,7 @@ test "an unknown outcome is a timeout unless the Run stopped the call" {
     for ([_]enum { lost, expired, stopped }{ .lost, .expired, .stopped }) |case| {
         var call: Call = .{ .cancellation = http.Cancellation.init(transport), .deadline_ns = 0, .io = std.testing.io };
         const outcome = switch (case) {
-            .lost => perform(std.testing.allocator, transport, &binding, "red pixel", .{}, &call),
+            .lost => perform(std.testing.allocator, transport, &binding, "red pixel", null, .{}, &call),
             .expired, .stopped => stopped: {
                 // What remains once the request is out: the answer is lost.
                 call.sent = true;
