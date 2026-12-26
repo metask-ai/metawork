@@ -1279,6 +1279,11 @@ test("that nothing was sent is told again after it was dismissed and another eff
       .querySelector(`button[aria-label="${t("feedback.dismiss")}"]`),
   );
   await until(() => nothingSent() === 0, "the dismissed notice to go");
+  // The input has the focus back a frame later, and would take the next key.
+  await until(
+    () => document.activeElement === composerInput(),
+    "the input to have the focus",
+  );
   await refuseEffort(2);
   await giveBack("two", 2);
 });
