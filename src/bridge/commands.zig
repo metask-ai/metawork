@@ -15,6 +15,7 @@ pub const window_chrome_control = "metawork.host.windowChrome.control";
 pub const window_chrome_disconnect = "metawork.host.windowChrome.disconnect";
 pub const open_external_link = "metawork.host.links.openExternal";
 pub const web_page_open = "metawork.host.webPages.open";
+pub const web_page_open_file = "metawork.host.webPages.openFile";
 pub const web_page_place = "metawork.host.webPages.place";
 pub const web_page_act = "metawork.host.webPages.act";
 pub const web_page_close = "metawork.host.webPages.close";
@@ -185,6 +186,7 @@ pub const product = [_][]const u8{
     window_chrome_disconnect,
     open_external_link,
     web_page_open,
+    web_page_open_file,
     web_page_place,
     web_page_act,
     web_page_close,

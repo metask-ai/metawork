@@ -63,6 +63,11 @@ export type FileMenuHandler = {
 const FileMenuHandlerContext = createContext<FileMenuHandler | null>(null);
 export const FileMenuProvider = FileMenuHandlerContext.Provider;
 
+/** What performs the actions of a file's menu; null without one. */
+export function useFileMenuHandler(): FileMenuHandler | null {
+  return useContext(FileMenuHandlerContext);
+}
+
 export type OpenFileMenu = (
   file: MenuFile,
   event: ContextMenuEvent,

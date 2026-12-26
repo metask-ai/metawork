@@ -216,9 +216,19 @@ pub const ActionBlocker = enum {
 /// Where opening a Workspace file by its name hands it. One rule decides it
 /// for the projection and for the action the projection offers.
 pub const FileOpenKind = enum { browser, default_app };
+/// What a Workspace's root is. An HTML file directly in it opens by this.
+pub const RootKind = enum {
+    /// A directory the user chose: the file is all its page may read.
+    chosen,
+    /// A directory MetaWork made for one Task: its page may read all of it,
+    /// as it may of any folder.
+    own,
+};
 pub const FileOpen = struct {
     context: *anyopaque,
-    kind_fn: *const fn (*anyopaque, []const u8) ?FileOpenKind,
+    kind_fn: *const fn (*anyopaque, RootKind, []const u8) ?FileOpenKind,
+    /// Of the Workspace of the Task projected.
+    root: RootKind = .chosen,
 };
 
 pub const Input = struct {
@@ -1516,7 +1526,7 @@ fn writeOutputRecord(writer: *std.Io.Writer, text: TextProjection, id: [16]u8, o
     writer.print("{{\"id\":\"{s}\"", .{std.fmt.bytesToHex(id, .lower)}) catch return error.SnapshotTooLarge;
     if (placement.run_id) |run_id| writer.print(",\"runId\":\"{d}\"", .{run_id}) catch return error.SnapshotTooLarge;
     if (placement.updated) writer.writeAll(",\"updated\":true") catch return error.SnapshotTooLarge;
-    if (file_open) |open| if (!hidden) if (open.kind_fn(open.context, output.locator)) |kind|
+    if (file_open) |open| if (!hidden) if (open.kind_fn(open.context, open.root, output.locator)) |kind|
         writer.print(",\"open\":\"{s}\"", .{@tagName(kind)}) catch return error.SnapshotTooLarge;
     writer.writeAll(",\"displayPath\":") catch return error.SnapshotTooLarge;
     try text.writeJson(writer, if (hidden) "" else output.locator);

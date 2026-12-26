@@ -11,6 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const settings = @import("app_settings");
+const web_sites = @import("app_web_site_registry");
 const memory = @import("metawork_product_memory").format;
 const providers = @import("product_models_providers");
 const models = @import("product_models_runtime");
@@ -114,6 +115,20 @@ test "the released automatic Workspace place is kept" {
             return workspace.encode(try arena.alloc(u8, workspace.max_store_bytes), &configuration);
         }
     }.save, &.{});
+}
+
+test "the released ports of local web sites are kept" {
+    const save = struct {
+        fn save(arena: Allocator, bytes: []const u8) ![]const u8 {
+            const registry = try web_sites.Registry.decode(arena, .{ .first = 20000, .last = 29999 }, bytes);
+            return registry.encode(arena);
+        }
+    }.save;
+    // An absolute path is one only on its own system. 0.3.10 knew sites of
+    // whole folders only.
+    const system = if (builtin.os.tag == .windows) "windows" else "posix";
+    try expectKept("web-sites-1." ++ system ++ ".json", save, &.{});
+    try expectKept("web-sites-1-files." ++ system ++ ".json", save, &.{});
 }
 
 test "released drafts are kept" {

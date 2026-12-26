@@ -4254,17 +4254,26 @@ test("Native SDK use needs no compatibility seam", () => {
   ])
     assert.ok(!existsSync(new URL(path, root)), `retired: ${path}`);
   assert.doesNotMatch(read("build.zig"), /test-installed-host/);
-  // HTML outputs go to the default browser. One in the Workspace root goes
-  // as a file, through Runtime.defaultApp and Runtime.openPath. One in a
-  // folder goes as its local web site, through the system opener and only
-  // with the URL the site owner built: http://127.0.0.1:<port>/<name>.
+  // An HTML file opened in the default browser goes as its local web site,
+  // through the system opener and only with the URL the site owner built:
+  // http://127.0.0.1:<port>/<name>. Only from the root of a directory the
+  // user chose does it go as a file, through Runtime.defaultApp and
+  // Runtime.openPath.
+  const asSite = read("src/app/platform.zig").match(
+    /\n {4}fn opensAsSite\([\s\S]*?\n {4}\}\n/,
+  )?.[0];
+  assert.ok(asSite);
+  assert.match(
+    asSite,
+    /return root == \.own or std\.mem\.indexOfScalar\(u8, relative, '\/'\) != null;/,
+  );
   const platformAdapter = read("src/app/platform.zig");
   assert.doesNotMatch(
     platformAdapter,
     /AssocQueryString|ShellExecute|LSCopyDefaultApplication|LSOpenFromURLSpec|metawork_output_browser_handoff/,
   );
   const browserOpen = platformAdapter.match(
-    /\.browser => if \(inFolder\(self\.relative\)\) try self\.openSite\(\) else \{[\s\S]*?\n {16}\},/,
+    /\.browser => if \(opensAsSite\(self\.root_kind, self\.relative\)\) try self\.openSite\(\) else \{[\s\S]*?\n {16}\},/,
   )?.[0];
   assert.ok(browserOpen);
   assert.match(
@@ -4284,13 +4293,39 @@ test("Native SDK use needs no compatibility seam", () => {
     siteOpen,
     /openPath|defaultApp|directoryFileUrl|absolutePath|nativePath|"http/,
   );
-  // The adapter activates a site in that one place, with what its worker
+  // The Task panel's web pages take it from the same site, and are the only
+  // other place one goes: the adapter hands them the site and no URL.
+  const sitePage = platformAdapter.match(
+    /\n {8}fn showIn\(self: \*FileEffect, [\s\S]*?\n {8}\}\n/,
+  )?.[0];
+  assert.ok(sitePage);
+  assert.match(
+    sitePage,
+    /output_file\.revalidateName\([\s\S]*sites\.activate\(site\);\s*pages\.openFile\(page\.id, page\.bounds, site, self\.relative\)/,
+  );
+  assert.doesNotMatch(
+    sitePage,
+    /openExternalUrl|openPath|absolutePath|\.url\(\)|"http/,
+  );
+  // The adapter activates a site in those two places, with what its worker
   // prepared; the URL is built only from the site owner's port and the name
   // the request rules accept.
-  assert.equal([...platformAdapter.matchAll(/\.activate\(/g)].length, 1);
+  assert.equal([...platformAdapter.matchAll(/\.activate\(/g)].length, 2);
   assert.match(
     platformAdapter,
-    /self\.site = try sites\.prepare\(self\.root, self\.relative, cancelled\)/,
+    /self\.site = try sites\.prepare\(self\.root, self\.root_kind, self\.relative, cancelled\)/,
+  );
+  // What a Workspace's root is, and so how an HTML file in it opens and how
+  // much of it a site serves, is Product's to say from the Workspace's kind.
+  // The Renderer names none.
+  assert.match(
+    read("src/product/control/files.zig"),
+    /fn rootKindOf\(kind: product_workspace\.Kind\) control_ports\.RootKind \{\s*return switch \(kind\) \{\s*\.automatic => \.own,\s*\.manual => \.chosen,/,
+  );
+  assert.doesNotMatch(
+    read("src/bridge/dispatcher.zig").split(/\ntest "/u, 1)[0] +
+      read("src/bridge/handlers.zig"),
+    /RootKind|root_kind|own_root/,
   );
   // What the files run, before their tests.
   const production = (file) =>
@@ -4322,8 +4357,15 @@ test("Native SDK use needs no compatibility seam", () => {
   );
   // The Bridge and the Renderer never name a site, its port or its URL.
   assert.doesNotMatch(
-    read("src/bridge/dispatcher.zig") + read("src/bridge.zig"),
+    read("src/bridge/dispatcher.zig") +
+      read("src/bridge/web_page.zig") +
+      read("src/bridge.zig"),
     /web_site|WebSite|web-sites/,
+  );
+  // Of a page on its own site Application reports the file alone.
+  assert.match(
+    read("src/app/web_pages.zig"),
+    /\.address = if \(shown == null\) address else null,\s*\.file = shown,/,
   );
   // The WebView engine comes from the SDK, no process reads the system
   // language, and ⌘Q is an ordinary shutdown.
@@ -5101,13 +5143,15 @@ test("only Application's web pages are child WebViews, without a Bridge", () => 
       /pub const WebPage\w+ = struct \{([^}]*)\};/gu,
     ),
   ];
-  assert.equal(requests.length, 5);
+  assert.equal(requests.length, 6);
   for (const [, fields] of requests)
     for (const [, field] of fields.matchAll(/(\w+):/gu))
       assert.ok(
         [
           "generation",
+          "operationId",
           "pageId",
+          "target",
           "url",
           "bounds",
           "action",

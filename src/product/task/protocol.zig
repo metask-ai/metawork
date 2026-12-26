@@ -224,6 +224,7 @@ pub const ProjectionAuthority = struct {
     checkpoint_store_ready: bool,
     execution_admission: task_recovery.ExecutionAdmission,
     workspace_identity_exact: bool,
+    workspace_root: task_view.RootKind = .chosen,
     automatic_owner_exact: bool,
     /// What the Agent answers about one more Session for this Task. Whether
     /// that is enough is Task's to decide.

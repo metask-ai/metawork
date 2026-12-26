@@ -86,6 +86,7 @@
             .{ .name = "metawork.host.windowChrome.disconnect", .origins = .{"zero://app"} },
             .{ .name = "metawork.host.links.openExternal", .origins = .{"zero://app"} },
             .{ .name = "metawork.host.webPages.open", .origins = .{"zero://app"} },
+            .{ .name = "metawork.host.webPages.openFile", .origins = .{"zero://app"} },
             .{ .name = "metawork.host.webPages.place", .origins = .{"zero://app"} },
             .{ .name = "metawork.host.webPages.act", .origins = .{"zero://app"} },
             .{ .name = "metawork.host.webPages.close", .origins = .{"zero://app"} },

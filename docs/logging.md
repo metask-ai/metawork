@@ -312,7 +312,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 - 更新只记 SDK 明确给出的事实。Application 挂在 SDK 更新引擎上的只读观察者在状态的 `state`、`version`、`error`、`reason`、`authorization` 任一变化时记一条 `update.state`，另带 `installed` 和 `channel`；`state = error` 记 warn，其余记 info。`authorization` 是 SDK 的 `required`/`pending`，表示 macOS 安装需要管理员授权，不是凭据。换版后的第一次启动，状态带 `last updated` 时记一次 `update.installed`，字段 `from_version`、`to_version`。Windows 换版被占用的文件挡住、启动器退回旧版的那次启动，状态带 `install failed`，记一次 `update.install_failed`（warn），字段相同，`from_version` 是仍在运行的旧版本；SDK 不报告是哪个程序占用。不记下载进度、耗时、地址，也不推导观察者挂上之前发生的事：启动检查在 runner 配置引擎时就已发起，挂上时 SDK 给出的当前状态就是第一条记录。经「重启以更新」退出时，`app.exited` 的原因是 `unknown`。
 - 每次反馈提交按交付方式记录一条上传或另存结果。上传另记 HTTP 执行编号、响应状态和读取的响应字节数。限流及服务端不可用记 warn，传输失败记 `origin=unknown`，通过执行编号关联 HTTP 明细。另存记录保存、取消或失败的原因，省略文件路径和反馈内容。
 - 启动时记录故障捕获不可用、上次未正常退出及内置 Office Skill 资源不可用（`app.office_skill_unavailable`）；运行中内置 Skill 根打不开时，每个根记一次 `skill.builtin_unavailable`。
-- Product Control 的文件操作在界面上显示失败时，记一次 `file.operation_failed`。
+- Product Control 的文件操作在界面上显示失败时，记一次 `file.operation_failed`。在右侧栏网页里显示文件的 `operation` 是 `show_page`。
   - 字段：`operation`、`stage`、界面得到的 `state`、`error`、`origin`、`completion_id`，以及能拿到的 Task、Run、Workspace 编号和路径特征（§5.2）。
   - 另存为区分五个阶段：对话框、写临时副本、等待主线程决定、替换目标、清理副本。
   - 预览区分七个阶段：打开 Workspace 根目录、打开文件、读取元数据、读取内容、分配内存、列目录、编码派生图。缩小版请求的 `operation` 是 `thumbnail`；平台解不出的图片按“图片无法显示”回答，不记。
@@ -328,8 +328,8 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
 - 记忆存储的写入因系统原因失败时记 `memory.operation_failed`，结果不确定（`OutcomeUnknown`）也算。`operation` 取 `save`、`update`、`delete`、`index`、`settings` 或 `scope`，`stage` 取文件层停下的步骤，`error` 是文件层返回的错误名，`cause` 是停下那一步自己的原因（文件层 `Diagnostic` 的 `Cause`，例如 `in_use`），`origin` 按 `cause` 判断。不带路径、名字或内容。版本冲突、上限、含凭据、已有同名文件这些存储自己的答复不记。存储目录打不开时记 `storage.open_failed`（`store=memory`）。
 - 全局指令读写因系统原因失败时记 `instructions.operation_failed`。保存区分读取原文件、建目录、命名、创建、写入、保留权限、同步、改名；读取只记 `io_error`。冲突、过长、非文本、含凭据这些编辑器自己的答复不记。
 - HTML 成果的本机网页服务只记站点的生命周期，不记单个请求，也不记路径、文件名或 URL。
-  - 站点开始服务（第一次交给浏览器）记 `web_site.serving`（info，`port`）。
-  - 站点停止记 `web_site.stopped`（info）：`port`、`reason`（`workspace_revoked`、`evicted`、`shutdown`），以及它按规则拒绝过的请求数 `refused`（只算 400、403、405）。从没交给浏览器就停掉的站点不记。
+  - 站点开始服务（第一次交给浏览器或右侧栏的网页）记 `web_site.serving`（info，`port`）。
+  - 站点停止记 `web_site.stopped`（info）：`port`、`reason`（`workspace_revoked`、`evicted`、`shutdown`），以及它按规则拒绝过的请求数 `refused`（只算 400、403、405）。从没交出去就停掉的站点不记。
   - 原来的端口被别人占着、换了新端口，记 `web_site.address_changed`（warn，`from_port`、`port`）。
   - 打开时站点起不来记 `web_site.start_failed`（error）：`stage`（`folder`、`registry`、`bind`、`ports`、`commit`、`capacity`、`start`）、`error`、`origin`。界面得到的打开失败另由 `file.operation_failed` 记一次。
 - 设置的保存和旧设置导入写入失败时记 `settings.operation_failed`，阶段取文件层的步骤。设置存储在启动时就不可用的，已在打开时记过，不再记。

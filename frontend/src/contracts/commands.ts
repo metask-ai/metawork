@@ -11,6 +11,7 @@ export const commands = {
   windowChromeDisconnect: "metawork.host.windowChrome.disconnect",
   openExternalLink: "metawork.host.links.openExternal",
   openWebPage: "metawork.host.webPages.open",
+  openFileInWebPage: "metawork.host.webPages.openFile",
   placeWebPage: "metawork.host.webPages.place",
   actOnWebPage: "metawork.host.webPages.act",
   closeWebPage: "metawork.host.webPages.close",

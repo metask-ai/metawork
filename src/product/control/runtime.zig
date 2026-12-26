@@ -1655,6 +1655,7 @@ pub const McpApproval = control_ports.McpApproval;
 pub const McpHostOutcome = control_ports.McpHostOutcome;
 pub const FileSavePort = control_ports.FileSave;
 pub const FileSaveInput = control_ports.FileSaveInput;
+pub const PageBounds = control_ports.PageBounds;
 pub const FileActionCancel = enum { pending_cancelled, job_cancelling, committed, not_found };
 pub const FileActionState = file_action.State;
 pub const FileActionResult = struct { completion_id: u64, state: FileActionState, committed: bool = false };
@@ -2454,6 +2455,7 @@ pub const Runtime = struct {
     const workspaceLocation = control_files.workspaceLocation;
     pub const beginFileAction = control_files.beginFileAction;
     const registrationLocation = control_files.registrationLocation;
+    pub const beginFilePage = control_files.beginFilePage;
     pub const beginOutputRegistration = control_files.beginOutputRegistration;
     const revalidateFileAction = control_files.revalidateFileAction;
     const revalidateFileLocation = control_files.revalidateFileLocation;
@@ -7492,6 +7494,7 @@ pub const Runtime = struct {
                 self.checkpoint_store_health.load(.acquire) == .ready,
             .execution_admission = if (binding == .blocked) .unavailable else .available,
             .workspace_identity_exact = workspace.identity_exact,
+            .workspace_root = control_files.rootKindOf(workspace.kind),
             .automatic_owner_exact = workspace.automatic_owner_exact,
             // What the Agent answers. Whether a full Runtime with an idle
             // Session to yield is enough is Task's to read.
@@ -8154,6 +8157,8 @@ pub const Runtime = struct {
         };
         switch (outcome) {
             .committed => if (removed_workspace) |*removed| {
+                // Before the directory goes: what still serves from it stops.
+                if (self.workspace_revocation) |revocation| revocation.revoke_fn(revocation.context, removed.record.canonical_root);
                 if (self.cleanup_port) |port| port.remove_workspace_fn(port.context, removed.record.canonical_root);
                 std.debug.assert(self.skill.unregisterWorkspace(
                     workspace_id,
@@ -27687,12 +27692,15 @@ const FileActionHarness = struct {
     releases: usize = 0,
     requester_active: bool = true,
     kind: control_ports.FileEffect = .locate,
+    root: ?control_ports.RootKind = null,
     reveals: usize = 0,
     copies: usize = 0,
     copy_error: ?anyerror = null,
     /// The error the delivery reports behind a failed inspection.
     delivery_error: ?anyerror = null,
     opens: usize = 0,
+    pages: usize = 0,
+    page_error: ?anyerror = null,
     results: [32]?FileActionResult = @splat(null),
     count: usize = 0,
 
@@ -27718,17 +27726,18 @@ const FileActionHarness = struct {
         return if (cancelled.load(.acquire)) .{ .failed = .cancelled } else self.outcome;
     }
 
-    fn prepareEffect(context: *anyopaque, _: []const u8, relative: []const u8, kind: control_ports.FileEffect) anyerror!control_ports.OwnedFileEffect {
+    fn prepareEffect(context: *anyopaque, _: []const u8, root: control_ports.RootKind, relative: []const u8, kind: control_ports.FileEffect) anyerror!control_ports.OwnedFileEffect {
         const self: *FileActionHarness = @ptrCast(@alignCast(context));
         try std.testing.expectEqual(self.main_thread_id, std.Thread.getCurrentId());
         try std.testing.expectEqualStrings(self.relative, relative);
         self.prepares += 1;
         self.kind = kind;
+        self.root = root;
         return .{ .context = self, .inspect_fn = locate, .perform_fn = perform, .release_fn = release };
     }
 
     /// A list of its own: what it names has nothing to do with the real one.
-    pub fn openKind(_: *anyopaque, relative: []const u8) ?control_ports.FileOpenKind {
+    pub fn openKind(_: *anyopaque, _: control_ports.RootKind, relative: []const u8) ?control_ports.FileOpenKind {
         if (std.mem.endsWith(u8, relative, ".docx") or std.mem.endsWith(u8, relative, ".jpg")) return .default_app;
         return if (std.mem.endsWith(u8, relative, ".html")) .browser else null;
     }
@@ -27753,6 +27762,10 @@ const FileActionHarness = struct {
                 self.copies += 1;
             },
             .open => self.opens += 1,
+            .page => {
+                if (self.page_error) |err| return err;
+                self.pages += 1;
+            },
         }
     }
 
@@ -27787,7 +27800,7 @@ const FileActionHarness = struct {
         control.setFileEffects(.{ .context = self, .open_kind_fn = openKind, .prepare_fn = prepareEffect });
     }
 
-    fn waitEntered(self: *FileActionHarness) !void {
+    pub fn waitEntered(self: *FileActionHarness) !void {
         for (0..5000) |_| {
             if (self.entered.load(.acquire)) return;
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
@@ -28129,6 +28142,52 @@ test "File actions refuse to open an unlisted type before any worker exists, and
     }
 }
 
+test "what opens a file in a Workspace's root is asked by whose directory it is, wherever it is asked" {
+    const OwnOnly = struct {
+        fn kind(_: *anyopaque, root: control_ports.RootKind, relative: []const u8) ?control_ports.FileOpenKind {
+            return if (root == .own and std.mem.endsWith(u8, relative, ".html")) .browser else null;
+        }
+        /// `open` of the one output, as the Run and the conversation list it.
+        fn offered(control: *Runtime) !bool {
+            const storage = try std.testing.allocator.alloc(u8, 256 * 1024);
+            defer std.testing.allocator.free(storage);
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, try control.writeAggregateFixture(storage), .{});
+            defer parsed.deinit();
+            const view = parsed.value.object.get("tasks").?.array.items[0].object;
+            const in_run = view.get("runs").?.array.items[0].object.get("outputs").?.array.items[0].object.get("open") != null;
+            const in_conversation = view.get("conversationOutputs").?.array.items[0].object.get("open") != null;
+            try std.testing.expectEqual(in_run, in_conversation);
+            return in_run;
+        }
+    };
+    var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .relative = "report.html" };
+    var control = try testRuntime();
+    defer control.deinit();
+    try recordTestOutput(&control, @splat(3), "report.html");
+    control.setFileEffects(.{ .context = &harness, .open_kind_fn = OwnOnly.kind, .prepare_fn = FileActionHarness.prepareEffect });
+    const bounds: control_ports.PageBounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 };
+
+    try std.testing.expect(!try OwnOnly.offered(&control));
+    try std.testing.expectEqual(FileActionState.open_unsupported, control.beginFileAction(1, testOutput(@splat(3)), .open).immediate);
+    try std.testing.expect(control.beginFilePage(2, testOutput(@splat(3)), .{ .id = 7, .bounds = bounds }) == .queued);
+    try std.testing.expectEqual(control_ports.RootKind.chosen, harness.root.?);
+    try harness.drainAll(&control);
+
+    product_workspace.testing.makeAutomatic(&control.workspace, 1, 3);
+    try std.testing.expect(try OwnOnly.offered(&control));
+    for ([_]enum { browser, page }{ .browser, .page }, 3..) |place, id| {
+        harness.root = null;
+        try std.testing.expect((switch (place) {
+            .browser => control.beginFileAction(id, testOutput(@splat(3)), .open),
+            .page => control.beginFilePage(id, testOutput(@splat(3)), .{ .id = 7, .bounds = bounds }),
+        }) == .queued);
+        try std.testing.expectEqual(control_ports.RootKind.own, harness.root.?);
+        try harness.drainAll(&control);
+    }
+    try std.testing.expectEqual(@as(usize, 1), harness.opens);
+    try std.testing.expectEqual(@as(usize, 2), harness.pages);
+}
+
 test "File actions drop their effect when anything admitted changed before the main loop" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -28145,7 +28204,8 @@ test "File actions drop their effect when anything admitted changed before the m
     const reference: FileTarget = testReference(7, "file-3-1-1-1");
     const workspace: FileTarget = .{ .workspace = testWorkspacePath(3, 1, "image.jpg") };
     const Change = enum { deletion, authorization, security, requester, cancelled };
-    const Request = struct { target: FileTarget, action: FileAction };
+    // Without an action it is shown in a web page.
+    const Request = struct { target: FileTarget, action: ?FileAction = null };
     var id: u64 = 0;
     for ([_]Request{
         .{ .target = reference, .action = .reveal },
@@ -28157,12 +28217,19 @@ test "File actions drop their effect when anything admitted changed before the m
         .{ .target = reference, .action = .open },
         .{ .target = workspace, .action = .open },
         .{ .target = testOutput(@splat(3)), .action = .open },
+        .{ .target = reference },
+        .{ .target = workspace },
+        .{ .target = testOutput(@splat(3)) },
     }) |request| for (std.enums.values(Change)) |change| {
         harness.count = 0;
         harness.entered.store(false, .release);
         harness.blocked.store(true, .release);
         id += 1;
-        try std.testing.expect(control.beginFileAction(id, request.target, request.action) == .queued);
+        const admission = if (request.action) |action|
+            control.beginFileAction(id, request.target, action)
+        else
+            control.beginFilePage(id, request.target, .{ .id = 7, .bounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 } });
+        try std.testing.expect(admission == .queued);
         try harness.waitEntered();
         switch (change) {
             .deletion => task.deletion = .deleting,
@@ -28186,7 +28253,18 @@ test "File actions drop their effect when anything admitted changed before the m
     try std.testing.expectEqual(@as(usize, 0), harness.reveals);
     try std.testing.expectEqual(@as(usize, 0), harness.copies);
     try std.testing.expectEqual(@as(usize, 0), harness.opens);
+    try std.testing.expectEqual(@as(usize, 0), harness.pages);
     try std.testing.expectEqual(id, harness.releases);
+
+    // Unchanged, it is shown in the page asked for, as a file of a
+    // directory the user chose.
+    harness.count = 0;
+    try std.testing.expect(control.beginFilePage(id + 1, workspace, .{ .id = 7, .bounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 } }) == .queued);
+    try harness.drainAll(control);
+    try std.testing.expectEqual(FileActionState.opened, harness.lastState());
+    try std.testing.expectEqual(@as(usize, 1), harness.pages);
+    try std.testing.expectEqual(@as(u64, 7), harness.kind.page.id);
+    try std.testing.expectEqual(control_ports.RootKind.chosen, harness.root.?);
 }
 
 const FileSaveHarness = struct {
@@ -28499,6 +28577,11 @@ test "File actions record what the system refused, and not what Product's rule o
     try std.testing.expect(control.beginFileAction(5, target, .check) == .queued);
     try harness.drainAll(&control);
     try std.testing.expectEqual(FileActionState.failed, harness.lastState());
+    // The user took the Workspace's access away: a page that showed one of
+    // its files asks once more, and is refused by rule.
+    product_workspace.testing.setAuthorization(&control.workspace, 1, .removing);
+    try std.testing.expectEqual(FileActionState.restricted, control.beginFilePage(6, target, .{ .id = 7, .bounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 } }).immediate);
+    try std.testing.expectEqual(FileActionState.restricted, control.beginFileAction(7, target, .open).immediate);
 
     try std.testing.expectEqual(@as(usize, 3), records.count);
     try records.expect(0, .@"file.operation_failed", .@"error", .{ .operation = "copy_path", .stage = "perform", .state = "copy_failed", .@"error" = "ClipboardWriteFailed", .origin = "environment", .completion_id = 1, .task_id = 3, .run_id = 7, .path = test_output_path_features });
