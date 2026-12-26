@@ -189,6 +189,9 @@ const TASK_EXPORTS = [
   "newSharedSessionId",
   "UnmadeSession",
   "SharedSessionPresence",
+  // The shared directory by its names, as Application says them: Task reads it
+  // by the rule of MetaWork's own data.
+  "SharedDirectory",
   "scrubPreservedHistory",
   "HandoffLink",
   "PreparedModelIntent",

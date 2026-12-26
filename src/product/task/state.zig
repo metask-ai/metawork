@@ -2457,10 +2457,18 @@ pub const Task = struct {
     /// The history is not known to hold the id of its session. Only while the
     /// Task is new: one that was read from the history is named there.
     shared_id_unrecorded: bool = false,
+    /// It was made to share its conversation, and shares nothing. Unlike
+    /// `sharing_ended` that stays so whoever has read of it.
+    gave_up_sharing: bool = false,
     /// What is still to be read of the shared copy, and whether some of it is
     /// being read, not whether it waits for that (control/shared_tail.zig).
     shared_tail: ?SharedTail = null,
     shared_tail_reading: bool = false,
+    /// Up to where the shared copy was compacted in the version the binding
+    /// names, once opening it has put what is there now into
+    /// `durable.compact_boundary`. Until that is sorted, and the binding names
+    /// it as well.
+    shared_boundary_before: ?u64 = null,
     /// Who wrote the shared copy last, as far as it was seen.
     sharing_last_writer: sharing.adoption.Writer = .other,
     /// The conversation went on from the shared copy instead of the

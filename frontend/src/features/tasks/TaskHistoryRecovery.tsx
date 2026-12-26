@@ -7,8 +7,10 @@ import { useTaskListContext } from "./hooks/task-list.ts";
 /**
  * The Task list's notice that the saved Task history cannot be used, with
  * the recovery the Host offers for it: none the first time the history could
- * not be read, since a restart usually ends that. A degraded history, or
- * none, shows nothing here.
+ * not be read, since a restart usually ends that. Where nobody can tell
+ * whether the last change was saved, the Host replaces nothing: it reads the
+ * history again at once instead of waiting for its next turn to do so. A
+ * degraded history, or none, shows nothing here.
  */
 export function TaskHistoryRecovery({
   capabilities,
@@ -28,6 +30,23 @@ export function TaskHistoryRecovery({
   const recoverable = capabilities.taskHistoryRecoveryAvailable;
   if (health === "ready" || health === "degraded" || health === "unavailable")
     return null;
+  if (health === "outcome_unknown")
+    return (
+      <ConfirmationNotice
+        className="task-persistence-error"
+        message={t("task.persistence.outcome_unknown")}
+        actionLabel={t("persistence.recheck.action")}
+        dialogTitle={t("persistence.recheck.title")}
+        dialogDescription={t("persistence.recheck.body")}
+        cancelLabel={t("persistence.recovery.cancel")}
+        confirmLabel={t("persistence.recheck.confirm")}
+        pendingLabel={t("persistence.recheck.running")}
+        failureMessage={t("persistence.recheck.failed")}
+        actionAvailable={recoverable}
+        disabled={unavailable}
+        onConfirm={() => recoverHistory(revision, "recheck")}
+      />
+    );
   return (
     <ConfirmationNotice
       className="task-persistence-error"

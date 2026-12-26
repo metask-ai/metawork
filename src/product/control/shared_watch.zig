@@ -690,7 +690,7 @@ pub fn read(self: *Runtime, task_id: u64) bool {
         .plan = .{
             .workspace = copied[0],
             .session_id = copied[1],
-            .shown = if (entry.content) |*content| (if (content.rewritten or content.total == 0) null else .{ .count = content.total, .tail = content.tail, .version = content.content_id }) else null,
+            .shown = if (entry.content) |*content| (if (content.rewritten or content.total == 0) null else .{ .count = content.total, .tail = content.tail, .version = content.content_id, .compact_boundary = content.compact_boundary }) else null,
             .own = knownOf(self, &target),
             .messages = entry.hint.messages,
         },
@@ -708,6 +708,7 @@ fn knownOf(self: *const Runtime, target: *const SharedTarget) ?reading.Known {
         .last_turn = self.task_runtime.sharedLastTurn(target.task_id),
         .version = facts.ContentId.of(target.own_version.?),
         .least = self.task_runtime.sharedLeast(target.task_id),
+        .compact_boundary = target.own_boundary,
     };
 }
 

@@ -1969,6 +1969,48 @@ test("a waiting retry reads as Retry in the queue and can only be removed", () =
   );
 });
 
+test("the first queued message says that it waits for the history, where that is what it waits for", () => {
+  const list = (historyUnconfirmed, phase = "queued") =>
+    renderToStaticMarkup(
+      createElement(
+        I18nContext.Provider,
+        {
+          value: {
+            locale: "en-US",
+            setLocale() {},
+            t: (id, values) => translate("en-US", id, values),
+          },
+        },
+        createElement(MessageQueue, {
+          messages: ["first", "second"].map((operationId) => ({
+            submission: {
+              operationId,
+              receivedAtUnixMs: null,
+              presentationOrder: null,
+              anchorRunId: null,
+              afterOutputCount: 0,
+            },
+            input: { kind: "text", text: operationId, redacted: false },
+            state: "waiting",
+            reason: null,
+            queue: { phase, insertBlocker: null, insertNotice: null },
+          })),
+          draft: { kind: "text", quotes: [], text: "" },
+          draftOf: () => null,
+          historyUnconfirmed,
+          onAction() {},
+        }),
+      ),
+    );
+  const note = translate("en-US", "input.waiting_for_history");
+  const said = list(true).split(note);
+  assert.equal(said.length, 2);
+  assert.match(said[0], />first</);
+  assert.doesNotMatch(said[0], />second</);
+  for (const html of [list(false), list(true, "starting")])
+    assert.ok(!html.includes(note));
+});
+
 test("A failed queued resume names the Task blocking its Session", () => {
   const fixture = JSON.parse(
     readFileSync(

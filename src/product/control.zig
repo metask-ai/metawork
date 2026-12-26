@@ -61,6 +61,7 @@ pub const ScheduledTaskDefinitionInput = runtime_impl.ScheduledTaskDefinitionInp
 pub const ScheduledTaskEffort = runtime_impl.ScheduledTaskEffort;
 pub const AppDirectories = runtime_impl.AppDirectories;
 pub const SensitivePlace = runtime_impl.SensitivePlace;
+pub const SharedDirectory = runtime_impl.SharedDirectory;
 pub const sensitive_places = runtime_impl.sensitive_places;
 pub const AutomaticWorkspaceRoot = product_workspace.AutomaticRoot;
 pub const AutomaticWorkspaceRootConfigurationFileStore = product_workspace.AutomaticRootConfigurationFileStore;

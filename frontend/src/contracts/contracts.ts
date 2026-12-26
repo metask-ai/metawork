@@ -1917,12 +1917,18 @@ export const sharedBusyReasons = [
   "migrating",
 ] as const;
 export const newTasksNotSharedReasons = [
+  "turned_off",
   "metacodes_elsewhere",
   "metacodes_fell_back",
   "network_path",
   "confirming",
   "unconfirmed",
   "directory_missing",
+  "cannot_open",
+  "not_absolute",
+  "overlaps_metawork",
+  "path_unusable",
+  "no_home",
 ] as const;
 export const sharedFolderStates = ["confirming", "not_this_run"] as const;
 export const sharedRootProblems = ["unavailable", "moved", "emptied"] as const;
@@ -2369,6 +2375,9 @@ export type AppSnapshot = {
     nextBeforeRunId: string | null;
     runs: RunView[];
   } | null;
+  /** Only while new Tasks are shared: the folder they are shared in, null when
+   * the Host cannot show it. Never beside `newTasksNotShared`. */
+  newTasksShared?: { path: string | null };
   /** Only while new Tasks are not shared and the Host can show why. */
   newTasksNotShared?: {
     reason: (typeof newTasksNotSharedReasons)[number];

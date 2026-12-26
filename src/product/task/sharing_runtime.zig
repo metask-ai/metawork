@@ -305,6 +305,7 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
     try task.durable.foreign_segments.ensureUnusedCapacity(allocator, result.segments.len);
     // What fails has failed; from here on everything is taken.
     task.shared_tail = null;
+    task.shared_boundary_before = null;
     if (turns.count != 0 or way != .fresh)
         try binding.setOwn(allocator, turns.content_id.slice(), result.own_count, turns.last_digest);
     if (result.drop_segments) task.durable.foreign_segments.clearRetainingCapacity();

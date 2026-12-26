@@ -1411,6 +1411,9 @@ pub const Runtime = struct {
     /// The sensitive places, resolved by Composition: reading them is a
     /// person's call. Keys owned; empty until Composition names them.
     sensitive_places: []permission_decision.sensitive.Root = &.{},
+    /// The shared sessions directory, read by the same rule as MetaWork's data.
+    /// Product Control keeps it as Application last said it.
+    shared_directory: SharedDirectory = .{},
     /// Key of the attachments directory. Each Task reads its own
     /// `<attachments>/<task id>` by design, though MetaWork's data is a
     /// sensitive place.
@@ -1620,6 +1623,50 @@ pub const Runtime = struct {
         self.attachments_root_key = null;
         if (self.user_home_key) |key| self.allocator.free(key);
         self.user_home_key = null;
+    }
+
+    /// The shared sessions directory by its names, borrowed from Application for
+    /// as long as it says so. Without one both are null.
+    pub const SharedDirectory = struct {
+        /// As it was chosen, whatever links are on the way.
+        named: ?[]const u8 = null,
+        /// Where it really is.
+        real: ?[]const u8 = null,
+
+        /// Each name once.
+        pub fn names(self: SharedDirectory, storage: *[2][]const u8) []const []const u8 {
+            var count: usize = 0;
+            for ([_]?[]const u8{ self.named, self.real }) |candidate| if (candidate) |name| {
+                if (count == 1 and std.mem.eql(u8, storage[0], name)) continue;
+                storage[count] = name;
+                count += 1;
+            };
+            return storage[0..count];
+        }
+
+        /// What a person is shown: where it really is, spelled as it was chosen
+        /// where that is the same path. Null without a place that is known.
+        pub fn shown(self: SharedDirectory) ?[]const u8 {
+            const real = self.real orelse return null;
+            const named = self.named orelse return real;
+            var buffers: [2][task_state.permission_grant_key_capacity]u8 = undefined;
+            const left = permission_decision.pathKey(&buffers[0], named, null, .{}) orelse return real;
+            const right = permission_decision.pathKey(&buffers[1], real, null, .{}) orelse return real;
+            return if (std.mem.eql(u8, left, right)) named else real;
+        }
+
+        pub fn eql(self: SharedDirectory, other: SharedDirectory) bool {
+            return sameText(self.named, other.named) and sameText(self.real, other.real);
+        }
+
+        fn sameText(left: ?[]const u8, right: ?[]const u8) bool {
+            return if (left) |value| right != null and std.mem.eql(u8, value, right.?) else right == null;
+        }
+    };
+
+    /// What Application says of the directory now. It keeps the names.
+    pub fn setSharedDirectory(self: *Runtime, directory: SharedDirectory) void {
+        self.shared_directory = directory;
     }
 
     pub const SensitivePlace = struct {
@@ -1991,6 +2038,7 @@ pub const Runtime = struct {
         std.debug.assert(task.durable.shared == .shared and !task.durable.shared.shared.published);
         task.durable.shared.deinit(self.allocator);
         task.sharing_ended = true;
+        task.gave_up_sharing = true;
         task.shared_id_unrecorded = false;
         task.sharing_open_at_ms = null;
         // What failed was opening it as a shared one. The messages that waited
@@ -2440,6 +2488,8 @@ pub const Runtime = struct {
         /// The version it had last as far as MetaWork knows. Null only with
         /// `own_count`.
         own_version: ?[]const u8,
+        /// Up to where that version was compacted, as far as MetaWork knows.
+        own_boundary: u64,
         state: *const task_sharing.State,
         /// `closed`, watched, or held by MetaWork itself.
         role: std.meta.Tag(task_sharing.State),
@@ -2478,6 +2528,7 @@ pub const Runtime = struct {
             .own_count = if (binding.own) |own| own.count else null,
             .own_tail = if (binding.own) |own| own.tail_digest else null,
             .own_version = if (binding.own) |own| own.content_id else null,
+            .own_boundary = task.shared_boundary_before orelse task.durable.compact_boundary,
             .state = &task.sharing,
             .role = task.sharing,
             .closing = task.runtime.hasClosingSession() and !task.runtime.close_failed and !task.runtime.close_overdue,
@@ -8526,8 +8577,6 @@ const newScopedGrant = task_permission.newScopedGrant;
 
 const PolicyKeys = task_permission.PolicyKeys;
 
-const commandPlace = task_permission.commandPlace;
-
 const UserHosts = task_permission.UserHosts;
 
 const PolicyInput = task_permission.PolicyInput;
@@ -13771,6 +13820,101 @@ test "a read whose arguments name no path is the tool's to refuse, and arguments
     try std.testing.expectEqualDeep(permission_decision.Outcome{ .ask = .{} }, permission_decision.decide(write, .{ .mode = .approval_required }));
 }
 
+test "the shared sessions directory is read by the rule of MetaWork's data, by its name and by where it is, by every tool" {
+    const allocator = std.testing.allocator;
+    const drive = if (@import("builtin").os.tag == .windows) "C:" else "";
+    const named = drive ++ "/home/u/.metask/sessions";
+    const real = drive ++ "/drive/kept";
+    const other = drive ++ "/home/u/notes";
+    var runtime = try Runtime.init(allocator, 1);
+    defer runtime.deinitStorage();
+    try runtime.setSensitivePlaces(&.{}, null, drive ++ "/home/u");
+    const input = try allocator.create(PolicyInput);
+    defer allocator.destroy(input);
+    const Case = struct {
+        tool: []const u8,
+        namespace: agent.PermissionToolNamespace = .builtin,
+        arguments: []const u8 = "{}",
+        /// Where the path argument leads.
+        path: ?[]const u8 = null,
+        /// How the tool reaches it, where it is remembered.
+        access: ?permission_decision.ReadAccess = null,
+        /// A command about something else in the directory above.
+        beside: bool = false,
+    };
+    for ([_]Case{
+        .{ .tool = "Read", .path = named ++ "/projects/0/1/transcript.jsonl", .access = .read },
+        .{ .tool = "Read", .path = real ++ "/projects/0/1/transcript.jsonl", .access = .read },
+        .{ .tool = "ViewImage", .namespace = .host, .path = real ++ "/projects/0/1/a.png", .access = .read },
+        .{ .tool = "Grep", .path = named, .access = .search },
+        .{ .tool = "Grep", .path = drive ++ "/home/u", .access = .search },
+        .{ .tool = "Glob", .path = drive ++ "/drive", .access = .list },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"cat ~/.metask/sessions/projects/0/1/transcript.jsonl\"}" },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"ls /drive/kept\"}" },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"grep -r x ~/.metask\"}" },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"find \\\"$HOME/.metask/\\\" -type f | head\"}" },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"ls ~/.metask/skills\"}", .beside = true },
+        .{ .tool = "read_file", .namespace = .mcp, .arguments = "{\"path\":\"~/.metask/sessions/projects\"}" },
+    }) |case| for ([_]task_state.PermissionProfile{ .approval_required, .full_access }) |profile| for ([_]bool{ true, false }) |shared| {
+        errdefer std.debug.print("{s} {s} {?s}, {t}, shared: {}\n", .{ case.tool, case.arguments, case.path, profile, shared });
+        var task = testModelIntentTask();
+        task.durable.permission_profile = profile;
+        runtime.shared_directory = if (shared) .{ .named = named, .real = real } else .{};
+        const permission: agent.PermissionRequest = .{
+            .type = "permission",
+            .request_id = "r",
+            .session_id = "s",
+            .run_id = 1,
+            .tool_call_id = "t",
+            .hard_to_undo = false,
+            .tool = .{ .namespace = case.namespace, .name = case.tool, .binding = "" },
+            .canonical_arguments_digest = "d",
+            .policy_generation = 1,
+            .arguments_json = case.arguments,
+            .responses = &.{ .deny_once, .deny_session, .allow_once, .allow_session },
+            .candidate = null,
+        };
+        input.* = .{};
+        const outcome = try input.decide(&runtime, &task, permission, if (case.path) |path| .{ .target = .{ .path = .{ .opened = path, .final = path, .state = .file } } } else .{});
+        if (case.access) |access| {
+            if (!shared or profile == .full_access) {
+                try std.testing.expectEqual(permission_decision.Outcome{ .allow = .routine }, outcome);
+                continue;
+            }
+            try std.testing.expectEqual(.metawork_data, outcome.ask.reason.?.sensitive_location);
+            try std.testing.expect(!outcome.ask.reviewable);
+            // Remembered as a place in MetaWork's data is.
+            const remember = outcome.ask.remember.?.sensitive_read;
+            try std.testing.expectEqual(.metawork_data, remember.place);
+            try std.testing.expectEqual(access, remember.access);
+        } else if (case.namespace == .mcp) {
+            // Asked in every mode, as a path into MetaWork's data is.
+            const reason = outcome.ask.reason;
+            if (shared) try std.testing.expectEqual(.metawork_data, reason.?.sensitive_location) else try std.testing.expect(reason == null);
+        } else if (profile == .full_access) {
+            // Without the directory only AgentCore's own ceiling asks there.
+            if (shared and !case.beside) try std.testing.expectEqual(permission_decision.Outcome{ .allow = .routine }, outcome) else try std.testing.expect(outcome == .ask);
+        } else {
+            const reason = outcome.ask.reason;
+            const named_there = shared and !case.beside;
+            if (named_there) try std.testing.expectEqual(.metawork_data, reason.?.sensitive_command) else try std.testing.expect(reason == null);
+            try std.testing.expectEqual(!named_there, outcome.ask.reviewable);
+        }
+    };
+    // Beside it nothing changes, and a directory with one name is one place.
+    runtime.shared_directory = .{ .named = named, .real = named };
+    var storage: [2][]const u8 = undefined;
+    try std.testing.expectEqual(1, runtime.shared_directory.names(&storage).len);
+    try std.testing.expectEqual(0, (Runtime.SharedDirectory{}).names(&storage).len);
+    // A person is shown where it is, in the spelling that was chosen for it.
+    try std.testing.expectEqualStrings(real, (Runtime.SharedDirectory{ .named = named, .real = real }).shown().?);
+    try std.testing.expectEqualStrings(named, (Runtime.SharedDirectory{ .named = named, .real = drive ++ "/home/u/./.metask/sessions" }).shown().?);
+    try std.testing.expect((Runtime.SharedDirectory{ .named = named }).shown() == null);
+    var keys: PolicyKeys = .{};
+    const beside = keys.read(.search, .{ .target = .{ .path = .{ .opened = other, .final = other, .state = .directory } } });
+    try std.testing.expect(beside.resolved);
+}
+
 test "Bash PolicyKeys fails closed on unreadable arguments and flags credential-store commands in full_access" {
     const allocator = std.testing.allocator;
     const root = if (@import("builtin").os.tag == .windows) "C:\\workspace" else "/workspace";
@@ -14216,16 +14360,29 @@ test "a shared Task is created with its session's id and no Session, and a rolle
     _ = runtime.stepSharing(task_id, .{ .open = 7 }, 0).?;
     try std.testing.expectEqual(null, task_policy.savedSessionToOpen(task));
     _ = runtime.stepSharing(task_id, .{ .open_planned = runtime.planSharedOpening(task_id, false) }, 0).?;
-    try std.testing.expectEqualStrings(&binding.session_id, &task_policy.savedSessionToOpen(task).?.create);
-    // Not before the history is known to hold that id.
+    // Not before the history is known to hold that id, whoever asks, and
+    // nobody is told that it could be.
+    const ready: ProjectionAuthority = .{ .shutting_down = false, .task_persistence_ready = true, .checkpoint_store_ready = true, .execution_admission = .available, .workspace_identity_exact = true, .automatic_owner_exact = true, .authority_stable = true, .restore_capacity = .{ .admission = .available }, .model_selection_availability = .available };
+    try std.testing.expectEqual(null, task_policy.savedSessionToOpen(task));
+    const waiting = runtime.recoveryProjectionWithAuthority(task, ready);
+    try std.testing.expect(!waiting.recovery_available and waiting.continuation.unavailable == .session_recovery_required);
     runtime.openSharedAt(task_id, 0);
     for (0..2) |_| try std.testing.expectEqual(.record_id, std.meta.activeTag(runtime.takeSharingDue(task_id, 0)));
     runtime.noteSharedIdRecorded(task_id);
+    try std.testing.expectEqualStrings(&binding.session_id, &task_policy.savedSessionToOpen(task).?.create);
+    try std.testing.expect(runtime.recoveryProjectionWithAuthority(task, ready).recovery_available);
     try std.testing.expectEqual(.open, std.meta.activeTag(runtime.takeSharingDue(task_id, 0)));
     try std.testing.expect(runtime.sharesSession(task_id));
     runtime.giveUpSharing(task_id);
     try std.testing.expect(!runtime.sharesSession(task_id));
     try std.testing.expectEqual(agent.SavedSession.none, task_policy.savedSessionToOpen(task).?);
+    // It begins as a Task made without sharing does, which asks the history for
+    // nothing: also where that takes no write.
+    var unhealthy = ready;
+    unhealthy.task_persistence_ready = false;
+    try std.testing.expect(runtime.recoveryProjectionWithAuthority(task, unhealthy).recovery_available);
+    task.gave_up_sharing = false;
+    try std.testing.expect(!runtime.recoveryProjectionWithAuthority(task, unhealthy).recovery_available);
     prepared.rollback();
     try std.testing.expectEqual(@as(usize, 0), runtime.taskCount());
     try std.testing.expectEqual(@as(usize, 0), projection.charged);
@@ -15211,6 +15368,42 @@ test "a conversation as long as it was, and with the same end, is MetaWork's own
             try std.testing.expectEqual(if (case.last == 7) task_state.shared_session.RunCopy.rewound else .saved, runs[1].?.shared_copy);
         }
     }
+}
+
+test "where a shared conversation was compacted is what it was in the version MetaWork had, until what is there is sorted" {
+    const allocator = std.testing.allocator;
+    var runtime = try Runtime.init(allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(1, "one")};
+    runs[0].?.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+    runs[0].?.terminal_publication = .init(.published);
+    runs[0].?.conversation_position = 1;
+    runs[0].?.coverage = .covered;
+    runs[0].?.shared_copy = .saved;
+    task.durable.runs = &runs;
+    task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+    defer task.durable.shared.deinit(allocator);
+    defer task.durable.foreign_segments.deinit(allocator);
+    try task.durable.shared.binding().?.setOwn(allocator, "120:ab:cd", 4, @splat(7));
+    task.durable.compact_boundary = 1;
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    const id = task.durable.id;
+    try std.testing.expectEqual(1, runtime.sharedTarget(id).?.own_boundary);
+    // Somebody compacted it. Opening it restores it as it is, and once more where
+    // that came to nothing and it was compacted again. None of that says it was
+    // so before.
+    for ([_]u64{ 2, 3 }) |boundary| {
+        task.sharing = .{ .viewer = .{ .opening = .{ .attempt = .{ .way = .transcript, .published = true } } } };
+        _ = recovery_runtime.adoptConversationNumbering(&task, .{ .message_count = 4, .boundary = boundary }, std.math.maxInt(u64));
+        try std.testing.expectEqual(boundary, task.durable.compact_boundary);
+        try std.testing.expectEqual(1, runtime.sharedTarget(id).?.own_boundary);
+    }
+    const turns: agent.SavedTurns = .{ .content_id = agent.SyncConfirmation.ContentId.from("240:ef:cd").?, .count = 4, .before_digest = null, .last_digest = @splat(7), .turns = &.{.{ .at = 0, .input = agent.saved_session.textInputDigest("one") }} };
+    try sharing_runtime.takeOver(&runtime, &task, .transcript, &turns);
+    try std.testing.expectEqual(0, task.durable.foreign_segments.items.len);
+    try std.testing.expectEqual(3, runtime.sharedTarget(id).?.own_boundary);
 }
 
 test "a shared conversation has at least every turn MetaWork saved in it, counted or not" {

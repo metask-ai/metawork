@@ -175,15 +175,24 @@ pub fn writeAutomaticWorkspaceRootConfiguration(
     }) catch return error.SnapshotTooLarge;
 }
 
-/// What there is to say of the shared directory: to a Task in it, and why new
-/// ones keep out of it. Each is left out unless there is something. A path with a credential in it,
-/// or a very long one, is not told; the reason is.
+/// What there is to say of the shared directory: to a Task in it, and where new
+/// ones are shared or why they are not. Each is left out unless there is
+/// something, and never both of the last two. A path with a credential in it, or
+/// a very long one, is not told; the rest is.
 pub fn writeSharedFolder(self: *const Runtime, writer: *std.Io.Writer, text: *const view_read.Text) Error!void {
     const port = self.sharing_port orelse return;
     if (port.folder != .usable) writer.print(",\"sharedFolder\":\"{t}\"", .{port.folder}) catch return error.SnapshotTooLarge;
-    const not_shared = self.newTasksNotShared() orelse return;
-    writer.print(",\"newTasksNotShared\":{{\"reason\":\"{t}\",\"path\":", .{not_shared.reason}) catch return error.SnapshotTooLarge;
-    const path = not_shared.path orelse "";
+    if (self.newTasksNotShared()) |not_shared| {
+        writer.print(",\"newTasksNotShared\":{{\"reason\":\"{t}\",\"path\":", .{not_shared.reason}) catch return error.SnapshotTooLarge;
+        return writeSharedPath(writer, text, not_shared.path orelse "");
+    }
+    const shared_in = self.newTasksSharedIn() orelse return;
+    writer.writeAll(",\"newTasksShared\":{\"path\":") catch return error.SnapshotTooLarge;
+    return writeSharedPath(writer, text, shared_in);
+}
+
+/// The path, or null, and the end of the object it is the last field of.
+fn writeSharedPath(writer: *std.Io.Writer, text: *const view_read.Text, path: []const u8) Error!void {
     var encoded: [product_task.max_shared_path_bytes]u8 = undefined;
     var measured: std.Io.Writer = .fixed(&encoded);
     const fits = if (std.json.Stringify.value(path, .{}, &measured)) |_| true else |_| false;

@@ -7768,6 +7768,16 @@ function bindHistoryPage(
   return () => ({ beforeRunId, nextBeforeRunId, runs: decodeRuns() });
 }
 
+function decodeNewTasksShared(
+  value: unknown,
+  path: string,
+): NonNullable<AppSnapshot["newTasksShared"]> {
+  const item = object(value, path, ["path"]);
+  return {
+    path: item.path === null ? null : nonEmptyString(item.path, `${path}.path`),
+  };
+}
+
 function decodeNewTasksNotShared(
   value: unknown,
   path: string,
@@ -7814,9 +7824,13 @@ export function decodeAppSnapshot(
   );
   const historyEpoch = positiveU64WireId(view.historyEpoch, "$.historyEpoch");
   const told = record(view.context, "$.context");
+  const tellsShared = Object.hasOwn(told, "newTasksShared");
   const tellsNotShared = Object.hasOwn(told, "newTasksNotShared");
+  if (tellsShared && tellsNotShared)
+    fail("$.context", "new Tasks are either shared or not");
   const tellsFolder = Object.hasOwn(told, "sharedFolder");
   const root = object(view.context, "$.context", [
+    ...(tellsShared ? ["newTasksShared"] : []),
     ...(tellsNotShared ? ["newTasksNotShared"] : []),
     ...(tellsFolder ? ["sharedFolder"] : []),
     "execution",
@@ -8584,6 +8598,14 @@ export function decodeAppSnapshot(
     taskPage,
     historyPage,
     automaticWorkspaceRoot,
+    ...(tellsShared
+      ? {
+          newTasksShared: decodeNewTasksShared(
+            root.newTasksShared,
+            "$.context.newTasksShared",
+          ),
+        }
+      : {}),
     ...(tellsNotShared
       ? {
           newTasksNotShared: decodeNewTasksNotShared(

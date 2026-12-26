@@ -540,8 +540,9 @@ pub const SharedSessions = struct {
     directory: []const u8,
     writer_product: []const u8,
     /// What closes the directory to built-in Write and Edit, as
-    /// `protected_write_patterns` are written. A Runtime that cannot give
-    /// AgentCore every one of them is not created.
+    /// `protected_write_patterns` are written, one for each of its names. A
+    /// command that spells one is routed to MetaWork like one with a sensitive
+    /// word. A Runtime that cannot give AgentCore every rule is not created.
     write_patterns: []const []const u8,
 };
 

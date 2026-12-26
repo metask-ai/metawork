@@ -30,10 +30,12 @@ pub const Known = struct {
     /// How long it is at least while every turn MetaWork saved there is there,
     /// counted or not.
     least: u64 = 0,
+    /// Up to where it was compacted in that version.
+    compact_boundary: u64 = 0,
 
     pub fn eql(self: Known, other: Known) bool {
         const same_version = if (self.version) |version| (if (other.version) |theirs| version.eql(theirs) else false) else other.version == null;
-        return same_version and self.count == other.count and self.least == other.least and
+        return same_version and self.count == other.count and self.least == other.least and self.compact_boundary == other.compact_boundary and
             std.meta.eql(self.tail, other.tail) and std.meta.eql(self.last_turn, other.last_turn);
     }
 };
@@ -198,9 +200,10 @@ fn judge(arena: Allocator, port: anytype, plan: Plan, before: Known, page: *cons
     if (kept != .yes) return kept;
     // Another version, as long as it was and with the same end: it changed
     // before that. A compaction makes another version as well and changes no
-    // message. Without its last message the count is what an edit of MetaWork's
-    // own left, and the version is from before that.
-    if (before.version != null and before.tail != null and page.total == before.count and page.compact_boundary == 0) return .no;
+    // message, and goes further than the one before. Without its last message
+    // the count is what an edit of MetaWork's own left, and the version is from
+    // before that.
+    if (before.version != null and before.tail != null and page.total == before.count and page.compact_boundary <= before.compact_boundary) return .no;
     return .yes;
 }
 
@@ -514,6 +517,22 @@ test "whether anything changed is told by the version, not by how many messages 
             .now = "abcdef",
             .compact_boundary = 4,
             .own = .{ .count = 6, .tail = digest('f'), .version = versionOf("before"), .least = 5 },
+            .calls = 1,
+            .expected = .{ .begins = 6, .first = 6, .count = 0 },
+        },
+        .{
+            .name = "compacted before, and another message in the middle",
+            .now = "abcdXf",
+            .compact_boundary = 2,
+            .own = .{ .count = 6, .tail = digest('f'), .version = whole, .least = 5, .compact_boundary = 2 },
+            .calls = 2,
+            .expected = .{ .rewritten = true, .begins = 0, .first = 0, .count = 6 },
+        },
+        .{
+            .name = "compacted before, and once more",
+            .now = "abcdef",
+            .compact_boundary = 4,
+            .own = .{ .count = 6, .tail = digest('f'), .version = versionOf("before"), .least = 5, .compact_boundary = 2 },
             .calls = 1,
             .expected = .{ .begins = 6, .first = 6, .count = 0 },
         },

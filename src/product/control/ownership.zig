@@ -197,6 +197,7 @@ pub const task_port = [_]PortMethod{
     .{ .name = "noteSharedFromCopy", .category = .command },
     .{ .name = "noteSharedWriter", .category = .command },
     .{ .name = "setSharedShown", .category = .command },
+    .{ .name = "setSharedDirectory", .category = .command },
     .{ .name = "sharedLastTurn", .category = .query },
     .{ .name = "sharedLeast", .category = .query },
     .{ .name = "sharedTarget", .category = .query },

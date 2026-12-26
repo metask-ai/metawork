@@ -1267,7 +1267,8 @@ export const zhCN: Record<MessageId, string> = {
     "任务的工作目录不在了，没有删除。把文件夹放回原处再删。",
   "task.shared_delete.no_answer": "还不知道共享的会话有没有删掉，请重试。",
   "task.shared_delete.failed": "没能删除共享的会话，任务还在。",
-  "task.delete_confirm_shared": "这条会话在 MetaCodes 里也会消失。",
+  "task.delete_confirm_shared":
+    "共享文件夹里的对话也会一起删除，MetaCodes 里不再显示。",
   "task.stop": "停止任务",
   "task.stop_confirm": "再次按 Esc 停止",
   "compact.stop": "停止压缩",
@@ -1309,6 +1310,7 @@ export const zhCN: Record<MessageId, string> = {
   "input.not_ready": "本轮尚未开放输入，草稿会保留。",
   "input.submitting": "正在提交…",
   "input.waiting": "等待处理",
+  "input.waiting_for_history": "正在确认上一次保存，稍后自动发送。",
   "queue.label": "排队的消息",
   "queue.insert_now": "立即插入",
   "queue.insert_now_shortcut": "立即插入 ({shortcut})",
@@ -2236,7 +2238,21 @@ export const zhCN: Record<MessageId, string> = {
     "无法保存位置。选择文件夹或恢复系统默认位置前，新自动工作区将暂停创建。",
   "settings.automatic_workspace.health.outcome_unknown":
     "MetaWork 无法确认位置是否已保存。新自动工作区已暂停；请选择文件夹或恢复系统默认位置。",
+  "settings.share_new_tasks.title": "与 MetaCodes 共享新任务",
+  "settings.share_new_tasks.not_saved": "没能保存这次改动，请再试一次。",
+  "settings.shared_folder.summary":
+    "新任务的对话会同时存到这里。装了 MetaCodes，就可以在那里打开、继续和改动它们：",
+  "settings.shared_folder.keys": "对话里贴的密钥也会原样留在那里。",
+  "settings.shared_folder.help":
+    "在 MetaCodes 里建的会话，MetaWork 里还看不到。卸载 MetaWork 不会删除这个文件夹。",
+  "settings.shared_folder.unusable": "共享文件夹现在不能用",
   "settings.new_tasks_not_shared.title": "新建的任务没有与 MetaCodes 共享",
+  "settings.new_tasks_not_shared.turned_off":
+    "已关闭，新任务只保存在 MetaWork。已经共享的任务不变，它们的对话仍在这里：",
+  "settings.new_tasks_not_shared.turned_off_unplaced":
+    "已关闭，新任务只保存在 MetaWork。已经共享的任务不变。",
+  "settings.new_tasks_not_shared.turned_off_help":
+    "打开后，共享文件夹能用时，新建的任务才会共享。关闭期间建的不会补上。",
   "settings.new_tasks_not_shared.metacodes_elsewhere":
     "从 MetaWork 这里看到，MetaCodes 设置了用另一个文件夹保存会话：",
   "settings.new_tasks_not_shared.metacodes_elsewhere_help":
@@ -2261,6 +2277,26 @@ export const zhCN: Record<MessageId, string> = {
     "共享文件夹现在不在，或者读不了：",
   "settings.new_tasks_not_shared.directory_missing_help":
     "现在发出第一条消息的任务只保存在 MetaWork。文件夹在外接磁盘上时，请接好磁盘；被删掉时，请重新建好它。之后新建的任务会共享，已经只保存在 MetaWork 的任务不会补上。",
+  "settings.new_tasks_not_shared.cannot_open":
+    "共享文件夹打不开。可能是它指向的位置不存在，或者当前用户没有权限：",
+  "settings.new_tasks_not_shared.cannot_open_help":
+    "新任务照常能用，只保存在 MetaWork。修好这个文件夹并重新打开 MetaWork 后，新建的任务会共享。",
+  "settings.new_tasks_not_shared.not_absolute":
+    "共享文件夹的位置不是完整路径，通常是 METASK_HOME 这项设置写得不对：",
+  "settings.new_tasks_not_shared.not_absolute_help":
+    "新任务照常能用，只保存在 MetaWork。把 METASK_HOME 改成完整路径，或者去掉它，再重新打开 MetaWork，新建的任务就会共享。",
+  "settings.new_tasks_not_shared.overlaps_metawork":
+    "共享文件夹和 MetaWork 自己的文件夹重叠，MetaWork 不使用它：",
+  "settings.new_tasks_not_shared.overlaps_metawork_help":
+    "新任务照常能用，只保存在 MetaWork。把 METASK_HOME 改到别的位置，或者去掉它，再重新打开 MetaWork，新建的任务就会共享。",
+  "settings.new_tasks_not_shared.path_unusable":
+    "共享文件夹的路径太长，或者含有 MetaWork 处理不了的字符。",
+  "settings.new_tasks_not_shared.path_unusable_help":
+    "新任务照常能用，只保存在 MetaWork。用 METASK_HOME 换一个位置，再重新打开 MetaWork，新建的任务就会共享。",
+  "settings.new_tasks_not_shared.no_home":
+    "没有找到当前用户的主目录，不知道共享文件夹该放在哪里。",
+  "settings.new_tasks_not_shared.no_home_help":
+    "新任务照常能用，只保存在 MetaWork。",
   "account.avatar.edit": "在 Metask 官网修改头像",
   "settings.account_profile": "账户信息",
   "settings.account_usage": "账户用量",
@@ -2415,7 +2451,7 @@ export const zhCN: Record<MessageId, string> = {
   "settings.catalog_count": "模型 {models}",
   "settings.language_help": "更改会立即应用到这台设备。",
   "settings.read_failed":
-    "暂时无法读取已保存的设置，这次的更改不会保存，自动发送诊断报告保持关闭。原文件没有改动，请重启 MetaWork 再试。",
+    "暂时无法读取已保存的设置，这次的更改不会保存，自动发送诊断报告和“与 MetaCodes 共享新任务”都保持关闭。原文件没有改动，请重启 MetaWork 再试。",
   "settings.new_task_model_invalid":
     "之前选择的模型已不可用；请重新选择模型后再发送。",
   "settings.custom_model_add": "添加模型",
@@ -2517,7 +2553,8 @@ export const zhCN: Record<MessageId, string> = {
   "mutation.reason.model_changed":
     "任务模型已在其他位置更新，请刷新后重新选择。",
   "task.model.updated": "任务模型已更新。",
-  "mutation.reason.recovery_unavailable": "当前保存状态已无法恢复此会话。",
+  "mutation.reason.recovery_unavailable":
+    "现在还不能打开这个会话。如果刚新建或正在保存，请稍后再试。",
   "mutation.reason.persistence_unavailable":
     "模型选择无法保存，请先恢复任务历史存储。",
   "mutation.reason.persistence_failed": "模型选择保存失败，原选择保持不变。",
@@ -2644,9 +2681,9 @@ export const zhCN: Record<MessageId, string> = {
   "task.persistence.corrupt":
     "已保存的任务历史无效，原文件已保留。你可以继续工作，但恢复之前新内容不会保存，定时任务也不会执行。",
   "task.persistence.write_failed":
-    "最近的任务更改未能保存。你可以继续工作，MetaWork 会在后续更改时再次尝试保存。",
+    "最近的任务更改未能保存。你可以继续工作，MetaWork 会在后续更改时再次尝试保存。有些之前的任务要等能保存以后才能继续。",
   "task.persistence.outcome_unknown":
-    "无法确认最近的任务更改是否已保存。你可以继续工作，后续更改会再次尝试保存。",
+    "正在确认最近的任务更改是否已保存。确认之前，新消息会先等着，之后自动发送；正在运行的任务不受影响。",
   "config_recovery.title": "有配置文件损坏，相关内容已重置，原文件已另存。",
   "config_recovery.acknowledge": "知道了",
   "config_recovery.scheduled_tasks":
@@ -2659,11 +2696,19 @@ export const zhCN: Record<MessageId, string> = {
   "config_recovery.skill_installations":
     "技能安装记录：已清空，技能文件没有改动。",
   "config_recovery.settings":
-    "界面语言等设置：已恢复默认，自动发送诊断报告已关闭。",
+    "界面语言等设置：已恢复默认，自动发送诊断报告和“与 MetaCodes 共享新任务”已关闭。",
   "config_recovery.automatic_workspaces": "自动工作区位置：已改为 {path}。",
   "config_recovery.web_sites":
     "本地网页：地址会改变，网页以前在浏览器里保存的内容可能看不到。",
   "config_recovery.memory": "记忆开关：已恢复为开启。",
+  "persistence.recheck.action": "立即再确认",
+  "persistence.recheck.title": "现在再确认一次？",
+  "persistence.recheck.body":
+    "MetaWork 会马上重新读取任务历史，看最近的更改有没有保存。任务历史不会被替换。",
+  "persistence.recheck.confirm": "再确认一次",
+  "persistence.recheck.running": "正在确认…",
+  "persistence.recheck.begun": "已经开始重新确认，有结果后会自动继续。",
+  "persistence.recheck.failed": "没能重新确认，请稍后再试。",
   "persistence.recovery.action": "使用新的存储继续",
   "persistence.recovery.original_retained": "当前文件会保留为恢复副本。",
   "persistence.recovery.task.title": "替换已保存的任务历史？",
@@ -2943,7 +2988,7 @@ export const zhCN: Record<MessageId, string> = {
   "shared.open_from_copy": "从共享的对话记录打开",
   "shared.open_from_copy_title": "从共享的对话记录打开？",
   "shared.open_from_copy_body":
-    "还没有存进共享记录的那几轮，不会出现在接着聊的对话里，但在 MetaWork 里仍然看得到。之前“本会话允许”的授权要重新确认。",
+    "还没有存进共享记录的那几轮，不会出现在接着聊的对话里，但在 MetaWork 里仍然看得到。",
   "shared.open_from_copy_confirm": "打开",
   "shared.wakeups_title": "在这里继续？",
   "shared.wakeups_body":
@@ -2964,8 +3009,7 @@ export const zhCN: Record<MessageId, string> = {
   "shared.keep_unshared": "留作只在 MetaWork 的任务",
   "shared.delete_too": "从 MetaWork 也删除",
   "shared.ended": "共享会话没能建好，这条任务只保存在 MetaWork，可以照常继续。",
-  "shared.from_copy":
-    "从共享的对话记录恢复，之前“本会话允许”的授权需要重新确认。",
+  "shared.from_copy": "从共享的对话记录恢复。",
   "shared.archive_refused.in_use":
     "没有归档：这条会话正在 {product} 里使用。等那边放开后再试。",
   "shared.archive_refused.handing_over":

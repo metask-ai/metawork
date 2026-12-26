@@ -83,6 +83,9 @@ const { snapshotWriter } = await vite.ssrLoadModule(
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
+const { newTasksNotSharedReasons } = await vite.ssrLoadModule(
+  "/src/contracts/contracts.ts",
+);
 
 const fixture = JSON.parse(
   readFileSync(
@@ -284,7 +287,8 @@ function snapshotWith(patch = {}) {
  * commands and the T4 row, handed to the Settings page as App.tsx hands
  * them, and the Task list's, provided above the page as App.tsx provides
  * it. `held.models` is the models' instance, for a command another view
- * starts.
+ * starts; `held.onShareNewTasks` and `held.settingsReadFailed` stand in for
+ * the App's.
  */
 function AppSettings({ snapshot, held = {} }) {
   const account = useAccountCommands(feedbackWriter);
@@ -306,6 +310,8 @@ function AppSettings({ snapshot, held = {} }) {
       onBack() {},
       legacyImport: null,
       automaticErrorReports: { enabled: false, set() {} },
+      settingsReadFailed: held.settingsReadFailed ?? false,
+      onShareNewTasks: held.onShareNewTasks ?? (async () => true),
       account,
       modelConfiguration,
       updates: { status: null, pending: null, refused: null, act() {} },
@@ -520,32 +526,126 @@ test("an automatic workspace root command stays in flight while another section 
   );
 });
 
-test("the General section says why new Tasks are not shared, and nothing when the Host does not", async (ctx) => {
-  const title = text("settings.new_tasks_not_shared.title");
+test("the General section says in one row whether new Tasks are shared, where, or why not, and nothing when the Host does not", async (ctx) => {
+  const title = text("settings.share_new_tasks.title");
+  const elsewhere = text("settings.new_tasks_not_shared.title");
+  const unusable = text("settings.shared_folder.unusable");
+  /** The one row, and whether its switch is on. */
+  const row = () => {
+    const element = screen.getByText(title).closest(".settings-row");
+    const toggle = within(element).getByRole("switch", { name: title });
+    return { element, on: toggle.getAttribute("aria-checked") === "true" };
+  };
+  const states = () =>
+    [elsewhere, unusable].filter((words) => screen.queryByText(words) !== null);
   const app = await renderSettings(ctx);
-  assert.equal(shown(title), false);
-  for (const reason of [
-    "metacodes_elsewhere",
-    "metacodes_fell_back",
-    "network_path",
-    "confirming",
-    "unconfirmed",
-    "directory_missing",
-  ]) {
+  assert.equal(screen.queryByText(title), null);
+  app.rerender({ newTasksShared: { path: "/home/u/.metask/sessions" } });
+  assert.equal(row().on, true);
+  assert.deepEqual(states(), []);
+  const told = within(row().element);
+  told.getByText("/home/u/.metask/sessions");
+  told.getByText(text("settings.shared_folder.summary"));
+  told.getByText(text("settings.shared_folder.keys"));
+  // What is started in MetaCodes is not in MetaWork yet, and it is said.
+  told.getByText(text("settings.shared_folder.help"));
+  assert.match(
+    text("settings.shared_folder.help"),
+    /start in MetaCodes do not show/,
+  );
+  // Without a path to show the rest is told all the same.
+  app.rerender({ newTasksShared: { path: null } });
+  assert.equal(row().element.querySelector("code"), null);
+  for (const reason of newTasksNotSharedReasons) {
     app.rerender({ newTasksNotShared: { reason, path: "/other/sessions" } });
-    const row = within(screen.getByText(title).closest(".settings-row"));
-    row.getByText(text(`settings.new_tasks_not_shared.${reason}`));
-    row.getByText(text(`settings.new_tasks_not_shared.${reason}_help`));
-    row.getByText("/other/sessions");
-    assert.equal(row.queryByRole("button"), null);
+    const off = reason === "turned_off";
+    assert.equal(row().on, !off);
+    assert.deepEqual(
+      states(),
+      off ? [] : [reason.startsWith("metacodes_") ? elsewhere : unusable],
+    );
+    const said = within(row().element);
+    said.getByText(text(`settings.new_tasks_not_shared.${reason}`));
+    said.getByText(text(`settings.new_tasks_not_shared.${reason}_help`));
+    assert.equal(shown(text("settings.shared_folder.keys")), false);
+    said.getByText("/other/sessions");
+    assert.equal(said.queryByRole("button"), null);
   }
+  // Turned off, the Tasks shared already are said to stay so.
+  assert.match(
+    text("settings.new_tasks_not_shared.turned_off"),
+    /shared already stay shared/,
+  );
+  // With the folder out of use there is no place to name, and none is promised.
+  app.rerender({ newTasksNotShared: { reason: "turned_off", path: null } });
+  assert.equal(row().on, false);
+  const unplaced = within(row().element);
+  unplaced.getByText(text("settings.new_tasks_not_shared.turned_off_unplaced"));
+  unplaced.getByText(text("settings.new_tasks_not_shared.turned_off_help"));
+  assert.equal(shown(text("settings.new_tasks_not_shared.turned_off")), false);
+  for (const locale of ["en-US", "zh-CN"])
+    assert.doesNotMatch(
+      translate(locale, "settings.new_tasks_not_shared.turned_off_unplaced"),
+      /[:：]$/,
+    );
   app.rerender({
     newTasksNotShared: { reason: "metacodes_fell_back", path: null },
   });
-  const row = screen.getByText(title).closest(".settings-row");
-  assert.equal(row.querySelector("code"), null);
+  assert.equal(row().element.querySelector("code"), null);
   app.rerender({});
-  assert.equal(shown(title), false);
+  assert.equal(screen.queryByText(title), null);
+});
+
+test("whether new Tasks are shared is the Host's to record, and the row says so when it could not", async (ctx) => {
+  const toggle = () =>
+    screen.getByRole("switch", {
+      name: text("settings.share_new_tasks.title"),
+    });
+  const failure = text("settings.share_new_tasks.not_saved");
+  const disabled = () => toggle().getAttribute("aria-disabled") === "true";
+  const newTasksShared = { path: "/home/u/.metask/sessions" };
+  const asked = [];
+  const held = {
+    onShareNewTasks: (share) => {
+      const reply = deferred();
+      asked.push({ share, reply });
+      return reply.promise;
+    },
+  };
+  const app = await renderSettings(ctx, { newTasksShared }, held);
+  fireEvent.click(toggle());
+  assert.deepEqual(
+    asked.map(({ share }) => share),
+    [false],
+  );
+  // It shows what the Host has, not what was asked for, and takes no second
+  // change meanwhile.
+  assert.equal(toggle().getAttribute("aria-checked"), "true");
+  assert.equal(disabled(), true);
+  await act(async () => asked[0].reply.resolve(false));
+  assert.equal(shown(failure), true);
+  assert.equal(disabled(), false);
+
+  fireEvent.click(toggle());
+  assert.equal(shown(failure), false);
+  await act(async () => asked[1].reply.reject(new Error("gone")));
+  assert.equal(shown(failure), true);
+
+  fireEvent.click(toggle());
+  await act(async () => asked[2].reply.resolve(true));
+  app.rerender({
+    newTasksNotShared: { reason: "turned_off", path: newTasksShared.path },
+  });
+  assert.equal(shown(failure), false);
+  assert.equal(toggle().getAttribute("aria-checked"), "false");
+  fireEvent.click(toggle());
+  assert.equal(asked[3].share, true);
+  await act(async () => asked[3].reply.resolve(true));
+
+  // Nothing can be recorded in settings the Host could not read.
+  held.settingsReadFailed = true;
+  app.rerender({ newTasksShared });
+  assert.equal(disabled(), true);
 });
 
 test("the Instructions section reads and saves the global instructions through the Host", async (ctx) => {

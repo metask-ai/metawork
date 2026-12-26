@@ -62,7 +62,9 @@ fn open(self: *Runtime, task_id: u64) void {
 
 /// Has the history take the id of the session the first message is about to
 /// make, where it was busy when the Task was created. False while it still is,
-/// or reads back what it could not tell. The next pass asks again.
+/// or while nobody can tell what became of a write: the next pass asks again.
+/// To go on alone would not help then, no Task's message does before that is
+/// known. Only where the history cannot take the id does the Task go on alone.
 fn recordId(self: *Runtime, task_id: u64) bool {
     if (self.history_writer.commitIfConfigured(.required)) |_| {
         self.task_runtime.noteSharedIdRecorded(task_id);

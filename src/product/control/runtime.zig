@@ -65,6 +65,7 @@ const file_change_store = product_task.file_change_store;
 const catalog_snapshot = @import("metawork_product_skill").catalog;
 const task_runtime = product_task;
 pub const SensitivePlace = product_task.SensitivePlace;
+pub const SharedDirectory = product_task.SharedDirectory;
 pub const sensitive_places = product_task.sensitive_places;
 const task_testing = product_task.testing;
 const task_test_execution_binding = if (builtin.is_test) task_testing.execution_binding_module else struct {};
@@ -2020,6 +2021,9 @@ pub const SharingPort = struct {
     /// nothing shows it. Never `directory_missing`: that is found out here.
     not_shared: ?NewTasksNotShared = null,
     folder: SharedFolder = .usable,
+    /// The directory by its names, as long-lived as the port: a Task reads it by
+    /// the rule of MetaWork's own data.
+    directory: SharedDirectory = .{},
 };
 
 /// The shared directory, to someone whose Task is in it.
@@ -2040,6 +2044,9 @@ pub const NewTasksNotShared = struct {
     path: ?[]const u8,
 
     pub const Reason = enum {
+        /// The person turned it off. The path is that of the Tasks shared
+        /// already.
+        turned_off,
         /// MetaCodes is set up to keep its sessions in another directory.
         metacodes_elsewhere,
         /// MetaCodes cannot write the shared directory and went back to its
@@ -2054,6 +2061,17 @@ pub const NewTasksNotShared = struct {
         /// The shared directory was used and is not there now, as when its
         /// drive is not connected.
         directory_missing,
+        /// What the shared directory is on the way to is not there, or this
+        /// user may not go there.
+        cannot_open,
+        /// It was not named by a whole path.
+        not_absolute,
+        /// It is, holds, or lies in a directory of MetaWork's own.
+        overlaps_metawork,
+        /// Its path is too long, or has what MetaWork cannot hand over.
+        path_unusable,
+        /// This user has no home to keep it in.
+        no_home,
     };
 };
 
@@ -4386,16 +4404,20 @@ pub const Runtime = struct {
 
     pub fn setSharingPort(self: *Runtime, port: ?SharingPort) void {
         self.sharing_port = port;
+        self.task_runtime.setSharedDirectory(if (port) |value| value.directory else .{});
     }
 
     /// Main thread: what Application has to say of the shared directory now.
-    pub fn setSharedFolder(self: *Runtime, not_shared: ?NewTasksNotShared, folder: SharedFolder) void {
+    pub fn setSharedFolder(self: *Runtime, not_shared: ?NewTasksNotShared, folder: SharedFolder, directory: SharedDirectory) void {
         const port = if (self.sharing_port) |*port| port else return;
+        const same_directory = port.directory.eql(directory);
+        port.directory = directory;
+        self.task_runtime.setSharedDirectory(directory);
         const same = if (port.not_shared) |before| if (not_shared) |after|
             before.reason == after.reason and std.mem.eql(u8, before.path orelse "", after.path orelse "")
         else
             false else not_shared == null;
-        if (same and port.folder == folder) return;
+        if (same and same_directory and port.folder == folder) return;
         port.not_shared = not_shared;
         port.folder = folder;
         self.bumpRevision();
@@ -4407,6 +4429,13 @@ pub const Runtime = struct {
         const port = self.sharing_port orelse return null;
         if (port.not_shared) |reason| return reason;
         return .{ .reason = .directory_missing, .path = self.shared_watch.folder_gone orelse return null };
+    }
+
+    /// The directory a Task created now is shared in, for a person to see. Null
+    /// while it is not known to be, and with a reason why it is not.
+    pub fn newTasksSharedIn(self: *const Runtime) ?[]const u8 {
+        const port = self.sharing_port orelse return null;
+        return if (self.newTasksNotShared() == null) port.directory.shown() else null;
     }
 
     /// Whether a Task is being opened or worked on. A Task that merely is open
@@ -13636,13 +13665,14 @@ test "a snapshot says why new Tasks are not shared only while there is something
     defer std.testing.allocator.free(without);
     try std.testing.expect(std.mem.indexOf(u8, without, field) == null);
     // Without a port there is nobody to have a reason.
-    control.setSharedFolder(.{ .reason = .metacodes_elsewhere, .path = "/other" }, .not_this_run);
+    control.setSharedFolder(.{ .reason = .metacodes_elsewhere, .path = "/other" }, .not_this_run, .{});
     try std.testing.expectEqualStrings(without, try control.writeAggregateFixture(&storage));
 
     var context: u8 = 0;
     for ([_]struct { NewTasksNotShared, []const u8 }{
         .{ .{ .reason = .metacodes_elsewhere, .path = "/other \"place\"" }, "{\"reason\":\"metacodes_elsewhere\",\"path\":\"/other \\\"place\\\"\"}" },
         .{ .{ .reason = .metacodes_fell_back, .path = null }, "{\"reason\":\"metacodes_fell_back\",\"path\":null}" },
+        .{ .{ .reason = .turned_off, .path = "/home/u/.metask/sessions" }, "{\"reason\":\"turned_off\",\"path\":\"/home/u/.metask/sessions\"}" },
         // The reason is told also when the path cannot be.
         .{ .{ .reason = .confirming, .path = "/slow" }, "{\"reason\":\"confirming\",\"path\":\"/slow\"}" },
         .{ .{ .reason = .unconfirmed, .path = "/slow" }, "{\"reason\":\"unconfirmed\",\"path\":\"/slow\"}" },
@@ -13652,15 +13682,15 @@ test "a snapshot says why new Tasks are not shared only while there is something
         control.setSharingPort(.{ .context = &context, .new_task_root_fn = Shared.root });
         try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), field) == null);
         const revision = control.revision;
-        control.setSharedFolder(case[0], .usable);
+        control.setSharedFolder(case[0], .usable, .{});
         try std.testing.expectEqual(revision + 1, control.revision);
         const snapshot = try control.writeAggregateFixture(&storage);
         try std.testing.expect(std.mem.indexOf(u8, snapshot, case[1]) != null);
         // The same again is not news.
-        control.setSharedFolder(case[0], .usable);
+        control.setSharedFolder(case[0], .usable, .{});
         try std.testing.expectEqual(revision + 1, control.revision);
         // An answer that came later takes it back.
-        control.setSharedFolder(null, .usable);
+        control.setSharedFolder(null, .usable, .{});
         try std.testing.expectEqual(revision + 2, control.revision);
         try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), field) == null);
     }
@@ -13670,7 +13700,7 @@ test "a snapshot says why new Tasks are not shared only while there is something
     control.shared_watch.folder_gone = "/drive/sessions";
     const missing = "{\"reason\":\"directory_missing\",\"path\":\"/drive/sessions\"}";
     try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), missing) != null);
-    control.setSharedFolder(.{ .reason = .metacodes_elsewhere, .path = "/other" }, .usable);
+    control.setSharedFolder(.{ .reason = .metacodes_elsewhere, .path = "/other" }, .usable, .{});
     try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), missing) == null);
     control.shared_watch.folder_gone = null;
     // What a Task in the folder is told is there only while there is something.
@@ -13679,13 +13709,40 @@ test "a snapshot says why new Tasks are not shared only while there is something
         .{ .not_this_run, "\"sharedFolder\":\"not_this_run\"" },
     }) |case| {
         const revision = control.revision;
-        control.setSharedFolder(null, case[0]);
+        control.setSharedFolder(null, case[0], .{});
         try std.testing.expectEqual(revision + 1, control.revision);
         try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), case[1]) != null);
     }
-    control.setSharedFolder(null, .usable);
+    control.setSharedFolder(null, .usable, .{});
     try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), "sharedFolder") == null);
+    // What a Task reads by the rule of MetaWork's data follows what is said of
+    // the directory, and goes with whoever said it.
+    const directory: SharedDirectory = .{ .named = "/home/u/.metask/sessions", .real = "/drive/sessions" };
+    const known = control.revision;
+    control.setSharedFolder(null, .usable, directory);
+    try std.testing.expectEqual(known + 1, control.revision);
+    control.setSharedFolder(null, .usable, directory);
+    try std.testing.expectEqual(known + 1, control.revision);
+    try std.testing.expectEqualDeep(directory, control.task_runtime.shared_directory);
+    // Where new Tasks are shared is told beside no reason why they are not.
+    const in_use = "\"newTasksShared\":{\"path\":\"/drive/sessions\"}";
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), in_use) != null);
+    for ([_]NewTasksNotShared.Reason{ .metacodes_elsewhere, .cannot_open, .unconfirmed }) |reason| {
+        control.setSharedFolder(.{ .reason = reason, .path = "/other" }, .usable, directory);
+        const snapshot = try control.writeAggregateFixture(&storage);
+        try std.testing.expect(std.mem.indexOf(u8, snapshot, "newTasksShared") == null);
+        try std.testing.expect(std.mem.indexOf(u8, snapshot, field) != null);
+    }
+    // Not even where it is told of when the path holds a credential.
+    control.setSharedFolder(null, .usable, .{ .named = "/share/SECRET-KEY", .real = "/share/SECRET-KEY" });
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), "\"newTasksShared\":{\"path\":null}") != null);
+    control.setSharedFolder(null, .usable, directory);
+    control.setSharedFolder(null, .usable, .{});
+    try std.testing.expectEqualDeep(SharedDirectory{}, control.task_runtime.shared_directory);
+    control.setSharingPort(.{ .context = &context, .new_task_root_fn = Shared.root, .directory = directory });
+    try std.testing.expectEqualDeep(directory, control.task_runtime.shared_directory);
     control.setSharingPort(null);
+    try std.testing.expectEqualDeep(SharedDirectory{}, control.task_runtime.shared_directory);
 }
 
 test "Product Control snapshot serializer keeps model intent independent of installed execution" {

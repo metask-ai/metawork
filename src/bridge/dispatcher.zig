@@ -88,6 +88,7 @@ fn settingsChange(wire: handlers.SettingsChange) !SettingsChange {
             null,
         .automatic_error_reports = wire.automaticErrorReports,
         .model_setup_introduced = wire.modelSetupIntroduced,
+        .share_new_tasks = wire.shareNewTasks,
     };
 }
 
@@ -325,11 +326,14 @@ pub const SettingsChange = struct {
     display_language: ?notification_text.Locale = null,
     automatic_error_reports: ?bool = null,
     model_setup_introduced: ?bool = null,
+    /// What comes of it is in the view, not among the settings.
+    share_new_tasks: ?bool = null,
 
     fn count(self: SettingsChange) usize {
         return @as(usize, @intFromBool(self.display_language != null)) +
             @intFromBool(self.automatic_error_reports != null) +
-            @intFromBool(self.model_setup_introduced != null);
+            @intFromBool(self.model_setup_introduced != null) +
+            @intFromBool(self.share_new_tasks != null);
     }
 };
 
@@ -1457,7 +1461,8 @@ pub const Dispatcher = struct {
         var parsed = try handlers.parsePayload(handlers.SettingsChange, invocation.request.payload);
         defer parsed.deinit();
         const change = try settingsChange(parsed.value);
-        if (change.count() == 0) return error.InvalidBridgePayload;
+        // No older release kept whether new Tasks are shared.
+        if (change.count() == 0 or change.share_new_tasks != null) return error.InvalidBridgePayload;
         const host = self.settings_host orelse return error.InvalidBridgePayload;
         return writeSettingsResult(output, host.import_legacy_fn(host.context, change), host.describe_fn(host.context));
     }
@@ -10759,6 +10764,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
             view: SettingsView = .{ .display_language = null, .automatic_error_reports = true, .model_setup_introduced = false, .available = true },
             accept: bool = true,
             imported: ?SettingsChange = null,
+            shares: ?bool = null,
 
             fn describe(context: *anyopaque) SettingsView {
                 const self: *@This() = @ptrCast(@alignCast(context));
@@ -10770,6 +10776,7 @@ test "Dispatcher validates authority before domain calls and preserves committed
                 if (change.display_language) |value| self.view.display_language = value;
                 if (change.automatic_error_reports) |value| self.view.automatic_error_reports = value;
                 if (change.model_setup_introduced) |value| self.view.model_setup_introduced = value;
+                if (change.share_new_tasks) |value| self.shares = value;
                 return true;
             }
             fn importLegacy(context: *anyopaque, change: SettingsChange) bool {
@@ -10793,11 +10800,19 @@ test "Dispatcher validates authority before domain calls and preserves committed
             "{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"automaticErrorReports\":\"false\"}}",
             "{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"theme\":\"dark\"}}",
             "{\"id\":\"settings\",\"command\":\"metawork.settings.importLegacy\",\"payload\":{}}",
+            "{\"id\":\"settings\",\"command\":\"metawork.settings.importLegacy\",\"payload\":{\"shareNewTasks\":false}}",
+            "{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"shareNewTasks\":false,\"modelSetupIntroduced\":true}}",
         }) |request| try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(request, source, &response), "\"accepted\"") == null);
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"settings\",\"command\":\"metawork.settings.importLegacy\",\"payload\":{\"automaticErrorReports\":false,\"modelSetupIntroduced\":true}}", source, &response), "\"accepted\":true") != null);
         try std.testing.expectEqual(false, settings_harness.imported.?.automatic_error_reports.?);
         try std.testing.expectEqual(true, settings_harness.imported.?.model_setup_introduced.?);
         try std.testing.expect(settings_harness.imported.?.display_language == null);
+        try std.testing.expect(settings_harness.shares == null);
+        for ([_]bool{ false, true }) |shares| {
+            const request = if (shares) "{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"shareNewTasks\":true}}" else "{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"shareNewTasks\":false}}";
+            try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch(request, source, &response), "\"accepted\":true") != null);
+            try std.testing.expectEqual(shares, settings_harness.shares.?);
+        }
         settings_harness.accept = false;
         try std.testing.expect(std.mem.indexOf(u8, native_dispatcher.dispatch("{\"id\":\"settings\",\"command\":\"metawork.settings.update\",\"payload\":{\"modelSetupIntroduced\":true}}", source, &response), "{\"accepted\":false,\"settings\":{\"displayLanguage\":\"zh-CN\",\"automaticErrorReports\":false,\"modelSetupIntroduced\":false,\"available\":true}}") != null);
         const ConfigRecoveryHarness = struct {

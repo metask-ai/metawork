@@ -15,7 +15,7 @@ export function GeneralSettings({
   readFailed,
   legacyImport,
   automaticWorkspaceRoot,
-  newTasksNotShared,
+  sharedFolder,
   privacy,
 }: {
   /** The saved settings could not be read, so no change of theirs lasts. */
@@ -24,8 +24,8 @@ export function GeneralSettings({
   legacyImport?: ReactNode;
   /** The workspaces feature's row for the automatic workspace root. */
   automaticWorkspaceRoot: ReactNode;
-  /** The Tasks' row that says new ones are not shared, if they are not. */
-  newTasksNotShared?: ReactNode;
+  /** The Tasks' row about the folder new ones are shared in. */
+  sharedFolder?: ReactNode;
   /** The feedback feature's automatic error reports, if offered. */
   privacy?: ReactNode;
 }) {
@@ -64,7 +64,7 @@ export function GeneralSettings({
           </div>
           {legacyImport}
           {automaticWorkspaceRoot}
-          {newTasksNotShared}
+          {sharedFolder}
         </div>
       </div>
       {privacy}
