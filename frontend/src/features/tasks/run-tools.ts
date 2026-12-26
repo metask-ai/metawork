@@ -5,7 +5,7 @@ import {
   useRef,
   useSyncExternalStore,
 } from "react";
-import type { RunProcessPage } from "../../contracts/contracts.ts";
+import type { RunProcessPage, ToolView } from "../../contracts/contracts.ts";
 
 export type RunToolsLoader = (
   taskId: string,
@@ -16,9 +16,11 @@ export type RunToolsLoader = (
 ) => Promise<RunProcessPage>;
 export type ProcessRange = { firstOrder: string; lastOrder: string };
 type GroupPage = {
+  /** What was read is at least as new as this. */
   revision: string;
   status: "loading" | "ready" | "error";
-  entries: RunProcessPage["entries"];
+  /** The group's calls; its thinking is never shown. */
+  entries: ToolView[];
   /** A newer revision is being read; `entries` are still the last ready ones. */
   refreshing?: boolean;
 };
@@ -44,7 +46,19 @@ export function runToolsKey(
   return [epoch ?? "", taskId, runId].join(":");
 }
 
-/** Open groups read from their own cursor, including thinking records. */
+/** The calls before the first one still in flight. A call that ended keeps its
+ * record, so these are not read again as the Run goes on. */
+function ended(calls: readonly ToolView[]): readonly ToolView[] {
+  const open = calls.findIndex((call) => call.state === "running");
+  return open === -1 ? calls : calls.slice(0, open);
+}
+
+/**
+ * Open groups read from their own cursor. A group has no bound on its calls,
+ * so it is read in pages, and a working Run moves on between them: each page
+ * is kept as it came, and the next read goes on from the first call that had
+ * not ended.
+ */
 export class RunToolsCache {
   readonly #pages = new Map<string, GroupPage>();
   readonly #listeners = new Map<string, Set<() => void>>();
@@ -120,12 +134,16 @@ export class RunToolsCache {
     this.set(key, pending);
     this.#reading.set(key, revision);
     this.#started.set(key, Date.now());
-    let cursor = BigInt(range.firstOrder) - 1n;
     const end = BigInt(range.lastOrder);
-    const entries: RunProcessPage["entries"] = [];
+    const entries = [...ended(previous?.entries ?? [])].filter(
+      (call) => BigInt(call.order) <= end,
+    );
+    let cursor = BigInt(entries.at(-1)?.order ?? 0);
+    if (cursor === 0n) cursor = BigInt(range.firstOrder) - 1n;
     let pageRevision: string | undefined;
     try {
-      for (;;) {
+      // Nothing is left to read where every call had ended and none came.
+      while (cursor < end) {
         const page = await loader(
           taskId,
           runId,
@@ -136,19 +154,19 @@ export class RunToolsCache {
         if (epoch !== undefined && page.securityEpoch !== epoch)
           throw new Error("Process page identity changed");
         if (page.state === "ready") {
-          // A newer revision is the latest content and is kept. An older one
-          // could restore withdrawn entries, and pages of one read must agree.
-          if (
-            revisionBefore(page.revision, revision) ||
-            (pageRevision !== undefined && page.revision !== pageRevision)
-          )
+          // A newer revision is the latest content and is kept; an older one
+          // could take calls back.
+          if (revisionBefore(page.revision, pageRevision ?? revision))
             throw new Error("Process page identity changed");
-          pageRevision = page.revision;
+          // The first page is the oldest: a call it shows in flight may have
+          // ended by the last one, so the next revision reads on from it.
+          pageRevision ??= page.revision;
         }
         if (page.state === "missing") break;
         for (const item of page.entries) {
           const order = BigInt(item.order);
-          if (order > cursor && order <= end) entries.push(item);
+          if ("id" in item && order > cursor && order <= end)
+            entries.push(item);
         }
         if (!page.nextAfterOrder || BigInt(page.nextAfterOrder) >= end) break;
         const next = BigInt(page.nextAfterOrder);
@@ -249,7 +267,7 @@ export function useProcessRecords(
   source: RunToolSource,
   ranges: readonly ProcessRange[],
   enabled: boolean,
-): RunProcessPage["entries"] | undefined {
+): ToolView[] | undefined {
   const { taskId, runId, securityEpoch, loader, cache, revision } = source;
   const base = runToolsKey(taskId, runId, securityEpoch);
   const identity = JSON.stringify(

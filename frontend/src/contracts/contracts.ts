@@ -681,6 +681,8 @@ export type ToolView = {
   mcpToolName: string | null;
   /** The MCP namespace of the connector the call went to. */
   connectorNamespace: string | null;
+  /** The answered request that let this call run, as `uiHistory` keeps it. */
+  approvalRequestId: string | null;
   input: string;
   progress: string;
   content: string;
@@ -724,6 +726,14 @@ export const processToolKinds = [
   "other",
 ] as const;
 export type ProcessToolKind = (typeof processToolKinds)[number];
+/** A step as a process line names it. For `mcp` the target is the
+ * connector's own name for the tool. */
+export type ProcessStep = {
+  order: string;
+  kind: ProcessToolKind;
+  target: string | null;
+  connectorNamespace: string | null;
+};
 export type RunProcess = {
   revision: string;
   segments: {
@@ -731,24 +741,20 @@ export type RunProcess = {
     firstOrder: string;
     lastOrder: string;
     tools: Partial<Record<ProcessToolKind, number>>;
+    /** What succeeded: files for `read`, `write` and `edit`, each counted
+     * once, and calls for every other kind. */
+    completed: Partial<Record<ProcessToolKind, number>>;
+    /** The files the group changed, by the paths `fileChanges` shows; empty
+     * when they are too many or cannot all be named. */
+    changedFiles: { kind: "write" | "edit"; path: string }[];
+    /** Its last call and how that ended; null when the group only thought. */
+    lastTool: (ProcessStep & { state: ToolView["state"] }) | null;
     failed: number;
     unfinished: number;
     thinking: number;
-    /** For `mcp` the target is the connector's own name for the tool. */
-    firstTool: {
-      kind: ProcessToolKind;
-      target: string | null;
-      connectorNamespace: string | null;
-    } | null;
     thinkingElapsedMs: string | null;
     runningCount: number;
-    running: {
-      order: string;
-      kind: ProcessToolKind;
-      target: string | null;
-      connectorNamespace: string | null;
-      startedAtMs: string | null;
-    } | null;
+    running: (ProcessStep & { startedAtMs: string | null }) | null;
   }[];
   thinkingLive?: {
     order: string;

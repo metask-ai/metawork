@@ -173,12 +173,13 @@ const change = {
  * with Task 3 ("Review target") open: its Run 7 records one applied change
  * the Host admits as an output. The client is connected at its bridge, as
  * a Host connection makes it. `sent` records the panel's commands; each is
- * answered by a deferred the test settles.
+ * answered by a deferred the test settles. The Task's turn has ended, as only
+ * then it offers its changes for review; with no `response` it still works.
  */
 async function renderApp(
   ctx,
   recorded = change,
-  response = null,
+  response = "Changed.",
   outputs = null,
 ) {
   const connections = [];
@@ -821,6 +822,35 @@ test("an HTML output opens as the web page it is, by its identity, and its tab f
     app.named(command.closePage).map(([, payload]) => payload.pageId),
     [other.pageId],
   );
+});
+
+test("an HTML file handed over while the turn still works opens as its page, from a card below what the turn does", async (ctx) => {
+  const app = await renderApp(ctx, change, null, [page]);
+  layOutPage(ctx);
+  const conversation = document.querySelector(".run-reading-flow");
+  await waitFor(() => assert.ok(app.named(command.describe).length > 0));
+  await app.answer(command.describe, {
+    state: "ready",
+    file: { kind: "file", sizeBytes: "42", previewable: true },
+  });
+  const card = await waitFor(() => {
+    const found = conversation.querySelector("[data-output-id] button");
+    assert.ok(found, "the card opens the file");
+    return found;
+  });
+  const line = conversation.querySelector(".run-stage, .run-process-group");
+  assert.ok(line, "the turn says what it does");
+  assert.ok(
+    line.compareDocumentPosition(card) &
+      window.Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+  await act(async () => fireEvent.click(card));
+  await waitFor(() => assert.equal(app.named(command.openFilePage).length, 1));
+  assert.equal(
+    app.named(command.openFilePage)[0][1].target.path,
+    "site/report.html",
+  );
+  assert.ok(htmlTabs().includes("report.html"));
 });
 
 test("a file's page that asked for a file beside it says that it is incomplete, until it is not", async (ctx) => {

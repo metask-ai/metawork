@@ -151,7 +151,6 @@ test("presentation reads the Tool summary without deriving activity from records
     kind: "executing_tools",
     inFlight: "1",
   });
-  assert.equal(presentation.runningToolName, "other");
 
   const ambiguous = deriveRunPresentation(
     run({
@@ -163,7 +162,6 @@ test("presentation reads the Tool summary without deriving activity from records
     kind: "executing_tools",
     inFlight: "2",
   });
-  assert.equal(ambiguous.runningToolName, null);
 
   for (const inFlight of ["2", null]) {
     const inconsistent = deriveRunPresentation(
@@ -176,7 +174,6 @@ test("presentation reads the Tool summary without deriving activity from records
       kind: "executing_tools",
       inFlight,
     });
-    assert.equal(inconsistent.runningToolName, null);
   }
   const degraded = deriveRunPresentation(
     run({
@@ -184,7 +181,6 @@ test("presentation reads the Tool summary without deriving activity from records
       tools: [tool("old", "1", "running")],
     }),
   );
-  assert.equal(degraded.runningToolName, null);
 });
 
 test("successful final response retains Tool evidence without a duplicate notice", () => {

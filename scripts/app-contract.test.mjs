@@ -842,15 +842,27 @@ function endedFixture(phase, ended) {
   return value;
 }
 
-test("collapsed process groups require bounded tool counts, the first target and sampled thinking duration", () => {
+test("process groups require bounded counts, consistent results, their last step and sampled thinking duration", () => {
   const view = productViewFixture(fixture);
+  const lastTool = {
+    order: "21",
+    kind: "edit",
+    target: "x.md",
+    connectorNamespace: null,
+    state: "failed",
+  };
   const group = {
     afterOutputCount: 0,
     firstOrder: "1",
     lastOrder: "21",
-    tools: { read: 20 },
-    firstTool: { kind: "read", target: "x.md", connectorNamespace: null },
-    failed: 0,
+    tools: { read: 17, write: 1, edit: 2 },
+    completed: { read: 9, write: 1, edit: 1 },
+    changedFiles: [
+      { kind: "write", path: "page.html" },
+      { kind: "edit", path: "style.css" },
+    ],
+    lastTool,
+    failed: 1,
     thinking: 1,
     thinkingElapsedMs: "5000",
     unfinished: 0,
@@ -863,15 +875,42 @@ test("collapsed process groups require bounded tool counts, the first target and
     decodeScopedSnapshot(view).taskPage.task.runs[0].process.segments,
     [group],
   );
+  // Too many changed files to name: only their number is known.
+  process.segments = [
+    { ...group, completed: { read: 9, write: 1, edit: 2 }, changedFiles: [] },
+  ];
+  assert.doesNotThrow(() => decodeScopedSnapshot(view));
   for (const change of [
-    { tools: { read: 21 } },
-    { firstTool: null },
-    { firstTool: { kind: "edit", target: "x.md", connectorNamespace: null } },
+    { tools: { read: 18, write: 1, edit: 2 } },
+    { lastTool: null },
+    { lastTool: { ...lastTool, kind: "bash" } },
+    { lastTool: { ...lastTool, order: "22" } },
+    { lastTool: { ...lastTool, state: "unfinished" } },
+    // A last step that failed is one of the failures.
+    { failed: 0 },
+    // More successes than calls, of one kind or in all.
+    { completed: { read: 9, write: 2, edit: 1 }, changedFiles: [] },
+    { completed: { read: 9, bash: 1 }, changedFiles: [] },
+    { completed: { read: 17, write: 1, edit: 2 }, changedFiles: [] },
+    { completed: { read: 0 }, changedFiles: [] },
+    // Changed files are named together or not at all.
+    { changedFiles: [group.changedFiles[0]] },
+    { changedFiles: [...group.changedFiles, group.changedFiles[1]] },
+    { changedFiles: [{ kind: "read", path: "page.html" }] },
+    { changedFiles: [{ kind: "write", path: "" }, group.changedFiles[1]] },
     { thinkingElapsedMs: 5000 },
     { thinking: 0 },
     { failed: 21 },
     { unfinished: 21 },
-    { tools: {}, firstTool: null, thinking: 0, thinkingElapsedMs: "0" },
+    {
+      tools: {},
+      completed: {},
+      changedFiles: [],
+      lastTool: null,
+      failed: 0,
+      thinking: 0,
+      thinkingElapsedMs: "0",
+    },
   ]) {
     process.segments = [{ ...group, ...change }];
     assert.throws(() => decodeScopedSnapshot(view));
@@ -1300,6 +1339,7 @@ test("typed Bash presentation rejects contradictory or malformed detail", () => 
     errorDetail: null,
     mcpToolName: null,
     connectorNamespace: null,
+    approvalRequestId: null,
     input: "{}",
     progress: "",
     content: "raw",
@@ -1453,6 +1493,7 @@ test("ManageScheduledTasks presentations carry the Host's preview and result tex
     errorDetail: null,
     mcpToolName: null,
     connectorNamespace: null,
+    approvalRequestId: null,
     input: "{}",
     progress: "",
     content: "result",
@@ -1538,6 +1579,7 @@ test("typed built-in Tool presentations remain identity-bound and terminal-safe"
         errorDetail: null,
         mcpToolName: null,
         connectorNamespace: null,
+        approvalRequestId: null,
         input: "{}",
         progress: "",
         content: "result",
@@ -1566,6 +1608,7 @@ test("typed built-in Tool presentations remain identity-bound and terminal-safe"
       errorDetail: null,
       mcpToolName: null,
       connectorNamespace: null,
+      approvalRequestId: null,
       input: "{}",
       progress: "",
       content: "",
@@ -2159,6 +2202,7 @@ test("file references expose only preview identity and presentation", () => {
       errorDetail: null,
       mcpToolName: null,
       connectorNamespace: null,
+      approvalRequestId: null,
       input: "{}",
       progress: "",
       content: "ok",
@@ -4704,6 +4748,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     errorDetail: null,
     mcpToolName: null,
     connectorNamespace: null,
+    approvalRequestId: null,
     input: "false",
     progress: "",
     content: "exit 1",
@@ -5066,6 +5111,7 @@ test("App decoding rejects extra fields and invalid wire values", () => {
     errorDetail: null,
     mcpToolName: null,
     connectorNamespace: null,
+    approvalRequestId: null,
     input: "",
     progress: "",
     content: "done",
@@ -6040,6 +6086,7 @@ test("an output is read by its kind and place, never by how it was made", () => 
       errorDetail: null,
       mcpToolName: null,
       connectorNamespace: null,
+      approvalRequestId: null,
       input: "{}",
       progress: "",
       content: "ok",

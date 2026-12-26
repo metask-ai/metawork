@@ -67,7 +67,7 @@ export type DeniedOperation = Pick<
 /**
  * A step that ran after someone other than a person alone allowed it: the
  * reviewer, MetaWork's rules, or a person once the review handed it over.
- * These read together under the process group they belong to.
+ * It is told in that step's own details.
  */
 export type HandledOperation = Pick<
   UiRecord,
@@ -88,6 +88,7 @@ export type RunReadingEntry =
       kind: "group";
       identity: string;
       segment: ProcessSegment;
+      /** Its answered requests, which its steps' records name. */
       handled: readonly HandledOperation[];
     }
   | {
@@ -111,9 +112,9 @@ export type RunReadingEntry =
   | { kind: "input"; identity: string; input: AdditionalInputView }
   | { kind: "submission"; identity: string; input: ReadingSubmission }
   /**
-   * Files shown together. While a Run works, adjacent files at their places;
-   * files with no place, at the end of its activity. Once it completed, all
-   * of its files below the answer and its media.
+   * The files a turn shows, in one block after everything it wrote and did
+   * and after its media, from the first file on: what the turn does next
+   * reads above it, and its end moves nothing.
    */
   | { kind: "outputs"; identity: string; outputs: OutputView[] }
   /**
@@ -128,6 +129,8 @@ export type RunReadingEntry =
       outputs: OutputView[];
     }
   | { kind: "local"; identity: string; operationId: string }
+  /** What a turn that ended without completing changed, after its work. */
+  | { kind: "changes"; identity: string }
   | { kind: "supplement"; identity: string };
 
 export type LocalReadingInput = {
@@ -185,51 +188,79 @@ function runPlan(
 ) {
   const presentation = deriveRunPresentation(run);
   const media = runMedia(run, presentation.active);
-  const files = run.outputs.filter((output) => !inMediaComponent(output));
+  const files = outputsByKind(
+    run.outputs.filter((output) => !inMediaComponent(output)),
+  );
   const entries = deriveRunReadingFlow(
     run.id,
     run.output,
     run.additionalInputs,
     submissions,
-    files.filter((output) => output.anchor != null),
     local,
     run.process.segments,
     denials,
     pendingOrder,
     handled,
   );
-  // The end of the turn's own content: what it wrote, showed and did.
-  const contentEnd = entries.reduce(
-    (last, entry, index) =>
+  // The end of the turn's own content, what it wrote and did, and of what it
+  // answers next: a message it took in after that content.
+  let contentEnd = 0;
+  let workEnd = 0;
+  for (const [index, entry] of entries.entries()) {
+    if (
       entry.kind === "assistant" ||
-      entry.kind === "outputs" ||
       entry.kind === "group" ||
       entry.kind === "permission-denied" ||
       entry.kind === "permission-handled"
-        ? index + 1
-        : last,
-    0,
-  );
-  const boundary = presentation.active ? entries.length : contentEnd;
-  // A file with no place (older history, or an earlier one this Run
-  // updated) belongs to the end of the reply.
-  const unplaced = files.filter((output) => output.anchor == null);
-  entries.splice(
-    boundary,
-    0,
-    ...(unplaced.length > 0 ? [outputsEntry(run.id, unplaced)] : []),
-    { kind: "supplement", identity: `${run.id}:supplement` },
-  );
-  // Media read after everything the turn wrote so far, so what it writes
-  // next (after an interjection too) reads above them; messages it has not
-  // answered, and the current step, read below.
-  entries.splice(contentEnd, 0, ...media);
+    )
+      contentEnd = workEnd = index + 1;
+    else if (entry.kind === "input" && !laterUserInput(entry))
+      workEnd = index + 1;
+  }
+  if (!presentation.active) workEnd = contentEnd;
+  const last = entries[workEnd - 1];
+  // Media and files read after everything the turn wrote so far, so what it
+  // writes next (after an interjection too) reads above them; messages it
+  // has not answered read below.
+  const delivered = [
+    ...media,
+    ...(files.length > 0 ? [outputsEntry(run.id, files)] : []),
+  ];
+  const supplement: RunReadingEntry = {
+    kind: "supplement",
+    identity: `${run.id}:supplement`,
+  };
+  if (presentation.active) {
+    // What the turn does now follows its work: never above what is there,
+    // and never below the files it already handed over.
+    entries.splice(workEnd, 0, supplement);
+    entries.splice(
+      workEnd === contentEnd ? workEnd + 1 : contentEnd,
+      0,
+      ...delivered,
+    );
+  } else {
+    entries.splice(
+      contentEnd,
+      0,
+      ...(run.phase !== "completed" && hasVisibleFileChanges(run.fileChanges)
+        ? [{ kind: "changes" as const, identity: `run-changes:${run.id}` }]
+        : []),
+      ...delivered,
+      supplement,
+    );
+  }
   return {
     run,
     presentation,
+    /**
+     * What the turn's work ends on, if anything: while it works its current
+     * step reads there or after it, and then it is where the turn ended.
+     */
+    lastWork: last ?? null,
     flow:
       run.phase === "completed"
-        ? completedReadingFlow(entries, boundary, run.id)
+        ? completedReadingFlow(entries, contentEnd, run.id)
         : entries,
     showRoot,
     submissions,
@@ -718,15 +749,13 @@ export function deriveTaskReadingPlan(
 
 /**
  * Order belongs to received facts; output slots remain canonical, including
- * empty ones. `placed` are the Run's outputs with a place in its reply; each
- * reads there, and adjacent ones of one kind read together.
+ * empty ones.
  */
 export function deriveRunReadingFlow(
   runId: string,
   output: RunOutput,
   inputs: readonly AdditionalInputView[],
   submissions: readonly WaitingInputView[] = [],
-  placed: readonly OutputView[] = [],
   local: readonly LocalReadingInput[] = [],
   segments: readonly ProcessSegment[] = [],
   denials: readonly DeniedOperation[] = [],
@@ -734,10 +763,10 @@ export function deriveRunReadingFlow(
   handled: readonly HandledOperation[] = [],
 ): RunReadingEntry[] {
   const parts = deriveAssistantOutputParts(runId, output);
-  const toolSegments = segments.filter((segment) => segment.firstTool);
-  // A handled step reads under the process group whose range holds its
-  // order; a request before its group's first tool reads under that group,
-  // and one after every group under the last.
+  const toolSegments = segments.filter((segment) => segment.lastTool);
+  // A step's own record names the request that let it run, so a group is given
+  // those it may hold, by its range or before it: once it is open, it lists
+  // the ones no step of it names.
   const handledBySegment = toolSegments.map((): HandledOperation[] => []);
   const looseHandled: HandledOperation[] = [];
   for (const operation of handled) {
@@ -883,15 +912,6 @@ export function deriveRunReadingFlow(
         input,
       },
     })),
-    ...placed
-      .filter((output) => output.anchor != null)
-      .map((output, index) => ({
-        anchor: output.anchor?.afterOutputCount ?? parts.length,
-        order: BigInt(output.anchor?.presentationOrder ?? 0),
-        localSequence: 0,
-        index: inputs.length + submissions.length + index,
-        entry: outputsEntry(runId, [output]),
-      })),
     ...local.map((input, index) => ({
       anchor: input.anchor.afterOutputCount,
       order: BigInt(input.anchor.afterPresentationOrder),
@@ -911,16 +931,10 @@ export function deriveRunReadingFlow(
         ? 1
         : a.localSequence - b.localSequence || a.index - b.index,
   );
-  const pendingOutputs: RunReadingEntry[] = [];
   for (const message of messages) {
     prefixMax = Math.max(prefixMax, message.anchor);
-    if (!segments.length && message.entry.kind === "outputs") {
-      pendingOutputs.push(message.entry);
-      continue;
-    }
     appendOutput(Math.min(parts.length, prefixMax));
-    entries.push(...pendingOutputs, message.entry);
-    pendingOutputs.length = 0;
+    entries.push(message.entry);
   }
   appendOutput(parts.length);
   if (output.redacted || output.provisionalRedacted) {
@@ -933,24 +947,7 @@ export function deriveRunReadingFlow(
         redacted: true,
       });
   }
-  entries.push(...pendingOutputs);
-  // Adjacent outputs of one kind read together; the group keeps the first
-  // one's identity as it grows.
-  const grouped: RunReadingEntry[] = [];
-  for (const entry of entries) {
-    const previous = grouped.at(-1);
-    if (
-      entry.kind === "outputs" &&
-      previous?.kind === "outputs" &&
-      previous.outputs[0]!.kind === entry.outputs[0]!.kind
-    )
-      grouped[grouped.length - 1] = {
-        ...previous,
-        outputs: [...previous.outputs, ...entry.outputs],
-      };
-    else grouped.push(entry);
-  }
-  return grouped;
+  return entries;
 }
 
 /**
