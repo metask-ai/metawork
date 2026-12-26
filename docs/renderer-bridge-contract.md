@@ -199,14 +199,16 @@ Run 的 `toolLog = { count, revision }` 保留工具数与工具版本，二者�
 
 `process = { revision, segments, thinkingLive? }` 描述工具和思考的顺序。`revision` 与[过程明细命令](#process-page-command)同源。过程明细、运行状态或分组边界变化时推进版本，包括用户插话和审批卡改变分组。块已截断后，单纯丢弃后续 chunk 保持当前版本。
 
-每个 segment 是一个过程分组。说明、用户插话和生成媒体划分段落。审批相关的分组边界来自当前需要人工决定的请求，以及没执行的已处理记录：任何来源（`user`、`reviewer`、`policy`）状态为 `denied` 或 `denied_session` 的，和状态为 `unanswered` 的。每组累计到第 20 个工具调用时结束，下一个条目另起一组。思考块不占调用名额。
+每个 segment 是一个过程分组，即两段说明之间的一整段工作，调用再多也不拆开：明细按页读取，分组不为读取设上限。说明和用户插话划分段落；成果不划分，它们一律排在本轮回复的末尾。审批相关的分组边界来自当前需要人工决定的请求，以及没执行的已处理记录：任何来源（`user`、`reviewer`、`policy`）状态为 `denied` 或 `denied_session` 的，和状态为 `unanswered` 的。这些步骤在对话里有自己的一行，AgentCore 仍会为它们报一次失败的调用；这次调用（按 `approvalRequestId` 的同一依据认定）不属于任何分组，不计入 `tools`、`failed` 和 `lastTool`，也不单独成组，但仍计入 `toolLog.count`，并在明细中保留。旧记录认不出是哪次调用，那次调用按普通的失败计入。
 
 | 字段 | 含义 |
 | --- | --- |
 | `afterOutputCount` | 此前的输出段数。旧工具缺失锚点时归入最后一段说明之后。 |
 | `firstOrder`、`lastOrder` | 组内首尾条目的 Run 活动序号，均为十进制 u64 字符串。 |
 | `tools` | 按首次出现顺序列出各类别的正整数计数。 |
-| `firstTool` | 组内首个工具的 `{ kind, target, connectorNamespace }`。纯思考组为 null。与 running 共用目标提取、脱敏和 1 KiB 上限。无法提取对象时 target 为 null。`kind = mcp` 时 target 是连接器给工具起的原名（同 Tool 的 `mcpToolName`），没有记录时为 null，不退回模型使用的别名；`connectorNamespace` 同 Tool 的同名字段，其他类别恒为 null。 |
+| `completed` | 成功的数量，写法同 `tools`，按首次成功的顺序，只列非零。`read`、`write`、`edit` 按不同文件计数，其他类别按调用计数。同一个文件只算一次：读取单独算，写入和编辑合在一起，算进它在组内第一次成功改动的类别。记录里认不出文件的调用各算一个。 |
+| `changedFiles` | 组内成功改过的文件 `{ kind: "write" \| "edit", path }`，按首次改动的顺序，至多 2 项。`path` 与 `fileChanges` 的 displayPath 同一写法，至多 1 KiB。超过 2 个文件，或有文件无法完整写出（认不出、超长、含已知凭据）时为空数组。非空时各类别的项数与 `completed` 相同。每个 Run 的这些 `path` 源文本合计至多 64 KiB，按分组顺序使用；放不下的分组为空数组，只由 `completed` 给出数量，不因此使快照失败。先到先得，已经给出的名字不会因为后来的分组消失。 |
+| `lastTool` | 组内最后一次调用 `{ order, kind, target, connectorNamespace, state }`，state 为 `running \| completed \| failed`。纯思考组为 null。state 为 `failed` 表示这一段停在失败上。target 与 running 共用目标提取、脱敏和 1 KiB 上限，无法提取对象时为 null。`kind = mcp` 时 target 是连接器给工具起的原名（同 Tool 的 `mcpToolName`），没有记录时为 null，不退回模型使用的别名；`connectorNamespace` 同 Tool 的同名字段，其他类别恒为 null。 |
 | `failed`、`unfinished`、`thinking` | 失败工具数、Run 终态时尚未完成的工具数和思考块数。运行中 unfinished 为 0。 |
 | `thinkingElapsedMs` | 组内思考块时长之和，使用十进制毫秒字符串。无思考时为 `"0"`，任一块缺少时钟数据时为 null。 |
 | `runningCount`、`running` | 与最新 Core 在途列表匹配的活动工具数，以及该列表中属于本组的首个工具 `{ order, kind, target, connectorNamespace, startedAtMs }`。组内没有活动工具时分别为 0 和 null。并行调用跨组时，最后一个有活动工具的组是当前组。 |
@@ -218,6 +220,8 @@ Run 的 `toolLog = { count, revision }` 保留工具数与工具版本，二者�
 当前开放的思考块携带 `thinkingLive = { order, tail, startedAtMs }`。tail 为已脱敏的 UTF-8 末尾窗口，至多 8 KiB。同一待定段或续写中的文字尚未归类时，思考锚定在已提交的说明之后、最终正文之前。final 之后实际发生的组保留在正文之后。呈现方式见 [UI 设计规范](ui-design.md#72-agent-对话渲染机制)。
 
 taskPage 与 historyPage 中的 Run 另精确发布 `fileReferences = { links, linksComplete }`，条目与 Tool `fileRefs[]` 同形：`links` 是带 displayPath 的引用，从最新记录起按 displayPath 去重，最新在前；显示路径含已知凭据的引用不进入 `links`，因为隐藏凭据后两条不同路径可能读起来一样；源文本合计至多 256 KiB，有路径因此被略去时 `linksComplete = false`。正文中的文件链接只从 `fileReferences` 解析，不等待 Tool 页；成果的位置由 `outputs` 给出。
+
+Tool 的 `approvalRequestId` 必填且 nullable，指向这次调用请求批准的那条 `uiHistory` 记录（其 `requestId`），不论放行还是没执行；只用于显示，不参与授权。对应关系只取自 AgentCore 权限请求里的 `tool_call_id`：Host 用它认出上报的那次调用，并把那次调用的序号存进这条记录，重启后仍然成立。没有问过的调用为 null。[迁移 0040](product-architecture.md#43-workbench-历史存储) 以前写下的记录没有序号，Host 不推断，对应的调用也为 null。
 
 Tool 的 `bash` 必填且 nullable，只由 Host 为精确 `Bash` identifier 投影：`{ command: string | null, description: string | null, result: null | { exitCode: i32, stdout: string, stderr: string, stdoutIncomplete: boolean, stderrIncomplete: boolean } }`。description 依附已解析的 command；运行中的 Tool 或截断的原始 content 不得提供 result，截断的 input 不得提供 command。未知、超出解析预算或不完整的 envelope 保留原始安全证据而不猜测可读字段；解码后的文本仍受 credential 清洗。DTO 不改变 Tool state、Run activity、terminal、fileRefs 或持久化格式。
 
@@ -331,7 +335,7 @@ Task detail 还精确发布 `permissionReviewStartedAtUnixMs`：正数 decimal s
 
 响应包含 `{ generation, requestId, state, securityEpoch, revision, total, entries, nextAfterOrder }`。state 为 ready 或 missing。missing 时 entries 为空。total 是两类条目的合计，revision 是运行期过程版本，二者均为十进制 u64 字符串。entries 按 order 严格递增。工具沿用 ToolView，新增必填可空整数 afterOutputCount，null 保留旧历史缺失锚点的事实。思考块为 `{ kind: "thinking", order, afterOutputCount, text, redacted, truncated, elapsedMs }`，elapsedMs 是可空的十进制毫秒字符串。Host 在块内跨 chunk 替换凭据，每块保留至多 256 KiB，每个 Run 合计 1 MiB。1 MiB 上限包含文本缓冲区的预留容量。共享历史预算不足时，Host 将可选思考内容标为 truncated，继续记录 Run。最终正文以 continued 续写时，思考锚点排在待合并文字之前。Core 撤回某次尝试时，其所有思考块随之撤回，包括已脱敏或截断的块。
 
-单页源文本预算为 256 KiB，至少发送一个剩余条目。若单项编码超出 Native SDK 的 1 MiB 响应预算，Host 对工具依次省略 progress、content、input、fileRefs、name，对思考省略 text，并发布 `transportTruncated: true`。nextAfterOrder 是本页最后一项的 order，读完（或已读到 throughOrder）为 null。调用方须丢弃不同 securityEpoch 的响应。活动 Run 的过程版本变化后，以新版本重新核对已读明细，包括已撤回的条目。读取延续相同的连接、窗口及关闭状态校验。
+单页源文本预算为 256 KiB，至少发送一个剩余条目。若单项编码超出 Native SDK 的 1 MiB 响应预算，Host 对工具依次省略 progress、content、input、fileRefs、name，对思考省略 text，并发布 `transportTruncated: true`。nextAfterOrder 是本页最后一项的 order，读完（或已读到 throughOrder）为 null。调用方须丢弃不同 securityEpoch 的响应。活动 Run 的过程版本变化后，以新版本重新核对已读明细，包括已撤回的条目。已结束的工具记录不再变化，所以 Renderer 只从第一条仍在运行的调用起重读；一次读取的各页版本可以递增，不能倒退，整次读取按第一页的版本计。读取延续相同的连接、窗口及关闭状态校验。
 
 ## 定时任务
 

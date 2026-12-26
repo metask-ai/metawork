@@ -1488,6 +1488,9 @@ pub const UiRecordWire = struct {
     detail_truncated: bool,
     redacted: bool,
     agent_request_id: []const u8 = "",
+    /// The order of the call it asked about, once that call was reported.
+    /// Null in every record written before migration 40.
+    tool_order: ?u64 = null,
     permission: ?PermissionSummaryWire = null,
     answered_by: ?[]const u8 = null,
     review_reason: ?[]const u8 = null,
@@ -1711,6 +1714,7 @@ pub fn projectTask(
             .detail_truncated = record.detail_truncated,
             .redacted = record.redacted,
             .agent_request_id = record.agent_request_id[0..record.agent_request_id_len],
+            .tool_order = record.tool_order,
             .permission = if (record.permission) |*permission|
                 permissionSummaryWire(permission)
             else
@@ -3389,6 +3393,7 @@ fn restoreUiRecord(wire: UiRecordWire) task_state.UiRecord {
         .item_count = wire.item_count,
         .detail_truncated = wire.detail_truncated,
         .redacted = wire.redacted,
+        .tool_order = wire.tool_order,
     };
     result.review_authority = wire.review_authority;
     result.grant_id = wire.grant_id;
@@ -4944,6 +4949,8 @@ fn validateTask(allocator: std.mem.Allocator, task: TaskWire, limits: Limits) !v
             !validText(record.detail, 512, true) or findRun(task.runs, record.run_id) == null)
             return error.Invalid;
         if (!validText(record.agent_request_id, 128, true)) return error.Invalid;
+        // The call is reported after it was asked about.
+        if (record.tool_order) |order| if (order <= record.order) return error.Invalid;
         try validateReviewAudit(record, task);
         if (record.permission) |permission| {
             if (!std.mem.eql(u8, record.kind, "permission") or
@@ -4982,7 +4989,7 @@ fn validateTask(allocator: std.mem.Allocator, task: TaskWire, limits: Limits) !v
         for (run.tools) |tool| max_activity_order = @max(max_activity_order, tool.order);
         for (task.ui_history) |record| {
             if (record.run_id == run.id)
-                max_activity_order = @max(max_activity_order, record.order);
+                max_activity_order = @max(max_activity_order, record.tool_order orelse record.order);
         }
         if (run.next_activity_order <= max_activity_order) return error.Invalid;
     }

@@ -1180,7 +1180,7 @@ fn toolSourceBytes(tool: *const task_state.ToolView) usize {
 
 /// Leaves out progress, then content, then input until the entry fits. Text is
 /// dropped whole rather than cut, so a credential can never straddle the cut.
-fn writeTransportCutToolEntry(writer: *std.Io.Writer, text: task_view.TextProjection, tool: *const task_state.ToolView) task_view.Error!void {
+fn writeTransportCutToolEntry(writer: *std.Io.Writer, text: task_view.TextProjection, tool: *const task_state.ToolView, approval_request_id: ?u64) task_view.Error!void {
     const mark = writer.end;
     var reduced = tool.*;
     // Text goes first, then references, then the name. The entry keeps its
@@ -1191,7 +1191,7 @@ fn writeTransportCutToolEntry(writer: *std.Io.Writer, text: task_view.TextProjec
         else
             @field(reduced, field) = @field(reduced, field)[0..0];
         writer.end = mark;
-        if (task_view.writeToolPageEntry(writer, text, &reduced, true)) |_| {
+        if (task_view.writeToolPageEntry(writer, text, &reduced, approval_request_id, true)) |_| {
             return;
         } else |err| switch (err) {
             error.SnapshotTooLarge => {},
@@ -1396,6 +1396,8 @@ pub const Runtime = struct {
         pub fn slots(self: *const Runtime) []?*task_state.Task {
             return self.tasks;
         }
+
+        pub const fillUiRecord = task_permission.fillUiRecord;
     } else struct {};
 
     const ApprovalJobRecipient = approval.ApprovalJobRecipient;
@@ -5607,7 +5609,7 @@ pub const Runtime = struct {
             const fitted = fitted: {
                 if (written != 0) writer.writeByte(',') catch break :fitted false;
                 const result = switch (entry) {
-                    .tool => |tool| task_view.writeToolPageEntry(&writer, text, tool, false),
+                    .tool => |tool| task_view.writeToolPageEntry(&writer, text, tool, if (task_view.stepRequest(task, run, tool)) |record| record.request_id else null, false),
                     .thinking => |block| task_view.writeThinking(&writer, text, block, false),
                     .boundary => unreachable,
                 };
@@ -5624,7 +5626,7 @@ pub const Runtime = struct {
                     break;
                 }
                 switch (entry) {
-                    .tool => |tool| try writeTransportCutToolEntry(&writer, text, tool),
+                    .tool => |tool| try writeTransportCutToolEntry(&writer, text, tool, if (task_view.stepRequest(task, run, tool)) |record| record.request_id else null),
                     .thinking => |block| try task_view.writeThinking(&writer, text, block, true),
                     .boundary => unreachable,
                 }
@@ -6918,13 +6920,26 @@ fn unattendedDeadline(task: *const task_state.Task, run_id: u64, request_id: u64
     return if (task.plan_due_unix_ms) |due| @min(expiry, due) else expiry;
 }
 
-// Inline media and submitted messages have a Task-wide presentation identity.
-// Reserve their position in both clocks so they also delimit Run process segments.
+/// A submitted message's place among the Task's messages and outputs, taken
+/// in both clocks so it also divides the Run's process.
 pub fn takeRunPresentationOrder(task: *task_state.Task, run: *task_state.RunRecord) error{ProjectionCapacity}!u64 {
+    const order = try reserveRunPresentationOrder(task, run);
+    run.noteProcessBoundary();
+    return order;
+}
+
+/// An output's place, in both clocks too. It divides no process: outputs
+/// read at the end of their Run's reply.
+pub fn takeRunOutputOrder(task: *task_state.Task, run: *task_state.RunRecord) error{ProjectionCapacity}!u64 {
+    const order = try reserveRunPresentationOrder(task, run);
+    run.noteProjectionChange();
+    return order;
+}
+
+fn reserveRunPresentationOrder(task: *task_state.Task, run: *task_state.RunRecord) error{ProjectionCapacity}!u64 {
     task.durable.next_presentation_order = @max(task.durable.next_presentation_order, run.next_activity_order);
     const order = try task.durable.takePresentationOrder();
     run.next_activity_order = order + 1;
-    run.noteProcessBoundary();
     return order;
 }
 

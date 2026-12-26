@@ -916,6 +916,8 @@ DDL 负责关系列的非空、存储类型、局部唯一性与父子关系；J
 
 迁移 0039（`task_reasoning_effort`）给 `tasks` 加一列 `reasoning_effort`：用户为这个 Task 当前模型选的推理强度，值是六档的名称之一，或表示没选过的 `unset`，由触发器限定。规则自己取的档位不写。旧行为空，按没选过处理，直到[补上](transition-compatibility.md#旧任务和旧计划的推理强度)。旧程序不认识这个版本，不打开历史库。
 
+迁移 0040（`requested_calls`）不改 DDL，也不改写任何行，作为 `task_ui_history.payload` 增加可空 `tool_order` 的 migration identity：它是这条请求所问的那次调用在本轮里的活动序号。AgentCore 在权限请求里给出调用编号，Host 只在内存里用它认出上报的调用，认出后记下序号，那一刻随调用的开始一起提交；记录本身在回答时已经保存过一次。序号必须大于记录自己的 `order`。同一次调用被问过两次时，以最后一次回答为准。之前写下的记录没有这个键，读成 null，不推断；旧版本在解码前拒绝这个库。
+
 未执行输入的失败原因使用独立的历史枚举。仅记录已确认失败的安全类别。目录刷新中的等待、Metask 连接恢复中的等待及其续期失败、Run 接收竞态及接续状态，都不得写入此字段；旧记录缺少原因时保留为未知。
 
 schema 迁移仅建立空业务表，不建立默认 Runtime 状态。迁移完成不等于 history ready；loader 必须验证业务状态和完整关系，不能把已有业务记录但缺少根状态的库当作空新库。`MigrationMismatch`、`VersionUnknown` 与恢复资格归 Product Control，Application 只转交开库结果和执行被授权的文件 effect；不能自动清空、重建或把一次主文件 rename 当作完整 WAL 恢复。
