@@ -7355,7 +7355,7 @@ const reserveToolSlot = task_events.reserveToolSlot;
 const findToolByRouteDigest = task_events.findToolByRouteDigest;
 const formatFileReferenceId = task_events.formatFileReferenceId;
 
-pub fn replaceToolFileReferences(context: *EventContext, tool: *task_state.ToolView, values: []const CoreFileReference, credential: []const u8, task_id: u64, run_generation: u64) task_state.EventProjectionError!void {
+pub fn replaceToolFileReferences(context: *EventContext, tool: *task_state.ToolView, values: []const CoreFileReference, own_id: ?[]const u8, credential: []const u8, task_id: u64, run_generation: u64) task_state.EventProjectionError!void {
     var candidate = tool.*;
     candidate.file_refs = null;
     errdefer {
@@ -7386,7 +7386,7 @@ pub fn replaceToolFileReferences(context: *EventContext, tool: *task_state.ToolV
             reference.kind.len > context.effects.max_file_ref_field_bytes)
             return error.ToolCapacity;
         var id_storage: [96]u8 = undefined;
-        const id = formatFileReferenceId(
+        const id = own_id orelse formatFileReferenceId(
             &id_storage,
             task_id,
             run_generation,

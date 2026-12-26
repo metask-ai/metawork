@@ -506,7 +506,7 @@ Host 上的图片从开始读取到副本释放，合计最多 2 份 / 20 MiB（
 
 Renderer 用 `fetch` 一次取完图片，随即释放副本，再以本地 blob URL 交给实际 `<img>` 解码；取不到，或字节数与 `sizeBytes` 不符，按读取失败处理；实际 `decode()` 完成前保持 loading。安全代次变化清除已交付资源；还在展示的待发图片缩略图和打开的附件查看器随即按新代次重新读取一次，转录里的图片随正文重新挂载，都不当作失败；传输中的 `stale_security` 只在观察到更新的 canonical epoch 并重新授权后最多重试一次。关闭、跨 Task、引用/连接失效、内联预览离开保留区域都会取消并释放；打开的标签允许保留 bytes，刷新和关闭后重开重新读取，不建立跨 Task、跨连接或磁盘缓存。模型图片输入准备不属于此协议，继续保持原有策略。
 
-Tool `fileRefs[]`（及 Run `fileReferences` 的条目）精确包含 `{ id, title, displayPath }`，不带来源标记；Host 生成的媒体由 Run `outputs` 给出。AgentCore 可能提供的 kind/range 只可作为 Host 内部历史事实，不进入当前 Renderer wire，Renderer 也不得将其解释为 Files Changed。
+Tool `fileRefs[]`（及 Run `fileReferences` 的条目）精确包含 `{ id, title, displayPath }`，不带来源标记；Host 生成的媒体由 Run `outputs` 给出，该引用的 id 与它登记的成果 id 相同，成果改名后 `displayPath` 不再相同，按 id 对应；更早的历史没有这层对应，按 `displayPath`。AgentCore 可能提供的 kind/range 只可作为 Host 内部历史事实，不进入当前 Renderer wire，Renderer 也不得将其解释为 Files Changed。
 
 #### 预览地址
 

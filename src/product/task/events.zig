@@ -327,15 +327,17 @@ pub fn replaceEventFileReferences(
     else
         null;
     // A generation tool's record names the file it saved, as an ordinary
-    // reference: what makes it an output is its receipt, not this.
+    // reference: what makes it an output is its receipt, not this. Both have
+    // one identity, which still tells whose file it is once it was renamed.
     if (agent.generationTool(result.name) and envelope.output_receipts.len != 0) {
         var saved: [1]CoreFileReference = undefined;
         const count = @min(saved.len, envelope.output_receipts.len);
         for (envelope.output_receipts[0..count], saved[0..count]) |*receipt, *reference|
             reference.* = .{ .locator = .{ .workspace_path = receipt.pathView() }, .title = "", .kind = "created" };
-        return replaceToolFileReferences(context, tool, saved[0..count], credential, task_id, run_generation);
+        const id = std.fmt.bytesToHex(envelope.output_receipts[0].id, .lower);
+        return replaceToolFileReferences(context, tool, saved[0..count], &id, credential, task_id, run_generation);
     }
-    return replaceToolFileReferences(context, tool, refs orelse &.{}, credential, task_id, run_generation);
+    return replaceToolFileReferences(context, tool, refs orelse &.{}, null, credential, task_id, run_generation);
 }
 
 pub fn clearEventFileReferences(context: *EventContext, tool: *task_state.ToolView) void {
