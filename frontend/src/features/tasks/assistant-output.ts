@@ -46,8 +46,9 @@ export type ReadingSubmission = WaitingInputView & {
 export type ProcessSegment = RunProcess["segments"][number];
 /**
  * A step that did not run, as its record says: denied by the user, the
- * reviewer or MetaWork's rules, or left unanswered. Each reads on its own
- * line, where the Host split the Run's process for it.
+ * reviewer or MetaWork's rules, left unanswered, or dropped for a message
+ * the user inserted. Each reads on its own line, where the Host split the
+ * Run's process for it.
  */
 export type DeniedOperation = Pick<
   UiRecord,
@@ -61,8 +62,8 @@ export type DeniedOperation = Pick<
   | "policyBasis"
 > & {
   toolName: string | null;
-  /** Nobody answered a scheduled run's request in time; else it was denied. */
-  unanswered: boolean;
+  /** Why it ended with nobody deciding about it; null when it was denied. */
+  undecided: "unanswered" | "skipped_for_input" | null;
 };
 /**
  * A step that ran after someone other than a person alone allowed it: the
@@ -668,9 +669,12 @@ export function deriveTaskReadingPlan(
   );
   const denialsByRun = groupAtRun(
     (task.uiHistory ?? []).flatMap((record): DeniedOperation[] => {
-      const unanswered = record.state === "unanswered";
+      const undecided =
+        record.state === "unanswered" || record.state === "skipped_for_input"
+          ? record.state
+          : null;
       if (
-        !unanswered &&
+        !undecided &&
         (record.answeredBy === null ||
           (record.state !== "denied" && record.state !== "denied_session"))
       )
@@ -691,7 +695,7 @@ export function deriveTaskReadingPlan(
           reviewReason,
           policyBasis,
           toolName: record.permission?.toolName || null,
-          unanswered,
+          undecided,
         },
       ];
     }),

@@ -890,6 +890,34 @@ test "Product with an empty local queue waits for execution to forward preceding
     try std.testing.expectEqual(forwarded.request_id, task.runtime.pending_ui_request_id);
 }
 
+test "an inserted message ends requests waiting in the execution process, the one it finds and the next" {
+    const fixture = try fixturePath();
+    defer allocator.free(fixture);
+    var wake: Wake = .{};
+    var owner: execution_client.Owner = undefined;
+    try startOwner(&owner, &wake, &.{ fixture, "--with-runtime", "--repeated-approval" }, fixture_message_limits, null);
+    defer owner.deinit();
+    var control = try product_control.Runtime.init(allocator, io, owner.runtimePort(), product_limits, lifecycle.productControlConfiguration());
+    defer control.deinit();
+    try lifecycle.installProductControlExecution(&control);
+    var input = lifecycle.productControlTaskInput();
+    input.approval_mode = .manual;
+    const task_id = try control.createTask(input, try product_control.TestSupport.fixtureModelSelection(&control));
+    _ = try lifecycle.runPreparedTask(&control, task_id, .{ .text = "Request permission twice" });
+    const task = control.testTask(task_id).?;
+    const session = task.runtime.attached().?.binding.owner.?.session;
+    _ = try waitApproval(&wake, session, 1, true);
+    try control.drainAgentEvents();
+    _ = try control.sendInput("insert", task_id, .{ .text = "never mind, leave it" });
+    try std.testing.expect(control.insertTaskInput(task_id, "insert") == .accepted);
+    try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
+    _ = try waitApproval(&wake, session, 2, true);
+    try control.drainAgentEvents();
+    try std.testing.expectEqual(@as(usize, 2), task.durable.ui_history_count);
+    for (task.durable.ui_history[0..2]) |record| try std.testing.expectEqual(.skipped_for_input, record.?.state);
+    try std.testing.expect(session.pendingUiObservation() == null);
+}
+
 test "a live approval update crosses the execution link with Run identity and returns terminal verification" {
     const fixture = try fixturePath();
     defer allocator.free(fixture);

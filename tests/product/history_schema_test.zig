@@ -100,6 +100,7 @@ const merged_migrations = [_]struct { []const u8, []const u8 }{
     .{ "run_context_compacted", "09b12307d5425eeaf5f97ae953f216f8c562d3fd6f6756dd03fa0e28aab08cf2" },
     .{ "task_reasoning_effort", "2384afc825bac879e85270dcb2c8bc4fdaa56ba452e34c365bb526c5bdefc689" },
     .{ "requested_calls", "22045f0c84bb88259b130ac248c4f00e81c16e7dee731d24b23cba4464587e66" },
+    .{ "skipped_requests", "7d7e57a4ac3c246048c4ccedd14084938f09e63a0f3d66c500ad36576d8cb131" },
 };
 
 test "a merged history migration never changes" {

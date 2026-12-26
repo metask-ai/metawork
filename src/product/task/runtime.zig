@@ -3857,17 +3857,9 @@ pub const Runtime = struct {
         return result;
     }
 
-    /// Ends the pending request of an unattended Run unanswered: records
-    /// `unanswered`, then releases the Agent's wait, so AgentCore denies the
-    /// step with its own "nobody could be asked" text and the Run goes on.
-    /// The record and the release stand or fall together.
-    ///
-    /// Like a policy answer, it is delivered before this pass's history
-    /// commit, not after it as a person's answer is. Nothing is lost by it:
-    /// a failed commit keeps the record in memory, where the occurrence's
-    /// result reads it, and the next commit writes it (history commits are
-    /// best-effort for answers too); a crash before any commit ends the Run
-    /// as interrupted, so no result claims the step was skipped.
+    /// Ends the pending request of an unattended Run unanswered, so AgentCore
+    /// denies the step with its own "nobody could be asked" text and the Run
+    /// goes on (`endWithoutAnswer`). The occurrence's result reads the record.
     fn releaseUnanswered(
         self: *Runtime,
         task: *task_state.Task,
@@ -3876,45 +3868,8 @@ pub const Runtime = struct {
         request_id: u64,
     ) bool {
         std.debug.assert(run.permission_interaction == .noninteractive);
-        var pending = access.copyPendingUiRequest(self.allocator) catch return false;
-        defer {
-            std.crypto.secureZero(u8, pending.json);
-            pending.deinit();
-        }
-        if (pending.run_id != run.id or pending.request_id != request_id) return false;
-        var parsed = agent.decodePermissionRequest(self.allocator, pending.json) catch return false;
-        defer {
-            std.crypto.secureZero(u8, @constCast(parsed.value().arguments_json));
-            parsed.deinit();
-        }
-        if (classifyUiRecordIdentity(task.durable.ui_history, run.id, request_id) != .inserted) return false;
-        ensureUiHistory(self.allocator, task) catch return false;
-        var record = task_state.UiRecord{
-            .request_id = request_id,
-            .run_id = run.id,
-            .kind = .permission,
-            .state = .unanswered,
-            .review = task.runtime.permission_review.auditFor(run.id, request_id, self.log_clock.now()),
-        };
-        fillUiRecord(&record, parsed.value(), run.redactionSecrets());
-        const history_slot = task.durable.ui_history_next;
-        const previous_record = task.durable.ui_history[history_slot];
-        const previous_next = task.durable.ui_history_next;
-        const previous_count = task.durable.ui_history_count;
-        const previous_request_id = task.runtime.pending_ui_request_id;
-        const previous_order = task.runtime.pending_ui_order;
-        const previous_activity_order = run.next_activity_order;
-        const previous_review = task.runtime.permission_review;
-        const inserted = pushUiRecord(task, record);
-        std.debug.assert(inserted == .inserted);
-        task.runtime.permission_review.settle(request_id, .{});
-        access.releaseUiUnanswered(run.id, request_id) catch {
-            rollbackUiRecord(task, run, history_slot, previous_record, previous_next, previous_count, previous_request_id, previous_order, previous_activity_order);
-            task.runtime.permission_review = previous_review;
-            return false;
-        };
+        if (!task_permission.endWithoutAnswer(self, task, access, run, request_id, .unanswered)) return false;
         run.permission_unanswered +|= 1;
-        self.recordPermissionAnswer(task.durable.id, &task.durable.ui_history[history_slot].?);
         return true;
     }
 
@@ -6009,14 +5964,15 @@ pub const Runtime = struct {
             // notified or projected: an answer here never shows a card.
             if (pending) |observation| {
                 if (task.runtime.pending_ui_request_id != observation.request_id) switch (self.answerFromPolicy(task, &observation_access.?, observation)) {
-                    .unanswered => if (successorDueRun(task, observation.run_id)) |run| {
-                        // Its plan is due again: nobody is waited for, so
-                        // the request never shows a card.
-                        if (self.releaseUnanswered(task, &observation_access.?, run, observation.request_id)) {
-                            pending = null;
-                            result.changed = true;
-                            result.durable_changed = true;
-                        }
+                    // Planned before the model saw what the user inserted;
+                    // or its plan is due again and nobody is waited for.
+                    // Either way the request never shows a card.
+                    .unanswered => if (task_permission.skipForInput(self, task, &observation_access.?, observation.request_id) or
+                        (if (successorDueRun(task, observation.run_id)) |run| self.releaseUnanswered(task, &observation_access.?, run, observation.request_id) else false))
+                    {
+                        pending = null;
+                        result.changed = true;
+                        result.durable_changed = true;
                     },
                     .answered => {
                         pending = null;

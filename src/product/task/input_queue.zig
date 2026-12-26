@@ -7,6 +7,7 @@ const agent = @import("metawork_agent_contract");
 const log = @import("metawork_log_contract");
 const task_state = @import("product_task_state");
 const task_policy = @import("product_task_policy");
+const task_permission = @import("permission.zig");
 const run_logging = @import("run_logging.zig");
 const office_request = @import("office_request.zig");
 const runtime = @import("runtime.zig");
@@ -441,7 +442,7 @@ pub fn queueStep(self: *Runtime, task_id: u64, facts: *const protocol.TaskFacts,
                 };
                 return .{ .progressed = .{ .pass_done = true } };
             }
-            return .{ .progressed = .{} };
+            return .{ .progressed = .{ .changes = .{ .durable = task_permission.skipPendingForInput(self, task_id) } } };
         },
         .start => |index| return startWaitingInput(self, task_id, index, facts, leaves, out),
     }

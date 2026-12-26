@@ -43,6 +43,7 @@ pub const migrations: []const sql.Migration = &.{
     .{ .version = 38, .name = "run_context_compacted", .sql = @embedFile("migrations/0038_run_context_compacted.sql") },
     .{ .version = 39, .name = "task_reasoning_effort", .sql = @embedFile("migrations/0039_task_reasoning_effort.sql") },
     .{ .version = 40, .name = "requested_calls", .sql = @embedFile("migrations/0040_requested_calls.sql") },
+    .{ .version = 41, .name = "skipped_requests", .sql = @embedFile("migrations/0041_skipped_requests.sql") },
 };
 
 pub const codec = @import("codec.zig");

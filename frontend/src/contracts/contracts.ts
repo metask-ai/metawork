@@ -1616,7 +1616,9 @@ export type UiRecord = {
     | "denied_session"
     | "cancelled"
     /** Nobody answered a scheduled run's request in time: the step was skipped. */
-    | "unanswered";
+    | "unanswered"
+    /** The user inserted a message the model had not seen: the step was dropped. */
+    | "skipped_for_input";
   agentRequestId: string;
   permission: PermissionHistory | null;
   detail: string;

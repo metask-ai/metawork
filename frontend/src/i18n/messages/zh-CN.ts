@@ -1938,6 +1938,8 @@ export const zhCN: Record<MessageId, string> = {
   "approval.operation_not_run": "你拒绝了授权，本次操作未执行。",
   "approval.tool_unanswered": "没人确认，本次 {tool} 已跳过。",
   "approval.operation_unanswered": "没人确认，这一步已跳过。",
+  "approval.tool_skipped_for_input": "你插入了新消息，本次 {tool} 未执行。",
+  "approval.operation_skipped_for_input": "你插入了新消息，这一步未执行。",
   "approval.review.denied": "自动审核拒绝了 {tool}，本次未执行。",
   "approval.review.denied_operation": "自动审核拒绝了这一步，本次未执行。",
   "approval.review.reason": "理由：{reason}",
