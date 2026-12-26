@@ -322,6 +322,7 @@ const uiRecordStates = [
   "denied_session",
   "cancelled",
   "unanswered",
+  "skipped_for_input",
 ] as const;
 const permissionDecisionSources = [
   "core_safety",
@@ -4620,8 +4621,11 @@ function decodeUiRecord(value: unknown, path: string): UiRecord {
       : nonEmptyString(item.reviewReason, `${path}.reviewReason`);
   if (
     // Nobody answers a cancelled request, nor one an unattended run's wait
-    // ended unanswered; every other record has its answerer.
-    (state === "cancelled" || state === "unanswered") !==
+    // ended unanswered, nor one an inserted message dropped; every other
+    // record has its answerer.
+    (state === "cancelled" ||
+      state === "unanswered" ||
+      state === "skipped_for_input") !==
       (answeredBy === null) ||
     (answeredBy === "reviewer") !== (reviewReason !== null) ||
     ((answeredBy === "reviewer" || answeredBy === "policy") &&

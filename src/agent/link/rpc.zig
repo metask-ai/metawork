@@ -104,6 +104,10 @@ pub const Method = enum(u16) {
     /// The Host's result for a Run's ManageMemory call, which waits in the
     /// execution half until it comes. Since revision 21.
     answer_memory = 49,
+    /// Ends the pending UI request's wait as cancelled while the Run goes
+    /// on: AgentCore then reports the step as not run and not declined.
+    /// Since revision 25.
+    cancel_ui_request = 50,
 
     /// Whether the call names a Session. The rest are the Runtime's.
     pub fn namesSession(self: Method) bool {
@@ -569,7 +573,7 @@ fn MethodRequest(comptime method: Method) type {
         .cancel_prepared_compact, .execute_prepared_compact => struct { operation_id: u64 },
         .request_compact_cancellation => struct { operation_id: u64, interruption: control.ExternalInterruption },
         .respond_permission => struct { run_id: u64, request_id: u64, choice: contract.PermissionChoice },
-        .release_ui_unanswered => struct { run_id: u64, request_id: u64 },
+        .release_ui_unanswered, .cancel_ui_request => struct { run_id: u64, request_id: u64 },
         .answer_scheduled_tasks, .answer_memory => struct { run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8 },
         .export_checkpoint => ExportRequest,
         .run_execute, .run_input_observation => struct { run_id: u64, generation: u64 },
@@ -606,6 +610,7 @@ fn MethodResponse(comptime method: Method) type {
         .request_compact_cancellation,
         .respond_permission,
         .release_ui_unanswered,
+        .cancel_ui_request,
         .answer_scheduled_tasks,
         .answer_memory,
         .fail_ui_request_identity_contract,
@@ -1078,23 +1083,25 @@ test "an MCP selection replacement crosses with its owner, generation and select
     }
 }
 
-test "an unanswered release names the Run and the request it ends" {
-    const bytes = try encodeRequest(.release_ui_unanswered, testing.allocator, 3, .{ .run_id = 11, .request_id = 4 });
-    defer testing.allocator.free(bytes);
-    const received = try decodeRequestHeader(bytes);
-    try testing.expectEqual(Method.release_ui_unanswered, received.method);
-    try testing.expect(received.method.namesSession());
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const value = try decodeRequest(.release_ui_unanswered, arena.allocator(), received.body);
-    try testing.expectEqual(@as(u64, 11), value.run_id);
-    try testing.expectEqual(@as(u64, 4), value.request_id);
-    const stale = try encodeError(testing.allocator, error.StaleUiResponse);
-    defer testing.allocator.free(stale);
-    try testing.expectEqual(
-        @as(error_code.LinkError, error.StaleUiResponse),
-        (try decodeResponse(.release_ui_unanswered, arena.allocator(), stale)).err,
-    );
+test "an unanswered release and a cancelled request each name the Run and the request they end" {
+    inline for (.{ Method.release_ui_unanswered, Method.cancel_ui_request }) |method| {
+        const bytes = try encodeRequest(method, testing.allocator, 3, .{ .run_id = 11, .request_id = 4 });
+        defer testing.allocator.free(bytes);
+        const received = try decodeRequestHeader(bytes);
+        try testing.expectEqual(method, received.method);
+        try testing.expect(received.method.namesSession());
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const value = try decodeRequest(method, arena.allocator(), received.body);
+        try testing.expectEqual(@as(u64, 11), value.run_id);
+        try testing.expectEqual(@as(u64, 4), value.request_id);
+        const stale = try encodeError(testing.allocator, error.StaleUiResponse);
+        defer testing.allocator.free(stale);
+        try testing.expectEqual(
+            @as(error_code.LinkError, error.StaleUiResponse),
+            (try decodeResponse(method, arena.allocator(), stale)).err,
+        );
+    }
 }
 
 test "a method number this build does not declare is refused, not guessed" {

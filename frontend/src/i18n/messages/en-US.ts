@@ -2185,6 +2185,10 @@ export const enUS = {
     "The operation did not run because you denied permission.",
   "approval.tool_unanswered": "Nobody answered, so {tool} was skipped.",
   "approval.operation_unanswered": "Nobody answered, so this step was skipped.",
+  "approval.tool_skipped_for_input":
+    "{tool} did not run because you inserted a message.",
+  "approval.operation_skipped_for_input":
+    "This step did not run because you inserted a message.",
   "approval.review.denied":
     "Automatic review denied {tool}, so it did not run.",
   "approval.review.denied_operation":

@@ -132,7 +132,7 @@ pub const review_authorization = "The user selected automatic review and delegat
 
 pub fn recordPermissionAnswer(self: *Runtime, task_id: u64, record: *const task_state.UiRecord) void {
     const sink = self.log_sink orelse return;
-    const Choice = enum { allow_once, allow_session, deny_once, deny_session, cancelled, unanswered };
+    const Choice = enum { allow_once, allow_session, deny_once, deny_session, cancelled, unanswered, skipped_for_input };
     sink.record(.info, .@"permission.answered", .{
         .task_id = task_id,
         .run_id = record.run_id,
@@ -144,6 +144,7 @@ pub fn recordPermissionAnswer(self: *Runtime, task_id: u64, record: *const task_
             .denied_session => .deny_session,
             .cancelled => .cancelled,
             .unanswered => .unanswered,
+            .skipped_for_input => .skipped_for_input,
         }),
         .tool_namespace = record.log_namespace,
         .grant_id = record.grant_id,
@@ -783,6 +784,106 @@ pub fn inputBlocksAutomaticAllow(run: *const task_state.RunRecord) bool {
     // happen while both halves shared an address space.
     const observation = lease.inputObservation() orelse return true;
     return observation.blocksAutomaticAllow();
+}
+
+/// Whether Core has taken a message the user inserted into this Run and the
+/// model has not seen it yet. Until it does, whatever the Run asks for was
+/// planned without that message. Core adopts nothing while a request waits,
+/// and a request is adopted only after the events before it.
+fn insertedInputUnseen(run: *const task_state.RunRecord) bool {
+    for (run.additional_inputs) |entry| if (entry) |input| {
+        if (input.state == .pending and input.sequence != null) return true;
+    };
+    return false;
+}
+
+/// Ends `request_id`, which would wait on a person or the reviewer, when the
+/// user has inserted a message the model has not seen: the step is dropped,
+/// the Run goes on, and the model reads the message next. False leaves the
+/// request as it is.
+pub fn skipForInput(self: *Runtime, task: *task_state.Task, access: *task_agent_session.Access, request_id: u64) bool {
+    if (task.runtime.cancel_requested or task.runtime.close_requested or task.deletion != .idle) return false;
+    const run = task_state.findRun(task.durable.runs, task.runtime.active_run_id) orelse return false;
+    if (task_state.terminalPayload(run) != null or run.pending_termination.load(.acquire) != .none or
+        !insertedInputUnseen(run)) return false;
+    return endWithoutAnswer(self, task, access, run, request_id, .skipped_for_input);
+}
+
+/// The same for the request this Task already adopted, right after Core took
+/// the message. One the Agent raised since is left to its own adoption: it
+/// may come after the model saw the message.
+pub fn skipPendingForInput(self: *Runtime, task_id: u64) bool {
+    const task = find(self, task_id) orelse return false;
+    const request_id = task.runtime.pending_ui_request_id;
+    if (request_id == 0) return false;
+    var access = task.runtime.acquireAccess() catch return false;
+    defer access.deinit();
+    return skipForInput(self, task, &access, request_id);
+}
+
+/// Ends a pending request nobody answered: records `ending`, then ends the
+/// Agent's wait, and the Run goes on. The record and the ending stand or
+/// fall together.
+///
+/// Like a policy answer, it is delivered before this pass's history
+/// commit, not after it as a person's answer is. Nothing is lost by it:
+/// a failed commit keeps the record in memory, and the next commit writes
+/// it (history commits are best-effort for answers too); a crash before any
+/// commit ends the Run as interrupted, so no result claims the step was
+/// skipped.
+pub fn endWithoutAnswer(
+    self: *Runtime,
+    task: *task_state.Task,
+    access: *task_agent_session.Access,
+    run: *task_state.RunRecord,
+    request_id: u64,
+    ending: enum { unanswered, skipped_for_input },
+) bool {
+    var pending = access.copyPendingUiRequest(self.allocator) catch return false;
+    defer {
+        std.crypto.secureZero(u8, pending.json);
+        pending.deinit();
+    }
+    if (pending.run_id != run.id or pending.request_id != request_id) return false;
+    var parsed = agent.decodePermissionRequest(self.allocator, pending.json) catch return false;
+    defer {
+        std.crypto.secureZero(u8, @constCast(parsed.value().arguments_json));
+        parsed.deinit();
+    }
+    if (classifyUiRecordIdentity(task.durable.ui_history, run.id, request_id) != .inserted) return false;
+    ensureUiHistory(self.allocator, task) catch return false;
+    var record = task_state.UiRecord{
+        .request_id = request_id,
+        .run_id = run.id,
+        .kind = .permission,
+        .state = switch (ending) {
+            .unanswered => .unanswered,
+            .skipped_for_input => .skipped_for_input,
+        },
+        .review = task.runtime.permission_review.auditFor(run.id, request_id, self.log_clock.now()),
+    };
+    fillUiRecord(&record, parsed.value(), run.redactionSecrets());
+    const history_slot = task.durable.ui_history_next;
+    const previous_record = task.durable.ui_history[history_slot];
+    const previous_next = task.durable.ui_history_next;
+    const previous_count = task.durable.ui_history_count;
+    const previous_request_id = task.runtime.pending_ui_request_id;
+    const previous_order = task.runtime.pending_ui_order;
+    const previous_activity_order = run.next_activity_order;
+    const previous_review = task.runtime.permission_review;
+    const inserted = pushUiRecord(task, record);
+    std.debug.assert(inserted == .inserted);
+    task.runtime.permission_review.settle(request_id, .{});
+    (switch (ending) {
+        .unanswered => access.releaseUiUnanswered(run.id, request_id),
+        .skipped_for_input => access.cancelUiRequest(run.id, request_id),
+    }) catch {
+        rollbackUiRecord(task, run, history_slot, previous_record, previous_next, previous_count, previous_request_id, previous_order, previous_activity_order);
+        task.runtime.permission_review = previous_review;
+        return false;
+    };
+    recordPermissionAnswer(self, task.durable.id, &task.durable.ui_history[history_slot].?);
+    return true;
 }
 
 pub fn latestReviewContext(run: *const task_state.RunRecord) []const u8 {

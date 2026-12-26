@@ -238,7 +238,7 @@ Task 在调用前预留有界 identity、安全消息投影及独立的原文 ow
 
 自动评审的转人工原因归 Task 的当前请求运行时状态所有，第一次有效结算同时保存原因及已投影的有界理由，后续 worker 清理不得覆盖；身份失效时清理，迟到结果不得创建人工提醒。Control 只报告它实际观察的容量、支持边界、启动或调用失败，不把技术故障当作模型存疑；watchdog 使用取消令牌结束调用仍须保留其 timeout 事实，取消后的模型建议不得生效。原因不新增持久化字段、审计 occurrence 或日志系统；wire shape 由 [Renderer Bridge 合同](renderer-bridge-contract.md) 定义。
 
-自动审批必须完整保留当前 Run 根输入及该 request 创建时 Agent 已确认采纳的追加输入前缀，不得截断当前约束后批准。历史仅收集同 Task 的根输入和 `adopted` 追加输入，排除 `pending/unadopted/unknown/transferred`；按真实采纳顺序构成完整 Run 组，从最近历史向前选连续组，首个放不下即停止，再按时间顺序提供。当前请求与当前 Run 优先占用预算，历史在 Host 最后一次脱敏后依据实际 JSON 编码预算保留最近连续后缀，明确给出省略消息数量。省略本身不使请求转人工，不能补猜被省略的授权；历史窗口不能保证包含窗口外的早期限制。当前 commentary 只是既有不可信背景，不加入历史 Tool 输出、自动摘要或 Agent 自选证据。prepare 与接纳 allow_once 时均检查用户正在插入该 Run 的消息（投递意图为该 Run、尚未提交）、该 Run 的已接受未采纳输入和正在进行的 submit 调用，存在任一项则结束自动审核并交给人工；只排到下一轮的消息不改变这一轮，不阻挡自动审批，不等待输入、不重复审核；审核判 deny 时本来就交给人工。插话不能作为权限授权或替代 UI 回答。Stop 沿用独立 abort 入口；Agent 关闭提交窗口并等待已登记调用返回后，才能导出 checkpoint、发起其他 Core 调用或销毁 Session。worker 的退出清理及通知对象仍须保持到最后 lease 释放和全部 worker join；shutdown 关闭所有新 admission。
+自动审批必须完整保留当前 Run 根输入及该 request 创建时 Agent 已确认采纳的追加输入前缀，不得截断当前约束后批准。历史仅收集同 Task 的根输入和 `adopted` 追加输入，排除 `pending/unadopted/unknown/transferred`；按真实采纳顺序构成完整 Run 组，从最近历史向前选连续组，首个放不下即停止，再按时间顺序提供。当前请求与当前 Run 优先占用预算，历史在 Host 最后一次脱敏后依据实际 JSON 编码预算保留最近连续后缀，明确给出省略消息数量。省略本身不使请求转人工，不能补猜被省略的授权；历史窗口不能保证包含窗口外的早期限制。当前 commentary 只是既有不可信背景，不加入历史 Tool 输出、自动摘要或 Agent 自选证据。prepare 与接纳 allow_once 时均检查用户正在插入该 Run 的消息（投递意图为该 Run、尚未提交）、该 Run 的已接受未采纳输入和正在进行的 submit 调用，存在任一项则结束自动审核并交给人工；只排到下一轮的消息不改变这一轮，不阻挡自动审批，不等待输入、不重复审核；审核判 deny 时本来就交给人工。插话不能作为权限授权或替代 UI 回答。Core 收下插入的消息（`additional_inputs` 里已有回执 `sequence`、尚未收到 `input_adopted`）之后，这一轮等人或等审核的请求都由 Task 跳过：收下的那一刻处理 Task 已经接纳的请求，之后的请求在接纳时、现有规则答不了之后处理，不出卡片、不通知、不送审。先写 `skipped_for_input` 记录，再调 Agent 的 `cancelUiRequest`，两者同成同败，失败时请求照旧交给人。刚收下消息时不查询执行进程里的请求，它可能是模型看过消息之后才提出的。Stop 沿用独立 abort 入口；Agent 关闭提交窗口并等待已登记调用返回后，才能导出 checkpoint、发起其他 Core 调用或销毁 Session。worker 的退出清理及通知对象仍须保持到最后 lease 释放和全部 worker join；shutdown 关闭所有新 admission。
 
 Task 只在来源 Run 正常 completed、完整事件排空后计数整体可信、Session reusable 且无输出投影故障时，为确定未采纳且原文完整的消息建立运行时接续预留；已采纳和未知消息不带走。停止、失败、中断、预算或轮数停止均不接续。确认采纳的原文立即清零释放，其余原文在取消、失败或目标取得输入所有权后释放。批次按提交 identity 合并全部未采纳原文，以两个换行分隔，分隔符计入普通输入字节上限；批次里有引用时，每条消息各带自己的引用，按顺序逐条写给模型。超限整批结束，不截断、不拆分，每条在共享重发预算内各保留一次重发。每个来源至多尝试一次，恢复或重复 lifecycle wake 不重新激活。
 
@@ -923,6 +923,8 @@ DDL 负责关系列的非空、存储类型、局部唯一性与父子关系；J
 迁移 0039（`task_reasoning_effort`）给 `tasks` 加一列 `reasoning_effort`：用户为这个 Task 当前模型选的推理强度，值是六档的名称之一，或表示没选过的 `unset`，由触发器限定。规则自己取的档位不写。旧行为空，按没选过处理，直到[补上](transition-compatibility.md#旧任务和旧计划的推理强度)。旧程序不认识这个版本，不打开历史库。
 
 迁移 0040（`requested_calls`）不改 DDL，也不改写任何行，作为 `task_ui_history.payload` 增加可空 `tool_order` 的 migration identity：它是这条请求所问的那次调用在本轮里的活动序号。AgentCore 在权限请求里给出调用编号，Host 只在内存里用它认出上报的调用，认出后记下序号，那一刻随调用的开始一起提交；记录本身在回答时已经保存过一次。序号必须大于记录自己的 `order`。同一次调用被问过两次时，以最后一次回答为准。之前写下的记录没有这个键，读成 null，不推断；旧版本在解码前拒绝这个库。
+
+迁移 0041（`skipped_requests`）不改 DDL，也不改写任何行，作为 ui_history 状态 `skipped_for_input` 的 migration identity：用户插入的消息已被 Core 收下、模型还没看到，这一步因此没有执行（`answered_by` 为 null，任何 Run 都可以有）。旧版本在解码前拒绝这个库。
 
 未执行输入的失败原因使用独立的历史枚举。仅记录已确认失败的安全类别。目录刷新中的等待、Metask 连接恢复中的等待及其续期失败、Run 接收竞态及接续状态，都不得写入此字段；旧记录缺少原因时保留为未知。
 

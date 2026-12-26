@@ -404,6 +404,8 @@ pub const max_conversation_messages = 64;
 pub const FakeSession = struct {
     input_accepted: u32 = 0,
     input_adopted: u32 = 0,
+    /// The last input the Run took.
+    input_id: u64 = 0,
     prompt_profile: FakePromptProfile = .{},
     in_use: bool = false,
     running: bool = false,
@@ -526,6 +528,14 @@ pub const FakeCore = struct {
     input_enabled: bool = false,
     adopt_input_before_receipt: bool = false,
     omit_input_adopted_event: bool = false,
+    /// Before raising this request of `ui_wait_repeated`, counted from zero,
+    /// the Run waits until it has taken an input.
+    input_before_request: ?usize = null,
+    /// Before raising this one it also adopts that input, as Core does at a
+    /// turn boundary: what it asks from here on was planned knowing it.
+    adopt_before_request: ?usize = null,
+    /// `ui_wait_repeated` has called back with a request.
+    request_raised: std.atomic.Value(bool) = .init(false),
     forced_input_status: ?u32 = null,
     forced_update_credential_status: ?u32 = null,
     credential_updates: usize = 0,
@@ -2925,7 +2935,20 @@ pub fn sessionRunInput(
     }
 
     const ui_request_count: usize = if (plan == .ui_wait_repeated) fake_core.repeated_permission_count else 1;
-    for (0..ui_request_count) |_| {
+    for (0..ui_request_count) |index| {
+        if (plan == .ui_wait_repeated) {
+            const adopts = fake_core.adopt_before_request == index;
+            if ((adopts or fake_core.input_before_request == index) and !takeInput(session, handle, run_id, adopts))
+                return wire.STATUS_CALLBACK_FAILED;
+            // A stopped Run with these holds asks for nothing more, so a
+            // failing test ends instead of waiting on a request nobody takes.
+            if ((fake_core.adopt_before_request orelse fake_core.input_before_request) != null) {
+                session.lock();
+                defer session.unlock();
+                if (session.abort_requested) break;
+            }
+            fake_core.request_raised.store(true, .release);
+        }
         if ((plan == .ui_wait or plan == .ui_then_complete or plan == .ui_wait_twice or plan == .ui_wait_repeated) and
             !(plan == .ui_wait_twice and session.permission_session_granted) or
             plan == .malformed_ui_callback or
@@ -3480,6 +3503,8 @@ fn sessionSubmitInput(handle: ?*wire.SessionHandle, run_id: u64, input: ?*const 
     if (fake_core.expected_input_text) |expected|
         fake_core.input_text_matches = std.mem.eql(u8, expected, sdk.borrowedBytes(input.?.text) catch "");
     session.input_accepted += 1;
+    session.input_id = input.?.input_id;
+    session.broadcast();
     const sequence = session.input_accepted;
     const adopt = fake_core.adopt_input_before_receipt;
     if (adopt) session.input_adopted = sequence;
@@ -3495,6 +3520,24 @@ fn sessionSubmitInput(handle: ?*wire.SessionHandle, run_id: u64, input: ?*const 
     }
     receipt.?.* = .{ .struct_size = @sizeOf(wire.InputReceiptV1), .sequence = sequence, .reserved = @splat(0) };
     return wire.STATUS_OK;
+}
+
+/// Waits until the Run has taken an input it has not adopted, or is stopped,
+/// and with `adopts` adopts it.
+fn takeInput(session: *FakeSession, handle: ?*wire.SessionHandle, run_id: u64, adopts: bool) bool {
+    session.lock();
+    while (session.input_accepted == session.input_adopted and !session.abort_requested) session.wait();
+    const sequence = session.input_accepted;
+    const id = session.input_id;
+    if (!adopts or session.abort_requested) {
+        session.unlock();
+        return true;
+    }
+    session.input_adopted = sequence;
+    session.unlock();
+    var buffer: [192]u8 = undefined;
+    const json = std.fmt.bufPrint(&buffer, "{{\"input_adopted\":{{\"input_id\":{d},\"sequence\":{d},\"turn\":2}}}}", .{ id, sequence }) catch unreachable;
+    return emitInputEvent(session, handle, run_id, json);
 }
 
 pub fn emitInputEvent(session: *FakeSession, handle: ?*wire.SessionHandle, run_id: u64, json: []const u8) bool {

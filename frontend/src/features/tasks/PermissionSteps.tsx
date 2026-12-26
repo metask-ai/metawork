@@ -155,10 +155,10 @@ export function DeniedStep({
 }) {
   const { t } = useI18n();
   const tool = denial.toolName;
-  const headline = denial.unanswered
+  const headline = denial.undecided
     ? tool
-      ? t("approval.tool_unanswered", { tool })
-      : t("approval.operation_unanswered")
+      ? t(`approval.tool_${denial.undecided}`, { tool })
+      : t(`approval.operation_${denial.undecided}`)
     : denial.answeredBy === "reviewer"
       ? tool
         ? t("approval.review.denied", { tool })

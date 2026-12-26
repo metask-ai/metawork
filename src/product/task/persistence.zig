@@ -3400,9 +3400,10 @@ fn restoreUiRecord(wire: UiRecordWire) task_state.UiRecord {
     result.policy_basis = if (wire.policy_basis) |basis| parseEnum(task_state.UiRecord.PolicyBasis, basis).? else null;
     if (wire.answered_by) |source| {
         result.answered_by = if (std.mem.eql(u8, source, "reviewer")) .reviewer else if (std.mem.eql(u8, source, "policy")) .policy else .user;
-    } else if (result.state != .cancelled and result.state != .unanswered) {
+    } else if (result.state != .cancelled and result.state != .unanswered and result.state != .skipped_for_input) {
         // Previously supported history could only contain user answers.
-        // A cancelled or unanswered request names no one: nobody answered.
+        // A cancelled, unanswered or skipped request names no one: nobody
+        // answered.
         result.answered_by = .user;
     }
     if (wire.review) |review| {
@@ -4945,7 +4946,7 @@ fn validateTask(allocator: std.mem.Allocator, task: TaskWire, limits: Limits) !v
         if (record.request_id == 0 or record.run_id == 0 or record.order == 0 or
             (record.after_output_count orelse 0) > limits.max_commentary_segments_per_run + 1 or
             !oneOf(record.kind, &.{"permission"}) or
-            !oneOf(record.state, &.{ "allowed_once", "allowed_always", "denied", "denied_session", "cancelled", "unanswered" }) or
+            !oneOf(record.state, &.{ "allowed_once", "allowed_always", "denied", "denied_session", "cancelled", "unanswered", "skipped_for_input" }) or
             !validText(record.detail, 512, true) or findRun(task.runs, record.run_id) == null)
             return error.Invalid;
         if (!validText(record.agent_request_id, 128, true)) return error.Invalid;
@@ -5039,7 +5040,7 @@ fn validateReviewAudit(record: UiRecordWire, task: TaskWire) error{Invalid}!void
         }
         return;
     };
-    if (std.mem.eql(u8, record.state, "unanswered")) return error.Invalid;
+    if (oneOf(record.state, &.{ "unanswered", "skipped_for_input" })) return error.Invalid;
     if (std.mem.eql(u8, source, "user")) {
         if (record.state.len == 0 or std.mem.eql(u8, record.state, "cancelled") or
             record.review_reason != null) return error.Invalid;
@@ -6853,12 +6854,23 @@ test "only a scheduled Task holds an unattended Run, and only an unattended Run 
     // Nobody answers in an attended Run: it waits until somebody does.
     records[0].run_id = 2;
     try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
+    // An inserted message drops a step in either kind of Run, and nobody is
+    // its source after a restart either.
+    records[0].state = "skipped_for_input";
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const restored = try restoreTestTask(&arena, task);
+        try std.testing.expectEqual(task_state.UiRecordState.skipped_for_input, restored.durable.ui_history[0].?.state);
+        try std.testing.expect(restored.durable.ui_history[0].?.answered_by == null);
+    }
     records[0].run_id = 1;
     // Nobody answered, so nobody is named as the answer's source.
-    for ([_][]const u8{ "user", "reviewer", "policy" }) |source| {
+    for ([_][]const u8{ "unanswered", "skipped_for_input" }) |state| for ([_][]const u8{ "user", "reviewer", "policy" }) |source| {
+        records[0].state = state;
         records[0].answered_by = source;
         try std.testing.expectError(error.Invalid, validateTask(std.testing.allocator, task, testLimits()));
-    }
+    };
 
     // In an unattended Run the reviewer allows; it never denies, because a
     // step it would refuse goes to a person.
