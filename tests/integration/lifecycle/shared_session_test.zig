@@ -5333,6 +5333,46 @@ test "a turn stopped for a message is MetaWork's own, and so is that message, wh
     }
 }
 
+test "a Task leaves a large copy with a turn AgentCore never had, forgets no other, and what was not sent can be sent again" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.large_copy_bytes = 8 * 1024;
+    try rig.restart();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    const control = &rig.host.control;
+    try rig.say(task_id, "Turn 01");
+    const second = try Stopped.not_begun.begin(&rig, task_id);
+    // It was stopped as well, while it waited behind that turn.
+    try std.testing.expectEqual(.accepted, (try control.sendInput("waited", task_id, .{ .text = "Turn 05" })).outcome);
+    try rig.stopFor(task_id, second, null);
+    try Stopped.over(&rig);
+    try rig.say(task_id, "Turn 03" ++ " and a good deal more" ** 500);
+    try rig.untilAlone(task_id);
+    try std.testing.expectEqual(.not_handed, rig.runOf(task_id, second).core_handoff.load(.acquire));
+    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 03" });
+
+    // Both are still there, and said not to have been sent. The one that waited
+    // is sent again as it was, for as long as this start lasts, as in any Task.
+    try std.testing.expect(try viewHas(&rig, task_id, "\"text\":\"Turn 02\"") and try viewHas(&rig, task_id, "\"text\":\"Turn 05\""));
+    try std.testing.expectEqual(.cancelled, state.productTerminalFacts(rig.runOf(task_id, second)).?.outcome);
+    try std.testing.expectEqual(.cancelled, (try messageOf(&rig, task_id, "waited")).state);
+    try rig.say(task_id, "Turn 04");
+    try rig.expectLastTurns("Turn 01,Turn 03,Turn 04");
+    const before = Rig.latestRun(rig.task(task_id));
+    try std.testing.expectEqual(.accepted, (try control.retryTaskInput(task_id, "waited", "again")).outcome);
+    try std.testing.expect(try rig.settled(task_id, "again", before));
+    try rig.expectLastTurns("Turn 01,Turn 03,Turn 04,Turn 05");
+    // The turn is sent again by an edit, where it was and in place of what came
+    // after, also behind a start.
+    try rig.restart();
+    try std.testing.expect(try viewHas(&rig, task_id, "\"text\":\"Turn 02\""));
+    _ = try rig.edit(task_id, second, "Turn 02");
+    try rig.expectLastTurns("Turn 01,Turn 02");
+    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 03" });
+}
+
 test "a message that reads as the stopped one did is told from it, where a crash kept both from being counted" {
     for ([_]Stopped{ .not_begun, .unanswered }) |stopped| {
         errdefer std.debug.print("{t}\n", .{stopped});
