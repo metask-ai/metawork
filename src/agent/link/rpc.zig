@@ -661,7 +661,7 @@ fn MethodRequest(comptime method: Method) type {
         .shared_request_handoff => shared_access.HandoffRequest,
         .refresh_skill_catalog, .skill_policy_matches => struct { lease: u64, policy: surface.SkillPolicyInput },
         .update_mcp_selection => struct { selection: ?mcp_catalog.SelectionWire },
-        .shared_rename => struct { target: saved_change.Target, title: []const u8 },
+        .shared_rename => struct { target: saved_change.Target, rename: saved_change.Rename },
         .shared_set_archived => struct { target: saved_change.Target, archived: bool },
         .shared_delete => struct { target: saved_change.Target, expected: saved_change.Version },
     };
@@ -978,6 +978,7 @@ pub fn outcomeToWire(value: *const checkpoint.Outcome) shapes.CheckpointOutcome 
             .checkpoint = success.checkpoint,
             .placement = success.placement,
             .description = descriptionToWire(&success.description),
+            .copy_is_large = success.copy_is_large,
         } },
         .failure => |failure| .{ .failure = failure },
     };
@@ -1040,6 +1041,7 @@ test "looking at a shared Session crosses both ways" {
         .archived = false,
         .title = "t",
         .writer = null,
+        .title_by_user = true,
     } } };
     const told = try encodeOk(.shared_occupancy, arena.allocator(), looked);
     try testing.expectEqualDeep(looked, (try decodeResponse(.shared_occupancy, arena.allocator(), told)).ok);
@@ -1295,7 +1297,8 @@ test "an export's bytes and a restore's source cross whole" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const blob = "checkpoint-bytes";
-    const failure: checkpoint.Failure = .{ .stage = .checkpoint_export, .reason = .io_failed, .disposition = .reusable };
+    const version = checkpoint.SavedVersion.of("120:ab:cd", 4_204).?;
+    const failure: checkpoint.Failure = .{ .stage = .checkpoint_export, .reason = .io_failed, .disposition = .reusable, .saved_version = version };
     const bytes = try encodeOk(.export_checkpoint, testing.allocator, .{ .outcome = .{ .failure = failure }, .bytes = blob });
     defer testing.allocator.free(bytes);
     const back = (try decodeResponse(.export_checkpoint, arena.allocator(), bytes)).ok;
@@ -1451,6 +1454,7 @@ test "a change to a saved Session names it by its place, and its answer comes ba
         .{ .missing = .{ .deleted = false } },
         .{ .content_changed = saved_change.Version.of("9:c:d").? },
         .{ .content_changed = null },
+        .{ .titled = saved_change.Title.of("Their name", true).? },
         .workspace_missing,
         .unknown,
     }) |outcome| {

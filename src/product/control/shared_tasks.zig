@@ -37,8 +37,14 @@ pub fn advance(self: *Runtime) void {
                 // not that this version cannot, whatever it does first.
                 if (event == .open_answered and event.open_answered == .done) self.shared_holder.announce(self, task_id);
             },
+            .record_id => if (!recordId(self, task_id)) break,
             .open => open(self, task_id),
             .commit => if (!commit(self, task_id)) break,
+            .leave => switch (leave(self, task_id)) {
+                .left => _ = send(self, task_id, .unshared),
+                .later => break,
+                .stays => {},
+            },
         };
     }
 }
@@ -59,6 +65,21 @@ fn open(self: *Runtime, task_id: u64) void {
     } });
 }
 
+/// Has the history take the id of the session the first message is about to
+/// make, where it was busy when the Task was created. False while it still is,
+/// or while nobody can tell what became of a write: the next pass asks again.
+/// To go on alone would not help then, no Task's message does before that is
+/// known. Only where the history cannot take the id does the Task go on alone.
+fn recordId(self: *Runtime, task_id: u64) bool {
+    if (self.history_writer.commitIfConfigured(.required)) |_| {
+        self.task_runtime.noteSharedIdRecorded(task_id);
+    } else |err| switch (err) {
+        error.TaskBusy, error.TaskPersistenceOutcomeUnknown => return false,
+        else => _ = send(self, task_id, .{ .open_answered = .not_recorded }),
+    }
+    return true;
+}
+
 /// Writes the adoption. False while the outcome is open: the writer is busy,
 /// or reading back what it could not tell. The next pass asks again.
 fn commit(self: *Runtime, task_id: u64) bool {
@@ -71,6 +92,29 @@ fn commit(self: *Runtime, task_id: u64) bool {
     self.task_runtime.finishSharedCommit(task_id);
     _ = send(self, task_id, .{ .adopted = committed });
     return true;
+}
+
+/// Has the history take that the Task leaves its shared copy, whose checkpoint
+/// it has by now. Only then it has left: before, a start finds a Task that is
+/// still shared, and the copy has everything. `later` while the outcome is open,
+/// as in `commit`; no message opens the conversation until then.
+fn leave(self: *Runtime, task_id: u64) sharing.machine.Leaving {
+    const binding = self.task_runtime.beginLeavingShared(task_id) orelse return .stays;
+    if (self.history_writer.commitIfConfigured(.required)) |_| {
+        self.task_runtime.finishLeavingShared(task_id, binding, .left);
+        return .left;
+    } else |err| switch (err) {
+        error.TaskBusy, error.TaskPersistenceOutcomeUnknown => {
+            self.task_runtime.finishLeavingShared(task_id, binding, .later);
+            // It may be there. What is true until then is written after it.
+            if (err == error.TaskPersistenceOutcomeUnknown) self.history_writer.noteDurableChange();
+            return .later;
+        },
+        else => {
+            self.task_runtime.finishLeavingShared(task_id, binding, .stays);
+            return .stays;
+        },
+    }
 }
 
 /// Tells the Task what happened and carries out what follows. On the main
@@ -157,12 +201,13 @@ fn perform(self: *Runtime, task_id: u64, action: Action) ?Event {
             self.history_writer.commitProjection();
         },
         .note_from_copy => self.task_runtime.noteSharedFromCopy(task_id),
+        .leave_sharing => |let_go_as| if (self.task_runtime.leaveLargeCopy(task_id, let_go_as) and leave(self, task_id) == .left) return .unshared,
     }
     return null;
 }
 
-/// Nobody carries this action out yet. While sharing is off no Task gets
-/// here. Once it is on this is a defect, and it is said, not passed over.
+/// Nobody carries this action out. That is a defect, and it is said, not
+/// passed over.
 fn unhandled(self: *Runtime, task_id: u64, action: Action) ?Event {
     if (self.log_sink) |sink| sink.record(.@"error", .@"task.sharing_action_unhandled", .{
         .task_id = task_id,
@@ -192,6 +237,7 @@ fn refusal(action: Action) ?Event {
         .return_message,
         .export_checkpoint,
         .stop_sharing,
+        .leave_sharing,
         .announce,
         .decline,
         .abort_yield,

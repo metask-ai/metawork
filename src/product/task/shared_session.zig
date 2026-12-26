@@ -157,6 +157,14 @@ pub const State = union(enum) {
         return true;
     }
 
+    /// The same for the user's or MetaWork's own choice, but the caller has the
+    /// binding, to be put back where the history does not take that.
+    pub fn leave(self: *State) ?Binding {
+        const left = (self.binding() orelse return null).*;
+        self.* = .detached_copy;
+        return left;
+    }
+
     pub fn clone(self: *const State, allocator: std.mem.Allocator) std.mem.Allocator.Error!State {
         return switch (self.*) {
             .none => .none,

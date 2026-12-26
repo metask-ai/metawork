@@ -25,7 +25,10 @@ export type HostSettings = {
 export type SettingsChange =
   | { displayLanguage: Locale }
   | { automaticErrorReports: boolean }
-  | { modelSetupIntroduced: boolean };
+  | { modelSetupIntroduced: boolean }
+  /** What comes of it is in the snapshot: `newTasksNotShared.reason` is
+   * `turned_off` while it is off. */
+  | { shareNewTasks: boolean };
 
 export type SettingsResult = { accepted: boolean; settings: HostSettings };
 

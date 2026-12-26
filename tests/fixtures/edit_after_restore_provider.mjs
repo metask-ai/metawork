@@ -3,14 +3,19 @@
 // the test last asked for, which is what Core decides a compaction by. After
 // `steps <count> <at> <tokens>` the next turn first makes that many Bash
 // calls, and only the call numbered <at> reports <tokens>. After
-// `write <path>` the next turn first makes one Write call for that path. After
-// `refuse summaries` a summary is answered with an error, and between `fail`
-// and `answer` so is every turn. After `hold` a turn is reported at once and
-// answered only by `release`.
+// `write <path>` the next turn first makes one Write call for that path, and
+// after `call <tool> <input>` one of the tool whose name is or begins with that.
+// Between `cut` and `mend` the connection breaks in the middle of every answer
+// that is no tool call. After `half` the next such answer stops in its middle,
+// and no more of it comes. After `refuse summaries` a summary is answered with an
+// error, and between `fail` and `answer` so is every turn. After `hold` a turn
+// is reported at once and answered only by `release`.
 // Each line on stdin is answered with one line: the turns the last turn
 // request carried, in order, and how many summaries were asked for so far.
 // `request` is also told which turns the summary in that request was made of.
-// A summary names them as #01, which is not the way a turn is said.
+// A summary names them as #01, which is not the way a turn is said. `carried
+// <text>` is answered with whether the last turn request held it, and whether
+// the result of a tool did.
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { protocolTextSse, protocolToolSse } from "./provider_protocol.mjs";
@@ -25,19 +30,33 @@ let steps = { count: 0, at: 0, tokens: 0 };
 let step = 0;
 let calls = 0;
 let writing = null;
+let calling = null;
+let cutting = false;
+let halving = false;
 let turns = [];
 let summaries = 0;
 let summarized = [];
 let held = null;
 let refuseSummaries = false;
 let failing = false;
+let last = {};
+const textOf = (content) =>
+  typeof content === "string"
+    ? content
+    : (content ?? []).map((part) => part.text ?? "").join("\n");
+const resultsOf = ({ messages = [] }) =>
+  messages
+    .flatMap(({ content }) => (Array.isArray(content) ? content : []))
+    .filter((part) => part.type === "tool_result" && part.is_error !== true)
+    .map((part) => textOf(part.content));
 
 const server = createServer((request, response) => {
   const chunks = [];
   request.on("data", (chunk) => chunks.push(chunk));
   request.on("end", () => {
     const body = Buffer.concat(chunks).toString("utf8");
-    const { messages = [], tools = [] } = JSON.parse(body);
+    const payload = JSON.parse(body);
+    const { messages = [], tools = [] } = payload;
     if (tools.length === 0 && refuseSummaries) {
       response.writeHead(400, { "content-type": "application/json" });
       response.end('{"error":{"message":"no summary today"}}');
@@ -46,6 +65,15 @@ const server = createServer((request, response) => {
     if (tools.length !== 0 && failing) {
       response.writeHead(400, { "content-type": "application/json" });
       response.end('{"error":{"message":"no answer today"}}');
+      return;
+    }
+    const tool =
+      calling &&
+      (tools.find(({ name }) => name === calling.tool) ??
+        tools.find(({ name }) => name.startsWith(calling.tool)));
+    if (tools.length !== 0 && calling && !tool) {
+      response.writeHead(400, { "content-type": "application/json" });
+      response.end('{"error":{"message":"that tool was not offered"}}');
       return;
     }
     response.writeHead(200, { "content-type": "text/event-stream" });
@@ -59,6 +87,7 @@ const server = createServer((request, response) => {
       );
       return;
     }
+    last = payload;
     const carried = JSON.stringify(messages);
     turns = carried.match(marker) ?? [];
     summarized = summaryOf(carried);
@@ -66,7 +95,18 @@ const server = createServer((request, response) => {
     const reported = working && (step += 1) === steps.at;
     const file_path = working ? null : writing;
     if (file_path !== null) writing = null;
-    if (working || file_path !== null) calls += 1;
+    const called = working || file_path !== null ? null : calling;
+    if (called !== null) calling = null;
+    if (working || file_path !== null || called !== null) calls += 1;
+    else if (cutting || halving) {
+      const partly = protocolTextSse("anthropic", "Partly answered");
+      response.write(
+        partly.slice(0, partly.indexOf("event: content_block_stop")),
+      );
+      if (cutting) setImmediate(() => response.destroy());
+      halving = false;
+      return;
+    }
     const reply = working
       ? protocolToolSse("anthropic", calls, "Bash", {
           command: `echo step ${calls}`,
@@ -76,7 +116,9 @@ const server = createServer((request, response) => {
             file_path,
             content: `step ${calls}`,
           })
-        : protocolTextSse("anthropic", "Answered.");
+        : called !== null
+          ? protocolToolSse("anthropic", calls, tool.name, called.input)
+          : protocolTextSse("anthropic", "Answered.");
     const answer = () =>
       response.end(
         reply.replace(
@@ -100,6 +142,26 @@ commands.on("line", (line) => {
   }
   if (command === "refuse") refuseSummaries = true;
   if (command === "write") writing = line.slice("write ".length);
+  if (command === "call")
+    calling = {
+      tool: values[0],
+      input: JSON.parse(line.slice(`call ${values[0]} `.length)),
+    };
+  if (command === "cut") cutting = true;
+  if (command === "mend") cutting = false;
+  if (command === "half") halving = true;
+  if (command === "carried") {
+    const text = line.slice("carried ".length);
+    process.stdout.write(
+      JSON.stringify({
+        anywhere: JSON.stringify(last).includes(
+          JSON.stringify(text).slice(1, -1),
+        ),
+        result: resultsOf(last).some((result) => result.includes(text)),
+      }) + "\n",
+    );
+    return;
+  }
   if (command === "fail") failing = true;
   if (command === "answer") failing = false;
   if (command === "steps") {

@@ -33,6 +33,7 @@ const delivery_tool = @import("agent_present_files");
 const mcp_manage = contract.mcp_manage;
 const scheduled_tasks_tool = contract.scheduled_tasks;
 const memory_tool = contract.manage_memory;
+const permission_facts = contract.permission_facts;
 // Intentional same-module cycle with session.zig; Runtime and Session retain
 // direct typed references without introducing a speculative context layer.
 const root = @import("../session.zig");
@@ -130,11 +131,14 @@ const PermissionRules = struct {
         patterns: []const []const u8,
         /// The shared sessions directory's. They come after the others and
         /// take no room from them. Each one makes its rules, or the set is
-        /// refused: that directory has no second check behind them.
+        /// refused: that directory has no second check behind them. A command
+        /// that names the directory is routed to MetaWork as one with a
+        /// `command_words` word is.
         shared_patterns: []const []const u8,
         command_words: []const []const u8,
     ) (Failure || std.mem.Allocator.Error)!PermissionRules {
-        if (count(patterns.len + shared_patterns.len, command_words.len) > wire.MAX_PERMISSION_RULES_V1) return error.TooManyPermissionRules;
+        const shared_words = shared_patterns.len * permission_facts.name_separators.len * (1 + 2 * permission_facts.above_ends.len);
+        if (count(patterns.len + shared_patterns.len, command_words.len + shared_words) > wire.MAX_PERMISSION_RULES_V1) return error.TooManyPermissionRules;
         var arena_state: std.heap.ArenaAllocator = .init(allocator);
         errdefer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -159,6 +163,7 @@ const PermissionRules = struct {
                 .uncovered => return error.SharedSessionsUncovered,
                 .too_large => return error.SharedSessionsRulesTooLarge,
             }
+            try appendNamed(arena, &ask, &bytes, pattern);
         }
         var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
         rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
@@ -196,6 +201,40 @@ const PermissionRules = struct {
         bytes.* += rule_bytes;
         try deny.appendSlice(arena, &rules);
         return .made;
+    }
+
+    /// Adds what routes a command naming the directory of a shared pattern, or
+    /// the whole of the one above, once for each way to write it.
+    fn appendNamed(arena: std.mem.Allocator, ask: *std.ArrayList(wire.BytesViewV1), bytes: *u64, pattern: []const u8) (Failure || std.mem.Allocator.Error)!void {
+        const directory = std.mem.cutSuffix(u8, pattern, "/**") orelse pattern;
+        const tail = permission_facts.sharedSessionsTail(directory) orelse return error.SharedSessionsUncovered;
+        for (permission_facts.name_separators) |separator|
+            try appendAsk(arena, ask, bytes, try std.fmt.allocPrint(arena, "Bash(*{s}*)", .{try separated(arena, tail, separator)}));
+        const above = permission_facts.sharedSessionsAbove(directory) orelse return;
+        for (permission_facts.name_separators) |separator| {
+            const word = try separated(arena, above, separator);
+            for ([_][]const u8{ "", &.{separator} }) |slash| for (permission_facts.above_ends) |end|
+                // Two stars: with one behind a space AgentCore takes what comes
+                // before for the beginning of the command, as it is written.
+                try appendAsk(arena, ask, bytes, try std.fmt.allocPrint(arena, "Bash(*{s}{s}{s}{s})", .{ word, slash, end, if (end.len == 0) "" else "**" }));
+        }
+    }
+
+    fn separated(arena: std.mem.Allocator, path: []const u8, separator: u8) std.mem.Allocator.Error![]const u8 {
+        const word = try arena.dupe(u8, path);
+        for (word) |*byte| if (permission_facts.isNameSeparator(byte.*)) {
+            byte.* = separator;
+        };
+        return word;
+    }
+
+    /// Adds a rule once.
+    fn appendAsk(arena: std.mem.Allocator, ask: *std.ArrayList(wire.BytesViewV1), bytes: *u64, rule: []const u8) (Failure || std.mem.Allocator.Error)!void {
+        for (ask.items) |known| if (std.mem.eql(u8, sdk.borrowedBytes(known) catch continue, rule)) return;
+        if (rule.len > wire.MAX_PERMISSION_RULE_BYTES_V1 or bytes.* + rule.len > wire.MAX_PERMISSION_RULE_TOTAL_BYTES_V1)
+            return error.SharedSessionsRulesTooLarge;
+        bytes.* += rule.len;
+        try ask.append(arena, sdk.bytesView(rule));
     }
 
     /// On POSIX a backslash belongs to a name, and the rule made for it would
@@ -249,7 +288,7 @@ const PermissionRules = struct {
     }
 };
 
-/// What becomes of the shared sessions directory's write rules.
+/// What becomes of the shared sessions directory's rules.
 pub const SharedSessionsRules = enum {
     /// Every one is made, and covers what it names: a Runtime with these
     /// limits closes the directory.
@@ -261,7 +300,7 @@ pub const SharedSessionsRules = enum {
 };
 
 /// Makes the rules as a Runtime with these limits would and says whether every
-/// one of `shared_patterns` is among them.
+/// one for `shared_patterns` is among them.
 pub fn sharedSessionsRules(
     allocator: std.mem.Allocator,
     patterns: []const []const u8,
@@ -361,6 +400,98 @@ test "without shared sessions the rules are the protected patterns' alone, and w
         try std.testing.expectEqualStrings(try sdk.borrowedBytes(left), try sdk.borrowedBytes(right));
     try std.testing.expectEqualStrings("Write(//home/u/.metask/sessions/**)", try sdk.borrowedBytes(both.rules.deny.?[data.len * 2]));
     try std.testing.expectEqualStrings("Edit(//moved/sessions/**)", try sdk.borrowedBytes(both.rules.deny.?[both.rules.deny_count - 1]));
+    // The same for what asks, and nothing else is changed by it.
+    // The first is in a `.metask`, whose own name asks as well.
+    const named = (shared.len + 2 * permission_facts.above_ends.len) * permission_facts.name_separators.len;
+    try std.testing.expectEqual(alone.rules.ask_count + named, both.rules.ask_count);
+    for (alone.rules.ask.?[0..alone.rules.ask_count], both.rules.ask.?[0..alone.rules.ask_count]) |left, right|
+        try std.testing.expectEqualStrings(try sdk.borrowedBytes(left), try sdk.borrowedBytes(right));
+    try std.testing.expectEqualStrings("Bash(*/.metask/sessions*)", try sdk.borrowedBytes(both.rules.ask.?[alone.rules.ask_count]));
+    try std.testing.expectEqualStrings(if (permission_facts.name_separators.len == 2) "Bash(*\\moved\\sessions*)" else "Bash(*/moved/sessions*)", try sdk.borrowedBytes(both.rules.ask.?[both.rules.ask_count - 1]));
+    try std.testing.expectEqual(alone.rules.allow_count, both.rules.allow_count);
+}
+
+/// How AgentCore compares a command with a rule that asks: each command of a
+/// line by itself, and a star behind a space at the end is none of the pattern's.
+const Asked = struct {
+    fn by(pattern: []const u8, line: []const u8) bool {
+        var commands = std.mem.tokenizeAny(u8, line, ";|&\n");
+        while (commands.next()) |part| {
+            const command = std.mem.trim(u8, part, " \t\r");
+            if (std.mem.cutSuffix(u8, pattern, " *")) |begins| {
+                if (std.mem.startsWith(u8, command, begins) and (command.len == begins.len or command[begins.len] == ' ')) return true;
+            } else if (matches(pattern, command)) return true;
+        }
+        return false;
+    }
+
+    fn matches(pattern: []const u8, text: []const u8) bool {
+        if (pattern.len == 0) return text.len == 0;
+        if (pattern[0] != '*') return text.len > 0 and text[0] == pattern[0] and matches(pattern[1..], text[1..]);
+        for (0..text.len + 1) |start| if (matches(pattern[1..], text[start..])) return true;
+        return false;
+    }
+};
+
+test "a command names the shared sessions directory by the end of its path, however it begins" {
+    const allocator = std.testing.allocator;
+    const windows = permission_facts.name_separators.len == 2;
+    const home = "/home/u (work)/.metask/sessions";
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "cat '/home/u (work)/.metask/sessions/projects/0/1/transcript.jsonl'", home, true },
+        .{ "ls ~/.metask/sessions", home, true },
+        .{ "grep -r x \"$HOME/.metask/sessions\"", home ++ "/", true },
+        .{ "type %USERPROFILE%\\.metask\\sessions\\projects\\0", home, windows },
+        // All of the directory above, however the command goes on.
+        .{ "ls ~/.metask", home, true },
+        .{ "find ~/.metask -type f", home, true },
+        .{ "grep -r x ~/.metask/", home, true },
+        .{ "grep -r x ~/.metask/ -l", home, true },
+        .{ "grep -r x \"$HOME/.metask\"", home, true },
+        .{ "ls '/home/u (work)/.metask/' -a", home, true },
+        .{ "ls ~/.metask | head", home, true },
+        .{ "echo a; du -sh ~/.metask; echo b", home, true },
+        .{ "dir %USERPROFILE%\\.metask", home, windows },
+        // Something else in it, or beside it.
+        .{ "ls ~/.metask/skills", home, false },
+        .{ "cat ~/.metask/skills/a/SKILL.md ~/x", home, false },
+        .{ "cat ~/.metask.json", home, false },
+        .{ "ls ~/.metask-old", home, false },
+        .{ "ls .metask", home, false },
+        // One of another name may be anything.
+        .{ "ls /drive/kept", "/drive/kept/x", false },
+        .{ "ls /.metask", "/.metask/sessions", true },
+        .{ "cat docs/sessions.md", home, false },
+        // Where it is moved to, and one straight below the root.
+        .{ "ls /drive/kept/x", "/drive/kept/x", true },
+        .{ "ls /drive/x", "/drive/kept/x", false },
+        .{ "ls /sessions", "/sessions", true },
+        // A star of the path's own is no wildcard in a command.
+        .{ "ls '/a*b/sessions'", "/a*b/sessions", true },
+        .{ "ls /sessions", "/a*b/sessions", false },
+        .{ "", home, false },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(case[2], permission_facts.namesSharedSessions(case[0], case[1]));
+        // What is found here is what AgentCore asks about, and the other way.
+        const pattern = try std.fmt.allocPrint(allocator, "{s}/**", .{std.mem.trimEnd(u8, case[1], "/")});
+        defer allocator.free(pattern);
+        var rules = try PermissionRules.initWithShared(allocator, &.{}, &.{pattern}, &.{});
+        defer rules.deinit(allocator);
+        var asked = false;
+        for (rules.rules.ask.?[PermissionRules.routed_tools.len..rules.rules.ask_count]) |view| {
+            const rule = try sdk.borrowedBytes(view);
+            asked = asked or Asked.by(rule["Bash(".len .. rule.len - ")".len], case[0]);
+        }
+        try std.testing.expectEqual(case[2], asked);
+    }
+    // Two names of one directory that end alike make one rule for each way to
+    // write it.
+    var both = try PermissionRules.initWithShared(allocator, &.{}, &.{ "/home/u/.metask/sessions/**", "/disk/home/u/.metask/sessions/**" }, &.{});
+    defer both.deinit(allocator);
+    try std.testing.expectEqual(PermissionRules.routed_tools.len + (1 + 2 * permission_facts.above_ends.len) * permission_facts.name_separators.len, both.rules.ask_count);
+    // Nothing is left to look for: such a directory is not shared.
+    try std.testing.expectEqual(.uncovered, try sharedSessionsRules(allocator, &.{}, &.{"/a/b*/**"}, &.{}));
 }
 
 /// Fails the build when `patterns` protected patterns and `command_words` are
@@ -395,6 +526,7 @@ pub const Runtime = struct {
     /// Whether this Runtime was given the shared sessions directory. Without
     /// it AgentCore would save a Session wherever the environment says.
     shares_sessions: bool = false,
+    large_copy_bytes: u64 = checkpoint.large_copy_bytes,
     /// That directory, as AgentCore was given it: where it really is, never a
     /// link to it. Whether it is there is judged by this path alone.
     shared_directory: ?[]u8 = null,
@@ -546,6 +678,7 @@ pub const Runtime = struct {
         }
         if (limits.shared_sessions) |shared| {
             if (!std.fs.path.isAbsolute(shared.directory) or shared.writer_product.len == 0 or shared.write_patterns.len == 0) return error.InvalidLimits;
+            if (@import("builtin").is_test) root.saved_session.assertTestDirectory(shared.directory);
             settings.sessions_dir = sdk.bytesView(shared.directory);
             settings.writer_product = sdk.bytesView(shared.writer_product);
         }
@@ -663,6 +796,7 @@ pub const Runtime = struct {
             .log_sink = limits.log_sink,
             .permission_rules = permission_rules,
             .shares_sessions = limits.shared_sessions != null,
+            .large_copy_bytes = limits.large_copy_bytes,
             .shared_directory = shared_directory,
             .image_test = image_test,
             .image_budget = .{ .limit = if (image_test) |options| options.limits.memory_bytes else image.production_limits.memory_bytes },
@@ -866,8 +1000,11 @@ pub const Runtime = struct {
         if (open) |session| {
             if (!retained) return .in_use;
             defer session.releaseReference();
+            if (change != .rename) return .in_use;
+            // Nobody else can write while it is open here.
+            if (saved_change.titledBefore(self.allocator, self.api, raw_runtime.?, target.place, change.rename) catch return .unknown) |outcome| return outcome;
             // Out of memory after the call leaves unsaid what was answered.
-            return if (change == .rename) session.renameSaved(change.rename) catch .unknown else .in_use;
+            return session.renameSaved(change.rename.title) catch .unknown;
         }
         return saved_change.perform(self.allocator, self.io, self.api, raw_runtime.?, self.shared_directory, target, change) catch .unknown;
     }

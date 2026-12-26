@@ -91,6 +91,9 @@ pub fn of(state: machine.State, now_ms: i64, content: ?Content, loaded: u64) Sho
         .closed, .writer => return shown,
     };
     addRemote(&shown, viewer.remote);
+    // AgentCore only refused to open it: who has it, and whether anybody still
+    // does, the look that follows says.
+    if (viewer.remote == .held and viewer.observed_at_ms == null) shown.state = .unavailable;
     shown.checking = machine.isStale(viewer, now_ms);
     shown.load_failed = viewer.read_failed;
     shown.loading = viewer.remote == .free and !viewer.read_failed and !machine.isCurrent(viewer);
@@ -142,7 +145,7 @@ fn addRemote(shown: *Shown, remote: machine.Remote) void {
         .handing_over => |product| shown.product = .of(product),
         .root => |problem| shown.root = problem,
         .newer_format => shown.newer_format = true,
-        .unobserved, .free, .deleted => {},
+        .unobserved, .free, .deleted, .too_large => {},
     }
 }
 
@@ -218,6 +221,9 @@ test "who has a conversation is not told before anybody looked" {
         try testing.expect(state.viewer.opening == null);
         var shown = of(state, 20, null, 0);
         try testing.expect(shown.checking and !shown.controls.send);
+        // The list goes by the state alone, and marks what somebody has.
+        try testing.expectEqual(machine.Code.unavailable, shown.state);
+        try testing.expectEqual(null, shown.root);
 
         // A look tells the rest, also of an application too old to say much.
         _ = machine.step(&state, .{ .observed = seen(holder, 0) }, 30);

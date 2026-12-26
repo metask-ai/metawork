@@ -96,6 +96,8 @@ pub const Present = struct {
     archived: bool,
     /// Null for one AgentCore guessed from the first message: nobody chose it.
     title: ?[]const u8,
+    /// Whether a person gave it, or MetaWork did. The model gave the others.
+    title_by_user: bool,
     /// Who wrote it last. Null when AgentCore does not say.
     writer: ?Product,
 };
@@ -161,6 +163,7 @@ pub fn decodeLook(arena: Allocator, bytes: []const u8, asked: []const []const u8
             continue;
         }
         const occupancy = session.occupancy orelse return null;
+        const giver: ?TitleGiver = if (session.title_source) |source| std.meta.stringToEnum(TitleGiver, source) else null;
         target.* = .{ .present = .{
             .holder = if (std.mem.eql(u8, occupancy.state, "free")) null else .{
                 .self = occupancy.self,
@@ -186,18 +189,20 @@ pub fn decodeLook(arena: Allocator, bytes: []const u8, asked: []const []const u8
             .compact_boundary = session.compact_boundary,
             .format_supported = session.format_version <= format_version,
             .archived = session.archived,
-            .title = if (chosen(session.title_source)) (if (session.title) |title| cut(title, 512) else null) else null,
+            .title = if (giver != null) (if (session.title) |title| cut(title, max_title_bytes) else null) else null,
+            .title_by_user = if (giver) |by| by == .user else false,
             .writer = if (session.writer_product) |name| .of(name) else null,
         } };
     }
     return looked;
 }
 
-/// Whether a person or an application gave the title. One of a source this
-/// build does not know is taken for a guess: it must not rename a Task.
-fn chosen(source: ?[]const u8) bool {
-    return std.meta.stringToEnum(enum { user, auto }, source orelse return false) != null;
-}
+/// The longest title a look tells, a little more than AgentCore keeps.
+pub const max_title_bytes = 512;
+
+/// Who gave a title, by AgentCore's names. One of another source, a guess
+/// among them, was given by nobody: it must not rename a Task.
+const TitleGiver = enum { user, auto };
 
 fn phaseOf(phase: []const u8, busy_reason: ?[]const u8) Phase {
     if (!std.mem.eql(u8, phase, "busy")) return switch (std.meta.stringToEnum(Phase, phase) orelse return .unknown) {
@@ -581,15 +586,16 @@ test "a title AgentCore guessed is no title" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    for ([_]struct { []const u8, ?[]const u8 }{
-        .{ "\"user\"", "named" },
-        .{ "\"auto\"", "named" },
-        .{ "\"guess\"", null },
-        .{ "\"later\"", null },
-        .{ "null", null },
+    for ([_]struct { []const u8, ?[]const u8, bool }{
+        .{ "\"user\"", "named", true },
+        .{ "\"auto\"", "named", false },
+        .{ "\"guess\"", null, false },
+        .{ "\"later\"", null, false },
+        .{ "null", null, false },
     }) |case| {
         const present = try lookedAt(arena, try std.mem.concat(arena, u8, &.{ "\"occupancy\":{\"state\":\"free\"},\"title\":\"named\",\"title_source\":", case[0] }));
         try testing.expectEqualDeep(case[1], present.title);
+        try testing.expectEqual(case[2], present.title_by_user);
     }
 }
 

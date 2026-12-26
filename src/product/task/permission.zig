@@ -1369,6 +1369,8 @@ pub const PolicyKeys = struct {
     write_target: [task_state.permission_grant_key_capacity]u8 = undefined,
     opened: [task_state.permission_grant_key_capacity]u8 = undefined,
     final: [task_state.permission_grant_key_capacity]u8 = undefined,
+    /// The shared sessions directory by each of its names, borrowed.
+    shared_sessions: []const []const u8 = &.{},
 
     pub fn request(
         self: *PolicyKeys,
@@ -1421,7 +1423,7 @@ pub const PolicyKeys = struct {
             },
         };
         if (permission.tool.namespace == .builtin and std.mem.eql(u8, permission.tool.name, "Bash")) {
-            const bash = try bashCommandFacts(allocator, permission.arguments_json);
+            const bash = try bashCommandFacts(allocator, permission.arguments_json, self.shared_sessions);
             result.command_place = bash.place;
             // AgentCore names a command that would write a stored password
             // into a file, which it may find where `mentions` does not.
@@ -1492,7 +1494,7 @@ const BashCommandFacts = struct {
     reaches_credential_store: bool = true,
 };
 
-fn bashCommandFacts(allocator: std.mem.Allocator, arguments_json: []const u8) std.mem.Allocator.Error!BashCommandFacts {
+fn bashCommandFacts(allocator: std.mem.Allocator, arguments_json: []const u8, shared_sessions: []const []const u8) std.mem.Allocator.Error!BashCommandFacts {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, arguments_json, .{
         .duplicate_field_behavior = .@"error",
         .parse_numbers = false,
@@ -1509,21 +1511,17 @@ fn bashCommandFacts(allocator: std.mem.Allocator, arguments_json: []const u8) st
         .string => |value| value,
         else => return .{},
     };
-    const place = if (permission_decision.sensitive.currentPlatform()) |platform|
-        permission_decision.sensitive.commandPlace(platform, command)
-    else
-        null;
+    const place = place: {
+        if (permission_decision.sensitive.currentPlatform()) |platform|
+            if (permission_decision.sensitive.commandPlace(platform, command)) |named| break :place named;
+        for (shared_sessions) |directory| if (agent.permission_facts.namesSharedSessions(command, directory)) break :place .metawork_data;
+        break :place null;
+    };
     const reaches = try permission_decision.credential_store.mentions(allocator, command);
     return .{
         .place = place,
         .reaches_credential_store = reaches,
     };
-}
-
-/// The sensitive place a Bash command names in its text, by the same words
-/// that made AgentCore ask.
-pub fn commandPlace(allocator: std.mem.Allocator, arguments_json: []const u8) std.mem.Allocator.Error!?permission_decision.sensitive.Id {
-    return (try bashCommandFacts(allocator, arguments_json)).place;
 }
 
 /// Hosts the user wrote in this Task's own messages, of those the conversation
@@ -1633,6 +1631,9 @@ pub const PolicyInput = struct {
     roots: [1][]const u8 = undefined,
     writable: [1][]const u8 = undefined,
     exception: [task_state.permission_grant_key_capacity]u8 = undefined,
+    shared_names: [2][]const u8 = undefined,
+    shared: [2][task_state.permission_grant_key_capacity]u8 = undefined,
+    shared_keys: [2][]const u8 = undefined,
     hosts: UserHosts = .{},
 
     pub fn decide(
@@ -1642,14 +1643,22 @@ pub const PolicyInput = struct {
         permission: agent.PermissionRequest,
         facts: agent.PermissionFacts,
     ) std.mem.Allocator.Error!permission_decision.Outcome {
+        const shared_names = runtime.shared_directory.names(&self.shared_names);
+        self.keys.shared_sessions = shared_names;
         var request = try self.keys.request(runtime.allocator, task.durable.workspace_root, permission, facts);
         if (request.scheduled_tasks) |*call| call.unattended = if (task_state.findRunConst(task.durable.runs, permission.run_id)) |run|
             run.permission_interaction == .noninteractive
         else
             true;
         if (request.fetch) |fetch| if (fetch.host != null) self.hosts.collect(task);
+        var shared_count: usize = 0;
+        for (shared_names) |name| {
+            self.shared_keys[shared_count] = permission_decision.pathKey(&self.shared[shared_count], name, null, .{}) orelse continue;
+            shared_count += 1;
+        }
         const places: permission_decision.sensitive.Roots = .{
             .roots = runtime.sensitive_places,
+            .shared_sessions = self.shared_keys[0..shared_count],
             .exception = if (runtime.attachments_root_key) |root|
                 std.fmt.bufPrint(&self.exception, "{s}{s}{d}", .{ root, if (std.mem.endsWith(u8, root, "/")) "" else "/", task.durable.id }) catch null
             else

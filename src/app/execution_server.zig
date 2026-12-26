@@ -948,7 +948,7 @@ fn answerRuntime(self: *Server, comptime method: rpc.Method, handle: u64, reques
         },
         .request_run_termination => return reply(self, method, runtime.requestRunTermination(request.session_id, request.run_id, request.signal)),
         .restore_admission => return reply(self, method, runtime.restoreAdmission(request.releasing_route_id)),
-        .shared_rename => return reply(self, method, runtime.changeSaved(request.target, .{ .rename = request.title })),
+        .shared_rename => return reply(self, method, runtime.changeSaved(request.target, .{ .rename = request.rename })),
         .shared_set_archived => return reply(self, method, runtime.changeSaved(request.target, .{ .set_archived = request.archived })),
         .shared_delete => return reply(self, method, runtime.changeSaved(request.target, .{ .delete = request.expected })),
         .shared_poll_handoff => {

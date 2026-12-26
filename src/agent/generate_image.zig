@@ -80,6 +80,7 @@ pub fn result(buffer: []u8, outcome: image.Outcome, facts: Facts) ![]const u8 {
             .status = @tagName(failure),
             .reason = if (facts.reason) |value| @tagName(value) else null,
             .image = facts.image,
+            .hint = if (facts.reason) |value| value.hint() else null,
         }, .{ .emit_null_optional_fields = false }, &writer),
         .output_failure => |*failure| try std.json.Stringify.value(.{
             .status = "output_failed",
@@ -161,6 +162,8 @@ test "GenerateImage failures name a reason only when they have one" {
         .{ .provider_rejected, .images_unsupported, "{\"status\":\"provider_rejected\",\"reason\":\"images_unsupported\"}" },
     }) |case| try std.testing.expectEqualStrings(case[2], try result(&buffer, .{ .failed = case[0] }, .{ .reason = case[1] }));
     try std.testing.expectEqualStrings("{\"status\":\"not_sent\",\"reason\":\"path_denied\",\"image\":2}", try result(&buffer, .{ .failed = .not_sent }, .{ .reason = .path_denied, .image = 2 }));
+    // This one's name alone would not tell the model what to do.
+    try std.testing.expectEqualStrings("{\"status\":\"not_sent\",\"reason\":\"shared_sessions_unlocated\",\"image\":1,\"hint\":\"MetaWork could not find out where the conversations shared with MetaCodes are kept, and this workspace may contain them, so no image file of this workspace is sent. Nothing was sent or charged. An image the user attaches to a message can be used.\"}", try result(&buffer, .{ .failed = .not_sent }, .{ .reason = .shared_sessions_unlocated, .image = 1 }));
 }
 
 test "GenerateImage says the saved image is already a result and its material's file is presented" {

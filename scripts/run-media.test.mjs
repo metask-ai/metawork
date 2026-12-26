@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { JSDOM } from "jsdom";
@@ -278,6 +279,23 @@ test("a generation's failure reads as the reason its result names, and as a plai
     [
       "Not sent: the previous video's outcome is unknown",
       "上一个视频结果未知，未重复提交",
+    ],
+  );
+  assert.deepEqual(
+    says(
+      JSON.parse(
+        readFileSync(
+          new URL(
+            "../frontend/src/contracts/__fixtures__/image-not-sent.fixture",
+            import.meta.url,
+          ),
+          "utf8",
+        ),
+      ),
+    ),
+    [
+      "Not sent: couldn't find out where the shared folder is",
+      "未发送：查不清共享文件夹在哪里",
     ],
   );
   // Before the Host names reasons, after a reason this version does not

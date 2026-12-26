@@ -210,6 +210,9 @@ pub const Root = struct {
 /// What the decision compares paths with. Keys are `decision.pathKey` keys.
 pub const Roots = struct {
     roots: []const Root = &.{},
+    /// The shared sessions directory by each of its names, read by the same
+    /// rule as MetaWork's own data. Empty where there is none.
+    shared_sessions: []const []const u8 = &.{},
     /// Inside the roots but read by design: the attachments of the Task that
     /// asks (`<attachments>/<task id>`). Null when there are none to read.
     exception: ?[]const u8 = null,
@@ -227,6 +230,7 @@ fn under(key: []const u8, root: []const u8) bool {
 pub fn place(roots: Roots, key: []const u8) ?Id {
     if (roots.exception) |exception| if (under(key, exception)) return null;
     for (roots.roots) |root| if (under(key, root.key)) return root.id;
+    for (roots.shared_sessions) |root| if (under(key, root)) return .metawork_data;
     return null;
 }
 
@@ -238,11 +242,20 @@ pub fn holds(roots: []const Root, path: []const u8) bool {
     return place(.{ .roots = roots }, key) != null;
 }
 
+/// The same for one `directory`, by its path. One that cannot be compared with
+/// holds nothing, as where a tool asks a person.
+pub fn holdsIn(directory: []const u8, path: []const u8) bool {
+    var buffer: [4096]u8 = undefined;
+    const key = @import("decision.zig").pathKey(&buffer, directory, null, .{}) orelse return false;
+    return holds(&.{.{ .id = .metawork_data, .key = key }}, path);
+}
+
 /// The place a search rooted at `key` would reach: one it lies in, or one
 /// inside it.
 pub fn reachedBySearch(roots: Roots, key: []const u8) ?Id {
     if (place(roots, key)) |id| return id;
     for (roots.roots) |root| if (under(root.key, key)) return root.id;
+    for (roots.shared_sessions) |root| if (under(root, key)) return .metawork_data;
     return null;
 }
 
@@ -272,6 +285,30 @@ test "a search reaches the places inside its root" {
     try testing.expectEqual(Id.ssh, reachedBySearch(set, "c:/users/me/.ssh/sub").?);
     try testing.expect(reachedBySearch(set, "c:/users/me/projects") == null);
     try testing.expect(reachedBySearch(set, "c:/users/m") == null);
+}
+
+test "the shared sessions directory is read by the rule of MetaWork's data, by either name" {
+    const roots = [_]Root{.{ .id = .metawork_data, .key = "c:/data/workbench" }};
+    const set: Roots = .{
+        .roots = &roots,
+        .shared_sessions = &.{ "c:/users/me/.metask/sessions", "d:/kept/sessions" },
+        .exception = "c:/data/workbench/attachments/7",
+    };
+    for ([_][]const u8{ "c:/users/me/.metask/sessions", "c:/users/me/.metask/sessions/projects/0/1/transcript.jsonl", "d:/kept/sessions/projects" }) |key| {
+        try testing.expectEqual(Id.metawork_data, place(set, key).?);
+        try testing.expectEqual(Id.metawork_data, reachedBySearch(set, key).?);
+        // Without the directory these are paths like any other.
+        try testing.expect(place(.{ .roots = &roots }, key) == null);
+        try testing.expect(reachedBySearch(.{ .roots = &roots }, key) == null);
+    }
+    for ([_][]const u8{ "c:/users/me", "c:/users/me/.metask", "d:/", "d:/kept" }) |key| {
+        try testing.expect(place(set, key) == null);
+        try testing.expectEqual(Id.metawork_data, reachedBySearch(set, key).?);
+    }
+    for ([_][]const u8{ "c:/users/me/.metask/sessions-old/x", "c:/users/me/.metask/skills", "d:/kept/x" }) |key| {
+        try testing.expect(place(set, key) == null);
+        try testing.expect(reachedBySearch(set, key) == null);
+    }
 }
 
 test "commands name a place only by the literal words of their platform" {

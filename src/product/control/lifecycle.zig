@@ -86,7 +86,10 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
     });
     // What became of the Sessions other products may continue, now that this
     // pass settled their Runs and closes.
-    if (!self.shutting_down) self.shared_holder.sync(self);
+    if (!self.shutting_down) {
+        self.shared_tails.sync(self);
+        self.shared_holder.sync(self);
+    }
     // A rebind's settled close lets its restore go on in this turn.
     if (task_sync.rebind_close_settled) recovery.include(task_driver.driveRecovery(self));
     changed = task_sync.changed or recovery.changed or changed;
@@ -127,6 +130,8 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
     if (self.syncSharedChanges()) changed = true;
     if (task_driver.driveDeletions(self).changed) changed = true;
     if (self.syncSharedChanges()) changed = true;
+    // What waited for a title that is written by now.
+    if (!self.shutting_down) self.shared_tails.sync(self);
     const schedule_was_waiting = !self.shutting_down and self.schedule.hasTaskHistoryWaits() and
         !self.history_writer.requiredBlocked() and self.schedule.releaseTaskHistoryWaits();
     if (!self.shutting_down and !plans_wait and (timer_elapsed or schedule_was_waiting)) {

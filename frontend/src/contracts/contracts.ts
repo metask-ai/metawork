@@ -1910,6 +1910,7 @@ export const sharedStates = [
   "handing_over",
   "requesting",
   "deleted",
+  "too_large",
   "unavailable",
   "syncing",
   "idle",
@@ -1925,12 +1926,18 @@ export const sharedBusyReasons = [
   "migrating",
 ] as const;
 export const newTasksNotSharedReasons = [
+  "turned_off",
   "metacodes_elsewhere",
   "metacodes_fell_back",
   "network_path",
   "confirming",
   "unconfirmed",
   "directory_missing",
+  "cannot_open",
+  "not_absolute",
+  "overlaps_metawork",
+  "path_unusable",
+  "no_home",
 ] as const;
 export const sharedFolderStates = ["confirming", "not_this_run"] as const;
 export const sharedRootProblems = ["unavailable", "moved", "emptied"] as const;
@@ -2083,6 +2090,11 @@ export type TaskSharing = {
   } | null;
   /** The shared folder, when it is the trouble. */
   folder: string | null;
+  /**
+   * With `too_large` alone: nobody can open the conversation any more, and
+   * whether the Task can go on in MetaWork from what was saved there.
+   */
+  canKeep?: boolean;
 };
 export type TaskView = {
   /** Only a Task that shares a conversation has it. */
@@ -2092,6 +2104,10 @@ export type TaskView = {
    * conversation could not be made. There until it is dismissed.
    */
   sharingEnded?: true;
+  /** Nor is this one, whose conversation got too large. Until dismissed. */
+  sharingOutgrown?: true;
+  /** It was shared once, and what is said now is saved in MetaWork alone. */
+  savedHereOnly?: true;
   /** Only a Task others wrote in has it, also once it shares nothing. */
   sharedSegments?: SharedSegments;
   conversationOutputs?: ConversationOutputView[];
@@ -2377,6 +2393,9 @@ export type AppSnapshot = {
     nextBeforeRunId: string | null;
     runs: RunView[];
   } | null;
+  /** Only while new Tasks are shared: the folder they are shared in, null when
+   * the Host cannot show it. Never beside `newTasksNotShared`. */
+  newTasksShared?: { path: string | null };
   /** Only while new Tasks are not shared and the Host can show why. */
   newTasksNotShared?: {
     reason: (typeof newTasksNotSharedReasons)[number];

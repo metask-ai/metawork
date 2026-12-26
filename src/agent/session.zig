@@ -541,8 +541,9 @@ pub const SharedSessions = struct {
     directory: []const u8,
     writer_product: []const u8,
     /// What closes the directory to built-in Write and Edit, as
-    /// `protected_write_patterns` are written. A Runtime that cannot give
-    /// AgentCore every one of them is not created.
+    /// `protected_write_patterns` are written, one for each of its names. A
+    /// command that spells one is routed to MetaWork like one with a sensitive
+    /// word. A Runtime that cannot give AgentCore every rule is not created.
     write_patterns: []const []const u8,
 };
 
@@ -554,6 +555,8 @@ pub const Limits = struct {
     /// during Runtime creation. Null leaves AgentCore's own choice, which no
     /// Session without a transcript uses.
     shared_sessions: ?SharedSessions = null,
+    /// See `checkpoint.large_copy_bytes`. Less for a test alone.
+    large_copy_bytes: u64 = checkpoint.large_copy_bytes,
     /// Absolute path patterns no built-in Write or Edit may target, in
     /// AgentCore's path syntax after its filesystem-root anchor: `*` within
     /// one segment, `**` across segments. Every Session this Runtime opens
@@ -2490,13 +2493,17 @@ pub const Session = struct {
         self.state = .checkpointing;
         self.unlock();
 
+        // The copy is asked about before anything is exported: what a turn
+        // could not save there is in no other place but a `full` one.
+        const large = self.saved and if (self.savedVersion(raw_session)) |*version| (version.content_id.savedBytes() orelse 0) >= self.agent_runtime.large_copy_bytes else false;
         var outcome = checkpoint.create(
             self.agent_runtime.allocator,
             self.agent_runtime.api,
             raw_session,
             // A saved Session's own checkpoint has to be able to say which
-            // version of the saved copy it goes with.
-            if (self.saved) .full else .active,
+            // version of the saved copy it goes with. Once that is too large
+            // the Task goes on without it, and needs what it goes on from.
+            if (self.saved and !large) .full else .active,
             limits,
             sink,
             expected_last_run_id,
@@ -2505,20 +2512,12 @@ pub const Session = struct {
             self.opened_at,
             self.left_out_run_id,
         );
-        // While nothing else runs here, so the version is still the one the
-        // checkpoint names. The checkpoint is whole without it.
-        if (self.saved and outcome == .success) {
-            const description = &outcome.success.description;
-            if (description.content_id) |content_id| description.tail_digest = saved_session.readTailDigest(
-                self.agent_runtime.allocator,
-                self.agent_runtime.api,
-                self.agent_runtime.runtime.?,
-                self.workspace_root,
-                description.session_id,
-                description.message_count,
-                content_id,
-            ) catch null;
-        }
+        // Without a checkpoint nothing else tells what is saved there. While
+        // nothing else runs here, and from memory: the file is not read, so
+        // that whoever waits for the Session does not wait for a disk.
+        if (self.saved and outcome == .failure and outcome.failure.disposition == .reusable and outcome.failure.reason != .cancelled)
+            outcome.failure.saved_version = self.savedVersion(raw_session);
+        if (outcome == .success) outcome.success.copy_is_large = large;
 
         self.lock();
         if (outcome == .success) {
@@ -2562,6 +2561,29 @@ pub const Session = struct {
         if (self.state == .checkpointing) self.state = .idle;
         self.unlock();
         return outcome;
+    }
+
+    /// Which version of the Conversation the saved copy holds, and how many
+    /// messages. Null when AgentCore does not say so, or could not save all of
+    /// it. For who has the Session's one operation.
+    fn savedVersion(self: *const Session, raw_session: *wire.SessionHandle) ?checkpoint.SavedVersion {
+        const allocator = self.agent_runtime.allocator;
+        const api = self.agent_runtime.api;
+        var encoded = emptyOwnedBytes();
+        defer releaseOwned(api, &encoded);
+        var diagnostic = emptyOwnedBytes();
+        defer releaseOwned(api, &diagnostic);
+        if (api.sessionControl().describe()(raw_session, &encoded, &diagnostic) != wire.STATUS_OK) return null;
+        const bytes = sdk.borrowedBytes(.{ .ptr = encoded.ptr, .len = encoded.len }) catch return null;
+        const Described = struct {
+            conversation: struct { message_count: u64 },
+            transcript: struct { persisting: bool, last_outcome: []const u8, content_id: ?[]const u8 = null },
+        };
+        const parsed = std.json.parseFromSlice(Described, allocator, bytes, .{ .ignore_unknown_fields = true }) catch return null;
+        defer parsed.deinit();
+        const transcript = parsed.value.transcript;
+        if (!transcript.persisting or !std.mem.eql(u8, transcript.last_outcome, "written")) return null;
+        return .of(transcript.content_id, parsed.value.conversation.message_count);
     }
 
     /// Whether somebody waits for this Session. The first call tells others
@@ -3557,7 +3579,7 @@ pub const Session = struct {
                 .provider_rejected, .invalid_response, .unsupported_output => .external_service,
                 .unavailable, .not_sent, .outcome_unknown, .download_failed => .unknown,
             },
-            image_generation.Reason => .user,
+            image_generation.Reason => if (reason == .shared_sessions_unlocated) .environment else .user,
             image_generation.OutputFailure.Code => switch (reason) {
                 .cancelled => .user,
                 .write_failed, .cleanup_incomplete => .environment,
@@ -3901,6 +3923,7 @@ pub const Session = struct {
             } },
             .failed => |failure| switch (failure) {
                 .path_denied => .{ .refused = .path_denied },
+                .shared_sessions_unlocated => .{ .refused = .shared_sessions_unlocated },
                 .unsupported_format => .{ .refused = .unsupported_format },
                 .size_limit => |source| if (source == .input) .{ .refused = .size_limit } else .{ .failed = .capacity },
                 .cancelled => .{ .failed = .cancelled },

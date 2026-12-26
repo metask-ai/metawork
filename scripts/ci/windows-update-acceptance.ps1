@@ -17,6 +17,7 @@ function Check($Condition, $Message) { if (-not $Condition) { throw $Message } }
 # this: the updater checks the loopback feed server below, never production.
 $env:NATIVE_SDK_UPDATES_FEED_URL = 'http://127.0.0.1:18765/{channel}/{target}/native-update.json'
 $feedUrl = $env:NATIVE_SDK_UPDATES_FEED_URL
+$env:METASK_HOME = Join-Path $Work 'metask-home'
 $plan = Get-Content -LiteralPath (Join-Path $Work 'acceptance.json') -Raw | ConvertFrom-Json
 Check ($plan.port -eq 18765) 'The acceptance builds were prepared for another feed port'
 $port = $plan.port

@@ -105,6 +105,10 @@ pub const Refusal = enum {
 
 pub const Reply = struct { id: RequestId, reason: Refusal };
 
+/// AgentCore reads no saved conversation larger than this, whoever asks and
+/// whatever for. It writes one all the same.
+pub const max_copy_bytes: u64 = 128 * 1024 * 1024;
+
 /// Cheap signs that the conversation changed. They start a read; they prove
 /// nothing.
 pub const Hint = struct {
@@ -160,6 +164,9 @@ pub const Answer = enum {
     deleted,
     /// The shared directory is not there, and it was. Nothing was made.
     directory_missing,
+    /// AgentCore was not asked: MetaWork's history cannot take the id of a new
+    /// session, and none is made that no Task names.
+    not_recorded,
     /// Nothing about sharing.
     failed,
 };

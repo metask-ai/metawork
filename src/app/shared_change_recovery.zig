@@ -60,9 +60,9 @@ const Shared = struct {
         if (!session.there) return .{ .missing = .{ .deleted = session.deleted } };
         if (self.held) return .in_use;
         switch (change) {
-            .rename => |title| {
-                @memcpy(session.title[0..title.len], title);
-                session.title_len = title.len;
+            .rename => |rename| {
+                @memcpy(session.title[0..rename.title.len], rename.title);
+                session.title_len = rename.title.len;
             },
             .set_archived => |archived| session.archived = archived,
             .delete => |expected| {
@@ -384,7 +384,7 @@ test "a shared Task is archived after its copy, and a crash in between is made g
     defer next.end();
     try testing.expect(!next.task(1).?.durable.archived);
     // The next look at the copy.
-    next.start.control.followShared(1, .{ .title = "history", .archived = true });
+    next.start.control.followShared(1, .{ .title = "history", .title_by_user = true, .archived = true });
     try testing.expect(next.task(1).?.durable.archived);
     try testing.expect(next.task(1).?.durable.shared.bindingConst().?.synced.?.archived);
 }
@@ -411,9 +411,9 @@ test "a title goes to the copy, waits while it is in use, and follows the other 
     try next.settle();
     try testing.expectEqualStrings("mine", saved.title[0..saved.title_len]);
     try testing.expectEqualStrings("mine", next.task(1).?.durable.shared.bindingConst().?.synced.?.title);
-    next.start.control.followShared(1, .{ .title = "theirs", .archived = false });
+    next.start.control.followShared(1, .{ .title = "theirs", .title_by_user = true, .archived = false });
     try testing.expectEqualStrings("theirs", next.task(1).?.durable.title);
     // One AgentCore made up from the first message is nobody's change.
-    next.start.control.followShared(1, .{ .title = null, .archived = false });
+    next.start.control.followShared(1, .{ .title = null, .title_by_user = false, .archived = false });
     try testing.expectEqualStrings("theirs", next.task(1).?.durable.title);
 }

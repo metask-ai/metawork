@@ -346,6 +346,7 @@ pub const SettingsChange = struct {
     displayLanguage: ?[]const u8 = null,
     automaticErrorReports: ?bool = null,
     modelSetupIntroduced: ?bool = null,
+    shareNewTasks: ?bool = null,
 };
 
 /// The damaged configurations whose notice the user saw, by name.

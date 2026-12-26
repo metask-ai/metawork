@@ -26,6 +26,7 @@ const knownReasons = [
   "content_rejected",
   "timeout",
   "previous_outcome_unknown",
+  "shared_sessions_unlocated",
 ] as const;
 type MediaFailureReason = (typeof knownReasons)[number];
 

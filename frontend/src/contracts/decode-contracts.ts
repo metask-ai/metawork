@@ -5247,7 +5247,9 @@ function countValue(value: unknown, path: string) {
   return count;
 }
 function decodeTaskSharing(value: unknown, path: string): TaskSharing {
+  const tooLarge = record(value, path).state === "too_large";
   const item = object(value, path, [
+    ...(tooLarge ? ["canKeep"] : []),
     "state",
     "product",
     "pid",
@@ -5304,6 +5306,9 @@ function decodeTaskSharing(value: unknown, path: string): TaskSharing {
   if ((takeover === "refused") !== (refusal !== null))
     fail(path, "inconsistent takeover");
   return {
+    ...(tooLarge
+      ? { canKeep: booleanValue(item.canKeep, `${path}.canKeep`) }
+      : {}),
     state: enumValue(item.state, `${path}.state`, sharedStates),
     product: enumValue(item.product, `${path}.product`, sharedProducts),
     pid: item.pid === null ? null : countValue(item.pid, `${path}.pid`),
@@ -5431,9 +5436,9 @@ function decodeTask(
 ): TaskView {
   const item = object(value, path, [
     ...(Object.hasOwn(record(value, path), "sharing") ? ["sharing"] : []),
-    ...(Object.hasOwn(record(value, path), "sharingEnded")
-      ? ["sharingEnded"]
-      : []),
+    ...["sharingEnded", "sharingOutgrown", "savedHereOnly"].filter((name) =>
+      Object.hasOwn(record(value, path), name),
+    ),
     ...(Object.hasOwn(record(value, path), "sharedSegments")
       ? ["sharedSegments"]
       : []),
@@ -6051,10 +6056,15 @@ function decodeTask(
     item.sessionCloseRetryAvailable !== true
   )
     fail(path, "invalid Session close retry availability");
-  if (Object.hasOwn(item, "sharingEnded") && item.sharingEnded !== true)
-    fail(`${path}.sharingEnded`, "expected true");
+  for (const name of ["sharingEnded", "sharingOutgrown", "savedHereOnly"])
+    if (Object.hasOwn(item, name) && item[name] !== true)
+      fail(`${path}.${name}`, "expected true");
   return {
     ...(Object.hasOwn(item, "sharingEnded") ? { sharingEnded: true } : {}),
+    ...(Object.hasOwn(item, "sharingOutgrown")
+      ? { sharingOutgrown: true }
+      : {}),
+    ...(Object.hasOwn(item, "savedHereOnly") ? { savedHereOnly: true } : {}),
     ...(Object.hasOwn(item, "sharing")
       ? { sharing: decodeTaskSharing(item.sharing, `${path}.sharing`) }
       : {}),
@@ -7769,6 +7779,16 @@ function bindHistoryPage(
   return () => ({ beforeRunId, nextBeforeRunId, runs: decodeRuns() });
 }
 
+function decodeNewTasksShared(
+  value: unknown,
+  path: string,
+): NonNullable<AppSnapshot["newTasksShared"]> {
+  const item = object(value, path, ["path"]);
+  return {
+    path: item.path === null ? null : nonEmptyString(item.path, `${path}.path`),
+  };
+}
+
 function decodeNewTasksNotShared(
   value: unknown,
   path: string,
@@ -7815,9 +7835,13 @@ export function decodeAppSnapshot(
   );
   const historyEpoch = positiveU64WireId(view.historyEpoch, "$.historyEpoch");
   const told = record(view.context, "$.context");
+  const tellsShared = Object.hasOwn(told, "newTasksShared");
   const tellsNotShared = Object.hasOwn(told, "newTasksNotShared");
+  if (tellsShared && tellsNotShared)
+    fail("$.context", "new Tasks are either shared or not");
   const tellsFolder = Object.hasOwn(told, "sharedFolder");
   const root = object(view.context, "$.context", [
+    ...(tellsShared ? ["newTasksShared"] : []),
     ...(tellsNotShared ? ["newTasksNotShared"] : []),
     ...(tellsFolder ? ["sharedFolder"] : []),
     "execution",
@@ -8585,6 +8609,14 @@ export function decodeAppSnapshot(
     taskPage,
     historyPage,
     automaticWorkspaceRoot,
+    ...(tellsShared
+      ? {
+          newTasksShared: decodeNewTasksShared(
+            root.newTasksShared,
+            "$.context.newTasksShared",
+          ),
+        }
+      : {}),
     ...(tellsNotShared
       ? {
           newTasksNotShared: decodeNewTasksNotShared(

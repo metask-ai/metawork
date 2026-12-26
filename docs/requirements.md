@@ -115,7 +115,7 @@ Scheduled Task 是持久自动化定义，独立描述“做什么、何时触�
 - 后台创建 Automatic Workspace 不修改 Manual Workspace recent order 或 Renderer New task draft scope；manual 与 automatic record 使用独立容量，后台 Task 不得耗尽用户打开 Workspace 的能力；
 - automatic root 配置缺失时初始化为 system default。配置坏了时按[数据存储规范](data-storage.md#5-读不了怎么办)另存原文件，新建 Task 和定时任务改用 system default，并告诉用户现在用的位置。配置读不出来、提交结果不确定，或已保存的位置不可用（例如磁盘没有接上）时不切换、不写配置，保留原事实并 fail closed；这几种故障只关闭 `automaticWorkspaces` capability 并对 automatic admission 返回 typed unavailable；Account、显式 Manual Workspace 和其他可用功能仍可使用；
 - bounded Task/Workspace 产品历史跨 Host 重启恢复，但恢复后的 Task 只读且不得伪造 Agent Session 或 Conversation；Automatic Workspace 目录在 Run 结束、shutdown 和重启后保留，不扫描目录来恢复或猜测 Task/Workspace。删除 Task 时，它的 Automatic Workspace 目录是空的就一起删，有文件就保留，启动时的清理见[数据存储规范](data-storage.md#7-删)。目录浏览和其他磁盘清理属于后续独立能力；
-- Task/Workspace 历史持久化是交互式主流程的 best-effort projection：历史读取、解码或写入失败时保留原文件与诊断，当前进程仍允许 Workspace 选择、新建 Task、Run、权限响应、取消与后续 mutation；读取或解码失败后本进程不覆盖不可信 store，明确写失败则在后续完整 snapshot 时重新尝试保存，结果不确定时先重新读取。Host 必须为非健康 store 发布 Product-owned 显式恢复动作；用户确认后，Application 只把当前 canonical 文件改名保留为 recovery copy，并原子写入 Product 编码的当前内存 snapshot，不读取、迁移或删除旧格式。只有 Task 物理删除和 Scheduled occurrence 等明确要求 durable-before-release/effect 的局部事务可以因本次提交失败而拒绝，拒绝不得冻结其他 Product Task 或整个应用。历史 writer 暂忙时，已受理的 Task 删除等待可写后继续，确认后释放资源；
+- Task/Workspace 历史持久化是交互式主流程的 best-effort projection：历史读取、解码或写入失败时保留原文件与诊断，当前进程仍允许 Workspace 选择、新建 Task、Run、权限响应、取消与后续 mutation；读取或解码失败后本进程不覆盖不可信 store，明确写失败则在后续完整 snapshot 时重新尝试保存，结果不确定时先重新读取，读出结果之前新的一轮先等待并说明原因，已经在运行的不受影响。Host 必须为非健康 store 发布 Product-owned 显式恢复动作；结果不确定时这个动作只是马上再读一次，什么都不替换；其他时候用户确认后，Application 只把当前 canonical 文件改名保留为 recovery copy，并原子写入 Product 编码的当前内存 snapshot，不读取、迁移或删除旧格式。只有 Task 物理删除和 Scheduled occurrence 等明确要求 durable-before-release/effect 的局部事务可以因本次提交失败而拒绝，拒绝不得冻结其他 Product Task 或整个应用。历史 writer 暂忙时，已受理的 Task 删除等待可写后继续，确认后释放资源；
 - 文件和工具能力最终必须受 Workspace 与显式权限约束；
 - UI 分别说明当前 Task 的项目归属和实际工作目录；非空归属的入口已移除时显示“项目已移除”，不由实际路径猜测项目；
 - strict Workspace security 未验证前，产品必须明确限制使用范围，不能制造虚假的安全承诺。
@@ -277,7 +277,7 @@ Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两
   - 云服务和开发工具的凭据（`~/.aws`、`~/.azure`、Google Cloud、`~/.kube`、`~/.docker`、GitHub CLI、`~/.git-credentials`、`.netrc`、HOME 下的 `.npmrc`、`.pypirc`）；
   - 浏览器资料（Chrome、Edge、Brave、Firefox，macOS 上还有 Safari 和 Cookies）；
   - 系统凭据库（Windows 的 Credentials、Vault、Protect，macOS 的 Keychains）；
-  - MetaWork 自己的数据（其他 Task 的记录、设置和日志）。本 Task 自己的附件除外；内置 Office Skill 随应用安装，不在数据目录里。
+  - MetaWork 自己的数据（其他 Task 的记录、设置和日志）。本 Task 自己的附件除外；内置 Office Skill 随应用安装，不在数据目录里。和 MetaCodes 共用的会话目录用同一条规则，也显示为 MetaWork 的数据；
   项目里的 `.env` 不在初版清单内。设置页展示和用户自行增加位置，留到设置页那一步；
 - 命令行读取只按命令文字识别：命令里直接写出敏感位置时会询问；换一种写法（通配符、拆开引号、先切换目录）就识别不出来。这不是保护边界，命令仍能读到电脑上的文件；
 - WebFetch 按主机判断：主机名不区分大小写，去掉结尾的点，不看端口。带用户名、反斜杠、百分号转义的网址，以及非标准写法的数字 IP，主机无法核对。「用户写过的主机」只取对话里仍显示的、用户自己输入的消息（包括补充消息、所选 Skill 的参数）里写明 `http://` 或 `https://` 的网址，不算附件、工具结果、模型输出、消息引用的内容，以及手写或旧版本留下的以 `> ` 开头的引用行。网址的主机部分写了非 ASCII 字符的，整个网址不算；主机之后紧跟的中文标点（如「，」「。」）当作网址结束。AgentCore 会自行跟随网页跳转，所以允许一个网站，也就允许了它跳转去的网站；
@@ -311,7 +311,8 @@ Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两
 - Host 或 AgentCore 进程退出时，当前同步 Run 标记 `interrupted`，不得伪装完成；
 - 崩溃后不得自动重放可能产生副作用的工具；
 - AgentCore checkpoint export/restore 已接入 Application 重启后的 Conversation 恢复；它不是 transcript 重放，不恢复 checkpoint 之后未完成的 Run，不自动重放工具、permission 或结果不确定的 mutation；
-- 共享任务的对话以共享会话为准：checkpoint 只在没有别人写过时使用，否则从共享会话打开，另一个应用续写、回退或压缩的结果照样生效，被回退的内容不会回来。先看到、再发送：消息发出前共享会话里出现了没显示过的内容时，先载入，消息退回输入框，一字不少。没能进入共享会话的一轮仍然看得到，并写明原因。checkpoint 读不了时，只有确认每一轮都在共享会话里才自动改用它，并提示“本会话允许”的授权需要重新确认；拿不准时由用户选择；
+- 共享任务的对话以共享会话为准：checkpoint 只在没有别人写过时使用，否则从共享会话打开，另一个应用续写、回退或压缩的结果照样生效，被回退的内容不会回来。先看到、再发送：消息发出前共享会话里出现了没显示过的内容时，先载入，消息退回输入框，一字不少。没能进入共享会话的一轮仍然看得到，并写明原因。checkpoint 读不了时，只有确认每一轮都在共享会话里才自动改用它，并提示已从共享的对话记录恢复；拿不准时由用户选择；Task 记住的授权由 MetaWork 保存，不受影响；
+- 共享任务的对话长到一定大小时，自动改成只在 MetaWork 保存，用户照常继续，并且说明一次；以后任务里一直看得出它只保存在 MetaWork。已经分享过的内容留在共享会话里，MetaCodes 仍能打开和接着写，两边从此互不影响。共享会话已经大到谁都打不开时，写明是太大，不说成别人在用或写不进去，并在能继续时提供只在 MetaWork 里继续；
 - async pending、可恢复 suspend/resume 和执行进程崩溃后的 in-flight Run 恢复仍属于后续 capability；
 - 成本预算、轮数上限或工具循环熔断后，Task 进入等待用户状态，只有用户明确继续后才创建新 Run。
 
@@ -325,7 +326,7 @@ Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两
 - 提供受控的文件/目录选择；
 - 版本更新独立于登录，由 Native SDK 负责。正式版构建在启动时检查一次，不在长期运行期间周期检查；账号菜单和关于提供手动检查。发现新版后在后台下载，下载完成提示「重启以更新」；不重启时，Windows 在下次打开时换上新版，macOS 用户可写的安装在退出时安装。macOS 需要管理员授权才能替换的安装不自动下载：用户点「更新」后下载，再点「重启并安装」并输入管理员密码，不安装的话下次打开需要重新下载。有任务在运行时，重启前先确认。不能自动更新的安装（macOS 不在可写位置、Windows 不是安装程序装的）说明原因。「去官网下载」只在应用内更新做不成时提供：不能自动更新的安装、更新信息或更新包没有通过校验，以及未配置更新的构建。客户端不再读取浏览器清单，不再交给浏览器下载，Windows 不再静默运行安装器。职责与日志见[Product 架构](product-architecture.md#28-应用内更新)，呈现见[UI 设计规范](ui-design.md#58-左下角账号入口)。
 - 用户反馈发往固定的 `https://support.metask-ai.com`，由 Host 上传；用户主动发送的反馈在已登录时附带当前 Metask 登录以关联账号，自动上报不带。三类入口：意见建议从左下角账号菜单里的“反馈意见”发起，可从最近的 Task 中选一个附上会话；任务顶栏的“反馈问题”对任意 Task 可用，可附上本 Task 的会话。若最近一轮失败且没有新一轮正在运行，顶栏直接报告该轮错误，关联该轮模型和诊断信息；其余情况提交普通产品问题。用户可从失败轮次的“…”菜单直接选择“反馈此错误”，报告该轮错误。工作台中带技术细节的连接提示也提供“反馈此错误”，启动连接失败页不提供反馈入口。报告错误时描述可选，普通产品问题和意见建议需填写描述。从任务中反馈问题或报告运行错误时，默认勾选该任务的完整会话，可取消勾选。账号菜单的“反馈意见”默认不附会话。用户主动发送的每份反馈都附带整个日志目录，不设勾选，日志不含对话内容、文件路径和密钥，存在详细诊断日志时弹窗另加说明；打包前只刷写界面进程，最多等 1 秒；整份请求超过 64 MiB、日志目录读不了或打包失败时，反馈照常发送，不附日志并注明原因，见[日志合同](logging.md#12-用户获取与导出)。报告带上本次启动的日志会话标识，从任务发起时另带 Task 与 Run 编号。附上会话时读取所选 Task 的全部 Run，生成 `transcript.jsonl`（Host 已投影的对话，已隐藏 MetaWork 保存的账号和模型凭据；文件内容和命令输出里的其他密钥无法识别，由用户发送前检查）。报告任务运行错误、反馈普通产品问题或提交意见建议时，无论是否附上会话，都可选择预览报告或直接发送，无需二次确认。会话默认预览最近 5 轮，报告运行错误时默认显示报错轮及之前最多 4 轮。初始预览超过 20 万字符时先移除较早的整轮，单轮超限时只显示该轮开头。用户可继续查看完整会话，包括报错轮之后的内容。每次最多显示 20 万字符，预览范围不影响完整会话的上传；原始 checkpoint 可能保存未脱敏的凭据，在有安全导出前不外发。连接失败的上报不依赖 App 连接，只从启动窗口发送且不带会话。运行错误和上次非正常退出默认静默上报，不带账号和日志，开发构建不发，可在[隐私与诊断设置](ui-design.md#142-设置结构)中关闭：当前打开的 Task 中、本次启动后结束且带模型错误的 Run，只发送错误分类、错误码、HTTP 状态、请求 ID、尝试次数、所用模型及版本与系统信息，不含错误消息原文和会话，同一 Run 只报一次；上次没有正常退出时，启动后发送一次崩溃摘要，有故障记录时按崩溃、没有时按非正常退出，同一次非正常退出只发一次，不再弹窗询问。上传失败或服务拒收（含请求过大）时说明原因，可以重试，或导出与服务端复现包同布局的 zip；
-- 显示语言、自动上报开关和「模型设置引导已处理」是用户的决定，由 Host 保存在数据根的 `settings/settings.json`（schema 1，严格解码），Renderer 不保存。自动上报在用户从未决定时默认开启；设置文件坏了时按[数据存储规范](data-storage.md#5-读不了怎么办)另存，自动上报按关闭处理并记下这一点，直到用户重新设置，不会因为文件损坏被悄悄打开；设置无法读取时同样按关闭处理并拒绝修改。Host 按这个设置拒收自动上报。
+- 显示语言、自动上报开关、「与 MetaCodes 共享新任务」和「模型设置引导已处理」是用户的决定，由 Host 保存在数据根的 `settings/settings.json`（schema 1，严格解码），Renderer 不保存。自动上报在用户从未决定时默认开启；设置文件坏了时按[数据存储规范](data-storage.md#5-读不了怎么办)另存，自动上报按关闭处理并记下这一点，直到用户重新设置，不会因为文件损坏被悄悄打开；设置无法读取时同样按关闭处理并拒绝修改。Host 按这个设置拒收自动上报。「与 MetaCodes 共享新任务」默认打开，文件坏了或读不了时和自动上报一样按关闭处理，设置里没有这一项、旁边却留着另存的副本时也是（旧版本不认识这一项，会把有它的设置另存，再写一份没有它的）；它只管之后新建的任务，已经共享的不变，关闭期间建的重新打开后也不补上。
 - 为通知与其他系统集成保留明确入口；
 - Renderer 只能调用 Host 显式开放的领域命令。
 

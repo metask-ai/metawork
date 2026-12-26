@@ -273,6 +273,10 @@ pub const Holder = struct {
         const until = shared_tasks.nowMs(control) + quit_limit_ms;
         for (held.items) |entry| {
             if (shared_tasks.nowMs(control) >= until) return;
+            control.writeLastSharedTitle(entry.task_id);
+            // Its time is up as well, once the title took all there was: nothing
+            // more is asked, and the Session closes with the execution process.
+            if (shared_tasks.nowMs(control) >= until) return;
             _ = shared_tasks.send(control, entry.task_id, .quit);
         }
         // Whatever was too short to wait for a moment ago.

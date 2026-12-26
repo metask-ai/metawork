@@ -38,6 +38,7 @@ const permission_job = @import("permission_job.zig");
 pub const shared_tasks = @import("shared_tasks.zig");
 pub const shared_watch = @import("shared_watch.zig");
 const shared_holder = @import("shared_holder.zig");
+const shared_tail = @import("shared_tail.zig");
 const shared_page = @import("shared_page.zig");
 const title_job = @import("title_job.zig");
 const shared_change_job = @import("shared_change_job.zig");
@@ -64,6 +65,7 @@ const file_change_store = product_task.file_change_store;
 const catalog_snapshot = @import("metawork_product_skill").catalog;
 const task_runtime = product_task;
 pub const SensitivePlace = product_task.SensitivePlace;
+pub const SharedDirectory = product_task.SharedDirectory;
 pub const sensitive_places = product_task.sensitive_places;
 const task_testing = product_task.testing;
 const task_test_execution_binding = if (builtin.is_test) task_testing.execution_binding_module else struct {};
@@ -257,6 +259,7 @@ test {
     _ = @import("shared_reading.zig");
     _ = shared_change_job;
     _ = shared_holder;
+    _ = shared_tail;
 }
 test "Product ownership: input admission dispositions are pinned (S0 table a)" {
     for (input_admission_dispositions.rows) |row| {
@@ -2018,6 +2021,13 @@ pub const SharingPort = struct {
     /// nothing shows it. Never `directory_missing`: that is found out here.
     not_shared: ?NewTasksNotShared = null,
     folder: SharedFolder = .usable,
+    /// The directory by its names, as long-lived as the port: a Task reads it by
+    /// the rule of MetaWork's own data.
+    directory: SharedDirectory = .{},
+    /// The same at the moment of the call, on any thread and waiting for
+    /// nothing. A Run asks as it reads a picture, also after the port is taken
+    /// back: the context and what it names stay until Product Control is gone.
+    directory_fn: *const fn (*anyopaque) SharedDirectory,
 };
 
 /// The shared directory, to someone whose Task is in it.
@@ -2038,6 +2048,9 @@ pub const NewTasksNotShared = struct {
     path: ?[]const u8,
 
     pub const Reason = enum {
+        /// The person turned it off. The path is that of the Tasks shared
+        /// already.
+        turned_off,
         /// MetaCodes is set up to keep its sessions in another directory.
         metacodes_elsewhere,
         /// MetaCodes cannot write the shared directory and went back to its
@@ -2052,6 +2065,17 @@ pub const NewTasksNotShared = struct {
         /// The shared directory was used and is not there now, as when its
         /// drive is not connected.
         directory_missing,
+        /// What the shared directory is on the way to is not there, or this
+        /// user may not go there.
+        cannot_open,
+        /// It was not named by a whole path.
+        not_absolute,
+        /// It is, holds, or lies in a directory of MetaWork's own.
+        overlaps_metawork,
+        /// Its path is too long, or has what MetaWork cannot hand over.
+        path_unusable,
+        /// This user has no home to keep it in.
+        no_home,
     };
 };
 
@@ -2106,7 +2130,7 @@ pub const Runtime = struct {
     drafts_port: ?DraftsPort = null,
     /// Set by Application while its cleaner runs.
     cleanup_port: ?CleanupPort = null,
-    /// Set by Application while sharing is switched on.
+    /// Set by Application, and null without one: nothing is shared then.
     sharing_port: ?SharingPort = null,
     /// Set by Application when an execution link supervises the process
     /// Runs execute in; null means nothing holds starts back (#701 P3).
@@ -2128,6 +2152,8 @@ pub const Runtime = struct {
     system_time_zone: SystemTimeZone = .{},
     /// The shared Sessions this process has, and giving them up.
     shared_holder: shared_holder.Holder = .{},
+    /// Reading how much of each shared conversation is MetaWork's own.
+    shared_tails: shared_tail.Tails = .{},
     unattended_wait_timer: UnattendedWaitTimer = .{},
     /// What the timer is armed at, so a pass that changes nothing re-arms
     /// nothing. Cleared when it fires.
@@ -2284,6 +2310,7 @@ pub const Runtime = struct {
             },
         );
         errdefer workspace.deinitEmpty();
+        workspace.restores_chosen = !build_options.automation;
         var attachments = try product_attachment.Runtime.init(allocator, .{
             .max_files = limits.max_attachments_per_draft,
             .max_display_name_bytes = limits.max_attachment_display_name_bytes,
@@ -4276,8 +4303,9 @@ pub const Runtime = struct {
         allow_unowned_automatic: bool,
         project: TaskInitialProject,
     ) Error!u64 {
-        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, null, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .new_task);
-        errdefer prepared.rollback(self);
+        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, null, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .new_task, .by_default);
+        var prepared_live = true;
+        errdefer if (prepared_live) prepared.rollback(self);
         const created_project = project == .workspace and try self.workspace.ensureProjectEntry(workspace_id, expected_workspace_epoch);
         errdefer if (created_project) {
             _ = self.workspace.setProjectEntry(workspace_id, expected_workspace_epoch, false) catch unreachable;
@@ -4289,13 +4317,28 @@ pub const Runtime = struct {
         _ = self.task_runtime.setProject(prepared.id(), project_id) catch unreachable;
         if (self.task_runtime.sharesSession(prepared.id())) {
             // A session is made only under an id the history is known to hold.
-            // Otherwise the Task is created all the same, sharing nothing.
-            self.history_writer.commitIfConfigured(.projection) catch {
-                self.task_runtime.giveUpSharing(prepared.id());
-                try self.history_writer.commitBestEffort();
-            };
+            if (self.history_writer.commitIfConfigured(.projection)) |_|
+                self.task_runtime.noteSharedIdRecorded(prepared.id())
+            else |err| switch (err) {
+                // It is busy, and takes the id once it is not: at the latest
+                // before the first message makes the session.
+                error.TaskBusy, error.TaskPersistenceOutcomeUnknown => {},
+                // It cannot take it. The Task is made anew, sharing nothing: that
+                // one has its Session from the start, and its first message needs
+                // no history.
+                else => {
+                    prepared_live = false;
+                    prepared.rollback(self);
+                    prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, null, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .new_task, .never);
+                    prepared_live = true;
+                    _ = self.task_runtime.setProject(prepared.id(), project_id) catch unreachable;
+                    try self.history_writer.commitBestEffort();
+                },
+            }
         } else try self.history_writer.commitBestEffort();
         const task_id = prepared.complete(self);
+        // It would be shared, were it not for the history.
+        if (!self.task_runtime.sharesSession(task_id) and self.newSharedRoot(permission) != null) self.task_runtime.noteNotShared(task_id);
         if (permission == .interactive) self.rememberTaskModelPreference(task_id);
         self.bumpRevision();
         return task_id;
@@ -4366,16 +4409,20 @@ pub const Runtime = struct {
 
     pub fn setSharingPort(self: *Runtime, port: ?SharingPort) void {
         self.sharing_port = port;
+        self.task_runtime.setSharedDirectory(if (port) |value| value.directory else .{});
     }
 
     /// Main thread: what Application has to say of the shared directory now.
-    pub fn setSharedFolder(self: *Runtime, not_shared: ?NewTasksNotShared, folder: SharedFolder) void {
+    pub fn setSharedFolder(self: *Runtime, not_shared: ?NewTasksNotShared, folder: SharedFolder, directory: SharedDirectory) void {
         const port = if (self.sharing_port) |*port| port else return;
+        const same_directory = port.directory.eql(directory);
+        port.directory = directory;
+        self.task_runtime.setSharedDirectory(directory);
         const same = if (port.not_shared) |before| if (not_shared) |after|
             before.reason == after.reason and std.mem.eql(u8, before.path orelse "", after.path orelse "")
         else
             false else not_shared == null;
-        if (same and port.folder == folder) return;
+        if (same and same_directory and port.folder == folder) return;
         port.not_shared = not_shared;
         port.folder = folder;
         self.bumpRevision();
@@ -4387,6 +4434,13 @@ pub const Runtime = struct {
         const port = self.sharing_port orelse return null;
         if (port.not_shared) |reason| return reason;
         return .{ .reason = .directory_missing, .path = self.shared_watch.folder_gone orelse return null };
+    }
+
+    /// The directory a Task created now is shared in, for a person to see. Null
+    /// while it is not known to be, and with a reason why it is not.
+    pub fn newTasksSharedIn(self: *const Runtime) ?[]const u8 {
+        const port = self.sharing_port orelse return null;
+        return if (self.newTasksNotShared() == null) port.directory.shown() else null;
     }
 
     /// Whether a Task is being opened or worked on. A Task that merely is open
@@ -4410,13 +4464,19 @@ pub const Runtime = struct {
         self.bumpRevision();
     }
 
-    /// The saved session a Task created now shares. Only a person's Task: a
-    /// schedule makes one every time it is due. And only while the history can
-    /// take the session's id before anything is made under it.
-    fn sharedForNewTask(self: *Runtime, permission: TaskPermissionRequest) ?task_runtime.SharedCreate {
+    /// Where a Task created now has its saved session. Only a person's Task: a
+    /// schedule makes one every time it is due.
+    fn newSharedRoot(self: *const Runtime, permission: TaskPermissionRequest) ?[]const u8 {
         const port = self.sharing_port orelse return null;
-        if (permission != .interactive or !self.task_persistence.enabled or self.history_writer.gate(.handoff) != .open) return null;
-        const root = port.new_task_root_fn(port.context) orelse return null;
+        return if (permission == .interactive) port.new_task_root_fn(port.context) else null;
+    }
+
+    /// The saved session a Task created now shares. Not where the history cannot
+    /// take its id before anything is made under it; that it is busy just now is
+    /// no reason.
+    fn sharedForNewTask(self: *Runtime, permission: TaskPermissionRequest) ?task_runtime.SharedCreate {
+        const root = self.newSharedRoot(permission) orelse return null;
+        if (!self.history_writer.willWrite()) return null;
         return .{ .session_id = task_runtime.newSharedSessionId(self.io), .root = root };
     }
 
@@ -4498,7 +4558,7 @@ pub const Runtime = struct {
         try self.validateProject(project_id);
         const manual = workspace.manual;
         const facts = self.workspace.facts(manual.workspace_id) orelse return error.UnknownWorkspace;
-        var created = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, selection, null, catalog, skills, .{ .interactive = approval }, false, .handoff);
+        var created = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, selection, null, catalog, skills, .{ .interactive = approval }, false, .handoff, .by_default);
         const id = created.id();
         const plan = plan: {
             errdefer created.rollback(self);
@@ -4535,6 +4595,7 @@ pub const Runtime = struct {
         permission: TaskPermissionRequest,
         allow_unowned_automatic: bool,
         entry: task_runtime.CreateEntry,
+        shares: enum { by_default, never },
     ) Error!PreparedTaskCreate {
         if (self.shutting_down) return error.ExecutorShuttingDown;
         try self.validateNewTaskModelAdmission(model_selection);
@@ -4602,7 +4663,7 @@ pub const Runtime = struct {
         };
         const mcp_admission = try self.taskMcpTarget();
         try self.checkMetaskAuthorization(execution_input.target.provider_id);
-        const shared = self.sharedForNewTask(permission);
+        const shared = if (shares == .by_default) self.sharedForNewTask(permission) else null;
         const task_input: task_runtime.CreateTaskInput = .{
             .shared = shared,
             .agent_runtime = self.agent_runtime.*,
@@ -6532,7 +6593,7 @@ pub const Runtime = struct {
         while (self.shared_change_jobs.reap()) |job| {
             defer shared_change_job.Jobs.destroy(job);
             const task_id = job.work.prepared.task_id;
-            const settled = self.task_runtime.settleSharedChange(&job.work.prepared, job.work.outcome, shared_tasks.nowMs(self));
+            const settled = self.settleSharedChange(&job.work.prepared, job.work.outcome);
             changed = true;
             durable = durable or settled.durable;
             // The copy is gone; the Task goes in the deletion pass.
@@ -6561,12 +6622,31 @@ pub const Runtime = struct {
         return changed;
     }
 
+    fn settleSharedChange(self: *Runtime, prepared: *const product_task.PreparedSharedChange, outcome: lifecycle.saved_change.Outcome) product_task.SharedChangeSettled {
+        var settled = self.task_runtime.settleSharedChange(prepared, outcome, shared_tasks.nowMs(self));
+        if (settled.titled) |*title| if (self.task_runtime.takeSharedTitle(prepared.task_id, title, self.limits.max_task_title_bytes, self.taskRuntimeTextProjection())) {
+            settled.durable = true;
+        };
+        return settled;
+    }
+
+    /// Writes the title MetaWork still owes the shared copy before it lets go
+    /// of the Session on quitting. The Session is open here, so nobody else is
+    /// in the way; what cannot be written waits for the next start.
+    pub fn writeLastSharedTitle(self: *Runtime, task_id: u64) void {
+        std.debug.assert(self.executor_shutdown);
+        var prepared = self.task_runtime.prepareLastSharedTitle(task_id) orelse return;
+        defer prepared.deinit();
+        const outcome = self.agent_runtime.changeSaved(prepared.target, prepared.change);
+        if (self.settleSharedChange(&prepared, outcome).durable) self.history_writer.noteDurableChange();
+    }
+
     /// A deletion that was under way keeps its mark in the history, and the
     /// next start goes on with it.
     fn shutdownSharedChangeJobs(self: *Runtime) void {
         while (self.shared_change_jobs.stop()) |job| {
             defer shared_change_job.Jobs.destroy(job);
-            if (self.task_runtime.settleSharedChange(&job.work.prepared, job.work.outcome, shared_tasks.nowMs(self)).durable) {
+            if (self.settleSharedChange(&job.work.prepared, job.work.outcome).durable) {
                 self.history_writer.noteDurableChange();
                 self.history_writer.commitProjection();
             }
@@ -7697,6 +7777,7 @@ pub const Runtime = struct {
         self.executor.deinit();
         self.approval_executor.deinit();
         self.shared_holder.deinit(self.allocator);
+        self.shared_tails.deinit(self.allocator);
         if (self.mcp_executor) |lane| lane.deinit();
         for (&self.preview_media) |*slot| if (slot.*) |image| {
             self.preview_lane.release(image.taken);
@@ -7806,7 +7887,9 @@ pub const Runtime = struct {
         self.settleCheckpointTransactionsForShutdown();
         self.task_runtime.dropSharingJobs();
         self.task_runtime.excludePendingConversationTailAfterShutdown();
+        self.shared_tails.take(self);
         self.shared_holder.quit(self);
+        self.shared_tails.quit(self);
         self.history_writer.readBackAtShutdown();
         self.history_writer.commitProjection();
     }
@@ -9403,6 +9486,7 @@ pub const Runtime = struct {
             .office_python = &self.office_python,
             .office_jobs = self.office_jobs,
             .office_handoff = &self.office_handoff,
+            .shared_directory = if (self.sharing_port) |port| .{ .context = port.context, .ask_fn = port.directory_fn } else null,
             .notifier = .{ .context = self.change_notifier.context, .wake = self.change_notifier.wake },
         }, root, record, execution, input, interaction, sensitive);
     }
@@ -13222,6 +13306,75 @@ test "Project removal survives Host restart while Workspace authority remains av
     try std.testing.expect(restored.workspace.facts(1).?.project_entry);
 }
 
+/// Chooses a directory with an AGENTS.md in it, has `change` happen to it, and
+/// starts again. Whether the file is read then, and whether a Task may work there.
+fn expectChosenAfterRestart(change: enum { none, off_the_project_list, revoked, replaced_by_a_link }, read: bool) !void {
+    if (build_options.automation) return error.SkipZigTest;
+    errdefer std.debug.print("{t}\n", .{change});
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "chosen", "other" }) |name| {
+        try tmp.dir.createDir(io, name, .default_dir);
+        var directory = try tmp.dir.openDir(io, name, .{});
+        defer directory.close(io);
+        try directory.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "Use tabs." });
+    }
+    const root = try tmp.dir.realPathFileAlloc(io, "chosen", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(storage);
+    var persistence = TestTaskPersistence{ .storage = storage };
+    const limits: Limits = .{ .max_tasks = 1 };
+    const id = id: {
+        var control = try Runtime.init(std.testing.allocator, io, test_agent_port, limits, .{ .task_persistence = persistence.capability(null) });
+        defer control.deinit();
+        const id = try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted });
+        var before = try control.prepareRunInstructions(0, control.workspace.recoveryBinding(id).?, false);
+        defer before.deinit();
+        try std.testing.expect(before.found.changed.project.? == .document);
+        switch (change) {
+            .none, .replaced_by_a_link => {},
+            .off_the_project_list => try control.removeProjectAtEpoch(id, 1),
+            .revoked => try control.removeWorkspace(id),
+        }
+        break :id id;
+    };
+    if (change == .replaced_by_a_link) {
+        try tmp.dir.deleteTree(io, "chosen");
+        tmp.dir.symLink(io, "other", "chosen", .{ .is_directory = true }) catch |err| {
+            // Windows makes links only for administrators or in Developer Mode.
+            if (builtin.os.tag == .windows) return error.SkipZigTest;
+            return err;
+        };
+    }
+    var restored = try Runtime.init(std.testing.allocator, io, test_agent_port, limits, .{ .task_persistence = persistence.capability(persistence.storage[0..persistence.len]) });
+    defer restored.deinit();
+    // A revoked one that nothing refers to need not be kept.
+    const workspace = restored.workspace.recoveryBinding(id) orelse return std.testing.expect(change == .revoked);
+    if (read)
+        _ = try restored.workspace.taskRunAuthority(id, workspace.epoch)
+    else
+        try std.testing.expectError(error.WorkspaceUnavailable, restored.workspace.taskRunAuthority(id, workspace.epoch));
+    var after = try restored.prepareRunInstructions(0, workspace, false);
+    defer after.deinit();
+    try std.testing.expectEqual(read, after.project_path != null);
+    if (read)
+        try std.testing.expectEqualStrings("Use tabs.", after.found.changed.project.?.document.text)
+    else
+        try std.testing.expect(after.found.changed.project == null);
+}
+
+test "the AGENTS.md of a chosen directory is read after a restart, on the project list or off it, and not once it was revoked" {
+    try expectChosenAfterRestart(.none, true);
+    try expectChosenAfterRestart(.off_the_project_list, true);
+    try expectChosenAfterRestart(.revoked, false);
+}
+
+test "the AGENTS.md behind a link in the place of a chosen directory is not read after a restart" {
+    try expectChosenAfterRestart(.replaced_by_a_link, false);
+}
+
 test "Project removal retains running Task state, Workspace epoch and durable Task authority" {
     const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
     defer std.testing.allocator.free(storage);
@@ -13588,10 +13741,21 @@ test "a snapshot says why the execution process will not run, and nothing of it 
     control.setExecutionStatusPort(null);
 }
 
+/// The one field of `snapshot` that says whether new Tasks are shared, as an
+/// object of its own, the next in a list.
+fn writeToldOfSharing(writer: *std.Io.Writer, snapshot: []const u8) !void {
+    const from = std.mem.indexOf(u8, snapshot, "\"newTasksShared\":") orelse std.mem.indexOf(u8, snapshot, "\"newTasksNotShared\":") orelse return error.NothingTold;
+    const to = std.mem.indexOfScalarPos(u8, snapshot, from, '}').? + 1;
+    try writer.print("{s}{{{s}}}", .{ if (writer.end == 0) "[" else ",", snapshot[from..to] });
+}
+
 test "a snapshot says why new Tasks are not shared only while there is something to show" {
     const Shared = struct {
         fn root(_: *anyopaque) ?[]const u8 {
             return null;
+        }
+        fn directory(_: *anyopaque) SharedDirectory {
+            return .{};
         }
     };
     const field = "newTasksNotShared";
@@ -13601,42 +13765,43 @@ test "a snapshot says why new Tasks are not shared only while there is something
     const without = try std.testing.allocator.dupe(u8, try control.writeAggregateFixture(&storage));
     defer std.testing.allocator.free(without);
     try std.testing.expect(std.mem.indexOf(u8, without, field) == null);
-    // With sharing off there is nobody to have a reason.
-    control.setSharedFolder(.{ .reason = .metacodes_elsewhere, .path = "/other" }, .not_this_run);
+    // Without a port there is nobody to have a reason.
+    control.setSharedFolder(.{ .reason = .metacodes_elsewhere, .path = "/other" }, .not_this_run, .{});
     try std.testing.expectEqualStrings(without, try control.writeAggregateFixture(&storage));
 
     var context: u8 = 0;
     for ([_]struct { NewTasksNotShared, []const u8 }{
         .{ .{ .reason = .metacodes_elsewhere, .path = "/other \"place\"" }, "{\"reason\":\"metacodes_elsewhere\",\"path\":\"/other \\\"place\\\"\"}" },
         .{ .{ .reason = .metacodes_fell_back, .path = null }, "{\"reason\":\"metacodes_fell_back\",\"path\":null}" },
+        .{ .{ .reason = .turned_off, .path = "/home/u/.metask/sessions" }, "{\"reason\":\"turned_off\",\"path\":\"/home/u/.metask/sessions\"}" },
         // The reason is told also when the path cannot be.
         .{ .{ .reason = .confirming, .path = "/slow" }, "{\"reason\":\"confirming\",\"path\":\"/slow\"}" },
         .{ .{ .reason = .unconfirmed, .path = "/slow" }, "{\"reason\":\"unconfirmed\",\"path\":\"/slow\"}" },
         .{ .{ .reason = .network_path, .path = "/share/SECRET-KEY" }, "{\"reason\":\"network_path\",\"path\":null}" },
         .{ .{ .reason = .network_path, .path = "/" ++ "n" ** product_task.max_shared_path_bytes }, "{\"reason\":\"network_path\",\"path\":null}" },
     }) |case| {
-        control.setSharingPort(.{ .context = &context, .new_task_root_fn = Shared.root });
+        control.setSharingPort(.{ .context = &context, .new_task_root_fn = Shared.root, .directory_fn = Shared.directory });
         try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), field) == null);
         const revision = control.revision;
-        control.setSharedFolder(case[0], .usable);
+        control.setSharedFolder(case[0], .usable, .{});
         try std.testing.expectEqual(revision + 1, control.revision);
         const snapshot = try control.writeAggregateFixture(&storage);
         try std.testing.expect(std.mem.indexOf(u8, snapshot, case[1]) != null);
         // The same again is not news.
-        control.setSharedFolder(case[0], .usable);
+        control.setSharedFolder(case[0], .usable, .{});
         try std.testing.expectEqual(revision + 1, control.revision);
         // An answer that came later takes it back.
-        control.setSharedFolder(null, .usable);
+        control.setSharedFolder(null, .usable, .{});
         try std.testing.expectEqual(revision + 2, control.revision);
         try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), field) == null);
     }
     // The directory was found to be gone. Application's reason goes first: with
     // that, a directory that came back changes nothing.
-    control.setSharingPort(.{ .context = &context, .new_task_root_fn = Shared.root });
+    control.setSharingPort(.{ .context = &context, .new_task_root_fn = Shared.root, .directory_fn = Shared.directory });
     control.shared_watch.folder_gone = "/drive/sessions";
     const missing = "{\"reason\":\"directory_missing\",\"path\":\"/drive/sessions\"}";
     try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), missing) != null);
-    control.setSharedFolder(.{ .reason = .metacodes_elsewhere, .path = "/other" }, .usable);
+    control.setSharedFolder(.{ .reason = .metacodes_elsewhere, .path = "/other" }, .usable, .{});
     try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), missing) == null);
     control.shared_watch.folder_gone = null;
     // What a Task in the folder is told is there only while there is something.
@@ -13645,13 +13810,56 @@ test "a snapshot says why new Tasks are not shared only while there is something
         .{ .not_this_run, "\"sharedFolder\":\"not_this_run\"" },
     }) |case| {
         const revision = control.revision;
-        control.setSharedFolder(null, case[0]);
+        control.setSharedFolder(null, case[0], .{});
         try std.testing.expectEqual(revision + 1, control.revision);
         try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), case[1]) != null);
     }
-    control.setSharedFolder(null, .usable);
+    control.setSharedFolder(null, .usable, .{});
     try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), "sharedFolder") == null);
+    // What a Task reads by the rule of MetaWork's data follows what is said of
+    // the directory, and goes with whoever said it.
+    const directory: SharedDirectory = .{ .named = "/home/u/.metask/sessions", .real = "/drive/sessions" };
+    const known = control.revision;
+    control.setSharedFolder(null, .usable, directory);
+    try std.testing.expectEqual(known + 1, control.revision);
+    control.setSharedFolder(null, .usable, directory);
+    try std.testing.expectEqual(known + 1, control.revision);
+    try std.testing.expectEqualDeep(directory, control.task_runtime.shared_directory);
+    // Where new Tasks are shared is told beside no reason why they are not.
+    const in_use = "\"newTasksShared\":{\"path\":\"/drive/sessions\"}";
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), in_use) != null);
+    for ([_]NewTasksNotShared.Reason{ .metacodes_elsewhere, .cannot_open, .unconfirmed }) |reason| {
+        control.setSharedFolder(.{ .reason = reason, .path = "/other" }, .usable, directory);
+        const snapshot = try control.writeAggregateFixture(&storage);
+        try std.testing.expect(std.mem.indexOf(u8, snapshot, "newTasksShared") == null);
+        try std.testing.expect(std.mem.indexOf(u8, snapshot, field) != null);
+    }
+    // Every word of it as the Renderer's own test reads it.
+    var written: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer written.deinit();
+    const place = "/home/u/.metask/sessions";
+    for (std.enums.values(NewTasksNotShared.Reason)) |reason| {
+        control.setSharedFolder(.{ .reason = reason, .path = place }, .usable, .{ .named = place, .real = place });
+        try writeToldOfSharing(&written.writer, try control.writeAggregateFixture(&storage));
+    }
+    control.setSharedFolder(.{ .reason = .no_home, .path = null }, .usable, .{});
+    try writeToldOfSharing(&written.writer, try control.writeAggregateFixture(&storage));
+    for ([_][]const u8{ place, "/share/SECRET-KEY" }) |path| {
+        control.setSharedFolder(null, .usable, .{ .named = path, .real = path });
+        try writeToldOfSharing(&written.writer, try control.writeAggregateFixture(&storage));
+    }
+    try written.writer.writeByte(']');
+    try std.testing.expectEqualStrings(std.mem.trim(u8, contract_fixture.shared_folder, "\r\n"), written.written());
+    // Not even where it is told of when the path holds a credential.
+    control.setSharedFolder(null, .usable, .{ .named = "/share/SECRET-KEY", .real = "/share/SECRET-KEY" });
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), "\"newTasksShared\":{\"path\":null}") != null);
+    control.setSharedFolder(null, .usable, directory);
+    control.setSharedFolder(null, .usable, .{});
+    try std.testing.expectEqualDeep(SharedDirectory{}, control.task_runtime.shared_directory);
+    control.setSharingPort(.{ .context = &context, .new_task_root_fn = Shared.root, .directory_fn = Shared.directory, .directory = directory });
+    try std.testing.expectEqualDeep(directory, control.task_runtime.shared_directory);
     control.setSharingPort(null);
+    try std.testing.expectEqualDeep(SharedDirectory{}, control.task_runtime.shared_directory);
 }
 
 test "Product Control snapshot serializer keeps model intent independent of installed execution" {
@@ -14412,6 +14620,9 @@ test "explicit Task history recovery is revision bound and preserves live Produc
     try std.testing.expectEqualStrings(title_before, control.testTaskSlots()[0].?.durable.title);
     try std.testing.expect(control.canCreateTask());
     try std.testing.expect(control.taskHistoryRecoveryAvailable());
+    var storage: [contract_fixture.snapshot.len + 1024]u8 = undefined;
+    const told = std.mem.trim(u8, contract_fixture.history_unconfirmed, "{}\r\n");
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), told) != null);
 
     persistence.result = .committed;
     persistence.resolution_result = .committed;
@@ -14526,6 +14737,7 @@ test "the shared Session timer and thread exist only while a Task has a shared S
     control.onSharedSessionTimer();
     try std.testing.expectEqual(@as(usize, 0), timer.armed);
     try std.testing.expect(control.shared_holder.lane == null);
+    try std.testing.expect(control.shared_tails.lane == null);
     try std.testing.expectEqual(@as(usize, 0), control.shared_holder.jobs.items.len);
     // An event for a Task that shares nothing changes nothing.
     try std.testing.expect(!shared_tasks.send(&control, 1, .tick));

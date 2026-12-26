@@ -1430,7 +1430,7 @@ export const enUS = {
   "task.shared_delete.failed":
     "The shared conversation could not be deleted. The task is still here.",
   "task.delete_confirm_shared":
-    "This conversation will disappear from MetaCodes too.",
+    "The conversation in the shared folder will be deleted too, and MetaCodes will no longer show it.",
   "task.stop": "Stop task",
   "task.stop_confirm": "Press Esc again to stop",
   "compact.stop": "Stop compacting",
@@ -1480,6 +1480,8 @@ export const enUS = {
     "This run is not accepting input. Your draft is preserved.",
   "input.submitting": "Submitting…",
   "input.waiting": "Waiting",
+  "input.waiting_for_history":
+    "Checking whether the last change was saved. This is sent by itself after that.",
   "queue.label": "Queued messages",
   "queue.insert_now": "Insert now",
   "queue.insert_now_shortcut": "Insert now ({shortcut})",
@@ -1548,13 +1550,13 @@ export const enUS = {
   "mutation.reason.rewind_position_rejected":
     "MetaWork could not place that message in the conversation, so nothing was changed. Please report this.",
   "mutation.reason.rewind_failed":
-    "The conversation could not be rewound. Nothing was changed.",
+    "MetaWork could not confirm whether the conversation was rewound, so some earlier turns may be gone. Check the conversation before you resend.",
   "mutation.reason.checkpoint_failed":
     "Run cleanup failed; messages were not continued.",
   "mutation.reason.schedule_failed":
     "The scheduled result could not be confirmed; messages were not continued.",
   "mutation.reason.conversation_moved_on":
-    "Another app just wrote new content and it is loaded. Your message was not sent; read it, then send.",
+    "This conversation has just changed, and what is there now is loaded. Your message was not sent; read it, then send.",
   "mutation.reason.edit_continued_elsewhere":
     "This message cannot be replaced: something written elsewhere is in its place or after it, or it is no longer in the conversation. The conversation was not changed.",
   "mutation.reason.shared_conversation_unavailable":
@@ -1766,6 +1768,8 @@ export const enUS = {
     "Not sent: the previous video's outcome is unknown",
   "media.reason.previous_audio_unknown":
     "Not sent: the previous audio's outcome is unknown",
+  "media.reason.shared_sessions_unlocated":
+    "Not sent: couldn't find out where the shared folder is",
   "process.deliver_file.step": "Hand over",
   "process.deliver_file.count": "{n} files delivered",
   "process.deliver_file.one": "{n} file delivered",
@@ -2533,8 +2537,24 @@ export const enUS = {
     "The location could not be saved. New automatic workspaces are paused until you choose a folder or restore the system default.",
   "settings.automatic_workspace.health.outcome_unknown":
     "MetaWork cannot confirm whether the location was saved. New automatic workspaces are paused; choose a folder or restore the system default.",
+  "settings.share_new_tasks.title": "Share new tasks with MetaCodes",
+  "settings.share_new_tasks.not_saved":
+    "The change could not be saved. Try again.",
+  "settings.shared_folder.summary":
+    "The conversations of new tasks are kept here too. With MetaCodes installed, you can open, continue and change them there:",
+  "settings.shared_folder.keys":
+    "A key you paste into a conversation stays there as it is, too.",
+  "settings.shared_folder.help":
+    "Sessions you start in MetaCodes do not show in MetaWork yet. Uninstalling MetaWork does not delete this folder.",
+  "settings.shared_folder.unusable": "The shared folder cannot be used now",
   "settings.new_tasks_not_shared.title":
     "New tasks are not shared with MetaCodes",
+  "settings.new_tasks_not_shared.turned_off":
+    "Off. New tasks are kept in MetaWork alone. Tasks that are shared already stay shared, and their conversations are still here:",
+  "settings.new_tasks_not_shared.turned_off_unplaced":
+    "Off. New tasks are kept in MetaWork alone. Tasks that are shared already stay shared.",
+  "settings.new_tasks_not_shared.turned_off_help":
+    "After you turn it on, new tasks are shared only while the shared folder can be used. Those created while it was off are not.",
   "settings.new_tasks_not_shared.metacodes_elsewhere":
     "As far as MetaWork can see, MetaCodes is set to keep its sessions in another folder:",
   "settings.new_tasks_not_shared.metacodes_elsewhere_help":
@@ -2559,6 +2579,26 @@ export const enUS = {
     "The shared folder is not there now, or cannot be read:",
   "settings.new_tasks_not_shared.directory_missing_help":
     "Tasks whose first message you send now are kept in MetaWork alone. If the folder is on a drive, connect it; if it was deleted, create it again. The tasks you create after that are shared. Those kept in MetaWork alone stay so.",
+  "settings.new_tasks_not_shared.cannot_open":
+    "The shared folder cannot be opened. It may lead to a place that is not there, or you may not have permission:",
+  "settings.new_tasks_not_shared.cannot_open_help":
+    "New tasks work as usual and are kept in MetaWork alone. Put the folder right and reopen MetaWork, and the tasks you create from then on are shared.",
+  "settings.new_tasks_not_shared.not_absolute":
+    "The place of the shared folder is not a full path. Usually the METASK_HOME setting is wrong:",
+  "settings.new_tasks_not_shared.not_absolute_help":
+    "New tasks work as usual and are kept in MetaWork alone. Make METASK_HOME a full path or remove it, and reopen MetaWork, and the tasks you create from then on are shared.",
+  "settings.new_tasks_not_shared.overlaps_metawork":
+    "The shared folder overlaps MetaWork's own folders. MetaWork does not use it:",
+  "settings.new_tasks_not_shared.overlaps_metawork_help":
+    "New tasks work as usual and are kept in MetaWork alone. Point METASK_HOME to another place or remove it, and reopen MetaWork, and the tasks you create from then on are shared.",
+  "settings.new_tasks_not_shared.path_unusable":
+    "The path of the shared folder is too long, or has characters MetaWork cannot handle.",
+  "settings.new_tasks_not_shared.path_unusable_help":
+    "New tasks work as usual and are kept in MetaWork alone. Choose another place with METASK_HOME and reopen MetaWork, and the tasks you create from then on are shared.",
+  "settings.new_tasks_not_shared.no_home":
+    "Your home folder was not found, so there is no place for the shared folder.",
+  "settings.new_tasks_not_shared.no_home_help":
+    "New tasks work as usual and are kept in MetaWork alone.",
   "account.avatar.edit": "Change avatar on the Metask website",
   "settings.account_profile": "Account information",
   "settings.account_usage": "Account usage",
@@ -2729,7 +2769,7 @@ export const enUS = {
   "settings.catalog_count": "Models {models}",
   "settings.language_help": "Changes apply immediately on this device.",
   "settings.read_failed":
-    "Your saved settings cannot be read right now. Changes will not be saved, and automatic diagnostic reports stay off. The original file was not changed. Restart MetaWork to try again.",
+    "Your saved settings cannot be read right now. Changes will not be saved, and automatic diagnostic reports and “Share new tasks with MetaCodes” stay off. The original file was not changed. Restart MetaWork to try again.",
   "settings.new_task_model_invalid":
     "The previously selected model is no longer available. Choose another model before sending.",
   "settings.custom_model_add": "Add model",
@@ -2857,7 +2897,7 @@ export const enUS = {
   "task.model.updated": "Task model updated.",
   "mutation.reason.task_unavailable": "This task is no longer available.",
   "mutation.reason.recovery_unavailable":
-    "This conversation can no longer be restored from the current saved state.",
+    "This conversation can't be opened right now. If it is new or still being saved, try again in a moment.",
   "mutation.reason.persistence_unavailable":
     "Model selection cannot be saved. Recover task history first.",
   "mutation.reason.persistence_failed":
@@ -2999,9 +3039,9 @@ export const enUS = {
   "task.persistence.corrupt":
     "Saved task history is invalid. The original file was kept. You can keep working, but until you recover, new work is not saved and scheduled tasks do not run.",
   "task.persistence.write_failed":
-    "The latest task change could not be saved. You can keep working while MetaWork retries later changes.",
+    "The latest task change could not be saved. You can keep working while MetaWork retries later changes. Some earlier tasks can only go on once saving works again.",
   "task.persistence.outcome_unknown":
-    "MetaWork could not confirm whether the latest task change was saved. You can keep working while later changes retry the save.",
+    "MetaWork is checking whether the latest task change was saved. Until that is known new messages wait, and are then sent by themselves. Work already running goes on.",
   "config_recovery.title":
     "Some configuration files were damaged. What they held has been reset, and the original files were kept as copies.",
   "config_recovery.acknowledge": "Got it",
@@ -3015,12 +3055,22 @@ export const enUS = {
   "config_recovery.skill_installations":
     "Skill installation records: cleared. The skill files were not changed.",
   "config_recovery.settings":
-    "Display language and other settings: back to the default. Automatic diagnostic reports are off.",
+    "Display language and other settings: back to the default. Automatic diagnostic reports and “Share new tasks with MetaCodes” are off.",
   "config_recovery.automatic_workspaces":
     "Automatic workspace location: now {path}.",
   "config_recovery.web_sites":
     "Local web pages: their addresses will change. What the pages stored in the browser before may no longer be visible.",
   "config_recovery.memory": "Memory switch: on again.",
+  "persistence.recheck.action": "Check again now",
+  "persistence.recheck.title": "Check again now?",
+  "persistence.recheck.body":
+    "MetaWork reads the task history again at once to see whether the latest change was saved. The history is not replaced.",
+  "persistence.recheck.confirm": "Check again",
+  "persistence.recheck.running": "Checking…",
+  "persistence.recheck.begun":
+    "Checking again. Work goes on by itself once that is known.",
+  "persistence.recheck.failed":
+    "MetaWork could not check again. Try again in a moment.",
   "persistence.recovery.action": "Start with a clean store",
   "persistence.recovery.original_retained":
     "The current file will be retained as a recovery copy.",
@@ -3312,6 +3362,10 @@ export const enUS = {
     "This conversation was just opened in {product}. Your message was not sent.",
   "shared.checking": "Checking…",
   "shared.deleted": "This conversation was deleted in {product}.",
+  "shared.too_large":
+    "The shared copy of this conversation is too large for MetaWork or MetaCodes to open. You can go on in MetaWork only, from where it was last saved. The assistant will not remember anything after that.",
+  "shared.too_large_no_point":
+    "The shared copy of this conversation is too large for MetaWork or MetaCodes to open. Start a new task to go on. You can still read and copy what is here.",
   "shared.newer_format":
     "A newer version saved this conversation. Update MetaWork to continue it here.",
   "shared.root.unavailable":
@@ -3339,6 +3393,8 @@ export const enUS = {
     "The shared conversation folder cannot be written. The message was not sent; you can resend it.",
   "shared.message_returned":
     "New content was just written in {product} and it is loaded. Your message was not sent; read it, then send.",
+  "shared.message_returned_changed":
+    "This conversation has just changed, and what is there now is loaded. Your message was not sent; read it, then send.",
   "shared.edit_returned":
     "That message cannot be replaced: something written elsewhere is in its place or after it, or it is no longer in the conversation. Your edited text is not lost: it is in the input or in the conversation. The conversation was not changed.",
   "shared.not_taken_over":
@@ -3349,7 +3405,7 @@ export const enUS = {
   "shared.open_from_copy": "Open from the shared conversation",
   "shared.open_from_copy_title": "Open from the shared conversation?",
   "shared.open_from_copy_body":
-    "Turns that were not saved to the shared conversation will not be part of what you continue, but you can still see them in MetaWork. Anything you allowed for this conversation has to be allowed again.",
+    "Turns that were not saved to the shared conversation will not be part of what you continue, but you can still see them in MetaWork.",
   "shared.open_from_copy_confirm": "Open",
   "shared.wakeups_title": "Continue here?",
   "shared.wakeups_body":
@@ -3357,14 +3413,18 @@ export const enUS = {
   "shared.wakeups_confirm": "Stop the loop and continue",
   "shared.placeholder.held": "In use in {product}; read-only here",
   "shared.placeholder.deleted": "This conversation was deleted in {product}",
+  "shared.placeholder.too_large":
+    "The shared copy of this conversation is too large to open. See the note above",
   "shared.placeholder.root":
     "Shared conversation folder unavailable; read-only for now",
   "shared.placeholder.syncing": "Loading the latest content; sending is paused",
+  "shared.placeholder.closing": "Finishing up. You can send in a moment.",
   "shared.placeholder.load_failed":
     "Could not load the latest content; retry before sending",
   "shared.row.running": "Running in {product}",
   "shared.row.open": "Open in {product}",
   "shared.row.deleted": "Deleted in {product}",
+  "shared.row.too_large": "Shared copy too large to open",
   "shared.row.folder": "Shared folder unavailable",
   "shared.wakeups_ended": "The timed loop has stopped.",
   "shared.blocked": "In use in {product}. Continue here first.",
@@ -3372,8 +3432,13 @@ export const enUS = {
   "shared.delete_too": "Also delete from MetaWork",
   "shared.ended":
     "The shared conversation could not be created. This task is kept in MetaWork alone and works as usual.",
-  "shared.from_copy":
-    "Restored from the shared conversation. Anything you allowed for this conversation has to be allowed again.",
+  "shared.outgrown":
+    "This conversation has become very long. From now on it is saved in MetaWork only, and you can go on as usual. What came before is still in MetaCodes.",
+  "shared.outgrown_theirs":
+    "Open MetaCodes to read the parts written there. The assistant still remembers them.",
+  "shared.saved_here_only":
+    "This task is saved in MetaWork only. MetaCodes shows nothing new from it.",
+  "shared.from_copy": "Restored from the shared conversation.",
   "shared.archive_refused.in_use":
     "Not archived: this conversation is in use in {product}. Try again once it is released there.",
   "shared.archive_refused.handing_over":
@@ -3395,7 +3460,7 @@ export const enUS = {
   "shared.messages.earlier": "Earlier content is not loaded.",
   "shared.messages.unavailable": "This part cannot be shown right now.",
   "shared.messages.gone":
-    "This part is from a shared conversation that was deleted. It cannot be shown.",
+    "This part was written in MetaCodes. This task is now saved in MetaWork only, so its text cannot be shown here.",
   "shared.messages.image": "[Image]",
   "shared.messages.unknown": "[This part cannot be shown]",
   "shared.messages.truncated": "Long content, cut short",

@@ -48,6 +48,7 @@ pub fn parameterBytes(items: []const sql.Mutation) usize {
 /// that only changes a constraint adds nothing here.
 const added_columns = [_]struct { column: []const u8, version: usize }{
     .{ .column = "context_compacted", .version = 38 },
+    .{ .column = "title_by_user", .version = 43 },
     .{ .column = "share_state", .version = 42 },
     .{ .column = "shared_session_id", .version = 42 },
     .{ .column = "share_origin", .version = 42 },

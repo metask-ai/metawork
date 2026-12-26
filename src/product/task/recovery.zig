@@ -61,6 +61,9 @@ pub const RecoveryAdmissionFacts = struct {
     core: CoreRecoveryAuthority = .{},
     recovery_failed: bool = false,
     history_read_only: bool = false,
+    /// The history does not hold the id of its session yet: a restore is
+    /// refused until then, and the first message asks for that by itself.
+    session_unrecorded: bool = false,
 };
 
 pub const AdmissionDecision = union(enum) { admitted, denied: UnavailableReason };
@@ -108,7 +111,7 @@ fn projectDetached(facts: RecoveryAdmissionFacts) Projection {
             .session_recovery_failed
         else
             .session_recovery_required },
-        .recovery_available = true,
+        .recovery_available = !facts.session_unrecorded,
     };
 }
 
