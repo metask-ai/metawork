@@ -11253,7 +11253,7 @@ test "a message to be inserted that the Run in flight has not taken in begins no
     try settleInputScenario(scenario);
     try expectReturnedForModel(task, &.{"inserted"});
     try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
-    try std.testing.expect(task_state.findRun(task.durable.runs, run_id).?.additional_inputs[0] == null);
+    for (task_state.findRun(task.durable.runs, run_id).?.additional_inputs) |message| try std.testing.expect(message == null);
 }
 
 test "a message AgentCore was handed is not given back where its model was not changed, taken in or not known to be" {
