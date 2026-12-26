@@ -1310,6 +1310,7 @@ pub const InputFailureReason = enum {
             .continue_unavailable,
             // The shared conversation is looked at again after a restart.
             .conversation_moved_on,
+            .edit_continued_elsewhere,
             .shared_conversation_unavailable,
             => null,
             inline else => |tag| @field(InputFailureReason, @tagName(tag)),

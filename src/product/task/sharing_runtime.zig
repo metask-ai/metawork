@@ -347,7 +347,7 @@ fn editWrittenLater(task: *const task_state.Task, binding: *const task_state.sha
     if (task.durable.foreign_segments.getLastOrNull()) |last| if (at <= last.last_message) return null;
     if (turns.count == at) return edit;
     const input = inputDigest(edit) orelse return null;
-    for (turns.turns) |turn| if (turn.at == at) return if (std.mem.eql(u8, &turn.input, &input)) edit else null;
+    for (turns.turns) |turn| if (turn.at == at) return if (std.mem.eql(u8, &(turn.input orelse return null), &input)) edit else null;
     return null;
 }
 

@@ -3671,6 +3671,47 @@ test "a shared conversation is kept until its first Skills are there, and let go
     } else return error.OldSkills;
 }
 
+test "a Skill the user ran is told from its text in the shared copy as AgentCore writes both" {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.dir.createDirPath(io, "home/.agents/skills/probe");
+    try rig.dir.writeFile(io, .{ .sub_path = "home/.agents/skills/probe/SKILL.md", .data = "---\nname: probe\ndescription: Say one thing\n---\nSay it once.\n" });
+    rig.skills = true;
+    try rig.restart();
+    const control = &rig.host.control;
+    const task_id = try control.createTaskForWorkspace(.automatic, null, try control_api.TestSupport.fixtureModelSelection(control), null, null, .{ .interactive = .full_access });
+    try rig.say(task_id, "Turn 01");
+    const task = rig.task(task_id);
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (task.runtime.pinnedCatalogConst() == null) try rig.passSince(began, task_id, "the Skills to be there");
+    const catalog = try control.workspaceCatalog(task.durable.workspace_id);
+    const skill = for (catalog.skills) |*one| {
+        if (std.mem.eql(u8, one.invocation_name, "probe")) break one;
+    } else return error.NoSkill;
+    const before = Rig.latestRun(task);
+    try std.testing.expectEqual(.accepted, (try control.sendInput("run-skill", task_id, .{ .skill = .{
+        .skill_id = skill.skill_id,
+        .catalog_revision = catalog.revision,
+        .selection_revision = catalog.selection_revision.?,
+        .argument_values = &.{ "once", "and again" },
+    } })).outcome);
+    try std.testing.expect(try rig.settled(task_id, "run-skill", before));
+
+    const page = try rig.readCopy(arena, task_id, 2);
+    // The record, the text of the Skill, and the answer.
+    try std.testing.expectEqual(5, page.total);
+    try std.testing.expectEqual(.invoked, page.messages[0].skill);
+    try std.testing.expectEqualStrings("/probe once \"and again\"", page.messages[0].parts[0].text);
+    try std.testing.expectEqual(.body, page.messages[1].skill);
+    try std.testing.expect(std.mem.indexOf(u8, page.messages[1].parts[0].text, "Say it once.") != null);
+    // Each is told apart as before, by what AgentCore saved.
+    for (page.messages) |message| try std.testing.expect(message.starts_turn and message.input != null);
+}
+
 /// A Task nobody has, whose new title is being written into the shared copy, and
 /// a message for it. The message's operation is "two".
 fn messageDuringTitle(rig: *Rig) !u64 {
@@ -4866,6 +4907,184 @@ test "a conversation whose holder ends after it was asked for is taken over at o
         try rig.say(task_id, "Turn 03");
         try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02", "Turn 03" });
     }
+}
+
+/// No look is under way, so none tells what happens from here on.
+fn untilLooked(rig: *Rig, task_id: u64) !void {
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (rig.host.control.shared_watch.entries.getPtr(task_id).?.looking) try rig.passSince(began, task_id, "the look under way");
+}
+
+/// The last look at the Task on screen is this old, and the next one behind
+/// another application is not due.
+fn lookedAgo(rig: *Rig, task_id: u64, ms: i64) void {
+    const now = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    rig.task(task_id).sharing.viewer.observed_at_ms = now - ms;
+    rig.host.control.shared_watch.entries.getPtr(task_id).?.looked_at = now;
+}
+
+test "behind another application what was seen stands for fifteen seconds, and in front it is looked at again at once" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    try rig.say(task_id, "Turn 01");
+    try rig.untilTitled(task_id);
+    try rig.restart();
+    _ = try rig.watch(task_id, Rig.canSend);
+    try untilLooked(&rig, task_id);
+    const control = &rig.host.control;
+    control.setInFront(false);
+    for ([_]struct { ms: i64, checking: bool }{
+        .{ .ms = 10_000, .checking = false },
+        .{ .ms = 15_001, .checking = true },
+        .{ .ms = 10_000, .checking = false },
+    }) |case| {
+        errdefer std.debug.print("looked at {d} ms ago\n", .{case.ms});
+        lookedAgo(&rig, task_id, case.ms);
+        try rig.pass();
+        const shown = rig.task(task_id).shared_shown.?;
+        try std.testing.expectEqual(.free, shown.state);
+        try std.testing.expectEqual(case.checking, shown.checking);
+        try std.testing.expect(!shown.controls.send);
+    }
+    try std.testing.expect(!control.shared_watch.entries.getPtr(task_id).?.looking);
+    // No timer has to fire for either.
+    control.setInFront(true);
+    try std.testing.expect(rig.task(task_id).shared_shown.?.checking);
+    try std.testing.expect(control.shared_watch.entries.getPtr(task_id).?.looking);
+    try std.testing.expect(!(try rig.watch(task_id, Rig.canSend)).checking);
+}
+
+test "a conversation taken since the last look is not sent to, edited, renamed, archived or deleted" {
+    for ([_]struct { what: enum { send, edit, rename, archive, delete }, looked_ago_ms: i64 }{
+        // The look is fresh: AgentCore is asked, and does not open it.
+        .{ .what = .send, .looked_ago_ms = 0 },
+        .{ .what = .edit, .looked_ago_ms = 0 },
+        // It still stands on screen, and is too old to act on.
+        .{ .what = .send, .looked_ago_ms = 10_000 },
+        .{ .what = .edit, .looked_ago_ms = 10_000 },
+        // These never go by a look: AgentCore judges with the lock.
+        .{ .what = .rename, .looked_ago_ms = 10_000 },
+        .{ .what = .archive, .looked_ago_ms = 10_000 },
+        .{ .what = .delete, .looked_ago_ms = 10_000 },
+    }) |case| {
+        errdefer std.debug.print("{t}, looked at {d} ms ago\n", .{ case.what, case.looked_ago_ms });
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        const task_id = try rig.create();
+        const id = rig.binding(task_id).?.session_id;
+        try rig.say(task_id, "Turn 01");
+        try rig.untilTitled(task_id);
+        try rig.restart();
+        _ = try rig.watch(task_id, Rig.canSend);
+        try untilLooked(&rig, task_id);
+        const control = &rig.host.control;
+        const last = Rig.latestRun(rig.task(task_id));
+        const agreed = try arena.dupe(u8, rig.binding(task_id).?.synced.?.title);
+        control.setInFront(false);
+        var metacodes = try rig.startElsewhere();
+        defer metacodes.deinit();
+        try rig.openElsewhere(&metacodes, &id);
+        try std.testing.expectEqual(null, try metacodes.poll(arena, 0));
+        lookedAgo(&rig, task_id, case.looked_ago_ms);
+        try rig.pass();
+        const shown = rig.task(task_id).shared_shown.?;
+        try std.testing.expectEqual(.free, shown.state);
+        try std.testing.expect(!shown.checking);
+        try std.testing.expectEqual(case.looked_ago_ms == 0, shown.controls.send);
+
+        const began = std.Io.Timestamp.now(io, .awake);
+        switch (case.what) {
+            .send, .edit => {
+                const given = if (case.what == .send)
+                    try control.sendInput("mine", task_id, .{ .text = "Turn 09" })
+                else
+                    try control.editTaskInput("mine", task_id, last, .{ .text = "Turn 09" });
+                try std.testing.expectEqual(.accepted, given.outcome);
+                try std.testing.expect(!try rig.settled(task_id, "mine", last));
+                const back = try messageOf(&rig, task_id, "mine");
+                try std.testing.expectEqual(.shared_conversation_unavailable, back.reason.?);
+                try std.testing.expectEqualStrings("Turn 09", back.input.text.value);
+                try std.testing.expectEqual(null, rig.runOf(task_id, last).superseded_by_run_id);
+                try std.testing.expectEqual(@as(u32, @intFromBool(case.looked_ago_ms == 0)), stuck.opens.load(.acquire));
+                try std.testing.expectEqual(0, stuck.opened.load(.acquire));
+                if (case.looked_ago_ms == 0) try std.testing.expectEqual(@as(?anyerror, error.LogicalSessionConflict), stuck.not_opened);
+            },
+            .rename => {
+                try control.renameTask(task_id, "A name of my own");
+                try rig.untilNothingAsked();
+                try std.testing.expectEqualStrings(agreed, rig.binding(task_id).?.synced.?.title);
+            },
+            .archive => {
+                try std.testing.expect(!try rig.archive(task_id));
+                try std.testing.expect(!rig.task(task_id).durable.archived);
+                const refused = rig.task(task_id).shared_progress.refused.?;
+                try std.testing.expect(refused.change == .archive and refused.why == .in_use);
+            },
+            .delete => {
+                try control.deleteTask(task_id);
+                while (rig.task(task_id).deletion != .idle) try rig.passSince(began, task_id, "the deletion to be refused");
+                try std.testing.expect(!rig.binding(task_id).?.deleting);
+                const refused = rig.task(task_id).shared_progress.refused.?;
+                try std.testing.expect(refused.change == .delete and refused.why == .in_use);
+            },
+        }
+        try std.testing.expectEqual(last, Rig.latestRun(rig.task(task_id)));
+        try rig.expectConversation(&id, &.{"Turn 01"});
+        const there = try lookedAt(&rig, arena, task_id);
+        try std.testing.expect(there.holder != null and !there.archived);
+        if (there.title) |title| try std.testing.expectEqualStrings(agreed, title);
+
+        control.setInFront(true);
+        try std.testing.expectEqual(.metacodes, (try rig.watch(task_id, heldIdle)).product);
+        try metacodes.close();
+        try metacodes.finish();
+    }
+}
+
+test "a holder is not asked to let go for what was seen ten seconds ago" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const control = &rig.host.control;
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "Turn 01");
+    var metacodes = try rig.startElsewhere();
+    defer metacodes.deinit();
+    try rig.takeElsewhere(&metacodes, &id);
+    try metacodes.run(1, "Turn 02");
+    try std.testing.expectEqual(null, try metacodes.poll(arena, 0));
+    _ = try rig.watch(task_id, Rig.canTakeOver);
+    try untilLooked(&rig, task_id);
+
+    control.setInFront(false);
+    lookedAgo(&rig, task_id, 10_000);
+    try rig.pass();
+    const shown = rig.task(task_id).shared_shown.?;
+    try std.testing.expectEqual(.held_idle, shown.state);
+    try std.testing.expect(!shown.checking);
+    try std.testing.expectEqual(false, shown.controls.take_over.?);
+    try std.testing.expect(control.actOnShared(task_id, .take_over));
+    for (0..5) |_| try rig.pass();
+    try std.testing.expectEqual(0, stuck.requests.load(.acquire));
+    try std.testing.expect(rig.task(task_id).sharing.viewer.takeover == .none);
+
+    // In front whoever has it is looked for first, and can be asked then.
+    control.setInFront(true);
+    _ = try rig.watch(task_id, Rig.canTakeOver);
+    try rig.takeBack(&metacodes, task_id);
+    try std.testing.expectEqual(1, stuck.requests.load(.acquire));
+    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02" });
+    try metacodes.finish();
 }
 
 test "wake-ups that would end are asked about before anything is asked of their holder" {
@@ -6308,10 +6527,10 @@ test "an edit of a message that was cut short takes out nothing others wrote sin
         try std.testing.expectEqual(.accepted, (try rig.host.control.editTaskInput("edit-cut-short", task_id, cut, .{ .text = "Turn 12" })).outcome);
         try std.testing.expect(!try rig.settled(task_id, "edit-cut-short", cut));
         const back = try messageOf(&rig, task_id, "edit-cut-short");
-        try std.testing.expectEqual(.conversation_moved_on, back.reason.?);
+        try std.testing.expectEqual(.edit_continued_elsewhere, back.reason.?);
         try std.testing.expectEqualStrings("Turn 12", back.input.text.value);
         try std.testing.expect(back.retry_payload != null);
-        try std.testing.expect(rig.task(task_id).shared_message_returned);
+        try std.testing.expect(rig.task(task_id).shared_edit_returned and !rig.task(task_id).shared_message_returned);
         // Nothing was begun for it, and nothing was taken back.
         try std.testing.expectEqual(cut, Rig.latestRun(rig.task(task_id)));
         try std.testing.expectEqual(null, rig.runOf(task_id, cut).superseded_by_run_id);
@@ -6327,7 +6546,7 @@ test "an edit of a message that was cut short takes out nothing others wrote sin
             try std.testing.expectEqual(policy.EditablePosition{ .unavailable = .continued_elsewhere }, policy.editablePosition(rig.task(task_id), rig.runOf(task_id, cut)));
             const refused = try rig.host.control.editTaskInput(operation_id, task_id, cut, .{ .text = "Turn 12" });
             try std.testing.expectEqual(.rejected, refused.outcome);
-            try std.testing.expectEqual(.conversation_moved_on, refused.reason.?);
+            try std.testing.expectEqual(.edit_continued_elsewhere, refused.reason.?);
             try rig.restart();
         }
         const again = try rig.watch(task_id, struct {
@@ -6340,6 +6559,151 @@ test "an edit of a message that was cut short takes out nothing others wrote sin
         try rig.expectLastTurns("Turn 01,Turn 03,Turn 04");
         try rig.expectConversation(&id, &.{ "Turn 01", "Turn 03", "Turn 04" });
     }
+}
+
+test "an edit takes out nothing others wrote where the shared copy still names MetaWork as its last writer" {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "Turn 01");
+    const first = Rig.latestRun(rig.task(task_id));
+    const cut = try rig.cutShort(task_id, "Turn 02", false);
+    // Their conversation is saved, and what is saved beside it, with the name
+    // of who wrote it, is not: as where that file could not be replaced.
+    const path = try std.fs.path.join(arena, &.{ try rig.sessionDirectory(arena, &id), "meta.json" });
+    const beside = try rig.dir.readFileAlloc(io, path, arena, .limited(1024 * 1024));
+    rig.close();
+    const written = rig.writeElsewhere(&id, "Turn 03");
+    const left = rig.dir.writeFile(io, .{ .sub_path = path, .data = beside });
+    try rig.open();
+    try written;
+    try left;
+    _ = try rig.watch(task_id, Rig.canSend);
+    // Given back while the conversation is read, or once it is sorted; then
+    // not taken at all.
+    for ([_][]const u8{ "edit-cut-short", "again" }) |operation_id| {
+        errdefer std.debug.print("{s}\n", .{operation_id});
+        const edited = try rig.host.control.editTaskInput(operation_id, task_id, cut, .{ .text = "Turn 12" });
+        if (edited.outcome == .accepted) try std.testing.expect(!try rig.settled(task_id, operation_id, cut));
+        try untilSorted(&rig, task_id);
+        try std.testing.expectEqual(cut, Rig.latestRun(rig.task(task_id)));
+        try rig.expectConversation(&id, &.{ "Turn 01", "Turn 03" });
+    }
+    // It is taken for MetaWork's own, and kept all the same.
+    try std.testing.expectEqualDeep(@as([]const shared_session.Segment, &.{
+        .{ .after_run_id = first, .first_message = 2, .last_message = 3, .kind = .interrupted_run },
+    }), rig.task(task_id).durable.foreign_segments.items);
+    try std.testing.expectEqual(policy.EditablePosition{ .unavailable = .continued_elsewhere }, policy.editablePosition(rig.task(task_id), rig.runOf(task_id, cut)));
+}
+
+/// Edits the message of `run_id`, which others wrote behind: nothing comes of
+/// it, however often it is asked for, and `text` is still there.
+fn editRefused(rig: *Rig, task_id: u64, run_id: u64, id: *const [24]u8, expected: []const []const u8) !void {
+    for ([_][]const u8{ "edit-behind-others", "again" }) |operation_id| {
+        errdefer std.debug.print("{s}\n", .{operation_id});
+        const before = Rig.latestRun(rig.task(task_id));
+        const edited = try rig.host.control.editTaskInput(operation_id, task_id, run_id, .{ .text = "Turn 12" });
+        if (edited.outcome == .accepted) try std.testing.expect(!try rig.settled(task_id, operation_id, before));
+        try untilSorted(rig, task_id);
+        try std.testing.expectEqual(before, Rig.latestRun(rig.task(task_id)));
+        try std.testing.expectEqual(null, rig.runOf(task_id, run_id).superseded_by_run_id);
+        try rig.expectConversation(id, expected);
+    }
+}
+
+test "an edit takes out no turn of others that begins with what AgentCore says itself, behind one no checkpoint has" {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    // The conversation is too long for a checkpoint, so where MetaWork's last
+    // turn ends was never taken down.
+    const task_id, const id = try rig.createLong(arena);
+    const second = Rig.latestRun(rig.task(task_id));
+    try rig.goOnElsewhere(&id, "[progress update] Turn 03");
+    _ = try rig.watch(task_id, news);
+    try editRefused(&rig, task_id, second, &id, &.{ "Turn 01", "Turn 02", "Turn 03" });
+    // It is told from MetaWork's own, and shown.
+    const segments = rig.task(task_id).durable.foreign_segments.items;
+    try std.testing.expectEqualDeep(shared_session.Segment{
+        .after_run_id = second,
+        .first_message = 2 * long_turns + 4,
+        .last_message = 2 * long_turns + 5,
+        .kind = .metacodes,
+    }, segments[segments.len - 1]);
+}
+
+/// What a command in the background said, and the answer to that. Nobody typed
+/// anything.
+const said_by_itself =
+    \\{"role":"user","delivered":true,"origin":"host","blocks":[{"type":"text","text":"<task-notification>It ended.</task-notification>"}]}
+    \\{"role":"assistant","delivered":true,"blocks":[{"type":"text","text":"Noted."}]}
+    \\
+;
+
+test "an edit takes out nothing others were answered without asking, behind a turn no checkpoint has" {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id, const id = try rig.createLong(arena);
+    const second = Rig.latestRun(rig.task(task_id));
+    const directory = try rig.sessionDirectory(arena, &id);
+    const path = try std.fs.path.join(arena, &.{ directory, "transcript.jsonl" });
+    const beside = try std.fs.path.join(arena, &.{ directory, "meta.json" });
+    rig.close();
+    // As MetaCodes would have saved it, with its name beside it.
+    const added = rig.append(path, said_by_itself);
+    const meta = try rig.dir.readFileAlloc(io, beside, arena, .limited(1024 * 1024));
+    const mine = "\"writer_product\":\"metawork\"";
+    try std.testing.expectEqual(1, std.mem.count(u8, meta, mine));
+    try rig.dir.writeFile(io, .{ .sub_path = beside, .data = try std.mem.replaceOwned(u8, arena, meta, mine, "\"writer_product\":\"metacodes\"") });
+    try rig.open();
+    try added;
+    _ = try rig.watch(task_id, news);
+    try editRefused(&rig, task_id, second, &id, &.{ "Turn 01", "Turn 02" });
+    const segments = rig.task(task_id).durable.foreign_segments.items;
+    try std.testing.expectEqualDeep(shared_session.Segment{
+        .after_run_id = second,
+        .first_message = 2 * long_turns + 3,
+        .last_message = 2 * long_turns + 5,
+        .kind = .metacodes,
+    }, segments[segments.len - 1]);
+    const text = try rig.dir.readFileAlloc(io, path, arena, .limited(16 * 1024 * 1024));
+    try std.testing.expect(std.mem.indexOf(u8, text, "It ended.") != null and std.mem.indexOf(u8, text, "Noted.") != null);
+}
+
+test "an edit takes out nothing that cannot be known for MetaWork's own at the end of the conversation" {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "Turn 01");
+    try rig.say(task_id, "Turn 02");
+    const second = Rig.latestRun(rig.task(task_id));
+    // Nothing beside it says who wrote it.
+    const path = try std.fs.path.join(arena, &.{ try rig.sessionDirectory(arena, &id), "transcript.jsonl" });
+    rig.close();
+    const added = rig.append(path, said_by_itself);
+    try rig.open();
+    try added;
+    _ = try rig.watch(task_id, news);
+    try editRefused(&rig, task_id, second, &id, &.{ "Turn 01", "Turn 02" });
+    const text = try rig.dir.readFileAlloc(io, path, arena, .limited(1024 * 1024));
+    try std.testing.expect(std.mem.indexOf(u8, text, "It ended.") != null and std.mem.indexOf(u8, text, "Noted.") != null);
 }
 
 test "a message that was cut short can be edited where nobody went on" {

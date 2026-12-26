@@ -1553,6 +1553,8 @@ export const enUS = {
     "The scheduled result could not be confirmed; messages were not continued.",
   "mutation.reason.conversation_moved_on":
     "Another app just wrote new content and it is loaded. Your message was not sent; read it, then send.",
+  "mutation.reason.edit_continued_elsewhere":
+    "This message cannot be replaced: something written elsewhere is in its place or after it, or it is no longer in the conversation. The conversation was not changed.",
   "mutation.reason.shared_conversation_unavailable":
     "The message was not sent; you can resend it.",
   "mutation.reason.previous_run_ended":
@@ -3331,6 +3333,8 @@ export const enUS = {
     "The shared conversation folder cannot be written. The message was not sent; you can resend it.",
   "shared.message_returned":
     "New content was just written in {product} and it is loaded. Your message was not sent; read it, then send.",
+  "shared.edit_returned":
+    "That message cannot be replaced: something written elsewhere is in its place or after it, or it is no longer in the conversation. Your edited text goes back into the input; the conversation was not changed.",
   "shared.not_taken_over":
     "Not taken over by {product}. You can continue here.",
   "shared.already_free": "Already released by {product}; you can send here.",

@@ -1081,10 +1081,16 @@ pub fn controlsOf(state: State, now_ms: i64) Controls {
     }
 }
 
-/// The last look is too old to be believed: the banner says "checking".
+/// The last look is too old to act on. What is on screen may stand for longer
+/// (`shown.behind`).
 pub fn isStale(viewer: *const Viewer, now_ms: i64) bool {
+    return isOlderThan(viewer, now_ms, observation_fresh_ms);
+}
+
+/// Whether the last look was longer ago than `limit_ms`, or there was none.
+pub fn isOlderThan(viewer: *const Viewer, now_ms: i64, limit_ms: i64) bool {
     const at = viewer.observed_at_ms orelse return true;
-    return now_ms - at > observation_fresh_ms;
+    return now_ms - at > limit_ms;
 }
 
 /// Everything new is on screen.

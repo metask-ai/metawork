@@ -1121,6 +1121,10 @@ pub const SendInputReason = enum {
     /// was sent. The text goes back into the input, to be read against what is
     /// there now. Runtime-only.
     conversation_moved_on,
+    /// The edited message can no longer be replaced: something written elsewhere
+    /// has its place or stands behind it, or it is not in the shared
+    /// conversation. The text goes back into the input. Runtime-only.
+    edit_continued_elsewhere,
     /// The shared conversation could not be opened or was in use. Runtime-only.
     shared_conversation_unavailable,
 };
@@ -2415,6 +2419,8 @@ pub const Task = struct {
     /// A message was not sent because somebody had just written. Told until it
     /// is dismissed or something is sent.
     shared_message_returned: bool = false,
+    /// The same of an edit that can replace nothing any more.
+    shared_edit_returned: bool = false,
     /// It shares nothing any more, and nobody asked for that: its session could
     /// not be made. Told until it is dismissed.
     sharing_ended: bool = false,

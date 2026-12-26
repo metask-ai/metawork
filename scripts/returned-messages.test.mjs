@@ -23,17 +23,21 @@ const text = (value, redacted = false) => ({
 const draft = (value, quotes = []) => ({ kind: "text", text: value, quotes });
 const quote = (text, source = "assistant") => ({ source, text });
 
-test("only messages the conversation went on without come back", () => {
+test("only messages the conversation went on without come back, and edits with nothing to replace", () => {
   const back = record("a", text("one"));
+  const edit = record("e", text("five"), {
+    reason: "edit_continued_elsewhere",
+  });
   const task = {
     inputSubmissions: [
       back,
       record("b", text("two"), { state: "waiting" }),
       record("c", text("three"), { reason: "shared_conversation_unavailable" }),
       record("d", text("four"), { state: "cancelled", reason: null }),
+      edit,
     ],
   };
-  assert.deepEqual(returnedMessages(task), [back]);
+  assert.deepEqual(returnedMessages(task), [back, edit]);
   assert.deepEqual(returnedMessages(null), []);
 });
 

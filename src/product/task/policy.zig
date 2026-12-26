@@ -672,7 +672,7 @@ pub fn refusalReason(err: AdmissionError) SendInputReason {
         error.MissingInstruction => .missing_instruction,
         error.RewindCompacted => .rewind_compacted,
         error.RewindPositionRejected => .rewind_position_rejected,
-        error.ContinuedElsewhere => .conversation_moved_on,
+        error.ContinuedElsewhere => .edit_continued_elsewhere,
         error.RewindFailed => .rewind_failed,
         error.RunCapacity, error.RunGenerationExhausted, error.QueueFull, error.ProjectionCapacity, error.OutOfMemory => .capacity_reached,
         error.ExecutorShuttingDown => .shutting_down,
@@ -1617,6 +1617,11 @@ pub fn editablePosition(
 /// its turn was cut short or was not taken in, stands behind none of theirs and
 /// yet has the place of the first of them.
 ///
+/// Nor is a segment passed over for its kind. One said to be of MetaWork's own
+/// (`interrupted_run`) may be somebody else's: whose it is, where nothing else
+/// tells, is who the shared copy names as its last writer, and AgentCore can
+/// save a conversation without that name.
+///
 /// Segments count in the shared copy, and a Session of it is open and sorted by
 /// the time this decides (`prepareRun`). A Task that shares nothing any more
 /// keeps them, and may have gone on from a checkpoint without what they stand
@@ -1624,11 +1629,7 @@ pub fn editablePosition(
 /// behind it that `editBlock` does not know, so only the others are asked here.
 fn takesOthers(task: *const task_state.Task, run: *const task_state.RunRecord, position: u64) bool {
     if (task.durable.shared.bindingConst() == null and run.coverage == .covered and run.refusedInput() == null) return false;
-    for (task.durable.foreign_segments.items) |segment| {
-        // What a Run of MetaWork's own left when it was cut short.
-        if (segment.kind == .interrupted_run) continue;
-        if (segment.last_message >= position -| 1) return true;
-    }
+    for (task.durable.foreign_segments.items) |segment| if (segment.last_message >= position -| 1) return true;
     return false;
 }
 

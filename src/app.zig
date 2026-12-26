@@ -289,6 +289,8 @@ const App = struct {
     automation_models_vault: ?*models_automation_vault.Vault = null,
     account_started: bool = false,
     models_started: bool = false,
+    /// Whether MetaWork is the application in front. Null until the system says.
+    in_front: ?bool = null,
     control_storage: ?*product_control.Runtime = null,
     control_configuration: product_control.Configuration = .{},
     control_initialized: bool = false,
@@ -1497,8 +1499,13 @@ const App = struct {
                     if (builtin.os.tag == .macos) self.platform.activateMainWindow();
                     self.promptRecovery(native_runtime);
                 }
-                if (self.inbox) |*coordinator| coordinator.setActive(phase == .activate);
-                if (self.control) |control| control.setInFront(phase == .activate);
+                const in_front = phase == .activate;
+                if (self.in_front != in_front) {
+                    self.in_front = in_front;
+                    logging.record(.@"app.activation_changed", .{ .in_front = in_front });
+                }
+                if (self.inbox) |*coordinator| coordinator.setActive(in_front);
+                if (self.control) |control| control.setInFront(in_front);
                 if (self.models_started) if (self.models_coordinator) |coordinator| coordinator.setActive(phase == .activate);
                 if (phase == .activate) if (self.account_coordinator) |coordinator| coordinator.activate();
                 if (self.dispatcher) |dispatcher| if (dispatcher.connectedWindow() != null) try dispatcher.emitProductChanged();
@@ -3478,6 +3485,7 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
     try composition.instanceHandoff();
     const callbacks: native_sdk.App = .{ .name = "quit-log", .context = &composition, .event_fn = App.event, .stop_fn = App.stop };
     try App.event(&composition, &harness.runtime, .{ .lifecycle = .start });
+    for (0..2) |_| try App.event(&composition, &harness.runtime, .{ .lifecycle = .deactivate });
     try harness.runtime.dispatchCommand(callbacks, .{ .source = .tray, .name = "metawork.tray.quit", .tray_item_id = app_window.tray_quit_id });
     try App.event(&composition, &harness.runtime, .{ .window_closed = .{ .window_id = 1, .label = "main" } });
     try harness.runtime.dispatchPlatformEvent(callbacks, .app_shutdown);
@@ -3488,6 +3496,7 @@ test "SDK consumption flushes tray quit and leaves no unclean exit report when t
     };
     if (std.mem.indexOf(u8, bytes, "\"event\":\"app.exited\"") == null) return error.ExitRecordMissingAfterStop;
     try std.testing.expectEqual(1, std.mem.count(u8, bytes, "app.window_closed"));
+    try std.testing.expectEqual(1, std.mem.count(u8, bytes, "\"event\":\"app.activation_changed\",\"fields\":{\"in_front\":false}"));
     for ([_][]const u8{ "app.instance_handoff", "app.tray_command", "app.window_created", "app.window_closed", "app.shutdown_received", "app.exited" }) |event|
         try std.testing.expect(std.mem.indexOf(u8, bytes, event) != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"reason\":\"user_quit\"") != null);

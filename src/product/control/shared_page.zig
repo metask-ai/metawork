@@ -34,14 +34,18 @@ pub fn write(output: []u8, text: anytype, credentials: []const []const u8, piece
     var page: Page = .{ .state = .ready };
     var any = false;
     var count: usize = 0;
+    var before_it: ?*const access.Message = null;
     outer: for (pieces) |piece| for (piece.messages) |*message| {
         if (!any) page.first = message.index;
         any = true;
+        // The two may be on two pages, or have been read at two times.
+        const unsaid = isSkillText(before_it, message);
+        before_it = message;
         if (message.index < from) continue;
         const before = writer.end;
         const fits = fits: {
             if (count > 0) writer.writeByte(',') catch break :fits false;
-            writeMessage(&writer, text, credentials, message, true) catch |err| switch (@as(anyerror, err)) {
+            (if (unsaid) writeUnsaid(&writer, message) else writeMessage(&writer, text, credentials, message, true)) catch |err| switch (@as(anyerror, err)) {
                 error.WriteFailed, error.SnapshotTooLarge => break :fits false,
                 else => |failure| return failure,
             };
@@ -62,6 +66,18 @@ pub fn write(output: []u8, text: anytype, credentials: []const []const u8, piece
     writer.writeByte(']') catch return error.SnapshotTooLarge;
     page.json = writer.buffered();
     return page;
+}
+
+/// The text of the Skill the message before says the user ran. Without that one
+/// here it is shown as it is: somebody may have typed just that.
+fn isSkillText(before: ?*const access.Message, message: *const access.Message) bool {
+    const invoked = before orelse return false;
+    return message.skill == .body and invoked.skill == .invoked and invoked.index + 1 == message.index;
+}
+
+/// It keeps its place, and there is nothing to show.
+fn writeUnsaid(writer: *std.Io.Writer, message: *const access.Message) !void {
+    try writer.print("{{\"index\":{d},\"role\":\"{s}\",\"truncated\":false,\"parts\":[]}}", .{ message.index, @tagName(message.role) });
 }
 
 fn writeMessage(writer: *std.Io.Writer, text: anytype, credentials: []const []const u8, message: *const access.Message, whole: bool) !void {
@@ -144,6 +160,34 @@ test "a page holds what fits and names where the next one starts" {
     try testing.expect(std.mem.indexOf(u8, rest.json, "\"index\":4") == null);
     // Nothing held at all.
     try testing.expectEqualStrings("[]", (try write(&small, PlainText{}, &.{}, @as([]const Piece, &.{}), 0)).json);
+}
+
+test "the text of a Skill is not shown behind the record that the user ran it, and is anywhere else" {
+    const ran: access.Message = .{ .index = 3, .role = .user, .digest = @splat(0), .starts_turn = true, .skill = .invoked, .parts = &.{.{ .text = "/review pr" }}, .truncated = false };
+    const body: access.Message = .{ .index = 4, .role = .user, .digest = @splat(0), .starts_turn = true, .skill = .body, .parts = &.{.{ .text = "# Skill: review" }}, .truncated = true };
+    const answer = said(5, &.{.{ .text = "Looks good" }}, false);
+    const unsaid = "{\"index\":4,\"role\":\"user\",\"truncated\":false,\"parts\":[]}";
+    var output: [1024]u8 = undefined;
+    // Read at once, and at two times.
+    const Pieces = []const Piece;
+    for ([_]Pieces{ &.{.{ .messages = &.{ ran, body, answer } }}, &.{ .{ .messages = &.{ran} }, .{ .messages = &.{ body, answer } } } }) |pieces| {
+        const all = try write(&output, PlainText{}, &.{}, pieces, 0);
+        try testing.expect(std.mem.indexOf(u8, all.json, "/review pr") != null and std.mem.indexOf(u8, all.json, "Looks good") != null);
+        try testing.expect(std.mem.indexOf(u8, all.json, unsaid) != null);
+        // On two pages, wherever the first one ended.
+        const rest = try write(&output, PlainText{}, &.{}, pieces, 4);
+        try testing.expect(std.mem.startsWith(u8, rest.json, "[" ++ unsaid ++ ","));
+        try testing.expectEqual(3, rest.first);
+    }
+    // Without the record right before it, it may be what somebody typed.
+    var apart = body;
+    apart.index = 6;
+    var another = body;
+    another.index = 5;
+    for ([_]Pieces{ &.{.{ .messages = &.{body} }}, &.{.{ .messages = &.{ answer, apart } }}, &.{.{ .messages = &.{ ran, apart } }}, &.{.{ .messages = &.{ ran, body, another } }} }) |pieces| {
+        const all = try write(&output, PlainText{}, &.{}, pieces, 0);
+        try testing.expect(std.mem.indexOf(u8, all.json, "# Skill: review") != null);
+    }
 }
 
 test "a message too large for a page is there without its text" {

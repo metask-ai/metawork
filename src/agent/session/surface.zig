@@ -464,11 +464,13 @@ pub const SavedTurns = struct {
     before_digest: ?[32]u8,
     last_digest: ?[32]u8,
     turns: []const Turn,
-    /// `saved_session.inputUnclear` of message `from`, which then is in no turn.
+    /// `saved_session.inputUnclear` of message `from`: whose it is cannot be told
+    /// by its text.
     first_unclear: bool = false,
 
-    /// A message somebody typed. `input` is `saved_session.inputDigest`.
-    pub const Turn = struct { at: u64, input: [32]u8 };
+    /// A message somebody typed. `input` is `saved_session.inputDigest`, null
+    /// where that cannot be told (`saved_session.inputUnclear`).
+    pub const Turn = struct { at: u64, input: ?[32]u8 };
 
     /// Of a Conversation that was never saved.
     pub const none: SavedTurns = .{ .content_id = ContentId.from("none").?, .count = 0, .before_digest = null, .last_digest = null, .turns = &.{} };

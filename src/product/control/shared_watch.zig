@@ -25,6 +25,13 @@ const SharedTarget = product_task.Runtime.SharedTarget;
 
 /// Rows of the list looked at together. AgentCore takes this many at once.
 pub const max_rows = access.max_looked;
+/// A look or a reading that takes longer than this is recorded, its wait for
+/// the thread included.
+const slow_call_ms = 2_000;
+/// So is a view that goes on saying "checking" for longer than this.
+const long_checking_ms = 5_000;
+/// How often at most one of each kind is recorded.
+const slow_interval_ms = std.time.ms_per_min;
 /// Calls waiting for the thread. One Task has at most one of each kind.
 const queue_capacity = 256;
 /// How long after a failure what the history names is read again.
@@ -89,6 +96,9 @@ const Entry = struct {
     content: ?Content = null,
     loaded: u64 = 0,
     adopted: Adopted = .{},
+    /// The view says "checking" since then. `judged` once that was long, and
+    /// `told` when it was recorded.
+    checking: ?struct { since_ms: i64, judged: bool = false, told: bool = false } = null,
 
     fn deinit(self: *Entry, allocator: Allocator) void {
         if (self.content) |*content| content.deinit(allocator);
@@ -177,6 +187,28 @@ const Places = struct {
     }
 };
 
+/// What the log calls slow. `checking` is recorded while it lasts, and
+/// `checking_over` when one that was recorded ends.
+const Slow = enum { look, read, checking, checking_over };
+
+/// When the next one of a kind may be recorded, and how many were left out
+/// since the last one.
+const SlowLimit = struct {
+    next_ms: ?i64 = null,
+    suppressed: u64 = 0,
+
+    /// How many were left out before this one. Null when it is left out too.
+    fn take(self: *SlowLimit, now_ms: i64) ?u64 {
+        if (self.next_ms) |next| if (now_ms < next) {
+            self.suppressed +|= 1;
+            return null;
+        };
+        const left_out = self.suppressed;
+        self.* = .{ .next_ms = now_ms + slow_interval_ms };
+        return left_out;
+    }
+};
+
 const Job = struct {
     arena: std.heap.ArenaAllocator,
     watch: *Watch,
@@ -184,7 +216,10 @@ const Job = struct {
     port: agent.RuntimePort,
     notify: @import("runtime.zig").ChangeNotifier,
     work: Work,
+    /// When it was queued.
     started_ms: i64,
+    /// Null when it never ran.
+    ran: ?struct { began_ms: i64, ended_ms: i64 } = null,
     cancelled: bool = false,
 
     const Work = union(enum) {
@@ -218,7 +253,9 @@ const Job = struct {
 
     fn execute(context: *anyopaque) void {
         const self: *Job = @ptrCast(@alignCast(context));
+        const began_ms = nowOf(self.io);
         self.run() catch {};
+        self.ran = .{ .began_ms = began_ms, .ended_ms = nowOf(self.io) };
         self.finish();
     }
 
@@ -483,6 +520,7 @@ pub const Watch = struct {
     folder_gone: ?[]const u8 = null,
     armed: bool = false,
     stopped: bool = false,
+    slow: std.EnumArray(Slow, SlowLimit) = .initFill(.{}),
 
     /// After this nothing is asked. A request under way is waited for, so
     /// one that was written can still be taken back by whoever quits.
@@ -729,12 +767,63 @@ pub fn serve(self: *Runtime) bool {
             break :taken if (watch.done.items.len == 0) null else watch.done.orderedRemove(0);
         } orelse break;
         watch.in_flight -= 1;
+        noteCall(self, job);
         // A reading's messages stay in its memory when they are kept.
         if (!settle(self, job)) job.arena.deinit();
         self.allocator.destroy(job);
     }
     arm(self);
     return self.revision != revision;
+}
+
+/// Records a look or a reading that took long. Looks at rows are made
+/// together, and the first of them stands for all.
+fn noteCall(self: *Runtime, job: *const Job) void {
+    const ran = job.ran orelse return;
+    const call: struct { kind: Slow, task_id: u64 } = switch (job.work) {
+        .look => |*looked| .{ .kind = .look, .task_id = looked.tasks[0].task_id },
+        .read => |*done| .{ .kind = .read, .task_id = done.target.task_id },
+        .adopted => |*done| .{ .kind = .read, .task_id = done.target.task_id },
+        .handoff => return,
+    };
+    if (ran.ended_ms - job.started_ms <= slow_call_ms) return;
+    _ = recordSlow(self, call.kind, call.task_id, ran.began_ms - job.started_ms, ran.ended_ms - ran.began_ms);
+}
+
+/// Records a view that has said "checking" for long, and how long it did in
+/// the end.
+fn noteChecking(self: *Runtime, task_id: u64, entry: *Entry, checking: bool) void {
+    const now = shared_tasks.nowMs(self);
+    if (!checking) {
+        if (entry.checking) |stretch| if (stretch.told) {
+            _ = recordSlow(self, .checking_over, task_id, 0, now - stretch.since_ms);
+        };
+        entry.checking = null;
+        return;
+    }
+    const stretch = if (entry.checking) |*value| value else {
+        entry.checking = .{ .since_ms = now };
+        return;
+    };
+    if (stretch.judged or now - stretch.since_ms <= long_checking_ms) return;
+    stretch.judged = true;
+    stretch.told = recordSlow(self, .checking, task_id, 0, now - stretch.since_ms);
+}
+
+/// False when it was left out.
+fn recordSlow(self: *Runtime, kind: Slow, task_id: u64, waited_ms: i64, took_ms: i64) bool {
+    const sink = self.log_sink orelse return false;
+    const watch = &self.shared_watch;
+    const suppressed: u64 = if (kind == .checking_over) 0 else watch.slow.getPtr(kind).take(shared_tasks.nowMs(self)) orelse return false;
+    sink.record(.info, .@"task.shared_look_slow", .{
+        .task_id = task_id,
+        .kind = kind,
+        .waited_ms = waited_ms,
+        .took_ms = took_ms,
+        .in_front = watch.in_front,
+        .suppressed = suppressed,
+    });
+    return true;
 }
 
 /// The Task the answer was for, if it is still that conversation.
@@ -1001,9 +1090,12 @@ pub fn publish(self: *Runtime, task_id: u64) void {
         if (self.task_runtime.setSharedShown(task_id, null)) self.bumpRevision();
         return;
     };
-    // A row that is only listed goes on telling its last look.
-    if (target.role == .closed) return;
     const entry = self.shared_watch.entries.getPtr(task_id);
+    // A row that is only listed goes on telling its last look.
+    if (target.role == .closed) {
+        if (entry) |value| value.checking = null;
+        return;
+    }
     if (entry) |value| followAdopted(self, value, &target);
     const content: ?sharing.shown.Content = if (entry) |value| (if (value.content) |held| .{
         .version = held.version,
@@ -1014,8 +1106,16 @@ pub fn publish(self: *Runtime, task_id: u64) void {
         .writer = value.writer orelse .other,
         .after_run = held.after_run,
     } else null) else null;
-    var shown = sharing.shown.of(target.state.*, shared_tasks.nowMs(self), content, if (entry) |value| value.loaded else 0);
-    if (entry) |value| shown.adopted = .{ .state = value.adopted.state, .version = value.adopted.version };
+    const now = shared_tasks.nowMs(self);
+    const loaded = if (entry) |value| value.loaded else 0;
+    var shown = if (self.shared_watch.in_front)
+        sharing.shown.of(target.state.*, now, content, loaded)
+    else
+        sharing.shown.behind(target.state.*, now, content, loaded);
+    if (entry) |value| {
+        shown.adopted = .{ .state = value.adopted.state, .version = value.adopted.version };
+        noteChecking(self, task_id, value, shown.checking);
+    }
     if (self.task_runtime.setSharedShown(task_id, shown)) self.bumpRevision();
 }
 
@@ -1056,11 +1156,16 @@ pub fn setInFront(self: *Runtime, in_front: bool) void {
     const watch = &self.shared_watch;
     if (watch.in_front == in_front) return;
     watch.in_front = in_front;
-    if (!in_front) return;
-    // Whatever happened meanwhile is wanted now.
-    var entries = watch.entries.valueIterator();
-    while (entries.next()) |entry| entry.looked_at = null;
-    advance(self);
+    if (watch.stopped or self.shutting_down) return;
+    if (in_front) {
+        // Whatever happened meanwhile is wanted now.
+        var entries = watch.entries.valueIterator();
+        while (entries.next()) |entry| entry.looked_at = null;
+        advance(self);
+    }
+    // How old a look may be on screen has changed.
+    var after: u64 = 0;
+    while (self.task_runtime.nextSharedTask(after)) |task_id| : (after = task_id) publish(self, task_id);
 }
 
 pub fn onTimer(self: *Runtime) void {
@@ -1277,6 +1382,15 @@ test "a list of segments that grew is told from one that began anew" {
     try testing.expect(first.goesOn(list[0..1]) and first.goesOn(&list));
     try testing.expect(!first.goesOn(&.{}) and !Places.of(&list).?.goesOn(list[0..1]));
     try testing.expect(!first.goesOn(&.{.{ .after_run_id = 2, .first_message = 0, .last_message = 11, .kind = .metacodes }}));
+}
+
+test "what is slow is recorded once a minute, with how many were left out" {
+    var limit: SlowLimit = .{};
+    try testing.expectEqual(0, limit.take(7).?);
+    try testing.expectEqual(null, limit.take(8));
+    try testing.expectEqual(null, limit.take(6 + slow_interval_ms));
+    try testing.expectEqual(2, limit.take(7 + slow_interval_ms).?);
+    try testing.expectEqual(0, limit.take(7 + 2 * slow_interval_ms).?);
 }
 
 test "a long conversation is not read more than a tenth of the time" {

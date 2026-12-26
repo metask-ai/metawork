@@ -118,8 +118,8 @@ pub fn messageDigest(allocator: std.mem.Allocator, message: std.json.Value) erro
     return digest;
 }
 
-const run_context_head = "<system-reminder>\nThe host application provided the following context for this request:\n";
-const run_context_foot = "\n      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.\n</system-reminder>";
+pub const run_context_head = "<system-reminder>\nThe host application provided the following context for this request:\n";
+pub const run_context_foot = "\n      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.\n</system-reminder>";
 
 /// The blocks of a user's message without the context a Host gave its Run, such
 /// as today's date. AgentCore keeps that in a block of its own, before the
@@ -170,13 +170,13 @@ pub fn inputDigest(message: std.json.Value) ?[32]u8 {
     const blocks = message.object.get("blocks") orelse return null;
     if (role != .string or !std.mem.eql(u8, role.string, "user") or blocks != .array) return null;
     if (message.object.get("origin")) |origin| if (origin == .string and std.mem.eql(u8, origin.string, "host")) return null;
+    if (answersTools(blocks.array.items)) return null;
     var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
     var typed = false;
     for (typedBlocks(blocks.array.items)) |block| {
         if (block != .object) continue;
         const kind = block.object.get("type") orelse continue;
         if (kind != .string) continue;
-        if (std.mem.eql(u8, kind.string, "tool_result")) return null;
         if (std.mem.eql(u8, kind.string, "image")) typed = true;
         if (!std.mem.eql(u8, kind.string, "text")) continue;
         if (block.object.get("host_injected")) |injected| if (injected == .bool and injected.bool) continue;
@@ -198,15 +198,22 @@ pub fn inputUnclear(message: std.json.Value) bool {
     const blocks = message.object.get("blocks") orelse return false;
     if (role != .string or !std.mem.eql(u8, role.string, "user") or blocks != .array) return false;
     if (message.object.get("origin")) |origin| if (origin == .string and std.mem.eql(u8, origin.string, "host")) return false;
-    var text = false;
-    for (typedBlocks(blocks.array.items)) |block| {
-        if (block != .object) continue;
-        const kind = block.object.get("type") orelse continue;
-        if (kind != .string) continue;
-        if (std.mem.eql(u8, kind.string, "tool_result")) return false;
-        if (std.mem.eql(u8, kind.string, "text")) text = true;
-    }
-    return text;
+    if (answersTools(blocks.array.items)) return false;
+    for (typedBlocks(blocks.array.items)) |block| if (isKind(block, "text")) return true;
+    return false;
+}
+
+/// Whether a user's message is what tools answered. Nobody typed the text
+/// beside that: a hook said it, or AgentCore, and not always as its own.
+pub fn answersTools(blocks: []const std.json.Value) bool {
+    for (blocks) |block| if (isKind(block, "tool_result")) return true;
+    return false;
+}
+
+fn isKind(block: std.json.Value, name: []const u8) bool {
+    if (block != .object) return false;
+    const kind = block.object.get("type") orelse return false;
+    return kind == .string and std.mem.eql(u8, kind.string, name);
 }
 
 /// The same for an input that is only text.
@@ -214,6 +221,16 @@ pub fn textInputDigest(text: []const u8) [32]u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
     return digest;
+}
+
+/// The turn message `at` begins, if it does. One whose text AgentCore takes for
+/// its own by how it begins is a turn too, of which only the place is known:
+/// left out, it would pass for the rest of the turn before. What AgentCore names
+/// as the Host's own begins none.
+pub fn turnAt(message: std.json.Value, at: u64) ?surface.SavedTurns.Turn {
+    const input = inputDigest(message);
+    if (input == null and !inputUnclear(message)) return null;
+    return .{ .at = at, .input = input };
 }
 
 const turns_page = 500;
@@ -267,7 +284,7 @@ pub fn readTurns(
                 if (at + 1 == result.count) result.last_digest = digest;
             }
             if (at == from) result.first_unclear = inputUnclear(message);
-            if (at >= from) if (inputDigest(message)) |input| try turns.append(allocator, .{ .at = at, .input = input });
+            if (at >= from) if (turnAt(message, at)) |turn| try turns.append(allocator, turn);
         }
         const next = page.next_offset orelse break;
         if (next <= offset) return null;
@@ -567,6 +584,32 @@ test "a text AgentCore takes for its own is unclear, unless the message is the H
         const message = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case.message, .{});
         defer message.deinit();
         try std.testing.expectEqual(case.unclear, inputUnclear(message.value));
+    }
+}
+
+test "a turn begins where somebody said something, also where it cannot be told what" {
+    const typed = "{\"role\":\"user\",\"origin\":\"participant\",\"blocks\":[{\"type\":\"text\",\"text\":\"go on\",\"host_injected\":false}]}";
+    const unclear = struct {
+        fn after(comptime start: []const u8) []const u8 {
+            return "{\"role\":\"user\",\"origin\":\"participant\",\"blocks\":[{\"type\":\"text\",\"text\":\"" ++ start ++ " go on\",\"host_injected\":true}]}";
+        }
+    }.after;
+    const Turn = surface.SavedTurns.Turn;
+    for ([_]struct { message: []const u8, turn: ?Turn }{
+        .{ .message = typed, .turn = .{ .at = 7, .input = textInputDigest("go on") } },
+        .{ .message = unclear("[progress update]"), .turn = .{ .at = 7, .input = null } },
+        .{ .message = unclear("[delivery cadence]"), .turn = .{ .at = 7, .input = null } },
+        .{ .message = unclear("[test integrity]"), .turn = .{ .at = 7, .input = null } },
+        // What AgentCore says itself, in the middle of a turn or to begin one.
+        .{ .message = "{\"role\":\"user\",\"origin\":\"host\",\"blocks\":[{\"type\":\"text\",\"text\":\"<task-notification>\",\"host_injected\":true}]}", .turn = null },
+        .{ .message = "{\"role\":\"user\",\"origin\":\"participant\",\"blocks\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":\"\",\"is_error\":false}]}", .turn = null },
+        .{ .message = "{\"role\":\"user\",\"origin\":\"participant\",\"blocks\":[{\"type\":\"later\",\"a\":1}]}", .turn = null },
+        .{ .message = "{\"role\":\"assistant\",\"origin\":\"participant\",\"blocks\":[{\"type\":\"text\",\"text\":\"go on\",\"host_injected\":false}]}", .turn = null },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.message});
+        const message = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case.message, .{});
+        defer message.deinit();
+        try std.testing.expectEqual(case.turn, turnAt(message.value, 7));
     }
 }
 

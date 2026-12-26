@@ -226,18 +226,31 @@ pub const Part = union(enum) {
     unknown,
 };
 
+/// What AgentCore writes for a Skill the user ran: a record of that, whose
+/// `parts` say it as the user would, and right behind it, for one that runs in
+/// the conversation itself, the whole text of the Skill. AgentCore marks
+/// neither as its own.
+pub const SkillRecord = enum {
+    none,
+    invoked,
+    /// Reads like such a text. Only right behind `invoked` it is one.
+    body,
+};
+
 pub const Message = struct {
     index: u64,
     role: enum { user, assistant, other },
     /// `saved_session.messageDigest`.
     digest: [32]u8,
-    /// A person wrote it, or an application for one: a turn begins here.
+    /// A person wrote it, or an application for one: a turn begins here. That
+    /// is where there is an `input`.
     starts_turn: bool,
     /// `saved_session.inputDigest`: what such a turn was asked. Null for any
     /// other message.
     input: ?[32]u8 = null,
     /// `saved_session.inputUnclear`.
     input_unclear: bool = false,
+    skill: SkillRecord = .none,
     parts: []const Part,
     /// Something of it was left out for its length.
     truncated: bool,
@@ -336,10 +349,20 @@ fn decodeMessage(arena: Allocator, value: std.json.Value, index: u64) Allocator.
         .parts = &.{},
         .truncated = false,
     };
+    message.starts_turn = message.input != null;
+    const typed = if (message.role == .user) saved_session.typedBlocks(blocks) else blocks;
+    // What is beside the answers of tools is nobody's words.
+    const wordless = message.role == .user and saved_session.answersTools(blocks);
+    // Told from the whole text, which may be cut below.
+    const alone = if (message.starts_turn and typed.len == 1) field(typed[0], "text") else null;
+    const invocation = if (alone) |text| try skillInvocation(arena, text) else null;
+    if (invocation != null) message.skill = .invoked else if (alone) |text| if (isSkillBody(text)) {
+        message.skill = .body;
+    };
     var parts: std.ArrayList(Part) = .empty;
     var text_left: usize = max_message_text_bytes;
     var results_left: usize = max_page_bytes / 2;
-    for (if (message.role == .user) saved_session.typedBlocks(blocks) else blocks) |block| {
+    for (typed) |block| {
         if (parts.items.len == max_parts) {
             message.truncated = true;
             break;
@@ -353,8 +376,8 @@ fn decodeMessage(arena: Allocator, value: std.json.Value, index: u64) Allocator.
             .image => .image,
             .text => text: {
                 if (block.object.get("host_injected")) |injected| if (injected == .bool and injected.bool) continue;
-                const whole = field(block, "text") orelse "";
-                if (message.role == .user) message.starts_turn = true;
+                if (wordless) continue;
+                const whole = invocation orelse field(block, "text") orelse "";
                 const shown = cut(whole, text_left);
                 text_left -= shown.len;
                 if (shown.len < whole.len) message.truncated = true;
@@ -391,6 +414,38 @@ fn decodeMessage(arena: Allocator, value: std.json.Value, index: u64) Allocator.
     }
     message.parts = parts.items;
     return message;
+}
+
+const invocation_start = "{\"type\":\"metask.skill-invocation/v1\",";
+
+/// `/name arguments` for AgentCore's record of a Skill the user ran, an
+/// argument with spaces or quotes in it quoted. Null for any other text.
+fn skillInvocation(arena: Allocator, text: []const u8) Allocator.Error!?[]const u8 {
+    if (!std.mem.startsWith(u8, text, invocation_start)) return null;
+    const record = try parse(struct {
+        catalog_revision: []const u8,
+        skill_id: []const u8,
+        invocation_name: []const u8,
+        arguments: struct { values: []const []const u8 },
+    }, arena, text) orelse return null;
+    if (record.invocation_name.len == 0) return null;
+    var line: std.Io.Writer.Allocating = .init(arena);
+    line.writer.print("/{s}", .{record.invocation_name}) catch return error.OutOfMemory;
+    for (record.arguments.values) |value| {
+        line.writer.writeByte(' ') catch return error.OutOfMemory;
+        const plain = value.len > 0 and std.mem.indexOfAny(u8, value, " \t\r\n\"'\\") == null;
+        (if (plain) line.writer.writeAll(value) else std.json.Stringify.encodeJsonString(value, .{}, &line.writer)) catch return error.OutOfMemory;
+    }
+    return line.written();
+}
+
+/// The text of a Skill as AgentCore puts it behind the record: its name, and
+/// where its files are.
+fn isSkillBody(text: []const u8) bool {
+    const heading = "# Skill: ";
+    if (!std.mem.startsWith(u8, text, heading)) return false;
+    const end = std.mem.indexOfScalarPos(u8, text, heading.len, '\n') orelse return false;
+    return end > heading.len and std.mem.startsWith(u8, text[end..], "\n\nBase directory for this skill: ");
 }
 
 pub const HandoffRequest = struct {
@@ -569,6 +624,66 @@ test "a page holds what is shown, cut and without images, thoughts or host text"
     try testing.expectEqual(4, page.messages[2].index);
     for ([_][]const u8{ "", "[]", "{\"content_id\":\"a\",\"total\":1,\"offset\":0,\"next_offset\":null,\"messages\":[{}]}" }) |bytes|
         try testing.expectEqual(ReadAnswer.unreadable, try decodePage(arena, bytes));
+}
+
+test "what is beside the answers of tools is nobody's words, and no turn begins there" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const page = (try decodePage(arena,
+        \\{"content_id":"9:a:b","total":3,"offset":0,"next_offset":null,"messages":[
+        \\{"role":"user","origin":"participant","blocks":[{"type":"tool_result","tool_use_id":"t1","content":"ok","is_error":false},{"type":"text","text":"[PostToolUse hook] formatted","host_injected":false}]},
+        \\{"role":"user","origin":"participant","blocks":[{"type":"text","text":"Look here first","host_injected":false},{"type":"tool_result","tool_use_id":"t2","content":"ok","is_error":false}]},
+        \\{"role":"user","origin":"participant","blocks":[{"type":"text","text":"[PostToolUse hook] formatted","host_injected":false}]}]}
+    )).page;
+    try testing.expectEqualDeep(@as([]const Part, &.{.{ .tool_result = .{ .id = "t1", .content = "ok", .failed = false } }}), page.messages[0].parts);
+    try testing.expectEqualDeep(@as([]const Part, &.{.{ .tool_result = .{ .id = "t2", .content = "ok", .failed = false } }}), page.messages[1].parts);
+    // By itself it was typed.
+    try testing.expectEqualDeep(@as([]const Part, &.{.{ .text = "[PostToolUse hook] formatted" }}), page.messages[2].parts);
+    for (page.messages, [_]bool{ false, false, true }) |message, turn| {
+        try testing.expectEqual(turn, message.starts_turn);
+        try testing.expectEqual(turn, message.input != null);
+        try testing.expect(!message.input_unclear and !message.truncated);
+    }
+}
+
+test "a Skill the user ran reads as they would have typed it, and its text is told by how it begins" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const start = "{\"type\":\"metask.skill-invocation/v1\",\"catalog_revision\":\"" ++ "a" ** 64 ++ "\",\"skill_id\":\"" ++ "b" ** 64 ++ "\",\"invocation_name\":\"review\",\"arguments\":{\"values\":[";
+    const body = "# Skill: review\n\nBase directory for this skill: /home/me/.agents/skills/review\n\nRead the diff.";
+    const Block = struct { type: []const u8 = "text", text: []const u8, host_injected: bool = false };
+    const Case = struct { blocks: []const Block, shown: []const u8, skill: SkillRecord = .none, origin: []const u8 = "participant", role: []const u8 = "user" };
+    for ([_]Case{
+        .{ .blocks = &.{.{ .text = start ++ "]}}" }}, .shown = "/review", .skill = .invoked },
+        .{ .blocks = &.{.{ .text = start ++ "\"pr\",\"1728\",\"two words\",\"\",\"a\\\"b\"]}}" }}, .shown = "/review pr 1728 \"two words\" \"\" \"a\\\"b\"", .skill = .invoked },
+        // Told from all of it, and cut like any other text.
+        .{ .blocks = &.{.{ .text = start ++ "\"" ++ "x" ** (max_message_text_bytes + 8) ++ "\"]}}" }}, .shown = "/review " ++ "x" ** (max_message_text_bytes - "/review ".len), .skill = .invoked },
+        .{ .blocks = &.{.{ .text = body }}, .shown = body, .skill = .body },
+        // Not whole, not all there, or not from the start.
+        .{ .blocks = &.{.{ .text = start ++ "\"pr\"" }}, .shown = start ++ "\"pr\"" },
+        .{ .blocks = &.{.{ .text = invocation_start ++ "\"invocation_name\":\"review\"}" }}, .shown = invocation_start ++ "\"invocation_name\":\"review\"}" },
+        .{ .blocks = &.{.{ .text = "See " ++ start ++ "]}}" }}, .shown = "See " ++ start ++ "]}}" },
+        // Somebody's own words, and what a Skill that ran by itself answered.
+        .{ .blocks = &.{.{ .text = "# Skill: review" }}, .shown = "# Skill: review" },
+        .{ .blocks = &.{.{ .text = "# Skill: review\n\nWrite one for me." }}, .shown = "# Skill: review\n\nWrite one for me." },
+        .{ .blocks = &.{.{ .text = "# Skill: review (forked)\n\nDone" }}, .shown = "# Skill: review (forked)\n\nDone" },
+        .{ .role = "assistant", .blocks = &.{.{ .text = body }}, .shown = body },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.shown[0..@min(case.shown.len, 80)]});
+        const message = .{ .role = case.role, .origin = case.origin, .blocks = case.blocks };
+        const page = (try decodePage(arena, try encode(arena, .{ .content_id = "9:a:b", .total = 1, .offset = 0, .next_offset = null, .messages = .{message} }))).page;
+        try testing.expectEqualStrings(case.shown, page.messages[0].parts[0].text);
+        try testing.expectEqual(case.skill, page.messages[0].skill);
+        // What it is told apart by is what it was.
+        if (std.mem.eql(u8, case.role, "user")) try testing.expectEqual(saved_session.textInputDigest(case.blocks[0].text), page.messages[0].input.?);
+    }
+    // With what the Host gave the Run before it.
+    const led = .{ .role = "user", .origin = "participant", .blocks = .{ Block{ .text = saved_session.run_context_head ++ "# currentDate" ++ saved_session.run_context_foot, .host_injected = true }, Block{ .text = start ++ "]}}" } } };
+    const page = (try decodePage(arena, try encode(arena, .{ .content_id = "9:a:b", .total = 1, .offset = 0, .next_offset = null, .messages = .{led} }))).page;
+    try testing.expectEqual(.invoked, page.messages[0].skill);
+    try testing.expectEqualDeep(@as([]const Part, &.{.{ .text = "/review" }}), page.messages[0].parts);
 }
 
 test "a long message is cut between characters, and a full page leaves the rest to the next" {

@@ -29,8 +29,9 @@ pub const OwnRun = struct {
     copy: Copy = .unknown,
 };
 
-/// A message in the shared copy that starts a turn.
-pub const Turn = struct { at: u64, input: Digest };
+/// A message in the shared copy that starts a turn. Null: what was said there
+/// cannot be told, and it is nobody's own.
+pub const Turn = struct { at: u64, input: ?Digest };
 
 pub const Writer = enum { metawork, metacodes, other };
 
@@ -136,6 +137,9 @@ pub fn adopt(allocator: std.mem.Allocator, input: Input) std.mem.Allocator.Error
         if (input.placed_after > (under orelse 0)) under = input.placed_after;
         // Whether the turn of the Run before is there.
         var kept = false;
+        // Where the last turn begins that is known for MetaWork's own by its
+        // input, and that only.
+        var asked: ?u64 = null;
         for (input.runs) |run| {
             const at = run.at orelse {
                 if (run.copy == .unsaved) mark(&marks, run, .left_out);
@@ -165,6 +169,7 @@ pub fn adopt(allocator: std.mem.Allocator, input: Input) std.mem.Allocator.Error
                     cursor = endOf(input, index.?);
                     under = run.id;
                     kept = true;
+                    asked = at;
                 } else mark(&marks, run, goneAs(run));
             } else if (index != null) {
                 // The Run stays interrupted, and what it had saved is shown
@@ -174,11 +179,16 @@ pub fn adopt(allocator: std.mem.Allocator, input: Input) std.mem.Allocator.Error
                 cursor = end;
                 under = run.id;
                 kept = true;
+                asked = null;
             }
         }
-        if (cursor < input.count) segments.appendAssumeCapacity(.{
+        // No turn begins behind MetaWork's last one, and yet somebody else wrote
+        // last: they went on without asking anything, or had it answered again.
+        // Where its own part ends cannot be told, so none of it is said to be.
+        const begins = if (cursor == input.count and input.last_writer != .metawork) (if (asked) |at| @min(at + 1, input.count - 1) else cursor) else cursor;
+        if (begins < input.count) segments.appendAssumeCapacity(.{
             .after_run_id = under,
-            .first_message = cursor,
+            .first_message = begins,
             .last_message = input.count - 1,
             .kind = kindOf(input.last_writer),
         });
@@ -274,8 +284,9 @@ fn turnOf(turns: []const Turn, run: OwnRun) ?usize {
     for (turns, 0..) |turn, index| if (turn.at == at) {
         // Without anything to compare, a turn that was saved in this very place
         // is taken for the one that is there.
+        const there = turn.input orelse return null;
         const text = run.input orelse return if (run.copy == .saved) index else null;
-        return if (std.mem.eql(u8, &turn.input, &text)) index else null;
+        return if (std.mem.eql(u8, &there, &text)) index else null;
     };
     return null;
 }
@@ -558,6 +569,47 @@ test "each part of the conversation is shown once, and as whose it is" {
             .marks = &.{ .{ .run = 2, .copy = .rewound }, .{ .run = 3, .copy = .rewound } },
             .segments = &.{.{ .after_run_id = 3, .first_message = 0, .last_message = 1, .kind = .metacodes }},
             .drop = true,
+        },
+        .{
+            // What a command in the background said, and what came of that.
+            .name = "MetaCodes went on without asking, behind a Run no checkpoint has",
+            .input = .{ .way = .transcript, .runs = &two, .own_count = 2, .own_tail = .same, .count = 6, .turns = &.{.{ .at = 2, .input = said(2) }}, .last_writer = .metacodes },
+            .segments = &.{.{ .after_run_id = 2, .first_message = 3, .last_message = 5, .kind = .metacodes }},
+        },
+        .{
+            .name = "the same, with messages of a kind nobody here knows",
+            .input = .{ .way = .transcript, .runs = &two, .own_count = 2, .own_tail = .same, .count = 5, .turns = &.{.{ .at = 2, .input = said(2) }}, .last_writer = .other },
+            .segments = &.{.{ .after_run_id = 2, .first_message = 3, .last_message = 4, .kind = .other }},
+        },
+        .{
+            .name = "MetaCodes had the last Run answered again, and no checkpoint has it",
+            .input = .{ .way = .transcript, .runs = &two, .own_count = 2, .own_tail = .same, .count = 4, .turns = &.{.{ .at = 2, .input = said(2) }}, .last_writer = .metacodes },
+            .segments = &.{.{ .after_run_id = 2, .first_message = 3, .last_message = 3, .kind = .metacodes }},
+        },
+        .{
+            .name = "MetaCodes went on with what cannot be told, behind a Run no checkpoint has",
+            .input = .{ .way = .transcript, .runs = &two, .own_count = 2, .own_tail = .same, .count = 6, .turns = &.{ .{ .at = 2, .input = said(2) }, .{ .at = 4, .input = null } }, .last_writer = .metacodes },
+            .segments = &.{.{ .after_run_id = 2, .first_message = 4, .last_message = 5, .kind = .metacodes }},
+        },
+        .{
+            .name = "the same, where the copy still names MetaWork as its writer",
+            .input = .{ .way = .transcript, .runs = &two, .own_count = 2, .own_tail = .same, .count = 6, .turns = &.{ .{ .at = 2, .input = said(2) }, .{ .at = 4, .input = null } }, .last_writer = .metawork },
+            .segments = &.{.{ .after_run_id = 2, .first_message = 4, .last_message = 5, .kind = .interrupted_run }},
+        },
+        .{
+            .name = "what cannot be told is not taken for the Run whose place it has",
+            .input = .{ .way = .transcript, .runs = &.{ ran(1, 0, .saved), attached(2, 2, .saved) }, .own_count = 2, .own_tail = .same, .count = 4, .turns = &.{.{ .at = 2, .input = null }}, .last_writer = .metacodes },
+            .marks = &.{.{ .run = 2, .copy = .rewound }},
+            .segments = &.{.{ .after_run_id = 1, .first_message = 2, .last_message = 3, .kind = .metacodes }},
+        },
+        .{
+            // AgentCore asked the model to go on in the middle of it.
+            .name = "a Run no checkpoint has, longer than an answer",
+            .input = .{ .way = .transcript, .runs = &three, .own_count = 2, .own_tail = .same, .count = 6, .turns = &.{ .{ .at = 2, .input = said(2) }, .{ .at = 4, .input = said(3) } }, .last_writer = .metawork },
+        },
+        .{
+            .name = "the same, and it is the last",
+            .input = .{ .way = .transcript, .runs = &two, .own_count = 2, .own_tail = .same, .count = 8, .turns = &.{.{ .at = 2, .input = said(2) }}, .last_writer = .metawork },
         },
         .{
             .name = "a mark once made stays true",

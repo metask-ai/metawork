@@ -46,6 +46,10 @@ pub const Adopted = struct {
     version: ?u64 = null,
 };
 
+/// Behind another application MetaWork looks every ten seconds. What it saw
+/// stands on screen until the next look is overdue as well.
+pub const behind_fresh_ms: i64 = 15_000;
+
 pub const Takeover = enum { none, confirming, asking, requesting, refused };
 
 pub const Shown = struct {
@@ -107,6 +111,17 @@ pub fn of(state: machine.State, now_ms: i64, content: ?Content, loaded: u64) Sho
     return shown;
 }
 
+/// `of` while MetaWork is behind another application. Only "checking" waits
+/// longer there: what the user may do still goes by a look that is fresh.
+pub fn behind(state: machine.State, now_ms: i64, content: ?Content, loaded: u64) Shown {
+    var shown = of(state, now_ms, content, loaded);
+    switch (state) {
+        .viewer => |*viewer| shown.checking = machine.isOlderThan(viewer, now_ms, behind_fresh_ms),
+        .closed, .writer => {},
+    }
+    return shown;
+}
+
 /// A row of the list whose Task is not open.
 pub fn ofRow(remote: machine.Remote) Shown {
     var shown: Shown = .{ .state = machine.codeOfRemote(remote) };
@@ -161,6 +176,31 @@ test "what is shown follows the conversation from one holder to the next" {
     shown = of(state, 20, null, 2);
     try testing.expect(!shown.loading and shown.controls.send);
     try testing.expectEqual(2, shown.loaded);
+}
+
+test "behind another application a look stands on screen for longer, and nothing may be done by it for longer" {
+    const metacodes: facts.Holder = .{ .product = facts.ProductName.of("metacodes").?, .pid = 7, .phase = .idle, .can_hand_over = true };
+    for ([_]?facts.Holder{ null, metacodes }) |holder| {
+        var state: machine.State = .closed;
+        _ = machine.step(&state, .viewed, 0);
+        try testing.expect(behind(state, 0, null, 0).checking);
+        _ = machine.step(&state, .{ .observed = seen(holder, 0) }, 0);
+        for ([_]struct { now_ms: i64, in_front: bool, behind: bool }{
+            .{ .now_ms = machine.observation_fresh_ms, .in_front = false, .behind = false },
+            .{ .now_ms = machine.observation_fresh_ms + 1, .in_front = true, .behind = false },
+            .{ .now_ms = behind_fresh_ms, .in_front = true, .behind = false },
+            .{ .now_ms = behind_fresh_ms + 1, .in_front = true, .behind = true },
+        }) |case| {
+            errdefer std.debug.print("after {d} ms\n", .{case.now_ms});
+            const front = of(state, case.now_ms, null, 0);
+            const back = behind(state, case.now_ms, null, 0);
+            try testing.expectEqual(case.in_front, front.checking);
+            try testing.expectEqual(case.behind, back.checking);
+            try testing.expectEqual(front.controls, back.controls);
+            const fresh = !case.in_front;
+            if (holder == null) try testing.expectEqual(fresh, back.controls.send) else try testing.expectEqual(fresh, back.controls.take_over.?);
+        }
+    }
 }
 
 test "who has a conversation is not told before anybody looked" {

@@ -545,10 +545,10 @@ test("an edit refused for what others wrote keeps its text on screen, also once 
     refused(
       "3",
       app.named(command.editInput)[0][1].operationId,
-      "conversation_moved_on",
+      "edit_continued_elsewhere",
     ),
   );
-  assert.equal(notices(t("mutation.reason.conversation_moved_on")), 1);
+  assert.equal(notices(t("mutation.reason.edit_continued_elsewhere")), 1);
   await app.viewsRead();
   app.task.runs[0] = { ...app.task.runs[0], editAdmitted: false };
   await app.publish();
@@ -1273,6 +1273,7 @@ test("a message the Host refused is not sent again while another application has
     fromCopy: false,
     wakeupsEnded: 0,
     messageReturned: false,
+    editReturned: false,
     loaded: 0,
     content: null,
     folder: null,

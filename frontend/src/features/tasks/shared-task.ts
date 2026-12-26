@@ -219,6 +219,7 @@ export function sharedBanner(
 export function sharedNotes(sharing: TaskSharing): MessageId[] {
   return [
     ...(sharing.messageReturned ? (["shared.message_returned"] as const) : []),
+    ...(sharing.editReturned ? (["shared.edit_returned"] as const) : []),
     ...(sharing.fromCopy ? (["shared.from_copy"] as const) : []),
     ...(sharing.wakeupsEnded > 0 ? (["shared.wakeups_ended"] as const) : []),
   ];
@@ -257,9 +258,10 @@ export function sharedPlaceholder(sharing: TaskSharing): MessageId | null {
     case "syncing":
       return "shared.placeholder.syncing";
     case "free":
-      return sharing.loadFailed
-        ? "shared.placeholder.load_failed"
-        : "shared.loading";
+      if (sharing.loadFailed) return "shared.placeholder.load_failed";
+      // Too long since anybody looked: that says nothing of new messages.
+      if (sharing.checking) return "shared.checking";
+      return sharing.loading ? "shared.loading" : null;
     case "unavailable":
       return "shared.checking";
     case "held_unsupported":

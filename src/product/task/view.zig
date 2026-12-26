@@ -355,6 +355,7 @@ fn writeSharing(writer: *std.Io.Writer, text: TextProjection, task: *const task_
         .fromCopy = task.sharing_from_copy,
         .wakeupsEnded = task.shared_wakeups_ended,
         .messageReturned = task.shared_message_returned,
+        .editReturned = task.shared_edit_returned,
         .loaded = shown.loaded,
         .controls = .{
             .send = shown.controls.send,

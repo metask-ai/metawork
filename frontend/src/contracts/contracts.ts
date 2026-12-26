@@ -1750,6 +1750,7 @@ export const sendInputReasons = [
   "previous_run_ended",
   "continue_unavailable",
   "conversation_moved_on",
+  "edit_continued_elsewhere",
   "shared_conversation_unavailable",
 ] as const;
 export type SendInputReason = (typeof sendInputReasons)[number];
@@ -2047,6 +2048,8 @@ export type TaskSharing = {
   wakeupsEnded: number;
   /** A message was not sent: somebody had just written there. */
   messageReturned: boolean;
+  /** An edit was not sent: it can no longer replace its message. */
+  editReturned: boolean;
   loaded: number;
   controls: {
     send: boolean;

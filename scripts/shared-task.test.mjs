@@ -33,6 +33,7 @@ const sharing = (overrides = {}, controls = {}) => ({
   fromCopy: false,
   wakeupsEnded: 0,
   messageReturned: false,
+  editReturned: false,
   loaded: 0,
   content: null,
   folder: null,
@@ -169,6 +170,18 @@ test("the input says why sending waits, and nothing once it does not", () => {
     "shared.placeholder.root",
   );
   assert.equal(sharedPlaceholder(sharing({ loading: true })), "shared.loading");
+  // Only too old, also where there is something new: the banner says the same.
+  for (const loading of [false, true]) {
+    const old = sharing({ checking: true, loading });
+    assert.deepEqual(says(old), ["shared.checking", []]);
+    assert.equal(sharedPlaceholder(old), "shared.checking");
+  }
+  assert.equal(
+    sharedPlaceholder(sharing({ checking: true, loadFailed: true })),
+    "shared.placeholder.load_failed",
+  );
+  // Behind another application sending waits before anything is said of it.
+  assert.equal(sharedPlaceholder(sharing()), null);
 });
 
 test("a row is marked only while something is to be said", () => {
@@ -206,6 +219,9 @@ test("going on from the shared copy is told until it is dismissed", () => {
   ]);
   assert.deepEqual(sharedNotes(sharing({ messageReturned: true })), [
     "shared.message_returned",
+  ]);
+  assert.deepEqual(sharedNotes(sharing({ editReturned: true })), [
+    "shared.edit_returned",
   ]);
 });
 

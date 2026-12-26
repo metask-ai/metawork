@@ -823,7 +823,7 @@ test("a message that was too long comes back with its files, and the Host lets g
   );
 });
 
-test("an edit the conversation went on without comes back to the input, and the Host lets go of it last", async (ctx) => {
+test("an edit that can replace nothing any more comes back to the input, and the Host lets go of it last", async (ctx) => {
   const app = await renderApp(ctx, {
     files: true,
     setup: (task) => {
@@ -845,7 +845,7 @@ test("an edit the conversation went on without comes back to the input, and the 
           },
           input: { kind: "text", text: "as it was edited", redacted: false },
           state: "failed",
-          reason: "conversation_moved_on",
+          reason: "edit_continued_elsewhere",
           retryAvailable: true,
         },
       ];

@@ -5261,6 +5261,7 @@ function decodeTaskSharing(value: unknown, path: string): TaskSharing {
     "fromCopy",
     "wakeupsEnded",
     "messageReturned",
+    "editReturned",
     "loaded",
     "controls",
     "content",
@@ -5325,6 +5326,7 @@ function decodeTaskSharing(value: unknown, path: string): TaskSharing {
       item.messageReturned,
       `${path}.messageReturned`,
     ),
+    editReturned: booleanValue(item.editReturned, `${path}.editReturned`),
     loaded: countValue(item.loaded, `${path}.loaded`),
     controls: {
       send: flag("send"),
