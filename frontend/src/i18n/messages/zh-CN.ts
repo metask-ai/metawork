@@ -2240,7 +2240,8 @@ export const zhCN: Record<MessageId, string> = {
     "无法保存位置。选择文件夹或恢复系统默认位置前，新自动工作区将暂停创建。",
   "settings.automatic_workspace.health.outcome_unknown":
     "MetaWork 无法确认位置是否已保存。新自动工作区已暂停；请选择文件夹或恢复系统默认位置。",
-  "settings.shared_folder.title": "共享文件夹",
+  "settings.share_new_tasks.title": "与 MetaCodes 共享新任务",
+  "settings.share_new_tasks.not_saved": "没能保存这次改动，请再试一次。",
   "settings.shared_folder.summary":
     "新任务的对话会同时存到这里。装了 MetaCodes，就可以在那里打开、继续和改动它们：",
   "settings.shared_folder.keys": "对话里贴的密钥也会原样留在那里。",
@@ -2248,6 +2249,12 @@ export const zhCN: Record<MessageId, string> = {
     "在 MetaCodes 里建的会话，MetaWork 里还看不到。卸载 MetaWork 不会删除这个文件夹。",
   "settings.shared_folder.unusable": "共享文件夹现在不能用",
   "settings.new_tasks_not_shared.title": "新建的任务没有与 MetaCodes 共享",
+  "settings.new_tasks_not_shared.turned_off":
+    "已关闭，新任务只保存在 MetaWork。已经共享的任务不变，它们的对话仍在这里：",
+  "settings.new_tasks_not_shared.turned_off_unplaced":
+    "已关闭，新任务只保存在 MetaWork。已经共享的任务不变。",
+  "settings.new_tasks_not_shared.turned_off_help":
+    "打开后，共享文件夹能用时，新建的任务才会共享。关闭期间建的不会补上。",
   "settings.new_tasks_not_shared.metacodes_elsewhere":
     "从 MetaWork 这里看到，MetaCodes 设置了用另一个文件夹保存会话：",
   "settings.new_tasks_not_shared.metacodes_elsewhere_help":
@@ -2446,7 +2453,7 @@ export const zhCN: Record<MessageId, string> = {
   "settings.catalog_count": "模型 {models}",
   "settings.language_help": "更改会立即应用到这台设备。",
   "settings.read_failed":
-    "暂时无法读取已保存的设置，这次的更改不会保存，自动发送诊断报告保持关闭。原文件没有改动，请重启 MetaWork 再试。",
+    "暂时无法读取已保存的设置，这次的更改不会保存，自动发送诊断报告和“与 MetaCodes 共享新任务”都保持关闭。原文件没有改动，请重启 MetaWork 再试。",
   "settings.new_task_model_invalid":
     "之前选择的模型已不可用；请重新选择模型后再发送。",
   "settings.custom_model_add": "添加模型",
@@ -2691,7 +2698,7 @@ export const zhCN: Record<MessageId, string> = {
   "config_recovery.skill_installations":
     "技能安装记录：已清空，技能文件没有改动。",
   "config_recovery.settings":
-    "界面语言等设置：已恢复默认，自动发送诊断报告已关闭。",
+    "界面语言等设置：已恢复默认，自动发送诊断报告和“与 MetaCodes 共享新任务”已关闭。",
   "config_recovery.automatic_workspaces": "自动工作区位置：已改为 {path}。",
   "config_recovery.web_sites":
     "本地网页：地址会改变，网页以前在浏览器里保存的内容可能看不到。",

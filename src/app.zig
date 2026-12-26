@@ -352,6 +352,8 @@ const App = struct {
     cleaner: ?storage_cleanup.Cleaner = null,
     /// Null when there was no memory to decide with. Outlives `control`.
     sharing: ?*shared_sessions.Decision = null,
+    /// Set with Product Control's port, which it is the context of.
+    new_task_sharing: ?shared_sessions.ForNewTasks = null,
     unmade_check: ?unmade_sessions.Check = null,
     late_sharing: ?late_sharing.LateSharing = null,
     /// The previous launch's crash summary, handed to feedback at start.
@@ -661,7 +663,9 @@ const App = struct {
         self.startCleaner(control_storage);
         if (self.sharing) |decision| {
             decision.notify(self.agent_events.notifier());
-            control_storage.setSharingPort(.{ .context = decision, .new_task_root_fn = shared_sessions.Decision.newTaskRoot, .not_shared = decision.shownReason(), .folder = decision.folder(), .directory = decision.directoryNames() });
+            self.new_task_sharing = .{ .decision = decision, .settings = self.settings.? };
+            const new_tasks = &self.new_task_sharing.?;
+            control_storage.setSharingPort(.{ .context = new_tasks, .new_task_root_fn = shared_sessions.ForNewTasks.root, .not_shared = new_tasks.notShared(), .folder = decision.folder(), .directory = decision.directoryNames() });
             unmade_sessions.Check.start(&self.unmade_check, std.heap.c_allocator, self.io, decision, control_storage, self.agent_events.notifier());
             if (self.execution) |owner| self.late_sharing = .{ .io = self.io, .decision = decision, .execution = .of(owner), .wake = self.agent_events.notifier() };
         }
@@ -937,10 +941,13 @@ const App = struct {
         if (change.display_language) |language| candidate.display_language = settingsLanguage(language);
         if (change.automatic_error_reports) |value| candidate.automatic_error_reports = value;
         if (change.model_setup_introduced) |value| candidate.model_setup_introduced = value;
+        if (change.share_new_tasks) |value| candidate.share_new_tasks = value;
         store.commit(candidate) catch |err| {
             store.recordCommitFailure(.update, err);
             return false;
         };
+        // The view tells it: it is brought up to date on the next pass.
+        if (change.share_new_tasks != null) _ = self.agent_events.notifier().notify();
         return true;
     }
     /// Main thread: reads the platform credential store.
@@ -1538,7 +1545,7 @@ const App = struct {
             control.expireMcpCatalog();
             control.expireSkillCatalogs();
         };
-        if (self.sharing) |decision| control.setSharedFolder(decision.shownReason(), decision.folder(), decision.directoryNames());
+        if (self.new_task_sharing) |*new_tasks| control.setSharedFolder(new_tasks.notShared(), new_tasks.decision.folder(), new_tasks.decision.directoryNames());
         self.agent_events.drain(control.agentEventConsumer());
         // After the drain, so whatever a dead process sent is applied before
         // its Sessions are given up.

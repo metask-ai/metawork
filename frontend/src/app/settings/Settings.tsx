@@ -27,7 +27,7 @@ import { SettingsPage } from "./SettingsPage.tsx";
  * place on the page. What comes in is what only the App holds:
  * the snapshot it renders, the one instance of the account's and the
  * models' commands, the updater, the T4 import row, the automatic
- * error reports setting, and where the page was opened for and how it
+ * error reports setting, what records whether new Tasks are shared, and where the page was opened for and how it
  * closes. The archived tasks section takes the Task list's state from the
  * TaskListProvider the App puts above the page.
  */
@@ -39,6 +39,7 @@ export function Settings({
   settingsReadFailed,
   legacyImport,
   automaticErrorReports,
+  onShareNewTasks,
   account,
   modelConfiguration,
   updates,
@@ -58,6 +59,8 @@ export function Settings({
     enabled: boolean;
     set: (enabled: boolean) => void;
   };
+  /** Records whether new Tasks are shared; false when that failed. */
+  onShareNewTasks: (share: boolean) => Promise<boolean>;
   account: AccountCommands;
   modelConfiguration: ModelConfiguration;
   updates: Updates;
@@ -94,6 +97,8 @@ export function Settings({
             <SharedFolderSetting
               shared={snapshot.newTasksShared}
               notShared={snapshot.newTasksNotShared}
+              disabled={unavailable || settingsReadFailed}
+              onShareNewTasks={onShareNewTasks}
             />
           }
           privacy={

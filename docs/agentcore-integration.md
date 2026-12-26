@@ -86,7 +86,7 @@ MetaWork 与 MetaCodes 共用会话时，两边读写同一个目录。
 目录能不能用，和新任务要不要共享，是两件事：
 
 - **目录能用**时，目录和写保护规则一律交给执行进程。已经共享的任务照常打开、续聊、接手，不搬走，不受下面这条影响。
-- **新任务**默认共享。只有 AgentCore 给出证据，说明 MetaCodes 用的不是这个目录时才不共享：`metacodes_sessions_in_use` 是 `fallback`（共享目录写不进去，已退回旧目录），或是 `confirmed`、`unverified` 但指向另一个目录（用户另设了 `METACODES_SESSIONS_DIR` 或 `METACODES_HOME`）。同一个位置的不同写法不算另一个目录。
+- **新任务**默认共享，用户可以在设置里关掉。没有关掉时，只有 AgentCore 给出证据，说明 MetaCodes 用的不是这个目录时才不共享：`metacodes_sessions_in_use` 是 `fallback`（共享目录写不进去，已退回旧目录），或是 `confirmed`、`unverified` 但指向另一个目录（用户另设了 `METACODES_SESSIONS_DIR` 或 `METACODES_HOME`）。同一个位置的不同写法不算另一个目录。
 - `unknown`、没有这个字段、没装或没运行过 MetaCodes，都不算证据，新任务照常共享。
 - 结论连同原因和 MetaCodes 实际使用的目录一起给出，本次运行期间不变。去掉那项设置并重启后，新建的任务才共享；这期间建的任务不会补上。隔离目录不看这一条。
 

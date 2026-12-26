@@ -1925,6 +1925,7 @@ export const sharedBusyReasons = [
   "migrating",
 ] as const;
 export const newTasksNotSharedReasons = [
+  "turned_off",
   "metacodes_elsewhere",
   "metacodes_fell_back",
   "network_path",

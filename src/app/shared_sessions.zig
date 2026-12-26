@@ -26,6 +26,7 @@ const thread_start = @import("metawork_thread");
 const app_identity = @import("metawork_app_identity");
 const execution_host = @import("app_execution_host");
 const data_directories = @import("data_directories.zig");
+const app_settings = @import("settings.zig");
 const volume = @import("volume.zig");
 
 /// How AgentCore names MetaWork as a session's writer.
@@ -465,6 +466,28 @@ fn finalPlace(io: std.Io, allocator: std.mem.Allocator, path: []const u8) std.me
         end = parent;
     }
 }
+
+/// What Product Control is told of the shared directory for Tasks created now.
+/// The person decides first whether they are shared at all; what was found out
+/// about the directory counts after that. A Task that is shared already does not
+/// ask here. On the main thread, as the settings are.
+pub const ForNewTasks = struct {
+    decision: *Decision,
+    settings: *const app_settings.Store,
+
+    /// `Decision.newTaskRoot`, and null without waiting where they are not to be
+    /// shared.
+    pub fn root(context: *anyopaque) ?[]const u8 {
+        const self: *const ForNewTasks = @ptrCast(@alignCast(context));
+        return if (self.settings.sharesNewTasks()) Decision.newTaskRoot(self.decision) else null;
+    }
+
+    /// `Decision.shownReason`, after the person's own.
+    pub fn notShared(self: *const ForNewTasks) ?product_control.NewTasksNotShared {
+        if (self.settings.sharesNewTasks()) return self.decision.shownReason();
+        return .{ .reason = .turned_off, .path = self.decision.directoryNames().shown() };
+    }
+};
 
 /// The window's one decision for as long as it runs. AgentCore is asked and
 /// the disk looked at on a thread of the decision's own, so neither holds the
@@ -1069,6 +1092,56 @@ test "shared sessions: the disk is looked at beside the window, and the answer i
 /// Until the decision's thread has let go, so that the test may end.
 pub fn waitForThread(decision: *Decision) void {
     while (decision.holders.load(.acquire) != 1) std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+}
+
+test "shared sessions: whether new Tasks are shared is the person's to say, and changes nothing of the directory" {
+    const fs_engine = @import("metawork_fs_engine");
+    const config_file = @import("config_file");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var engine: fs_engine.Engine = undefined;
+    engine.init(testing.io);
+    defer engine.deinit();
+    const data = try config_file.testing.Directory.of(tmp.dir);
+    var store = app_settings.openForTest(engine.files(0), data.path(), null);
+    var environment = std.process.Environ.Map.init(testing.allocator);
+    defer environment.deinit();
+    for ([_]bool{ true, false }) |local| {
+        errdefer std.debug.print("on this machine's own disk: {}\n", .{local});
+        HeldDisk.reset();
+        const decision = Decision.begin(testing.allocator, testing.io, .{
+            .kind = .development,
+            .environment = &environment,
+            .core_directory = "/data/agentcore",
+            .data_root = "/data",
+            .sink = null,
+            .limit_ms = 60_000,
+            .judge_fn = HeldDisk.judgeHeld,
+        }).?;
+        defer {
+            HeldDisk.tell(decision, local);
+            decision.release();
+        }
+        var sharing: ForNewTasks = .{ .decision = decision, .settings = &store };
+        // Turned off, nobody waits for a disk that does not answer, and it is
+        // said at once.
+        try store.commit(.{ .share_new_tasks = false });
+        try testing.expect(ForNewTasks.root(&sharing) == null);
+        try testing.expectEqual(.turned_off, sharing.notShared().?.reason);
+        HeldDisk.tell(decision, local);
+        try testing.expect(ForNewTasks.root(&sharing) == null);
+        const off = sharing.notShared().?;
+        try testing.expectEqual(.turned_off, off.reason);
+        // What is shared already goes on: the directory is what it was.
+        if (local) try testing.expectEqualStrings(decision.directoryNames().shown().?, off.path.?) else try testing.expect(off.path == null);
+        try testing.expectEqual(local, Decision.settleShared(decision) != null);
+        try testing.expectEqual(local, Decision.watchedRoot(decision) != null);
+        // Turned on, what was found out counts, from the next Task on.
+        try store.commit(.{ .share_new_tasks = true });
+        try testing.expectEqual(local, ForNewTasks.root(&sharing) != null);
+        const on = sharing.notShared();
+        if (local) try testing.expect(on == null) else try testing.expectEqual(.network_path, on.?.reason);
+    }
 }
 
 /// A disk that answers only when a test lets it.

@@ -2044,6 +2044,9 @@ pub const NewTasksNotShared = struct {
     path: ?[]const u8,
 
     pub const Reason = enum {
+        /// The person turned it off. The path is that of the Tasks shared
+        /// already.
+        turned_off,
         /// MetaCodes is set up to keep its sessions in another directory.
         metacodes_elsewhere,
         /// MetaCodes cannot write the shared directory and went back to its
@@ -13754,6 +13757,7 @@ test "a snapshot says why new Tasks are not shared only while there is something
     for ([_]struct { NewTasksNotShared, []const u8 }{
         .{ .{ .reason = .metacodes_elsewhere, .path = "/other \"place\"" }, "{\"reason\":\"metacodes_elsewhere\",\"path\":\"/other \\\"place\\\"\"}" },
         .{ .{ .reason = .metacodes_fell_back, .path = null }, "{\"reason\":\"metacodes_fell_back\",\"path\":null}" },
+        .{ .{ .reason = .turned_off, .path = "/home/u/.metask/sessions" }, "{\"reason\":\"turned_off\",\"path\":\"/home/u/.metask/sessions\"}" },
         // The reason is told also when the path cannot be.
         .{ .{ .reason = .confirming, .path = "/slow" }, "{\"reason\":\"confirming\",\"path\":\"/slow\"}" },
         .{ .{ .reason = .unconfirmed, .path = "/slow" }, "{\"reason\":\"unconfirmed\",\"path\":\"/slow\"}" },

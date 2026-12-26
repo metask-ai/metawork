@@ -25,11 +25,14 @@ const drafts = @import("metawork_product_drafts").format;
 const Allocator = std.mem.Allocator;
 
 test "released settings are kept" {
-    try expectKept("settings-1.json", struct {
+    const save = struct {
         fn save(arena: Allocator, bytes: []const u8) ![]const u8 {
             return settings.encode(arena, try settings.decode(arena, bytes));
         }
-    }.save, &.{});
+    }.save;
+    try expectKept("settings-1.json", save, &.{});
+    // And whether new Tasks are shared.
+    try expectKept("settings-share-new-tasks-1.json", save, &.{});
 }
 
 test "the released memory switch is kept" {

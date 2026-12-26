@@ -2535,7 +2535,9 @@ export const enUS = {
     "The location could not be saved. New automatic workspaces are paused until you choose a folder or restore the system default.",
   "settings.automatic_workspace.health.outcome_unknown":
     "MetaWork cannot confirm whether the location was saved. New automatic workspaces are paused; choose a folder or restore the system default.",
-  "settings.shared_folder.title": "Shared folder",
+  "settings.share_new_tasks.title": "Share new tasks with MetaCodes",
+  "settings.share_new_tasks.not_saved":
+    "The change could not be saved. Try again.",
   "settings.shared_folder.summary":
     "The conversations of new tasks are kept here too. With MetaCodes installed, you can open, continue and change them there:",
   "settings.shared_folder.keys":
@@ -2545,6 +2547,12 @@ export const enUS = {
   "settings.shared_folder.unusable": "The shared folder cannot be used now",
   "settings.new_tasks_not_shared.title":
     "New tasks are not shared with MetaCodes",
+  "settings.new_tasks_not_shared.turned_off":
+    "Off. New tasks are kept in MetaWork alone. Tasks that are shared already stay shared, and their conversations are still here:",
+  "settings.new_tasks_not_shared.turned_off_unplaced":
+    "Off. New tasks are kept in MetaWork alone. Tasks that are shared already stay shared.",
+  "settings.new_tasks_not_shared.turned_off_help":
+    "After you turn it on, new tasks are shared only while the shared folder can be used. Those created while it was off are not.",
   "settings.new_tasks_not_shared.metacodes_elsewhere":
     "As far as MetaWork can see, MetaCodes is set to keep its sessions in another folder:",
   "settings.new_tasks_not_shared.metacodes_elsewhere_help":
@@ -2759,7 +2767,7 @@ export const enUS = {
   "settings.catalog_count": "Models {models}",
   "settings.language_help": "Changes apply immediately on this device.",
   "settings.read_failed":
-    "Your saved settings cannot be read right now. Changes will not be saved, and automatic diagnostic reports stay off. The original file was not changed. Restart MetaWork to try again.",
+    "Your saved settings cannot be read right now. Changes will not be saved, and automatic diagnostic reports and “Share new tasks with MetaCodes” stay off. The original file was not changed. Restart MetaWork to try again.",
   "settings.new_task_model_invalid":
     "The previously selected model is no longer available. Choose another model before sending.",
   "settings.custom_model_add": "Add model",
@@ -3045,7 +3053,7 @@ export const enUS = {
   "config_recovery.skill_installations":
     "Skill installation records: cleared. The skill files were not changed.",
   "config_recovery.settings":
-    "Display language and other settings: back to the default. Automatic diagnostic reports are off.",
+    "Display language and other settings: back to the default. Automatic diagnostic reports and “Share new tasks with MetaCodes” are off.",
   "config_recovery.automatic_workspaces":
     "Automatic workspace location: now {path}.",
   "config_recovery.web_sites":
