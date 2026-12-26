@@ -10,6 +10,7 @@ const task_execution = @import("product_task_execution");
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const task_permission = @import("permission.zig");
+const holding = @import("holding.zig");
 const failUiRequestIdentityCollision = runtime.failUiRequestIdentityCollision;
 const pushUiRecord = runtime.pushUiRecord;
 const closeReady = runtime.closeReady;
@@ -32,11 +33,15 @@ pub fn releaseIdleSession(self: *Runtime, except_task_id: ?u64, notifier: task_e
     var candidate: ?*task_state.Task = null;
     for (self.tasks) |*entry| {
         const task = entry.* orelse continue;
-        if (except_task_id == task.durable.id or !idleSessionReleasable(task)) continue;
+        if (except_task_id == task.durable.id or !idleSessionReleasable(task) or task.runtime.let_go_refused) continue;
         if (candidate == null or task.durable.recent_order < candidate.?.durable.recent_order)
             candidate = task;
     }
     const task = candidate orelse return false;
+    if (holding.holds(task)) {
+        holding.requestLetGo(task, .capacity, notifier);
+        return true;
+    }
     var access = try task.runtime.acquireAccess();
     const capabilities = access.captureRestoreInputs() catch |err| {
         access.deinit();

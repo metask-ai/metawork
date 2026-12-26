@@ -1,0 +1,378 @@
+//! What Task does for its shared conversation: the facts an opening is
+//! planned from, the one call on the Session under way, and taking over what
+//! was written elsewhere. `sharing` decides; Control carries out its actions
+//! (`shared_tasks.zig`) through these.
+
+const std = @import("std");
+const agent = @import("metawork_agent_contract");
+const task_state = @import("product_task_state");
+const task_policy = @import("product_task_policy");
+const input_queue = @import("input_queue.zig");
+const recovery_job = @import("product_task_recovery_job");
+const runtime = @import("runtime.zig");
+const Runtime = runtime.Runtime;
+const find = runtime.findTask;
+const sharing = task_state.sharing;
+const machine = sharing.machine;
+const adoption = sharing.adoption;
+const sharing_job = task_state.sharing_job;
+
+/// What is due for a Task's shared conversation.
+pub const Due = union(enum) {
+    none,
+    /// Tell `sharing`.
+    event: sharing.Event,
+    /// Start the restore that opens it.
+    open,
+    /// Write the adoption that is already applied.
+    commit,
+};
+
+/// How long an opening waits for a title MetaWork is writing into the same
+/// conversation. That takes milliseconds; nothing else ends the wait while
+/// AgentCore is there and its disk does not answer.
+pub const title_wait_ms: i64 = 5_000;
+
+/// The next thing due, taken. Main thread.
+pub fn takeDue(self: *Runtime, task_id: u64, now_ms: i64) Due {
+    const task = find(self, task_id) orelse return .none;
+    if (task.durable.shared.bindingConst() == null) return .none;
+    if (task.sharing_answer) |answer| {
+        task.sharing_answer = null;
+        return .{ .event = .{ .open_answered = answer } };
+    }
+    if (task.sharing_job) |job| if (job.done.load(.acquire)) {
+        task.sharing_job = null;
+        const work = job.work;
+        switch (job.finish()) {
+            .confirmed => |confirmed| {
+                if (confirmed.writer) |writer| task.sharing_last_writer = writer;
+                return .{ .event = .{ .confirm_answered = confirmed.answer } };
+            },
+            .turns => |value| {
+                var turns = value orelse return .{ .event = .{ .adopted = false } };
+                defer turns.deinit(self.allocator);
+                takeOver(self, task, work.turns.way, &turns) catch return .{ .event = .{ .adopted = false } };
+                task.sharing_commit_pending = true;
+            },
+        }
+    };
+    if (task.sharing_commit_pending) return .commit;
+    if (task.sharing_open_at_ms) |at| if (now_ms >= at and !waitsForTitle(task, now_ms - at)) {
+        task.sharing_open_at_ms = null;
+        // A restore would only refuse it, without saying why.
+        if (task_policy.sharedWay(task) == .checkpoint and !checkpointUsable(task))
+            return .{ .event = .{ .open_answered = .checkpoint_unusable } };
+        return .open;
+    };
+    if (task.sharing == .writer and task.sharing.writer == .syncing and now_ms >= task.sharing.writer.syncing.deadline_ms)
+        return .{ .event = .tick };
+    const letting_go = task.runtime.let_go != null or (task.sharing == .writer and task.sharing.writer == .yielding);
+    if (task.sharing == .writer and !letting_go) task.sharing_open_wanted = false;
+    if (waitingMessage(task)) |message| switch (task.sharing) {
+        .closed => return .{ .event = .{ .open = message } },
+        // Until the first look is back the message opens it: nothing is known
+        // to be new, and what is there is read under the lock.
+        .viewer => |viewer| if (viewer.opening == null) return .{ .event = .{ .open = message } },
+        .writer => {},
+    };
+    if (task.sharing_open_wanted and (task.sharing == .closed or (task.sharing == .viewer and task.sharing.viewer.opening == null))) {
+        task.sharing_open_wanted = false;
+        return .{ .event = .{ .open = null } };
+    }
+    return .none;
+}
+
+/// While AgentCore writes MetaWork's own title into the conversation it says that
+/// somebody has it, and the message would come back for nobody's sake. An
+/// archive or a deletion is no reason to wait: no message is for those.
+fn waitsForTitle(task: *const task_state.Task, waited_ms: i64) bool {
+    const asking = task.shared_progress.asking orelse return false;
+    return asking.change == .rename and waited_ms < title_wait_ms;
+}
+
+fn waitingMessage(task: *const task_state.Task) ?machine.MessageId {
+    for (task.input_submissions.items) |*record| if (record.state == .waiting)
+        return std.hash.Wyhash.hash(0, record.submission.operationId());
+    return null;
+}
+
+/// The folders the history knows were there: some Task has something saved in
+/// each. As they were spelled then; whether one is the folder in use, the disk
+/// says (`agent.saved_change.sameDirectory`).
+pub fn foldersUsed(self: *const Runtime, arena: std.mem.Allocator) std.mem.Allocator.Error![]const []const u8 {
+    var folders: std.ArrayList([]const u8) = .empty;
+    each: for (self.tasks) |entry| if (entry) |task| {
+        const saved = task.durable.shared.bindingConst() orelse continue;
+        if (!saved.published) continue;
+        for (folders.items) |known| if (agent.saved_change.spelledAlike(known, saved.root)) continue :each;
+        try folders.append(arena, try arena.dupe(u8, saved.root));
+    };
+    return folders.toOwnedSlice(arena);
+}
+
+/// What a restore's worker tells from whether the folder may still be made.
+/// Null when it may not whatever the disk says: something was said in the Task.
+pub fn folderHistory(self: *const Runtime, task: *const task_state.Task, io: ?std.Io) std.mem.Allocator.Error!?recovery_job.FolderHistory {
+    const binding = task.durable.shared.bindingConst() orelse return null;
+    const looks_with = io orelse return null;
+    if (task_policy.anythingSaid(task)) return null;
+    var arena: std.heap.ArenaAllocator = .init(self.allocator);
+    errdefer arena.deinit();
+    const root = try arena.allocator().dupe(u8, binding.root);
+    const used = try foldersUsed(self, arena.allocator());
+    return .{ .io = looks_with, .root = root, .used = used, .arena = arena.state };
+}
+
+/// How the conversation is opened, from what is stored and the last look.
+pub fn planOpening(self: *const Runtime, task_id: u64, from_copy: bool) sharing.opening.Plan {
+    const task = runtime.findTaskConst(self, task_id) orelse return .not_shared;
+    const binding = task.durable.shared.bindingConst() orelse return .not_shared;
+    if (task.sharing != .viewer) return .not_shared;
+    const viewer = &task.sharing.viewer;
+    return sharing.opening.plan(.{
+        .binding = binding,
+        .has_checkpoint = task.durable.checkpoint != null,
+        .all_saved = allSaved(task),
+        .from_copy = from_copy,
+        .begun = task_policy.anythingSaid(task),
+        .observation = machine.observationOf(viewer, binding.published),
+        .shown = viewer.shown,
+    });
+}
+
+/// Every Run that ended is known to be in the shared copy, but for what an
+/// edited message there replaced and what AgentCore took nothing of in.
+pub fn allSaved(task: *const task_state.Task) bool {
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        if (run.refusedInput() == null and run.shared_copy != .saved and !task_policy.replacedInCopy(task, run)) return false;
+    };
+    return true;
+}
+
+/// The stored checkpoint is there, whole, the one the history names, and of
+/// the conversation the Task shares.
+pub fn checkpointUsable(task: *const task_state.Task) bool {
+    const record = task.durable.checkpoint orelse return false;
+    const binding = task.durable.shared.bindingConst() orelse return false;
+    if (!std.mem.eql(u8, record.session.logical_session_id, &binding.session_id)) return false;
+    return task.durable.checkpoint_anchor == .available and task_policy.checkpointMatchesCurrentHistory(task, record);
+}
+
+pub fn openAt(self: *Runtime, task_id: u64, at_ms: i64) void {
+    const task = find(self, task_id) orelse return;
+    task.sharing_open_at_ms = at_ms;
+}
+
+pub const StartError = error{ UnknownTask, SessionClosing, RuntimeShuttingDown, Busy, OutOfMemory, ThreadUnavailable };
+
+/// Asks AgentCore who wrote the conversation last, and whether what is on
+/// screen is what is on disk.
+pub fn startConfirm(self: *Runtime, task_id: u64, shown: sharing.ContentId, agent_runtime: agent.RuntimePort) StartError!void {
+    const task = find(self, task_id) orelse return error.UnknownTask;
+    const binding = task.durable.shared.bindingConst() orelse return error.UnknownTask;
+    const workspace = try self.allocator.dupe(u8, task.durable.workspace_root);
+    errdefer self.allocator.free(workspace);
+    return start(self, task_id, .{ .confirm = .{ .shown = shown, .session_id = binding.session_id, .workspace = workspace } }, agent_runtime);
+}
+
+/// Reads where the turns begin that `takeOver` sorts. `confirmed` is the
+/// version AgentCore has just found on disk.
+pub fn startAdoption(self: *Runtime, task_id: u64, way: sharing.opening.Way, confirmed: sharing.ContentId, agent_runtime: agent.RuntimePort) StartError!void {
+    const task = find(self, task_id) orelse return error.UnknownTask;
+    const binding = task.durable.shared.bindingConst() orelse return error.UnknownTask;
+    return start(self, task_id, .{ .turns = .{
+        .session_id = binding.session_id,
+        .from = if (binding.own) |own| own.count else 0,
+        .tail_digest = if (binding.own) |own| own.tail_digest else null,
+        .last_turn = lastTurn(task),
+        .way = way,
+        .confirmed = confirmed,
+    } }, agent_runtime);
+}
+
+fn start(self: *Runtime, task_id: u64, work: sharing_job.Work, agent_runtime: agent.RuntimePort) StartError!void {
+    const task = find(self, task_id) orelse return error.UnknownTask;
+    if (task.sharing_job != null) return error.Busy;
+    var access = task.runtime.acquireAccess() catch |err| return switch (err) {
+        error.RuntimeShuttingDown => error.RuntimeShuttingDown,
+        else => error.SessionClosing,
+    };
+    errdefer access.deinit();
+    var lease = task.runtime.worker_leases.acquire() catch return error.Busy;
+    errdefer lease.deinit();
+    const job = try self.allocator.create(sharing_job.Job);
+    errdefer self.allocator.destroy(job);
+    job.* = .{
+        .allocator = self.allocator,
+        .agent_runtime = agent_runtime,
+        .access = access,
+        .lease = lease.take(),
+        .work = work,
+    };
+    job.thread = std.Thread.spawn(.{}, sharing_job.Job.run, .{job}) catch {
+        lease = job.lease.take();
+        return error.ThreadUnavailable;
+    };
+    task.sharing_job = job;
+}
+
+/// Sorts the conversation into what is MetaWork's own and what is not, and
+/// records it. Applied as a whole or not at all: `Unstorable` when the history
+/// could not keep it. The history is written for every Task at once, so what one
+/// of them could not keep would hold back all the others.
+pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way, turns: *const agent.SavedTurns) (std.mem.Allocator.Error || error{Unstorable})!void {
+    const allocator = self.allocator;
+    const binding = task.durable.shared.binding() orelse return;
+    const edit = if (way == .transcript) editWrittenLater(task, binding, turns) else null;
+    var runs: std.ArrayList(adoption.OwnRun) = .empty;
+    defer runs.deinit(allocator);
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        // One still waiting to be sent has no place yet.
+        const terminal = task_state.terminalPayload(run) orelse continue;
+        // Nor has one that AgentCore did not take in, ever.
+        if (run.refusedInput() != null) continue;
+        // Nor has one that was edited away. The checkpoint has the edit from
+        // when it was taken, the shared copy from when that was written.
+        if (if (way == .transcript) task_policy.replacedInCopy(task, run) else task_policy.runSuperseded(task, run)) continue;
+        if (edit) |by| if (run.superseded_by_run_id == by.id) continue;
+        try runs.append(allocator, .{
+            .id = run.id,
+            .at = if (run.conversation_position) |position| position -| 1 else null,
+            .input = inputDigest(run),
+            .retries = run.input == .retry,
+            .finished = terminal.phase != .interrupted,
+            .covered = run.coverage == .covered,
+            .copy = run.shared_copy,
+        });
+    };
+    std.mem.sort(adoption.OwnRun, runs.items, {}, struct {
+        fn earlier(_: void, left: adoption.OwnRun, right: adoption.OwnRun) bool {
+            return left.id < right.id;
+        }
+    }.earlier);
+    const seen = try allocator.alloc(adoption.Turn, turns.turns.len);
+    defer allocator.free(seen);
+    for (seen, turns.turns) |*target, turn| target.* = .{ .at = turn.at, .input = turn.input };
+    const own_count = if (edit) |by| by.conversation_position.? - 1 else if (binding.own) |own| own.count else 0;
+    var result = try adoption.adopt(allocator, .{
+        .way = way,
+        .runs = runs.items,
+        .own_count = own_count,
+        .own_tail = tail: {
+            if (edit != null) break :tail .unknown;
+            const own = binding.own orelse break :tail .same;
+            const expected = own.tail_digest orelse break :tail .unknown;
+            const found = turns.before_digest orelse break :tail .changed;
+            break :tail if (std.mem.eql(u8, &expected, &found)) .same else .changed;
+        },
+        .count = turns.count,
+        .turns = seen,
+        .last_writer = task.sharing_last_writer,
+        .placed_after = if (task.durable.foreign_segments.getLastOrNull()) |last| last.after_run_id orelse 0 else 0,
+        .placed_to = if (task.durable.foreign_segments.getLastOrNull()) |last| last.last_message +| 1 else 0,
+    });
+    defer result.deinit(allocator);
+    const kept = if (result.drop_segments) 0 else task.durable.foreign_segments.items.len;
+    if (kept + result.segments.len > task_state.shared_session.max_segments) return error.Unstorable;
+    var before = if (kept == 0) null else task.durable.foreign_segments.getLast();
+    for (result.segments) |segment| {
+        if (!segment.valid(before)) return error.Unstorable;
+        before = segment;
+    }
+    try task.durable.foreign_segments.ensureUnusedCapacity(allocator, result.segments.len);
+    // What fails has failed; from here on everything is taken.
+    if (turns.count != 0 or way != .fresh)
+        try binding.setOwn(allocator, turns.content_id.slice(), result.own_count, turns.last_digest);
+    if (result.drop_segments) task.durable.foreign_segments.clearRetainingCapacity();
+    task.durable.foreign_segments.appendSliceAssumeCapacity(result.segments);
+    for (result.marks) |mark| if (task_state.findRun(task.durable.runs, mark.run)) |run| {
+        run.shared_copy = mark.copy;
+        run.noteProjectionChange();
+        if (mark.copy == .saved) task_policy.retireReplaced(task, run);
+    };
+    if (edit) |by| task_policy.retireReplaced(task, by);
+    if (way != .fresh) binding.published = true;
+}
+
+/// What was typed reads the same in both places, pictures or not. The text of a
+/// file or a Skill is not in the history, nor is how messages that quote
+/// something were worded together.
+fn inputDigest(run: *const task_state.RunRecord) ?[32]u8 {
+    return switch (run.input) {
+        .text => |text| if (text.redacted or text.quotes.len != 0) null else agent.saved_session.textInputDigest(text.value),
+        .multimodal => |media| if (media.redacted or media.quotes.len != 0 or media.skill != null or hasFile(media.attachments)) null else agent.saved_session.textInputDigest(media.text orelse ""),
+        .retry, .skill => null,
+    };
+}
+
+/// MetaWork's own last turn in what it confirmed last. Null when that cannot be
+/// compared, and then only the last message says whether anything changed: what
+/// a file, a Skill or a quote was made of is not in the history, a masked
+/// credential is another text there, and AgentCore may put a text in the place
+/// of a picture. Null too when others wrote after it.
+pub fn lastTurn(task: *const task_state.Task) ?sharing.facts.LastTurn {
+    const binding = task.durable.shared.bindingConst() orelse return null;
+    const own = binding.own orelse return null;
+    var last: ?*const task_state.RunRecord = null;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| {
+        const at = (run.conversation_position orelse continue) -| 1;
+        if (at >= own.count or run.shared_copy != .saved or run.input == .retry or run.refusedInput() != null or task_policy.replacedInCopy(task, run)) continue;
+        if (last) |other| if (other.conversation_position.? > at) continue;
+        last = run;
+    };
+    const run = last orelse return null;
+    const at = run.conversation_position.? - 1;
+    if (task.durable.foreign_segments.getLastOrNull()) |segment| if (at <= segment.last_message) return null;
+    if (run.input == .multimodal and run.input.multimodal.attachments.len != 0) return null;
+    return .{ .at = at, .input = inputDigest(run) orelse return null };
+}
+
+/// The edit whose rewind AgentCore could not write at first, and wrote as the
+/// Session closed: the history never heard of that. The copy ends where the
+/// edited message was to be, or goes on with it.
+fn editWrittenLater(task: *const task_state.Task, binding: *const task_state.shared_session.Binding, turns: *const agent.SavedTurns) ?*const task_state.RunRecord {
+    const own = binding.own orelse return null;
+    if (turns.count >= own.count) if (own.tail_digest) |expected| if (turns.before_digest) |found|
+        if (std.mem.eql(u8, &expected, &found)) return null;
+    var latest: u64 = 0;
+    for (task.durable.runs) |*entry| if (entry.*) |*run| if (!task_policy.replacedInCopy(task, run)) {
+        latest = @max(latest, run.superseded_by_run_id orelse 0);
+    };
+    const edit = task_state.findRunConst(task.durable.runs, latest) orelse return null;
+    const at = (edit.conversation_position orelse return null) -| 1;
+    if (at >= own.count) return null;
+    // No edit goes back past what others wrote: that one came to nothing long
+    // ago, and somebody else went back now.
+    if (task.durable.foreign_segments.getLastOrNull()) |last| if (at <= last.last_message) return null;
+    if (turns.count == at) return edit;
+    const input = inputDigest(edit) orelse return null;
+    for (turns.turns) |turn| if (turn.at == at) return if (std.mem.eql(u8, &(turn.input orelse return null), &input)) edit else null;
+    return null;
+}
+
+fn hasFile(attachments: []const task_state.AttachmentRecord) bool {
+    for (attachments) |attachment| if (attachment.kind == .file) return true;
+    return false;
+}
+
+/// The adoption is in the history, or will never be.
+pub fn finishCommit(self: *Runtime, task_id: u64) void {
+    if (find(self, task_id)) |task| task.sharing_commit_pending = false;
+}
+
+/// Gives the waiting messages back: every one, because those behind the first
+/// were written before what is there now as well. Their text stays with them.
+pub fn returnMessages(self: *Runtime, task_id: u64, to: @FieldType(machine.ReturnedMessage, "to")) void {
+    const task = find(self, task_id) orelse return;
+    if (to == .draft) task.shared_message_returned = true;
+    for (0..task.input_submissions.items.len) |index| input_queue.failWaitingInput(self, task_id, index, .{ .reason = switch (to) {
+        .draft => .conversation_moved_on,
+        .resend => .shared_conversation_unavailable,
+    } });
+}
+
+/// The user is told that the conversation goes on from the shared copy.
+pub fn noteFromCopy(self: *Runtime, task_id: u64) void {
+    if (find(self, task_id)) |task| task.sharing_from_copy = true;
+}

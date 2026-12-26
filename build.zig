@@ -3471,6 +3471,16 @@ fn wireAgentCore(
     task_recovery_job.addImport("product_task_checkpoint_store", checkpoint_store);
     task_recovery_job.addImport("product_task_execution_binding", owned_task_execution);
     task_recovery_job.addImport("product_task_worker_lease", task_worker_lease);
+    task_recovery_job.addImport("product_task_sharing", task_sharing);
+    const task_sharing_job = b.createModule(.{
+        .root_source_file = b.path("src/product/task/sharing_job.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    task_sharing_job.addImport("metawork_agent_contract", agent_contract);
+    task_sharing_job.addImport("product_task_agent_session", task_agent_session);
+    task_sharing_job.addImport("product_task_worker_lease", task_worker_lease);
+    task_sharing_job.addImport("product_task_sharing", task_sharing);
     task_recovery_job.addImport(
         "product_agent_protocol_adapter",
         product_agent_protocol_adapter,
@@ -3492,6 +3502,10 @@ fn wireAgentCore(
     task_state.addImport("metawork_product_instructions", product_instructions);
     task_state.addImport("metawork_product_models_contract", models_contract);
     task_state.addImport("product_task_checkpoint_record", checkpoint_record);
+    task_state.addImport("product_task_shared_session", shared_session);
+    task_state.addImport("product_task_sharing", task_sharing);
+    task_state.addImport("product_task_sharing_job", task_sharing_job);
+    task_attachment.addImport("product_task_sharing", task_sharing);
     task_state.addImport("product_task_attachment", task_attachment);
     task_state.addImport("product_task_deletion", task_deletion);
     task_state.addImport("product_task_recovery", task_recovery);
@@ -3510,6 +3524,7 @@ fn wireAgentCore(
     task_persistence.addImport("product_task_terminal", task_terminal);
     task_persistence.addImport("metawork_agent_contract", agent_contract);
     task_persistence.addImport("product_task_checkpoint_record", checkpoint_record);
+    task_persistence.addImport("product_task_shared_session", shared_session);
     task_persistence.addImport("product_task_checkpoint_store", checkpoint_store);
     task_persistence.addImport("product_task_state", task_state);
     product_control_history_schema.addImport("product_task_persistence", task_persistence);
@@ -3522,6 +3537,7 @@ fn wireAgentCore(
     task_policy.addImport("product_task_state", task_state);
     task_policy.addImport("product_task_attachment", task_attachment);
     task_policy.addImport("product_task_recovery", task_recovery);
+    task_policy.addImport("product_task_sharing", task_sharing);
     task_policy.addImport("product_task_checkpoint_record", checkpoint_record);
     const task_approval_job = b.createModule(.{
         .root_source_file = b.path("src/product/task/approval_job.zig"),
@@ -3564,6 +3580,7 @@ fn wireAgentCore(
     task_runtime.addImport("product_task_attachment", task_attachment);
     task_runtime.addImport("product_task_deletion", task_deletion);
     task_runtime.addImport("product_task_recovery", task_recovery);
+    task_runtime.addImport("product_task_sharing", task_sharing);
     task_runtime.addImport("product_task_agent_session", task_agent_session);
     task_runtime.addImport("product_task_execution_binding", owned_task_execution);
     task_runtime.addImport("product_task_worker_lease", task_worker_lease);
@@ -3594,6 +3611,7 @@ fn wireAgentCore(
     task_view.addImport("product_task_view_contract", task_view_contract);
     const task_view_fixture = b.addOptions();
     task_view_fixture.addOption([]const u8, "interrupted_compact", @embedFile("frontend/src/contracts/__fixtures__/compact-interrupted.fixture"));
+    task_view_fixture.addOption([]const u8, "shared_segments", @embedFile("frontend/src/contracts/__fixtures__/shared-segments.fixture"));
     task_view_fixture.addOption([]const u8, "multimodal_skill_input", @embedFile("frontend/src/contracts/__fixtures__/multimodal-skill-input.fixture"));
     task_view_fixture.addOption([]const u8, "quoted_input", @embedFile("frontend/src/contracts/__fixtures__/quoted-input.fixture"));
     task_view_fixture.addOption([]const u8, "permission_sensitive_read", @embedFile("frontend/src/contracts/__fixtures__/permission-sensitive-read.fixture"));
@@ -3611,6 +3629,7 @@ fn wireAgentCore(
     task_view.addImport("product_task_policy", task_policy);
     task_view.addImport("product_task_terminal", task_terminal);
     task_view.addImport("product_task_recovery", task_recovery);
+    task_view.addImport("product_task_sharing", task_sharing);
     task_runtime.addImport("product_task_view", task_view);
     const product_task = b.createModule(.{
         .root_source_file = b.path("src/product/task.zig"),
@@ -3619,6 +3638,7 @@ fn wireAgentCore(
     });
     product_task.addImport("product_task_persistence", task_persistence);
     product_task.addImport("product_task_checkpoint_store", checkpoint_store);
+    product_task.addImport("product_task_sharing", task_sharing);
     product_task.addImport("product_task_file_change_store", file_change_store);
     product_task.addImport("product_task_execution_binding", owned_task_execution);
     product_task.addImport("product_task_agent_session", task_agent_session);

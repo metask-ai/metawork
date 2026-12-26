@@ -17,6 +17,7 @@ const OperationEffects = runtime.OperationEffects;
 const Leaves = runtime.Leaves;
 const protocol = @import("protocol.zig");
 const office_request = @import("office_request.zig");
+const shared_changes = @import("shared_changes.zig");
 const beginDetach = @import("session.zig").beginDetach;
 const DurableCommit = runtime.DurableCommit;
 const ControlError = runtime.ControlError;
@@ -57,8 +58,10 @@ pub fn requestDeletion(self: *Runtime, task_id: u64) DeletionError!bool {
         .deleting => return false,
         else => return error.TaskBusy,
     };
+    if (!shared_changes.mayDelete(task)) return error.TaskBusy;
     task.runtime.permission_review.invalidate();
     task.deletion = .deleting;
+    shared_changes.noteDeletionRequested(task);
     office_request.withdraw(task);
     _ = self.cancelWaitingInputs(task_id, .continuation_cancelled, .all);
     _ = self.cancelInputContinuation(task_id, null, .continuation_cancelled);
@@ -72,7 +75,8 @@ pub fn requestDeletion(self: *Runtime, task_id: u64) DeletionError!bool {
 pub fn step(self: *Runtime, task_id: u64, facts: *const protocol.TaskFacts, leaves: Leaves) protocol.Step {
     const slot = self.findIndex(task_id) orelse return .idle;
     const task = self.tasks[slot].?;
-    if (task.deletion != .deleting) return .idle;
+    // A record that is written back as it was found cannot be marked or go.
+    if (task.deletion != .deleting or task.read_only_history != null) return .idle;
     const session: task_deletion.Session = if (task.runtime.hasAttachedSession())
         .attached
     else if (task.runtime.hasClosingSession())
@@ -88,6 +92,7 @@ pub fn step(self: *Runtime, task_id: u64, facts: *const protocol.TaskFacts, leav
         .unfinalized_terminal_events = task_state.hasUnfinalizedTerminalEvents(task),
         .session = session,
         .has_live_workers = task.runtime.worker_leases.hasLive(),
+        .shared = shared_changes.deletionFacts(task),
     });
     switch (decision) {
         .wait => return .idle,
@@ -101,6 +106,14 @@ pub fn step(self: *Runtime, task_id: u64, facts: *const protocol.TaskFacts, leav
                 return .{ .progressed = .{ .pass_done = true, .removal = .{ .changed = true, .failed = .{ .task_id = task_id, .err = err } } } };
             };
             return .{ .progressed = .{ .pass_done = true, .removal = .{ .changed = true } } };
+        },
+        .commit_deletion_mark => {
+            self.removal_serial += 1;
+            task.durable.shared.binding().?.deleting = true;
+            return .{ .need = .{
+                .ticket = .{ .task_id = task_id, .unit = .deletion, .binding_epoch = task.durable.binding_epoch, .serial = self.removal_serial },
+                .work = .commit_deletion_mark,
+            } };
         },
         .commit_record_deletion => {
             if (!facts.removal.quiescent) return .idle;
@@ -120,6 +133,7 @@ pub fn step(self: *Runtime, task_id: u64, facts: *const protocol.TaskFacts, leav
 /// committed write removes the record; the blobs and references it owned go
 /// as leaf effects after.
 pub fn settle(self: *Runtime, ticket: protocol.Ticket, outcome: protocol.Outcome, leaves: Leaves) protocol.Settled {
+    if (outcome == .deletion_mark) return settleMark(self, ticket, outcome.deletion_mark);
     const held = self.held_removal.?;
     std.debug.assert(held.serial == ticket.serial and held.task.durable.id == ticket.task_id);
     self.held_removal = null;
@@ -131,7 +145,10 @@ pub fn settle(self: *Runtime, ticket: protocol.Ticket, outcome: protocol.Outcome
         },
         .committed => {
             const owns_storage = self.ownsTaskStorage(ticket.task_id);
-            const session_id = if (held.task.durable.checkpoint) |record|
+            // What AgentCore kept beside the shared copy goes by the same id.
+            const session_id = if (held.task.durable.shared.bindingConst()) |binding|
+                binding.session_id
+            else if (held.task.durable.checkpoint) |record|
                 checkpoint_record.parseSessionId(record.session.logical_session_id)
             else
                 null;
@@ -154,6 +171,32 @@ pub fn settle(self: *Runtime, ticket: protocol.Ticket, outcome: protocol.Outcome
                 .task_id = ticket.task_id,
                 .write = if (failure == .failed) .failed else .outcome_unknown,
             } } };
+        },
+    }
+}
+
+/// What the history write with a deleting Task's mark came to. The shared
+/// copy is touched only once it is known to have committed.
+fn settleMark(self: *Runtime, ticket: protocol.Ticket, result: protocol.RemovalResult) protocol.Settled {
+    const task = find(self, ticket.task_id) orelse return .{ .pass_done = true };
+    const binding = task.durable.shared.binding() orelse return .{ .pass_done = true };
+    std.debug.assert(ticket.serial == self.removal_serial and task.deletion == .deleting);
+    switch (result) {
+        .committed => {
+            task.shared_progress.deletion = .marked;
+            return .{ .pass_done = true, .removal = .{ .changed = true } };
+        },
+        // Written again on a later pass: nothing depends on it yet.
+        .writer_busy => {
+            binding.deleting = false;
+            return .{ .pass_done = true };
+        },
+        // It may be there. Once the writer has read back, it is written again.
+        .outcome_unknown => return .{ .pass_done = true },
+        .failed => {
+            binding.deleting = false;
+            task.deletion = .failed;
+            return .{ .pass_done = true, .removal = .{ .changed = true, .failed = .{ .task_id = ticket.task_id, .write = .failed } } };
         },
     }
 }
