@@ -1442,6 +1442,49 @@ test("a reply keeps its files while they cannot be read and asks again when one 
   assert.equal(asked.length, 6);
 });
 
+test("a picture whose file was found under another name is read again, and only then", async (t) => {
+  installImageEncoding(t, { decode: async () => {} });
+  const { handler } = handlerFixture();
+  let found = false;
+  let reads = 0;
+  const loadThumbnail = async () => {
+    reads++;
+    return found
+      ? { state: "ready", image: resized("menu", null), release: () => {} }
+      : { state: "missing" };
+  };
+  const group = (displayPath) =>
+    view(
+      handler,
+      createElement(ReplyImageGroup, {
+        items: [
+          {
+            target: outputTarget("a"),
+            displayPath,
+            contentVersion: "0000000000000001",
+          },
+        ],
+        enabled: true,
+        load: async () => ({ state: "missing" }),
+        loadThumbnail,
+      }),
+    );
+  const mounted = render(group("image-1.png"));
+  await waitFor(() =>
+    assert.match(mounted.container.textContent, /no longer available/),
+  );
+  await act(async () => mounted.rerender(group("image-1.png")));
+  assert.equal(reads, 1);
+  // The turn that ended followed the file: the content is the same.
+  found = true;
+  await act(async () => mounted.rerender(group("menu-1.png")));
+  await waitFor(() =>
+    assert.ok(mounted.container.querySelector(".reply-media-tile img")),
+  );
+  assert.equal(reads, 2);
+  assert.doesNotMatch(mounted.container.textContent, /no longer available/);
+});
+
 test("each available reply file opens its panel directly even when its contents cannot be previewed", async () => {
   const { handler, calls } = handlerFixture();
   const opened = [];
