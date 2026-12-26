@@ -1412,7 +1412,11 @@ test "shared sessions: a directory AgentCore did not name in time is known by ME
             .limit_ms = 20,
             .judge_fn = HeldDisk.judgeHeld,
         }).?;
-        defer decision.release();
+        defer {
+            Slow.answer.set(testing.io);
+            HeldDisk.tell(decision, true);
+            decision.release();
+        }
         // The first Run's process starts without it.
         try testing.expect(Decision.settleShared(decision) == null);
         const chose = case.named != null and std.fs.path.isAbsolute(case.named.?);
@@ -1882,7 +1886,12 @@ test "shared sessions: a directory that is or holds the data directory is not na
             .limit_ms = 20,
             .judge_fn = HeldDisk.judgeHeld,
         }).?;
-        defer decision.release();
+        // Also where this ends early: a thread left on the disk would go on in
+        // the next test that has it answer.
+        defer {
+            HeldDisk.tell(decision, false);
+            decision.release();
+        }
         HeldDisk.asked.waitUncancelable(testing.io);
         // Nobody has asked for the conclusion yet, then without the disk, and
         // with an answer that does not say where it is.
@@ -2117,8 +2126,13 @@ test "shared sessions: the window is told once there is a reason to show, and wa
             .limit_ms = 60_000,
             .judge_fn = SlowDisk.judgeLater,
         }).?;
-        defer decision.release();
         var wakes: Wakes = .{};
+        defer {
+            decision.notify(null);
+            SlowDisk.answer.set(testing.io);
+            waitForThread(decision);
+            decision.release();
+        }
         decision.notify(.{ .context = &wakes, .notify_fn = Wakes.notify });
         try testing.expect(decision.shownReason() == null);
         try testing.expect(decision.directoryNames().named == null);
@@ -2139,7 +2153,6 @@ test "shared sessions: the window is told once there is a reason to show, and wa
         const shown = decision.shownReason().?;
         try testing.expectEqual(case[1], shown.reason);
         try testing.expectEqualStrings(own, shown.path.?);
-        decision.notify(null);
     }
 }
 
