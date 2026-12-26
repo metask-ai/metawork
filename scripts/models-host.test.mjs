@@ -6,6 +6,8 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import { createElement } from "react";
 import { createServer } from "vite";
+import { decodeTaskReasoningEffortResult } from "../frontend/src/contracts/decode-contracts.ts";
+import { hostFixture } from "./test-support/host-fixture.mjs";
 import { loadSettingsPage } from "./test-support/settings-page.mjs";
 
 // The model configuration commands and the reasoning effort as the app runs
@@ -268,11 +270,17 @@ const kimi = {
 
 test("a Task's effort that could not be set while its history or its approval mode was in the way says which", async (ctx) => {
   const app = await renderModels(ctx);
-  for (const [reason, told] of [
-    ["history_busy", "model_picker.effort_history_busy"],
-    ["history_unconfirmed", "model_picker.effort_history_unconfirmed"],
-    ["approval_mode_changing", "model_picker.effort_approval_changing"],
-  ]) {
+  const told = {
+    history_busy: "model_picker.effort_history_busy",
+    history_unconfirmed: "model_picker.effort_history_unconfirmed",
+    approval_mode_changing: "model_picker.effort_approval_changing",
+  };
+  const refusals = hostFixture("refused-meanwhile").effort;
+  assert.deepEqual(
+    refusals.map(({ reason }) => reason),
+    Object.keys(told),
+  );
+  for (const refused of refusals) {
     await act(async () => {
       void app.view.result.current.effort.select(kimi, "low", "3");
     });
@@ -280,10 +288,11 @@ test("a Task's effort that could not be set while its history or its approval mo
     assert.equal(name, "tasks.setReasoningEffort");
     assert.equal(app.view.result.current.effort.pending, true);
     await act(async () =>
-      reply.resolve({ accepted: false, taskId: "3", reason }),
+      // As the Host writes it, and as the client reads that.
+      reply.resolve(decodeTaskReasoningEffortResult(refused, "3")),
     );
     await act(async () => app.refreshes.at(-1).resolve());
-    assert.equal(feedbackEntry("task-model:3")?.id, told);
+    assert.equal(feedbackEntry("task-model:3")?.id, told[refused.reason]);
     assert.equal(app.view.result.current.effort.pending, false);
   }
 });

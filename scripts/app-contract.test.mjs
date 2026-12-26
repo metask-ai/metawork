@@ -1,6 +1,10 @@
 import { decodeAppSnapshot as decodeScopedSnapshot } from "../frontend/src/contracts/decode-contracts.ts";
 import { productViewFixture } from "./test-support/product-view-fixture.mjs";
 import {
+  decodedTaskFields,
+  hostFixture,
+} from "./test-support/host-fixture.mjs";
+import {
   initialViewScope,
   modelErrorCategories,
   sharedStates,
@@ -7018,6 +7022,13 @@ test("insert, withdraw and delete results name the message and say why not", () 
       { ...identity, [done]: true, reason: null, runId: "4" },
     ])
       assert.throws(() => decode(invalid, "3", "op-1"));
+});
+
+test("nothing of what the Host says of messages it gave back, or of a conversation that is lost, is lost", () => {
+  const returned = { inputSubmissions: hostFixture("messages-returned") };
+  assert.deepEqual(decodedTaskFields(returned), returned);
+  const gone = hostFixture("conversation-lost");
+  assert.deepEqual(decodedTaskFields(gone, { atRest: true }), gone);
 });
 
 test("a message asked for in place of a Run is accepted, or says why that Run goes on", () => {

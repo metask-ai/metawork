@@ -5425,13 +5425,7 @@ pub const Dispatcher = struct {
         if (task_id == 0 or run_id == 0) return error.InvalidBridgePayload;
         try handlers.validateInputOperationId(request.operationId);
         const control = try self.requireProductControl();
-        const reason: ?[]const u8 = switch (try control.interruptWithTaskInput(task_id, run_id, request.operationId)) {
-            .accepted => null,
-            .blocked => |blocker| @tagName(blocker),
-            .run_changed => "run_changed",
-            .history_unconfirmed => "history_unconfirmed",
-            .task_unavailable => "task_unavailable",
-        };
+        const reason = interruptReason(try control.interruptWithTaskInput(task_id, run_id, request.operationId));
         self.notifyCommitted();
         return encodeQueuedInputResult(output, task_id, request.operationId, "accepted", reason);
     }
@@ -5682,13 +5676,7 @@ pub const Dispatcher = struct {
         var output: [512]u8 = undefined;
         reply.success(switch (command) {
             .select => try encodeTaskModelSelectionResult(&output, reason == null, task_id, revision, reason),
-            .effort => effort: {
-                var writer = std.Io.Writer.fixed(&output);
-                writer.print("{{\"accepted\":{},\"taskId\":\"{d}\",\"reason\":", .{ reason == null, task_id }) catch return error.NoSpaceLeft;
-                std.json.Stringify.value(reason, .{}, &writer) catch return error.NoSpaceLeft;
-                writer.writeByte('}') catch return error.NoSpaceLeft;
-                break :effort writer.buffered();
-            },
+            .effort => try encodeEffortResult(&output, task_id, reason),
         });
     }
 
@@ -8094,6 +8082,24 @@ fn encodeTaskApprovalModeResult(output: []u8, task_id: u64, revision: ?u64, reas
     return writer.buffered();
 }
 
+fn interruptReason(outcome: product_control.Runtime.InterruptOutcome) ?[]const u8 {
+    return switch (outcome) {
+        .accepted => null,
+        .blocked => |blocker| @tagName(blocker),
+        .run_changed => "run_changed",
+        .history_unconfirmed => "history_unconfirmed",
+        .task_unavailable => "task_unavailable",
+    };
+}
+
+fn encodeEffortResult(output: []u8, task_id: u64, reason: ?[]const u8) ![]const u8 {
+    var writer = std.Io.Writer.fixed(output);
+    writer.print("{{\"accepted\":{},\"taskId\":\"{d}\",\"reason\":", .{ reason == null, task_id }) catch return error.NoSpaceLeft;
+    std.json.Stringify.value(reason, .{}, &writer) catch return error.NoSpaceLeft;
+    writer.writeByte('}') catch return error.NoSpaceLeft;
+    return writer.buffered();
+}
+
 fn encodeTaskModelSelectionResult(
     output: []u8,
     accepted: bool,
@@ -9525,6 +9531,25 @@ test "Task model selection result acknowledges intent revision and preserves typ
     try std.testing.expectError(error.InvalidTaskModelSelectionResult, encodeTaskModelSelectionResult(&output, true, 0, 7, null));
     try std.testing.expectError(error.InvalidTaskModelSelectionResult, encodeTaskModelSelectionResult(&output, true, 3, 0, null));
     try std.testing.expectError(error.InvalidTaskModelSelectionResult, encodeTaskModelSelectionResult(&output, false, 3, 7, "persistence_failed"));
+}
+
+test "what is refused while the history or the approval mode is in the way is told as the independent Renderer fixture has it" {
+    var storage: [2048]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    var output: [512]u8 = undefined;
+    const refusals = [_]anyerror{ error.HistoryBusy, error.HistoryUnconfirmed, error.ApprovalModeChanging };
+    try writer.writeAll("{\"model\":[");
+    for (refusals, 0..) |err, index| {
+        if (index != 0) try writer.writeByte(',');
+        try writer.writeAll(try encodeTaskModelSelectionResult(&output, false, 3, null, product_control.taskModelSelectionRejection(err).?));
+    }
+    try writer.writeAll("],\"effort\":[");
+    for (refusals, 0..) |err, index| {
+        if (index != 0) try writer.writeByte(',');
+        try writer.writeAll(try encodeEffortResult(&output, 3, product_control.taskModelSelectionRejection(err).?));
+    }
+    try writer.print("],\"interrupt\":{s}}}", .{try encodeQueuedInputResult(&output, 3, "queued-2", "accepted", interruptReason(.history_unconfirmed))});
+    try std.testing.expectEqualStrings(std.mem.trim(u8, @import("contract_fixture").refused_meanwhile, "\r\n"), writer.buffered());
 }
 
 test "mutation response encoders reject every inconsistent success and rejection shape" {

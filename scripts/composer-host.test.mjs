@@ -7,6 +7,10 @@ import { JSDOM } from "jsdom";
 import { createElement } from "react";
 import { createServer } from "vite";
 
+import {
+  decodedTaskFields,
+  hostFixture,
+} from "./test-support/host-fixture.mjs";
 import { productStateFixture } from "./test-support/product-view-fixture.mjs";
 
 // The Composer's commands as the whole App runs them (features/composer):
@@ -457,6 +461,17 @@ test("a model choice that waits for the Host says so on the button, which keeps 
   assert.equal(modelTrigger().textContent, shown);
   assert.ok(notices(t("mutation.reason.history_busy")) > 0, "told why");
 });
+
+for (const refused of hostFixture("refused-meanwhile").model)
+  test(`a model that is refused with ${refused.reason} says so, as the Host writes it`, async (ctx) => {
+    const app = await renderApp(ctx, { setup: secondModel });
+    await chooseModel("Second model");
+    await app.viewsRead();
+    await app.answer(command.selectModel, refused);
+    await app.viewsRead();
+    const why = t(`mutation.reason.${refused.reason}`);
+    await waitFor(() => assert.ok(notices(why) > 0, why));
+  });
 
 test("a file can be taken out of the draft while a model choice waits for the Host", async (ctx) => {
   const app = await renderApp(ctx, {
@@ -987,42 +1002,37 @@ test("an edit that can replace nothing any more comes back to the input, and the
 });
 
 test("messages whose model was not taken come back to the input in their order, and it says that nothing was sent", async (ctx) => {
-  const waited = (operationId, input) => ({
-    submission: {
-      operationId,
-      receivedAtUnixMs: null,
-      presentationOrder: null,
-      anchorRunId: "9",
-      afterOutputCount: 0,
-    },
-    input,
-    state: "failed",
-    reason: "model_not_changed",
-    retryAvailable: true,
-  });
+  // Two of them as the Host writes them, and as the connection reads that.
+  const [one, two] = decodedTaskFields({
+    inputSubmissions: hostFixture("messages-returned"),
+  }).inputSubmissions;
   const text = (value) => ({ kind: "text", text: value, redacted: false });
   const app = await renderApp(ctx, {
     files: true,
     setup: (task) => {
       task.runs = [finishedRun({ id: "9", input: text("before") })];
       task.inputSubmissions = [
-        waited("one", text("first")),
-        waited("file", {
-          kind: "multimodal",
-          text: "with a file",
-          redacted: false,
-          skill: null,
-          attachments: [
-            {
-              kind: "file",
-              displayName: "one.txt",
-              sizeBytes: "3",
-              redacted: false,
-              canReference: false,
-            },
-          ],
-        }),
-        waited("two", text("second")),
+        one,
+        {
+          ...one,
+          submission: { ...one.submission, operationId: "file" },
+          input: {
+            kind: "multimodal",
+            text: "with a file",
+            redacted: false,
+            skill: null,
+            attachments: [
+              {
+                kind: "file",
+                displayName: "one.txt",
+                sizeBytes: "3",
+                redacted: false,
+                canReference: false,
+              },
+            ],
+          },
+        },
+        two,
       ];
     },
   });
@@ -1077,21 +1087,12 @@ test("an edit whose model was not taken comes back to the input, and it says tha
           input: { kind: "text", text: "as it was", redacted: false },
         }),
       ];
-      task.inputSubmissions = [
-        {
-          submission: {
-            operationId: "edit",
-            receivedAtUnixMs: null,
-            presentationOrder: null,
-            anchorRunId: "9",
-            afterOutputCount: 0,
-          },
-          input: { kind: "text", text: "as it was edited", redacted: false },
-          state: "failed",
-          reason: "edit_model_not_changed",
-          retryAvailable: true,
-        },
-      ];
+      // As the Host writes it, and as the connection reads that.
+      task.inputSubmissions = decodedTaskFields({
+        inputSubmissions: hostFixture("messages-returned"),
+      }).inputSubmissions.filter(
+        ({ reason }) => reason === "edit_model_not_changed",
+      );
     },
   });
   await app.answer(fileCommand.draftsDescribe, {

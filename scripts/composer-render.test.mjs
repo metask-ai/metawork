@@ -7,6 +7,10 @@ import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
+import {
+  decodedTaskFields,
+  hostFixture,
+} from "./test-support/host-fixture.mjs";
 
 const vite = await createServer({
   root: join(process.cwd(), "frontend"),
@@ -1336,8 +1340,12 @@ test("a Conversation that is lost says so in the Composer, and one that only can
     render({ unavailable: true, unavailableReason }).match(
       /<textarea[^>]*>/,
     )?.[0] ?? "";
-  assert.match(placeholder("conversation_lost"), lost);
-  assert.doesNotMatch(placeholder("conversation_lost"), /right now/);
+  const { continuationUnavailableReason: reported } = decodedTaskFields(
+    hostFixture("conversation-lost"),
+    { atRest: true },
+  );
+  assert.match(placeholder(reported), lost);
+  assert.doesNotMatch(placeholder(reported), /right now/);
   for (const reason of [
     "checkpoint_unavailable",
     "persistence_unavailable",

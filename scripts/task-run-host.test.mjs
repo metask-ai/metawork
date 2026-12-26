@@ -8,6 +8,7 @@ import { createElement } from "react";
 import { createServer } from "vite";
 
 import { decodeAppSnapshot } from "../frontend/src/contracts/decode-contracts.ts";
+import { hostFixture } from "./test-support/host-fixture.mjs";
 import {
   productStateFixture,
   productViewFixture,
@@ -1573,12 +1574,10 @@ test("Stop and send says why the Run goes on while the last save is unconfirmed"
   await waitFor(() =>
     assert.equal(app.named(command.interruptWithInput).length, 1),
   );
-  await app.answer(command.interruptWithInput, {
-    taskId: "3",
-    operationId: "queued-2",
-    accepted: false,
-    reason: "history_unconfirmed",
-  });
+  await app.answer(
+    command.interruptWithInput,
+    hostFixture("refused-meanwhile").interrupt,
+  );
   await screen.findAllByText(t("queue.interrupt_history_unconfirmed"));
 });
 

@@ -30546,6 +30546,32 @@ test "Product view queued recovery failure preserves the shared Session blocker 
     try std.testing.expectEqual(.session_capacity, task_policy_testing.refusalReason(error.SessionCapacity));
 }
 
+test "messages given back for a model that was not taken are told as the independent Renderer fixture has them" {
+    const allocator = std.testing.allocator;
+    var control = try testRuntime();
+    defer control.deinit();
+    const task = control.testTask(3).?;
+    const before = task.input_submissions.items.len;
+    for ([_][2][]const u8{ .{ "one", "first" }, .{ "two", "second" }, .{ "edit", "as it was edited" } }) |message|
+        _ = try control.task_runtime.receiveInput(3, message[0], .{ .text = message[1] }, control.taskRuntimeOperationEffects());
+    task.input_submissions.items[before + 2].edited_run_id = task.durable.runs[0].?.id;
+    control.task_runtime.returnInputsForModel(3);
+    for (task.input_submissions.items[before..]) |*record| {
+        // As in the fixture of a Session that did not close.
+        record.submission.received_at_unix_ms = null;
+        record.submission.presentation_order = null;
+        record.submission.anchor_run_id = null;
+        record.submission.after_output_count = 0;
+    }
+    var output: [96 * 1024]u8 = undefined;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, try control.writeViewFixture(&output, .{ .task_id = 3 }), .{});
+    defer parsed.deinit();
+    const records = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("inputSubmissions").?.array.items;
+    const told = try std.json.Stringify.valueAlloc(allocator, records[before..], .{});
+    defer allocator.free(told);
+    try std.testing.expectEqualStrings(std.mem.trim(u8, contract_fixture.messages_returned, "\r\n"), told);
+}
+
 test "Product view says where each queued message stands and what an insert would meet" {
     var control = try testRuntime();
     defer control.deinit();

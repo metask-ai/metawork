@@ -3837,7 +3837,8 @@ test "a shared Task whose checkpoint is gone goes on from the shared copy, and o
     for (gone) |path| try rig.dir.deleteFile(io, path);
     try rig.open();
 
-    const lost = "\"continuationUnavailableReason\":\"conversation_lost\"";
+    // As the Renderer's own test reads it.
+    const lost = std.mem.trim(u8, options.conversation_lost, "{}\r\n");
     const buffer = try allocator.alloc(u8, 1024 * 1024);
     defer allocator.free(buffer);
     for ([_]u64{ shared, alone }) |task_id| {
