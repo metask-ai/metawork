@@ -3230,6 +3230,8 @@ const PictureGateway = struct {
 /// `second.jpg`, one as large as a picture may be, and nothing else.
 const NamedPictures = struct {
     reads: std.atomic.Value(usize) = .init(0),
+    /// The Host does not know where the shared sessions are.
+    unlocated: std.atomic.Value(bool) = .init(false),
 
     fn reader(self: *NamedPictures) agent.view_image.Reader {
         return .{ .context = self, .read_fn = read };
@@ -3238,6 +3240,7 @@ const NamedPictures = struct {
     fn read(context: *anyopaque, allocator: std.mem.Allocator, path: []const u8, _: *const agent.CompletionCancellation) agent.view_image.Read {
         const self: *NamedPictures = @ptrCast(@alignCast(context));
         _ = self.reads.fetchAdd(1, .monotonic);
+        if (self.unlocated.load(.acquire)) return .{ .failed = .shared_sessions_unlocated };
         if (std.mem.eql(u8, path, "largest.png")) {
             const bytes = allocator.alloc(u8, 4 * 1024 * 1024) catch return .{ .failed = .{ .size_limit = .resource } };
             @memset(bytes, 'x');
@@ -3273,18 +3276,25 @@ test "GenerateImage sends the pictures a call names, in order, through the execu
     const pid = execution.current.?.host.pid;
     var gateway: PictureGateway = .{ .harness = &h };
     var files: NamedPictures = .{};
-    for ([_]struct { names: []const u8, images: ?agent.view_image.Reader, requests: usize, shown: []const u8 }{
+    for ([_]struct { names: ?[]const u8, images: ?agent.view_image.Reader, requests: usize, shown: []const u8, unlocated: bool = false }{
         .{ .names = "[\"first.png\",\"second.jpg\",\"first.png\"]", .images = files.reader(), .requests = 1, .shown = "\"images\":[\"data:image/png;base64,Zmlyc3Q=\",\"data:image/jpeg;base64,c2Vjb25k\",\"data:image/png;base64,Zmlyc3Q=\"]" },
         // One that cannot be sent: nothing is, and nothing after it is read.
         .{ .names = "[\"first.png\",\"../secret.png\",\"first.png\"]", .images = files.reader(), .requests = 1, .shown = "{\\\\\\\"status\\\\\\\":\\\\\\\"not_sent\\\\\\\",\\\\\\\"reason\\\\\\\":\\\\\\\"path_denied\\\\\\\",\\\\\\\"image\\\\\\\":2}" },
         .{ .names = "[\"1\",\"2\",\"3\",\"4\"]", .images = files.reader(), .requests = 1, .shown = "invalid_arguments" },
         .{ .names = "[\"first.png\"]", .images = null, .requests = 1, .shown = "unavailable" },
+        // The Host does not know where the shared sessions are: the model is told
+        // why, a call without pictures is as ever, and so is the next one once
+        // that is known.
+        .{ .names = "[\"second.jpg\"]", .images = files.reader(), .requests = 1, .shown = "{\\\\\\\"status\\\\\\\":\\\\\\\"not_sent\\\\\\\",\\\\\\\"reason\\\\\\\":\\\\\\\"shared_sessions_unlocated\\\\\\\",\\\\\\\"image\\\\\\\":1,\\\\\\\"hint\\\\\\\":\\\\\\\"MetaWork could not find out where", .unlocated = true },
+        .{ .names = null, .images = files.reader(), .requests = 2, .shown = "\"kind\":\"image\"", .unlocated = true },
+        .{ .names = "[\"second.jpg\"]", .images = files.reader(), .requests = 3, .shown = "\"images\":[\"data:image/jpeg;base64,c2Vjb25k\"]" },
     }) |case| {
-        errdefer std.debug.print("pictures {s}\n", .{case.names});
+        errdefer std.debug.print("pictures {s}\n", .{case.names orelse "none"});
+        files.unlocated.store(case.unlocated, .release);
         const before = h.trace() catch |err| if (err == error.FileNotFound) try std.testing.allocator.alloc(u8, 0) else return err;
         defer std.testing.allocator.free(before);
         var text: [128]u8 = undefined;
-        const id = try route.session.prepareRunWithTools(.{ .text = try std.fmt.bufPrint(&text, "Generate the fixture image. images={s}", .{case.names}) }, gateway.input(case.images), null, null, null);
+        const id = try route.session.prepareRunWithTools(.{ .text = if (case.names) |names| try std.fmt.bufPrint(&text, "Generate the fixture image. images={s}", .{names}) else "Generate the fixture image." }, gateway.input(case.images), null, null, null);
         {
             var run = switch (route.session.beginRunOutcome(id)) {
                 .run => |run| run,
@@ -3301,7 +3311,7 @@ test "GenerateImage sends the pictures a call names, in order, through the execu
         try std.testing.expectEqual(case.requests, count(trace, "\"kind\":\"image\""));
         try std.testing.expect(std.mem.indexOf(u8, trace[before.len..], case.shown) != null);
     }
-    try std.testing.expectEqual(@as(usize, 5), files.reads.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 7), files.reads.load(.acquire));
     try std.testing.expect(route.session.closeOutcome(.session_close) == .closed);
     try port.releaseClosedSession(route.session);
     execution.shutdown();
@@ -3309,6 +3319,7 @@ test "GenerateImage sends the pictures a call names, in order, through the execu
     const log = try h.tmp.dir.readFileAlloc(io, try std.fmt.bufPrint(&filename, "execution.{d}.log", .{pid}), std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(log);
     try std.testing.expect(std.mem.indexOf(u8, log, "\"reason\":\"path_denied\",\"origin\":\"user\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "\"reason\":\"shared_sessions_unlocated\",\"origin\":\"environment\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, log, "secret.png") == null);
 }
 

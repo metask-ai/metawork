@@ -2,7 +2,8 @@
 //! originals of the attachments this Task registered, and files below its
 //! Workspace root, opened without following links. GenerateImage sends what
 //! it opens to an image model and asks nobody, so it refuses a Workspace file
-//! in a sensitive place, in every approval mode.
+//! in a sensitive place or in the shared sessions directory, in every approval
+//! mode.
 //!
 //! Long-term compatibility rule T5, registered as 读取工具认旧路径 in
 //! docs/transition-compatibility.md. When the data root moved as a whole,
@@ -55,6 +56,12 @@ pub const Notifier = struct {
     }
 };
 
+/// Asks Application for the shared sessions directory, on any thread.
+pub const SharedDirectorySource = struct {
+    context: *anyopaque,
+    ask_fn: *const fn (*anyopaque) task.SharedDirectory,
+};
+
 /// What a Run's file readers are prepared from, gathered by Product Control
 /// for the call (docs/product-architecture.md §2.6): the
 /// owners' answers and the handles the readers keep. No reader reaches
@@ -71,6 +78,8 @@ pub const Sources = struct {
     office_python: *const office_component.Runtime,
     office_jobs: ?office_component.Jobs,
     office_handoff: *office_handoff.Mailbox,
+    /// Null when nothing is shared in this run of the application.
+    shared_directory: ?SharedDirectorySource,
     notifier: Notifier,
 };
 
@@ -138,6 +147,8 @@ const Files = struct {
     decoder: attachment.ImagePreparation,
     /// Task's, which outlive the Run.
     sensitive_places: []const task.sensitive_places.Root = &.{},
+    /// Asked anew for each picture: it may be found out while the Run goes on.
+    shared_directory: ?SharedDirectorySource = null,
     credential: ?*Preparation.Credential,
     cursor_key: [32]u8,
     /// LoadPythonRuntime' answer, frozen when the Run started.
@@ -358,6 +369,21 @@ const Files = struct {
         } };
     }
 
+    /// Why no picture is taken from the file the OS names `name`, if so. The
+    /// shared sessions directory counts by the names Application has for it:
+    /// its disk may not answer, and nothing here would end that wait. While
+    /// nobody could say where it is, a Workspace that may hold it gives none.
+    fn withheld(self: *const Files, name: []const u8) ?Vision.Failure {
+        if (task.sensitive_places.holds(self.sensitive_places, name)) return .path_denied;
+        const source = self.shared_directory orelse return null;
+        const shared = source.ask_fn(source.context);
+        var storage: [2][]const u8 = undefined;
+        for (shared.names(&storage)) |directory| if (task.sensitive_places.holdsIn(directory, name)) return .path_denied;
+        const expected = shared.expected orelse return null;
+        const may_hold = task.sensitive_places.holdsIn(self.workspace, expected) or task.sensitive_places.holdsIn(expected, self.workspace);
+        return if (may_hold) .shared_sessions_unlocated else null;
+    }
+
     /// A picture for GenerateImage. Its large buffers come from `allocator`
     /// one by one, so the file is given back before the picture is encoded.
     fn readForGeneration(ctx: *anyopaque, allocator: Allocator, path: []const u8, cancel: *const agent.CompletionCancellation) Vision.Read {
@@ -372,7 +398,7 @@ const Files = struct {
         // not name is refused.
         if (!opened.original) {
             const name = agent.permission_facts.openedName(a, self.io, opened.file) catch return .{ .failed = .{ .size_limit = .resource } };
-            if (task.sensitive_places.holds(self.sensitive_places, name orelse return .{ .failed = .path_denied })) return .{ .failed = .path_denied };
+            if (self.withheld(name orelse return .{ .failed = .path_denied })) |failure| return .{ .failed = failure };
         }
         const bytes = switch (self.load(allocator, opened.file, @min(self.limit, attachment.max_generation_file_bytes), cancel)) {
             .bytes => |bytes| bytes,
@@ -434,7 +460,7 @@ pub fn prepare(sources: Sources, root: []const u8, record: *const Preparation.Ta
     const effects = sources.effects;
     const self = try sources.allocator.create(Files);
     errdefer sources.allocator.destroy(self);
-    self.* = .{ .arena = .init(sources.allocator), .io = sources.io, .workspace = undefined, .store = null, .limit = sources.attachments.maxFileBytes(), .decoder = effects.decoder, .open_file = effects.open_file, .credential = if (route != null) try execution.reader(sources.io) else null, .office_reader = effects.office_reader, .cursor_key = undefined, .sensitive_places = sensitive };
+    self.* = .{ .arena = .init(sources.allocator), .io = sources.io, .workspace = undefined, .store = null, .limit = sources.attachments.maxFileBytes(), .decoder = effects.decoder, .open_file = effects.open_file, .credential = if (route != null) try execution.reader(sources.io) else null, .office_reader = effects.office_reader, .cursor_key = undefined, .sensitive_places = sensitive, .shared_directory = sources.shared_directory };
     errdefer if (self.credential) |credential| credential.release();
     errdefer self.arena.deinit();
     const a = self.arena.allocator();
@@ -477,6 +503,24 @@ pub fn prepare(sources: Sources, root: []const u8, record: *const Preparation.Ta
             },
         } else null,
     };
+}
+
+/// What a picture is answered with while `directory` is what is known of the
+/// shared sessions; null when it is read.
+fn expectWithheld(files: *Files, directory: task.SharedDirectory, path: []const u8, withheld: ?Vision.Failure) !void {
+    const Known = struct {
+        fn ask(context: *anyopaque) task.SharedDirectory {
+            return @as(*const task.SharedDirectory, @ptrCast(@alignCast(context))).*;
+        }
+    };
+    errdefer std.debug.print("{s}, named {s}, expected {s}\n", .{ path, directory.named orelse "nothing", directory.expected orelse "nowhere" });
+    var known = directory;
+    files.shared_directory = .{ .context = &known, .ask_fn = Known.ask };
+    defer files.shared_directory = null;
+    var cancel: agent.CompletionCancellation = .{};
+    const read = Files.readForGeneration(files, std.testing.allocator, path, &cancel);
+    defer if (read == .image) std.testing.allocator.free(read.image.bytes);
+    try std.testing.expectEqual(withheld, if (read == .failed) read.failed else null);
 }
 
 pub fn testWorkspaceRead(open: Open) !void {
@@ -549,6 +593,35 @@ pub fn testWorkspaceRead(open: Open) !void {
     const viewed = Files.read(&files, a, "keys/photo.png", &cancel);
     try std.testing.expect(viewed == .image);
     a.free(viewed.image.bytes);
+    // Nor one out of the shared sessions directory in the Workspace, which a
+    // person is asked about elsewhere. What is beside that is as any other file.
+    try dir.dir.createDirPath(io, "workspace/Kept/sessions/projects");
+    for ([_][]const u8{ "workspace/Kept/sessions/projects/photo.png", "workspace/Kept/sessions-old.png" }) |path|
+        try dir.dir.writeFile(io, .{ .sub_path = path, .data = attachment.testing.png });
+    const kept = try std.fs.path.join(files.arena.allocator(), &.{ root, "Kept", "sessions" });
+    try expectWithheld(&files, .{}, "Kept/sessions/projects/photo.png", null);
+    try expectWithheld(&files, .{ .named = kept }, "Kept/sessions/projects/photo.png", .path_denied);
+    try expectWithheld(&files, .{ .named = "/elsewhere", .real = kept }, "Kept/sessions/projects/photo.png", .path_denied);
+    if (builtin.os.tag == .windows or builtin.os.tag == .macos) try expectWithheld(&files, .{ .named = kept }, "kept/SESSIONS/projects/photo.png", .path_denied);
+    try expectWithheld(&files, .{ .named = kept }, "Kept/sessions-old.png", null);
+    // All of a Workspace that is in it.
+    try expectWithheld(&files, .{ .named = root }, "Kept/sessions-old.png", .path_denied);
+    // A name nothing can be compared with holds nothing.
+    try expectWithheld(&files, .{ .named = "sessions" }, "Kept/sessions-old.png", null);
+    // Nobody could say where it is: no file of a Workspace that holds the place
+    // it is by itself, or lies in it, and any file of another. What is refused
+    // anyway is refused for its own reason.
+    const parent = std.fs.path.dirname(root).?;
+    const beside = try std.fs.path.join(files.arena.allocator(), &.{ parent, "home", ".metask", "sessions" });
+    try expectWithheld(&files, .{ .expected = kept }, "screenshot.bin", .shared_sessions_unlocated);
+    try expectWithheld(&files, .{ .expected = root }, "screenshot.bin", .shared_sessions_unlocated);
+    try expectWithheld(&files, .{ .expected = parent }, "screenshot.bin", .shared_sessions_unlocated);
+    try expectWithheld(&files, .{ .expected = beside }, "screenshot.bin", null);
+    try expectWithheld(&files, .{ .expected = kept }, "keys/photo.png", .path_denied);
+    try expectWithheld(&files, .{ .expected = kept }, "absent.png", .path_denied);
+    // An attachment's original is this Task's own wherever the directory is.
+    try expectWithheld(&files, .{ .expected = kept }, alias, null);
+    try expectWithheld(&files, .{ .named = root }, alias, null);
     var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
     const no_memory = Files.read(&files, failing.allocator(), "screenshot.bin", &cancel).failed;
     try std.testing.expect(no_memory == .size_limit);

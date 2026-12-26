@@ -1633,8 +1633,11 @@ pub const Runtime = struct {
         named: ?[]const u8 = null,
         /// Where it really is.
         real: ?[]const u8 = null,
+        /// Where it is by itself, when nobody could say where it is. Null when
+        /// that is known, and when there is none.
+        expected: ?[]const u8 = null,
 
-        /// Each name once.
+        /// Each name once; not where it is only expected.
         pub fn names(self: SharedDirectory, storage: *[2][]const u8) []const []const u8 {
             var count: usize = 0;
             for ([_]?[]const u8{ self.named, self.real }) |candidate| if (candidate) |name| {
@@ -1656,6 +1659,7 @@ pub const Runtime = struct {
             return if (std.mem.eql(u8, left, right)) named else real;
         }
 
+        /// Whether both have the same names, which is all a person is shown.
         pub fn eql(self: SharedDirectory, other: SharedDirectory) bool {
             return sameText(self.named, other.named) and sameText(self.real, other.real);
         }

@@ -72,7 +72,7 @@ MetaWork 与 MetaCodes 共用会话时，两边读写同一个目录。
 - **清理**：删除任务和启动时的清理（[Product 架构](product-architecture.md#45-checkpoint-transaction)）只删 MetaWork 自己存放长输出的目录，不碰共享会话目录，包括隔离用的那一个：里面的会话 MetaWork 的任务历史不一定认得。
 - **接回之前先问有没有被删**：用检查点接着一条已保存的会话，或用存下的编号新建会话之前，执行进程先用 `session_occupancy` 问这一条。`deleted` 为 true 就不打开，按“已在别处删除”处理；问不到也不打开，稍后再试。没有内容标识的检查点会让 AgentCore 清掉删除标记，把整份对话写回来，新建同一个编号也会清掉标记，所以由 Host 挡住。接着已保存的会话时，如果会话不在、又没有说被删，也不打开，不会重新建一条。
 - **改名、归档和删除**：没有在这个 Runtime 里打开的会话用 `transcript` 的 `rename_session`、`set_archived`、`delete_session`；打开着的只能改名，用 `session_control->rename_session`。`delete_session` 一定带 `expected_content_id`，并且只发给修订号 38 及以上的 AgentCore：更早的不认识这个字段，会直接删。`content_changed` 和 `session_open` 是同一个状态码，按返回 JSON 的 `error` 区分。AgentCore 对“没有这条会话”和“目录读不到”的回答相同，所以调用前和得到这个回答后，执行进程都要确认目录读得到、并且是绑定记录里的那一个；没有交给 AgentCore 共享目录时不调用。
-- **和 AgentCore 一致**：两边必须得到同一个目录，所以目录由 AgentCore 给出，Host 不自己推算。窗口进程在上面那条单独的线程上调用 `runtime->describe_directories`，取 `shared_sessions_root`；这次调用不需要 Runtime，也不建任何文件，窗口进程里仍然没有 AgentCore Runtime。Host 自己只看 `METASK_HOME` 有没有值，用来决定开发和自动化构建要不要用隔离目录；AgentCore 给出的来源和这一点对不上时，按不共享处理。AgentCore 会用、但 Host 交不过去的值（macOS 上不是 UTF-8 的路径、相对路径的主目录）同样不共享，不退回默认位置。
+- **和 AgentCore 一致**：两边必须得到同一个目录，所以目录由 AgentCore 给出，Host 不自己推算。窗口进程在上面那条单独的线程上调用 `runtime->describe_directories`，取 `shared_sessions_root`；这次调用不需要 Runtime，也不建任何文件，窗口进程里仍然没有 AgentCore Runtime。AgentCore 说不出时，Host 按上面“位置”的规则推算一个，只用来拦住读取，不当作共享目录使用。Host 自己只看 `METASK_HOME` 有没有值，用来决定开发和自动化构建要不要用隔离目录；AgentCore 给出的来源和这一点对不上时，按不共享处理。AgentCore 会用、但 Host 交不过去的值（macOS 上不是 UTF-8 的路径、相对路径的主目录）同样不共享，不退回默认位置。
 
 下面任何一种情况都不共享，其余功能照常，并给出原因：
 
@@ -270,13 +270,14 @@ Metask 网关在授权的并发已满时，于转发给服务商之前返回 HTT
 | 调用期限用尽；或请求已发出、结果未知，且不是 Run 停止造成的 | `timeout` |
 | `GenerateVideo` 或 `GenerateAudio` 因下述护栏未提交（`status` 为 `not_sent`） | `previous_outcome_unknown` |
 | `images` 里有一张不能用，没有发送（`status` 为 `not_sent`），`image` 是它的序号，从 1 起 | `path_denied`、`unsupported_format` 或 `size_limit` |
+| `images` 里有一张在工作区里，工作区可能包含共用的会话目录，而那个目录在哪里查不清（`status` 为 `not_sent`），`image` 同上，另带一句说明 `hint` | `shared_sessions_unlocated` |
 | 带图的请求得到 400，`error.code` 为 `unsupported_content` | `images_unsupported` |
 
 调用期限内一直因 `concurrency_limited` 未能发出的生图返回 `{"status":"not_sent","reason":"timeout"}`。
 
 `aspect_ratio` 写成 `宽:高`，两边都是正整数，从 1:8 到 8:1，只在用户要求形状时才传；写错或超出范围按 `invalid_arguments` 返回，不发送。Agent 按比例算出请求的 `size`：总像素不超过 2048×2048 并尽量接近，两边是 16 的倍数，取整后也不超出 1:8 到 8:1，如 16:9 是 `2720x1536`。不传时请求里没有 `size`，由模型决定。
 
-`images` 按顺序写 1–3 个路径，张数不对按 `invalid_arguments` 返回。能用的文件和 `ViewImage` 一样：本任务的附件原件，以及已授权工作区里的普通文件，不跟随链接；由界面进程读取，没有可用的视觉模型时也能读，定时任务同样能用。工作区文件在[敏感位置](architecture.md#6-安全边界)里的一律拒绝，不询问，完全访问模式也一样；按打开后的文件由 OS 给出的最终路径判断，拿不到就拒绝。原文件至多 40 MB。每张图都解码后重新编码，方向已转正，不带原文件的拍摄信息；总像素不超过 2048×2048、最长边不超过 2048、编码后不超过 4 MiB，先用 PNG，放不下时不透明的改用质量 92 的 JPEG，有透明的缩小后仍用 PNG。请求把它们按顺序作为 `data:` 地址放在 `images` 里；不带图时请求里没有这个字段。Agent 不判断模型收不收图，也不因此换模型。
+`images` 按顺序写 1–3 个路径，张数不对按 `invalid_arguments` 返回。能用的文件和 `ViewImage` 一样：本任务的附件原件，以及已授权工作区里的普通文件，不跟随链接；由界面进程读取，没有可用的视觉模型时也能读，定时任务同样能用。工作区文件在[敏感位置](architecture.md#6-安全边界)或和 MetaCodes [共用的会话目录](#与-metacodes-共用的会话目录)里的一律拒绝，不询问，完全访问模式也一样；按打开后的文件由 OS 给出的最终路径判断，拿不到就拒绝。共用的会话目录在哪里，每读一张图时现问窗口已有的结论，不在这时碰它所在的磁盘；没有这个目录时不影响用图。谁也说不出它在哪里时，工作区包含它的默认位置、或在默认位置里面的，工作区文件一律不取，返回 `shared_sessions_unlocated`；其他工作区照常。附件原件不受这些影响。原文件至多 40 MB。每张图都解码后重新编码，方向已转正，不带原文件的拍摄信息；总像素不超过 2048×2048、最长边不超过 2048、编码后不超过 4 MiB，先用 PNG，放不下时不透明的改用质量 92 的 JPEG，有透明的缩小后仍用 PNG。请求把它们按顺序作为 `data:` 地址放在 `images` 里；不带图时请求里没有这个字段。Agent 不判断模型收不收图，也不因此换模型。
 
 保存成功的结果带实际使用的 `model`，以及从图片字节读出的 `width` 和 `height`（按图片自带方向显示时的宽高）。
 

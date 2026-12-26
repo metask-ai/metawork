@@ -3572,7 +3572,7 @@ pub const Session = struct {
                 .provider_rejected, .invalid_response, .unsupported_output => .external_service,
                 .unavailable, .not_sent, .outcome_unknown, .download_failed => .unknown,
             },
-            image_generation.Reason => .user,
+            image_generation.Reason => if (reason == .shared_sessions_unlocated) .environment else .user,
             image_generation.OutputFailure.Code => switch (reason) {
                 .cancelled => .user,
                 .write_failed, .cleanup_incomplete => .environment,
@@ -3916,6 +3916,7 @@ pub const Session = struct {
             } },
             .failed => |failure| switch (failure) {
                 .path_denied => .{ .refused = .path_denied },
+                .shared_sessions_unlocated => .{ .refused = .shared_sessions_unlocated },
                 .unsupported_format => .{ .refused = .unsupported_format },
                 .size_limit => |source| if (source == .input) .{ .refused = .size_limit } else .{ .failed = .capacity },
                 .cancelled => .{ .failed = .cancelled },

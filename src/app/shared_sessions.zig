@@ -138,6 +138,11 @@ pub const Resolution = struct {
         /// What was asked for, for Settings to show beside the reason. Never
         /// logged. Null when there is nothing that can be shown.
         path: ?[]u8,
+        /// Where it really is, when the disk said so before it was refused.
+        real: ?[]u8 = null,
+        /// It is or holds MetaWork's data directory, and so the Workspaces
+        /// MetaWork makes for its Tasks.
+        holds_data: bool = false,
     };
 
     fn refused(allocator: std.mem.Allocator, source: Source, why: Reason, path: ?[]const u8) Resolution {
@@ -152,7 +157,7 @@ pub const Resolution = struct {
                 data_directories.freePatterns(allocator, value.closed);
                 if (value.elsewhere) |elsewhere| elsewhere.deinit(allocator);
             },
-            .unavailable => |value| if (value.path) |path| allocator.free(path),
+            .unavailable => |value| for ([_]?[]u8{ value.path, value.real }) |path| if (path) |text| allocator.free(text),
         }
         self.* = undefined;
     }
@@ -217,6 +222,18 @@ const Proposal = union(enum) {
 /// (storage_cleanup.zig); these are not.
 pub fn isolatedDirectory(allocator: std.mem.Allocator, core_directory: []const u8) std.mem.Allocator.Error![]u8 {
     return std.fs.path.join(allocator, &.{ core_directory, "shared-sessions" });
+}
+
+/// Where the shared directory is by the rule both products follow
+/// (docs/agentcore-integration.md), for when AgentCore does not say. Only to
+/// keep out of it: what is used is always AgentCore's own answer. Null without
+/// a full path.
+fn usualDirectory(allocator: std.mem.Allocator, named: ?[]const u8, user_home: ?[]const u8) std.mem.Allocator.Error!?[]u8 {
+    if (named) |home| {
+        if (!std.fs.path.isAbsolute(home) or !std.unicode.utf8ValidateSlice(home)) return null;
+        return try std.fs.path.join(allocator, &.{ home, "sessions" });
+    }
+    return try std.fs.path.join(allocator, &.{ user_home orelse return null, ".metask", "sessions" });
 }
 
 /// AgentCore's account of the directories, or a test's.
@@ -314,7 +331,12 @@ const VolumeOf = *const fn ([]const u8) volume.Kind;
 fn judge(io: std.Io, allocator: std.mem.Allocator, candidate: Candidate, places: Places, volume_of: VolumeOf) std.mem.Allocator.Error!Resolution {
     const path = candidate.path();
     return switch (try examine(io, allocator, candidate, places, volume_of)) {
-        .objection => |why| .refused(allocator, candidate, why, path),
+        .objection => |objection| {
+            var resolution: Resolution = .refused(allocator, candidate, objection.why, path);
+            resolution.outcome.unavailable.real = objection.real;
+            resolution.outcome.unavailable.holds_data = objection.holds_data;
+            return resolution;
+        },
         .closed => |patterns| {
             errdefer data_directories.freePatterns(allocator, patterns);
             return .{ .source = candidate, .outcome = .{ .shared = .{ .directory = try allocator.dupe(u8, path), .closed = patterns } } };
@@ -322,31 +344,42 @@ fn judge(io: std.Io, allocator: std.mem.Allocator, candidate: Candidate, places:
     };
 }
 
-/// The patterns that close the directory, the caller's, or why it is not
-/// shared.
-const Examined = union(enum) { closed: [][]u8, objection: Reason };
+/// The patterns that close the directory or why it is not shared; the caller's.
+const Examined = union(enum) {
+    closed: [][]u8,
+    /// The last two as `Resolution.Unavailable` has them.
+    objection: struct { why: Reason, real: ?[]u8 = null, holds_data: bool = false },
+
+    fn refusedAt(allocator: std.mem.Allocator, place: []const u8, why: Reason) std.mem.Allocator.Error!Examined {
+        return .{ .objection = .{ .why = why, .real = try allocator.dupe(u8, place) } };
+    }
+};
 
 fn examine(io: std.Io, allocator: std.mem.Allocator, candidate: Candidate, places: Places, volume_of: VolumeOf) std.mem.Allocator.Error!Examined {
     const path = candidate.path();
     // The window's answer and what the execution process is told must be one.
-    if (path.len > execution_host.max_root_bytes) return .{ .objection = .path_too_long };
-    if (onShare(path)) return .{ .objection = .network_path };
+    if (path.len > execution_host.max_root_bytes) return .{ .objection = .{ .why = .path_too_long } };
+    if (onShare(path)) return .{ .objection = .{ .why = .network_path } };
     // Windows tells a mapped drive by its letter, without asking its server.
     if (builtin.os.tag == .windows and path.len >= 2 and path[1] == ':') {
-        if (refusedVolume(volume_of(path))) |why| return .{ .objection = why };
+        if (refusedVolume(volume_of(path))) |why| return .{ .objection = .{ .why = why } };
     }
-    var place = try finalPlace(io, allocator, path) orelse return .{ .objection = .unresolved };
+    var place = try finalPlace(io, allocator, path) orelse return .{ .objection = .{ .why = .unresolved } };
     defer place.deinit(allocator);
-    if (onShare(place.path)) return .{ .objection = .network_path };
-    if (refusedVolume(volume_of(place.existing()))) |why| return .{ .objection = why };
-    if (place.path.len > execution_host.max_root_bytes) return .{ .objection = .path_too_long };
+    if (onShare(place.path)) return Examined.refusedAt(allocator, place.path, .network_path);
+    if (refusedVolume(volume_of(place.existing()))) |why| return Examined.refusedAt(allocator, place.path, why);
+    if (place.path.len > execution_host.max_root_bytes) return Examined.refusedAt(allocator, place.path, .path_too_long);
     if (candidate != .isolated) for ([_]struct { ?[]const u8, Reason }{
         .{ places.data_root, .overlaps_data },
         .{ places.installation, .overlaps_installation },
     }) |entry| {
-        var other = try finalPlace(io, allocator, entry[0] orelse continue) orelse return .{ .objection = .unresolved };
+        var other = try finalPlace(io, allocator, entry[0] orelse continue) orelse return Examined.refusedAt(allocator, place.path, .unresolved);
         defer other.deinit(allocator);
-        if (holds(place.path, other.path) or holds(other.path, place.path)) return .{ .objection = entry[1] };
+        const holds_other = holds(place.path, other.path);
+        if (!holds_other and !holds(other.path, place.path)) continue;
+        var refusal: Examined = try Examined.refusedAt(allocator, place.path, entry[1]);
+        refusal.objection.holds_data = holds_other and entry[1] == .overlaps_data;
+        return refusal;
     };
     const patterns = try patternsFor(allocator, path, place.path);
     errdefer data_directories.freePatterns(allocator, patterns);
@@ -356,8 +389,9 @@ fn examine(io: std.Io, allocator: std.mem.Allocator, candidate: Candidate, place
         .too_large => .write_rules_too_large,
     };
     if (why) |reason| {
+        const refusal: Examined = try Examined.refusedAt(allocator, place.path, reason);
         data_directories.freePatterns(allocator, patterns);
-        return .{ .objection = reason };
+        return refusal;
     }
     return .{ .closed = patterns };
 }
@@ -485,7 +519,14 @@ pub const ForNewTasks = struct {
     /// `Decision.shownReason`, after the person's own.
     pub fn notShared(self: *const ForNewTasks) ?product_control.NewTasksNotShared {
         if (self.settings.sharesNewTasks()) return self.decision.shownReason();
-        return .{ .reason = .turned_off, .path = self.decision.directoryNames().shown() };
+        return .{ .reason = .turned_off, .path = self.decision.shownDirectory() };
+    }
+
+    /// `Decision.directoryNames`, whether or not new Tasks are shared: earlier
+    /// ones are in it. On any thread.
+    pub fn directory(context: *anyopaque) product_control.SharedDirectory {
+        const self: *const ForNewTasks = @ptrCast(@alignCast(context));
+        return self.decision.directoryNames();
     }
 };
 
@@ -510,6 +551,8 @@ pub const Decision = struct {
     /// Null until AgentCore has told it. Only the thread sets it, under
     /// `mutex`.
     candidate: ?Candidate,
+    /// `usualDirectory`.
+    expected: ?[]const u8,
     data_root: []const u8,
     command_words: []const []const u8,
     mutex: std.Io.Mutex = .init,
@@ -541,6 +584,8 @@ pub const Decision = struct {
         /// build that keeps to its own sessions has them. A directory inside
         /// it needs no entry of its own.
         core_directory: []const u8,
+        /// By its canonical path; null when there is none.
+        user_home: ?[]const u8 = null,
         /// The whole data directory, only to keep the sessions apart from it.
         data_root: []const u8,
         /// Kept for as long as the program runs.
@@ -570,6 +615,8 @@ pub const Decision = struct {
         const named: ?[]const u8 = if (followedHome(inputs.kind, inputs.environment)) |value| try allocator.dupe(u8, value) else null;
         errdefer if (named) |value| allocator.free(value);
         const source = proposedSource(inputs.kind, named);
+        const expected = if (source == .isolated) null else try usualDirectory(allocator, named, inputs.user_home);
+        errdefer if (expected) |value| allocator.free(value);
         const own: ?Candidate = if (source == .isolated) .{ .isolated = try isolatedDirectory(allocator, inputs.core_directory) } else null;
         self.* = .{
             .allocator = allocator,
@@ -582,6 +629,7 @@ pub const Decision = struct {
             .source = source,
             .named = named,
             .candidate = own,
+            .expected = expected,
             .data_root = data_root,
             .command_words = inputs.command_words,
             .conclusion = null,
@@ -775,16 +823,46 @@ pub const Decision = struct {
 
     /// What the directory is called and where it is, for whoever keeps the model
     /// from reading it unasked. Waits for nothing: until there is a conclusion
-    /// there are no names, and no execution process either. One this run could
-    /// not find out about in time is named all the same, as Tasks may be in it.
+    /// there are no names, and no execution process either. One this run does
+    /// not use is named all the same, as MetaCodes may use it and Tasks may be in
+    /// it; one nobody could name is `expected` in its usual place. On any thread.
     pub fn directoryNames(self: *Decision) product_control.SharedDirectory {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const known = if (self.late) |*value| value else if (self.conclusion) |*value| value else return .{};
+        const known = if (self.late) |*value| value else if (self.conclusion) |*value| value else return .{ .expected = if (self.candidate) |candidate| candidate.path() else self.expected };
         return switch (known.outcome) {
             .shared => |value| .{ .named = value.directory, .real = known.realDirectory() },
-            .unavailable => |value| if (value.reason == .unresolved) .{ .named = value.path } else .{},
+            .unavailable => |value| switch (value.reason) {
+                // There is none, or none that has a full path.
+                .no_home, .not_absolute, .not_utf8 => .{},
+                // The data keeps its own rule, and what a Task makes in its
+                // Workspace there stays the Task's.
+                else => if (value.holds_data)
+                    .{}
+                else if (self.askedFor(value)) |name|
+                    .{ .named = name, .real = value.real }
+                else
+                    .{ .expected = self.expected },
+            },
         };
+    }
+
+    /// The directory as a person is shown it, once it is known to be usable.
+    fn shownDirectory(self: *Decision) ?[]const u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const known = if (self.late) |*value| value else if (self.conclusion) |*value| value else return null;
+        return (product_control.SharedDirectory{ .named = known.directory(), .real = known.realDirectory() }).shown();
+    }
+
+    /// The full path of a directory that is not used, as far as it was said.
+    fn askedFor(self: *const Decision, answer: Resolution.Unavailable) ?[]const u8 {
+        // AgentCore may have said it only after the limit.
+        if (self.candidate) |candidate| return candidate.path();
+        // METASK_HOME says it as well, and the answer then shows only that.
+        if (self.named != null) return self.expected;
+        const path = answer.path orelse return null;
+        return if (std.fs.path.isAbsolute(path)) path else null;
     }
 
     /// `newTasks` as Product Control asks for it: the shared directory's real
@@ -825,6 +903,7 @@ pub const Decision = struct {
         if (self.late) |*late| late.deinit(allocator);
         if (self.candidate) |candidate| allocator.free(candidate.path());
         if (self.named) |value| allocator.free(value);
+        if (self.expected) |value| allocator.free(value);
         allocator.free(self.data_root);
         allocator.destroy(self);
     }
@@ -1128,6 +1207,7 @@ test "shared sessions: whether new Tasks are shared is the person's to say, and 
         try store.commit(.{ .share_new_tasks = false });
         try testing.expect(ForNewTasks.root(&sharing) == null);
         try testing.expectEqual(.turned_off, sharing.notShared().?.reason);
+        try testing.expect(ForNewTasks.directory(&sharing).expected != null);
         HeldDisk.tell(decision, local);
         try testing.expect(ForNewTasks.root(&sharing) == null);
         const off = sharing.notShared().?;
@@ -1136,6 +1216,7 @@ test "shared sessions: whether new Tasks are shared is the person's to say, and 
         if (local) try testing.expectEqualStrings(decision.directoryNames().shown().?, off.path.?) else try testing.expect(off.path == null);
         try testing.expectEqual(local, Decision.settleShared(decision) != null);
         try testing.expectEqual(local, Decision.watchedRoot(decision) != null);
+        if (Decision.settleShared(decision)) |handed| try testing.expectEqualStrings(handed.given, ForNewTasks.directory(&sharing).named.?);
         // Turned on, what was found out counts, from the next Task on.
         try store.commit(.{ .share_new_tasks = true });
         try testing.expectEqual(local, ForNewTasks.root(&sharing) != null);
@@ -1240,6 +1321,81 @@ test "shared sessions: a disk that does not answer in time is not shared, and it
     try testing.expectEqual(@as(usize, 2), records.count);
     try records.expect(1, .@"app.shared_sessions_resolved", .info, Fields{ .source = .metask_home, .reason = null, .origin = null });
     decision.release();
+}
+
+test "shared sessions: a directory AgentCore did not name in time is known by METASK_HOME, or only expected, until it is named" {
+    const Slow = struct {
+        var answer: std.Io.Event = .unset;
+        var path: ?[]const u8 = null;
+
+        fn ask(_: ?*const anyopaque, allocator: std.mem.Allocator) agent.saved_session.DirectoriesError!agent.SessionDirectories {
+            answer.waitUncancelable(testing.io);
+            const encoded = std.json.Stringify.valueAlloc(allocator, .{
+                .shared_sessions_root = .{ .path = path orelse return error.DirectoriesUnavailable, .source = "default_shared", .@"error" = null },
+                .metacodes_sessions_root = .{ .path = null, .source = null, .@"error" = "NoStateRoot" },
+                .unmoved_legacy_sessions = "none",
+            }, .{}) catch return error.OutOfMemory;
+            defer allocator.free(encoded);
+            return agent.saved_session.decodeDirectories(allocator, encoded);
+        }
+    };
+    const home = if (builtin.os.tag == .windows) "C:\\Users\\u" else "/home/u";
+    const metask = if (builtin.os.tag == .windows) "D:\\metask" else "/drive/metask";
+    const usual = try std.fs.path.join(testing.allocator, &.{ home, ".metask", "sessions" });
+    defer testing.allocator.free(usual);
+    const chosen = try std.fs.path.join(testing.allocator, &.{ metask, "sessions" });
+    defer testing.allocator.free(chosen);
+    for ([_]struct { named: ?[]const u8, home: ?[]const u8, says: bool }{
+        .{ .named = null, .home = home, .says = true },
+        .{ .named = null, .home = home, .says = false },
+        .{ .named = null, .home = null, .says = false },
+        .{ .named = metask, .home = home, .says = false },
+        // Not a place anybody could keep out of.
+        .{ .named = "metask", .home = home, .says = false },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        HeldDisk.reset();
+        Slow.answer = .unset;
+        Slow.path = if (case.says) usual else null;
+        var environment = std.process.Environ.Map.init(testing.allocator);
+        defer environment.deinit();
+        if (case.named) |value| try environment.put("METASK_HOME", value);
+        const decision = Decision.begin(testing.allocator, testing.io, .{
+            .kind = .release,
+            .environment = &environment,
+            .describe = .{ .ask_fn = Slow.ask },
+            .core_directory = "/data/agentcore",
+            .user_home = case.home,
+            .data_root = "/data",
+            .sink = null,
+            .limit_ms = 20,
+            .judge_fn = HeldDisk.judgeHeld,
+        }).?;
+        defer decision.release();
+        // The first Run's process starts without it.
+        try testing.expect(Decision.settleShared(decision) == null);
+        const chose = case.named != null and std.fs.path.isAbsolute(case.named.?);
+        for ([_]bool{ false, true }) |said| {
+            if (said) {
+                Slow.answer.set(testing.io);
+                if (case.says) HeldDisk.asked.waitUncancelable(testing.io) else waitForThread(decision);
+            }
+            const given = decision.directoryNames();
+            try testing.expect(given.real == null);
+            if (chose or (said and case.says)) {
+                try testing.expectEqualStrings(if (chose) chosen else usual, given.named.?);
+                try testing.expect(given.expected == null);
+            } else {
+                try testing.expect(given.named == null);
+                if (case.named == null and case.home != null)
+                    try testing.expectEqualStrings(usual, given.expected.?)
+                else
+                    try testing.expect(given.expected == null);
+            }
+        }
+        HeldDisk.answer.set(testing.io);
+        waitForThread(decision);
+    }
 }
 
 test "shared sessions: an answer past the limit counts when nobody had to do without it" {
@@ -1378,8 +1534,11 @@ test "shared sessions: a directory that is, holds or lies in the data or the ins
         try testing.expectEqual(case.expected, resolution.reason());
         try testing.expectEqual(case.expected == null, resolution.directory() != null);
         // Settings can name what was refused.
-        if (case.expected != null)
-            try testing.expectEqualStrings(try std.fs.path.join(allocator, &.{ case.metask, "sessions" }), resolution.outcome.unavailable.path.?);
+        if (case.expected == null) continue;
+        try testing.expectEqualStrings(try std.fs.path.join(allocator, &.{ case.metask, "sessions" }), resolution.outcome.unavailable.path.?);
+        // Where it is stays known, and whether MetaWork's own Workspaces are in it.
+        try testing.expectEqual(case.expected.? == .unresolved, resolution.outcome.unavailable.real == null);
+        try testing.expectEqual(index < 2, resolution.outcome.unavailable.holds_data);
     }
     if (builtin.os.tag == .windows or builtin.os.tag == .macos) {
         const spelled = try std.ascii.allocUpperString(allocator, try disk.path(&.{ "elsewhere", "not-there-yet" }));
@@ -1825,11 +1984,18 @@ test "shared sessions: the window is told once there is a reason to show, and wa
         decision.notify(.{ .context = &wakes, .notify_fn = Wakes.notify });
         try testing.expect(decision.shownReason() == null);
         try testing.expect(decision.directoryNames().named == null);
+        try testing.expectEqualStrings(own, decision.directoryNames().expected.?);
         try testing.expectEqual(0, wakes.count.load(.acquire));
         SlowDisk.answer.set(testing.io);
         waitForThread(decision);
-        // A directory MetaWork does not use at all is a path like any other.
-        try testing.expectEqual(case[0] == .unresolved, decision.directoryNames().named != null);
+        // MetaCodes may use a directory MetaWork does not. Without a full path
+        // there is nothing to keep out of.
+        const given = decision.directoryNames();
+        switch (case[0]) {
+            .no_home, .not_absolute, .not_utf8 => try testing.expect(given.named == null),
+            else => try testing.expectEqualStrings(own, given.named.?),
+        }
+        try testing.expect(given.expected == null);
         try testing.expect(decision.directoryNames().real == null);
         try testing.expectEqual(1, wakes.count.load(.acquire));
         const shown = decision.shownReason().?;

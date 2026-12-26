@@ -2024,6 +2024,10 @@ pub const SharingPort = struct {
     /// The directory by its names, as long-lived as the port: a Task reads it by
     /// the rule of MetaWork's own data.
     directory: SharedDirectory = .{},
+    /// The same at the moment of the call, on any thread and waiting for
+    /// nothing. A Run asks as it reads a picture, also after the port is taken
+    /// back: the context and what it names stay until Product Control is gone.
+    directory_fn: *const fn (*anyopaque) SharedDirectory,
 };
 
 /// The shared directory, to someone whose Task is in it.
@@ -9482,6 +9486,7 @@ pub const Runtime = struct {
             .office_python = &self.office_python,
             .office_jobs = self.office_jobs,
             .office_handoff = &self.office_handoff,
+            .shared_directory = if (self.sharing_port) |port| .{ .context = port.context, .ask_fn = port.directory_fn } else null,
             .notifier = .{ .context = self.change_notifier.context, .wake = self.change_notifier.wake },
         }, root, record, execution, input, interaction, sensitive);
     }
@@ -13741,6 +13746,9 @@ test "a snapshot says why new Tasks are not shared only while there is something
         fn root(_: *anyopaque) ?[]const u8 {
             return null;
         }
+        fn directory(_: *anyopaque) SharedDirectory {
+            return .{};
+        }
     };
     const field = "newTasksNotShared";
     var control = try testRuntime();
@@ -13764,7 +13772,7 @@ test "a snapshot says why new Tasks are not shared only while there is something
         .{ .{ .reason = .network_path, .path = "/share/SECRET-KEY" }, "{\"reason\":\"network_path\",\"path\":null}" },
         .{ .{ .reason = .network_path, .path = "/" ++ "n" ** product_task.max_shared_path_bytes }, "{\"reason\":\"network_path\",\"path\":null}" },
     }) |case| {
-        control.setSharingPort(.{ .context = &context, .new_task_root_fn = Shared.root });
+        control.setSharingPort(.{ .context = &context, .new_task_root_fn = Shared.root, .directory_fn = Shared.directory });
         try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), field) == null);
         const revision = control.revision;
         control.setSharedFolder(case[0], .usable, .{});
@@ -13781,7 +13789,7 @@ test "a snapshot says why new Tasks are not shared only while there is something
     }
     // The directory was found to be gone. Application's reason goes first: with
     // that, a directory that came back changes nothing.
-    control.setSharingPort(.{ .context = &context, .new_task_root_fn = Shared.root });
+    control.setSharingPort(.{ .context = &context, .new_task_root_fn = Shared.root, .directory_fn = Shared.directory });
     control.shared_watch.folder_gone = "/drive/sessions";
     const missing = "{\"reason\":\"directory_missing\",\"path\":\"/drive/sessions\"}";
     try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), missing) != null);
@@ -13824,7 +13832,7 @@ test "a snapshot says why new Tasks are not shared only while there is something
     control.setSharedFolder(null, .usable, directory);
     control.setSharedFolder(null, .usable, .{});
     try std.testing.expectEqualDeep(SharedDirectory{}, control.task_runtime.shared_directory);
-    control.setSharingPort(.{ .context = &context, .new_task_root_fn = Shared.root, .directory = directory });
+    control.setSharingPort(.{ .context = &context, .new_task_root_fn = Shared.root, .directory_fn = Shared.directory, .directory = directory });
     try std.testing.expectEqualDeep(directory, control.task_runtime.shared_directory);
     control.setSharingPort(null);
     try std.testing.expectEqualDeep(SharedDirectory{}, control.task_runtime.shared_directory);

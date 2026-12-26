@@ -150,8 +150,20 @@ pub const Reason = enum {
     path_denied,
     unsupported_format,
     size_limit,
+    /// The picture is a file of a Workspace that may hold the sessions shared
+    /// with MetaCodes, and the Host does not know where those are. Nothing was
+    /// sent.
+    shared_sessions_unlocated,
     /// The gateway's model takes no pictures.
     images_unsupported,
+
+    /// What the model is told to do where the name alone would not say it.
+    pub fn hint(self: Reason) ?[]const u8 {
+        return switch (self) {
+            .shared_sessions_unlocated => "MetaWork could not find out where the conversations shared with MetaCodes are kept, and this workspace may contain them, so no image file of this workspace is sent. Nothing was sent or charged. An image the user attaches to a message can be used.",
+            else => null,
+        };
+    }
 };
 
 /// The gateway's error codes this codec acts on, from the error body

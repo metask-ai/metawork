@@ -1768,6 +1768,8 @@ export const enUS = {
     "Not sent: the previous video's outcome is unknown",
   "media.reason.previous_audio_unknown":
     "Not sent: the previous audio's outcome is unknown",
+  "media.reason.shared_sessions_unlocated":
+    "Not sent: couldn't find out where the shared folder is",
   "process.deliver_file.step": "Hand over",
   "process.deliver_file.count": "{n} files delivered",
   "process.deliver_file.one": "{n} file delivered",

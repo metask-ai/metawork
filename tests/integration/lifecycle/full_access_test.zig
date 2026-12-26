@@ -392,12 +392,17 @@ const Rig = struct {
         try self.control.startCustomProviders(f.models_ports.testing.files(self.configuration.path()), self.vault.capability());
     }
 
+    /// No Run reads a picture here.
+    fn nothingToRead(_: *anyopaque) control_api.SharedDirectory {
+        unreachable;
+    }
+
     /// A person is asked about each way to read the shared sessions directory,
     /// by the rule of MetaWork's data.
     fn expectSharedAsked(self: *Rig) !void {
         const directory = try std.fs.path.join(allocator, &.{ self.root, shared_home_name, ".metask", "sessions" });
         defer allocator.free(directory);
-        self.control.setSharingPort(.{ .context = self, .new_task_root_fn = notShared, .directory = .{ .named = directory, .real = directory } });
+        self.control.setSharingPort(.{ .context = self, .new_task_root_fn = notShared, .directory_fn = nothingToRead, .directory = .{ .named = directory, .real = directory } });
         defer self.control.setSharingPort(null);
         const task_id = try self.control.createTask(.{
             .workspace_root = self.workspace,

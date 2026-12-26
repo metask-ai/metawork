@@ -280,6 +280,18 @@ test("a generation's failure reads as the reason its result names, and as a plai
       "上一个视频结果未知，未重复提交",
     ],
   );
+  assert.deepEqual(
+    says({
+      status: "not_sent",
+      reason: "shared_sessions_unlocated",
+      image: 1,
+      hint: "…",
+    }),
+    [
+      "Not sent: couldn't find out where the shared folder is",
+      "未发送：查不清共享文件夹在哪里",
+    ],
+  );
   // Before the Host names reasons, after a reason this version does not
   // know, and from a result that is not readable: a plain failure.
   for (const result of [

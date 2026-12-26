@@ -303,6 +303,8 @@ const Studio = struct {
     workspace: []u8,
     /// By `Kind`.
     made: [3][]u8,
+    /// How many pictures the last request for one carried.
+    pictures_sent: std.atomic.Value(usize) = .init(0),
 
     const Kind = enum(u2) { image, audio, video };
     const kept = "https://files.example.test/sound.mp3";
@@ -403,7 +405,7 @@ const Studio = struct {
     }
 
     fn perform(context: ?*anyopaque, request: f.lifecycle.CompletionHttpRequest, _: *const f.lifecycle.CompletionCancellation, buffer: []u8) f.lifecycle.CompletionTransportError!f.lifecycle.CompletionTransportResponse {
-        const self: *const Studio = @ptrCast(@alignCast(context.?));
+        const self: *Studio = @ptrCast(@alignCast(context.?));
         const models = f.models_contract;
         if (request.stream) |stream| {
             const sound = std.mem.eql(u8, request.url, kept);
@@ -414,6 +416,7 @@ const Studio = struct {
             return .{ .status = 200, .body = &.{} };
         }
         const body = if (std.mem.eql(u8, request.url, models.metask_images_generations_url)) picture: {
+            self.pictures_sent.store(std.mem.count(u8, request.body, "\"data:image/"), .release);
             const picture = self.of(.image);
             const size = std.base64.standard.Encoder.calcSize(picture.len);
             const encoded = allocator.alloc(u8, size) catch return error.OutOfMemory;
@@ -1270,7 +1273,7 @@ const Rig = struct {
             connection = null;
             errdefer self.control.deinit();
             self.typed_history.fixture_restore = null;
-            self.control.setSharingPort(.{ .context = rig, .new_task_root_fn = newTaskRoot });
+            self.control.setSharingPort(.{ .context = rig, .new_task_root_fn = newTaskRoot, .directory_fn = directoryNow });
             if (rig.studio) |studio| studio.opens(&self.control);
             if (self.remembers) {
                 const files = self.files.files(0);
@@ -1395,6 +1398,11 @@ const Rig = struct {
     fn newTaskRoot(context: *anyopaque) ?[]const u8 {
         const self: *Rig = @ptrCast(@alignCast(context));
         return if (self.new_tasks_share) self.window_root orelse self.shared else null;
+    }
+
+    fn directoryNow(context: *anyopaque) control_api.SharedDirectory {
+        const self: *Rig = @ptrCast(@alignCast(context));
+        return .{ .named = self.shared, .real = self.shared };
     }
 
     fn watchedRoot(context: ?*anyopaque) ?[]const u8 {
@@ -3688,6 +3696,8 @@ test "a picture, a sound and a film made in a shared Task are there after a rest
     defer rig.deinit();
     Studio.main_thread = std.Thread.getCurrentId();
     rig.studio = &studio;
+    // What a picture is made from is read as Office files are.
+    rig.reads_office = true;
     try rig.restart();
     const task_id = try rig.createIn(.manual);
     const turns = [_][]const u8{ "Turn 01", "Turn 02", "Turn 03" };
@@ -3717,6 +3727,29 @@ test "a picture, a sound and a film made in a shared Task are there after a rest
         try std.testing.expectEqualStrings(path, outputs[0].locator);
         const saved = try studio.read(path);
         allocator.free(saved);
+    }
+
+    // One of them is changed into another picture. The first stays as it is, and
+    // both are there after the next start.
+    try std.testing.expectEqual(0, studio.pictures_sent.load(.acquire));
+    const change = try std.fmt.allocPrint(allocator, "{{\"prompt\":\"The same in blue.\",\"images\":[\"{s}\"]}}", .{paths[0]});
+    defer allocator.free(change);
+    try rig.provider.call("GenerateImage", change);
+    try rig.say(task_id, "Turn 05");
+    try std.testing.expectEqual(1, studio.pictures_sent.load(.acquire));
+    const changing = Rig.latestRun(rig.task(task_id));
+    try std.testing.expectEqual(1, rig.runOf(task_id, changing).outputs.items.len);
+    const changed = try allocator.dupe(u8, rig.runOf(task_id, changing).outputs.items[0].locator);
+    defer allocator.free(changed);
+    try std.testing.expect(!std.mem.eql(u8, paths[0], changed));
+    try rig.provider.expectResult(changed);
+    try rig.goesOnAfterRestart(task_id, &.{ "Turn 01", "Turn 02", "Turn 03", "Turn 04", "Turn 05" }, "Turn 06");
+    try rig.provider.expectResult(changed);
+    try std.testing.expectEqualStrings(changed, rig.runOf(task_id, changing).outputs.items[0].locator);
+    for ([_][]const u8{ paths[0], changed }) |path| {
+        const kept = try studio.read(path);
+        defer allocator.free(kept);
+        try std.testing.expectEqualSlices(u8, studio.made[0], kept);
     }
 }
 

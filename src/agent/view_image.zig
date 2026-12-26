@@ -38,6 +38,9 @@ pub const Failure = union(enum) {
     cancelled,
     invalid_arguments,
     output_limit,
+    /// Only for a picture GenerateImage names: it is in a Workspace that may
+    /// hold the shared sessions, and the Host does not know where those are.
+    shared_sessions_unlocated,
 
     pub fn origin(self: Failure) @import("metawork_log_contract").Origin {
         return switch (self) {
@@ -52,6 +55,7 @@ pub const Failure = union(enum) {
             },
             .output_limit => .internal,
             .vision_unavailable => .unknown,
+            .shared_sessions_unlocated => .environment,
         };
     }
 };

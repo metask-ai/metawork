@@ -242,6 +242,14 @@ pub fn holds(roots: []const Root, path: []const u8) bool {
     return place(.{ .roots = roots }, key) != null;
 }
 
+/// The same for one `directory`, by its path. One that cannot be compared with
+/// holds nothing, as where a tool asks a person.
+pub fn holdsIn(directory: []const u8, path: []const u8) bool {
+    var buffer: [4096]u8 = undefined;
+    const key = @import("decision.zig").pathKey(&buffer, directory, null, .{}) orelse return false;
+    return holds(&.{.{ .id = .metawork_data, .key = key }}, path);
+}
+
 /// The place a search rooted at `key` would reach: one it lies in, or one
 /// inside it.
 pub fn reachedBySearch(roots: Roots, key: []const u8) ?Id {

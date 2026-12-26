@@ -1560,6 +1560,7 @@ export const zhCN: Record<MessageId, string> = {
   "media.reason.timeout": "生成超时",
   "media.reason.previous_outcome_unknown": "上一个视频结果未知，未重复提交",
   "media.reason.previous_audio_unknown": "上一段音频结果未知，未重复提交",
+  "media.reason.shared_sessions_unlocated": "未发送：查不清共享文件夹在哪里",
   "process.deliver_file.step": "交付文件",
   "process.deliver_file.count": "交付 {n} 个文件",
   "process.deliver_file.one": "交付 {n} 个文件",

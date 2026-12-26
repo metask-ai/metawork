@@ -269,7 +269,7 @@ Product 主线程作答的 Host tool 调用（`ManageScheduledTasks`）同样在
 - AgentCore 只负责提问。是否放行由 Product 在主线程接住请求的那一点判断：判断函数是纯函数（`src/product/permission/decision.zig`），在登记、排序、通知、投影之前完成；能答的直接回答，答不了的交给审核或卡片。回答 AgentCore 时只用 `allow_once`/`deny_once`，不用 Core 的 Session grant，因为 Core 改规则或运行中切换模式时会把它们清掉。用户在卡片上选择「记住」时，记录的是 Product 自己的授权，存在历史库里，归 Task 所有。判断顺序如下，前面的先生效：
   1. 硬限制：built-in Write/Edit 写进 MetaWork 数据目录（不含其中的自动 Workspace 根目录），所有模式下都拒绝；按字面路径和 OS 解析出的最终路径各查一次；
   2. 记住的拒绝；
-  3. MetaWork 自己的常规工具（只认 Host 命名空间，同名的 MCP 或内置工具不算）：PresentFiles、LoadPythonRuntime、GenerateImage、GenerateAudio、ManageMemory，所有模式下都放行，不出卡片，不送审核，不写审计记录，只记调试日志。GenerateVideo 和 ManageMcp 的添加、删除不在其中。GenerateImage 会把用到的图片发给生图模型，读取时由 Product 拒绝敏感位置里的工作区文件，与审批模式无关；
+  3. MetaWork 自己的常规工具（只认 Host 命名空间，同名的 MCP 或内置工具不算）：PresentFiles、LoadPythonRuntime、GenerateImage、GenerateAudio、ManageMemory，所有模式下都放行，不出卡片，不送审核，不写审计记录，只记调试日志。GenerateVideo 和 ManageMcp 的添加、删除不在其中。GenerateImage 会把用到的图片发给生图模型，读取时由 Product 拒绝敏感位置和共用的会话目录里的工作区文件，与审批模式无关；
   4. 读取（Read、Grep、Glob，以及 MetaWork 自己的 ViewImage、ReadOffice）：
      - 完全访问模式下直接放行，不写审计记录（记住的拒绝在步骤 2 仍先生效）；
      - 人工审批与自动审批模式下，目标无法核对（UNC 或网络盘、设备前缀、`::$DATA` 以外的数据流、OS 拒绝解析的路径、解析出的最终路径无法规范化），交给人，不提供「记住」。本地路径经链接解析到网络共享（最终路径是 `\\?\UNC\…`）的同样算网络路径，除非 Workspace 本身就在那个共享上；
@@ -314,7 +314,7 @@ Product 主线程作答的 Host tool 调用（`ManageScheduledTasks`）同样在
   - **Agent Runtime**：给每个 Session 下发固定的 deny 规则，覆盖数据目录根下的文件，以及目录登记表（`src/app/data_directories.zig`）里除自动 Workspace 根目录外的每个目录。AgentCore 的规则里 `*` 只能是通配符、没有转义，路径里自带的 `*` 照原样下发：规则仍覆盖数据目录，也会拦下通配符能匹配到的其他路径的 Write/Edit。数据目录在网络路径上时，AgentCore 的规则表达不了：Agent 照常启动，日志记一条 `agent.write_rules_not_carried`；
   - **Product**：在回调里复核整个数据目录，去掉自动 Workspace 根目录，字面路径和最终路径都查。
   AgentCore 的规则只按字面比对路径，Windows 上不解析 8.3 短名、junction 和符号链接，这些写法可以绕过规则。非完全访问模式下，回调里的最终路径复核能补上；完全访问模式下 Write/Edit 不会回调，这一类写法和表达不了规则的数据目录都没有第二道复核。Bash 和其他工具也不在这条限制之内；
-- 和 MetaCodes [共用的会话目录](agentcore-integration.md#与-metacodes-共用的会话目录)对 built-in Write/Edit 关闭：Agent Runtime 的 deny 规则覆盖整个目录，按给出的路径和真实路径下发；规则按路径的写法比对，指向同一位置的其他写法不在规则之内；路径里自带的 `*` 也会多拦下它能匹配到的其他路径。这里没有 Product 的第二道复核，所以规则盖不住它时就不共享。读取和 MetaWork 数据目录用同一条规则：它按给出的路径和真实路径算作 `metawork_data`，别的任务的对话都在里面，所以没有例外；命令按路径的最后两级名字识别（例如 `/.metask/sessions`），`~`、变量和绝对路径开头的写法都认得出；上一级名叫 `.metask` 时，对整个上一级的命令也算（路径到 `.metask` 为止，后面没有别的名字），`.metask` 里别的目录不算。目录晚确认时从确认起生效；到时限还没确认的，读取工具先按给出的路径算。AgentCore 自己打开会话、MetaWork 自己读取别处写的内容，不经过这套规则；
+- 和 MetaCodes [共用的会话目录](agentcore-integration.md#与-metacodes-共用的会话目录)对 built-in Write/Edit 关闭：Agent Runtime 的 deny 规则覆盖整个目录，按给出的路径和真实路径下发；规则按路径的写法比对，指向同一位置的其他写法不在规则之内；路径里自带的 `*` 也会多拦下它能匹配到的其他路径。这里没有 Product 的第二道复核，所以规则盖不住它时就不共享。读取和 MetaWork 数据目录用同一条规则：它按给出的路径和真实路径算作 `metawork_data`，别的任务的对话都在里面，所以没有例外；命令按路径的最后两级名字识别（例如 `/.metask/sessions`），`~`、变量和绝对路径开头的写法都认得出；上一级名叫 `.metask` 时，对整个上一级的命令也算（路径到 `.metask` 为止，后面没有别的名字），`.metask` 里别的目录不算。目录晚确认时从确认起生效；到时限还没确认的，读取工具先按给出的路径算。目录不能共享、但知道完整路径时（在网络盘上、规则盖不住它、和安装目录重叠等），这些读取规则照样按它的路径和当时查到的真实路径算，因为 MetaCodes 可能仍在用；没有完整路径的不算；它就是或包含 MetaWork 数据目录的也不算，数据目录有自己的规则，里面自动建的 Workspace 仍归 Task 使用。AgentCore 自己打开会话、MetaWork 自己读取别处写的内容，不经过这套规则；
 - 外部依赖只从 canonical、已验证输入消费；source copy、可变版本、静默 fallback 和绕过 verifier 的替代路径均不构成有效能力；
 - Workspace、process tree、network、environment、审计、撤销或其他危险能力在各自安全 Gate 完成前，Product 与 UI 都不得声称它们可用或开放扩大 authority 的持久选择。
 
