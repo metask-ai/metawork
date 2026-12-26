@@ -627,7 +627,7 @@ pub fn testWorkspaceRead(open: Open) !void {
         var known: task.SharedDirectory = .{ .named = "Z:\\metask\\sessions", .maybe_share = maybe_share };
         files.shared_directory = .{ .context = &known, .ask_fn = askKnown };
         defer files.shared_directory = null;
-        try std.testing.expectEqual(if (maybe_share) Vision.Failure.shared_sessions_unlocated else null, files.withheld("//server/share/project/photo.png"));
+        try std.testing.expectEqual(@as(?Vision.Failure, if (maybe_share) .shared_sessions_unlocated else null), files.withheld("//server/share/project/photo.png"));
         try expectWithheld(&files, known, "screenshot.bin", null);
     }
     // A name nothing can be compared with holds nothing.
