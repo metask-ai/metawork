@@ -1245,6 +1245,9 @@ pub const CheckpointExportContext = struct {
     last_run_id: u64,
     last_compact_id: u64,
     model: []const u8,
+    /// What the Conversation is saved as is told also where no checkpoint can
+    /// be stored.
+    shared: bool = false,
 };
 
 pub const AutomaticTitleState = enum(u8) {
@@ -1305,19 +1308,51 @@ pub const SharedCopyReading = struct {
     /// Owned, and apart: every Run in memory has room for a candidate.
     content_id: []u8,
     count: u64,
-    tail_digest: ?[32]u8,
 
     /// Null for a copy that holds nothing yet, or that cannot be named, and
     /// without memory for it: the copy is then only read again.
-    pub fn from(allocator: std.mem.Allocator, content_id: ?[]const u8, count: u64, tail_digest: ?[32]u8) ?SharedCopyReading {
+    pub fn from(allocator: std.mem.Allocator, content_id: ?[]const u8, count: u64) ?SharedCopyReading {
         const text = content_id orelse return null;
         if (!shared_session.validContentId(text) or std.mem.eql(u8, text, "none")) return null;
-        return .{ .content_id = allocator.dupe(u8, text) catch return null, .count = count, .tail_digest = tail_digest };
+        return .{ .content_id = allocator.dupe(u8, text) catch return null, .count = count };
     }
 
     pub fn deinit(self: *SharedCopyReading, allocator: std.mem.Allocator) void {
         allocator.free(self.content_id);
         self.* = undefined;
+    }
+};
+
+/// The version of the shared copy MetaWork wrote last, whose last message is
+/// still to be read. Before that nothing says how much of the copy is
+/// MetaWork's own (`task_policy.confirmSharedCopy`). It is dropped wherever the
+/// Conversation goes back or is sorted anew: what is read then is of a
+/// conversation there is no longer.
+pub const SharedTail = struct {
+    session_id: shared_session.SessionId,
+    content_id: sharing.ContentId,
+    count: u64,
+    /// For the log.
+    run_id: ?u64,
+    /// What the binding said as this was taken down.
+    before: ?Known,
+    /// It is being read. One that took its place meanwhile is not.
+    asked: bool = false,
+
+    pub const Known = struct { content_id: sharing.ContentId, count: u64, tail_digest: ?[32]u8 };
+
+    pub fn of(binding: *const shared_session.Binding, reading: *const SharedCopyReading, run_id: ?u64) ?SharedTail {
+        return .{
+            .session_id = binding.session_id,
+            .content_id = sharing.ContentId.of(reading.content_id) orelse return null,
+            .count = reading.count,
+            .run_id = run_id,
+            .before = if (binding.own) |own| .{
+                .content_id = sharing.ContentId.of(own.content_id) orelse return null,
+                .count = own.count,
+                .tail_digest = own.tail_digest,
+            } else null,
+        };
     }
 };
 
@@ -1343,6 +1378,7 @@ pub const CheckpointCandidate = struct {
 };
 
 pub const CheckpointPostprocessPayload = union(enum) {
+    /// Also of one that was not tried, for want of a place to store it.
     none,
     failure: CheckpointAttempt,
     candidate: CheckpointCandidate,
@@ -1352,6 +1388,9 @@ pub const CheckpointPostprocess = struct {
     state: std.atomic.Value(CheckpointPostprocessState) = .init(.none),
     cancelled: std.atomic.Value(bool) = .init(false),
     payload: CheckpointPostprocessPayload = .none,
+    /// Where there is no candidate: the shared copy all the same. A candidate has
+    /// its own.
+    shared_copy: ?SharedCopyReading = null,
     /// Later than the immutable execution terminal; published with readiness.
     session_disposition: ?agent.SessionDisposition = null,
     binding_epoch: u64 = 0,
@@ -2246,6 +2285,10 @@ pub const DurableTaskRecord = struct {
     workspace_root: []u8,
     title: []u8,
     title_redacted: bool = false,
+    /// Whether the user gave the title in MetaWork, and not the model, the
+    /// first message or another application. Null as an earlier version left
+    /// it, which did not say.
+    title_by_user: ?bool = false,
     archived: bool = false,
     /// The user pinned this Task. Kept while archived; navigation decides
     /// where an archived Task shows, not this fact.
@@ -2411,6 +2454,10 @@ pub const Task = struct {
     sharing_job: ?*sharing_job.Job = null,
     /// The adoption is applied, and history has not confirmed it.
     sharing_commit_pending: bool = false,
+    /// What is still to be read of the shared copy, and whether some of it is
+    /// being read, not whether it waits for that (control/shared_tail.zig).
+    shared_tail: ?SharedTail = null,
+    shared_tail_reading: bool = false,
     /// Who wrote the shared copy last, as far as it was seen.
     sharing_last_writer: sharing.adoption.Writer = .other,
     /// The conversation went on from the shared copy instead of the

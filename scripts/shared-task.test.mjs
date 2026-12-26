@@ -13,6 +13,7 @@ import {
   sharedSendHeld,
 } from "../frontend/src/features/tasks/shared-task.ts";
 import { sharedChangeRefusals } from "../frontend/src/contracts/contracts.ts";
+import { translate } from "../frontend/src/i18n/runtime.ts";
 
 const sharing = (overrides = {}, controls = {}) => ({
   state: "free",
@@ -206,6 +207,20 @@ test("the input says that a conversation is being opened, and nothing of a look 
   );
 });
 
+test("the input names nobody while MetaWork closes what it had open itself", () => {
+  for (const state of ["idle", "busy"]) {
+    assert.equal(says(sharing({ state })), null);
+    assert.equal(
+      sharedPlaceholder(sharing({ state }), true),
+      "shared.placeholder.closing",
+    );
+    assert.equal(
+      sharedPlaceholder(sharing({ state }, { send: true }), true),
+      null,
+    );
+  }
+});
+
 test("a row is marked only while something is to be said", () => {
   const row = (state) => ({ state, product: "metacodes" });
   assert.equal(sharedRowMark(undefined), null);
@@ -239,12 +254,48 @@ test("going on from the shared copy is told until it is dismissed", () => {
     "shared.from_copy",
     "shared.wakeups_ended",
   ]);
-  assert.deepEqual(sharedNotes(sharing({ messageReturned: true })), [
-    "shared.message_returned",
-  ]);
   assert.deepEqual(sharedNotes(sharing({ editReturned: true })), [
     "shared.edit_returned",
   ]);
+});
+
+test("a message that came back names another application only when that wrote last", () => {
+  const returned = (content) =>
+    sharedNotes(sharing({ messageReturned: true, content }));
+  assert.deepEqual(returned({ writer: "metacodes" }), [
+    "shared.message_returned",
+  ]);
+  // MetaWork's own edit came to nothing, or nobody can say who it was.
+  for (const content of [{ writer: "metawork" }, { writer: "other" }, null])
+    assert.deepEqual(returned(content), ["shared.message_returned_changed"]);
+  // The message itself does not know who it was.
+  for (const id of [
+    "shared.message_returned_changed",
+    "mutation.reason.conversation_moved_on",
+  ]) {
+    assert.doesNotMatch(translate("zh-CN", id), /应用|MetaCodes|窗口/);
+    assert.doesNotMatch(translate("en-US", id), /another app|MetaCodes/i);
+  }
+});
+
+test("an edit is said to have changed nothing only when that is known", () => {
+  const unchanged = {
+    "zh-CN": /未作任何改动|没有改动/,
+    "en-US": /nothing was changed|was not changed/i,
+  };
+  for (const [locale, claim] of Object.entries(unchanged)) {
+    // Refused before anything was taken back.
+    for (const reason of [
+      "edit_continued_elsewhere",
+      "rewind_position_rejected",
+    ])
+      assert.match(translate(locale, `mutation.reason.${reason}`), claim);
+    // AgentCore did not say how the rewind went: the shared copy may be shorter.
+    assert.doesNotMatch(
+      translate(locale, "mutation.reason.rewind_failed"),
+      claim,
+    );
+  }
 });
 
 const segments = (overrides = {}) => ({

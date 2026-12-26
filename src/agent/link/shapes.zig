@@ -422,7 +422,6 @@ pub const CheckpointDescription = struct {
     invalidated_permission_rules: u32,
     invalidated_mcp_bindings: u32,
     content_id: ?[]const u8,
-    tail_digest: ?[32]u8,
 
     /// Allocated here, freed by `checkpoint.Description.deinit` through the
     /// `allocator` field this sets: the caller's half owns its own copy and
@@ -447,7 +446,6 @@ pub const CheckpointDescription = struct {
         return .{
             .allocator = allocator,
             .content_id = content_id,
-            .tail_digest = self.tail_digest,
             .session_id = session_id,
             .origin = self.origin,
             .lifecycle = self.lifecycle,

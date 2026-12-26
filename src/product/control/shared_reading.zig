@@ -139,6 +139,17 @@ pub fn load(arena: Allocator, port: anytype, plan: Plan) Error!Content {
     }
 }
 
+/// `saved_session.messageDigest` of the last of `count` messages, as `version`
+/// of the conversation has it. Null when what is there is another version, or
+/// not as long.
+pub fn lastOf(arena: Allocator, port: anytype, workspace: []const u8, session_id: []const u8, version: []const u8, count: u64) Error!?[32]u8 {
+    if (count == 0) return null;
+    const answer = try port.readShared(arena, .{ .workspace = workspace, .session_id = session_id, .offset = count - 1, .limit = 1 });
+    const page = if (answer == .page) answer.page else return null;
+    if (page.total != count or page.messages.len != 1 or !std.mem.eql(u8, page.content_id, version)) return null;
+    return page.messages[0].digest;
+}
+
 const Kept = enum {
     yes,
     no,
@@ -436,6 +447,26 @@ fn expectRanges(fake: anytype, ranges: []const Range, own: ?Known, calls: usize,
         try testing.expectEqual(indexes.len, messages.len);
         for (indexes, messages) |index, message| try testing.expectEqual(index, message.index);
     } else |err| try testing.expectError(err, found);
+    try testing.expectEqual(calls, fake.calls);
+}
+
+test "the last message is told only of the version asked for" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{ .messages = "abcd" };
+    try testing.expectEqual(Fake.digest('d'), (try lastOf(arena, &fake, "/work", "s", "abcd", 4)).?);
+    try testing.expectEqual(1, fake.calls);
+    // Another version, as long; one that is longer, and one that is shorter.
+    for ([_][]const u8{ "abcX", "abcde", "abc", "" }) |other| {
+        errdefer std.debug.print("{s}\n", .{other});
+        fake.messages = other;
+        try testing.expectEqual(null, try lastOf(arena, &fake, "/work", "s", "abcd", 4));
+        if (other.len != 4) try testing.expectEqual(null, try lastOf(arena, &fake, "/work", "s", other, 4));
+    }
+    // Of an empty conversation nothing is asked.
+    const calls = fake.calls;
+    try testing.expectEqual(null, try lastOf(arena, &fake, "/work", "s", "", 0));
     try testing.expectEqual(calls, fake.calls);
 }
 

@@ -55,6 +55,37 @@ pub const Failure = struct {
     stage: Stage,
     reason: FailureReason,
     disposition: OperationDisposition,
+    /// The saved copy as it was then, where the Session saves one: what a
+    /// checkpoint would have told of it.
+    saved_version: ?SavedVersion = null,
+};
+
+/// AgentCore's name for one version of a saved Conversation. Only compared.
+pub const ContentId = struct {
+    bytes: [256]u8,
+    len: u16,
+
+    pub fn from(text: []const u8) ?ContentId {
+        if (text.len == 0 or text.len > 256) return null;
+        var self: ContentId = .{ .bytes = @splat(0), .len = @intCast(text.len) };
+        @memcpy(self.bytes[0..text.len], text);
+        return self;
+    }
+
+    pub fn slice(self: *const ContentId) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+/// One version of a saved copy, as the Session that wrote it knows it.
+pub const SavedVersion = struct {
+    content_id: ContentId,
+    /// How many messages it holds.
+    count: u64,
+
+    pub fn of(content_id: ?[]const u8, count: u64) ?SavedVersion {
+        return .{ .content_id = ContentId.from(content_id orelse return null) orelse return null, .count = count };
+    }
 };
 
 pub const Export = struct {
@@ -130,9 +161,6 @@ pub const Description = struct {
     /// Which version of the Conversation the saved copy holds, as AgentCore
     /// names it. Null for a Session that saves none.
     content_id: ?[]u8 = null,
-    /// `saved_session.messageDigest` of the last message that version holds.
-    /// Null when it was not or could not be read back.
-    tail_digest: ?[32]u8 = null,
 
     pub fn deinit(self: *Description) void {
         if (self.content_id) |value| self.allocator.free(value);

@@ -1546,13 +1546,13 @@ export const enUS = {
   "mutation.reason.rewind_position_rejected":
     "MetaWork could not place that message in the conversation, so nothing was changed. Please report this.",
   "mutation.reason.rewind_failed":
-    "The conversation could not be rewound. Nothing was changed.",
+    "MetaWork could not confirm whether the conversation was rewound, so some earlier turns may be gone. Check the conversation before you resend.",
   "mutation.reason.checkpoint_failed":
     "Run cleanup failed; messages were not continued.",
   "mutation.reason.schedule_failed":
     "The scheduled result could not be confirmed; messages were not continued.",
   "mutation.reason.conversation_moved_on":
-    "Another app just wrote new content and it is loaded. Your message was not sent; read it, then send.",
+    "This conversation has just changed, and what is there now is loaded. Your message was not sent; read it, then send.",
   "mutation.reason.edit_continued_elsewhere":
     "This message cannot be replaced: something written elsewhere is in its place or after it, or it is no longer in the conversation. The conversation was not changed.",
   "mutation.reason.shared_conversation_unavailable":
@@ -3337,6 +3337,8 @@ export const enUS = {
     "The shared conversation folder cannot be written. The message was not sent; you can resend it.",
   "shared.message_returned":
     "New content was just written in {product} and it is loaded. Your message was not sent; read it, then send.",
+  "shared.message_returned_changed":
+    "This conversation has just changed, and what is there now is loaded. Your message was not sent; read it, then send.",
   "shared.edit_returned":
     "That message cannot be replaced: something written elsewhere is in its place or after it, or it is no longer in the conversation. Your edited text is not lost: it is in the input or in the conversation. The conversation was not changed.",
   "shared.not_taken_over":
@@ -3358,6 +3360,7 @@ export const enUS = {
   "shared.placeholder.root":
     "Shared conversation folder unavailable; read-only for now",
   "shared.placeholder.syncing": "Loading the latest content; sending is paused",
+  "shared.placeholder.closing": "Finishing up. You can send in a moment.",
   "shared.placeholder.load_failed":
     "Could not load the latest content; retry before sending",
   "shared.row.running": "Running in {product}",

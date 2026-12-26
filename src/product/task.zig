@@ -41,6 +41,7 @@ pub const PreparedAutomaticTitle = runtime.PreparedAutomaticTitle;
 pub const GeneratedAutomaticTitle = runtime.GeneratedAutomaticTitle;
 pub const generateAutomaticTitle = runtime.generateAutomaticTitle;
 pub const PreparedSharedChange = runtime.PreparedSharedChange;
+pub const SharedChangeSettled = runtime.SharedChangeSettled;
 pub const SharedTold = runtime.SharedTold;
 pub const PermissionReviewIdentity = runtime.PermissionReviewIdentity;
 pub const PermissionReviewEffects = runtime.PermissionReviewEffects;

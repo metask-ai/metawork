@@ -227,6 +227,9 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
     const edit = if (way == .transcript) editWrittenLater(task, binding, turns) else null;
     var runs: std.ArrayList(adoption.OwnRun) = .empty;
     defer runs.deinit(allocator);
+    // The digests of what was added to them.
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
     for (task.durable.runs) |*entry| if (entry.*) |*run| {
         // One still waiting to be sent has no place yet.
         const terminal = task_state.terminalPayload(run) orelse continue;
@@ -244,6 +247,7 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
             .finished = terminal.phase != .interrupted,
             .covered = run.coverage == .covered,
             .copy = run.shared_copy,
+            .added = try addedDigests(arena.allocator(), run),
         });
     };
     std.mem.sort(adoption.OwnRun, runs.items, {}, struct {
@@ -255,6 +259,8 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
     defer allocator.free(seen);
     for (seen, turns.turns) |*target, turn| target.* = .{ .at = turn.at, .input = turn.input };
     const own_count = if (edit) |by| by.conversation_position.? - 1 else if (binding.own) |own| own.count else 0;
+    // The version MetaWork named last, and nothing else.
+    const unchanged = if (binding.own) |own| std.mem.eql(u8, own.content_id, turns.content_id.slice()) else false;
     var result = try adoption.adopt(allocator, .{
         .way = way,
         .runs = runs.items,
@@ -262,13 +268,18 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
         .own_tail = tail: {
             if (edit != null) break :tail .unknown;
             const own = binding.own orelse break :tail .same;
+            // Nothing is another than it was, also where its last message was
+            // never read.
+            if (unchanged) break :tail .same;
             const expected = own.tail_digest orelse break :tail .unknown;
             const found = turns.before_digest orelse break :tail .changed;
             break :tail if (std.mem.eql(u8, &expected, &found)) .same else .changed;
         },
         .count = turns.count,
         .turns = seen,
-        .last_writer = task.sharing_last_writer,
+        // What is there behind what was confirmed is then MetaWork's too: its
+        // last message was not read in time. Others may have opened it since.
+        .last_writer = if (unchanged) .metawork else task.sharing_last_writer,
         .placed_after = if (task.durable.foreign_segments.getLastOrNull()) |last| last.after_run_id orelse 0 else 0,
         .placed_to = if (task.durable.foreign_segments.getLastOrNull()) |last| last.last_message +| 1 else 0,
     });
@@ -282,6 +293,7 @@ pub fn takeOver(self: *Runtime, task: *task_state.Task, way: sharing.opening.Way
     }
     try task.durable.foreign_segments.ensureUnusedCapacity(allocator, result.segments.len);
     // What fails has failed; from here on everything is taken.
+    task.shared_tail = null;
     if (turns.count != 0 or way != .fresh)
         try binding.setOwn(allocator, turns.content_id.slice(), result.own_count, turns.last_digest);
     if (result.drop_segments) task.durable.foreign_segments.clearRetainingCapacity();
@@ -304,6 +316,17 @@ fn inputDigest(run: *const task_state.RunRecord) ?[32]u8 {
         .multimodal => |media| if (media.redacted or media.quotes.len != 0 or media.skill != null or hasFile(media.attachments)) null else agent.saved_session.textInputDigest(media.text orelse ""),
         .retry, .skill => null,
     };
+}
+
+/// What was added to a Run while it went, in the order AgentCore took it in,
+/// each as `inputDigest`. Nothing where one may not have been taken in: the
+/// user may have said the same again elsewhere, and that is not this Run's.
+fn addedDigests(arena: std.mem.Allocator, run: *const task_state.RunRecord) std.mem.Allocator.Error![]const ?[32]u8 {
+    const taken = task_policy.adoptedInputs(run) catch return &.{};
+    const digests = try arena.alloc(?[32]u8, taken.items().len);
+    for (digests, taken.items()) |*digest, record|
+        digest.* = if (record.redacted or record.quotes.len != 0) null else agent.saved_session.textInputDigest(record.text);
+    return digests;
 }
 
 /// MetaWork's own last turn in what it confirmed last. Null when that cannot be

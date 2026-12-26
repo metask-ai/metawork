@@ -294,45 +294,6 @@ pub fn readTurns(
     return result;
 }
 
-/// The digest of the last of `count` messages, read back from the version
-/// `content_id` names. Null when it cannot be had: AgentCore refused, or the
-/// saved copy is another version by now.
-pub fn readTailDigest(
-    allocator: std.mem.Allocator,
-    api: sdk.Api,
-    runtime: *wire.RuntimeHandle,
-    cwd: []const u8,
-    session_id: []const u8,
-    count: u64,
-    content_id: []const u8,
-) std.mem.Allocator.Error!?[32]u8 {
-    if (count == 0) return null;
-    const request = std.json.Stringify.valueAlloc(allocator, .{
-        .cwd = cwd,
-        .session_id = session_id,
-        .offset = count - 1,
-        .limit = 1,
-        .include_image_data = false,
-    }, .{}) catch return error.OutOfMemory;
-    defer allocator.free(request);
-    var reply = try call(allocator, api, api.transcript().readMessages(), @as(?*wire.RuntimeHandle, runtime), request);
-    defer reply.deinit(allocator);
-    if (reply != .ok) return null;
-    return tailDigest(allocator, reply.ok, count, content_id) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else null;
-}
-
-fn tailDigest(allocator: std.mem.Allocator, page: []const u8, count: u64, content_id: []const u8) error{ OutOfMemory, InvalidMessage }!?[32]u8 {
-    const Page = struct { content_id: ?[]const u8 = null, total: u64, messages: []const std.json.Value };
-    const parsed = std.json.parseFromSlice(Page, allocator, page, .{ .ignore_unknown_fields = true }) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.InvalidMessage,
-    };
-    defer parsed.deinit();
-    const value = parsed.value;
-    if (value.total != count or value.messages.len != 1 or !std.mem.eql(u8, value.content_id orelse return null, content_id)) return null;
-    return try messageDigest(allocator, value.messages[0]);
-}
-
 /// Whether nobody has made the folder at `path` yet: the system says that it is
 /// not there, and the nearest place above it that is there is a directory that
 /// can be read. A link is never followed: one that leads nowhere stands for a
@@ -515,25 +476,23 @@ test "what a status says about sharing, unknown ones included" {
     }) |case| try std.testing.expectEqual(case[1], refusalOf(case[0]));
 }
 
-test "a message is told by its role and blocks alone, and only in the version asked for" {
+test "a message is told by its role and blocks alone" {
     const allocator = std.testing.allocator;
-    const page = struct {
-        fn text(comptime message: []const u8) []const u8 {
-            return "{\"session_id\":\"s\",\"content_id\":\"9:a:b\",\"total\":3,\"offset\":2,\"next_offset\":null,\"messages\":[" ++ message ++ "]}";
+    const digestOf = struct {
+        fn call(text: []const u8) ![32]u8 {
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, text, .{});
+            defer parsed.deinit();
+            return messageDigest(allocator, parsed.value);
         }
-    };
+    }.call;
     const blocks = "\"blocks\":[{\"type\":\"text\",\"text\":\"h\\u00e9llo\"},{\"type\":\"tool_use\",\"input\":{\"n\":1.50,\"big\":123456789012345678901}}]";
-    const first = (try tailDigest(allocator, page.text("{\"index\":2,\"role\":\"user\",\"origin\":\"human\"," ++ blocks ++ "}"), 3, "9:a:b")).?;
+    const first = try digestOf("{\"index\":2,\"role\":\"user\",\"origin\":\"human\"," ++ blocks ++ "}");
     // Read again from another place, by another writer.
-    try std.testing.expectEqual(first, (try tailDigest(allocator, page.text("{\"role\":\"user\"," ++ blocks ++ ",\"index\":7,\"origin\":null}"), 3, "9:a:b")).?);
-    try std.testing.expect(!std.mem.eql(u8, &first, &(try tailDigest(allocator, page.text("{\"role\":\"assistant\"," ++ blocks ++ "}"), 3, "9:a:b")).?));
-    try std.testing.expect(!std.mem.eql(u8, &first, &(try tailDigest(allocator, page.text("{\"role\":\"user\",\"blocks\":[]}"), 3, "9:a:b")).?));
-    // Another version, another length, or no message at all says nothing.
-    try std.testing.expectEqual(null, try tailDigest(allocator, page.text("{\"role\":\"user\",\"blocks\":[]}"), 3, "9:a:c"));
-    try std.testing.expectEqual(null, try tailDigest(allocator, page.text("{\"role\":\"user\",\"blocks\":[]}"), 4, "9:a:b"));
-    try std.testing.expectEqual(null, try tailDigest(allocator, page.text(""), 3, "9:a:b"));
-    try std.testing.expectError(error.InvalidMessage, tailDigest(allocator, page.text("{\"role\":\"user\"}"), 3, "9:a:b"));
-    try std.testing.expectError(error.InvalidMessage, tailDigest(allocator, "[]", 3, "9:a:b"));
+    try std.testing.expectEqual(first, try digestOf("{\"role\":\"user\"," ++ blocks ++ ",\"index\":7,\"origin\":null}"));
+    try std.testing.expect(!std.mem.eql(u8, &first, &try digestOf("{\"role\":\"assistant\"," ++ blocks ++ "}")));
+    try std.testing.expect(!std.mem.eql(u8, &first, &try digestOf("{\"role\":\"user\",\"blocks\":[]}")));
+    try std.testing.expectError(error.InvalidMessage, digestOf("{\"role\":\"user\"}"));
+    try std.testing.expectError(error.InvalidMessage, digestOf("[]"));
 }
 
 test "an input is told by what was typed, without the context the Host gave with it" {

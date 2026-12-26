@@ -17,6 +17,9 @@ const Request = struct {
     how: enum { fresh, transcript } = .transcript,
     /// Behind the sync gate: nothing runs before `confirm`.
     gate: bool = false,
+    /// The model is asked for a title once a turn has ended, as the terminal
+    /// application asks AgentCore to, where the session has none yet.
+    titles: bool = false,
     content_id: []const u8 = "",
     run_id: u64 = 0,
     text: []const u8 = "",
@@ -34,6 +37,8 @@ const Reply = struct {
     /// them with.
     answer: []const u8 = "",
 };
+
+const model = "claude-sonnet-4-20250514";
 
 const Peer = struct {
     api: sdk.Api,
@@ -132,8 +137,8 @@ const Peer = struct {
         var config = std.mem.zeroes(wire.SessionCreateConfigV1);
         config.struct_size = @sizeOf(wire.SessionCreateConfigV1);
         config.host = &host;
-        config.model = sdk.bytesView("claude-sonnet-4-20250514");
-        config.auto_title_code = wire.AUTO_TITLE_OFF;
+        config.model = sdk.bytesView(model);
+        config.auto_title_code = if (request.titles) wire.AUTO_TITLE_ON else wire.AUTO_TITLE_OFF;
         config.persist_transcript = 1;
         config.sync_gate_code = if (request.gate) wire.SYNC_GATE_ON else wire.SYNC_GATE_OFF;
         switch (request.how) {
@@ -149,6 +154,21 @@ const Peer = struct {
         if (status != wire.STATUS_OK) if (diagnostic.ptr) |text| {
             refusal.* = try arena.dupe(u8, text[0..@intCast(@min(diagnostic.len, 1024))]);
         };
+        // AgentCore asks for a title only where it knows which cheap request
+        // the provider takes. A local endpoint alone does not say so.
+        if (status == wire.STATUS_OK and request.titles) {
+            const routed = try self.call(arena, self.api.sessionControl().setRoute(), @as(?*wire.SessionHandle, self.session), .{
+                .provider_kind_code = wire.PROVIDER_ANTHROPIC,
+                .base_url = self.endpoint,
+                .api_key = "shared-session-peer-synthetic-key",
+                .model = @as([]const u8, model),
+                .dialect = .{ .route = "metask" },
+            });
+            if (routed.status != wire.STATUS_OK) {
+                std.debug.print("the route was refused: {s}\n", .{routed.answer});
+                return error.RouteRefused;
+            }
+        }
         return status;
     }
 };

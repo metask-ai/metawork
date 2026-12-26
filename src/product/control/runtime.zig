@@ -38,6 +38,7 @@ const permission_job = @import("permission_job.zig");
 pub const shared_tasks = @import("shared_tasks.zig");
 pub const shared_watch = @import("shared_watch.zig");
 const shared_holder = @import("shared_holder.zig");
+const shared_tail = @import("shared_tail.zig");
 const shared_page = @import("shared_page.zig");
 const title_job = @import("title_job.zig");
 const shared_change_job = @import("shared_change_job.zig");
@@ -257,6 +258,7 @@ test {
     _ = @import("shared_reading.zig");
     _ = shared_change_job;
     _ = shared_holder;
+    _ = shared_tail;
 }
 test "Product ownership: input admission dispositions are pinned (S0 table a)" {
     for (input_admission_dispositions.rows) |row| {
@@ -2128,6 +2130,8 @@ pub const Runtime = struct {
     system_time_zone: SystemTimeZone = .{},
     /// The shared Sessions this process has, and giving them up.
     shared_holder: shared_holder.Holder = .{},
+    /// Reading how much of each shared conversation is MetaWork's own.
+    shared_tails: shared_tail.Tails = .{},
     unattended_wait_timer: UnattendedWaitTimer = .{},
     /// What the timer is armed at, so a pass that changes nothing re-arms
     /// nothing. Cleared when it fires.
@@ -6517,7 +6521,7 @@ pub const Runtime = struct {
         while (self.shared_change_jobs.reap()) |job| {
             defer shared_change_job.Jobs.destroy(job);
             const task_id = job.work.prepared.task_id;
-            const settled = self.task_runtime.settleSharedChange(&job.work.prepared, job.work.outcome, shared_tasks.nowMs(self));
+            const settled = self.settleSharedChange(&job.work.prepared, job.work.outcome);
             changed = true;
             durable = durable or settled.durable;
             // The copy is gone; the Task goes in the deletion pass.
@@ -6546,12 +6550,31 @@ pub const Runtime = struct {
         return changed;
     }
 
+    fn settleSharedChange(self: *Runtime, prepared: *const product_task.PreparedSharedChange, outcome: lifecycle.saved_change.Outcome) product_task.SharedChangeSettled {
+        var settled = self.task_runtime.settleSharedChange(prepared, outcome, shared_tasks.nowMs(self));
+        if (settled.titled) |*title| if (self.task_runtime.takeSharedTitle(prepared.task_id, title, self.limits.max_task_title_bytes, self.taskRuntimeTextProjection())) {
+            settled.durable = true;
+        };
+        return settled;
+    }
+
+    /// Writes the title MetaWork still owes the shared copy before it lets go
+    /// of the Session on quitting. The Session is open here, so nobody else is
+    /// in the way; what cannot be written waits for the next start.
+    pub fn writeLastSharedTitle(self: *Runtime, task_id: u64) void {
+        std.debug.assert(self.executor_shutdown);
+        var prepared = self.task_runtime.prepareLastSharedTitle(task_id) orelse return;
+        defer prepared.deinit();
+        const outcome = self.agent_runtime.changeSaved(prepared.target, prepared.change);
+        if (self.settleSharedChange(&prepared, outcome).durable) self.history_writer.noteDurableChange();
+    }
+
     /// A deletion that was under way keeps its mark in the history, and the
     /// next start goes on with it.
     fn shutdownSharedChangeJobs(self: *Runtime) void {
         while (self.shared_change_jobs.stop()) |job| {
             defer shared_change_job.Jobs.destroy(job);
-            if (self.task_runtime.settleSharedChange(&job.work.prepared, job.work.outcome, shared_tasks.nowMs(self)).durable) {
+            if (self.settleSharedChange(&job.work.prepared, job.work.outcome).durable) {
                 self.history_writer.noteDurableChange();
                 self.history_writer.commitProjection();
             }
@@ -7682,6 +7705,7 @@ pub const Runtime = struct {
         self.executor.deinit();
         self.approval_executor.deinit();
         self.shared_holder.deinit(self.allocator);
+        self.shared_tails.deinit(self.allocator);
         if (self.mcp_executor) |lane| lane.deinit();
         for (&self.preview_media) |*slot| if (slot.*) |image| {
             self.preview_lane.release(image.taken);
@@ -7791,7 +7815,9 @@ pub const Runtime = struct {
         self.settleCheckpointTransactionsForShutdown();
         self.task_runtime.dropSharingJobs();
         self.task_runtime.excludePendingConversationTailAfterShutdown();
+        self.shared_tails.take(self);
         self.shared_holder.quit(self);
+        self.shared_tails.quit(self);
         self.history_writer.readBackAtShutdown();
         self.history_writer.commitProjection();
     }
@@ -14511,6 +14537,7 @@ test "the shared Session timer and thread exist only while a Task has a shared S
     control.onSharedSessionTimer();
     try std.testing.expectEqual(@as(usize, 0), timer.armed);
     try std.testing.expect(control.shared_holder.lane == null);
+    try std.testing.expect(control.shared_tails.lane == null);
     try std.testing.expectEqual(@as(usize, 0), control.shared_holder.jobs.items.len);
     // An event for a Task that shares nothing changes nothing.
     try std.testing.expect(!shared_tasks.send(&control, 1, .tick));

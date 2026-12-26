@@ -1367,11 +1367,12 @@ export const zhCN: Record<MessageId, string> = {
     "这段对话已被压缩摘要，无法再替换，消息已保留，可作为新消息发送。",
   "mutation.reason.rewind_position_rejected":
     "MetaWork 没能在对话里定位这条消息，对话未作任何改动。请反馈这个问题。",
-  "mutation.reason.rewind_failed": "对话回退失败，未作任何改动。",
+  "mutation.reason.rewind_failed":
+    "没能确认对话有没有回退，可能已经少了几轮。请先看一下现在的对话，再决定要不要重发。",
   "mutation.reason.checkpoint_failed": "本轮收尾未成功，未继续处理消息。",
   "mutation.reason.schedule_failed": "定时执行结果未能确认，未继续处理消息。",
   "mutation.reason.conversation_moved_on":
-    "另一个应用刚写了新内容，已载入。你的消息没有发出，看过后再发送。",
+    "这条会话刚有了变化，已载入。你的消息没有发出，看过后再发送。",
   "mutation.reason.edit_continued_elsewhere":
     "这条消息不能替换：它的位置或后面有别处写的内容，或者它已不在对话里。对话没有改动。",
   "mutation.reason.shared_conversation_unavailable": "消息没有发出，可以重发。",
@@ -2932,6 +2933,8 @@ export const zhCN: Record<MessageId, string> = {
   "shared.copy_unwritable": "共享会话目录写不进去，消息没有发出，可以重发。",
   "shared.message_returned":
     "{product} 刚写了新内容，已载入。你的消息没有发出，看过后再发送。",
+  "shared.message_returned_changed":
+    "这条会话刚有了变化，已载入。你的消息没有发出，看过后再发送。",
   "shared.edit_returned":
     "那条消息不能替换：它的位置或后面有别处写的内容，或者它已不在对话里。改好的文字没有丢，在输入框或对话里。对话没有改动。",
   "shared.not_taken_over": "{product} 没有接手，可以在这里继续。",
@@ -2950,6 +2953,7 @@ export const zhCN: Record<MessageId, string> = {
   "shared.placeholder.deleted": "这条会话已在 {product} 里删除",
   "shared.placeholder.root": "共享会话目录不可用，暂时只能查看",
   "shared.placeholder.syncing": "正在载入最新内容，暂时不能发送",
+  "shared.placeholder.closing": "正在收尾，稍后就能发送",
   "shared.placeholder.load_failed": "没能载入最新内容，重试后再发送",
   "shared.row.running": "正在 {product} 里运行",
   "shared.row.open": "在 {product} 里打开着",

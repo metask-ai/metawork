@@ -322,8 +322,10 @@ const TASK_EXPORTS = [
   // `stepSharing` and carries out (control/shared_tasks.zig). Pure values.
   "sharing",
   // A change of the shared copy, which Control asks AgentCore for on a thread
-  // of its own (task/shared_changes.zig), and what a look at the copy says.
+  // of its own (task/shared_changes.zig), what followed from its answer, and
+  // what a look at the copy says.
   "PreparedSharedChange",
+  "SharedChangeSettled",
   "SharedTold",
   // The side that has the Session: what Control borrows to ask AgentCore
   // (control/shared_holder.zig).

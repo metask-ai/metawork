@@ -209,16 +209,25 @@ export function sharedBanner(
     case "lost_race":
       return say("shared.lost_race", [], "warning");
     case "message_returned":
-      return say("shared.message_returned", [], "warning");
+      return say(returnedMessage(sharing), [], "warning");
     case "none":
       return null;
   }
 }
 
+/** Why a message came back unsent: MetaCodes wrote, when it did so last. Else
+ * only that the conversation is another one now. An edit of MetaWork's own
+ * that came to nothing may have made it so. */
+function returnedMessage(sharing: TaskSharing): MessageId {
+  return sharing.content?.writer === "metacodes"
+    ? "shared.message_returned"
+    : "shared.message_returned_changed";
+}
+
 /** What is said besides the banner until it is dismissed. */
 export function sharedNotes(sharing: TaskSharing): MessageId[] {
   return [
-    ...(sharing.messageReturned ? (["shared.message_returned"] as const) : []),
+    ...(sharing.messageReturned ? [returnedMessage(sharing)] : []),
     ...(sharing.editReturned ? (["shared.edit_returned"] as const) : []),
     ...(sharing.fromCopy ? (["shared.from_copy"] as const) : []),
     ...(sharing.wakeupsEnded > 0 ? (["shared.wakeups_ended"] as const) : []),
@@ -263,6 +272,10 @@ export function sharedPlaceholder(
       return "shared.placeholder.deleted";
     case "syncing":
       return "shared.placeholder.syncing";
+    case "idle":
+    case "busy":
+      // MetaWork has it, and closes what it had open there.
+      return "shared.placeholder.closing";
     case "free":
       // It was let go while MetaWork was about to ask for it.
       if (sharing.takeover === "asking") return "shared.requesting";

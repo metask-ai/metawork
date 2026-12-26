@@ -840,8 +840,8 @@ fn postprocessCheckpoint(
     context: state.CheckpointExportContext,
     checkpoint_lease: *?worker_lease.WorkerLease,
 ) bool {
-    if (resources.store_health.load(.acquire) != .ready) return false;
-    const store = resources.store orelse return false;
+    const usable = if (resources.store_health.load(.acquire) == .ready) resources.store else null;
+    if (usable == null and !context.shared) return false;
     std.debug.assert(postprocess.lease == null);
     if (checkpoint_lease.*) |*lease| {
         postprocess.lease = lease.take();
@@ -853,7 +853,14 @@ fn postprocessCheckpoint(
         publishCheckpointFailure(postprocess, .cancelled);
         return true;
     }
+    const store = usable orelse {
+        tellUnstoredCopy(resources, access, postprocess, context);
+        postprocess.payload = .none;
+        postprocess.state.store(.failure_ready, .release);
+        return true;
+    };
     var writer = store.begin(context.task_id, resources.limits.hard_bytes) catch {
+        if (context.shared) tellUnstoredCopy(resources, access, postprocess, context);
         publishCheckpointFailure(postprocess, .io_failed);
         return true;
     };
@@ -867,11 +874,7 @@ fn postprocessCheckpoint(
         context.last_compact_id,
         context.model,
     ) catch {
-        postprocess.session_disposition = switch (access.sessionState()) {
-            .poisoned => .poisoned,
-            .closing, .closed => .closing,
-            else => .reusable,
-        };
+        postprocess.session_disposition = dispositionNow(access);
         publishCheckpointFailure(postprocess, .export_failed);
         return true;
     };
@@ -880,6 +883,8 @@ fn postprocessCheckpoint(
     switch (outcome) {
         .failure => |failure| {
             const attempt = policy.checkpointFailureAttempt(failure);
+            if (failure.saved_version) |*version|
+                postprocess.shared_copy = .from(resources.allocator, version.content_id.slice(), version.count);
             postprocess.session_disposition = switch (failure.disposition) {
                 .reusable => .reusable,
                 .poisoned => .poisoned,
@@ -895,7 +900,7 @@ fn postprocessCheckpoint(
             const compact_boundary = success.description.compact_boundary;
             var candidate = state.CheckpointCandidate{
                 .context = context_usage,
-                .shared_copy = .from(resources.allocator, success.description.content_id, success.description.message_count, success.description.tail_digest),
+                .shared_copy = .from(resources.allocator, success.description.content_id, success.description.message_count),
                 .record = takeCheckpointRecord(
                     success,
                     context.task_id,
@@ -912,6 +917,8 @@ fn postprocessCheckpoint(
                 candidate.record.blob.digest,
                 candidate.record.blob.byte_size,
             ) catch |err| {
+                postprocess.shared_copy = candidate.shared_copy;
+                candidate.shared_copy = null;
                 if (err == error.PersistenceOutcomeUnknown) {
                     resources.store_health.store(.outcome_unknown, .release);
                     candidate.deinit(resources.allocator);
@@ -928,6 +935,42 @@ fn postprocessCheckpoint(
             return true;
         },
     }
+}
+
+/// What the Session is good for after a call on it that came to nothing.
+fn dispositionNow(access: *agent_session.Access) agent.SessionDisposition {
+    return switch (access.sessionState()) {
+        .poisoned => .poisoned,
+        .closing, .closed => .closing,
+        else => .reusable,
+    };
+}
+
+/// Takes down what the shared copy holds after an operation no checkpoint of
+/// which can be stored. The Session tells it as it does where storing one
+/// fails, and what became of the Session itself is taken down as it is there.
+fn tellUnstoredCopy(resources: CheckpointResources, access: *agent_session.Access, postprocess: *state.CheckpointPostprocess, context: state.CheckpointExportContext) void {
+    const nowhere = struct {
+        fn write(_: ?*anyopaque, _: []const u8) agent.CheckpointSinkWriteResult {
+            return .io_failed;
+        }
+    }.write;
+    var outcome = access.exportCheckpoint(
+        resources.limits,
+        .{ .context = null, .write_fn = nowhere },
+        context.last_run_id,
+        context.last_compact_id,
+        context.model,
+    ) catch {
+        postprocess.session_disposition = dispositionNow(access);
+        return;
+    };
+    defer outcome.deinit();
+    postprocess.session_disposition = .reusable;
+    if (outcome != .failure) return;
+    if (outcome.failure.disposition == .poisoned) postprocess.session_disposition = .poisoned;
+    if (outcome.failure.saved_version) |*version|
+        postprocess.shared_copy = .from(resources.allocator, version.content_id.slice(), version.count);
 }
 
 fn publishCheckpointFailure(postprocess: *state.CheckpointPostprocess, attempt: state.CheckpointAttempt) void {

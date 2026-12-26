@@ -866,8 +866,11 @@ pub const Runtime = struct {
         if (open) |session| {
             if (!retained) return .in_use;
             defer session.releaseReference();
+            if (change != .rename) return .in_use;
+            // Nobody else can write while it is open here.
+            if (saved_change.titledBefore(self.allocator, self.api, raw_runtime.?, target.place, change.rename) catch return .unknown) |outcome| return outcome;
             // Out of memory after the call leaves unsaid what was answered.
-            return if (change == .rename) session.renameSaved(change.rename) catch .unknown else .in_use;
+            return session.renameSaved(change.rename.title) catch .unknown;
         }
         return saved_change.perform(self.allocator, self.io, self.api, raw_runtime.?, self.shared_directory, target, change) catch .unknown;
     }

@@ -158,10 +158,20 @@ pub const Peer = struct {
     }
 
     pub fn open(self: *Peer, id: []const u8, how: enum { fresh, transcript }, gate: bool) !u32 {
+        return self.openWith(id, @tagName(how), gate, false);
+    }
+
+    /// Opens a saved one, and has the model give it a title after a turn where
+    /// it has none.
+    pub fn openAndTitle(self: *Peer, id: []const u8) !u32 {
+        return self.openWith(id, "transcript", false, true);
+    }
+
+    fn openWith(self: *Peer, id: []const u8, how: []const u8, gate: bool, titles: bool) !u32 {
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
         const began = std.Io.Timestamp.now(io, .awake);
-        const reply = try self.ask(arena.allocator(), .{ .do = "open", .id = id, .how = @tagName(how), .gate = gate });
+        const reply = try self.ask(arena.allocator(), .{ .do = "open", .id = id, .how = how, .gate = gate, .titles = titles });
         if (reply.status != wire.STATUS_OK) {
             const len = @min(reply.answer.len, self.refused.text.len);
             self.refused.status = reply.status;
@@ -213,7 +223,21 @@ pub const Peer = struct {
         handoff_request: ?struct { request_id: []const u8, requester_product: ?[]const u8 = null } = null,
         handoff_reply: ?struct { request_id: []const u8, reason: []const u8 } = null,
         message_count: u64 = 0,
+        title: ?[]const u8 = null,
+        title_source: ?[]const u8 = null,
     };
+
+    /// Waits until the session has a title that is more than a guess, and says
+    /// who gave it by AgentCore's name.
+    pub fn untilNamed(self: *Peer, arena: std.mem.Allocator, id: []const u8) !struct { title: []const u8, source: []const u8 } {
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (began.durationTo(.now(io, .awake)).toMilliseconds() < 20_000) {
+            const seen = try self.look(arena, id);
+            if (seen.title_source) |source| if (!std.mem.eql(u8, source, "guess")) return .{ .title = seen.title.?, .source = source };
+            try io.sleep(.fromMilliseconds(20), .awake);
+        }
+        return error.NoTitleGiven;
+    }
 
     pub fn look(self: *Peer, arena: std.mem.Allocator, id: []const u8) !Seen {
         const reply = try self.ask(arena, .{ .do = "look", .id = id });

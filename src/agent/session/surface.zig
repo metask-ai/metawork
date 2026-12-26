@@ -438,21 +438,7 @@ pub const SyncConfirmation = union(enum) {
 
     pub const Wrote = enum { none, repaired, appended_own, initial };
 
-    pub const ContentId = struct {
-        bytes: [256]u8,
-        len: u16,
-
-        pub fn from(text: []const u8) ?ContentId {
-            if (text.len == 0 or text.len > 256) return null;
-            var self: ContentId = .{ .bytes = @splat(0), .len = @intCast(text.len) };
-            @memcpy(self.bytes[0..text.len], text);
-            return self;
-        }
-
-        pub fn slice(self: *const ContentId) []const u8 {
-            return self.bytes[0..self.len];
-        }
-    };
+    pub const ContentId = checkpoint.ContentId;
 };
 
 /// Where the turns of a saved Conversation begin, all of one version.
