@@ -487,6 +487,11 @@ export function useComposer(input: ComposerInput) {
       key: `task:${task.id}`,
     });
   }
+  /** Another model or effort is chosen: what the last one left behind is over. */
+  function forgetReturnedForModel() {
+    if (activeTask)
+      observeLocalFeedback(returnedForModelKey(activeTask.id), null);
+  }
   async function sendTaskModelChoice(
     task: NonNullable<typeof activeTask>,
     option: (typeof taskModelState.options)[number],
@@ -495,7 +500,7 @@ export function useComposer(input: ComposerInput) {
       scope: "task",
       taskId: task.id,
     });
-    observeLocalFeedback(returnedForModelKey(task.id), null);
+    forgetReturnedForModel();
     try {
       const result = await client.tasks.selectModel(
         task.id,
@@ -1308,6 +1313,7 @@ export function useComposer(input: ComposerInput) {
     selectedModelLabel,
     taskModelLabel,
     selectModelForTask,
+    forgetReturnedForModel,
     beginDraftContextChange,
     reportDraftPreserved,
     retireUnknownDraftSubmission,

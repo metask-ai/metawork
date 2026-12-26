@@ -180,6 +180,7 @@ export function TaskComposer({
     selectedModelLabel,
     taskModelLabel,
     selectModelForTask,
+    forgetReturnedForModel,
     beginDraftContextChange,
     retireUnknownDraftSubmission,
     chooseWorkspaceForDraft,
@@ -637,13 +638,14 @@ export function TaskComposer({
           void selectModelForTask(id);
         }}
         reasoningEffortPending={reasoningEffort.pending}
-        onSelectReasoningEffort={(effort) =>
+        onSelectReasoningEffort={(effort) => {
+          if (!newTaskDraftActive) forgetReturnedForModel();
           void reasoningEffort.select(
             composerModelOption,
             effort,
             newTaskDraftActive ? null : (activeTask?.id ?? null),
-          )
-        }
+          );
+        }}
       />
     </>
   );

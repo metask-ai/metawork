@@ -126,6 +126,7 @@ test.after(async () => {
 const t = (id, values) => translate("en-US", id, values);
 const command = {
   selectModel: "metawork.tasks.selectModel",
+  selectEffort: "metawork.tasks.setReasoningEffort",
   refreshWorkspaceCatalog: "metawork.workspaces.refreshSkillCatalog",
   archive: "metawork.tasks.archive",
   stop: "metawork.tasks.stop",
@@ -1180,6 +1181,106 @@ test("why the model stays and that nothing was sent with it are both told, until
   await chooseModel("Second model");
   await app.sent(command.selectModel, 2);
   await until(() => nothingSent() === 0, "the old notice to go");
+});
+
+test("that nothing was sent is told again after it was dismissed and another effort was not taken", async (ctx) => {
+  const app = await renderApp(ctx, {
+    files: true,
+    setup: (task, snapshot) => {
+      snapshot.models.providers[0].models[0].reasoningEffort = {
+        efforts: ["low", "high"],
+        selected: "high",
+      };
+      task.modelIntent = {
+        modelRef: { sourceId: "metask", modelId: "fixture-model" },
+        selectionRevision: "1",
+        state: "committed",
+      };
+      task.reasoningEffort = "high";
+    },
+  });
+  await app.answer(fileCommand.draftsDescribe, {
+    available: true,
+    store: "1".repeat(32),
+    tasks: [],
+    projects: [],
+    handoffs: [],
+  });
+  const why = () => notices(t("model_picker.effort_history_busy"));
+  const nothingSent = () => notices(t("task.model.messages_returned"));
+  const user = userEvent.setup({ document });
+  /** Chooses the low effort, which the Host does not take. */
+  const refuseEffort = async (count) => {
+    act(() => modelTrigger().focus());
+    await user.keyboard("{ArrowDown}");
+    await user.click(
+      await screen.findByRole("button", { name: t("model_picker.details") }),
+    );
+    await user.click(await screen.findByRole("radio", { name: "Low" }));
+    await app.sent(command.selectEffort, count);
+    await until(() => nothingSent() === 0, "nothing of the last choice");
+    await app.answer(command.selectEffort, {
+      accepted: false,
+      taskId: "3",
+      reason: "history_busy",
+    });
+    await app.viewsRead();
+    await until(() => why() === 1, "why the effort stays");
+    await user.keyboard("{Escape}");
+    await until(
+      () => modelTrigger().getAttribute("aria-expanded") === "false",
+      "the menu to close",
+    );
+  };
+  /** The Host gives a message back for it, and lets go of its copy. */
+  const giveBack = async (operationId, count) => {
+    app.task.inputSubmissions = [
+      {
+        submission: {
+          operationId,
+          receivedAtUnixMs: null,
+          presentationOrder: null,
+          anchorRunId: null,
+          afterOutputCount: 0,
+        },
+        input: { kind: "text", text: operationId, redacted: false },
+        state: "failed",
+        reason: "model_not_changed",
+        retryAvailable: true,
+      },
+    ];
+    const written = app.named(fileCommand.draftsWrite).length;
+    await app.publish();
+    await app.sent(fileCommand.draftsWrite, written + 1);
+    const write = app.named(fileCommand.draftsWrite).at(-1)[1];
+    await app.answer(fileCommand.draftsWrite, {
+      requestId: write.requestId,
+      outcome: "saved",
+    });
+    await app.sent(fileCommand.deleteInput, count);
+    await app.answer(fileCommand.deleteInput, {
+      taskId: "3",
+      operationId,
+      deleted: true,
+      reason: null,
+    });
+    await until(() => nothingSent() === 1, "that nothing was sent");
+    app.task.inputSubmissions = [];
+    await app.publish();
+    await app.viewsRead();
+  };
+  await refuseEffort(1);
+  await giveBack("one", 1);
+  fireEvent.click(
+    [...document.querySelectorAll(".feedback-notice")]
+      .find((notice) =>
+        notice.textContent.includes(t("task.model.messages_returned")),
+      )
+      .querySelector(`button[aria-label="${t("feedback.dismiss")}"]`),
+  );
+  await until(() => nothingSent() === 0, "the dismissed notice to go");
+  await refuseEffort(2);
+  await giveBack("two", 2);
 });
 
 test("a message that was too long waits for a Skill draft to go, then comes back", async (ctx) => {
