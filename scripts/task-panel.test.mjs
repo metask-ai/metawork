@@ -5933,7 +5933,7 @@ test("text selected across an audio player quotes the reply and nothing of the p
             redacted: false,
             audio: {
               src: "blob:speech",
-              bytes: null,
+              version: "speech",
               valid: () => true,
               subscribe: () => () => {},
             },
@@ -10902,18 +10902,25 @@ test("a picture read again waits until it is decoded, and the one before it is t
   await f.answer(3, same);
   assert.equal(f.shown().preview, third);
   assert.equal(same.release.mock.callCount(), 1);
+  // Unless the one shown was let go meanwhile.
+  third.image.dispose();
   await f.open();
-  await f.answer(4, picture("Zm91cnRo"));
+  const again = picture("dGhpcmQ=");
+  await f.answer(4, again);
+  assert.equal(f.shown().preview, again);
+  assert.equal(third.release.mock.callCount(), 1);
+  await f.open();
+  await f.answer(5, picture("Zm91cnRo"));
   const pending = f.shown().next;
   await f.close();
-  assert.equal(third.release.mock.callCount(), 1);
+  assert.equal(again.release.mock.callCount(), 1);
   assert.equal(pending.release.mock.callCount(), 1);
 });
 
-test("a video read again keeps its player when its bytes are the same and gives up its room when none is left", async (ctx) => {
+test("a video read again keeps its player when its content is the same and gives up its room when none is left", async (ctx) => {
   const video = (id, bytes) => {
     const preview = videoPreviewResult(ctx, id);
-    preview.video.bytes = new Blob([bytes]);
+    preview.video.version = bytes;
     return preview;
   };
   const f = workspaceTabs(["clip.mp4"]);
@@ -10926,8 +10933,8 @@ test("a video read again keeps its player when its bytes are the same and gives 
   assert.equal(f.shown().preview, first);
   assert.equal(same.release.mock.callCount(), 1);
 
-  // A player that failed gave up its bytes: the next read gets a new one.
-  first.video.bytes = null;
+  // A player that failed let its video go: the next read gets a new one.
+  first.video.dispose();
   await f.open();
   const retried = video("retried", "frames");
   await f.answer(2, retried);
@@ -15776,6 +15783,7 @@ function previewImageFixture(data) {
     width: 1,
     height: 1,
     securityEpoch: "1",
+    version: data,
     get src() {
       return valid ? `data:image/png;base64,${data}` : "";
     },
@@ -15840,6 +15848,7 @@ function videoPreviewResult(ctx, id) {
     redacted: false,
     video: {
       src: `blob:${id}`,
+      version: id,
       valid: () => valid,
       subscribe: (listener) => {
         listeners.add(listener);
