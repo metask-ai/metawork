@@ -153,7 +153,7 @@ pub fn prepareRun(
         agent_input = .{ .recovery = .{ .text = visible, .note = note.written() } };
     };
     const input_bytes = try checkInputBudget(self.log_sink, task_id, null, agent_input, effects.limits);
-    const image = if (effects.image_execution) |owned| if (owned.*) |*value| value.input() else null else null;
+    var image = if (effects.image_execution) |owned| if (owned.*) |*value| value.input() else null else null;
     const video = if (effects.video_execution) |owned| if (owned.*) |*value| value.input() else null else null;
     const audio = if (effects.audio_execution) |owned| if (owned.*) |*value| value.input() else null else null;
     const delivery = if (effects.file_delivery) |owned| if (owned.*) |value| value.input else null else null;
@@ -193,8 +193,9 @@ pub fn prepareRun(
             .no_position, .superseded, .no_message => error.RewindPositionRejected,
         },
     } else null;
-    var readers = if (effects.file_readers) |prep| try prep.prepare_fn(prep.context, prep.workspace_root, task, task.runtime.execution().?, input, interaction) else null;
+    var readers = if (effects.file_readers) |prep| try prep.prepare_fn(prep.context, prep.workspace_root, task, task.runtime.execution().?, input, interaction, self.sensitive_places) else null;
     defer if (readers) |*value| value.deinit();
+    if (image) |*value| value.images = if (readers) |prepared| prepared.images else null;
     const run_id = try access.prepareRunWithSchedule(agent_input, image, delivery, mcp_manage, video, audio, if (readers) |value| value.vision else null, if (readers) |value| value.office else null, scheduled_tasks, memory_tool);
     var prepared = true;
     errdefer if (prepared)

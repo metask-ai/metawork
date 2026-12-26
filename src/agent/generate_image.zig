@@ -3,30 +3,38 @@ const std = @import("std");
 const image = @import("image_generation.zig");
 
 pub const name = "GenerateImage";
-pub const description = "Generate one new image (PNG, JPEG, or WebP) from a prompt and save it in the current workspace. Every invocation is a new generation intent and may be charged, including identical prompts. Available only when the host supplies image execution configuration. A failed or interrupted call may already have generated or charged for an image; do not automatically retry. Make another call only for an explicit new generation intent. The result is a saved file reference, not a claim that you have viewed the image. The saved image becomes a result of this turn automatically. If it is material for another file, such as a picture in a presentation, present that other file instead.";
+pub const description = "Generate one new image (PNG, JPEG, or WebP) from a prompt, optionally editing existing images or using them as references, and save it as a new file in the current workspace. Every invocation is a new generation intent and may be charged, including identical prompts. Available only when the host supplies image execution configuration. A failed or interrupted call may already have generated or charged for an image; do not automatically retry. Make another call only for an explicit new generation intent. The result is a saved file reference, not a claim that you have viewed the image. The saved image becomes a result of this turn automatically. If it is material for another file, such as a picture in a presentation, present that other file instead.";
 pub const schema =
-    \\{"type":"object","properties":{"prompt":{"type":"string","description":"Describe the requested image."},"aspect_ratio":{"type":"string","description":"Width to height, such as 16:9, between 1:8 and 8:1. Omit it unless the user asks for a shape."}},"required":["prompt"],"additionalProperties":false}
+    \\{"type":"object","properties":{"prompt":{"type":"string","description":"Describe the requested image."},"aspect_ratio":{"type":"string","description":"Width to height, such as 16:9, between 1:8 and 8:1. Omit it unless the user asks for a shape."},"images":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":3,"description":"1 to 3 existing images to edit or use as references, in order: paths of workspace files, or the file_path of attachments in this task. They are sent to the image model. Give them only when the user wants an existing image changed or used. In the prompt, call them image 1, image 2 and so on, and say what to change and what to keep."}},"required":["prompt"],"additionalProperties":false}
 ;
 
-/// `prompt` is the caller's to free. Without a size the model decides it.
-pub const Request = struct { prompt: []u8, size: ?image.Size = null };
+/// Without a size the model decides it. `images` are paths, in order.
+pub const Request = struct { prompt: []const u8, size: ?image.Size = null, images: []const []const u8 = &.{} };
+const max_path_bytes = 4096;
 
 pub fn maxArgumentsBytes(prompt_bytes: usize) usize {
-    return prompt_bytes * 6 + 128;
+    return (prompt_bytes + image.max_input_images * max_path_bytes) * 6 + 256;
 }
 
-pub fn request(allocator: std.mem.Allocator, arguments: []const u8, limit: usize) !Request {
+/// The result borrows from `arguments` and `arena`.
+pub fn request(arena: std.mem.Allocator, arguments: []const u8, limit: usize) !Request {
     if (arguments.len > maxArgumentsBytes(limit)) return error.InvalidArguments;
-    const parsed = std.json.parseFromSlice(struct { prompt: []const u8, aspect_ratio: ?[]const u8 = null }, allocator, arguments, .{
+    const value = std.json.parseFromSliceLeaky(struct { prompt: []const u8, aspect_ratio: ?[]const u8 = null, images: ?[]const []const u8 = null }, arena, arguments, .{
         .duplicate_field_behavior = .@"error",
-        .max_value_len = limit,
-    }) catch return error.InvalidArguments;
-    defer parsed.deinit();
-    const value = parsed.value.prompt;
-    if (value.len == 0 or value.len > limit or std.mem.trim(u8, value, " \r\n\t").len == 0 or
-        !std.unicode.utf8ValidateSlice(value)) return error.InvalidArguments;
-    const size = if (parsed.value.aspect_ratio) |ratio| try sizeOf(ratio) else null;
-    return .{ .prompt = try allocator.dupe(u8, value), .size = size };
+        .max_value_len = @max(limit, max_path_bytes),
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidArguments;
+    if (value.prompt.len == 0 or value.prompt.len > limit or std.mem.trim(u8, value.prompt, " \r\n\t").len == 0 or
+        !std.unicode.utf8ValidateSlice(value.prompt)) return error.InvalidArguments;
+    if (value.images) |paths| {
+        if (paths.len == 0 or paths.len > image.max_input_images) return error.InvalidArguments;
+        for (paths) |path| if (path.len == 0 or path.len > max_path_bytes or std.mem.indexOfScalar(u8, path, 0) != null)
+            return error.InvalidArguments;
+    }
+    return .{
+        .prompt = value.prompt,
+        .size = if (value.aspect_ratio) |ratio| try sizeOf(ratio) else null,
+        .images = value.images orelse &.{},
+    };
 }
 
 /// The largest size of a `W:H` shape that the image models take: up to
@@ -49,6 +57,8 @@ fn sizeOf(ratio: []const u8) !image.Size {
 pub const Facts = struct {
     /// A failure names its reason beside its status when it has one.
     reason: ?image.Reason = null,
+    /// Which picture the call named, from 1, that reason is about.
+    image: ?usize = null,
     model: []const u8 = "",
     /// Of the saved picture.
     size: image.Size = .{ 0, 0 },
@@ -69,6 +79,8 @@ pub fn result(buffer: []u8, outcome: image.Outcome, facts: Facts) ![]const u8 {
         .failed => |failure| try std.json.Stringify.value(.{
             .status = @tagName(failure),
             .reason = if (facts.reason) |value| @tagName(value) else null,
+            .image = facts.image,
+            .hint = if (facts.reason) |value| value.hint() else null,
         }, .{ .emit_null_optional_fields = false }, &writer),
         .output_failure => |*failure| try std.json.Stringify.value(.{
             .status = "output_failed",
@@ -80,12 +92,18 @@ pub fn result(buffer: []u8, outcome: image.Outcome, facts: Facts) ![]const u8 {
 }
 
 test "GenerateImage arguments reject execution configuration and duplicate keys" {
-    for ([_][]const u8{ "{}", "{\"prompt\":\" \"}", "{\"prompt\":1}", "{\"prompt\":\"a\",\"model\":\"other\"}", "{\"prompt\":\"a\",\"prompt\":\"b\"}", "{\"prompt\":\"a\",\"aspect_ratio\":\"9:1\"}" }) |value|
-        try std.testing.expectError(error.InvalidArguments, request(std.testing.allocator, value, 64));
-    const value = try request(std.testing.allocator, "{\"prompt\":\"http://example.test/ is part of the picture\"}", 64);
-    defer std.testing.allocator.free(value.prompt);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "{}", "{\"prompt\":\" \"}", "{\"prompt\":1}", "{\"prompt\":\"a\",\"model\":\"other\"}", "{\"prompt\":\"a\",\"prompt\":\"b\"}", "{\"prompt\":\"a\",\"aspect_ratio\":\"9:1\"}", "{\"prompt\":\"a\",\"images\":[]}", "{\"prompt\":\"a\",\"images\":[\"1.png\",\"2.png\",\"3.png\",\"4.png\"]}", "{\"prompt\":\"a\",\"images\":[\"\"]}", "{\"prompt\":\"a\",\"images\":\"1.png\"}" }) |value|
+        try std.testing.expectError(error.InvalidArguments, request(arena.allocator(), value, 64));
+    const value = try request(arena.allocator(), "{\"prompt\":\"http://example.test/ is part of the picture\"}", 64);
     try std.testing.expectEqualStrings("http://example.test/ is part of the picture", value.prompt);
     try std.testing.expectEqual(null, value.size);
+    try std.testing.expectEqual(0, value.images.len);
+    const edit = try request(arena.allocator(), "{\"prompt\":\"a\",\"images\":[\"C:\\\\w\\\\a.png\",\"generated-images/b.png\"]}", 64);
+    try std.testing.expectEqual(2, edit.images.len);
+    try std.testing.expectEqualStrings("C:\\w\\a.png", edit.images[0]);
+    try std.testing.expectEqualStrings("generated-images/b.png", edit.images[1]);
 }
 
 test "GenerateImage turns a ratio into the largest size every image model takes" {
@@ -141,7 +159,11 @@ test "GenerateImage failures name a reason only when they have one" {
         .{ .outcome_unknown, .timeout, "{\"status\":\"outcome_unknown\",\"reason\":\"timeout\"}" },
         .{ .not_sent, .timeout, "{\"status\":\"not_sent\",\"reason\":\"timeout\"}" },
         .{ .download_failed, .timeout, "{\"status\":\"download_failed\",\"reason\":\"timeout\"}" },
+        .{ .provider_rejected, .images_unsupported, "{\"status\":\"provider_rejected\",\"reason\":\"images_unsupported\"}" },
     }) |case| try std.testing.expectEqualStrings(case[2], try result(&buffer, .{ .failed = case[0] }, .{ .reason = case[1] }));
+    try std.testing.expectEqualStrings("{\"status\":\"not_sent\",\"reason\":\"path_denied\",\"image\":2}", try result(&buffer, .{ .failed = .not_sent }, .{ .reason = .path_denied, .image = 2 }));
+    // This one's name alone would not tell the model what to do.
+    try std.testing.expectEqualStrings("{\"status\":\"not_sent\",\"reason\":\"shared_sessions_unlocated\",\"image\":1,\"hint\":\"MetaWork could not find out where the conversations shared with MetaCodes are kept, and this workspace may contain them, so no image file of this workspace is sent. Nothing was sent or charged. An image the user attaches to a message can be used.\"}", try result(&buffer, .{ .failed = .not_sent }, .{ .reason = .shared_sessions_unlocated, .image = 1 }));
 }
 
 test "GenerateImage says the saved image is already a result and its material's file is presented" {

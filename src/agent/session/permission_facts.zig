@@ -480,6 +480,15 @@ fn underWorkspace(path: []const u8, workspace_root: []const u8) bool {
     return path.len == root.len or path[root.len] == '/';
 }
 
+/// The OS's name for what `file` has open, `/`-separated; null when the OS
+/// would not say.
+pub fn openedName(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File) std.mem.Allocator.Error!?[]u8 {
+    if (builtin.os.tag == .windows) return windows_platform.nameOf(allocator, file.handle);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const length = file.realPath(io, &buffer) catch return null;
+    return try allocator.dupe(u8, buffer[0..length]);
+}
+
 /// The OS's name for an existing `path`, `/`-separated; null when nothing
 /// exists there or the OS would not say.
 pub fn finalName(allocator: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error!?[]u8 {
@@ -594,9 +603,14 @@ const windows_platform = struct {
         defer _ = CloseHandle(file);
         var information: FileInformation = undefined;
         if (GetFileInformationByHandle(file, &information) == 0) return .refused;
+        const name = try nameOf(allocator, file) orelse return .refused;
+        return .{ .found = .{ .path = name, .directory = information.attributes & attribute_directory != 0 } };
+    }
+
+    fn nameOf(allocator: std.mem.Allocator, file: HANDLE) std.mem.Allocator.Error!?[]u8 {
         var buffer: [32768]u16 = undefined;
         const length = GetFinalPathNameByHandleW(file, &buffer, buffer.len, 0);
-        if (length == 0 or length >= buffer.len) return .refused;
+        if (length == 0 or length >= buffer.len) return null;
         var name: []const u16 = buffer[0..length];
         const unc_prefix = [_]u16{ '\\', '\\', '?', '\\', 'U', 'N', 'C', '\\' };
         const long_prefix = [_]u16{ '\\', '\\', '?', '\\' };
@@ -611,7 +625,7 @@ const windows_platform = struct {
         for (out) |*byte| if (byte.* == '\\') {
             byte.* = '/';
         };
-        return .{ .found = .{ .path = out, .directory = information.attributes & attribute_directory != 0 } };
+        return out;
     }
 
     fn remote(path: []const u8) bool {
@@ -891,6 +905,18 @@ test "the OS resolves case, missing tails and directories to the file they reach
     const root_len = try tmp.dir.realPath(testing.io, &root_buffer);
     const root = root_buffer[0..root_len];
     const context: Context = .{ .workspace_root = root, .home = root };
+
+    // An open file has the name its path resolves to.
+    const opened = try tmp.dir.openFile(testing.io, "Keys/Inner/id_rsa", .{});
+    defer opened.close(testing.io);
+    const opened_name = (try openedName(allocator, testing.io, opened)).?;
+    defer allocator.free(opened_name);
+    const path = try std.fs.path.join(allocator, &.{ root, "Keys/Inner/id_rsa" });
+    defer allocator.free(path);
+    if (try finalName(allocator, path)) |final| {
+        defer allocator.free(final);
+        try testing.expectEqualStrings(final, opened_name);
+    }
 
     var file = try establish(allocator, .builtin, "Read", "{\"file_path\":\"keys/inner/ID_RSA\"}", context);
     defer file.deinit(allocator);

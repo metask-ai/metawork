@@ -1762,6 +1762,7 @@ const RunEffects = struct {
                 .output = .{ .context = self, .commit_fn = commitImage },
             },
             .transport = .{ .context = &self.image_side, .perform_fn = perform },
+            .images = .{ .context = self, .read_fn = ReadImage(.image_read).read },
         };
     }
 
@@ -1815,24 +1816,28 @@ const RunEffects = struct {
             .credential = .{ .context = &self.vision_side, .read_fn = readCredential },
             .transport = .{ .context = &self.vision_side, .perform_fn = perform },
             .context = self,
-            .read_fn = readVision,
+            .read_fn = ReadImage(.vision_read).read,
         };
     }
 
-    fn readVision(ctx: *anyopaque, allocator: std.mem.Allocator, path: []const u8, cancellation: *const contract.CompletionCancellation) contract.view_image.Read {
-        const self: *RunEffects = @ptrCast(@alignCast(ctx));
-        var answer = callBackChecked(self.server, .vision_read, self.handle, .{ .run_id = self.run_id, .path = path }, .http(cancellation)) catch |err| return .{
-            .failed = if (cancellation.isRequested()) .cancelled else .{ .service_failed = switch (err) {
-                error.CallbackUnavailable => .callback_unavailable,
-                error.LinkClosed => .link_closed,
-            } },
+    fn ReadImage(comptime callback: rpc.Callback) type {
+        return struct {
+            fn read(ctx: *anyopaque, allocator: std.mem.Allocator, path: []const u8, cancellation: *const contract.CompletionCancellation) contract.view_image.Read {
+                const self: *RunEffects = @ptrCast(@alignCast(ctx));
+                var answer = callBackChecked(self.server, callback, self.handle, .{ .run_id = self.run_id, .path = path }, .http(cancellation)) catch |err| return .{
+                    .failed = if (cancellation.isRequested()) .cancelled else .{ .service_failed = switch (err) {
+                        error.CallbackUnavailable => .callback_unavailable,
+                        error.LinkClosed => .link_closed,
+                    } },
+                };
+                defer answer.deinit();
+                const image = switch (answer.value) {
+                    .failed => return answer.value,
+                    .image => |img| img,
+                };
+                return .{ .image = .{ .format = image.format, .bytes = allocator.dupe(u8, image.bytes) catch return .{ .failed = .{ .size_limit = .resource } } } };
+            }
         };
-        defer answer.deinit();
-        const image = switch (answer.value) {
-            .failed => return answer.value,
-            .image => |img| img,
-        };
-        return .{ .image = .{ .format = image.format, .bytes = allocator.dupe(u8, image.bytes) catch return .{ .failed = .{ .size_limit = .resource } } } };
     }
 
     fn deliveryInput(self: *RunEffects) contract.FileDeliveryInput {

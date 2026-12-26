@@ -492,8 +492,9 @@ pub const FileReaderPreparation = struct {
     pub const Credential = owned_task_execution.credential.Source;
     context: *anyopaque,
     workspace_root: []const u8,
-    /// The last argument says whether someone can answer the Run.
-    prepare_fn: *const fn (*anyopaque, []const u8, *const Task, *Execution, RunInput, task_state.PermissionInteraction) std.mem.Allocator.Error!?task_state.OwnedFileReaders,
+    /// The last two arguments say whether someone can answer the Run, and name
+    /// the sensitive places, which outlive every Run.
+    prepare_fn: *const fn (*anyopaque, []const u8, *const Task, *Execution, RunInput, task_state.PermissionInteraction, []const sensitive_places.Root) std.mem.Allocator.Error!?task_state.OwnedFileReaders,
 };
 
 pub const MemoryPreparation = task_state.MemoryPreparation;
@@ -1632,8 +1633,11 @@ pub const Runtime = struct {
         named: ?[]const u8 = null,
         /// Where it really is.
         real: ?[]const u8 = null,
+        /// Where it is by itself, when nobody could say where it is. Null when
+        /// that is known, and when there is none.
+        expected: ?[]const u8 = null,
 
-        /// Each name once.
+        /// Each name once; not where it is only expected.
         pub fn names(self: SharedDirectory, storage: *[2][]const u8) []const []const u8 {
             var count: usize = 0;
             for ([_]?[]const u8{ self.named, self.real }) |candidate| if (candidate) |name| {
@@ -1655,6 +1659,7 @@ pub const Runtime = struct {
             return if (std.mem.eql(u8, left, right)) named else real;
         }
 
+        /// Whether both have the same names, which is all a person is shown.
         pub fn eql(self: SharedDirectory, other: SharedDirectory) bool {
             return sameText(self.named, other.named) and sameText(self.real, other.real);
         }

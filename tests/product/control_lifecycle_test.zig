@@ -8666,6 +8666,7 @@ const ScheduledApproval = struct {
         plan: fixture.Plan = .ui_wait,
         approval_mode: product_control.ApprovalMode = .manual,
         sensitive_places: []const product_control.SensitivePlace = &.{},
+        file_readers: @FieldType(product_control.Configuration, "file_readers") = null,
         /// The reviewer an auto-review plan asks, and a boot clock to time it.
         reviewer: ?*ReviewerTransport = null,
     };
@@ -8703,6 +8704,7 @@ const ScheduledApproval = struct {
         var configuration = productControlConfiguration();
         configuration.directories.testing_automatic_workspace_root = &self.automatic_root;
         configuration.directories.sensitive_places = options.sensitive_places;
+        configuration.file_readers = options.file_readers;
         configuration.schedule_timer = self.schedule_support.timer();
         configuration.schedule_persistence = self.schedule_support.persistence();
         configuration.schedule_notifier = self.schedule_support.notifier();
@@ -8948,6 +8950,87 @@ test "an unattended Run's routine MetaWork tool runs at once: nobody is waited o
     try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
     try std.testing.expectEqual(@as(usize, 0), scenario.approvals_announced);
     try std.testing.expectEqual(@as(usize, 0), ScheduledApproval.unavailableCallbacks());
+}
+
+test "a full-access Run may send its Workspace's pictures to be edited, never one in a sensitive place or in the shared sessions directory, known when the picture is read" {
+    const io = std.testing.io;
+    const Readers = struct {
+        /// What Application would say now.
+        directory: product_control.SharedDirectory = .{},
+
+        fn open(io_value: std.Io, root: []const u8, relative: []const u8) anyerror!std.Io.File {
+            var dir = try std.Io.Dir.openDirAbsolute(io_value, root, .{});
+            defer dir.close(io_value);
+            return dir.openFile(io_value, relative, .{});
+        }
+
+        fn notShared(_: *anyopaque) ?[]const u8 {
+            return null;
+        }
+
+        fn now(context: *anyopaque) product_control.SharedDirectory {
+            return @as(*const @This(), @ptrCast(@alignCast(context))).directory;
+        }
+    };
+    // Every Automatic Workspace of this test lies below it.
+    const everything = try std.Io.Dir.cwd().realPathFileAlloc(io, ".zig-cache/tmp", std.testing.allocator);
+    defer std.testing.allocator.free(everything);
+    const elsewhere = try std.fs.path.join(std.testing.allocator, &.{ everything, "nobody", ".metask", "sessions" });
+    defer std.testing.allocator.free(elsewhere);
+    const Answer = enum { image, path_denied, shared_sessions_unlocated };
+    const Said = struct { product_control.SharedDirectory, Answer };
+    for ([_]struct { sensitive: bool = false, unattended: bool = true, said: []const Said }{
+        .{ .said = &.{.{ .{}, .image }} },
+        .{ .sensitive = true, .said = &.{.{ .{}, .path_denied }} },
+        // Due as the program starts, and a person's first Run then: Control was
+        // told of no directory yet, and it is known all the same.
+        .{ .said = &.{.{ .{ .named = everything }, .path_denied }} },
+        .{ .unattended = false, .said = &.{.{ .{ .named = elsewhere, .real = everything }, .path_denied }} },
+        // The same Run goes by what is known as it reads.
+        .{ .said = &.{
+            .{ .{ .expected = everything }, .shared_sessions_unlocated },
+            .{ .{ .expected = elsewhere }, .image },
+            .{ .{ .named = everything }, .path_denied },
+            .{ .{}, .image },
+        } },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        var scenario: ScheduledApproval = undefined;
+        try scenario.init(.{ .plan = .controlled, .sensitive_places = if (case.sensitive) &.{.{ .id = .ssh, .path = everything }} else &.{}, .file_readers = .{
+            .transport = undefined,
+            .decoder = .{ .decode_fn = product_control.TestSupport.attachment_images.decode },
+            .open_file = Readers.open,
+            .office_reader = undefined,
+        } });
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        var readers: Readers = .{};
+        scenario.control.setSharingPort(.{ .context = &readers, .new_task_root_fn = Readers.notShared, .directory_fn = Readers.now });
+        defer scenario.control.setSharingPort(null);
+        const id = if (case.unattended) try scenario.runNow(.full_access) else first: {
+            const id = try scenario.control.createTaskForWorkspace(.automatic, null, try product_control.TestSupport.fixtureModelSelection(&scenario.control), null, null, .{ .interactive = .full_access });
+            try waitInitialTaskCatalog(&scenario.control, id);
+            // Finding the Workspace's Skills holds the one queue slot as well.
+            try settleWorkspaceSkillQueries(&scenario.control, try scenario.control.taskWorkspaceId(id));
+            _ = try runPreparedTask(&scenario.control, id, .{ .text = "Change the picture" });
+            try waitControlSnapshot(&scenario.control, "\"currentRunPhase\":\"running\"");
+            break :first id;
+        };
+        const task = scenario.control.testTask(id).?;
+        const run = &task.durable.runs[0].?;
+        try std.testing.expectEqual(if (case.unattended) task_state.PermissionInteraction.noninteractive else .interactive, run.permission_interaction);
+        const path = try std.fs.path.join(std.testing.allocator, &.{ task.durable.workspace_root, "photo.png" });
+        defer std.testing.allocator.free(path);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = product_control.TestSupport.attachment_images.png });
+        const images = run.file_readers.?.images;
+        for (case.said, 0..) |said, turn| {
+            errdefer std.debug.print("said {d}\n", .{turn});
+            readers.directory = said[0];
+            const read = images.read_fn(images.context, std.testing.allocator, "photo.png", &.{});
+            defer if (read == .image) std.testing.allocator.free(read.image.bytes);
+            try std.testing.expectEqualStrings(@tagName(said[1]), if (read == .image) "image" else @tagName(read.failed));
+        }
+    }
 }
 
 test "a person who answers before the limit decides the step, and nothing ends it unanswered later" {

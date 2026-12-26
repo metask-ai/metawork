@@ -2784,9 +2784,11 @@ summary::-webkit-details-marker {
   display: flex;
   min-height: 0;
   flex: 1;
-  container: conversation / inline-size;
 }
 
+/* Neither this scroller nor anything around it may be a size container: WebKit
+   lays one out before the nodes just inserted in it have boxes, so replacing
+   content at the bottom pulls the position up and following stops. */
 .ai-conversation-viewport {
   min-width: 0;
   min-height: 0;
@@ -9444,9 +9446,10 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   position: absolute;
   z-index: 11;
   top: 50%;
-  /* The left column resize handle reaches 5px into the conversation. */
-  left: 8px;
-  width: 36px;
+  /* The left column resize handle reaches 5px into the conversation. In one of
+     855px or less the content column keeps only its 32px inset: 6 and 24px. */
+  left: clamp(6px, (100% - 855px) * 999, 8px);
+  width: clamp(24px, (100% - 855px) * 999, 36px);
   max-height: min(70vh, 40rem, calc(100% - 32px));
   padding-block: 8px;
   overflow-y: auto;
@@ -9489,7 +9492,7 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   display: flex;
   height: 10px;
   align-items: center;
-  padding-inline-start: 8px;
+  padding-inline-start: clamp(4px, 100% - 24px, 8px);
   cursor: pointer;
 }
 
@@ -9541,18 +9544,6 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .conversation-rail-tip-excerpt[data-withheld],
 .conversation-rail-tip-meta {
   color: color-mix(in srgb, var(--ui-surface-panel) 72%, transparent);
-}
-
-/* A content column that fills the conversation keeps only its 32px inset. */
-@container conversation (max-width: 855px) {
-  .conversation-rail {
-    left: 6px;
-    width: 24px;
-  }
-
-  .conversation-rail-row {
-    padding-inline-start: 4px;
-  }
 }
 
 /* Below this the content inset drops to 16px and the left column floats. */

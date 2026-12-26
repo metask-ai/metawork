@@ -303,6 +303,8 @@ const Studio = struct {
     workspace: []u8,
     /// By `Kind`.
     made: [3][]u8,
+    /// How many pictures the last request for one carried.
+    pictures_sent: std.atomic.Value(usize) = .init(0),
 
     const Kind = enum(u2) { image, audio, video };
     const kept = "https://files.example.test/sound.mp3";
@@ -403,7 +405,7 @@ const Studio = struct {
     }
 
     fn perform(context: ?*anyopaque, request: f.lifecycle.CompletionHttpRequest, _: *const f.lifecycle.CompletionCancellation, buffer: []u8) f.lifecycle.CompletionTransportError!f.lifecycle.CompletionTransportResponse {
-        const self: *const Studio = @ptrCast(@alignCast(context.?));
+        const self: *Studio = @ptrCast(@alignCast(context.?));
         const models = f.models_contract;
         if (request.stream) |stream| {
             const sound = std.mem.eql(u8, request.url, kept);
@@ -414,6 +416,7 @@ const Studio = struct {
             return .{ .status = 200, .body = &.{} };
         }
         const body = if (std.mem.eql(u8, request.url, models.metask_images_generations_url)) picture: {
+            self.pictures_sent.store(std.mem.count(u8, request.body, "\"data:image/"), .release);
             const picture = self.of(.image);
             const size = std.base64.standard.Encoder.calcSize(picture.len);
             const encoded = allocator.alloc(u8, size) catch return error.OutOfMemory;
@@ -1103,6 +1106,8 @@ fn adopting(task: *const state.Task) bool {
 var stuck: Stuck = .{};
 
 const Rig = struct {
+    /// What `Stopped.not_begun` keeps the app's one worker with.
+    busy: [2]Busy = .{ .{}, .{} },
     dir: std.Io.Dir,
     root: [:0]u8,
     home: [:0]u8,
@@ -1252,7 +1257,7 @@ const Rig = struct {
             connection = null;
             errdefer self.control.deinit();
             self.typed_history.fixture_restore = null;
-            self.control.setSharingPort(.{ .context = rig, .new_task_root_fn = newTaskRoot });
+            self.control.setSharingPort(.{ .context = rig, .new_task_root_fn = newTaskRoot, .directory_fn = directoryNow });
             if (rig.studio) |studio| studio.opens(&self.control);
             if (self.remembers) {
                 const files = self.files.files(0);
@@ -1379,6 +1384,11 @@ const Rig = struct {
         return if (self.new_tasks_share) self.window_root orelse self.shared else null;
     }
 
+    fn directoryNow(context: *anyopaque) control_api.SharedDirectory {
+        const self: *Rig = @ptrCast(@alignCast(context));
+        return .{ .named = self.shared, .real = self.shared };
+    }
+
     fn watchedRoot(context: ?*anyopaque) ?[]const u8 {
         const self: *Rig = @ptrCast(@alignCast(context.?));
         return if (self.window_knows) self.window_root orelse self.shared else null;
@@ -1416,6 +1426,7 @@ const Rig = struct {
 
     fn close(self: *Rig) void {
         self.close_goes.set(io);
+        for (&self.busy) |*one| one.goes.set(io);
         if (self.host_open) self.host.close();
         self.host_open = false;
     }
@@ -3669,6 +3680,8 @@ test "a picture, a sound and a film made in a shared Task are there after a rest
     defer rig.deinit();
     Studio.main_thread = std.Thread.getCurrentId();
     rig.studio = &studio;
+    // What a picture is made from is read as Office files are.
+    rig.reads_office = true;
     try rig.restart();
     const task_id = try rig.createIn(.manual);
     const turns = [_][]const u8{ "Turn 01", "Turn 02", "Turn 03" };
@@ -3698,6 +3711,29 @@ test "a picture, a sound and a film made in a shared Task are there after a rest
         try std.testing.expectEqualStrings(path, outputs[0].locator);
         const saved = try studio.read(path);
         allocator.free(saved);
+    }
+
+    // One of them is changed into another picture. The first stays as it is, and
+    // both are there after the next start.
+    try std.testing.expectEqual(0, studio.pictures_sent.load(.acquire));
+    const change = try std.fmt.allocPrint(allocator, "{{\"prompt\":\"The same in blue.\",\"images\":[\"{s}\"]}}", .{paths[0]});
+    defer allocator.free(change);
+    try rig.provider.call("GenerateImage", change);
+    try rig.say(task_id, "Turn 05");
+    try std.testing.expectEqual(1, studio.pictures_sent.load(.acquire));
+    const changing = Rig.latestRun(rig.task(task_id));
+    try std.testing.expectEqual(1, rig.runOf(task_id, changing).outputs.items.len);
+    const changed = try allocator.dupe(u8, rig.runOf(task_id, changing).outputs.items[0].locator);
+    defer allocator.free(changed);
+    try std.testing.expect(!std.mem.eql(u8, paths[0], changed));
+    try rig.provider.expectResult(changed);
+    try rig.goesOnAfterRestart(task_id, &.{ "Turn 01", "Turn 02", "Turn 03", "Turn 04", "Turn 05" }, "Turn 06");
+    try rig.provider.expectResult(changed);
+    try std.testing.expectEqualStrings(changed, rig.runOf(task_id, changing).outputs.items[0].locator);
+    for ([_][]const u8{ paths[0], changed }) |path| {
+        const kept = try studio.read(path);
+        defer allocator.free(kept);
+        try std.testing.expectEqualSlices(u8, studio.made[0], kept);
     }
 }
 
@@ -4156,13 +4192,33 @@ test "who asks for a conversation with a message waiting in it is told so at onc
     try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02", "Turn 03" });
 }
 
+/// Work that keeps the app's one worker until it is let go, as the turn of
+/// another Task does.
+const Busy = struct {
+    goes: std.Io.Event = .unset,
+
+    /// Behind all that waits for the worker by now.
+    fn begin(self: *Busy, rig: *Rig) !void {
+        self.goes = .unset;
+        try rig.host.control.executor.enqueue(.{ .identity = self, .context = self, .execute_fn = execute, .cancel_fn = cancel });
+    }
+
+    fn execute(context: *anyopaque) void {
+        const self: *Busy = @ptrCast(@alignCast(context));
+        self.goes.waitUncancelable(io);
+    }
+
+    fn cancel(_: *anyopaque) void {}
+};
+
 /// Where a turn is when the user has it stopped for a message that waits.
 const Stopped = enum {
     unanswered,
     half_answered,
     /// A step of it waits for a person to allow it.
     step_asks,
-    /// Another Task keeps the one worker, and AgentCore has heard nothing of it.
+    /// It has begun, and waits for the one worker: AgentCore has heard nothing
+    /// of it.
     not_begun,
 
     /// Sends `Turn 02`, and brings it there. The Run it has.
@@ -4177,18 +4233,17 @@ const Stopped = enum {
                 defer allocator.free(path);
                 try rig.provider.write(path);
             },
-            .not_begun => {
-                const other = try rig.create();
-                try rig.say(other, "Turn 50");
-                try rig.provider.hold();
-                try std.testing.expectEqual(.accepted, (try control.sendInput("other", other, .{ .text = "Turn 51" })).outcome);
-                const began = std.Io.Timestamp.now(io, .awake);
-                while (rig.task(other).runtime.active_operation != .run) try rig.passSince(began, other, "the other turn to begin");
-                try rig.provider.untilAsked("Turn 51");
-            },
+            .not_begun => try rig.busy[0].begin(rig),
         }
         try std.testing.expectEqual(.accepted, (try control.sendInput("under-way", task_id, .{ .text = "Turn 02" })).outcome);
         const sent = std.Io.Timestamp.now(io, .awake);
+        if (self == .not_begun) {
+            // The Workspace's Skills are read for each turn before it begins,
+            // and by the same worker. Something else has it right after that.
+            while (rig.task(task_id).skill_preparation == null) try rig.passSince(sent, task_id, "the Skills to be asked for");
+            try rig.busy[1].begin(rig);
+            rig.busy[0].goes.set(io);
+        }
         while (rig.task(task_id).runtime.active_operation != .run) try rig.passSince(sent, task_id, "the turn to begin");
         const run_id = Rig.latestRun(rig.task(task_id));
         try std.testing.expect(run_id != before);
@@ -4199,6 +4254,12 @@ const Stopped = enum {
             .not_begun => try std.testing.expectEqual(.queued, rig.runOf(task_id, run_id).agent_handoff.load(.acquire)),
         }
         return run_id;
+    }
+
+    /// Nothing keeps the next turn waiting any more.
+    fn over(rig: *Rig) !void {
+        for (&rig.busy) |*one| one.goes.set(io);
+        try rig.provider.release();
     }
 
     /// What the shared copy has of it, as `Rig.expectCopy` says it.
@@ -4253,7 +4314,7 @@ fn goesOnBehindStopped(by: enum { message, user }) !void {
                 for ([_]Message{ now, later }) |message| try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput(message.id, task_id, .{ .text = message.text })).outcome);
             },
         }
-        try rig.provider.release();
+        try Stopped.over(&rig);
         const fourth = try rig.untilTurn(task_id, "Turn 04");
         const third = rig.runSaying(task_id, "Turn 03") orelse return error.MessageLost;
         try std.testing.expect(second < third and third < fourth);
@@ -4319,7 +4380,7 @@ test "a turn stopped for a message is MetaWork's own, and so is that message, wh
         const second = try stopped.begin(&rig, task_id);
         try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("now", task_id, .{ .text = "Turn 03" })).outcome);
         try rig.stopFor(task_id, second, "now");
-        try rig.provider.release();
+        try Stopped.over(&rig);
         const third = try rig.untilTurn(task_id, "Turn 03");
         // Both turns are saved, and neither is counted.
         try std.testing.expect(stuck.last_waiting.load(.acquire));
@@ -4370,7 +4431,7 @@ test "who asks for a conversation between a stopped turn and the message it was 
     // message cannot begin yet.
     stuck.hold_export = true;
     try rig.stopFor(task_id, second, "now");
-    try rig.provider.release();
+    try Stopped.over(&rig);
     const stopped = std.Io.Timestamp.now(io, .awake);
     while (!stuck.export_waiting.load(.acquire) or rig.task(task_id).runtime.active_operation != .none) try rig.passSince(stopped, task_id, "the turn to end before its checkpoint");
     try std.testing.expectEqual(.waiting, (try messageOf(&rig, task_id, "now")).state);
@@ -4416,7 +4477,7 @@ test "a message a turn was stopped for comes back whole where the conversation i
     const yields = stuck.yields.load(.acquire);
     stuck.refuse_opening = error.LogicalSessionConflict;
     try rig.stopFor(task_id, second, "now");
-    try rig.provider.release();
+    try Stopped.over(&rig);
     try std.testing.expect(!try rig.settled(task_id, "now", second));
     try std.testing.expect(stuck.yields.load(.acquire) > yields);
     // Neither goes by itself behind what is written now.
@@ -4452,7 +4513,7 @@ test "a message a turn was stopped for is not sent once MetaWork quits, and is s
     try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("now", task_id, .{ .text = "Turn 03" })).outcome);
     stuck.hold_export = true;
     try rig.stopFor(task_id, second, "now");
-    try rig.provider.release();
+    try Stopped.over(&rig);
     const stopped = std.Io.Timestamp.now(io, .awake);
     while (!stuck.export_waiting.load(.acquire)) try rig.passSince(stopped, task_id, "the turn to end before its checkpoint");
     try std.testing.expectEqual(.waiting, (try messageOf(&rig, task_id, "now")).state);

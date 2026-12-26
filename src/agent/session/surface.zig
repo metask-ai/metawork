@@ -44,6 +44,8 @@ pub const ImageGenerationTestOptions = struct {
 pub const ImageGenerationRunInput = struct {
     binding: image_generation.BindingInput,
     transport: image_http.Transport,
+    /// Reads the pictures a call names; without it no call can send any.
+    images: ?@import("../view_image.zig").Reader = null,
 };
 /// Extra same-turn re-issues this Host grants a Run whose accepted stream
 /// failed without an answer after it showed output: a stall, a stream that

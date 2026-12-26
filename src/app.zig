@@ -655,7 +655,9 @@ const App = struct {
             decision.notify(self.agent_events.notifier());
             self.new_task_sharing = .{ .decision = decision, .settings = self.settings.? };
             const new_tasks = &self.new_task_sharing.?;
-            control_storage.setSharingPort(.{ .context = new_tasks, .new_task_root_fn = shared_sessions.ForNewTasks.root, .not_shared = new_tasks.notShared(), .folder = decision.folder(), .directory = decision.directoryNames() });
+            // Before the reason not to use it, as in `drainAgentEvents`.
+            const directory = decision.directoryNames();
+            control_storage.setSharingPort(.{ .context = new_tasks, .new_task_root_fn = shared_sessions.ForNewTasks.root, .directory_fn = shared_sessions.ForNewTasks.directory, .not_shared = new_tasks.notShared(), .folder = decision.folder(), .directory = directory });
             unmade_sessions.Check.start(&self.unmade_check, std.heap.c_allocator, self.io, decision, control_storage, self.agent_events.notifier());
             if (self.execution) |owner| self.late_sharing = .{ .io = self.io, .decision = decision, .execution = .of(owner), .wake = self.agent_events.notifier() };
         }
@@ -1535,7 +1537,11 @@ const App = struct {
             control.expireMcpCatalog();
             control.expireSkillCatalogs();
         };
-        if (self.new_task_sharing) |*new_tasks| control.setSharedFolder(new_tasks.notShared(), new_tasks.decision.folder(), new_tasks.decision.directoryNames());
+        if (self.new_task_sharing) |*new_tasks| {
+            // First, so that a reason not to use it is there whenever it is.
+            const directory = new_tasks.decision.directoryNames();
+            control.setSharedFolder(new_tasks.notShared(), new_tasks.decision.folder(), directory);
+        }
         self.agent_events.drain(control.agentEventConsumer());
         // After the drain, so whatever a dead process sent is applied before
         // its Sessions are given up.
@@ -2029,6 +2035,7 @@ pub fn run(init: std.process.Init) !void {
         .kind = app_identity.artifact_kind,
         .environment = init.environ_map,
         .core_directory = paths_state.directory(.agentcore),
+        .user_home = paths_state.canonical_user_home,
         .data_root = paths_state.dataDir(),
         .command_words = sensitiveCommandWords(),
         .sink = logging.sink(),
