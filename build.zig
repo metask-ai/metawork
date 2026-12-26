@@ -450,6 +450,32 @@ pub fn build(b: *std.Build) void {
     shared_restore_tests.step.dependOn(&shared_peer.step);
     b.step("test-shared-restore", "Run canonical Core's answers to opening a conversation two products share against a local provider").dependOn(&shared_restore_tests.step);
     artifacts.tests.step.dependOn(&shared_restore_tests.step);
+    const shared_session_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/shared_session_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    shared_session_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    shared_session_cases.addImport("shared_sessions", shared_sessions);
+    shared_session_cases.addImport("metawork_log_contract", existingImport(test_modules.agent_contract, "metawork_log_contract"));
+    shared_session_cases.addOptions("shared_session_options", shared_restore_options);
+    shared_session_cases.addImport("app_execution_client", test_modules.app_execution_client);
+    shared_session_cases.addImport("app_execution_host", test_modules.app_execution_host);
+    // The first message of a new Task comes from the interface itself, through
+    // the Bridge.
+    shared_session_cases.addImport("metawork_bridge", test_modules.bridge);
+    shared_session_cases.addImport("native_sdk", existingImport(test_modules.bridge, "native_sdk"));
+    const shared_renderer_options = b.addOptions();
+    shared_renderer_options.addOption([]const u8, "app_path", b.pathFromRoot("tests/fixtures/renderer_app.mjs"));
+    shared_renderer_options.addOption([]const u8, "commands_path", b.pathFromRoot("tests/fixtures/renderer_commands.mjs"));
+    shared_session_cases.addOptions("shared_renderer_options", shared_renderer_options);
+    const shared_session_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-shared-session", .root_module = shared_session_cases }));
+    // What the interface is made of is no input of the build otherwise.
+    for ([_][]const u8{ "tests/fixtures/host_bridge.mjs", "tests/fixtures/renderer_app.mjs", "tests/fixtures/renderer_commands.mjs", "frontend/src/contracts/decode-contracts.ts", "frontend/src/features/composer/hooks/submission.ts" }) |path|
+        shared_session_tests.addFileInput(b.path(path));
+    b.step("test-shared-session", "Run canonical Core, Product and a real history over Tasks kept in the shared sessions directory against a local provider").dependOn(&shared_session_tests.step);
+    artifacts.tests.step.dependOn(&shared_session_tests.step);
     const storage_cleanup = b.createModule(.{
         .root_source_file = b.path("src/app/storage_cleanup.zig"),
         .target = test_modules.app.resolved_target,
@@ -1319,6 +1345,7 @@ pub fn build(b: *std.Build) void {
     artifacts.tests.step.dependOn(addImageGenerationTests(b, test_modules, bundle.link_libc, execution_link_fixture.getEmittedBin()));
     artifacts.tests.step.dependOn(addMcpInteropTests(b, test_modules, bundle.link_libc, execution_link_fixture.getEmittedBin()));
     const install_execution_link_fixture = b.addInstallArtifact(execution_link_fixture, .{});
+    shared_restore_options.addOptionPath("execution_path", execution_link_fixture.getEmittedBin());
     const execution_link_module = b.createModule(.{
         .root_source_file = b.path("tests/integration/execution_link_test.zig"),
         .target = test_modules.app_execution_host.resolved_target,
