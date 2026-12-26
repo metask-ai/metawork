@@ -42,6 +42,197 @@ test "Runtime passes the absolute state directory to AgentCore create" {
     try runtime.shutdown();
 }
 
+test "Runtime passes the shared sessions beside the state directory, or neither of their settings" {
+    fake_core.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const directory = try std.fs.path.join(std.testing.allocator, &.{ path, "sessions" });
+    defer std.testing.allocator.free(directory);
+    const shared: lifecycle.SharedSessions = .{ .directory = directory, .writer_product = "metawork", .write_patterns = &.{"/shared/sessions/**"} };
+    fake_core.expected_state_dir = path;
+    fake_core.expected_shared_sessions = shared;
+    defer {
+        fake_core.expected_state_dir = null;
+        fake_core.expected_shared_sessions = null;
+    }
+    const runtime = try createTestRuntime(.{ .max_sessions = 1, .state_dir = path, .shared_sessions = shared });
+    defer runtime.deinit();
+    try runtime.shutdown();
+    // The fake Core refuses the other settings, so each reached it as given.
+    try std.testing.expectError(error.CoreCallFailed, createTestRuntime(.{ .max_sessions = 1, .state_dir = path }));
+    fake_core.expected_shared_sessions = null;
+    try std.testing.expectError(error.CoreCallFailed, createTestRuntime(.{ .max_sessions = 1, .state_dir = path, .shared_sessions = shared }));
+    try std.testing.expectError(error.InvalidLimits, createTestRuntime(.{ .max_sessions = 1, .state_dir = path, .shared_sessions = .{ .directory = "relative", .writer_product = "metawork", .write_patterns = &.{"/shared/sessions/**"} } }));
+    try std.testing.expectError(error.InvalidLimits, createTestRuntime(.{ .max_sessions = 1, .state_dir = path, .shared_sessions = .{ .directory = directory, .writer_product = "", .write_patterns = &.{"/shared/sessions/**"} } }));
+    // Without every rule that closes the directory there is no Runtime.
+    try std.testing.expectError(error.InvalidLimits, createTestRuntime(.{ .max_sessions = 1, .state_dir = path, .shared_sessions = .{ .directory = directory, .writer_product = "metawork", .write_patterns = &.{} } }));
+    try std.testing.expectError(error.SharedSessionsUncovered, createTestRuntime(.{ .max_sessions = 1, .state_dir = path, .shared_sessions = .{ .directory = directory, .writer_product = "metawork", .write_patterns = &.{ "/shared/sessions/**", "//server/share/sessions/**" } } }));
+}
+
+test "a turn that is saved keeps its Session when only the title and the like could not be written" {
+    fake_core.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const directory = try std.fs.path.join(std.testing.allocator, &.{ path, "sessions" });
+    defer std.testing.allocator.free(directory);
+    const shared: lifecycle.SharedSessions = .{ .directory = directory, .writer_product = "metawork", .write_patterns = &.{"/shared/sessions/**"} };
+    fake_core.expected_state_dir = path;
+    fake_core.expected_shared_sessions = shared;
+    defer {
+        fake_core.expected_state_dir = null;
+        fake_core.expected_shared_sessions = null;
+    }
+    const runtime = try createTestRuntime(.{ .max_sessions = 8, .state_dir = path, .shared_sessions = shared });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const Case = struct { outcome: u32, failure: u32 = wire.TRANSCRIPT_ERROR_NONE, usable: bool, copy: @FieldType(lifecycle.TerminalResult, "saved_copy") = .none };
+    for ([_]Case{
+        .{ .outcome = wire.TRANSCRIPT_OUTCOME_WRITTEN, .usable = true, .copy = .{ .written = null } },
+        .{ .outcome = wire.TRANSCRIPT_OUTCOME_WRITTEN, .failure = wire.TRANSCRIPT_ERROR_NO_SPACE, .usable = true, .copy = .{ .written = .no_space } },
+        .{ .outcome = wire.TRANSCRIPT_OUTCOME_FAILED, .failure = wire.TRANSCRIPT_ERROR_NO_SPACE, .usable = true, .copy = .{ .failed = .no_space } },
+        // What makes no sense is refused as before.
+        .{ .outcome = wire.TRANSCRIPT_OUTCOME_FAILED, .usable = false },
+        .{ .outcome = wire.TRANSCRIPT_OUTCOME_NONE, .failure = wire.TRANSCRIPT_ERROR_NO_SPACE, .usable = false },
+        .{ .outcome = 42, .usable = false },
+    }) |case| {
+        errdefer std.debug.print("outcome {d}, error {d}\n", .{ case.outcome, case.failure });
+        const expected: lifecycle.SessionState = if (case.usable) .idle else .poisoned;
+        const failure: ?lifecycle.TerminalFailure = if (case.usable) null else .dependency_contract;
+        // A Run, and one more after it.
+        {
+            const session = try fixture.openSavedSession(runtime, "0123456789abcdef01234501".*);
+            fake_core.transcript = .{ .outcome = case.outcome, .failure = case.failure };
+            for (0..if (case.usable) 2 else 1) |_| {
+                const run_id = try session.prepareRun(.{ .text = "go on" });
+                var run = try session.beginRun(run_id);
+                var terminal = run.execute();
+                run.deinit();
+                defer terminal.deinit();
+                try std.testing.expectEqual(failure, terminal.failure);
+                try std.testing.expectEqualDeep(case.copy, terminal.saved_copy);
+                try std.testing.expectEqual(expected, session.snapshot().state);
+            }
+            try closeSession(session, .session_close);
+            try runtime.releaseClosedSession(session);
+        }
+        // A compaction, and one more after it.
+        {
+            const session = try fixture.openSavedSession(runtime, "0123456789abcdef01234502".*);
+            for (0..if (case.usable) 2 else 1) |_| {
+                var terminal = try session.executePreparedCompact(try session.prepareCompact());
+                defer terminal.deinit();
+                try std.testing.expectEqual(failure, terminal.failure);
+                try std.testing.expectEqualDeep(case.copy, terminal.saved_copy);
+                try std.testing.expectEqual(expected, session.snapshot().state);
+            }
+            try closeSession(session, .session_close);
+            try runtime.releaseClosedSession(session);
+        }
+    }
+}
+
+test "a saved Session is made or gone on with only after AgentCore says it was not deleted" {
+    fake_core.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const directory = try std.fs.path.join(std.testing.allocator, &.{ path, "sessions" });
+    defer std.testing.allocator.free(directory);
+    const shared: lifecycle.SharedSessions = .{ .directory = directory, .writer_product = "metawork", .write_patterns = &.{"/shared/sessions/**"} };
+    fake_core.expected_state_dir = path;
+    fake_core.expected_shared_sessions = shared;
+    defer {
+        fake_core.expected_state_dir = null;
+        fake_core.expected_shared_sessions = null;
+    }
+    const runtime = try createTestRuntime(.{ .max_sessions = 1, .state_dir = path, .shared_sessions = shared });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const id = "0123456789abcdef01234501".*;
+    const Source = struct {
+        reads: usize = 0,
+        fn read(context: ?*anyopaque, _: []u8) lifecycle.CheckpointSourceReadResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.reads += 1;
+            return .eof;
+        }
+    };
+    for ([_]struct { @FieldType(fixture.FakeCore, "saved_session"), ?anyerror, anyerror }{
+        .{ .deleted, error.SavedSessionDeleted, error.SavedSessionDeleted },
+        // Nothing is opened on a guess.
+        .{ .unanswered, error.RestoreBusy, error.RestoreBusy },
+        // A new one need not be there. One that was saved is not made again.
+        .{ .missing, null, error.SavedSessionRefused },
+    }) |case| {
+        errdefer std.debug.print("AgentCore says: {t}\n", .{case[0]});
+        fake_core.saved_session = case[0];
+        const created = fake_core.session_created;
+        if (case[1]) |expected| {
+            try std.testing.expectError(expected, fixture.openSavedSession(runtime, id));
+            try std.testing.expectEqual(created, fake_core.session_created);
+        } else {
+            const session = try fixture.openSavedSession(runtime, id);
+            try closeSession(session, .session_close);
+            try runtime.releaseClosedSession(session);
+        }
+        var source: Source = .{};
+        try std.testing.expectError(case[2], runtime.restoreSessionRoute(.{
+            .session = fixture.savedSessionOptions(.{ .resume_checkpoint = .saved_before }),
+            .checkpoint_limits = checkpoint_test_limits,
+            .source = .{ .context = &source, .read_fn = Source.read },
+            .expectation = .{ .logical_session_id = &id, .checkpoint_generation = 1, .last_run_id = 0, .last_compact_id = 0, .model = "fixture-model" },
+        }));
+        try std.testing.expectEqual(0, source.reads);
+    }
+    // One that never was saved need not be there, but was not deleted either.
+    for ([_]@TypeOf(fake_core.saved_session){ .missing, .deleted }) |said| {
+        fake_core.saved_session = said;
+        var source: Source = .{};
+        const restored = runtime.restoreSessionRoute(.{
+            .session = fixture.savedSessionOptions(.{ .resume_checkpoint = .never_saved }),
+            .checkpoint_limits = checkpoint_test_limits,
+            .source = .{ .context = &source, .read_fn = Source.read },
+            .expectation = .{ .logical_session_id = &id, .checkpoint_generation = 1, .last_run_id = 0, .last_compact_id = 0, .model = "fixture-model" },
+        });
+        // It gets past that, to a checkpoint with nothing in it.
+        if (restored) |_| return error.TestUnexpectedResult else |err| {
+            try std.testing.expectEqual(said == .deleted, err == error.SavedSessionDeleted);
+            try std.testing.expect(err != error.SavedSessionRefused);
+        }
+    }
+    try std.testing.expectEqual(8, fake_core.occupancy_calls);
+
+    // Where the shared directory was used and is not there, nothing is begun.
+    fake_core.saved_session = .missing;
+    const created = fake_core.session_created;
+    for ([_]lifecycle.SavedSession{ .{ .create = id }, .{ .resume_checkpoint = .never_saved } }) |saved| {
+        var session_options = fixture.savedSessionOptions(saved);
+        session_options.shared_directory_used = true;
+        var source: Source = .{};
+        try std.testing.expectError(error.SharedDirectoryMissing, if (saved == .create) created: {
+            break :created if (runtime.createSession(session_options)) |_| {} else |err| err;
+        } else restored: {
+            break :restored if (runtime.restoreSessionRoute(.{
+                .session = session_options,
+                .checkpoint_limits = checkpoint_test_limits,
+                .source = .{ .context = &source, .read_fn = Source.read },
+                .expectation = .{ .logical_session_id = &id, .checkpoint_generation = 1, .last_run_id = 0, .last_compact_id = 0, .model = "fixture-model" },
+            })) |_| {} else |err| err;
+        });
+        try std.testing.expectEqual(0, source.reads);
+    }
+    try std.testing.expectEqual(created, fake_core.session_created);
+}
+
 test "canonical Core accepts Agent abort from its starting callback" {
     const Consumer = struct {
         runtime: *lifecycle.Runtime = undefined,
@@ -1163,6 +1354,186 @@ test "credential update contract failure before execution never enters Core" {
     run.deinit();
     try std.testing.expectEqual(@as(?lifecycle.TerminalFailure, .dependency_contract), terminal.failure);
     try std.testing.expectEqual(lifecycle.SessionDisposition.poisoned, terminal.session_disposition_at_completion);
+    try closeSession(session, .session_close);
+}
+
+test "a shared Session is asked about at any time, declines at any time, and lets go while idle" {
+    fake_core.reset();
+    const runtime = try createTestRuntime(.{ .max_sessions = 2 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const session = try openSession(runtime);
+    const id: lifecycle.handoff.RequestId = "0123456789abcdef".*;
+    fake_core.handoff_poll = "{\"request\":{\"request_id\":\"0123456789abcdef\",\"requester_product\":\"metacodes\",\"requested_at_ms\":1}}";
+    const polled = try runtime.pollHandoffs(&.{ session.id, session.id + 100 }, std.testing.allocator);
+    defer std.testing.allocator.free(polled);
+    try std.testing.expectEqual(id, polled[0].poll.request.id);
+    try std.testing.expectEqualDeep(lifecycle.handoff.Poll{ .failed = .other }, polled[1].poll);
+    try std.testing.expectEqual(@as(usize, 1), fake_core.handoff_calls);
+
+    // A Run that waits for its turn is MetaWork's own affair: AgentCore is at
+    // rest and takes requests, so they are seen and declined all the same.
+    const run_id = try session.prepareRun(.{ .text = "busy" });
+    try std.testing.expectEqual(id, session.pollHandoff().request.id);
+    try std.testing.expectEqual(lifecycle.handoff.Result.done, try session.answerHandoff(.{ .decline = .{ .id = id, .reason = .host_queue } }));
+    try std.testing.expectEqualStrings("{\"action\":\"decline\",\"request_id\":\"0123456789abcdef\",\"reason\":\"host_queue\"}", fake_core.last_handoff[0..fake_core.last_handoff_len]);
+    try std.testing.expectEqual(lifecycle.SessionState.queued, session.snapshot().state);
+    // Letting go is not for a Session with work.
+    try std.testing.expectError(error.SessionNotIdle, session.answerHandoff(.{ .prepare_yield = id }));
+    try std.testing.expectEqual(@as(usize, 3), fake_core.handoff_calls);
+    try session.cancelPreparedRun(run_id);
+
+    fake_core.handoff_yield = "{\"ready\":false,\"reason\":\"share_copy_unsaved\"}";
+    try std.testing.expectEqualDeep(lifecycle.handoff.Result{ .not_ready = .share_copy_unsaved }, try session.answerHandoff(.{ .prepare_yield = id }));
+    try std.testing.expectEqual(lifecycle.SessionState.idle, session.snapshot().state);
+    fake_core.handoff_yield = "{\"ready\":true,\"wakeups\":1,\"content_id\":\"9:ab:cd\"}";
+    const ready = try session.answerHandoff(.{ .prepare_yield = id });
+    try std.testing.expectEqualStrings("9:ab:cd", ready.ready.content_id.slice());
+    try std.testing.expectEqual(lifecycle.handoff.Result.done, try session.answerHandoff(.abort_yield));
+    try std.testing.expectEqualStrings("{\"action\":\"abort_yield\",\"reason\":\"host_busy\"}", fake_core.last_handoff[0..fake_core.last_handoff_len]);
+    try closeSession(session, .session_close);
+    try std.testing.expectError(error.SessionClosing, session.answerHandoff(.abort_yield));
+    try std.testing.expectError(error.SessionClosing, session.answerHandoff(.{ .decline = .{ .id = id, .reason = .host_busy } }));
+    try std.testing.expectEqualDeep(lifecycle.handoff.Poll.none, session.pollHandoff());
+}
+
+const HandoffCall = struct {
+    session: *lifecycle.Session,
+    what: union(enum) { answer: lifecycle.handoff.Answer, poll, close },
+    result: lifecycle.Error!lifecycle.handoff.Result = .done,
+    polled: lifecycle.handoff.Poll = .none,
+
+    fn run(self: *HandoffCall) void {
+        switch (self.what) {
+            .answer => |answer| self.result = self.session.answerHandoff(answer),
+            // As the Runtime asks: with a reference of its own.
+            .poll => if (self.session.retainReference()) {
+                defer self.session.releaseReference();
+                self.polled = self.session.pollHandoff();
+            },
+            .close => self.session.close(.session_close) catch |err| {
+                self.result = err;
+            },
+        }
+    }
+};
+
+test "a Session closes only after a call about who waits for it, and takes none from then on" {
+    const id: lifecycle.handoff.RequestId = "0123456789abcdef".*;
+    for ([_]@FieldType(HandoffCall, "what"){ .{ .answer = .{ .decline = .{ .id = id, .reason = .host_busy } } }, .poll }) |what| {
+        fake_core.reset();
+        const runtime = try createTestRuntime(.{ .max_sessions = 1 });
+        defer {
+            runtime.shutdown() catch unreachable;
+            runtime.deinit();
+        }
+        const session = try openSession(runtime);
+        const raw: *fixture.FakeSession = @ptrCast(@alignCast(session.raw.?));
+        fake_core.handoff_poll = "{\"request\":null}";
+        fake_core.holdNextHandoff();
+        var call: HandoffCall = .{ .session = session, .what = what };
+        const calling = try std.Thread.spawn(.{}, HandoffCall.run, .{&call});
+        fake_core.waitHandoffEntered();
+        var close: HandoffCall = .{ .session = session, .what = .close };
+        const closing = try std.Thread.spawn(.{}, HandoffCall.run, .{&close});
+        while (session.snapshot().state != .closing) try std.Thread.yield();
+        // Neither asks once it closes, and Core still has the Session.
+        const calls = fake_core.handoffCalls();
+        try std.testing.expectError(error.SessionClosing, session.answerHandoff(.{ .decline = .{ .id = id, .reason = .host_busy } }));
+        try std.testing.expectEqualDeep(lifecycle.handoff.Poll.none, session.pollHandoff());
+        try std.testing.expectEqual(calls, fake_core.handoffCalls());
+        try std.testing.expect(!raw.destroyed);
+        fake_core.letHandoffOut();
+        calling.join();
+        closing.join();
+        _ = try call.result;
+        _ = try close.result;
+        try std.testing.expectEqual(lifecycle.SessionState.closed, session.snapshot().state);
+        try closeSession(session, .session_close);
+    }
+}
+
+test "one request is never both granted and declined" {
+    fake_core.reset();
+    const runtime = try createTestRuntime(.{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const session = try openSession(runtime);
+    const id: lifecycle.handoff.RequestId = "0123456789abcdef".*;
+    const decline: lifecycle.handoff.Answer = .{ .decline = .{ .id = id, .reason = .host_busy } };
+
+    // While it is being let go of, and once it is, nothing is declined.
+    fake_core.handoff_yield = "{\"ready\":true,\"wakeups\":0,\"content_id\":\"9:ab:cd\"}";
+    fake_core.holdNextHandoff();
+    var yields: HandoffCall = .{ .session = session, .what = .{ .answer = .{ .prepare_yield = id } } };
+    var yielding = try std.Thread.spawn(.{}, HandoffCall.run, .{&yields});
+    fake_core.waitHandoffEntered();
+    try std.testing.expectError(error.SessionNotIdle, session.answerHandoff(decline));
+    fake_core.letHandoffOut();
+    yielding.join();
+    try std.testing.expect(try yields.result == .ready);
+    try std.testing.expectError(error.SessionNotIdle, session.answerHandoff(decline));
+    try std.testing.expectEqual(@as(usize, 1), fake_core.handoffCalls());
+    // Taken back, or refused, the next request can be declined again.
+    try std.testing.expectEqual(lifecycle.handoff.Result.done, try session.answerHandoff(.abort_yield));
+    try std.testing.expectEqual(lifecycle.handoff.Result.done, try session.answerHandoff(decline));
+    fake_core.handoff_yield = "{\"ready\":false,\"reason\":\"share_copy_unsaved\"}";
+    try std.testing.expect(try session.answerHandoff(.{ .prepare_yield = id }) == .not_ready);
+
+    // A decline under way is finished first; then nobody waits any more.
+    fake_core.handoff_yield = "{\"ready\":false,\"reason\":\"request_cancelled\"}";
+    fake_core.holdNextHandoff();
+    var declines: HandoffCall = .{ .session = session, .what = .{ .answer = decline } };
+    const declining = try std.Thread.spawn(.{}, HandoffCall.run, .{&declines});
+    fake_core.waitHandoffEntered();
+    const calls = fake_core.handoffCalls();
+    yielding = try std.Thread.spawn(.{}, HandoffCall.run, .{&yields});
+    try std.testing.io.sleep(.fromMilliseconds(30), .awake);
+    try std.testing.expectEqual(calls, fake_core.handoffCalls());
+    fake_core.letHandoffOut();
+    declining.join();
+    yielding.join();
+    try std.testing.expectEqual(lifecycle.handoff.Result.done, try declines.result);
+    try std.testing.expectEqualDeep(lifecycle.handoff.Result{ .not_ready = .request_cancelled }, try yields.result);
+    try std.testing.expectEqual(calls + 1, fake_core.handoffCalls());
+    try closeSession(session, .session_close);
+}
+
+test "a call refused because the Session is being let go does not cost the Session" {
+    fake_core.reset();
+    const runtime = try createTestRuntime(.{ .max_sessions = 1 });
+    defer {
+        runtime.shutdown() catch unreachable;
+        runtime.deinit();
+    }
+    const session = try openSession(runtime);
+    const refused = wire.STATUS_SESSION_HANDOFF_IN_PROGRESS;
+    fake_core.forced_reasoning_effort_status = refused;
+    try std.testing.expectError(error.SessionNotIdle, session.setReasoningEffort(.high));
+    fake_core.forced_update_credential_status = refused;
+    try std.testing.expectError(error.CredentialUpdateFailed, session.updateCredential("fixture-replacement"));
+    fake_core.forced_update_credential_status = null;
+    fake_core.handoff_poll = "{\"request\":null}";
+    fake_core.handoff_status = refused;
+    try std.testing.expectEqualDeep(lifecycle.handoff.Poll{ .failed = .handing_over }, session.pollHandoff());
+    fake_core.handoff_status = wire.STATUS_OK;
+    fake_core.forceNextCompactStatus(refused);
+    var compact = try session.executePreparedCompact(try session.prepareCompact());
+    defer compact.deinit();
+    try std.testing.expectEqual(@as(?lifecycle.TerminalFailure, .abi_status), compact.failure);
+    try std.testing.expectEqual(lifecycle.SessionState.idle, session.snapshot().state);
+    try session.setReasoningEffort(.high);
+    const run_id = try session.prepareRun(.{ .text = "goes on" });
+    var run = try session.beginRun(run_id);
+    var terminal = run.execute();
+    // Closing waits until the Run has let go of the Session.
+    run.deinit();
+    defer terminal.deinit();
+    try std.testing.expectEqual(@as(?u32, wire.STATUS_OK), terminal.raw_status_code);
     try closeSession(session, .session_close);
 }
 
@@ -4847,6 +5218,45 @@ test "valid unknown observations are ignored without consuming pump capacity" {
     try closeSession(session, .session_close);
 }
 
+test "a notification and a kind nobody knows leave the Session usable and log only what kind it was" {
+    const log = @import("metawork_log_contract");
+    for ([_]struct { fixture.Plan, []const u8, bool, []const u8 }{
+        .{ .notification_callback, "notification", true, "{\"notification\":{\"message\":\"again\"}}" },
+        .{ .unknown_event_callback, "future_observation", false, "{\"future_observation\":{\"answer\":43}}" },
+    }) |case| {
+        fake_core.reset();
+        var records: log.testing.Records = .{ .only = .@"agent.observation_dropped" };
+        const runtime = try createTestRuntime(.{ .max_sessions = 1, .log_sink = records.sink() });
+        defer {
+            runtime.shutdown() catch unreachable;
+            runtime.deinit();
+        }
+        const session = try openSession(runtime);
+        // Twice in a Run, then once more with no Run at all.
+        fake_core.setSessionPlan(case[0]);
+        for (0..2) |_| {
+            const id = try session.prepareRun(.{ .text = "go on" });
+            var run = try session.beginRun(id);
+            defer run.deinit();
+            var result = run.execute();
+            defer result.deinit();
+            try std.testing.expectEqual(@as(?u32, wire.STATUS_OK), result.raw_status_code);
+            try std.testing.expectEqual(lifecycle.SessionState.idle, session.snapshot().state);
+            while (runtime.takeEvent()) |event| {
+                var owned = event;
+                defer owned.deinit();
+                try std.testing.expect(std.mem.indexOf(u8, owned.json, case[1]) == null);
+            }
+        }
+        try std.testing.expectEqual(wire.EVENT_CONTINUE, lifecycle.Session.onEvent(session, null, sdk.bytesView(case[3])));
+        try std.testing.expectEqual(lifecycle.SessionState.idle, session.snapshot().state);
+        // Once in a Session, and nothing it said.
+        try std.testing.expectEqual(@as(usize, 1), records.count);
+        try records.expect(0, .@"agent.observation_dropped", .info, .{ .origin = "external_service", .kind = case[1], .recognized = case[2] });
+        try closeSession(session, .session_close);
+    }
+}
+
 test "typed Core events are deep-copied into a bounded routed sink" {
     fake_core.reset();
     fake_core.setNextPlan(.event_callback);
@@ -7132,7 +7542,7 @@ test "idle rewind names a recorded position and keeps every refusal apart" {
     // The real thing: the second turn's recorded position drops that turn and
     // leaves the one before it standing. No generation moves with it.
     try std.testing.expectEqual(
-        lifecycle.RewindOutcome.rewound,
+        lifecycle.RewindOutcome{ .rewound = .unkept },
         try session.rewindToUserMessage(second_position),
     );
     const rewound = try session.conversationBounds();
@@ -7144,6 +7554,63 @@ test "idle rewind names a recorded position and keeps every refusal apart" {
     // The rerun takes the dropped turn's place.
     try runFixtureTurn(session, "edited second turn");
     try std.testing.expectEqual(@as(u64, 4), (try session.conversationBounds()).message_count);
+}
+
+test "a rewind says whether the shorter Conversation reached the disk" {
+    for ([_]struct { transcript: []const u8, saved: lifecycle.RewindSaved }{
+        .{ .transcript = "{\"persisting\":true,\"last_outcome\":\"written\",\"last_error\":null}", .saved = .written },
+        // Saved, though its title and the like were not.
+        .{ .transcript = "{\"persisting\":true,\"last_outcome\":\"written\",\"last_error\":\"disk_full\"}", .saved = .written },
+        .{ .transcript = "{\"persisting\":true,\"last_outcome\":\"failed\",\"last_error\":\"disk_full\"}", .saved = .unwritten },
+        .{ .transcript = "{\"persisting\":true,\"last_outcome\":\"none\",\"last_error\":null}", .saved = .unwritten },
+        .{ .transcript = "{\"persisting\":false,\"last_outcome\":\"none\",\"last_error\":null}", .saved = .unkept },
+        // Core said nothing that can be read: it is not known to be saved.
+        .{ .transcript = "null", .saved = .unwritten },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.transcript});
+        fake_core.reset();
+        const runtime = try fixture.createTestRuntime(.{ .max_sessions = 1 });
+        defer {
+            runtime.shutdown() catch unreachable;
+            runtime.deinit();
+        }
+        const session = try openSession(runtime);
+        try runFixtureTurn(session, "first turn");
+        try runFixtureTurn(session, "second turn");
+        fake_core.described_transcript = case.transcript;
+        try std.testing.expectEqual(lifecycle.RewindOutcome{ .rewound = case.saved }, try session.rewindToUserMessage(3));
+        try std.testing.expectEqual(@as(u64, 2), (try session.conversationBounds()).message_count);
+        try std.testing.expectEqual(.idle, session.snapshot().state);
+    }
+}
+
+test "a prepared Run can have the Conversation taken back for it, and is given up afterwards all the same" {
+    // Whether the answer Core gave to the rewind can be read.
+    for ([_]bool{ true, false }) |answered| {
+        errdefer std.debug.print("answered: {}\n", .{answered});
+        fake_core.reset();
+        const runtime = try fixture.createTestRuntime(.{ .max_sessions = 1 });
+        defer {
+            runtime.shutdown() catch unreachable;
+            runtime.deinit();
+        }
+        const session = try openSession(runtime);
+        try runFixtureTurn(session, "first turn");
+        try runFixtureTurn(session, "second turn");
+        try std.testing.expectError(error.NoSuchRun, session.rewindForPreparedRun(3, 3));
+        const prepared = try session.prepareRun(.{ .text = "edited second turn" });
+        try std.testing.expectError(error.NoSuchRun, session.rewindForPreparedRun(prepared + 1, 3));
+        try std.testing.expectEqual(@as(usize, 0), fake_core.rewind_calls);
+        if (!answered) fake_core.forceNextRewindStatus(wire.STATUS_CORE_ERROR);
+        const outcome = session.rewindForPreparedRun(prepared, 3);
+        if (answered)
+            try std.testing.expectEqual(lifecycle.RewindOutcome{ .rewound = .unkept }, try outcome)
+        else
+            try std.testing.expectError(error.RewindFailed, outcome);
+        try session.cancelPreparedRun(prepared);
+        try std.testing.expectEqual(@as(lifecycle.SessionState, if (answered) .idle else .poisoned), session.snapshot().state);
+        if (answered) try std.testing.expectEqual(@as(u64, 2), (try session.conversationBounds()).message_count);
+    }
 }
 
 test "a compacted position is refused before Core is called, and a Run blocks a rewind" {
@@ -7172,7 +7639,7 @@ test "a compacted position is refused before Core is called, and a Run blocks a 
     try std.testing.expectEqual(@as(usize, 0), fake_core.rewind_calls);
     // A position above the boundary still names its own message.
     try std.testing.expectEqual(
-        lifecycle.RewindOutcome.rewound,
+        lifecycle.RewindOutcome{ .rewound = .unkept },
         try session.rewindToUserMessage(3),
     );
     try std.testing.expectEqual(@as(u64, 2), (try session.conversationBounds()).message_count);

@@ -1180,9 +1180,16 @@ export const executionAvailabilities = [
   "deferred",
   "paused",
 ] as const;
+export const executionRefusals = [
+  "shared_folder_moved",
+  "shared_folder_unusable",
+] as const;
 export type ExecutionStatus = {
   availability: (typeof executionAvailabilities)[number];
   restartAvailable: boolean;
+  /** Only while starts are paused because the process will not run as this
+   * window starts it. */
+  refusal?: (typeof executionRefusals)[number];
 };
 export type RunModelError = {
   agentRunId: string;
@@ -1381,6 +1388,23 @@ export type RunView = {
    * later turn took it up, and none can from the latest one.
    */
   forgotten: boolean;
+  /**
+   * Why the shared conversation does not have this turn, so that the model
+   * does not remember it. Absent for every other turn.
+   */
+  leftConversation?: "rewound" | "not_saved";
+  /** Only of a message AgentCore did not take in, because it or one before it
+   * is over the model's context window by itself. */
+  refusedInput?: {
+    kind: "message_too_long" | "earlier_message_too_long";
+    /** Its text is still to go back into the input. */
+    returned: boolean;
+    /** It was an edit in a shared conversation, which has lost the turn it was
+     * to replace. */
+    replacedTurnGone: boolean;
+    /** The Run whose message to edit when an earlier one is in the way. */
+    goBackTo: string | null;
+  };
   /** Core compacted the Conversation by itself while this Run worked. */
   contextCompacted: boolean;
   phase: RunPhase;
@@ -1727,6 +1751,9 @@ export const sendInputReasons = [
   "schedule_failed",
   "previous_run_ended",
   "continue_unavailable",
+  "conversation_moved_on",
+  "edit_continued_elsewhere",
+  "shared_conversation_unavailable",
 ] as const;
 export type SendInputReason = (typeof sendInputReasons)[number];
 /** What the user chose for a message sent while a Run is running. */
@@ -1866,7 +1893,199 @@ export const modelInputBlockers = [
   "metask_connection_unavailable",
 ] as const;
 
+export const sharedStates = [
+  "closed",
+  "free",
+  "held_idle",
+  "held_busy",
+  "held_unsupported",
+  "handing_over",
+  "requesting",
+  "deleted",
+  "unavailable",
+  "syncing",
+  "idle",
+  "busy",
+  "yielding",
+] as const;
+export const sharedProducts = ["metacodes", "metawork", "other"] as const;
+export const sharedBusyReasons = [
+  "run",
+  "compact",
+  "awaiting_user",
+  "background_job",
+  "migrating",
+] as const;
+export const newTasksNotSharedReasons = [
+  "metacodes_elsewhere",
+  "metacodes_fell_back",
+  "network_path",
+  "confirming",
+  "unconfirmed",
+  "directory_missing",
+] as const;
+export const sharedFolderStates = ["confirming", "not_this_run"] as const;
+export const sharedRootProblems = ["unavailable", "moved", "emptied"] as const;
+export const sharedTakeovers = [
+  "none",
+  "confirming",
+  "asking",
+  "requesting",
+  "refused",
+] as const;
+export const sharedRefusals = [
+  "run",
+  "compact",
+  "awaiting_user",
+  "background_job",
+  "migrating",
+  "host_queue",
+  "host_busy",
+  "share_copy_unsaved",
+  "no_response",
+  "unsupported",
+  "request_pending",
+  "syncing",
+  "failed",
+] as const;
+export const sharedNotices = [
+  "none",
+  "now_free",
+  "not_taken_over",
+  "already_free",
+  "lost_race",
+  "message_returned",
+  "load_failed",
+  "copy_unwritable",
+  "checkpoint_unusable",
+] as const;
+export const sharedTaskActions = [
+  "take_over",
+  "confirm",
+  "cancel",
+  "retry",
+  "open_from_copy",
+  "dismiss",
+] as const;
+export type SharedTaskAction = (typeof sharedTaskActions)[number];
+/** A Task's row about the conversation it shares. */
+export type TaskSharingRow = {
+  /** Null until it was looked at. */
+  state: (typeof sharedStates)[number] | null;
+  product: (typeof sharedProducts)[number];
+};
+/** One part of a message somebody wrote elsewhere, as far as it is shown. */
+export type SharedMessagePart =
+  | { kind: "text"; text: string }
+  | { kind: "tool_use"; id: string; name: string; input: string }
+  | { kind: "tool_result"; id: string; content: string; failed: boolean }
+  | { kind: "image" }
+  | { kind: "unknown" };
+export type SharedMessage = {
+  index: number;
+  role: "user" | "assistant" | "other";
+  /** Something of it was left out for its length. */
+  truncated: boolean;
+  parts: SharedMessagePart[];
+};
+export type SharedMessagesPage = {
+  generation: string;
+  requestId: string;
+  /** Stale: the view names another version by now. */
+  state: "ready" | "stale";
+  /** The first message the Host holds: what is before it was let go. */
+  first: number;
+  messages: SharedMessage[];
+  next: number | null;
+};
+export const sharedSegmentKinds = [
+  "interrupted_run",
+  "metacodes",
+  "other",
+] as const;
+/** Messages of the shared conversation, both ends included, that the Task's
+ * history has taken in without having written them. */
+export type SharedSegment = {
+  first: number;
+  last: number;
+  kind: (typeof sharedSegmentKinds)[number];
+  /** The Run they follow; null before the first one. */
+  afterRunId: string | null;
+};
+export const sharedSegmentStates = [
+  "loading",
+  "ready",
+  "failed",
+  "gone",
+] as const;
+export type SharedSegments = {
+  /** Gone: the Task shares nothing any more. */
+  state: (typeof sharedSegmentStates)[number];
+  /** What can be read now, page by page. */
+  version: number | null;
+  /** Earlier ones that are not listed. */
+  omitted: number;
+  items: SharedSegment[];
+};
+/** What the open Task tells of the conversation it shares. */
+export type TaskSharing = {
+  state: (typeof sharedStates)[number];
+  product: (typeof sharedProducts)[number];
+  pid: number | null;
+  reason: (typeof sharedBusyReasons)[number] | null;
+  sinceMs: number | null;
+  wakeups: number;
+  previousExecution: boolean;
+  checking: boolean;
+  loading: boolean;
+  loadFailed: boolean;
+  newerFormat: boolean;
+  root: (typeof sharedRootProblems)[number] | null;
+  takeover: (typeof sharedTakeovers)[number];
+  refusal: (typeof sharedRefusals)[number] | null;
+  notice: (typeof sharedNotices)[number];
+  /** It went on from the shared copy: grants of the session are gone. */
+  fromCopy: boolean;
+  /** Timed loops that ended when MetaWork let go of it. */
+  wakeupsEnded: number;
+  /** A message was not sent: somebody had just written there. */
+  messageReturned: boolean;
+  /** An edit was not sent: it can no longer replace its message. */
+  editReturned: boolean;
+  loaded: number;
+  controls: {
+    send: boolean;
+    /** Null: the button is not shown. */
+    takeOver: boolean | null;
+    rename: boolean;
+    archive: boolean;
+    delete: boolean;
+    change: boolean;
+    copy: boolean;
+  };
+  content: {
+    version: number;
+    total: number;
+    begins: number;
+    rewritten: boolean;
+    compactBoundary: number;
+    writer: (typeof sharedProducts)[number];
+    /** The Run it follows; null before the first one. */
+    afterRunId: string | null;
+  } | null;
+  /** The shared folder, when it is the trouble. */
+  folder: string | null;
+};
 export type TaskView = {
+  /** Only a Task that shares a conversation has it. */
+  sharing?: TaskSharing;
+  /**
+   * The Task is not shared any more, and nobody asked for that: its shared
+   * conversation could not be made. There until it is dismissed.
+   */
+  sharingEnded?: true;
+  /** Only a Task others wrote in has it, also once it shares nothing. */
+  sharedSegments?: SharedSegments;
   conversationOutputs?: ConversationOutputView[];
   modelInputBlocker?: (typeof modelInputBlockers)[number];
   sessionCloseRetryAvailable?: true;
@@ -2042,6 +2261,36 @@ export type RunManifest = Pick<
    */
   excerpt: string | null;
 };
+export const sharedChanges = ["rename", "archive", "delete"] as const;
+/** Why a change of a shared Task did not happen (`sharing.manage.Why`). */
+export const sharedChangeRefusals = [
+  "in_use",
+  "handing_over",
+  "content_changed",
+  "copies_differ",
+  "newer_format",
+  "busy",
+  "root_unavailable",
+  "root_moved",
+  "root_emptied",
+  "deleted",
+  "workspace_missing",
+  "no_answer",
+  "failed",
+] as const;
+export type SharedChangeRefusal = (typeof sharedChangeRefusals)[number];
+/** The copy a Task shares with other products. */
+export type SharedCopyView = {
+  /** Another product can see the conversation. */
+  published: boolean;
+  archiving: boolean;
+  /** A deletion waits until something can be said about the copy. */
+  deletionHeld: boolean;
+  refused: {
+    change: (typeof sharedChanges)[number];
+    why: SharedChangeRefusal;
+  } | null;
+};
 export type TaskSummary = Pick<
   TaskView,
   | "id"
@@ -2058,7 +2307,10 @@ export type TaskSummary = Pick<
   | "activeOperation"
   | "unreadCompletionRunId"
 > & {
+  sharing?: TaskSharingRow;
   lastReplyAtUnixMs?: string;
+  /** Left out of a Task that shares nothing. */
+  sharedCopy?: SharedCopyView;
   archiveBlocker: TaskActionBlocker | null;
   deleteBlocker: TaskActionBlocker | null;
   pinned: boolean;
@@ -2117,6 +2369,14 @@ export type AppSnapshot = {
     nextBeforeRunId: string | null;
     runs: RunView[];
   } | null;
+  /** Only while new Tasks are not shared and the Host can show why. */
+  newTasksNotShared?: {
+    reason: (typeof newTasksNotSharedReasons)[number];
+    /** The folder MetaCodes uses, or else the shared one. */
+    path: string | null;
+  };
+  /** Only while the shared folder is not in use: whether it may still be. */
+  sharedFolder?: (typeof sharedFolderStates)[number];
   automaticWorkspaceRoot: {
     generation: string;
     mode: "system_default" | "custom" | null;
@@ -2892,7 +3152,8 @@ export type TaskCreateResult =
       projectId: string | null;
       taskId: string;
       bindingEpoch: string;
-      mcpAuthority: TaskMcpAuthority;
+      /** Null while the Task has no Session, so nothing is known of it yet. */
+      mcpAuthority: TaskMcpAuthority | null;
       reason: null;
     }
   | {

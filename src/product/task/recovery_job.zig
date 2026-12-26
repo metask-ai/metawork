@@ -12,6 +12,7 @@ const checkpoint_store = @import("product_task_checkpoint_store");
 const owned_execution = @import("product_task_execution_binding");
 const agent_protocol = @import("product_agent_protocol_adapter");
 const worker_lease = @import("product_task_worker_lease");
+const sharing = @import("product_task_sharing");
 
 pub const Notifier = struct {
     context: ?*anyopaque = null,
@@ -64,6 +65,29 @@ pub const OwnedWorkspaceBinding = struct {
     }
 };
 
+/// What the history has of the folder a new shared session is to be made in.
+pub const FolderHistory = struct {
+    io: std.Io,
+    root: []const u8,
+    /// The folders something was saved in, each as it was spelled then.
+    used: []const []const u8,
+    arena: std.heap.ArenaAllocator.State,
+
+    /// Whether the folder was there before. In doubt it was: then none is made
+    /// in its place. Looks at the disk, so only a worker asks.
+    fn wasThere(self: *const FolderHistory, allocator: std.mem.Allocator) bool {
+        for (self.used) |folder|
+            if ((agent.saved_change.sameDirectory(allocator, self.io, self.root, folder) catch return true) != .no) return true;
+        return false;
+    }
+
+    pub fn deinit(self: *FolderHistory, allocator: std.mem.Allocator) void {
+        var arena = self.arena.promote(allocator);
+        arena.deinit();
+        self.* = undefined;
+    }
+};
+
 pub const PreparedAttempt = struct {
     attempt_id: u64,
     task_id: u64,
@@ -72,6 +96,11 @@ pub const PreparedAttempt = struct {
     workspace_epoch: u64,
     workspace_kind: WorkspaceKind,
     checkpoint: ?checkpoint_record.Record,
+    /// The saved session to make when there is no checkpoint. The history
+    /// already names it.
+    saved_session: agent.SavedSession = .none,
+    /// Null: no shared folder is to be made for this.
+    folder_history: ?FolderHistory = null,
     run_id_floor: u64,
     last_live_profile_run_id: u64 = 0,
     compact_id_floor: u64,
@@ -279,6 +308,54 @@ pub const LogCause = union(enum) {
     }
 };
 
+/// What AgentCore answers as a matter of course to one that opens a shared
+/// conversation: other applications open and write it too. Nothing failed, and
+/// the conversation is opened another way or later.
+pub const Declined = enum {
+    in_use,
+    handing_over,
+    /// The checkpoint lacks what somebody wrote since; the shared copy has it.
+    superseded,
+
+    /// Null: a failure like any other. So is a conflict about a conversation
+    /// that is MetaWork's alone, and a status nobody knows.
+    pub fn of(saved: agent.SavedSession, err: anyerror) ?Declined {
+        if (saved == .none) return null;
+        return switch (err) {
+            error.LogicalSessionConflict => .in_use,
+            error.SessionHandoffInProgress => .handing_over,
+            error.CheckpointSuperseded => .superseded,
+            else => null,
+        };
+    }
+};
+
+test "only what a shared conversation is refused for as a matter of course is told apart" {
+    const open: agent.SavedSession = .{ .open = "0123456789abcdef01234567".* };
+    const checkpoint: agent.SavedSession = .{ .resume_checkpoint = .saved_before };
+    const Case = struct { saved: agent.SavedSession = open, err: anyerror, declined: ?Declined = null };
+    for ([_]Case{
+        .{ .err = error.LogicalSessionConflict, .declined = .in_use },
+        .{ .saved = checkpoint, .err = error.LogicalSessionConflict, .declined = .in_use },
+        .{ .err = error.SessionHandoffInProgress, .declined = .handing_over },
+        .{ .saved = checkpoint, .err = error.CheckpointSuperseded, .declined = .superseded },
+        // Nobody else can have a conversation that is not shared.
+        .{ .saved = .none, .err = error.LogicalSessionConflict },
+        .{ .err = error.SavedSessionAnswerUnknown },
+        .{ .err = error.SavedSessionUnavailable },
+        .{ .err = error.SavedSessionRefused },
+        .{ .err = error.TranscriptFormatUnsupported },
+        .{ .saved = checkpoint, .err = error.CheckpointCorrupt },
+        .{ .saved = checkpoint, .err = error.RestoreFailed },
+        .{ .err = error.CoreCallFailed },
+    }) |case| {
+        errdefer std.debug.print("{t}: {t}\n", .{ case.saved, case.err });
+        try std.testing.expectEqual(case.declined, Declined.of(case.saved, case.err));
+        // All of them are one failure to the product.
+        try std.testing.expectEqual(Failure.restore_rejected, mapRestoreError(case.err));
+    }
+}
+
 pub const Candidate = struct {
     binding: agent_session.Binding,
     report: ?agent.CheckpointRestoreReport,
@@ -413,6 +490,10 @@ pub const Job = struct {
     notifier: Notifier,
     checkpoint_limits: agent.CheckpointLimits,
     durable_budget: ?agent.SessionOpenOptions.DurableBudget = null,
+    /// What AgentCore's refusal means for a shared conversation.
+    answered: ?sharing.Answer = null,
+    /// Set where that refusal is no failure.
+    declined: ?Declined = null,
     attempt: PreparedAttempt,
     cancellation: std.atomic.Value(bool) = .init(false),
     state: std.atomic.Value(State) = .init(.queued),
@@ -512,6 +593,7 @@ pub const Job = struct {
         self.allocator.free(self.attempt.task_model);
         self.attempt.execution.deinit();
         self.attempt.workspace.deinit();
+        if (self.attempt.folder_history) |*history| history.deinit(self.allocator);
         if (self.attempt.checkpoint) |*checkpoint| checkpoint.deinit(self.allocator);
         self.lease.deinit();
         const allocator = self.allocator;
@@ -570,6 +652,9 @@ pub const Job = struct {
         ) catch return .{ .failure = .binding_epoch_exhausted };
 
         const options: agent.SessionOpenOptions = .{
+            .saved_session = self.attempt.saved_session,
+            .sync_gate = self.attempt.saved_session != .none,
+            .shared_directory_used = if (self.attempt.folder_history) |*history| history.wasThere(self.allocator) else true,
             .durable_budget = self.durable_budget,
             .task_id = self.attempt.task_id,
             .binding_epoch = installed_epoch,
@@ -607,8 +692,14 @@ pub const Job = struct {
         var binding = if (self.attempt.checkpoint) |checkpoint| restored: {
             var source = self.store.?.openVerified(checkpoint.blob, &self.cancellation) catch |err| return .{ .failure = switch (err) {
                 error.Cancelled => .cancelled,
-                error.BlobMissing => .checkpoint_missing,
-                error.BlobMismatch => .checkpoint_mismatch,
+                error.BlobMissing => missing: {
+                    self.answered = .checkpoint_unusable;
+                    break :missing .checkpoint_missing;
+                },
+                error.BlobMismatch => mismatch: {
+                    self.answered = .checkpoint_unusable;
+                    break :mismatch .checkpoint_mismatch;
+                },
                 else => .checkpoint_io,
             } };
             defer source.deinit();
@@ -621,13 +712,15 @@ pub const Job = struct {
                     .checkpoint_generation = checkpoint.blob.generation,
                     .last_run_id = checkpoint.session.last_run_id,
                     .last_compact_id = checkpoint.session.last_compact_id,
+                    .told = if (checkpoint.session.told) |told| .{ .last_run_id = told.last_run_id, .last_compact_id = told.last_compact_id } else null,
+                    .message_count = checkpoint.session.message_count,
                     .model = checkpoint.session.model,
                     .revoke_session_grants = self.attempt.last_live_profile_run_id > checkpoint.session.last_run_id,
                 },
-            }) catch |err| return .{ .failure = mapRestoreError(err) };
+            }) catch |err| return self.refused(err);
             report = restored.report;
             break :restored restored.takeBinding();
-        } else agent_session.Binding.open(self.runtime, options) catch |err| return .{ .failure = mapRestoreError(err) };
+        } else agent_session.Binding.open(self.runtime, options) catch |err| return self.refused(err);
         if (self.cancellation.load(.acquire)) return self.rejectCandidate(&binding, report, .cancelled);
         var access = binding.acquireAccess() catch {
             return self.rejectCandidate(&binding, report, .restore_rejected);
@@ -643,14 +736,18 @@ pub const Job = struct {
         access.deinit();
         // Before anything exports this Conversation again, so the target's own
         // checkpoint below already counts in MetaWork's numbers.
-        binding.numbering = .afterRestore(.{
+        // A saved Session has its whole Conversation, so its numbers are
+        // MetaWork's own.
+        binding.numbering = if (self.attempt.saved_session != .none) .{ .message_count = restored_bounds.message_count, .boundary = restored_bounds.compact_boundary } else .afterRestore(.{
             .message_count = if (self.attempt.checkpoint) |checkpoint| checkpoint.session.message_count else 0,
             .compact_boundary = self.attempt.compact_boundary,
             .highest_position = self.attempt.highest_position,
         }, restored_bounds.message_count);
 
         var target_checkpoint: ?checkpoint_record.Record = null;
-        const export_target = if (self.rebind) |rebind| rebind.capabilities != null or
+        // A saved Session is not MetaWork's to write from until AgentCore has
+        // confirmed it. Its next Run exports one, and the saved copy has it all.
+        const export_target = if (self.attempt.saved_session != .none) false else if (self.rebind) |rebind| rebind.capabilities != null or
             (self.attempt.checkpoint != null and !std.mem.eql(u8, self.attempt.checkpoint.?.session.model, self.attempt.task_model)) else false;
         if (export_target and self.store != null) {
             var export_access = binding.acquireAccess() catch return self.rejectCandidate(&binding, report, .restore_rejected);
@@ -667,6 +764,12 @@ pub const Job = struct {
             .execution = self.attempt.execution.take(),
             .checkpoint = target_checkpoint,
         } };
+    }
+
+    fn refused(self: *Job, err: anyerror) Outcome {
+        self.answered = sharing.facts.answerOf(err);
+        self.declined = .of(self.attempt.saved_session, err);
+        return .{ .failure = mapRestoreError(err) };
     }
 
     fn rejectCandidate(self: *Job, binding: *agent_session.Binding, report: ?agent.CheckpointRestoreReport, reason: Failure) Outcome {

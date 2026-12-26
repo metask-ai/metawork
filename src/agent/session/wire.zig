@@ -67,7 +67,9 @@ pub fn decodeCoreEvent(
 /// Run. Diagnostic `diag_*` observations stay closed.
 pub const callback_flags: u64 = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
 
-/// What the Session does with an extended observation it opened.
+/// What the Session does with an extended observation it opened, or with a
+/// `notification`. That one is behind no flag: Core sends it, for one, when a
+/// compaction inside a Run could not write its summary.
 pub const ExtendedObservation = enum {
     /// Recorded on the Run, never queued for Product.
     environment_fault,
@@ -91,7 +93,7 @@ pub fn extendedObservation(event: sdk.DecodedCoreEvent) ?ExtendedObservation {
             .session_lifecycle,
             .agent_lifecycle,
             .tasks_changed,
-            // Only a saved session has a title, and MetaWork saves none.
+            // MetaWork reads a shared session's title from its saved copy.
             .session_title_updated,
             // Words for a person beside what other events already say: Core
             // sends one when it compacts by itself without a summary, which
@@ -163,7 +165,7 @@ fn coreEventTextValid(event: sdk.DecodedCoreEvent) bool {
             // never sets.
             .request_overrides_unsent,
             => false,
-            // Opened by `callback_flags` and discarded unread.
+            // Opened by `callback_flags`, or behind no flag, and discarded unread.
             .stream_begin,
             .set_current_tool,
             .clear_current_tool,
@@ -176,8 +178,8 @@ fn coreEventTextValid(event: sdk.DecodedCoreEvent) bool {
             .agent_lifecycle,
             .tasks_changed,
             .session_title_updated,
+            .notification,
             => true,
-            .notification => |notice| std.unicode.utf8ValidateSlice(notice.message),
             .environment_fault => |fault| validUtf8(&.{ fault.tool, fault.code, fault.detail }),
             .input_adopted => true,
             .text_chunk, .thinking_chunk => |text| std.unicode.utf8ValidateSlice(text),

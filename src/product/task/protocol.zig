@@ -68,6 +68,9 @@ pub const Work = union(enum) {
     /// released everything it held, with what of the Workspace and Skill
     /// goes with it (an Automatic Workspace the Task owned).
     commit_removal: Removal,
+    /// The history write that says a Task with a shared copy is being
+    /// deleted, before that copy is.
+    commit_deletion_mark,
     /// A Task's retired credential, still known: Schedule prepares to let it
     /// go and every projection outside Task is scrubbed of it. Task scrubs
     /// its own and releases it in `settle`, only then.
@@ -84,6 +87,7 @@ pub const Outcome = union(enum) {
     restore_inputs: RestoreInputsResult,
     persist: PersistResult,
     removal: RemovalResult,
+    deletion_mark: RemovalResult,
     retirement: RetirementResult,
     initial_catalog: InitialCatalogResult,
 };

@@ -208,6 +208,7 @@ const builtin = @import("builtin");
 const history_store = @import("history_store.zig");
 const Fixture = @import("stores.zig").testing.Fixture;
 const Start = @import("stores.zig").testing.Start;
+const shared_sessions = @import("shared_sessions.zig");
 const testing = std.testing;
 const io = std.testing.io;
 
@@ -478,6 +479,97 @@ test "storage cleanup finishes at the next start what quitting left, and keeps w
     // Empty, and still the Workspace of Task 2.
     try testing.expect(try site.hasWorkspace(key_2));
     for (other_names) |name| try testing.expect(try site.hasWorkspace(name));
+    try testing.expectEqual(0, site.records.count);
+}
+
+test "storage cleanup leaves the shared sessions alone, wherever sharing may put them" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var site: Site = undefined;
+    try site.init();
+    defer site.deinit();
+    try site.writeHistory(&.{ .{ .session = session_1, .key = key_1 }, .{ .session = session_2, .key = key_2 } }, false);
+    const core = site.fixture.paths.directory(.agentcore);
+    const root = site.fixture.root;
+    // Sharing is switched on: what the window settles on, for every kind of
+    // build and every way to name the directory.
+    const Settled = struct {
+        fn directory(a: std.mem.Allocator, s: *Site, kind: @FieldType(shared_sessions.Decision.Inputs, "kind"), metask_home: ?[]const u8) !?[]const u8 {
+            var environment = std.process.Environ.Map.init(a);
+            try environment.put("HOME", try std.fs.path.join(a, &.{ s.fixture.root, "home" }));
+            if (metask_home) |value| try environment.put("METASK_HOME", value);
+            const data_root = std.fs.path.dirname(s.fixture.paths.directory(.agentcore)).?;
+            const decision = shared_sessions.Decision.begin(true, testing.allocator, io, .{
+                .kind = kind,
+                .environment = &environment,
+                .describe = shared_sessions.answerFrom(&environment),
+                .core_directory = s.fixture.paths.directory(.agentcore),
+                .data_root = data_root,
+                .sink = null,
+                .limit_ms = 60_000,
+            }) orelse return error.NothingDecided;
+            defer decision.release();
+            const shared = shared_sessions.Decision.settleShared(decision) orelse return null;
+            return try a.dupe(u8, shared.given);
+        }
+    };
+    try std.Io.Dir.cwd().createDirPath(io, core);
+    const elsewhere = try std.fs.path.join(arena, &.{ root, "elsewhere" });
+    var shared: std.ArrayList([]const u8) = .empty;
+    try shared.append(arena, (try Settled.directory(arena, &site, .development, null)).?);
+    try testing.expectEqualStrings(shared.items[0], (try Settled.directory(arena, &site, .automation, null)).?);
+    try shared.append(arena, (try Settled.directory(arena, &site, .release, null)).?);
+    try shared.append(arena, (try Settled.directory(arena, &site, .release, elsewhere)).?);
+    try testing.expectEqualStrings(shared.items[0], try shared_sessions.isolatedDirectory(arena, core));
+    try testing.expectEqualStrings(shared.items[1], try std.fs.path.join(arena, &.{ root, "home", ".metask", "sessions" }));
+    try testing.expectEqualStrings(shared.items[2], try std.fs.path.join(arena, &.{ elsewhere, "sessions" }));
+    // METASK_HOME in the data directory, by its path or through a link, is
+    // never shared. The first of these would share the very directory that is
+    // cleaned up.
+    const linked = try std.fs.path.join(arena, &.{ root, "linked" });
+    try linkForTest(core, linked);
+    var inside: std.ArrayList([]const u8) = .empty;
+    try inside.appendSlice(arena, &.{ try std.fs.path.join(arena, &.{ core, sessions_directory[0] }), std.fs.path.dirname(core).?, linked, try std.fs.path.join(arena, &.{ linked, sessions_directory[0] }) });
+    for (site.fixture.paths.directories.values) |path| try inside.append(arena, path);
+    for (inside.items) |metask_home| for ([_]@FieldType(shared_sessions.Decision.Inputs, "kind"){ .development, .release, .automation }) |kind| {
+        errdefer std.debug.print("METASK_HOME={s}\n", .{metask_home});
+        try testing.expectEqual(null, try Settled.directory(arena, &site, kind, metask_home));
+    };
+
+    // Saved sessions as AgentCore lays them out, and by their id alone: a
+    // deleted Task's, one the history names and one it does not.
+    const project = "projects/0011223344556677/";
+    const ids = [_][]const u8{ session_1, session_2, orphan_session };
+    for (shared.items) |directory| for (ids) |id| for ([_][]const u8{ project, "" }) |place| {
+        const name = try std.mem.concat(arena, u8, &.{ place, id });
+        for ([_][]const u8{ "transcript.jsonl", "tool-results/sha256/0011.blob" }) |file| try Site.makeFile(directory, name, file);
+    };
+    // The copies 0.3.11 kept of delivered files go whole, and a link among
+    // them to the shared sessions leads the cleaner nowhere.
+    const copies = site.fixture.paths.directory(.outputs);
+    site.retired[0] = copies;
+    try Site.makeFile(copies, "1", "01" ** 32);
+    for (shared.items, 0..) |directory, index|
+        try linkForTest(directory, try std.fmt.allocPrint(arena, "{s}{c}1{c}linked-{d}", .{ copies, std.fs.path.sep, std.fs.path.sep, index }));
+    // The long results of Sessions that are not shared go as before: one at
+    // this start, one with its Task.
+    for ([_][]const u8{ session_1, orphan_session }) |id| try site.makeSession(id);
+    var start: Start = undefined;
+    try start.start(&site.fixture);
+    defer start.stop();
+    try site.startCleaner(start.control);
+    try start.control.deleteTask(1);
+    try site.stopCleaner(start.control);
+    for ([_][]const u8{ session_1, orphan_session }) |id| try testing.expect(!try site.hasSession(id));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, copies, .{}));
+    for (shared.items) |directory| for (ids) |id| for ([_][]const u8{ project, "" }) |place| {
+        for ([_][]const u8{ "transcript.jsonl", "tool-results/sha256/0011.blob" }) |file| {
+            const name = try std.fs.path.join(arena, &.{ place, id, file });
+            errdefer std.debug.print("deleted: {s}/{s}\n", .{ directory, name });
+            try testing.expect(try Site.exists(directory, name));
+        }
+    };
     try testing.expectEqual(0, site.records.count);
 }
 

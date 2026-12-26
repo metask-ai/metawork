@@ -105,11 +105,25 @@ pub const RewindRefusal = enum {
     not_user_message,
 };
 
+/// What a rewind left on the disk. Core answers OK whether or not the shorter
+/// Conversation was saved.
+pub const RewindSaved = enum {
+    /// The saved Conversation is the shorter one: what was dropped is gone.
+    written,
+    /// The save failed, or Core did not say. The disk has the whole
+    /// Conversation from before, never a part of either. Core saves the shorter
+    /// one again when the next Run ends, before it lets go of the Session and
+    /// as the Session closes; until then whoever opens it finds the whole one.
+    unwritten,
+    /// Core keeps no Conversation of this Session on the disk.
+    unkept,
+};
+
 pub const RewindOutcome = union(enum) {
     /// Core dropped the named user message and everything after it. Only the
     /// Conversation changed: files and other effects of the dropped turns
     /// stay, which is the one thing a caller's confirmation step has to say.
-    rewound,
+    rewound: RewindSaved,
     /// The Conversation already ends before the named position, so there was
     /// nothing to drop and Core was not called. A Run whose input never
     /// reached Core leaves its recorded position exactly here.
@@ -383,6 +397,89 @@ pub const SessionOpenOptions = struct {
     /// Product history may contain operations intentionally excluded from the
     /// Conversation checkpoint. They still consume public operation ids.
     operation_id_floor: OperationIdFloor = .{},
+    saved_session: SavedSession = .none,
+    /// AgentCore refuses every change to a saved Session, and writes nothing
+    /// to it, until `confirmSynced`.
+    sync_gate: bool = false,
+    /// Whether the Host knows of anything the shared directory was there for.
+    /// Then a Session that is not saved yet is not begun where it is missing.
+    shared_directory_used: bool = true,
+};
+
+/// Whether AgentCore also saves the Conversation in the shared sessions
+/// directory, where another product can continue it.
+pub const SavedSession = union(enum) {
+    none,
+    /// A new saved Session under an id its caller made and recorded first.
+    create: [24]u8,
+    /// The saved Session under this id, as it is on disk.
+    open: [24]u8,
+    /// Only with a checkpoint: the checkpoint, saving to the Session it names.
+    /// Refused as `CheckpointSuperseded` when somebody else wrote since.
+    resume_checkpoint: enum {
+        /// It was saved there before. One that is missing is not made again.
+        saved_before,
+        /// Nothing was ever saved there, so it need not be.
+        never_saved,
+    },
+};
+
+/// What `confirmSynced` found.
+pub const SyncConfirmation = union(enum) {
+    /// The caller showed what is on disk. What waited is written, and the
+    /// Session is open for changes.
+    synced: struct {
+        /// The version now on disk.
+        content_id: ContentId,
+        wrote: Wrote,
+    },
+    /// Somebody wrote since the caller read. It reads and confirms again.
+    changed_elsewhere,
+
+    pub const Wrote = enum { none, repaired, appended_own, initial };
+
+    pub const ContentId = struct {
+        bytes: [256]u8,
+        len: u16,
+
+        pub fn from(text: []const u8) ?ContentId {
+            if (text.len == 0 or text.len > 256) return null;
+            var self: ContentId = .{ .bytes = @splat(0), .len = @intCast(text.len) };
+            @memcpy(self.bytes[0..text.len], text);
+            return self;
+        }
+
+        pub fn slice(self: *const ContentId) []const u8 {
+            return self.bytes[0..self.len];
+        }
+    };
+};
+
+/// Where the turns of a saved Conversation begin, all of one version.
+pub const SavedTurns = struct {
+    content_id: SyncConfirmation.ContentId,
+    count: u64,
+    /// `saved_session.messageDigest` of message `from - 1` and of the last
+    /// one. Null when there is no such message.
+    before_digest: ?[32]u8,
+    last_digest: ?[32]u8,
+    turns: []const Turn,
+    /// `saved_session.inputUnclear` of message `from`: whose it is cannot be told
+    /// by its text.
+    first_unclear: bool = false,
+
+    /// A message somebody typed. `input` is `saved_session.inputDigest`, null
+    /// where that cannot be told (`saved_session.inputUnclear`).
+    pub const Turn = struct { at: u64, input: ?[32]u8 };
+
+    /// Of a Conversation that was never saved.
+    pub const none: SavedTurns = .{ .content_id = ContentId.from("none").?, .count = 0, .before_digest = null, .last_digest = null, .turns = &.{} };
+    const ContentId = SyncConfirmation.ContentId;
+
+    pub fn deinit(self: *SavedTurns, allocator: std.mem.Allocator) void {
+        allocator.free(self.turns);
+        self.* = undefined;
+    }
 };
 
 pub const SkillPolicyInput = struct {
@@ -513,4 +610,25 @@ pub const Error = error{
     CheckpointUnsupported,
     CheckpointIncompatible,
     LogicalSessionConflict,
+    /// A status this build does not know, to a saved Session that was to be
+    /// opened. It is treated as one somebody else has: `saved_session.refusalOf`.
+    SavedSessionAnswerUnknown,
+    /// The saved Session is being handed over; see `saved_session.Refusal`.
+    SessionHandoffInProgress,
+    /// The saved conversation is not the one the checkpoint was taken from.
+    CheckpointSuperseded,
+    /// A newer product saved the Session in a format this build cannot read.
+    TranscriptFormatUnsupported,
+    /// Nothing can be saved in the shared sessions directory, or this Runtime
+    /// was given none. The same Session opens without being saved.
+    SavedSessionUnavailable,
+    /// AgentCore would not make a Session under this id. A Conversation is
+    /// already saved under it, or the rest of the options are wrong. Or the
+    /// saved Conversation a checkpoint is to go on with is not there.
+    SavedSessionRefused,
+    /// Somebody deleted the saved Session. Opening it would bring it back.
+    SavedSessionDeleted,
+    /// The shared directory was used and is not there, or cannot be told. The
+    /// Session was not begun in its place.
+    SharedDirectoryMissing,
 };

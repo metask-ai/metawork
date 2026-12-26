@@ -89,6 +89,39 @@ export function replyMentions(
   return mentions;
 }
 
+/// The files the Task keeps of one sent message, as each can be put into a
+/// draft again. What a message only referred to is in the Workspace, not kept.
+export function messageFiles(
+  taskId: string,
+  message: MessageIdentity,
+  input: RunInputView,
+  time: string | null = null,
+): ConversationFile[] {
+  if (input.kind !== "multimodal") return [];
+  return input.attachments.flatMap((file, index) => {
+    if (file.redacted || file.referenced) return [];
+    const attachment = {
+      kind: "messageAttachment" as const,
+      taskId,
+      message,
+      index,
+    };
+    return [
+      {
+        key: JSON.stringify(attachment),
+        name: file.displayName,
+        time,
+        imageFormat:
+          file.kind === "image" && file.media ? file.format : undefined,
+        available: Boolean(
+          file.canReference || (file.kind === "image" && file.media),
+        ),
+        source: { kind: "message_file" as const, attachment },
+      },
+    ];
+  });
+}
+
 /// The files a Task's conversation offers for reference: what was uploaded,
 /// delivered or linked in a reply. It reads Task replies for the Composer's
 /// picker, so it is composed here rather than in either feature.
@@ -105,27 +138,7 @@ export function conversationFiles(
     message: MessageIdentity,
     time: string | null,
   ) {
-    if (input.kind !== "multimodal") return;
-    input.attachments.forEach((file, index) => {
-      if (file.redacted || file.referenced) return;
-      const attachment = {
-        kind: "messageAttachment" as const,
-        taskId: task.id,
-        message,
-        index,
-      };
-      add({
-        key: JSON.stringify(attachment),
-        name: file.displayName,
-        time,
-        imageFormat:
-          file.kind === "image" && file.media ? file.format : undefined,
-        available: Boolean(
-          file.canReference || (file.kind === "image" && file.media),
-        ),
-        source: { kind: "message_file", attachment },
-      });
-    });
+    messageFiles(task.id, message, input, time).forEach(add);
   }
   for (const entry of [...task.inputSubmissions].reverse()) {
     if (entry.state === "waiting")

@@ -35,7 +35,7 @@ Product 不建立统一事务引擎、通用 command bus 或 Product event bus�
 协议的类型在 `src/product/task/protocol.zig`，不 import Product Control、Agent Runtime 或任何 Runtime。Task 的入口只有 `unitsWithWork`（所有未结束的单元，含在等的）、`step` 与 `settle`：
 
 - `step(task_id, facts, leaves)` 返回 `idle`（本轮无可做）、`progressed`（Task 自己完成了一次转换）或 `need`（需要外部作业；单元等在 ticket 上，不借出任何指针）。单元有 `input`、`continuation`、`approval`、`model_intent`、`recovery`、`deletion`、`credential_retirement`、`initial_catalog`。
-- `Work` 是封闭集合：`prepare_skills`、`prepare_mcp_reference`、`resolve_binding`、`gather_run_resources`、`gather_restore_inputs`、`persist`、`commit_removal`、`retire_credential`、`prepare_initial_catalog`；每个 `Work` 一个只含事实的 `Outcome`。
+- `Work` 是封闭集合：`prepare_skills`、`prepare_mcp_reference`、`resolve_binding`、`gather_run_resources`、`gather_restore_inputs`、`persist`、`commit_removal`、`commit_deletion_mark`、`retire_credential`、`prepare_initial_catalog`；每个 `Work` 一个只含事实的 `Outcome`。
 - `settle(ticket, outcome, leaves)` 是 Product Control 执行的需求唯一的交回入口，返回 `Settled{ changes, effects }`：`changes` 报告 durable 变化，`effects` 是封闭的叶子 effect 集合（安装或丢弃 MCP 引用、目录装入后的投影字节、提交或释放 Run 资源、立即提交历史、Task 已移除、删除 Task 存储、凭据已退休等），由 Product Control 在 `settle` 返回后执行，不回到 Task。`Ticket` 带 Task、单元、binding epoch 与序号；任何一项变了，`settle` 只释放资源、不转换状态。
 - `TaskFacts` 在每次 `step` 前由 Product Control 为这一个 Task 按值计算：Workspace、绑定、历史、MCP 应用、目录、移除、评审与初始目录等事实。投影用同一份事实，所以「界面上能不能发」与「命令能不能接」是同一条规则。处置在 Task 的纯表里（`policy.zig` 的 `dispose`，对封闭结果穷举）。
 
@@ -226,7 +226,7 @@ Task 使用有界待处理列表和现有 lifecycle wake。Run 运行中收到�
 
 输入的推进经 Task 的协议。Task 的 `step` 交出下一步：已推进、需要 Control 做一件事（Skill 目录准备、MCP 成员、绑定候选、Run 资源、恢复的输入、开 Run 前的历史写入与恢复的确认提交），或无事可做。Control 的 Task 驱动（`control/task_driver.zig`）是唯一调 `step` 与 `settle` 的地方：它执行这件事，把各 owner 报出的事实和原错误交回 `settle`，由 Task 决定继续、等待还是失败（`task/policy.zig` 的 `dispose`，按单元与错误逐行显式）。执行这件事的函数只持 Control 的不透明句柄，经 `control/exec_resources.zig` 的转发取资源，到不了驱动、lifecycle 同步、命令入口或 Task 的可变方法。执行时若登记了 Product 原本不知道的凭据（绑定候选、图片或视频准备），驱动在 `settle` 之前把它交给所有 Task，各 Task 清洗自己的投影和保留历史，再交历史 Store；所以本轮之后发布的快照与抓取的历史候选里都已没有它。这与 Product 在协议之外取得凭据时是同一组步骤。一个准入在一轮驱动内走完；每轮每个 Task 推进的其余步数有上限，用完而仍有输入工作时再请求一次唤醒。每个等待原因都登记由谁唤醒（`wakeOf`）。显式 `tasks.run` 是同一个准入，命令入口经驱动跑完它再报结果；它不越过等待中的消息，先报自己准入里遇到的（rebind 进行中、目录仍在加载），到 Run 准备时才因等待中的消息被拒。排队消息需要恢复 Session 而 MCP 正在应用配置时，消息以 `session_recovering` 等待，apply 结束的唤醒之后再恢复，不失败；驱动算过事实之后 apply 才开始的，执行表收集恢复输入时再问一次 MCP，同样交回等待；无原因可报的拒绝仍以 `admission_failed` 结束，日志按拒绝它的 owner 记录级别与来源。
 
-恢复与重绑（§4.6 的事务）走同一协议，准入只有一处，在 Task：用户的显式恢复、排队消息需要的恢复、消息、续跑与 compaction 的重绑、审批切换的恢复都经它，由发起方决定适用哪些检查、拒绝报成什么（用户的恢复把 MCP 正在应用报为不可用，排队消息等待，审批切换等 Session 关闭或 MCP apply）。消息与显式 Run 的重绑和排队消息的恢复一样，先问 MCP 是否正在应用。一次恢复或重绑的尝试失败后，等过它的消息不再为同一模型意图自动再试，以 `binding_unavailable` 失败并保留重试；用户重试、新发消息或改意图才再试一次。名额已满而另一个 Task 有可让出的空闲 Session 时，Task 集合自己发起让出，本次以 `SessionReleasing` 结束；Control 只报告 Agent 的回答，以及让出那个 Session 能否腾出名额。Task 先捕获 Session 的恢复输入，再请 Control 收集恢复的输入（Workspace 绑定、用户目录、意图在 Models 与 Account 的授权、从捕获收窄的能力过滤、新的 execution generation，候选凭据按上文登记），在 `settle` 里自己开始恢复作业。作业的结果仍在 Control 的 lifecycle 同步中回到 Task：驱动借给 Task 结算所需的能力，Task 每一步先问 Control 此刻的事实（Workspace、Models 与 Account 是否仍认作业解析的目标、Account 是否接纳作业的 provider、从作业捕获的副本重新收窄的过滤），在 `settle` 里对作业结果做一步转换；意图修订号、来源、模型与审批修订号的比较在 Task。重绑基线的确认与候选采纳的确认提交由 Task 交历史写入器抓取，再排到自己的审批 lane。「Session 是否正在关闭」只有一个回答（`sessionState`：无、可用、关闭中、关闭失败），删除、Session 压力、审批切换的恢复、重发输入、审批 lane 的历史作业与 Run 准入都读它，各自决定等待还是失败。
+恢复与重绑（§4.6 的事务）走同一协议，准入只有一处，在 Task：用户的显式恢复、排队消息需要的恢复、消息、续跑与 compaction 的重绑、审批切换的恢复都经它，由发起方决定适用哪些检查、拒绝报成什么（用户的恢复把 MCP 正在应用报为不可用，排队消息等待，审批切换等 Session 关闭或 MCP apply）。消息与显式 Run 的重绑和排队消息的恢复一样，先问 MCP 是否正在应用。一次恢复或重绑的尝试失败后，等过它的消息不再为同一模型意图自动再试，以 `binding_unavailable` 失败并保留重试；用户重试、新发消息或改意图才再试一次。名额已满而另一个 Task 有可让出的空闲 Session 时，Task 集合自己发起让出，本次以 `SessionReleasing` 结束；Control 只报告 Agent 的回答，以及让出那个 Session 能否腾出名额。Task 先捕获 Session 的恢复输入，再请 Control 收集恢复的输入（Workspace 绑定、用户目录、意图在 Models 与 Account 的授权、从捕获收窄的能力过滤、新的 execution generation，候选凭据按上文登记），在 `settle` 里自己开始恢复作业。作业的结果仍在 Control 的 lifecycle 同步中回到 Task：驱动借给 Task 结算所需的能力，Task 每一步先问 Control 此刻的事实（Workspace、Models 与 Account 是否仍认作业解析的目标、Account 是否接纳作业的 provider、从作业捕获的副本重新收窄的过滤），在 `settle` 里对作业结果做一步转换；意图修订号、来源、模型与审批修订号的比较在 Task。重绑基线的确认与候选采纳的确认提交由 Task 交历史写入器抓取，再排到自己的审批 lane。「Session 是否正在关闭」只有一个回答（`sessionState`：无、可用、关闭中、关闭失败），删除、Session 压力、审批切换的恢复、重发输入、审批 lane 的历史作业与 Run 准入都读它，各自决定等待还是失败。Session 正在关闭时收到的消息（发送、编辑、重发、继续上一轮）等关闭结束再开始；关闭开始 30 秒后仍未结束，等待的消息以 `session_releasing` 失败，发送、编辑和重发的保留重试，此后的重发在关闭结束前被拒绝；关闭失败时以 `session_close_failed` 失败。
 
 创建、删除与凭据退休的判断同样在 Task。创建时 Task 决定请求的审批模式对应的 profile、是否委托评审以及是否记住默认值；MCP 拒绝了候选带的 selection 时，Task 去掉它再开一次 Session；Session 名额不够时，由 Task 让出空闲 Session（历史写入器允许为 checkpoint 让出、checkpoint store 就绪时）并决定报 `SessionReleasing`、`SessionReleaseFailed` 还是 `SessionCapacity`。Control 只交入事实，并执行 Task 报告的事：MCP 回收过期目录、释放为该 Task 保留的引用，让出开始时发布 revision。删除是协议单元：释放 Session 是 Task 自己的 detach；记录先离开集合，Control 写不含它的历史（`commit_removal`，连同它拥有的 Automatic Workspace 与该 Workspace 的 Skill 登记）；提交成功后 Task 移除记录，MCP 引用、草稿与 blob 作为叶子 effect 释放；写入失败或结果未知时记录放回并标为删除失败，写入器忙则留待下一轮。Workspace 移除时 Task 同样用自己的 detach 释放其 Task 的 Session。静止 Task 的已退休凭据经 `retire_credential` 释放：Schedule 先准备释放（不能准备时凭据继续持有），Control 清洗 Task 以外的投影，Task 再清洗全部 Task 的投影与保留历史，最后才释放，之后历史 Store 学到不含它的集合。其他随 Run 结束、Session 关闭或候选被拒而释放的凭据，由 Task 先清洗全部 Task，再交 Control 清洗 Task 以外的部分。
 
@@ -238,7 +238,7 @@ Task 在调用前预留有界 identity、安全消息投影及独立的原文 ow
 
 自动评审的转人工原因归 Task 的当前请求运行时状态所有，第一次有效结算同时保存原因及已投影的有界理由，后续 worker 清理不得覆盖；身份失效时清理，迟到结果不得创建人工提醒。Control 只报告它实际观察的容量、支持边界、启动或调用失败，不把技术故障当作模型存疑；watchdog 使用取消令牌结束调用仍须保留其 timeout 事实，取消后的模型建议不得生效。原因不新增持久化字段、审计 occurrence 或日志系统；wire shape 由 [Renderer Bridge 合同](renderer-bridge-contract.md) 定义。
 
-自动审批必须完整保留当前 Run 根输入及该 request 创建时 Agent 已确认采纳的追加输入前缀，不得截断当前约束后批准。历史仅收集同 Task 的根输入和 `adopted` 追加输入，排除 `pending/unadopted/unknown/transferred`；按真实采纳顺序构成完整 Run 组，从最近历史向前选连续组，首个放不下即停止，再按时间顺序提供。当前请求与当前 Run 优先占用预算，历史在 Host 最后一次脱敏后依据实际 JSON 编码预算保留最近连续后缀，明确给出省略消息数量。省略本身不使请求转人工，不能补猜被省略的授权；历史窗口不能保证包含窗口外的早期限制。当前 commentary 只是既有不可信背景，不加入历史 Tool 输出、自动摘要或 Agent 自选证据。prepare 与接纳 allow_once 时均检查用户正在插入该 Run 的消息（投递意图为该 Run、尚未提交）、该 Run 的已接受未采纳输入和正在进行的 submit 调用，存在任一项则结束自动审核并交给人工；只排到下一轮的消息不改变这一轮，不阻挡自动审批，不等待输入、不重复审核；审核判 deny 时本来就交给人工。插话不能作为权限授权或替代 UI 回答。Core 收下插入的消息（`additional_inputs` 里已有回执 `sequence`、尚未收到 `input_adopted`）之后，这一轮等人或等审核的请求都由 Task 跳过：收下的那一刻处理 Task 已经接纳的请求，之后的请求在接纳时、现有规则答不了之后处理，不出卡片、不通知、不送审。先写 `skipped_for_input` 记录，再调 Agent 的 `cancelUiRequest`，两者同成同败，失败时请求照旧交给人。刚收下消息时不查询执行进程里的请求，它可能是模型看过消息之后才提出的。Stop 沿用独立 abort 入口；Agent 关闭提交窗口并等待已登记调用返回后，才能导出 checkpoint、发起其他 Core 调用或销毁 Session。worker 的退出清理及通知对象仍须保持到最后 lease 释放和全部 worker join；shutdown 关闭所有新 admission。
+自动审批必须完整保留当前 Run 根输入及该 request 创建时 Agent 已确认采纳的追加输入前缀，不得截断当前约束后批准。历史仅收集同 Task 的根输入和 `adopted` 追加输入，只含对话里仍显示的，排除 `pending/unadopted/unknown/transferred`；按真实采纳顺序构成完整 Run 组，从最近历史向前选连续组，首个放不下即停止，再按时间顺序提供。当前请求与当前 Run 优先占用预算，历史在 Host 最后一次脱敏后依据实际 JSON 编码预算保留最近连续后缀，明确给出省略消息数量。省略本身不使请求转人工，不能补猜被省略的授权；历史窗口不能保证包含窗口外的早期限制。当前 commentary 只是既有不可信背景，不加入历史 Tool 输出、自动摘要或 Agent 自选证据。prepare 与接纳 allow_once 时均检查用户正在插入该 Run 的消息（投递意图为该 Run、尚未提交）、该 Run 的已接受未采纳输入和正在进行的 submit 调用，存在任一项则结束自动审核并交给人工；只排到下一轮的消息不改变这一轮，不阻挡自动审批，不等待输入、不重复审核；审核判 deny 时本来就交给人工。插话不能作为权限授权或替代 UI 回答。Core 收下插入的消息（`additional_inputs` 里已有回执 `sequence`、尚未收到 `input_adopted`）之后，这一轮等人或等审核的请求都由 Task 跳过：收下的那一刻处理 Task 已经接纳的请求，之后的请求在接纳时、现有规则答不了之后处理，不出卡片、不通知、不送审。先写 `skipped_for_input` 记录，再调 Agent 的 `cancelUiRequest`，两者同成同败，失败时请求照旧交给人。刚收下消息时不查询执行进程里的请求，它可能是模型看过消息之后才提出的。Stop 沿用独立 abort 入口；Agent 关闭提交窗口并等待已登记调用返回后，才能导出 checkpoint、发起其他 Core 调用或销毁 Session。worker 的退出清理及通知对象仍须保持到最后 lease 释放和全部 worker join；shutdown 关闭所有新 admission。
 
 Task 只在来源 Run 正常 completed、完整事件排空后计数整体可信、Session reusable 且无输出投影故障时，为确定未采纳且原文完整的消息建立运行时接续预留；已采纳和未知消息不带走。停止、失败、中断、预算或轮数停止均不接续。确认采纳的原文立即清零释放，其余原文在取消、失败或目标取得输入所有权后释放。批次按提交 identity 合并全部未采纳原文，以两个换行分隔，分隔符计入普通输入字节上限；批次里有引用时，每条消息各带自己的引用，按顺序逐条写给模型。超限整批结束，不截断、不拆分，每条在共享重发预算内各保留一次重发。每个来源至多尝试一次，恢复或重复 lifecycle wake 不重新激活。
 
@@ -377,7 +377,7 @@ Automatic 的交互式 Task 在 Workspace 授权有效、epoch 匹配且 Task �
 
 `LoadPythonRuntime` 的答案在 Product 准备一轮的 Office 效果时冻结（`src/product/control/file_readers.zig`）：组件就绪时为解释器绝对路径与组件版本，否则为阶段与原因，并按这一轮的 `permission_interaction` 记下是否有人回答。回调线程只读这份冻结值，不碰 Product 状态，不等主线程。冻结值可能过时（本轮期间组件在别处装好）：模型拿到的是未就绪，卡片显示的是实时状态，多一次点击，不出错。有人回答且未就绪时，回调把 `(task, run)` 放进 Control 持有的交接信箱（`control/office_handoff.zig`）并唤醒主线程；主线程持锁只为复制已排队的请求，所以回调不等主线程的工作，信箱已满才丢弃，模型仍得到状态。用户拒绝后 Control 把这一轮记进同一个信箱，这一轮之后的调用得到 `declined`，不再发起请求。
 
-请求属于 Task（`src/product/task/office_request.zig`），只在内存：哪一轮发起，状态为未答复、已拒绝、已继续或已作废。Control 在每次生命周期 pass 排空信箱，把请求交给 Task；Task 只为最新一轮保留请求，同一轮再次发起不改变已有答复，只有已作废的请求在它那一轮仍是最新一轮时可以重新打开。请求有效的条件由 Task 判断：未答复，是最新一轮的且这一轮仍在投影里，这一轮在运行或已正常完成（停止、取消、中断、失败都使它失效），Task 打开、未归档、未在删除。Task 在接收任何普通输入（包括并进当前一轮的消息）、归档和开始删除时把请求作废，之后取消归档或消息失败都不会恢复它。拒绝只在组件未安装且不忙时提供。继续要求组件就绪、发起的那一轮正常完成、Task 空闲；Task 在同一步里把 Renderer 给出的句子当作普通输入接收（与发送消息相同的检查，操作以该轮命名）并标为已继续，接收失败时状态不变。投影里的 `continueBlocker` 用输入框的接纳原因（`inputAcceptanceReason`、Metask 输入阻挡）预告会被拒的继续；被拒的答复由 Task 记 `office.request_refused`，输入接纳失败照普通消息记 `input.rejected`。组件的事实（是否就绪、是否在忙、是否未安装）由 Control 按值交给 Task。
+请求属于 Task（`src/product/task/office_request.zig`），只在内存：哪一轮发起，状态为未答复、已拒绝、已继续或已作废。Control 在每次生命周期 pass 排空信箱，把请求交给 Task；Task 只为最新一轮保留请求，同一轮再次发起不改变已有答复，只有已作废的请求在它那一轮仍是最新一轮时可以重新打开。请求有效的条件由 Task 判断：未答复，是最新一轮的且这一轮仍在投影里，这一轮在运行或已正常完成（停止、取消、中断、失败都使它失效），Task 打开、未归档、未在删除。Task 在接收任何普通输入（包括并进当前一轮的消息）、归档和开始删除时把请求作废，之后取消归档或消息失败都不会恢复它。拒绝只在组件未安装且不忙时提供。继续要求组件就绪、发起的那一轮正常完成、Task 空闲，共享会话还要现在可以发送；Task 在同一步里把 Renderer 给出的句子当作普通输入接收（与发送消息相同的检查，操作以该轮命名）并标为已继续，接收失败时状态不变。投影里的 `continueBlocker` 用输入框的接纳原因（`inputAcceptanceReason`、Metask 输入阻挡）预告会被拒的继续；被拒的答复由 Task 记 `office.request_refused`，输入接纳失败照普通消息记 `input.rejected`。组件的事实（是否就绪、是否在忙、是否未安装）由 Control 按值交给 Task。
 
 用户的答复经 `metawork.office.answerRequest` 进入 Control：下载、修复、取消先问 Task 请求是否仍有效（只读查询），再由组件按用户看到的 revision 决定是否接受，Control 只运行组件开始的作业；没有 Application 端口时不接受。Control 发布 `context.officeComponent`（组件状态与卡片可做的动作）和 `taskPage.officeRequest`（Task 按自己状态算出的卡片）；进度变化只使 context 块失效，阶段变化使全部块失效。应用重启不恢复请求，也不重放输入。
 
@@ -568,6 +568,8 @@ Schedule 的落盘前置条件只对 Task 取得和释放的 credential 成立�
 
 用户要求在对话里添加 MCP 服务时，模型交给 `ManageMcp` 的带 key 的完整 HTTP 地址，以及用户已贴在对话里的请求头与环境变量值，随这次工具调用进入对话、工具记录、审批卡片与 checkpoint，暴露范围与用户原消息相同；Host 收下后只存入系统凭据库，不写进日志、公开投影或持久化 metadata。
 
+共享任务的对话原文由 AgentCore 写进[共享会话](#410-共享会话)的 transcript，不经过 Product 的清洗：用户贴在对话里的密钥会以明文留在共享目录，MetaCodes 打开这条会话就会显示在终端里。Product 自己的历史、投影、日志和 checkpoint record 仍按上面的规则清洗，清洗不改动共享副本。
+
 Credential 是 opaque bytes。redaction 必须覆盖流式跨 chunk 与 UTF-8 codepoint 边界；多个 credential 前缀重叠时采用最长匹配，不能因替换 secret 产生非法 UTF-8 产品事实。除 Custom Provider create/replace 与 MCP captureSecret command 的调用期手动凭据外，credential 不进入 Bridge 或 Renderer；credential、locator、Authorization header 和可重建 secret 的 metadata 永远不进入 projection、result、event、日志、产品历史或 checkpoint record。
 
 ### 2.8 应用内更新
@@ -631,7 +633,7 @@ Inbox aggregate（`src/product/inbox.zig`）独占 MetaTeam 连接的识别规�
 - 每个 Agent Session 至多一个 in-flight operation；Run、manual compact、Session mutation 与 destroy 互斥。Conversation recovery 按 §2.2 的 Task-owned active-operation 槽互斥，成功提交后才形成新的 Session attachment；
 - 每个 Session 在创建时绑定 immutable ExecutionConfig generation；默认配置变化不热替换 live Session，显式 Task rebind 也必须形成新的 Session attachment；
 - Product Control 创建、排队、取消并关闭 bounded Executor；Agent Runtime 不接收 scheduler capability，worker 只能从 Product Control admission 进入 Agent 调用；
-- 审批事务使用独立于 Run 池的有界控制执行容量；所有 Run 等待权限回复时，模式保存和审批委托仍必须能够完成，不能形成 Run 等待委托、委托保存又等待 Run worker 的依赖环。checkpoint/mutation、history confirmation、canonical readback 与退休复用同一审批 Job 和已有持久化协议，不建立第二套 writer 真源；主线程 admission、Task lease、Session idle fence、结果确认屏障和 source/target freshness 仍适用。关闭时取消 queued/running job，join 该 lane，再接纳确认事实与释放其引用；
+- 审批事务使用独立于 Run 池的有界控制执行容量；所有 Run 等待权限回复时，模式保存和审批委托仍必须能够完成，不能形成 Run 等待委托、委托保存又等待 Run worker 的依赖环。checkpoint/mutation、history confirmation、canonical readback 与退休复用同一审批 Job 和已有持久化协议，不建立第二套 writer 真源；主线程 admission、Task lease、Session idle fence、结果确认屏障和 source/target freshness 仍适用。关闭时取消 queued/running job，join 该 lane，再接纳确认事实与释放其引用；join 之后的最后一次历史写入不再为没了结的切换让路，写下的是已确认的模式，结果未知的写入仍留给下次启动核实；
 - worker job 只持 owned payload、稳定 record reference、scoped Agent Session access 和完成本次工作所需的窄 capability，不保存 Product Control、aggregate Runtime 或主线程可变状态指针；
 - queued cancel、worker completion、terminal publication 与 worker reference 必须各自 exactly once 收口。terminal fact 在通知、释放引用或触发外部 owner 前完成 write-once publication；
 - Bridge/main thread 不执行长耗时 Agent 调用，也不等待 permission。Renderer response、snapshot failure 与 transport disconnect 只作为 typed transport fact 进入 Product policy，默认不能中止后台 Run 或覆盖 terminal cause；
@@ -656,7 +658,7 @@ Inbox aggregate（`src/product/inbox.zig`）独占 MetaTeam 连接的识别规�
 
 Task 拥有捕获的自动评审模式、当前请求状态、结果接纳与审批历史。preparation 只转移有界 owned 输入和完整身份令牌，用户文本或明确选择的 Skill/附件 metadata 可解释意图；未提供的 Skill 指令、附件内容和脚本效果不得被猜测为授权。超限或准备失败保留原人工等待，同一请求不因轮询重试，只在新的请求重新准备。 固定 Host 生图工具的评审输入还必须携带 Agent 拥有的实际效果说明，明确可能收费、失败或中断后可能已生成及不可自动重试；只按精确 Host namespace/name 取得该事实，同名 built-in/MCP 或模型参数不能提供或覆盖它。效果事实不授予权限，不携带 credential 或推测价格，也不改变[产品需求](requirements.md#55-审批与输入)定义的自动评审资格。
 
-审核必需输入包含当次用户意图、最近一段 Agent 文字、工具名、参数和工作目录；必需输入超限拒绝而不截断。消息引用的内容不是用户的指令：它附在那条消息的原话后面，单独标明，写成 JSON 一行；用户的话和选中的历史都放完之后才用剩余空间，合计至多 2 KiB，放不下就只注明有引用，不会因此转人工。历史消息的引用只注明，不给内容。历史用户指令从最新完整消息组向前选择连续后缀，按最终 JSON 编码使用全部剩余容量，首个放不下即停止并计数省略消息，不能使合法必需输入失败。当前 AgentCore 合同没有提供与待批请求绑定的完整前序工具调用事实，因此历史工具输入和结果不进入评审输入；Host 观测顺序、进度采样或单条 Permission provenance 不构成完整性证明，不据此选择旧脚本内容作为补证。Product 在发送前脱敏已知 credential，并按 JSON 解码后的字符串处理转义值；builtin、Host 与 MCP 统一复用现有参数脱敏和有界输入，不因 namespace 或没有工具描述整类回退；准备失败保留人工。上下文和原始参数仅存在于有界内存，用完清零，不进入日志或历史。策略引用、lifecycle 注释不进入模型请求。审核建议经 projector 脱敏后，先保存在当前请求运行期状态；转人工不预建 UiRecord，回答或取消时才随唯一终态记录保存可选 `review={outcome,cause,reason,duration_ms,usage}`。`duration_ms` 是请求处在审核中的时长，用 Control 交给 Task 的单调时钟量，与是否记日志无关；从没送审的（`not_started`）没有。`usage` 是审核模型报告的 token 数，只在模型回复过时有：回复了但不是有效结论（无效输出、超长、未完成）也算；超时、取消或看门狗不可用发生在回复已经到达之后的，也带着那次回复的 usage（Completion 在取消之后到达的回复直接丢弃，所以这只在 `complete()` 返回后才到期或取消时出现）；回复之前就结束的和连接失败没有。审核还在进行时请求就被别的事结束，记 `superseded`：被人回答、随 Run 停止或会话关闭、无人值守的请求被释放（计划再次到点），或审批模式从自动审核切走后再由人回答。它不是失败，没有 cause、理由和 usage，只记已用时长。审核已经转给人的请求，切换审批模式时保留原来的审核审计。审计只属于它评审过的那个请求：之后不经审核直接转给人的请求，不会带上前一个请求的审计。审核进行中，Task 详情发布审核的墙钟开始时刻。这个时刻只在进程内，不落盘。复制早于 settle/invalidate，rollback 恢复当前解释。旧 `review_reason` 仍仅属于 reviewer 决定，人工和取消的模型理由只进入 `review.reason`；取消没有决定来源。请求解决前崩溃或终态保存失败可能丢失本次原因，不承诺完整审计；旧合法历史未带来源时仍按原用户决定恢复。Completion 生命周期由[Completion 架构](completion-architecture.md#6-取消与生命周期)定义；模型判断不是安全边界。
+审核必需输入包含当次用户意图、最近一段 Agent 文字、工具名、参数和工作目录；必需输入超限拒绝而不截断。消息引用的内容不是用户的指令：它附在那条消息的原话后面，单独标明，写成 JSON 一行；用户的话和选中的历史都放完之后才用剩余空间，合计至多 2 KiB，放不下就只注明有引用，不会因此转人工。历史消息的引用只注明，不给内容。历史用户指令从最新完整消息组向前选择连续后缀，按最终 JSON 编码使用全部剩余容量，首个放不下即停止并计数省略消息，不能使合法必需输入失败。对话里可能有写自其他应用的部分时（Task 记着任何一段别处写的内容，不论标成谁写的；停止共享以后仍然算），评审输入的 `host.unseen_user_messages` 说明可能有用户消息没有提供，策略正文后面接上针对这一项的一节，要求从严判断、拿不准交给用户。它只说有这件事，不带那些消息的内容、标题或数量，算必需输入，不会因为放不下而省略。没有这样的部分时，请求和策略都不变。当前 AgentCore 合同没有提供与待批请求绑定的完整前序工具调用事实，因此历史工具输入和结果不进入评审输入；Host 观测顺序、进度采样或单条 Permission provenance 不构成完整性证明，不据此选择旧脚本内容作为补证。Product 在发送前脱敏已知 credential，并按 JSON 解码后的字符串处理转义值；builtin、Host 与 MCP 统一复用现有参数脱敏和有界输入，不因 namespace 或没有工具描述整类回退；准备失败保留人工。上下文和原始参数仅存在于有界内存，用完清零，不进入日志或历史。策略引用、lifecycle 注释不进入模型请求。审核建议经 projector 脱敏后，先保存在当前请求运行期状态；转人工不预建 UiRecord，回答或取消时才随唯一终态记录保存可选 `review={outcome,cause,reason,duration_ms,usage}`。`duration_ms` 是请求处在审核中的时长，用 Control 交给 Task 的单调时钟量，与是否记日志无关；从没送审的（`not_started`）没有。`usage` 是审核模型报告的 token 数，只在模型回复过时有：回复了但不是有效结论（无效输出、超长、未完成）也算；超时、取消或看门狗不可用发生在回复已经到达之后的，也带着那次回复的 usage（Completion 在取消之后到达的回复直接丢弃，所以这只在 `complete()` 返回后才到期或取消时出现）；回复之前就结束的和连接失败没有。审核还在进行时请求就被别的事结束，记 `superseded`：被人回答、随 Run 停止或会话关闭、无人值守的请求被释放（计划再次到点），或审批模式从自动审核切走后再由人回答。它不是失败，没有 cause、理由和 usage，只记已用时长。审核已经转给人的请求，切换审批模式时保留原来的审核审计。审计只属于它评审过的那个请求：之后不经审核直接转给人的请求，不会带上前一个请求的审计。审核进行中，Task 详情发布审核的墙钟开始时刻。这个时刻只在进程内，不落盘。复制早于 settle/invalidate，rollback 恢复当前解释。旧 `review_reason` 仍仅属于 reviewer 决定，人工和取消的模型理由只进入 `review.reason`；取消没有决定来源。请求解决前崩溃或终态保存失败可能丢失本次原因，不承诺完整审计；旧合法历史未带来源时仍按原用户决定恢复。Completion 生命周期由[Completion 架构](completion-architecture.md#6-取消与生命周期)定义；模型判断不是安全边界。
 
 准备与提交均在 Host 主线程经过 Task authority。结果接纳必须精确匹配 Task、Run、generation、binding、Workspace epoch、route、request、policy 与评审 generation，并重新确认当前 Workspace authorization 和当次 `responses[]`。`allow_once` 只映射 `allow_once`；`deny` 不回答 Core，和 `needs_user` 一样带理由以 `reviewer_concern` settle 为人工，审计 outcome 仍记 `deny`，交互式和无人值守的 Run 都是如此；其他建议、失败、取消、超时、容量或准备不足均 settle 为人工，不重试同一请求，不使原 Core request 过期。人工与自动共用既有 prepare/deliver 入口，谁先被 Host 接纳谁生效；人工 prepare 立即使旧评审失效。自动 candidate 必须 confirmed durable commit 后才能 deliver，失败或 outcome unknown 回滚并保留人工等待，不沿用人工决定的 best-effort 保存路径。
 审核不替用户拒绝，所以没有连续拒绝计数：同一 Run 里被判 deny 的每个请求都按上文转人工，保留原 callback，不提交未解决记录；用户回答后下一请求照常准备评审，rollback 保留当前解释。不存在整轮人工接管、Core mode mutation 或自动重发。此前版本以 `rejection_limit` 留下的审计（同一 Run 第三次连续拒绝转人工）照旧严格解码，Host 不再产生它。
@@ -968,7 +970,7 @@ AgentCore 把一个 Session 的长输出放在以 Session 编号命名的目录�
 
 ### 4.6 Conversation attachment recovery
 
-Conversation recovery 是 detached Task 的 attachment 重建事务，不是 transcript 重放、Task 克隆或新的 Product owner。Product 分别维护 Product history 高水位、Conversation covered 前沿和 checkpoint 前沿，三者不得混为“最新终态”。checkpoint restore 资格必须同时证明：
+共享任务从哪里恢复、什么时候可以恢复另由 [§4.10](#410-共享会话) 规定；下面关于恢复来源的条件只约束不共享的任务。Conversation recovery 是 detached Task 的 attachment 重建事务，不是 transcript 重放、Task 克隆或新的 Product owner。Product 分别维护 Product history 高水位、Conversation covered 前沿和 checkpoint 前沿，三者不得混为“最新终态”。checkpoint restore 资格必须同时证明：
 
 - source Task、binding、checkpoint 与 terminal anchor 未变化；
 - Workspace identity、kind、epoch、root、authorization 与 Automatic owner 精确；
@@ -988,7 +990,17 @@ checkpoint 必须与 covered 前沿精确相等，并且不能存在 pending ope
 - 条数没有记录，或少于实际条数时，checkpoint 覆盖的消息一律不可编辑，之后的新消息从这些位置之后继续编号，照常可编辑。
 - 没进入该 checkpoint 的 excluded 尾部，原来的编号会分给之后的新消息。安装时把它们的位置改到恢复内容的末尾；前面没有其他丢失轮次的，原位置仍然准确，保持不变。用同一 checkpoint 再次恢复得到相同结果，写入前后崩溃都不会重复换算。
 
-等待回退的编辑只记被编辑的 Run，执行回退时再读该 Run 的位置，等待期间发生的恢复因此同样生效。迁移 32 清空了此前记录的全部位置和压缩边界：更早的历史没有记录 Run 内的自动压缩，分不清哪些位置仍然准确，所以升级前发出的消息不可编辑。
+等待回退的编辑只记被编辑的 Run，执行回退时再读该 Run 的位置，等待期间发生的恢复因此同样生效。
+
+编辑重跑的次序是：所有可能失败的准备，回退，一次历史写入（取代关系、各轮在不在共享副本里、上次确认到哪一条），开跑。共享会话在回退返回时就已经在磁盘上变短，放不回去，所以回退之后仍然失败时，被去掉的轮次一律留在历史里重新显示，并逐轮说明模型不记得：
+
+- 历史没能接受新的一轮：这一轮不留，消息退回可以重发，取代关系撤销。
+- 新的一轮没能开跑，或 AgentCore 没有收下它的消息：这一轮留下并显示失败的原因，被它取代的轮次重新显示。
+- 回退的回答丢了，或回退之后历史还没写就断掉：以重新打开时磁盘上实际有的内容为准。
+
+不共享的任务从回退之前的 checkpoint 恢复，被去掉的轮次回到对话里。
+
+迁移 32 清空了此前记录的全部位置和压缩边界：更早的历史没有记录 Run 内的自动压缩，分不清哪些位置仍然准确，所以升级前发出的消息不可编辑。
 
 历史 execution generation 只证明历史 Run 使用过哪个 execution，不是恢复当前 credential 的句柄，也不要求等于 target generation。Skill、MCP、Permission 和 projection continuity 是恢复后的可选能力状态，不是 Conversation 恢复资格；AgentCore 合法返回 degraded Session 时，Product 接受已恢复 Conversation，并让不可重建 authority 保持安全失效。
 
@@ -1084,6 +1096,42 @@ Run 的 `memory` 是运行期事实，不持久化：`off`、`applied`（全局�
 - **重新读取**：会话成果列表带最新内容的版本（`contentVersion`）。之前各轮的回复也按这个值重新读取自己的文件，不按该轮自己的记录，因为那一条以后不会再变。
 
 0.3.11 曾给每一轮留下的内容各存一份副本，现在每次启动把它们清掉，见[过渡兼容](transition-compatibility.md#0311-留下的成果副本)。
+
+### 4.10 共享会话
+
+任务可以把对话保存成一条 AgentCore 已保存会话，放在与 MetaCodes 共用的目录里，两边接着写同一条。这项能力由一个开关关着，关着时没有任务有绑定，下面各条都不发生。目录怎么定、什么时候不可用，见 [AgentCore 集成契约](agentcore-integration.md#与-metacodes-共用的会话目录)。
+
+- **哪些任务共享**：用户新建的任务，在“新任务要共享”成立时。它和“共享目录能不能用”是两件事：目录能用、但有证据说明 MetaCodes 用的是别的目录时，新任务不共享，已经共享的照常。定时任务建的、共享之前的任务不共享，也不转换。
+- **绑定**：每个任务最多一条，一条会话只属于一个任务。记录会话编号、谁建的、目录的真实路径、有没有确认过共享副本里有对话（`share_published`）、是不是正在删除、两边上次一致的标题和归档、上次确认时共享副本的内容标识、消息数和最后一条消息的摘要。对方有没有占着会话每次现查，不存。
+- **先存编号再建会话**：共享任务创建时不打开 Session，编号随任务一起提交；提交没有确认，任务就不共享。第一条消息走 Conversation recovery 里没有恢复点的那一支，用这个编号建会话。共享目录建不了会话时，同一次恢复改为不保存，任务变成不共享；以前用过的目录现在不在时也这样，但只限从没跑过的任务。
+- **没有建成不等于被删**：`share_published` 为假的会话可能从来没有建过，不能说成“已被删除”。绑定只在读到共享目录、并且确认里面没有这条会话时才清掉，任务和草稿保留，并告诉用户一次；目录读不了就不清。第一轮没存进去、但有可用的 checkpoint 时也不清：下次打开从 checkpoint 恢复，把那一轮补写进共享副本。曾经确认过、现在不在的会话，只有 AgentCore 明确说它被删了，才算被删；AgentCore 没有说就算没有，别的会话还在不在不作为依据。
+- **一轮有没有进共享副本**：每个 Run 记 `shared_copy`，默认是“未知”，AgentCore 确认落盘后才是“已存”。没存进去记“还没保存”，不改变这一轮自己的结果，AgentCore 下一次落盘会补上。“未知”不能当成“已存”。
+- **checkpoint**：共享任务导出含全部历史的格式，AgentCore 在里面带上共享副本的内容标识；其他任务仍用原来的格式。有 Run 还没存进共享副本时，不更新绑定里的内容标识。最后一条消息的摘要读不到时留空，留空时不能把那段内容当成 MetaWork 自己写的。
+
+- **能不能写只有一个状态**：每个共享任务在内存里有一个状态（`src/product/task/sharing/machine.zig`），事件进去，新状态和要做的动作出来。执行进程里有这条会话的 Session 才能写；没有就是只读，重启后重新看。Product Control 照动作去做（`src/product/control/shared_tasks.zig`），结果再作为事件送回。
+- **怎么打开**：没建成的用存好的编号新建；有 checkpoint 的先用它恢复，由 AgentCore 判断有没有别人写过；写过、没有 checkpoint，或历史已经知道版本不同，就从共享副本打开。都走 §4.6 的同一个恢复事务，只是恢复的来源由上面的状态指定；状态没有在打开时，共享任务不能开始恢复。被占用、正在交接和不认识的状态码都按“别人在用”处理：保持只读，不重试写。格式比自己新的一直只读。
+- **先看到，再发送**：每次打开都带同步闸门。界面显示的那一版经 AgentCore 确认和磁盘一致，才算打开；在这之前磁盘上的对话不变，任务不开始新的 operation。新建的会话在第一轮结束时才写进磁盘，确认时磁盘上还没有它；这时不去读，按空对话采纳。确认连续 3 次不通过、读不出来、写不进去或超过 30 秒，就销毁 Session 放开会话，回到只读。历史提交结果未知时不计时，等读回。退出时还没确认的直接销毁。
+- **采纳**：确认之后、发送之前，在一次历史提交里记下别处写的内容排在哪一轮之后，以及每一轮在不在共享副本里。是不是 MetaWork 自己的一轮，要位置和输入都对得上，并且记录过已存；对不上的按别处写的显示，不会漏掉。原处有人说过话、却看不出说的是什么时，那里照样算新一轮的开头，不并进前面 MetaWork 自己的一轮，也不认成 MetaWork 自己的。MetaWork 最后一轮后面没有新的一轮，而上次写的是别人时，自己那一轮到哪里为止说不准：上次确认的消息数已经包含它的，不受影响；没有包含的，从它的提问之后起都按别处写的显示。中断的一轮留下的内容单独成段，和之后别处续写的分开。上次确认的最后一条消息变了，或 MetaWork 自己最后一轮问的那句话不在原处了，说明被回退过，以前记的段作废，当前对话整段显示。只看最后一条不够：换一句重说，回答可能一字不差。那句话带引用、技能、附件或被遮掉的凭据时，历史里没有能比的原文；原处的话被 AgentCore 当成它自己加的提示时，也比不了；这两种只看最后一条。读不到原处那句时不归类，消息退回，历史不变。例外是上次写的就是 MetaWork 自己，而且剩下的每一轮都按位置和输入认得出：那是自己编辑重发时回退的，只是历史没记下；认得出的各轮不变，不在的标成已不在对话里，只有认不出的那一段另外显示。checkpoint 被 AgentCore 接受时，没有别人写过，不判断回退。
+- **退回的消息**：打开没有成功、或消息写在别人的新内容之前时，排着的消息全部退回，原文保留，不自动发送。
+- **编辑重发**：一轮之后有别处写的段，或它不在共享副本里，就不能编辑重发；最后一段之后的照常。没进对话的一轮（中断、没收下）还要看位置：它的位置或之后有别处写的内容，同样不能编辑，因为回退会把那些内容从共享副本里删掉。记成 MetaWork 自己中断留下的段也算：认不出是谁写的内容，归谁看共享副本记的最后写的人，而对话存好了、这个名字没存成时，记的还是上一个。界面上能不能编辑只是提示：别处写的内容要到打开会话、采纳之后才记下，真正回退之前按记下的位置再查一次，这时会话一直由 MetaWork 占着，别处写不进来。查出来不能编辑时不开新的一轮、不回退，改好的文字按退回的消息放回输入框。任务改成只在 MetaWork 以后，以前记的段仍在，只用来挡没进对话的那几轮，之后正常说完的不受影响。
+- **谁去改共享副本**：改名、归档、删除由 Task 准备（`src/product/task/shared_changes.zig`），Product Control 在自己的工作线程上请 AgentCore 做，每个任务同时只有一件。结果回到主线程，只认还在等的那一件。左栏里没打开的任务也可以发起，有没有被占用由 AgentCore 拿锁时判断；其他任务按状态给出的可用操作。
+- **删除**：停下操作、放开 Session 之后，先把“正在删除”和当时的内容标识提交进历史，确认提交了才请 AgentCore 删共享副本，副本没了才删任务。只要有绑定就请求一次，不看有没有确认过副本里有对话。中途退出，下次启动按标记接着删。
+  - 请求必须带内容标识：用户看过的那一版，没有就用绑定里上次确认的，再没有就用“从没存过”。启动接着删时只用绑定里的。所以没人看过的新内容不会被删；AgentCore 不支持比对时不发请求。
+  - 会话被占用、正在交接、有新内容、工作目录不在了，或 AgentCore 说没删成：撤掉标记，任务回到原状并说明原因。有新内容时用户再删一次，就按刚才看到的那一版删。返回的标识和请求的一样，说明不同的是另一处的副本，重试没有用，要在 MetaCodes 里处理。
+  - “没有这条会话”在共享目录读得到、位置没变时就算删成：用户要的就是它不在，不问是谁删的。否则，或者一直问不出结果，标记、任务和绑定都留着，等用户重试或下次启动。
+- **归档**：先归档共享副本，成功后在一次历史提交里改任务和两边上次一致的标记。有 Session 时先放开它。中途退出时副本已改、任务没改，下次看到副本时按“对方改过”补上。两边第一次一致之前，以任务自己的标记去比较。
+- **标题**：先改任务，和上次一致的标题不同就是还没写到副本，能写时再写；会话开着、任务空闲时又回忙，隔 10 秒再问；自动标题定下来之后才写。副本保存的标题更短，超出的按字符截断后再比较。只有对方改过就跟随对方，两边都改过用 MetaWork 的。AgentCore 从第一句话猜的标题不算谁改的，MetaWork 从第一条消息截出来的临时标题也不算，还没有标题时同样：两边还没有一致过时，对方起过名字就跟随对方；用户在 MetaWork 改过的，或模型起好的标题，仍用 MetaWork 的。用户恰好改成和临时标题一样的字，分不出来，按临时标题算。重启后，临时标题要等看过对方有没有起名字，才写到副本。补写标题时 AgentCore 把会话当作有人占着，等着打开会话的消息先等它写完，通常只有几毫秒；最多等 5 秒，到时照常去打开，打不开就按有人占着退回消息。归档和删除不让消息等。自己的改名、归档或删除进行中，或在查看期间有过，那次查看的结果整个不用：占着会话的可能就是 MetaWork 自己，标题和归档标记也可能是改动之前的。改动一结束，不论结果，马上再看一次；已经在打开会话时不用看：会话打开以后、确认之前，占着它再问一次最后是谁写的，据此分清哪些是自己写的。问不出来就用上一次看到的，照常打开。
+- **对方删了会话**：任务不自动删。只有 AgentCore 明确说它被删了，用户才可以把它留作只在 MetaWork 的任务，或连任务一起删。其余不在的情况，包括目录出问题，只提供重试，也不能解除绑定。
+
+按[数据存储规范](data-storage.md#8-新增一份数据之前)的六个问题：绑定和别处内容的位置归 Task，属于用户内容，和任务历史存在同一个数据库，由历史迁移 42 加入；随任务历史一起损坏、一起恢复；随任务一起删。共享副本的文件归 AgentCore，MetaWork 只通过 AgentCore 删除，启动补删不碰它。
+
+**观察别处的会话。** 只观察用户看得见的共享 Task。所有查询都在一条专用线程上依次进行，经执行链路调用 AgentCore，不占窗口主线程；这条线程和它的定时器在第一次需要时才启动，没有共享任务时都不存在。
+
+- 占用探测的间隔：正在显示的 2 秒，MetaWork 在后台时 10 秒，正在请对方让出时 0.5 秒，列表里看得见的 5 秒（同一工作目录合成一次）。结果超过 5 秒没有更新就不再相信，发送和接手保持禁用，界面显示“检查中”；MetaWork 在后台时，这行字到 15 秒才显示，能不能操作仍按 5 秒算。回到前台马上再查，并按 5 秒重新判断。
+- 只有探测到内容变了才读正文，并且从已显示的最后一条读起、先核对这一条没有变。同一次读取的各页必须属于同一个版本，否则从头重读。读取占用的时间不超过总时间的十分之一。
+- 结果回到主线程后，先确认 Task 还在、会话没换，再送进状态机。别处写的正文只在内存里，每个 Task 最多 4 MiB，离开 Task 就释放，不写入历史。
+- 历史记下的段（采纳过的内容）只有起止位置。Task 显示时按位置从共享副本读回正文，重启后也一样；读回时核对上次确认的最后一条消息还在原处，不在就说明被回退过，这些位置不再可信，不显示正文。刚采纳的内容沿用已经读到的正文，直到整份读回。读不到时界面写明这一段无法显示，10 秒后再试；被回退的不再重试。读回的正文同样最多 4 MiB，超出时先放弃最早的。
+- 只有 AgentCore 明确说会话已被删除，才算被删除。共享目录读不到、换了位置，或找不到会话而没有删除记录，都按共享目录有问题处理：不解除绑定，也不删除任何内容。
 
 ## 5. `.skill` 交换 artifact
 

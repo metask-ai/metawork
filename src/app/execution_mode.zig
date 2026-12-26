@@ -33,6 +33,8 @@ pub const Exit = enum(u8) {
     resource_unavailable = 13,
     /// The link ended, and tidying up did not finish within its deadline.
     exit_deadline = 14,
+    /// This process will not run as it was started. It has said why.
+    start_refused = 15,
 };
 
 /// What serves the link once identity is agreed, if anything does.
@@ -164,6 +166,7 @@ test "every other outcome is distinguishable from the normal end" {
         .transport_failed,
         .resource_unavailable,
         .exit_deadline,
+        .start_refused,
     };
     for (values, 0..) |value, index| {
         try std.testing.expect(@intFromEnum(value) != 0);

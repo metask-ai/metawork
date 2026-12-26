@@ -18,6 +18,8 @@ const mcp_catalog = @import("agent_mcp_catalog");
 const checkpoint = @import("agent_checkpoint");
 const checkpoint_restore = @import("agent_checkpoint_restore");
 const session_control = contract.control;
+const saved_change = contract.saved_change;
+const shared_access = contract.shared_access;
 const session_wire = contract.wire;
 const model_binding = @import("agent_model_binding");
 const capabilities = contract.capabilities;
@@ -106,7 +108,7 @@ const PermissionRules = struct {
     /// Protected patterns that made no rule.
     uncarried: usize = 0,
 
-    const Failure = error{ InvalidCommandWord, TooManyPermissionRules };
+    const Failure = error{ InvalidCommandWord, TooManyPermissionRules, SharedSessionsUncovered, SharedSessionsRulesTooLarge };
 
     /// Host tools no mode asks for.
     const allowed = [_]wire.BytesViewV1{sdk.bytesView(contract.load_python_runtime.name)};
@@ -120,7 +122,19 @@ const PermissionRules = struct {
         patterns: []const []const u8,
         command_words: []const []const u8,
     ) (Failure || std.mem.Allocator.Error)!PermissionRules {
-        if (count(patterns.len, command_words.len) > wire.MAX_PERMISSION_RULES_V1) return error.TooManyPermissionRules;
+        return initWithShared(allocator, patterns, &.{}, command_words);
+    }
+
+    fn initWithShared(
+        allocator: std.mem.Allocator,
+        patterns: []const []const u8,
+        /// The shared sessions directory's. They come after the others and
+        /// take no room from them. Each one makes its rules, or the set is
+        /// refused: that directory has no second check behind them.
+        shared_patterns: []const []const u8,
+        command_words: []const []const u8,
+    ) (Failure || std.mem.Allocator.Error)!PermissionRules {
+        if (count(patterns.len + shared_patterns.len, command_words.len) > wire.MAX_PERMISSION_RULES_V1) return error.TooManyPermissionRules;
         var arena_state: std.heap.ArenaAllocator = .init(allocator);
         errdefer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -136,25 +150,15 @@ const PermissionRules = struct {
         var deny: std.ArrayList(wire.BytesViewV1) = .empty;
         var uncarried: usize = 0;
         for (patterns) |pattern| {
-            const anchored = try anchoredPattern(arena, pattern) orelse {
-                uncarried += 1;
-                continue;
-            };
-            var rules: [write_tools.len]wire.BytesViewV1 = undefined;
-            var fits = true;
-            var rule_bytes: u64 = 0;
-            for (write_tools, &rules) |tool, *rule| {
-                rule.* = sdk.bytesView(try std.fmt.allocPrint(arena, "{s}({s})", .{ tool, anchored }));
-                fits = fits and rule.len <= wire.MAX_PERMISSION_RULE_BYTES_V1;
-                rule_bytes += rule.len;
+            if (try appendDeny(arena, &deny, &bytes, pattern) != .made) uncarried += 1;
+        }
+        for (shared_patterns) |pattern| {
+            if (!coversWhatItNames(pattern)) return error.SharedSessionsUncovered;
+            switch (try appendDeny(arena, &deny, &bytes, pattern)) {
+                .made => {},
+                .uncovered => return error.SharedSessionsUncovered,
+                .too_large => return error.SharedSessionsRulesTooLarge,
             }
-            // AgentCore refuses the whole set for one rule too long.
-            if (!fits or bytes + rule_bytes > wire.MAX_PERMISSION_RULE_TOTAL_BYTES_V1) {
-                uncarried += 1;
-                continue;
-            }
-            bytes += rule_bytes;
-            try deny.appendSlice(arena, &rules);
         }
         var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
         rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
@@ -165,6 +169,39 @@ const PermissionRules = struct {
         rules.allow = &allowed;
         rules.allow_count = allowed.len;
         return .{ .arena = arena_state.state, .rules = rules, .uncarried = uncarried };
+    }
+
+    const Appended = enum {
+        made,
+        /// No rule covers the path.
+        uncovered,
+        /// Longer than a rule may be, or than the set has room for.
+        too_large,
+    };
+
+    /// Adds the rules for one pattern, or says why AgentCore would not take
+    /// them.
+    fn appendDeny(arena: std.mem.Allocator, deny: *std.ArrayList(wire.BytesViewV1), bytes: *u64, pattern: []const u8) std.mem.Allocator.Error!Appended {
+        const anchored = try anchoredPattern(arena, pattern) orelse return .uncovered;
+        var rules: [write_tools.len]wire.BytesViewV1 = undefined;
+        var fits = true;
+        var rule_bytes: u64 = 0;
+        for (write_tools, &rules) |tool, *rule| {
+            rule.* = sdk.bytesView(try std.fmt.allocPrint(arena, "{s}({s})", .{ tool, anchored }));
+            fits = fits and rule.len <= wire.MAX_PERMISSION_RULE_BYTES_V1;
+            rule_bytes += rule.len;
+        }
+        // AgentCore refuses the whole set for one rule too long.
+        if (!fits or bytes.* + rule_bytes > wire.MAX_PERMISSION_RULE_TOTAL_BYTES_V1) return .too_large;
+        bytes.* += rule_bytes;
+        try deny.appendSlice(arena, &rules);
+        return .made;
+    }
+
+    /// On POSIX a backslash belongs to a name, and the rule made for it would
+    /// cover another place.
+    fn coversWhatItNames(pattern: []const u8) bool {
+        return @import("builtin").os.tag == .windows or std.mem.indexOfScalar(u8, pattern, '\\') == null;
     }
 
     fn deinit(self: *PermissionRules, allocator: std.mem.Allocator) void {
@@ -212,6 +249,120 @@ const PermissionRules = struct {
     }
 };
 
+/// What becomes of the shared sessions directory's write rules.
+pub const SharedSessionsRules = enum {
+    /// Every one is made, and covers what it names: a Runtime with these
+    /// limits closes the directory.
+    closed,
+    /// No rule covers the directory.
+    uncovered,
+    /// A rule is too long, or the set has no room left for it.
+    too_large,
+};
+
+/// Makes the rules as a Runtime with these limits would and says whether every
+/// one of `shared_patterns` is among them.
+pub fn sharedSessionsRules(
+    allocator: std.mem.Allocator,
+    patterns: []const []const u8,
+    shared_patterns: []const []const u8,
+    command_words: []const []const u8,
+) std.mem.Allocator.Error!SharedSessionsRules {
+    var rules = PermissionRules.initWithShared(allocator, patterns, shared_patterns, command_words) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.SharedSessionsUncovered, error.InvalidCommandWord => .uncovered,
+        error.SharedSessionsRulesTooLarge, error.TooManyPermissionRules => .too_large,
+    };
+    rules.deinit(allocator);
+    return .closed;
+}
+
+/// Tests only: every rule a Runtime with these limits gives AgentCore, in
+/// order. The caller owns the list and each text.
+pub fn permissionRuleTextsForTesting(allocator: std.mem.Allocator, limits: Limits) ![][]u8 {
+    if (!@import("builtin").is_test) @compileError("tests only");
+    var rules = try PermissionRules.initWithShared(
+        allocator,
+        limits.protected_write_patterns,
+        if (limits.shared_sessions) |shared| shared.write_patterns else &.{},
+        limits.sensitive_command_words,
+    );
+    defer rules.deinit(allocator);
+    var texts: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (texts.items) |text| allocator.free(text);
+        texts.deinit(allocator);
+    }
+    for ([_]struct { ?[*]const wire.BytesViewV1, u64 }{
+        .{ rules.rules.deny, rules.rules.deny_count },
+        .{ rules.rules.ask, rules.rules.ask_count },
+        .{ rules.rules.allow, rules.rules.allow_count },
+    }) |set| {
+        const views = set[0] orelse continue;
+        for (views[0..@intCast(set[1])]) |view| {
+            const text = try allocator.dupe(u8, try sdk.borrowedBytes(view));
+            errdefer allocator.free(text);
+            try texts.append(allocator, text);
+        }
+    }
+    return texts.toOwnedSlice(allocator);
+}
+
+test "every shared sessions pattern makes its rules or none of the set is taken" {
+    const allocator = std.testing.allocator;
+    const windows = @import("builtin").os.tag == .windows;
+    const data = [_][]const u8{ "/data/*", "/data/agentcore/**" };
+    const good = "/home/u (work) [1]/.metask/sessions/**";
+    for ([_]struct { []const u8, SharedSessionsRules }{
+        .{ good, .closed },
+        // Taken on every platform; elsewhere no absolute path looks like it.
+        .{ "C:/Users/u/.metask/sessions/**", .closed },
+        .{ "//server/share/sessions/**", .uncovered },
+        // It matches itself, and what else its wildcard reaches is closed too.
+        .{ "/home/u*/.metask/sessions/**", .closed },
+        .{ "relative/**", .uncovered },
+        .{ "/home/a\\b/**", if (windows) .closed else .uncovered },
+        .{ "/" ++ "x" ** wire.MAX_PERMISSION_RULE_BYTES_V1, .too_large },
+    }) |case| {
+        try std.testing.expectEqual(case[1], try sharedSessionsRules(allocator, &data, &.{case[0]}, &.{}));
+        // One that fails is enough, whichever it is.
+        try std.testing.expectEqual(case[1], try sharedSessionsRules(allocator, &data, &.{ good, case[0] }, &.{}));
+        try std.testing.expectEqual(case[1], try sharedSessionsRules(allocator, &data, &.{ case[0], good }, &.{}));
+    }
+}
+
+test "shared sessions rules that no longer fit the whole set are an error, not a count" {
+    const allocator = std.testing.allocator;
+    // Each pattern makes two rules of nearly the longest length: seven leave
+    // room for a short pattern, and not for another long one beside it.
+    const long = "/" ++ "x" ** (wire.MAX_PERMISSION_RULE_BYTES_V1 - 16);
+    const full = [_][]const u8{long} ** 7;
+    const short = "/home/u/.metask/sessions/**";
+    try std.testing.expectEqual(.closed, try sharedSessionsRules(allocator, &full, &.{short}, &.{}));
+    try std.testing.expectEqual(.too_large, try sharedSessionsRules(allocator, &full, &.{ short, long }, &.{}));
+    try std.testing.expectError(error.SharedSessionsRulesTooLarge, PermissionRules.initWithShared(allocator, &full, &.{ short, long }, &.{}));
+    // The data directory's own rules are only counted.
+    var rules = try PermissionRules.initWithShared(allocator, &(full ++ [_][]const u8{ short, long }), &.{}, &.{});
+    defer rules.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), rules.uncarried);
+}
+
+test "without shared sessions the rules are the protected patterns' alone, and with them those come first" {
+    const allocator = std.testing.allocator;
+    const data = [_][]const u8{ "/data/*", "/data/agentcore/**" };
+    const shared = [_][]const u8{ "/home/u/.metask/sessions/**", "/moved/sessions/**" };
+    var alone = try PermissionRules.init(allocator, &data, &.{".ssh"});
+    defer alone.deinit(allocator);
+    var both = try PermissionRules.initWithShared(allocator, &data, &shared, &.{".ssh"});
+    defer both.deinit(allocator);
+    try std.testing.expectEqual(data.len * 2, alone.rules.deny_count);
+    try std.testing.expectEqual((data.len + shared.len) * 2, both.rules.deny_count);
+    for (alone.rules.deny.?[0..alone.rules.deny_count], both.rules.deny.?[0..alone.rules.deny_count]) |left, right|
+        try std.testing.expectEqualStrings(try sdk.borrowedBytes(left), try sdk.borrowedBytes(right));
+    try std.testing.expectEqualStrings("Write(//home/u/.metask/sessions/**)", try sdk.borrowedBytes(both.rules.deny.?[data.len * 2]));
+    try std.testing.expectEqualStrings("Edit(//moved/sessions/**)", try sdk.borrowedBytes(both.rules.deny.?[both.rules.deny_count - 1]));
+}
+
 /// Fails the build when `patterns` protected patterns and `command_words` are
 /// not a rule set AgentCore takes for one Session.
 pub fn checkPermissionRules(comptime patterns: usize, comptime command_words: []const []const u8) void {
@@ -241,6 +392,12 @@ fn wireBudget(profile: SessionOpenOptions.DurableBudget) wire.DurableBudgetProfi
 pub const Runtime = struct {
     log_sink: ?@import("metawork_log_contract").Sink,
     permission_rules: PermissionRules = .{},
+    /// Whether this Runtime was given the shared sessions directory. Without
+    /// it AgentCore would save a Session wherever the environment says.
+    shares_sessions: bool = false,
+    /// That directory, as AgentCore was given it: where it really is, never a
+    /// link to it. Whether it is there is judged by this path alone.
+    shared_directory: ?[]u8 = null,
     image_test: ?root.ImageGenerationTestOptions = null,
     image_budget: image.Budget = .{ .limit = 0 },
     image_results_created: std.atomic.Value(usize) = .init(0),
@@ -270,6 +427,9 @@ pub const Runtime = struct {
     shutdown_running: bool = false,
     shutdown_complete: bool = false,
     last_shutdown_error: ?Error = null,
+    /// Calls about saved Sessions nobody here holds, which borrow the AgentCore
+    /// Runtime. Shutdown waits for them.
+    active_shared_calls: usize = 0,
     active_catalog_calls: usize = 0,
     active_catalog_leases: usize = 0,
     active_restore_calls: usize = 0,
@@ -339,7 +499,12 @@ pub const Runtime = struct {
             return error.InvalidLimits;
         const self = try allocator.create(Runtime);
         errdefer allocator.destroy(self);
-        var permission_rules = try PermissionRules.init(allocator, limits.protected_write_patterns, limits.sensitive_command_words);
+        var permission_rules = try PermissionRules.initWithShared(
+            allocator,
+            limits.protected_write_patterns,
+            if (limits.shared_sessions) |shared| shared.write_patterns else &.{},
+            limits.sensitive_command_words,
+        );
         errdefer permission_rules.deinit(allocator);
         // The Agent still starts. Product then decides a write there, except in
         // full access, where no write asks.
@@ -377,8 +542,15 @@ pub const Runtime = struct {
         var settings = std.mem.zeroes(wire.RuntimeSettingsV1);
         if (limits.state_dir) |state_dir| {
             if (!std.fs.path.isAbsolute(state_dir)) return error.InvalidLimits;
-            settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);
             settings.state_dir = sdk.bytesView(state_dir);
+        }
+        if (limits.shared_sessions) |shared| {
+            if (!std.fs.path.isAbsolute(shared.directory) or shared.writer_product.len == 0 or shared.write_patterns.len == 0) return error.InvalidLimits;
+            settings.sessions_dir = sdk.bytesView(shared.directory);
+            settings.writer_product = sdk.bytesView(shared.writer_product);
+        }
+        if (limits.state_dir != null or limits.shared_sessions != null) {
+            settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);
             runtime_config.settings = &settings;
         }
         var builtin_views: [capabilities.builtins.len]wire.BytesViewV1 = undefined;
@@ -469,6 +641,8 @@ pub const Runtime = struct {
             };
         errdefer mcp_servers.deinit();
         mcp_servers.attach(&runtime_config);
+        const shared_directory: ?[]u8 = if (limits.shared_sessions) |shared| try allocator.dupe(u8, shared.directory) else null;
+        errdefer if (shared_directory) |path| allocator.free(path);
         var diagnostic = emptyOwnedBytes();
         var runtime: ?*wire.RuntimeHandle = null;
         const status = api.runtime().create()(&runtime_config, null, &runtime, &diagnostic);
@@ -488,6 +662,8 @@ pub const Runtime = struct {
         self.* = .{
             .log_sink = limits.log_sink,
             .permission_rules = permission_rules,
+            .shares_sessions = limits.shared_sessions != null,
+            .shared_directory = shared_directory,
             .image_test = image_test,
             .image_budget = .{ .limit = if (image_test) |options| options.limits.memory_bytes else image.production_limits.memory_bytes },
             .vision_budget = .{ .limit = limits.vision_memory_bytes },
@@ -524,6 +700,24 @@ pub const Runtime = struct {
         for (names, views[capabilities.builtins.len..]) |name, *view|
             view.* = sdk.bytesView(name);
         return views;
+    }
+
+    /// Lends the AgentCore Runtime for one call about saved Sessions. Each is
+    /// followed by `endSharedCall`.
+    pub fn beginSharedCall(self: *Runtime) Error!*wire.RuntimeHandle {
+        self.sessions_mutex.lockUncancelable(self.io);
+        defer self.sessions_mutex.unlock(self.io);
+        if (self.shutting_down.load(.acquire)) return error.RuntimeShuttingDown;
+        const raw_runtime = self.runtime orelse return error.RuntimeShuttingDown;
+        self.active_shared_calls += 1;
+        return raw_runtime;
+    }
+
+    pub fn endSharedCall(self: *Runtime) void {
+        self.sessions_mutex.lockUncancelable(self.io);
+        defer self.sessions_mutex.unlock(self.io);
+        self.active_shared_calls -= 1;
+        self.shutdown_condition.broadcast(self.io);
     }
 
     /// Performs one synchronous AgentCore discovery call. The caller decides
@@ -610,6 +804,72 @@ pub const Runtime = struct {
         self.shutdown_condition.broadcast(self.io);
         self.sessions_mutex.unlock(self.io);
         if (release_error) |err| return err;
+    }
+
+    /// Asks AgentCore whether somebody deleted a saved Session, before a call
+    /// that would write it anew. A checkpoint that names no saved version has
+    /// AgentCore take the deletion mark away and write the whole Conversation
+    /// back, for everybody, and so does a new Session under the same id. While
+    /// that cannot be told nothing is opened: `RestoreBusy`, ask again.
+    fn expectNotDeleted(self: *Runtime, workspace: []const u8, id: []const u8, how: enum {
+        /// It is not saved yet, so it need not be there.
+        new,
+        /// It was saved before. One that is missing is not made again.
+        goes_on,
+    }) (Error || std.mem.Allocator.Error)!void {
+        const raw_runtime = try self.beginSharedCall();
+        defer self.endSharedCall();
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const told = try shared_access.look(arena.allocator(), self.api, raw_runtime, .{ .workspace = workspace, .session_ids = &.{id} }) orelse return error.RestoreBusy;
+        switch (told[0]) {
+            .present => {},
+            .absent => |absent| {
+                if (absent.deleted) return error.SavedSessionDeleted;
+                if (how == .goes_on) return error.SavedSessionRefused;
+            },
+        }
+    }
+
+    /// Before a call that would save a Session for the first time, and so make
+    /// the shared directory wherever it is missing.
+    fn expectSharedDirectory(self: *Runtime, options: *const SessionOpenOptions) Error!void {
+        const begins = switch (options.saved_session) {
+            .create => true,
+            .resume_checkpoint => |known| known == .never_saved,
+            .none, .open => false,
+        };
+        if (!begins) return;
+        const path = self.shared_directory orelse return error.SavedSessionUnavailable;
+        if (!root.saved_session.canBegin(self.io, path, options.shared_directory_used)) return error.SharedDirectoryMissing;
+    }
+
+    /// Renames, archives or deletes a saved Session. One that is open here can
+    /// be renamed while it is idle; for the rest it is in use.
+    pub fn changeSaved(self: *Runtime, target: saved_change.Target, change: saved_change.Change) saved_change.Outcome {
+        self.sessions_mutex.lockUncancelable(self.io);
+        const raw_runtime = if (self.shutting_down.load(.acquire)) null else self.runtime;
+        if (raw_runtime == null) {
+            self.sessions_mutex.unlock(self.io);
+            // Nothing was asked, and another process can ask it again.
+            return .unknown;
+        }
+        const open: ?*Session = for (self.sessions) |entry| {
+            const session = entry orelse continue;
+            if (session.saved_id) |id| if (std.mem.eql(u8, &id, &target.place.id)) break session;
+        } else null;
+        // Shutdown waits for these before the Runtime goes.
+        self.active_catalog_calls += 1;
+        const retained = if (open) |session| session.retainReference() else false;
+        self.sessions_mutex.unlock(self.io);
+        defer self.finishCatalogCall();
+        if (open) |session| {
+            if (!retained) return .in_use;
+            defer session.releaseReference();
+            // Out of memory after the call leaves unsaid what was answered.
+            return if (change == .rename) session.renameSaved(change.rename) catch .unknown else .in_use;
+        }
+        return saved_change.perform(self.allocator, self.io, self.api, raw_runtime.?, self.shared_directory, target, change) catch .unknown;
     }
 
     fn finishCatalogCall(self: *Runtime) void {
@@ -914,8 +1174,9 @@ pub const Runtime = struct {
             .mcp_input = input,
         }, null) catch |err| switch (err) {
             error.UnsupportedAbi => unreachable, // self.api is already validated.
-            // The probe names no protected pattern and no command word.
-            error.InvalidCommandWord, error.TooManyPermissionRules => unreachable,
+            // The probe names no protected pattern, no shared sessions and no
+            // command word.
+            error.InvalidCommandWord, error.TooManyPermissionRules, error.SharedSessionsUncovered, error.SharedSessionsRulesTooLarge => unreachable,
             else => |failure| return failure,
         };
         defer probe.deinit();
@@ -1047,7 +1308,7 @@ pub const Runtime = struct {
         }
         return switch (status) {
             .ok => {},
-            .busy => error.SessionNotIdle,
+            .busy, .session_handoff_in_progress => error.SessionNotIdle,
             .mcp_not_refreshed => error.McpNotRefreshed,
             .invalid_mcp_selection => error.InvalidMcpSelection,
             .checkpoint_budget_required => error.McpCheckpointBudgetRequired,
@@ -1129,7 +1390,11 @@ pub const Runtime = struct {
         options: SessionOpenOptions,
     ) (Error || std.mem.Allocator.Error)!SessionRoute {
         const binding = options.model_binding;
+        if (options.saved_session != .none and !self.shares_sessions) return error.SavedSessionUnavailable;
         try validateWorkspace(options.workspace);
+        if (options.saved_session == .create)
+            try self.expectNotDeleted(options.workspace.canonical_root, &options.saved_session.create, .new);
+        try self.expectSharedDirectory(&options);
         model_binding.validate(binding, .optional_sdk_default) catch
             return error.CoreCallFailed;
         if (options.canonical_user_home.len != 0)
@@ -1230,6 +1495,12 @@ pub const Runtime = struct {
             .skill_restore_inputs = skill_restore_inputs,
             .mcp_tools = mcp_tools,
             .control_block = control_block,
+            .saved = options.saved_session != .none,
+            .saved_id = switch (options.saved_session) {
+                .none, .resume_checkpoint => null,
+                .create, .open => |id| id,
+            },
+            .opened_at = if (options.saved_session == .open) .{ .last_run_id = options.operation_id_floor.last_run_id, .last_compact_id = options.operation_id_floor.last_compact_id } else .{ .last_run_id = 0, .last_compact_id = 0 },
             .next_run_id = options.operation_id_floor.last_run_id,
             .next_compact_id = options.operation_id_floor.last_compact_id,
             .ui_request_id = options.operation_id_floor.last_ui_request_id,
@@ -1294,6 +1565,22 @@ pub const Runtime = struct {
         // User instructions arrive through the idle setter before the first
         // Run; a fresh Session starts from the base profile alone.
         config.prompt_profile = &prompt_profile.base_profile;
+        // MetaWork titles Tasks itself.
+        config.auto_title_code = wire.AUTO_TITLE_OFF;
+        switch (options.saved_session) {
+            .none => {},
+            .create => |*id| {
+                config.persist_transcript = 1;
+                config.new_session_id = sdk.bytesView(id);
+            },
+            .open => |*id| {
+                config.persist_transcript = 1;
+                config.saved_session_id = sdk.bytesView(id);
+            },
+            // Without a checkpoint there is nothing to resume.
+            .resume_checkpoint => return error.SavedSessionRefused,
+        }
+        if (options.saved_session != .none and options.sync_gate) config.sync_gate_code = wire.SYNC_GATE_ON;
 
         var diagnostic = emptyOwnedBytes();
         var raw_session: ?*wire.SessionHandle = null;
@@ -1305,7 +1592,12 @@ pub const Runtime = struct {
             &diagnostic,
         );
         defer releaseOwned(self.api, &diagnostic);
-        const typed_status = sdk.Status.fromCode(status) catch return error.CoreCallFailed;
+        const typed_status = sdk.Status.fromCode(status) catch {
+            if (options.saved_session == .none or raw_session != null) return error.CoreCallFailed;
+            // One this build does not know: someone else has the Session.
+            std.debug.assert(root.saved_session.refusalOf(status) == .in_use);
+            return error.SavedSessionAnswerUnknown;
+        };
         if (typed_status != .ok) {
             // AgentCore must not return a live handle for a rejected create.
             // Preserve MCP authority rejection only for a well-formed failure,
@@ -1314,6 +1606,12 @@ pub const Runtime = struct {
             return switch (typed_status) {
                 .mcp_not_refreshed => error.McpNotRefreshed,
                 .invalid_mcp_selection => error.InvalidMcpSelection,
+                .logical_session_conflict => error.LogicalSessionConflict,
+                .session_handoff_in_progress => error.SessionHandoffInProgress,
+                .transcript_format_unsupported => error.TranscriptFormatUnsupported,
+                .invalid_argument => if (options.saved_session == .none) error.CoreCallFailed else error.SavedSessionRefused,
+                .core_error, .invalid_state, .checkpoint_io => if (options.saved_session == .none) error.CoreCallFailed else error.SavedSessionUnavailable,
+                .busy => if (options.saved_session == .none) error.CoreCallFailed else error.RestoreBusy,
                 else => error.CoreCallFailed,
             };
         }
@@ -1347,7 +1645,18 @@ pub const Runtime = struct {
     ) (Error || std.mem.Allocator.Error)!SessionRestoreRoute {
         const session_options = options.session;
         const binding = session_options.model_binding;
+        switch (session_options.saved_session) {
+            .none => {},
+            .resume_checkpoint => if (!self.shares_sessions) return error.SavedSessionUnavailable,
+            .create, .open => return error.RestoreInvalid,
+        }
         try validateWorkspace(session_options.workspace);
+        if (session_options.saved_session == .resume_checkpoint)
+            try self.expectNotDeleted(session_options.workspace.canonical_root, options.expectation.logical_session_id, switch (session_options.saved_session.resume_checkpoint) {
+                .saved_before => .goes_on,
+                .never_saved => .new,
+            });
+        try self.expectSharedDirectory(&session_options);
         try checkpoint.validateLimits(options.checkpoint_limits);
         model_binding.validate(binding, .optional_sdk_default) catch
             return error.CoreCallFailed;
@@ -1502,6 +1811,8 @@ pub const Runtime = struct {
             .skill_restore_inputs = skill_restore_inputs,
             .mcp_tools = mcp_tools,
             .control_block = control_block,
+            .saved = session_options.saved_session != .none,
+            .saved_id = if (session_options.saved_session == .none) null else checkpointId(options.expectation.logical_session_id),
             .next_run_id = session_options.operation_id_floor.last_run_id,
             .next_compact_id = session_options.operation_id_floor.last_compact_id,
             .ui_request_id = session_options.operation_id_floor.last_ui_request_id,
@@ -1560,6 +1871,7 @@ pub const Runtime = struct {
             options.checkpoint_limits,
             options.source,
             options.expectation,
+            if (session_options.saved_session == .resume_checkpoint) .{ .sync_gate = session_options.sync_gate } else null,
         );
         switch (outcome) {
             .failure => |failure| {
@@ -1604,6 +1916,16 @@ pub const Runtime = struct {
             self.shutdown_condition.broadcast(self.io);
             self.sessions_mutex.unlock(self.io);
             const report = success.report;
+            // The checkpoint of a Session that was opened from the shared copy
+            // still counts from there, in what it had no newer one of.
+            const told = success.description.told;
+            const floor = session_options.operation_id_floor;
+            // One made right behind a Run that was left out names that Run.
+            if (told.last_run_id > options.expectation.last_run_id) session.left_out_run_id = told.last_run_id;
+            session.opened_at = .{
+                .last_run_id = if (told.last_run_id >= options.expectation.last_run_id) 0 else floor.last_run_id,
+                .last_compact_id = if (told.last_compact_id == options.expectation.last_compact_id) 0 else floor.last_compact_id,
+            };
             success.deinitMetadata();
             metadata_live = false;
             session_installed = true;
@@ -1691,7 +2013,7 @@ pub const Runtime = struct {
         self.shutdown_running = true;
         self.last_shutdown_error = null;
         self.shutting_down.store(true, .release);
-        while (self.active_catalog_calls != 0 or self.mcp_operation.busy() or
+        while (self.active_catalog_calls != 0 or self.active_shared_calls != 0 or self.mcp_operation.busy() or
             self.active_restore_calls != 0)
             self.shutdown_condition.waitUncancelable(
                 self.io,
@@ -1808,6 +2130,28 @@ pub const Runtime = struct {
         return session.requestTermination(run_id, signal);
     }
 
+    /// Asks AgentCore, for each of these Sessions, whether somebody waits for
+    /// it. One that is gone answers `failed`. The result is the caller's.
+    pub fn pollHandoffs(self: *Runtime, session_ids: []const u64, allocator: std.mem.Allocator) std.mem.Allocator.Error![]contract.handoff.Polled {
+        const polled = try allocator.alloc(contract.handoff.Polled, session_ids.len);
+        for (session_ids, polled) |id, *entry| {
+            entry.* = .{ .route_id = id, .poll = .{ .failed = .other } };
+            const session = self.retainSession(id) orelse continue;
+            defer session.releaseReference();
+            entry.poll = session.pollHandoff();
+        }
+        return polled;
+    }
+
+    fn retainSession(self: *Runtime, session_id: u64) ?*Session {
+        self.sessions_mutex.lockUncancelable(self.io);
+        defer self.sessions_mutex.unlock(self.io);
+        for (self.sessions) |entry| if (entry) |session| {
+            if (session.id == session_id) return if (session.retainReference()) session else null;
+        };
+        return null;
+    }
+
     fn finishShutdown(self: *Runtime, result: ?Error) Error!void {
         self.sessions_mutex.lockUncancelable(self.io);
         self.shutdown_running = false;
@@ -1845,10 +2189,17 @@ pub const Runtime = struct {
         self.allocator.free(self.session_reservations);
         self.allocator.free(self.sessions);
         self.permission_rules.deinit(self.allocator);
+        if (self.shared_directory) |path| self.allocator.free(path);
         const allocator = self.allocator;
         allocator.destroy(self);
     }
 };
+
+/// The id of a saved Session a checkpoint names. Null for a name that is none:
+/// AgentCore then refuses the checkpoint.
+fn checkpointId(name: []const u8) ?[24]u8 {
+    return if (name.len == 24) name[0..24].* else null;
+}
 
 fn validateWorkspace(input: WorkspaceInput) Error!void {
     if (!isCanonicalAbsolutePath(input.canonical_root)) return error.InvalidWorkspace;
@@ -1910,6 +2261,11 @@ fn mapRestoreFailure(failure: checkpoint_restore.Failure) Error {
         .checkpoint_unsupported => error.CheckpointUnsupported,
         .checkpoint_incompatible => error.CheckpointIncompatible,
         .logical_session_conflict => error.LogicalSessionConflict,
+        .unknown_status => error.SavedSessionAnswerUnknown,
+        .session_handoff_in_progress => error.SessionHandoffInProgress,
+        .checkpoint_superseded => error.CheckpointSuperseded,
+        .transcript_format_unsupported => error.TranscriptFormatUnsupported,
+        .saved_copy_io => error.SavedSessionUnavailable,
         .mcp_not_refreshed => error.McpNotRefreshed,
         .cancelled => error.RestoreCancelled,
         .io_failed => error.RestoreIoFailed,
@@ -1931,6 +2287,13 @@ test "restore preserves typed MCP freshness rejection" {
             .reason = .mcp_not_refreshed,
         }),
     );
+}
+
+test "a status nobody knows is told apart from a conversation in use" {
+    for ([_]struct { @FieldType(checkpoint_restore.Failure, "reason"), Error }{
+        .{ .logical_session_conflict, error.LogicalSessionConflict },
+        .{ .unknown_status, error.SavedSessionAnswerUnknown },
+    }) |case| try std.testing.expectEqual(case[1], mapRestoreFailure(.{ .stage = .restore, .reason = case[0] }));
 }
 
 fn mapMcpCatalogError(err: anyerror) Error {

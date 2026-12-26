@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const agent = @import("metawork_agent_contract");
 const checkpoint_record = @import("product_task_checkpoint_record");
 const checkpoint_store = @import("product_task_checkpoint_store");
+const shared_session = @import("product_task_shared_session");
 const task_state = @import("product_task_state");
 const legacy_outputs = @import("legacy_outputs.zig");
 const terminal_rules = @import("product_task_terminal");
@@ -851,6 +852,10 @@ pub const TaskWire = struct {
     checkpoint: ?CheckpointWire = null,
     checkpoint_anchor: []const u8 = "none",
     checkpoint_attempt: []const u8 = "none",
+    /// `shared` goes with a binding, `none` and `detached_copy` without one.
+    share_state: []const u8 = "none",
+    shared: ?SharedSessionWire = null,
+    foreign_segments: []ForeignSegmentWire = &.{},
 
     /// Older framed imports lack the live selection fact. Use the same
     /// conservative bound as the v18 SQL migration for those records only.
@@ -864,6 +869,29 @@ pub const TaskWire = struct {
         }
         return newest;
     }
+};
+
+pub const SharedSessionWire = struct {
+    session_id: []const u8,
+    origin: []const u8,
+    root: []const u8,
+    published: bool = false,
+    deleting: bool = false,
+    synced: ?SyncedWire = null,
+    own: ?OwnCopyWire = null,
+};
+pub const SyncedWire = struct { title: []const u8, archived: bool };
+pub const OwnCopyWire = struct {
+    content_id: []const u8,
+    count: u64,
+    /// Lowercase hexadecimal, as every digest here.
+    tail_digest: ?[]const u8 = null,
+};
+pub const ForeignSegmentWire = struct {
+    after_run_id: ?u64 = null,
+    first_message: u64,
+    last_message: u64,
+    kind: []const u8,
 };
 
 pub const CheckpointWire = struct {
@@ -888,7 +916,11 @@ pub const CheckpointSessionWire = struct {
     model: []const u8,
     /// Null for a checkpoint written before the count was recorded.
     message_count: ?u64 = null,
+    /// Null where AgentCore named the two above.
+    told: ?CheckpointToldWire = null,
 };
+
+pub const CheckpointToldWire = struct { last_run_id: u64, last_compact_id: u64 };
 
 pub const CheckpointContextWire = struct {
     source_id: []const u8,
@@ -915,10 +947,10 @@ test "checkpoint wire contains only blob, session binding, commit anchor, and co
     try std.testing.expectEqualStrings("context", record_fields[3].name);
 
     const session_fields = std.meta.fields(CheckpointSessionWire);
-    try std.testing.expectEqual(@as(usize, 5), session_fields.len);
+    try std.testing.expectEqual(@as(usize, 6), session_fields.len);
     inline for (
         session_fields,
-        .{ "logical_session_id", "last_run_id", "last_compact_id", "model", "message_count" },
+        .{ "logical_session_id", "last_run_id", "last_compact_id", "model", "message_count", "told" },
     ) |field, expected| try std.testing.expectEqualStrings(expected, field.name);
 }
 
@@ -1023,6 +1055,7 @@ pub const RunWire = struct {
     /// before it began, a failed begin, an executor that did not take it),
     /// null while unknown and in history from before it was kept.
     core_received_input: ?bool = null,
+    shared_copy: []const u8 = "unknown",
     /// Core compacted the Conversation by itself during this Run.
     context_compacted: bool = false,
     /// Tools that never reported a result, by name, from history that kept
@@ -1196,6 +1229,7 @@ fn validateOutputs(outputs: []const OutputWire) error{Invalid}!void {
 }
 
 pub const UpdatedOutput = task_state.UpdatedOutput;
+pub const RunCopy = shared_session.RunCopy;
 
 fn validateUpdatedOutputs(outputs: []const UpdatedOutput) error{Invalid}!void {
     for (outputs) |output| {
@@ -1274,6 +1308,10 @@ pub const InputFailureReason = enum {
             // The queued message waited behind a Run of this process.
             .previous_run_ended,
             .continue_unavailable,
+            // The shared conversation is looked at again after a restart.
+            .conversation_moved_on,
+            .edit_continued_elsewhere,
+            .shared_conversation_unavailable,
             => null,
             inline else => |tag| @field(InputFailureReason, @tagName(tag)),
         };
@@ -1587,6 +1625,8 @@ pub fn deinitTaskWires(allocator: std.mem.Allocator, tasks: []TaskWire) void {
         allocator.free(task.permission_grants);
         if (task.checkpoint) |checkpoint|
             allocator.free(@constCast(checkpoint.blob.digest));
+        allocator.free(task.foreign_segments);
+        if (task.shared) |shared| if (shared.own) |own| if (own.tail_digest) |digest| allocator.free(digest);
     }
 }
 
@@ -1762,7 +1802,20 @@ pub fn projectTask(
         .request_id = grant.request_id,
     };
 
+    const segments = try allocator.alloc(ForeignSegmentWire, task.durable.foreign_segments.items.len);
+    errdefer allocator.free(segments);
+    for (segments, task.durable.foreign_segments.items) |*target, segment| target.* = .{
+        .after_run_id = segment.after_run_id,
+        .first_message = segment.first_message,
+        .last_message = segment.last_message,
+        .kind = @tagName(segment.kind),
+    };
+    const shared = try projectShared(allocator, &task.durable.shared);
+
     return .{
+        .share_state = @tagName(task.durable.shared),
+        .shared = shared,
+        .foreign_segments = segments,
         .id = task.durable.id,
         .presentation_format = 1,
         .next_presentation_order = task.durable.next_presentation_order,
@@ -1820,6 +1873,7 @@ pub fn projectTask(
                 .last_compact_id = value.session.last_compact_id,
                 .model = value.session.model,
                 .message_count = value.session.message_count,
+                .told = if (value.session.told) |told| .{ .last_run_id = told.last_run_id, .last_compact_id = told.last_compact_id } else null,
             },
             .anchor = .{
                 .terminal = .{
@@ -1837,6 +1891,78 @@ pub fn projectTask(
         .checkpoint_anchor = @tagName(checkpoint_anchor),
         .checkpoint_attempt = @tagName(checkpoint_attempt),
     };
+}
+
+/// Borrows everything but the digest, which the caller frees with the Task.
+fn projectShared(allocator: std.mem.Allocator, state: *const shared_session.State) std.mem.Allocator.Error!?SharedSessionWire {
+    const binding = state.bindingConst() orelse return null;
+    return .{
+        .session_id = &binding.session_id,
+        .origin = @tagName(binding.origin),
+        .root = binding.root,
+        .published = binding.published,
+        .deleting = binding.deleting,
+        .synced = if (binding.synced) |synced| .{ .title = synced.title, .archived = synced.archived } else null,
+        .own = if (binding.own) |own| .{
+            .content_id = own.content_id,
+            .count = own.count,
+            .tail_digest = if (own.tail_digest) |digest| try allocator.dupe(u8, &std.fmt.bytesToHex(digest, .lower)) else null,
+        } else null,
+    };
+}
+
+/// The binding `wire` holds, the caller's. `Invalid` when it is not one.
+fn sharedFromWire(allocator: std.mem.Allocator, wire: TaskWire) error{ OutOfMemory, Invalid }!shared_session.State {
+    const kind = parseEnum(std.meta.Tag(shared_session.State), wire.share_state) orelse return error.Invalid;
+    const saved = wire.shared orelse return switch (kind) {
+        .none => .none,
+        .detached_copy => .detached_copy,
+        .shared => error.Invalid,
+    };
+    if (kind != .shared or saved.root.len == 0 or saved.root.len > max_shared_root_bytes) return error.Invalid;
+    var binding: shared_session.Binding = try .init(
+        allocator,
+        shared_session.parseSessionId(saved.session_id) orelse return error.Invalid,
+        parseEnum(shared_session.Origin, saved.origin) orelse return error.Invalid,
+        saved.root,
+    );
+    errdefer binding.deinit(allocator);
+    binding.published = saved.published;
+    binding.deleting = saved.deleting;
+    if (saved.synced) |synced| try binding.setSynced(allocator, synced.title, synced.archived);
+    if (saved.own) |own| {
+        if (!shared_session.validContentId(own.content_id)) return error.Invalid;
+        const digest: ?[32]u8 = if (own.tail_digest) |text| digest: {
+            var bytes: [32]u8 = undefined;
+            if (text.len != 64) return error.Invalid;
+            _ = std.fmt.hexToBytes(&bytes, text) catch return error.Invalid;
+            if (!std.mem.eql(u8, &std.fmt.bytesToHex(bytes, .lower), text)) return error.Invalid;
+            break :digest bytes;
+        } else null;
+        try binding.setOwn(allocator, own.content_id, own.count, digest);
+    }
+    return .{ .shared = binding };
+}
+
+/// The longest directory the execution process can be given.
+const max_shared_root_bytes = 4096;
+
+fn segmentsFromWire(allocator: std.mem.Allocator, wire: []const ForeignSegmentWire) error{ OutOfMemory, Invalid }!std.ArrayList(shared_session.Segment) {
+    if (wire.len > shared_session.max_segments) return error.Invalid;
+    var segments: std.ArrayList(shared_session.Segment) = .empty;
+    errdefer segments.deinit(allocator);
+    try segments.ensureTotalCapacityPrecise(allocator, wire.len);
+    for (wire) |saved| {
+        const segment: shared_session.Segment = .{
+            .after_run_id = saved.after_run_id,
+            .first_message = saved.first_message,
+            .last_message = saved.last_message,
+            .kind = parseEnum(shared_session.SegmentKind, saved.kind) orelse return error.Invalid,
+        };
+        if (!segment.valid(segments.getLastOrNull())) return error.Invalid;
+        segments.appendAssumeCapacity(segment);
+    }
+    return segments;
 }
 
 /// Whether history keeps this submission: not once a Run took it, and never
@@ -2124,6 +2250,7 @@ fn projectRun(
         .superseded_by_run_id = run.superseded_by_run_id,
         .recovery_source_run_id = run.recovery_source_run_id,
         .execution_loss = if (task_state.executionLoss(run)) |cause| @tagName(cause) else null,
+        .shared_copy = @tagName(run.shared_copy),
         .core_received_input = switch (run.core_handoff.load(.acquire)) {
             .handed => true,
             .not_handed => false,
@@ -2562,6 +2689,17 @@ pub fn restoreTask(
         grants.items.appendAssumeCapacity(grant);
         grants.next_id = @max(grants.next_id, grant.id + 1);
     }
+    var shared = sharedFromWire(projection.allocator, wire) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Invalid => error.TaskStoreCorrupt,
+    };
+    errdefer shared.deinit(projection.allocator);
+    const resumes_deletion = if (shared.bindingConst()) |binding| binding.deleting else false;
+    var segments = segmentsFromWire(projection.allocator, wire.foreign_segments) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Invalid => error.TaskStoreCorrupt,
+    };
+    errdefer segments.deinit(projection.allocator);
     return .{
         .durable = .{
             .id = wire.id,
@@ -2600,9 +2738,15 @@ pub fn restoreTask(
             .checkpoint = checkpoint,
             .checkpoint_anchor = checkpoint_anchor,
             .checkpoint_attempt = checkpoint_attempt,
+            .shared = shared,
+            .foreign_segments = segments,
         },
         .runtime = .{},
         .input_submissions = submissions,
+        // MetaWork ended between the mark and the record: the deletion goes on
+        // with the shared copy, which may be gone already.
+        .deletion = if (resumes_deletion) .deleting else .idle,
+        .shared_progress = if (resumes_deletion) .{ .deletion = .marked, .resumed = true, .title_unseen = true } else .{ .title_unseen = true },
     };
 }
 
@@ -2663,6 +2807,7 @@ fn restoreCheckpointRecord(
             .last_compact_id = wire.session.last_compact_id,
             .model = model,
             .message_count = wire.session.message_count,
+            .told = if (wire.session.told) |told| .{ .last_run_id = told.last_run_id, .last_compact_id = told.last_compact_id } else null,
         },
         .anchor = .{
             .terminal = terminal,
@@ -2892,6 +3037,7 @@ fn restoreRun(projection: RestoreProjection, task_id: u64, wire: RunWire) Restor
         .superseded_by_run_id = wire.superseded_by_run_id,
         .recovery_source_run_id = recovery_source_run_id,
         .execution_loss = execution_loss,
+        .shared_copy = parseEnum(shared_session.RunCopy, wire.shared_copy) orelse return error.TaskStoreCorrupt,
         .core_handoff = .init(core_handoff),
         .core_handoff_saved = true,
         .context_compacted = wire.context_compacted,
@@ -4641,6 +4787,12 @@ fn validateTask(allocator: std.mem.Allocator, task: TaskWire, limits: Limits) !v
         try validatePermissionGrant(grant);
         for (task.permission_grants[0..index]) |previous| if (previous.id == grant.id) return error.Invalid;
     }
+    {
+        var shared = try sharedFromWire(allocator, task);
+        shared.deinit(allocator);
+        var segments = try segmentsFromWire(allocator, task.foreign_segments);
+        segments.deinit(allocator);
+    }
     if (task.model_intent) |intent| {
         if (!task_state.ModelIntent.valid(.{ .source_id = intent.source_id, .model_id = intent.model_id }, intent.revision))
             return error.Invalid;
@@ -4671,6 +4823,8 @@ fn validateTask(allocator: std.mem.Allocator, task: TaskWire, limits: Limits) !v
             if (outcome == null or !task_state.executionLossBelongsTo(outcome.?, cause) or
                 parseEnum(task_state.ExecutionLoss, value) == null) return error.Invalid;
         }
+        const shared_copy = parseEnum(shared_session.RunCopy, run.shared_copy) orelse return error.Invalid;
+        if (shared_copy != .unknown and !terminalRunPhase(run.phase)) return error.Invalid;
         if (run.unfinished_tools.len > task_state.max_unfinished_tool_names) return error.Invalid;
         for (run.unfinished_tools) |name| if (!validText(name.value, limits.max_tool_field_bytes, false)) return error.Invalid;
         if (run.submission) |metadata| {
@@ -7969,6 +8123,34 @@ fn restoreHistoryAllocationCase(allocator: std.mem.Allocator, with_model_error: 
     const after = try std.json.Stringify.valueAlloc(allocator, projected, .{});
     defer allocator.free(after);
     try std.testing.expectEqualStrings(before, after);
+}
+
+test "why a message was not taken in is read back whole: its code, its words and that nothing was sent" {
+    const allocator = std.testing.allocator;
+    var memory: RestoreTestMemory = .{ .allocator = allocator };
+    const projection = memory.projection();
+    var wire = reviewTestRun();
+    wire.model_error = .{
+        .run_id = 7,
+        .category = .context_window,
+        .message = "The message is about 402K tokens. The model takes at most 197K tokens.",
+        .code = "message_exceeds_context_window",
+        .type = null,
+        .request_id = null,
+        .http_status = null,
+        .retry = .not_retryable,
+        .retry_after_ms = null,
+        .attempts = 0,
+        .truncated = false,
+        .host_redacted = false,
+        .host_truncated = false,
+    };
+    var restored = try restoreRun(projection, 1, wire);
+    defer deinitRestoredRun(projection, &restored);
+    const kept = restored.terminal_payload.model_error.?.detail.view();
+    try std.testing.expectEqualStrings(wire.model_error.?.code.?, kept.code.?);
+    try std.testing.expectEqualStrings(wire.model_error.?.message, kept.message);
+    try std.testing.expectEqual(0, kept.attempts);
 }
 
 test "a Run carries an execution loss only where every layer allows one" {

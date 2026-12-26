@@ -1,0 +1,32 @@
+[
+  {
+    "returned": [],
+    "draft": "typed",
+    "expected": "typed"
+  },
+  {
+    "returned": ["one"],
+    "draft": "",
+    "expected": "one"
+  },
+  {
+    "returned": ["one"],
+    "draft": "typed",
+    "expected": "one\n\ntyped"
+  },
+  {
+    "returned": ["one", "two"],
+    "draft": "typed",
+    "expected": "one\n\ntwo\n\ntyped"
+  },
+  {
+    "returned": [" one\n", "two"],
+    "draft": " typed ",
+    "expected": " one\n\n\ntwo\n\n typed "
+  },
+  {
+    "returned": ["第一行\n第二行"],
+    "draft": "还没写完",
+    "expected": "第一行\n第二行\n\n还没写完"
+  }
+]

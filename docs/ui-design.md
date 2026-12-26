@@ -795,7 +795,7 @@ Provider 没有提交新文字时，既有说明和正文保持原样。过程�
 - 运行中的当前动作行与 Agent 说明同时可见，规则见 [§7.2](#72-agent-对话渲染机制)。
 - 展开组时从组首活动序号按页读取到组末，工具与思考按顺序显示。详情以 Task、Run、安全代次和过程版本区分。收取失败提供原位重试，正文保持可读。
 - pending UI 位于当前 Assistant 回复之后、Composer 之前，并提供唯一可操作控件；
-- Office 组件卡挂在发起请求的那一轮，和对话里显示的 MCP 安装卡同一位置、同一样式：标题 `--text-reading`（500），正文 `--text-body`，原因、不能继续的原因与操作结果 `--text-label`，下载进度 `--text-micro`，按钮 `--text-control`。卡片说明组件版本、Python 版本、下载量与安装后占用；下载中显示进度条（progressbar 语义，进度不播报），只有阶段变化播报；失败或损坏说明原因，取消后说明是下载还是安装阶段取消的。按钮只照 Host 给出的动作与 `canDecline`、`canContinue`：下载（失败或已取消后为重试）、修复、取消下载（校验、安装阶段为取消安装）、暂不下载（只在组件未安装时）、继续。Host 给出 `continueBlocker` 时用输入框同样的原因文案说明为何不能继续。点击后在结果回来前禁用，之后以快照为准；Host 不接受时在卡片内说明没有执行，失败时说明操作未完成。卡片不提供重装，不计入导航的「等你确认」；
+- Office 组件卡挂在发起请求的那一轮，和对话里显示的 MCP 安装卡同一位置、同一样式：标题 `--text-reading`（500），正文 `--text-body`，原因、不能继续的原因与操作结果 `--text-label`，下载进度 `--text-micro`，按钮 `--text-control`。卡片说明组件版本、Python 版本、下载量与安装后占用；下载中显示进度条（progressbar 语义，进度不播报），只有阶段变化播报；失败或损坏说明原因，取消后说明是下载还是安装阶段取消的。按钮只照 Host 给出的动作与 `canDecline`、`canContinue`：下载（失败或已取消后为重试）、修复、取消下载（校验、安装阶段为取消安装）、暂不下载（只在组件未安装时）、继续。Host 给出 `continueBlocker` 时用输入框同样的原因文案说明为何不能继续，不显示「继续」；共享会话现在不能发送（`shared_conversation_unavailable`）是例外：「继续」留在原处并禁用，说明可以发送时再继续，恢复后自动可点。点击后在结果回来前禁用，之后以快照为准；Host 不接受时在卡片内说明没有执行，失败时说明操作未完成。卡片不提供重装，不计入导航的「等你确认」；
 - Host 明确标记记录不完整时，在所属 Run 的唯一终态 notice 中说明“部分过程或回复未完整保留”；即使真实结果为 completed 且有 final response 也须可见。与已有失败原因或 partial 提示合并；中断的一轮已经说明没有完成，不再附加这句。不改称执行失败，不推断缺失的是最终回复，也不据此自动重试。
 - `completed` 且已有 final response 时不追加重复的完成条；空 final response、停止、失败、中断或 dependency failure 只显示准确状态、原因与真实可用的恢复动作；partial response 与 terminal outcome 必须合并为唯一 notice，同时表达“回复未完整生成”和真实终止原因，不能再追加第二条 partial 警告；
 - terminal cause 使用最具体的稳定本地化文案：`provider_failure` 无结构化详情时显示“模型服务请求失败”，有合法详情时按 category 表达凭据拒绝、服务权限、支付状态、上下文/输出限制、限流、服务繁忙、超时或连接/流中断；Product feedback 带有第一方 `reason` 时，以该原因的 MetaWork 文案代替 category 句。Renderer 不能根据 code、message 或 HTTP status 推断业务状态。`tool_failure` 与 `image_input_unsupported` 保持各自原因和恢复建议，不展示 provider raw body；`environment_unavailable` 带 `environmentFault` 时按 kind 说明“连接器 {名称} 不可用”“工作目录不存在或无法进入”“命令无法启动”，其他 kind 说明熔断并列出 AgentCore 给的工具名与错误码；连接器故障提供打开连接器页面的入口，工作目录故障提示检查项目文件夹；Scheduled Task 历史在结果后接 Task 首个 Run 的原因文案，Task 已删除或读不到原因时只显示结果；
@@ -1390,6 +1390,8 @@ About
 `General / 常规` 中提供一行“Automatic Workspace 位置”，它只设置未来随机子目录的直接上级目录，不关闭随机目录、不改名、不迁移也不删除既有 Workspace。主值始终显示 Host 发布的 effective canonical path；system default 只在路径旁显示为“默认”状态标签，不能用“系统默认位置”等抽象文案替代真实路径。辅助文案明确“仅影响新建任务”；动作为“选择文件夹”与仅在非默认或需要显式恢复时出现的“恢复默认”。Choose 只打开 Host 原生 picker，并在 Host 拥有 canonical path 时以当前路径作为初始目录；没有可信路径时不猜测目录。取消后保持页面和焦点；命令完成前禁用该行动作，成功后等待 canonical Snapshot 刷新，不乐观替换路径。
 
 `path_unavailable`、`persistence_unavailable`、`read_failed`、`corrupt`、`write_failed` 和 `outcome_unknown` 都使用该行下方的局部错误文案，只展示 Host 明确发布的 Choose/Reset/Retry 动作。不可用路径仍显示已保存值，不伪装成系统默认；不可信配置则不显示猜测路径。错误不离开 Settings、不触发 New task、不改变底层 draft；原生 picker 关闭后恢复到发起按钮。
+
+新建的任务不与 MetaCodes 共享、而且 Host 给出原因时，这一组末尾多一行说明，没有动作：标题写明新建的任务没有共享，下面依次是原因、相关的文件夹路径，以及怎样之后新建的任务才会共享、这之前新建的不会。MetaCodes 用的是别的文件夹时，原因写成“从 MetaWork 这里看到”，因为只在某个终端里设过的变量这里看不到。过了时限还没确认共享目录能不能用时写“正在确认”，本次运行用不上它了写请重新打开 MetaWork；正常启动很快就能确认，这一行不会闪一下。Host 没有给出原因时不显示这一行，也不写“未知”。
 
 `Account`规则：
 

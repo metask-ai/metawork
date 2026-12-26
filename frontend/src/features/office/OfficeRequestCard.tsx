@@ -107,6 +107,10 @@ export function OfficeRequestCard({
   };
   const received = formatFileSize(locale, component.received);
   const busy = disabled || pending || !onAnswer;
+  // The Host's word that the shared conversation takes no message now. That
+  // passes by itself, so Continue stays where it is and waits.
+  const conversationHeld =
+    request.continueBlocker === "shared_conversation_unavailable";
   return (
     <section className="office-request-card" aria-labelledby={titleId}>
       <strong id={titleId}>{t("office.request.title")}</strong>
@@ -137,7 +141,11 @@ export function OfficeRequestCard({
       )}
       {request.continueBlocker && (
         <p className="office-request-note">
-          {t(`mutation.reason.${request.continueBlocker}` as MessageId)}
+          {t(
+            conversationHeld
+              ? "office.request.conversation_held"
+              : (`mutation.reason.${request.continueBlocker}` as MessageId),
+          )}
         </p>
       )}
       {outcome && (
@@ -160,8 +168,11 @@ export function OfficeRequestCard({
             {t(actionMessage(action, component))}
           </Button>
         ))}
-        {request.canContinue && (
-          <Button disabled={busy} onClick={() => void answer("continue")}>
+        {(request.canContinue || conversationHeld) && (
+          <Button
+            disabled={busy || conversationHeld}
+            onClick={() => void answer("continue")}
+          >
             {t("office.request.continue")}
           </Button>
         )}

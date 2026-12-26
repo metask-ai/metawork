@@ -169,6 +169,12 @@ pub const default_heartbeat_interval_ms: u64 = 1_000;
 /// that a UI thread waiting on a stopped process is released.
 pub const default_heartbeat_deadline_ms: u64 = 5_000;
 
+/// How long whoever finds that nothing can be written to a process waits for what
+/// it wrote to be read. That is there already, so only a process that cannot be
+/// ended, or one that left its end to another, takes all of it. Requests are made
+/// on the main thread too, so it is too short for a person to notice.
+pub const default_last_words_ms: u64 = 100;
+
 /// Stack for a thread that performs a callback: an MCP exchange over stdio
 /// or HTTP, as an AgentCore tool thread performs it in process. Reserved, and
 /// committed as the thread uses it.
@@ -222,13 +228,19 @@ pub const Options = struct {
     credit_count_override: ?u64 = null,
     heartbeat_interval_ms: u64 = default_heartbeat_interval_ms,
     heartbeat_deadline_ms: u64 = default_heartbeat_deadline_ms,
+    last_words_ms: u64 = default_last_words_ms,
     /// The data root, where a process keeps its fault record. Passed on.
     data_root: ?[]const u8 = null,
+    /// The sessions shared with MetaCodes, asked for at every start of a
+    /// process and the same each time. Null when nothing is shared.
+    shared_sessions: ?SharedSessions = null,
     logging: ?@import("app_logging").Launch = null,
     log_sink: ?log.Sink = null,
     /// Tests only: called with a started process's `lost` flag before the
     /// process is published, so a test can hold a start there.
     after_start: ?StartHook = null,
+    /// Tests only: called by the reader of a started process before it reads.
+    before_reading: ?StartHook = null,
     /// Tests only: the clock the restart policy reads instead of the awake
     /// clock, so a test can end a hold when it chooses rather than count the
     /// asks that fit into one.
@@ -243,6 +255,36 @@ pub const Options = struct {
     /// Tests only: whether starting a callback's or a watch's thread is
     /// refused, as the system refuses one it has no room for.
     refuse_thread: ?*const fn () bool = null,
+};
+
+pub const SharedSessions = struct {
+    context: *anyopaque,
+    /// May wait, within a bound of its own. What it returns stays valid, and
+    /// no path in it is longer than `execution_host` passes; null when it
+    /// turned out that nothing is shared.
+    settle_fn: *const fn (*anyopaque) ?execution_host.SharedSessions,
+};
+
+/// The directories a process is started with, as its arguments. A data root too
+/// long to pass is left out, and the process then ends. The shared sessions are
+/// never left out: the process would keep apart what the window shares.
+pub const RootArguments = struct {
+    data: [execution_host.max_root_bytes + execution_host.data_root_flag.len]u8 = undefined,
+    sessions: [execution_host.max_root_bytes + execution_host.sessions_root_flag.len]u8 = undefined,
+    closed: [execution_host.max_sessions_closed][execution_host.max_closed_bytes + execution_host.sessions_closed_flag.len]u8 = undefined,
+
+    pub fn append(self: *RootArguments, arguments: *std.ArrayList([]const u8), data_root: ?[]const u8, shared: ?execution_host.SharedSessions) void {
+        if (data_root) |path| if (std.fmt.bufPrint(&self.data, execution_host.data_root_flag ++ "{s}", .{path})) |argument|
+            arguments.appendAssumeCapacity(argument)
+        else |_| {};
+        const sessions = shared orelse return;
+        arguments.appendAssumeCapacity(
+            std.fmt.bufPrint(&self.sessions, execution_host.sessions_root_flag ++ "{s}", .{sessions.given}) catch unreachable,
+        );
+        for (sessions.closed, self.closed[0..sessions.closed.len]) |pattern, *storage| arguments.appendAssumeCapacity(
+            std.fmt.bufPrint(storage, execution_host.sessions_closed_flag ++ "{s}", .{pattern}) catch unreachable,
+        );
+    }
 };
 
 pub const RestartClock = struct {
@@ -270,6 +312,8 @@ pub const Owner = struct {
     /// Everything below.
     mutex: std.Io.Mutex = .init,
     current: ?*Generation = null,
+    /// Started beside `current`, to take its place: `prepare`.
+    prepared: ?*Generation = null,
     generations: std.ArrayList(*Generation) = .empty,
     started: u32 = 0,
     /// What holds the next start back: a hold after quick losses, a deferral
@@ -280,6 +324,8 @@ pub const Owner = struct {
     policy: supervision.Policy = .{},
     /// Why the latest process was lost, if one was.
     last_cause: ?supervision.Cause = null,
+    /// Why the latest process would not run as it was started, until a restart.
+    refusal: ?rpc.StartRefusal = null,
     loss: ?RouteRange = null,
     shutting_down: bool = false,
     /// Every event the reader has put in the pump, for tests.
@@ -366,7 +412,7 @@ pub const Owner = struct {
         var index: usize = 0;
         while (index < self.generations.items.len) {
             const generation = self.generations.items[index];
-            if (generation != self.current and generation.collectable()) {
+            if (generation != self.current and generation != self.prepared and generation.collectable()) {
                 finished.append(self.allocator, generation) catch break;
                 _ = self.generations.swapRemove(index);
                 continue;
@@ -388,8 +434,11 @@ pub const Owner = struct {
         self.shutting_down = true;
         const generation = self.current;
         self.current = null;
+        const beside = self.prepared;
+        self.prepared = null;
         self.mutex.unlock(self.io);
         if (generation) |value| value.stop();
+        if (beside) |value| value.stop();
     }
 
     /// After `shutdown` and after Product has let go of every Session.
@@ -440,7 +489,8 @@ pub const Owner = struct {
         const number = self.started;
         self.mutex.unlock(self.io);
 
-        const generation = Generation.start(self, number) orelse {
+        const shared = if (self.options.shared_sessions) |sessions| sessions.settle_fn(sessions.context) else null;
+        const generation = Generation.start(self, number, shared, false) orelse {
             // A process that never started is lost as soon as it is asked for.
             self.mutex.lockUncancelable(self.io);
             self.noteLossLocked(0, .unexpected);
@@ -465,6 +515,18 @@ pub const Owner = struct {
         // lock `lose` takes after setting the flag, so one of the two always
         // sees the other.
         if (generation.lost.load(.acquire)) return null;
+        self.publishLocked(generation);
+        _ = generation.in_flight.fetchAdd(1, .acq_rel);
+        self.mutex.unlock(self.io);
+        // Still under the spawn lock, so whatever opens a Session in this
+        // process finds the membership already there.
+        self.replayMcp(generation);
+        self.mutex.lockUncancelable(self.io);
+        return generation;
+    }
+
+    /// Makes `generation` the one every ask is given. Under `mutex`.
+    fn publishLocked(self: *Owner, generation: *Generation) void {
         self.current = generation;
         // Room for what the pump can take now: events a dead process left
         // behind are still in it, and consuming them grants this one more.
@@ -474,13 +536,118 @@ pub const Owner = struct {
             .bytes = credit_bytes -| stats.bytes,
         };
         self.sendCreditLocked(generation, true);
-        _ = generation.in_flight.fetchAdd(1, .acq_rel);
-        self.mutex.unlock(self.io);
-        // Still under the spawn lock, so whatever opens a Session in this
-        // process finds the membership already there.
-        self.replayMcp(generation);
+    }
+
+    /// Starts a process with `shared` beside the one in use, and waits until
+    /// it runs so or is known not to. Nothing is given it yet: `takePrepared`
+    /// puts it in the other's place. A failure is this call's alone: it holds
+    /// no later start back, and the process in use is not touched.
+    ///
+    /// Waits for as long as a process takes to start, so never on the main
+    /// thread. One caller at a time.
+    pub fn prepare(self: *Owner, shared: execution_host.SharedSessions) bool {
         self.mutex.lockUncancelable(self.io);
-        return generation;
+        std.debug.assert(self.prepared == null);
+        if (self.shutting_down or self.policy.availability(now(self)) != .available) {
+            self.mutex.unlock(self.io);
+            return false;
+        }
+        self.started += 1;
+        const number = self.started;
+        self.mutex.unlock(self.io);
+        const generation = Generation.start(self, number, shared, true) orelse return false;
+        self.mutex.lockUncancelable(self.io);
+        const kept = !self.shutting_down and if (self.generations.append(self.allocator, generation)) |_| true else |_| false;
+        if (kept) {
+            self.prepared = generation;
+            _ = generation.in_flight.fetchAdd(1, .acq_rel);
+        }
+        self.mutex.unlock(self.io);
+        if (!kept) {
+            generation.stop();
+            generation.destroy();
+            return false;
+        }
+        defer generation.release();
+        if (generation.accepted()) {
+            self.replayMcp(generation);
+            if (generation.membership != null and !generation.lost.load(.acquire)) return true;
+        }
+        self.discardPrepared();
+        return false;
+    }
+
+    pub fn discardPrepared(self: *Owner) void {
+        self.mutex.lockUncancelable(self.io);
+        const generation = self.prepared;
+        self.prepared = null;
+        self.mutex.unlock(self.io);
+        // The sweep frees it.
+        if (generation) |value| value.lose(.replaced);
+    }
+
+    pub const Taken = enum {
+        /// It is the one in use now, and `then` was called.
+        taken,
+        /// Sessions live in the one in use.
+        occupied,
+        /// A call or a start is under way.
+        underway,
+        /// The MCP membership changed since it was prepared.
+        stale,
+        /// There is none, or it went.
+        gone,
+    };
+
+    /// Whether a Session lives in the process in use.
+    pub fn occupied(self: *Owner) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const generation = self.current orelse return false;
+        return !generation.lost.load(.acquire) and generation.sessions.items.len != 0;
+    }
+
+    /// Puts the prepared process in the place of the one in use, if no Session
+    /// lives there and nothing is asked of it. Looking, replacing and `then`
+    /// are one step under the lock every ask takes: whoever asks before gets
+    /// the old process and is seen here, whoever asks after gets the new one.
+    /// So a Session is never opened in a process about to go. Never waits.
+    ///
+    /// `then` is called under that lock and must take none of the owner's.
+    pub fn takePrepared(self: *Owner, context: *anyopaque, then: *const fn (*anyopaque) void) Taken {
+        // A start under way would publish a process of its own after this.
+        if (!self.spawn_mutex.tryLock()) return .underway;
+        defer self.spawn_mutex.unlock(self.io);
+        self.mutex.lockUncancelable(self.io);
+        const answer = self.mayTakeLocked();
+        if (answer != .taken) {
+            self.mutex.unlock(self.io);
+            return answer;
+        }
+        const next = self.prepared.?;
+        const previous = self.current;
+        self.prepared = null;
+        next.trial.store(false, .release);
+        self.publishLocked(next);
+        then(context);
+        self.mutex.unlock(self.io);
+        if (previous) |generation| generation.lose(.replaced);
+        return .taken;
+    }
+
+    fn mayTakeLocked(self: *Owner) Taken {
+        const next = self.prepared orelse return .gone;
+        if (self.shutting_down or next.lost.load(.acquire)) return .gone;
+        if (self.current) |generation| if (!generation.lost.load(.acquire)) {
+            if (generation.sessions.items.len != 0) return .occupied;
+            if (generation.in_flight.load(.acquire) != 0) return .underway;
+        };
+        // Its `prepare` still holds it.
+        if (next.in_flight.load(.acquire) != 0) return .underway;
+        // Read with no call under way, so no apply is about to change it.
+        if (!self.mcp_mutex.tryLock()) return .underway;
+        defer self.mcp_mutex.unlock(self.io);
+        return if (next.membership.? == self.mcp_generation) .taken else .stale;
     }
 
     /// Gives a new process the MCP membership the last one held. A failure
@@ -502,17 +669,25 @@ pub const Owner = struct {
         }
         const complete = members.items.len == self.mcp_applied.memberList().len;
         self.mcp_mutex.unlock(self.io);
-        if (registry_generation == 0) return;
+        if (registry_generation == 0) {
+            generation.membership = registry_generation;
+            return;
+        }
         if (!complete) {
             generation.recordMcpReplayFailure(error.OutOfMemory);
             return;
         }
-        if (members.items.len == 0) return;
+        if (members.items.len == 0) {
+            generation.membership = registry_generation;
+            return;
+        }
         const outcome = applyMembership(generation, registry_generation, members.items) catch |err| {
             generation.recordMcpReplayFailure(err);
             return;
         };
-        if (outcome != .applied)
+        if (outcome == .applied)
+            generation.membership = registry_generation
+        else
             generation.recordMcpReplayFailure(outcome);
     }
 
@@ -583,6 +758,9 @@ pub const Owner = struct {
         restart_available: bool,
         /// Why the latest process was lost, if one was.
         last_loss: ?supervision.Cause,
+        /// Why starts are paused, when it is that a process will not run as
+        /// this window starts it. A restart tries once more.
+        refusal: ?rpc.StartRefusal = null,
     };
 
     /// Whether starts are held back now, and why the latest process went.
@@ -599,6 +777,7 @@ pub const Owner = struct {
             .availability = availability,
             .restart_available = !self.shutting_down and availability != .available,
             .last_loss = self.last_cause,
+            .refusal = self.refusal,
         };
     }
 
@@ -627,6 +806,7 @@ pub const Owner = struct {
         }
         const previous = self.policy.availability(now(self));
         self.policy.restart();
+        self.refusal = null;
         self.mutex.unlock(self.io);
         if (self.options.log_sink) |sink| sink.record(.info, .@"execution.restart_requested", .{
             .previous = previous,
@@ -657,6 +837,8 @@ pub const Owner = struct {
 
 const Loss = union(enum) {
     heartbeat_timeout: i64,
+    /// Another process takes its place, or it was not to be used after all.
+    replaced,
     link_closed,
     protocol_violation,
     call_failed,
@@ -674,7 +856,16 @@ const Generation = struct {
     pending: agent_link.pending.Table,
     reader: ?std.Thread = null,
     reader_done: std.atomic.Value(bool) = .init(false),
+    /// The reader has come to the end of what the process wrote, and what that
+    /// says of it is noted.
+    read_out: std.Io.Event = .unset,
     lost: std.atomic.Value(bool) = .init(false),
+    /// Started beside the process in use and not in its place yet: whatever
+    /// becomes of it holds no start back and takes no Session with it.
+    trial: std.atomic.Value(bool),
+    /// The registry generation of the MCP membership it was given at its
+    /// start; null until then, and when it did not take it.
+    membership: ?u64 = null,
     stopping: std.atomic.Value(bool) = .init(false),
     stopped: bool = false,
     /// Runtime calls still using this generation.
@@ -697,6 +888,9 @@ const Generation = struct {
     watch_stop: std.Io.Event = .unset,
     /// When the process last answered a ping, on the boot clock (includes suspend).
     answered_ms: std.atomic.Value(i64) = .init(0),
+    /// Set by its first answer, and when it is lost. It answers once its
+    /// Runtime stands, with everything it was started with.
+    answered: std.Io.Event = .unset,
     /// When it started, on the awake clock used by the restart policy.
     started_ms: i64 = 0,
     /// Just before it was spawned, on the wall clock a fault record uses.
@@ -705,10 +899,13 @@ const Generation = struct {
     /// thread: written once by the reader, then `reported` is set.
     report: supervision.Report = .{ .headroom = null },
     reported: std.atomic.Value(bool) = .init(false),
+    /// Why the process will not run as it was started: its last frame, read
+    /// by the reader before it reads the end of the stream.
+    refusal: ?rpc.StartRefusal = null,
 
-    fn start(owner: *Owner, number: u32) ?*Generation {
+    fn start(owner: *Owner, number: u32, shared: ?execution_host.SharedSessions, trial: bool) ?*Generation {
         var failure: execution_host.StartFailure = .resource_unavailable;
-        return startProcess(owner, number, &failure) orelse {
+        return startProcess(owner, number, shared, trial, &failure) orelse {
             if (owner.options.log_sink) |sink| {
                 const origin: log.Origin = switch (failure) {
                     .link_unavailable, .resource_unavailable => .internal,
@@ -734,12 +931,13 @@ const Generation = struct {
         };
     }
 
-    fn startProcess(owner: *Owner, number: u32, start_failure: *execution_host.StartFailure) ?*Generation {
+    fn startProcess(owner: *Owner, number: u32, shared: ?execution_host.SharedSessions, trial: bool, start_failure: *execution_host.StartFailure) ?*Generation {
         const start_ms = now(owner);
         const self = owner.allocator.create(Generation) catch return null;
         self.* = .{
             .owner = owner,
             .number = number,
+            .trial = .init(trial),
             .floor = @as(u64, number - 1) * generation_span,
             .host = undefined,
             .pending = undefined,
@@ -754,14 +952,11 @@ const Generation = struct {
             execution_host.session_floor_flag,
             self.floor,
         }) catch unreachable;
-        var root_text: [4096 + execution_host.data_root_flag.len]u8 = undefined;
+        var roots_storage: RootArguments = .{};
         var arguments_storage: [execution_host.Host.max_extra_arguments][]const u8 = undefined;
         var arguments: std.ArrayList([]const u8) = .initBuffer(&arguments_storage);
         arguments.appendAssumeCapacity(floor_argument);
-        if (owner.options.data_root) |data_root| if (std.fmt.bufPrint(&root_text, "{s}{s}", .{
-            execution_host.data_root_flag,
-            data_root,
-        })) |argument| arguments.appendAssumeCapacity(argument) else |_| {};
+        roots_storage.append(&arguments, owner.options.data_root, shared);
         const logging = @import("app_logging");
         var directory_text: [4096 + logging.directory_flag.len]u8 = undefined;
         var session_text: [32 + logging.session_flag.len]u8 = undefined;
@@ -771,7 +966,7 @@ const Generation = struct {
                 arguments.appendAssumeCapacity(std.fmt.bufPrint(&session_text, logging.session_flag ++ "{x}", .{&launch.session}) catch unreachable);
             } else |_| {}
         }
-        var argv_storage: [18][]const u8 = undefined;
+        var argv_storage: [24][]const u8 = undefined;
         const spawn: execution_host.Host.Spawn = switch (owner.options.spawn) {
             .self => |state| .{ .self = .{ .arguments = arguments.items, .state = state } },
             .explicit => |prefix| explicit: {
@@ -858,10 +1053,52 @@ const Generation = struct {
         });
     }
 
+    /// Asks the process for its first answer and waits for it. False when it
+    /// went instead, or did not answer within the time any answer has.
+    fn accepted(self: *Generation) bool {
+        const io = self.owner.io;
+        var bytes: [channel.max_control_payload_bytes]u8 = undefined;
+        const written = payload.encode(rpc.Control, .{ .ping = 0 }, &bytes);
+        _ = self.host.outbound.submitHeartbeat(bytes[0..written]);
+        return execution_host.setWithin(io, &self.answered, self.owner.options.heartbeat_deadline_ms) and !self.lost.load(.acquire);
+    }
+
+    /// The process says it will not run as it was started. The next one would
+    /// be started the same way, so none is until someone asks for it. One that
+    /// was only prepared changes nothing: the next is started as before.
+    fn noteRefusal(self: *Generation, why: rpc.StartRefusal) void {
+        const owner = self.owner;
+        owner.mutex.lockUncancelable(owner.io);
+        if (!self.trial.load(.acquire)) {
+            owner.refusal = why;
+            owner.policy.pause();
+        }
+        owner.mutex.unlock(owner.io);
+        if (owner.options.log_sink) |sink| sink.record(.@"error", .@"execution.start_refused", .{
+            .origin = .environment,
+            .process_number = self.number,
+            .reason = why,
+        });
+    }
+
+    /// Nothing can be written to the process any more: it has gone, or closed its
+    /// end. What it wrote before is still to be read and may say why it went, so
+    /// the reader comes first. Ending it ends what there is to read; one whose
+    /// end stays open all the same is given up after `Options.last_words_ms`.
+    fn loseUnwritable(self: *Generation) void {
+        if (!self.stopping.load(.acquire) and !self.lost.load(.acquire)) {
+            _ = self.host.terminate();
+            _ = execution_host.setWithin(self.owner.io, &self.read_out, self.owner.options.last_words_ms);
+        }
+        self.lose(.link_closed);
+    }
+
     /// The process is gone, or is about to be: say so once.
     fn lose(self: *Generation, reason: Loss) void {
         if (self.lost.swap(true, .acq_rel)) return;
         const stopping = self.stopping.load(.acquire);
+        // Nothing that was in use is lost with it.
+        const expected = stopping or reason == .replaced or self.trial.load(.acquire);
         // The signal before anything else answers, so that every answer
         // given for this process is true of a process that is ending.
         if (!stopping) _ = self.host.terminate();
@@ -870,9 +1107,9 @@ const Generation = struct {
         // process's own report, if it arrived, and the machine as this half
         // reads it now. An orderly stop is not a loss to judge.
         const reported: ?supervision.Report = if (self.reported.load(.acquire)) self.report else null;
-        const sampled: ?commit_headroom.Headroom = if (stopping) null else owner.options.headroom.read();
-        const cause: ?supervision.Cause = if (stopping) null else supervision.judge(.{ .reported = reported, .sampled = sampled });
-        if (owner.options.log_sink) |sink| sink.record(if (stopping) .info else .@"error", .@"execution.lost", .{
+        const sampled: ?commit_headroom.Headroom = if (expected) null else owner.options.headroom.read();
+        const cause: ?supervision.Cause = if (expected) null else supervision.judge(.{ .reported = reported, .sampled = sampled });
+        if (owner.options.log_sink) |sink| sink.record(if (expected) .info else .@"error", .@"execution.lost", .{
             .process_number = self.number,
             .pid = self.host.pid,
             .lived_ms = now(owner) - self.started_ms,
@@ -886,6 +1123,7 @@ const Generation = struct {
         });
         self.pending.close();
         self.watch_stop.set(self.owner.io);
+        self.answered.set(self.owner.io);
         // Whatever this process asked for is no longer wanted.
         self.calls_mutex.lockUncancelable(self.owner.io);
         var callbacks = self.callbacks.valueIterator();
@@ -1048,6 +1286,7 @@ fn readerMain(self: *Generation) void {
         self.reader_done.store(true, .release);
         _ = self.owner.options.wake.notify();
     }
+    if (builtin.is_test) if (self.owner.options.before_reading) |hook| hook.call_fn(hook.context, &self.lost);
     var inbound: channel.Inbound = undefined;
     while (true) {
         inbound.init(
@@ -1058,7 +1297,8 @@ fn readerMain(self: *Generation) void {
             .{ .context = self, .deliver_fn = deliverFrame },
         ) catch {
             if (self.owner.shortage.wait(.read_buffer)) continue;
-            return self.lose(.call_failed);
+            self.lose(.call_failed);
+            return self.read_out.set(self.owner.io);
         };
         break;
     }
@@ -1071,6 +1311,9 @@ fn readerMain(self: *Generation) void {
         .violation => self.lose(.protocol_violation),
         .consumer_stopped => {}, // deliverFrame has already recorded the cause.
     }
+    // All it wrote is noted. Ending what served its MCP calls can take a while,
+    // and nobody has to wait for that.
+    self.read_out.set(self.owner.io);
     self.releaseCallees();
 }
 
@@ -1197,13 +1440,17 @@ fn receiveFrame(self: *Generation, kind: agent_link.Kind, correlation: u64, byte
             var fixed = std.heap.FixedBufferAllocator.init(&storage);
             const value = try payload.decodeExact(rpc.Control, fixed.allocator(), bytes);
             switch (value) {
-                .pong => self.answered_ms.store(heartbeatNow(owner.io), .release),
+                .pong => {
+                    self.answered_ms.store(heartbeatNow(owner.io), .release);
+                    self.answered.set(owner.io);
+                },
                 .cancel => |target| {
                     self.calls_mutex.lockUncancelable(owner.io);
                     if (self.callbacks.get(target)) |callback| callback.withdraw();
                     self.calls_mutex.unlock(owner.io);
                 },
                 .resource_failure => |failure| self.noteReport(failure),
+                .start_refused => |why| self.noteRefusal(why),
                 .credit, .ping => return error.InvalidControl,
             }
         },
@@ -1927,7 +2174,7 @@ fn call(
     };
     if (submitted != .queued) {
         generation.pending.discardUnsent(correlation);
-        generation.lose(if (submitted == .closed) .link_closed else .call_failed);
+        if (submitted == .closed) generation.loseUnwritable() else generation.lose(.call_failed);
         return null;
     }
     switch (generation.pending.claim(correlation)) {
@@ -2168,14 +2415,7 @@ fn runtimeRestoreSessionRoute(context: ?*anyopaque, options: surface.SessionRest
     var reply = call(generation, .restore_session, 0, .{
         .session = wire_session,
         .checkpoint_limits = options.checkpoint_limits,
-        .expectation = .{
-            .revoke_session_grants = options.expectation.revoke_session_grants,
-            .logical_session_id = options.expectation.logical_session_id,
-            .checkpoint_generation = options.expectation.checkpoint_generation,
-            .last_run_id = options.expectation.last_run_id,
-            .last_compact_id = options.expectation.last_compact_id,
-            .model = options.expectation.model,
-        },
+        .expectation = .from(options.expectation),
         .source = .{ .bytes = bytes.items, .end = end },
     }) orelse return error.DependencyUnreachable;
     defer reply.deinit();
@@ -2285,6 +2525,19 @@ fn runtimeRestoreAdmission(context: ?*anyopaque, releasing_route_id: ?u64) port.
     return switch (reply.answer) {
         .ok => |value| value,
         .err => .unavailable,
+    };
+}
+
+/// No process is started to ask: one that is gone holds no Session, and
+/// nobody can be waiting for it.
+fn runtimePollHandoffs(context: ?*anyopaque, route_ids: []const u64, allocator: std.mem.Allocator) Allocating![]contract.handoff.Polled {
+    const generation = ownerOf(context).live() orelse return error.DependencyUnreachable;
+    defer generation.release();
+    var reply = call(generation, .shared_poll_handoff, 0, .{ .route_ids = route_ids }) orelse return error.DependencyUnreachable;
+    defer reply.deinit();
+    return switch (reply.answer) {
+        .err => |err| narrow(Allocating, err),
+        .ok => |polled| allocator.dupe(contract.handoff.Polled, polled),
     };
 }
 
@@ -2436,6 +2689,41 @@ fn runtimeProbeMcp(context: ?*anyopaque, input: *mcp_runtime.Input) Allocating!s
         .err => |err| narrow(Allocating, err),
         .ok => |value| try rpc.activationOutcomeFromWire(value, owner.allocator, owner.io),
     };
+}
+
+// ---------------------------------------------------------------------------
+// Shared Sessions
+// ---------------------------------------------------------------------------
+
+/// One call about a saved Session no handle here names. The answer is
+/// `arena`'s: it is read a second time from bytes kept there, because what a
+/// reply decodes to borrows from the reply.
+fn sharedCall(
+    context: ?*anyopaque,
+    comptime method: rpc.Method,
+    arena: std.mem.Allocator,
+    request: rpc.Request(method),
+) Allocating!rpc.Response(method) {
+    const generation = ownerOf(context).ensure() orelse return error.DependencyUnreachable;
+    defer generation.release();
+    var reply = call(generation, method, 0, request) orelse return error.DependencyUnreachable;
+    defer reply.deinit();
+    if (reply.answer == .err) return narrow(Allocating, reply.answer.err);
+    const kept = try arena.dupe(u8, reply.bytes);
+    const answer = rpc.decodeResponse(method, arena, kept) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.DependencyUnreachable;
+    return answer.ok;
+}
+
+fn runtimeLookAtShared(context: ?*anyopaque, arena: std.mem.Allocator, request: contract.shared_access.LookRequest) Allocating!contract.shared_access.LookAnswer {
+    return sharedCall(context, .shared_occupancy, arena, request);
+}
+
+fn runtimeReadShared(context: ?*anyopaque, arena: std.mem.Allocator, request: contract.shared_access.ReadRequest) Allocating!contract.shared_access.ReadAnswer {
+    return sharedCall(context, .shared_read_messages, arena, request);
+}
+
+fn runtimeRequestSharedHandoff(context: ?*anyopaque, arena: std.mem.Allocator, request: contract.shared_access.HandoffRequest) Allocating!contract.shared_access.HandoffAnswer {
+    return sharedCall(context, .shared_request_handoff, arena, request);
 }
 
 // ---------------------------------------------------------------------------
@@ -2667,6 +2955,31 @@ fn runtimeReleaseRestoreInputs(context: ?*anyopaque, inputs: *port.SessionRestor
     inputs.* = undefined;
 }
 
+/// A process that is gone may have died after the change: only a new question
+/// says.
+fn runtimeChangeSaved(context: ?*anyopaque, target: contract.saved_change.Target, change: contract.saved_change.Change) contract.saved_change.Outcome {
+    const unreached: contract.saved_change.Outcome = @unionInit(contract.saved_change.Outcome, @tagName(contract.saved_change.Outcome.link_unreachable), {});
+    const generation = ownerOf(context).ensure() orelse return unreached;
+    defer generation.release();
+    return switch (change) {
+        .rename => |title| answered: {
+            var reply = call(generation, .shared_rename, 0, .{ .target = target, .title = title }) orelse break :answered unreached;
+            defer reply.deinit();
+            break :answered if (reply.answer == .ok) reply.answer.ok else unreached;
+        },
+        .set_archived => |archived| answered: {
+            var reply = call(generation, .shared_set_archived, 0, .{ .target = target, .archived = archived }) orelse break :answered unreached;
+            defer reply.deinit();
+            break :answered if (reply.answer == .ok) reply.answer.ok else unreached;
+        },
+        .delete => |expected| answered: {
+            var reply = call(generation, .shared_delete, 0, .{ .target = target, .expected = expected }) orelse break :answered unreached;
+            defer reply.deinit();
+            break :answered if (reply.answer == .ok) reply.answer.ok else unreached;
+        },
+    };
+}
+
 const runtime_vtable: port.RuntimePort.VTable = .{
     .create_session_route = runtimeCreateSessionRoute,
     .restore_session_route = runtimeRestoreSessionRoute,
@@ -2677,11 +2990,15 @@ const runtime_vtable: port.RuntimePort.VTable = .{
     .notify_event_consumer = runtimeNotifyEventConsumer,
     .request_run_termination = runtimeRequestRunTermination,
     .restore_admission = runtimeRestoreAdmission,
+    .poll_handoffs = runtimePollHandoffs,
     .activate_mcp = runtimeActivateMcp,
     .create_mcp_admission_selection = runtimeCreateMcpAdmissionSelection,
     .prepare_mcp_membership = runtimePrepareMcpMembership,
     .apply_mcp_configuration = runtimeApplyMcpConfiguration,
     .probe_mcp = runtimeProbeMcp,
+    .look_at_shared = runtimeLookAtShared,
+    .read_shared = runtimeReadShared,
+    .request_shared_handoff = runtimeRequestSharedHandoff,
     .query_skill_catalog = runtimeQuerySkillCatalog,
     .release_skill_catalog = runtimeReleaseSkillCatalog,
     .narrow_skill_restore_inputs = runtimeNarrowSkillRestoreInputs,
@@ -2689,6 +3006,7 @@ const runtime_vtable: port.RuntimePort.VTable = .{
     .borrow_skill_restore_inputs = runtimeBorrowSkillRestoreInputs,
     .release_skill_restore_inputs = runtimeReleaseSkillRestoreInputs,
     .release_restore_inputs = runtimeReleaseRestoreInputs,
+    .change_saved = runtimeChangeSaved,
 };
 
 // ---------------------------------------------------------------------------
@@ -2757,6 +3075,10 @@ fn sessionRefreshSkillCatalog(context: ?*anyopaque, lease: *contract.CatalogLeas
     const name = try stand_in.bind(remote.generation);
     try sessionCall(remote, .refresh_skill_catalog, Allocating, .{ .lease = name, .policy = policy });
     remote.rebindSkills(stand_in.retain());
+}
+
+fn sessionAnswerHandoff(context: ?*anyopaque, answer: contract.handoff.Answer) Error!contract.handoff.Result {
+    return sessionCall(remoteOf(context), .shared_answer_handoff, Error, .{ .answer = answer });
 }
 
 fn sessionSetModel(context: ?*anyopaque, model: []const u8) Error!void {
@@ -2851,8 +3173,26 @@ fn sessionConversationBounds(context: ?*anyopaque) Error!surface.ConversationBou
     return sessionCall(remoteOf(context), .conversation_bounds, Error, .{});
 }
 
-fn sessionRewindToUserMessage(context: ?*anyopaque, position: u64) Error!surface.RewindOutcome {
-    return sessionCall(remoteOf(context), .rewind_to_user_message, Error, .{ .position = position });
+fn sessionConfirmSynced(context: ?*anyopaque, content_id: []const u8) Allocating!surface.SyncConfirmation {
+    return sessionCall(remoteOf(context), .confirm_synced, Allocating, .{ .content_id = content_id });
+}
+
+fn sessionSavedTurns(context: ?*anyopaque, allocator: std.mem.Allocator, session_id: []const u8, from: u64) Allocating!?surface.SavedTurns {
+    const remote = remoteOf(context);
+    var reply = call(remote.generation, .saved_turns, remote.handle, .{ .session_id = session_id, .from = from }) orelse return error.DependencyUnreachable;
+    defer reply.deinit();
+    switch (reply.answer) {
+        .err => |err| return narrow(Allocating, err),
+        .ok => |value| {
+            var turns = value orelse return null;
+            turns.turns = try allocator.dupe(surface.SavedTurns.Turn, turns.turns);
+            return turns;
+        },
+    }
+}
+
+fn sessionRewindToUserMessage(context: ?*anyopaque, position: u64, prepared: u64) Error!surface.RewindOutcome {
+    return sessionCall(remoteOf(context), .rewind_to_user_message, Error, .{ .position = position, .prepared_run_id = prepared });
 }
 
 fn sessionSetInstructions(context: ?*anyopaque, instructions: surface.Instructions) Error!surface.InstructionsApplied {
@@ -3132,6 +3472,8 @@ const session_vtable: port.SessionPort.VTable = .{
     .snapshot = sessionSnapshot,
     .update_permission_mode = sessionUpdatePermissionMode,
     .conversation_bounds = sessionConversationBounds,
+    .confirm_synced = sessionConfirmSynced,
+    .saved_turns = sessionSavedTurns,
     .rewind_to_user_message = sessionRewindToUserMessage,
     .set_instructions = sessionSetInstructions,
     .update_credential = sessionUpdateCredential,
@@ -3152,6 +3494,7 @@ const session_vtable: port.SessionPort.VTable = .{
     .fail_ui_request_identity_contract = sessionFailUiRequestIdentityContract,
     .pending_ui_observation = sessionPendingUiObservation,
     .copy_pending_ui_request = sessionCopyPendingUiRequest,
+    .answer_handoff = sessionAnswerHandoff,
     .export_checkpoint = sessionExportCheckpoint,
 };
 
@@ -3284,6 +3627,23 @@ pub const TestSupport = struct {
         return generation.host.child.id;
     }
 
+    /// For `after_start`: waits until the process has gone by itself and a write
+    /// to it has failed, for `limit_ms` at most.
+    pub fn untilUnwritable(lost: *const std.atomic.Value(bool), limit_ms: u64) error{StillWritable}!void {
+        const started: *const Generation = @alignCast(@fieldParentPtr("lost", lost));
+        const generation = @constCast(started);
+        const io = generation.owner.io;
+        const outbound = &generation.host.outbound;
+        if (!execution_host.setWithin(io, &generation.host.reaped, limit_ms)) return error.StillWritable;
+        var bytes: [channel.max_control_payload_bytes]u8 = undefined;
+        const written = payload.encode(rpc.Control, .{ .ping = 0 }, &bytes);
+        for (0..limit_ms) |_| {
+            if (outbound.submitHeartbeat(bytes[0..written]) == .closed) return;
+            std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+        }
+        return error.StillWritable;
+    }
+
     /// Ends the running execution process the way a crash would: the UI
     /// half learns it from the end of the stream.
     pub fn killCurrent(owner: *Owner) void {
@@ -3296,6 +3656,25 @@ pub const TestSupport = struct {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+test "a process is told of the shared sessions only when the window shares them" {
+    const longest_root = "x" ** execution_host.max_root_bytes;
+    const longest_pattern = "y" ** execution_host.max_closed_bytes;
+    var storage: [2 + execution_host.max_sessions_closed][]const u8 = undefined;
+    for ([_]struct { ?[]const u8, ?execution_host.SharedSessions, []const []const u8 }{
+        .{ "/data", null, &.{"--data-root=/data"} },
+        .{ null, null, &.{} },
+        .{ "/data", .{ .given = "/home/u/.metask/sessions", .closed = &.{"/home/u/.metask/sessions/**"} }, &.{ "--data-root=/data", "--sessions-root=/home/u/.metask/sessions", "--sessions-closed=/home/u/.metask/sessions/**" } },
+        // The longest shared_sessions.zig calls shared still fits.
+        .{ "/data", .{ .given = longest_root, .closed = &.{ longest_pattern, longest_pattern } }, &.{ "--data-root=/data", "--sessions-root=" ++ longest_root, "--sessions-closed=" ++ longest_pattern, "--sessions-closed=" ++ longest_pattern } },
+    }) |case| {
+        var roots: RootArguments = .{};
+        var arguments: std.ArrayList([]const u8) = .initBuffer(&storage);
+        roots.append(&arguments, case[0], case[1]);
+        try std.testing.expectEqual(case[2].len, arguments.items.len);
+        for (case[2], arguments.items) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
+    }
+}
 
 test "the first heartbeat after suspension pings and a subsequent pong renews the deadline" {
     var heartbeat: Heartbeat = .{ .window = .init(0, 5_000) };
@@ -3395,7 +3774,7 @@ test "a finishing callback reads nothing of a generation a sweep may already hav
     defer owner.deinit();
     // A generation with one callback in it, as the reader leaves it.
     const generation = try allocator.create(Generation);
-    generation.* = .{ .owner = &owner, .number = 1, .floor = 0, .host = undefined, .pending = undefined };
+    generation.* = .{ .owner = &owner, .number = 1, .trial = .init(false), .floor = 0, .host = undefined, .pending = undefined };
     const callback = try allocator.create(Callback);
     callback.* = .{ .generation = generation, .correlation = 7, .bytes = try allocator.dupe(u8, "request") };
     try generation.callbacks.put(allocator, 7, callback);

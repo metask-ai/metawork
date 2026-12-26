@@ -3,21 +3,34 @@
 // the test last asked for, which is what Core decides a compaction by. After
 // `steps <count> <at> <tokens>` the next turn first makes that many Bash
 // calls, and only the call numbered <at> reports <tokens>. After
-// `refuse summaries` a summary is answered with an error.
+// `write <path>` the next turn first makes one Write call for that path. After
+// `refuse summaries` a summary is answered with an error, and between `fail`
+// and `answer` so is every turn. After `hold` a turn is reported at once and
+// answered only by `release`.
 // Each line on stdin is answered with one line: the turns the last turn
 // request carried, in order, and how many summaries were asked for so far.
+// `request` is also told which turns the summary in that request was made of.
+// A summary names them as #01, which is not the way a turn is said.
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { protocolTextSse, protocolToolSse } from "./provider_protocol.mjs";
 
 const marker = /\b(?:Turn|Edited) \d\d\b/g;
+const summaryOf = (text) => {
+  const names = text.match(/Summary of the older turns\.((?: #\d\d)*)/)?.[1];
+  return names?.match(/#\d\d/g) ?? [];
+};
 let inputTokens = 1;
 let steps = { count: 0, at: 0, tokens: 0 };
 let step = 0;
 let calls = 0;
+let writing = null;
 let turns = [];
 let summaries = 0;
+let summarized = [];
+let held = null;
 let refuseSummaries = false;
+let failing = false;
 
 const server = createServer((request, response) => {
   const chunks = [];
@@ -30,27 +43,49 @@ const server = createServer((request, response) => {
       response.end('{"error":{"message":"no summary today"}}');
       return;
     }
+    if (tools.length !== 0 && failing) {
+      response.writeHead(400, { "content-type": "application/json" });
+      response.end('{"error":{"message":"no answer today"}}');
+      return;
+    }
     response.writeHead(200, { "content-type": "text/event-stream" });
     if (tools.length === 0) {
       summaries += 1;
-      response.end(protocolTextSse("anthropic", "Summary of the older turns."));
+      const older = JSON.stringify(messages);
+      const made = [...summaryOf(older), ...(older.match(marker) ?? [])];
+      const names = made.map((turn) => ` #${turn.slice(-2)}`).join("");
+      response.end(
+        protocolTextSse("anthropic", `Summary of the older turns.${names}`),
+      );
       return;
     }
-    turns = JSON.stringify(messages).match(marker) ?? [];
+    const carried = JSON.stringify(messages);
+    turns = carried.match(marker) ?? [];
+    summarized = summaryOf(carried);
     const working = step < steps.count;
     const reported = working && (step += 1) === steps.at;
-    if (working) calls += 1;
+    const file_path = working ? null : writing;
+    if (file_path !== null) writing = null;
+    if (working || file_path !== null) calls += 1;
     const reply = working
       ? protocolToolSse("anthropic", calls, "Bash", {
           command: `echo step ${calls}`,
         })
-      : protocolTextSse("anthropic", "Answered.");
-    response.end(
-      reply.replace(
-        '"input_tokens":1',
-        `"input_tokens":${reported ? steps.tokens : inputTokens}`,
-      ),
-    );
+      : file_path !== null
+        ? protocolToolSse("anthropic", calls, "Write", {
+            file_path,
+            content: `step ${calls}`,
+          })
+        : protocolTextSse("anthropic", "Answered.");
+    const answer = () =>
+      response.end(
+        reply.replace(
+          '"input_tokens":1',
+          `"input_tokens":${reported ? steps.tokens : inputTokens}`,
+        ),
+      );
+    if (held) held.push(answer);
+    else answer();
   });
 });
 
@@ -58,14 +93,26 @@ const commands = createInterface({ input: process.stdin });
 commands.on("line", (line) => {
   const [command, ...values] = line.split(" ");
   if (command === "usage") inputTokens = Number(values[0]);
+  if (command === "hold") held = [];
+  if (command === "release") {
+    for (const answer of held ?? []) answer();
+    held = null;
+  }
   if (command === "refuse") refuseSummaries = true;
+  if (command === "write") writing = line.slice("write ".length);
+  if (command === "fail") failing = true;
+  if (command === "answer") failing = false;
   if (command === "steps") {
     const [count, at, tokens] = values.map(Number);
     steps = { count, at, tokens };
     step = 0;
   }
   process.stdout.write(
-    JSON.stringify({ turns: turns.join(","), summaries }) + "\n",
+    JSON.stringify({
+      turns: turns.join(","),
+      summaries,
+      ...(command === "request" ? { summarized: summarized.join(",") } : {}),
+    }) + "\n",
   );
 });
 commands.on("close", () => {

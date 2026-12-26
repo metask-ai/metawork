@@ -28,6 +28,7 @@ import {
   runProviderReasons,
   executionLosses,
   executionAvailabilities,
+  executionRefusals,
   recoveryBlockers,
   type ExecutionStatus,
   type RunRecovery,
@@ -36,6 +37,19 @@ import {
   accountAttemptActions,
   accountAttemptOutcomes,
   taskActionBlockers,
+  sharedBusyReasons,
+  sharedNotices,
+  sharedProducts,
+  sharedSegmentKinds,
+  sharedSegmentStates,
+  sharedRefusals,
+  newTasksNotSharedReasons,
+  sharedFolderStates,
+  sharedRootProblems,
+  sharedStates,
+  sharedTakeovers,
+  sharedChangeRefusals,
+  sharedChanges,
   taskNavigationSignals,
   type RunModelError,
 } from "./contracts.ts";
@@ -152,6 +166,14 @@ import {
   type GlobalInstructionsView,
   type GlobalInstructionsSaveResult,
   type RunManifest,
+  type SharedMessage,
+  type SharedMessagePart,
+  type SharedMessagesPage,
+  type SharedSegment,
+  type SharedSegments,
+  type TaskSharing,
+  type TaskSharingRow,
+  type SharedCopyView,
   type TaskSummary,
   type ViewScope,
   type AttachmentChooseResult,
@@ -3005,6 +3027,36 @@ function decodeBashPresentation(
     },
   };
 }
+function decodeRefusedInput(
+  value: unknown,
+  path: string,
+): NonNullable<RunView["refusedInput"]> {
+  const item = object(value, path, [
+    "kind",
+    "returned",
+    "replacedTurnGone",
+    "goBackTo",
+  ]);
+  const kind = enumValue(item.kind, `${path}.kind`, [
+    "message_too_long",
+    "earlier_message_too_long",
+  ] as const);
+  const goBackTo =
+    item.goBackTo === null
+      ? null
+      : positiveU64WireId(item.goBackTo, `${path}.goBackTo`);
+  if (goBackTo !== null && kind !== "earlier_message_too_long")
+    fail(`${path}.goBackTo`, "no earlier message is in the way");
+  return {
+    kind,
+    returned: booleanValue(item.returned, `${path}.returned`),
+    replacedTurnGone: booleanValue(
+      item.replacedTurnGone,
+      `${path}.replacedTurnGone`,
+    ),
+    goBackTo,
+  };
+}
 function decodeModelError(value: unknown, path: string): RunModelError | null {
   if (value === null) return null;
   const item = object(value, path, [
@@ -3585,6 +3637,106 @@ function decodeRunFileReferences(
   };
 }
 /** One page of `metawork.tasks.process`, in activity order after `afterOrder`. */
+function decodeSharedMessagePart(
+  value: unknown,
+  path: string,
+): SharedMessagePart {
+  const kind = enumValue(record(value, path).kind, `${path}.kind`, [
+    "text",
+    "tool_use",
+    "tool_result",
+    "image",
+    "unknown",
+  ] as const);
+  const text = (item: JsonObject, name: string) =>
+    stringValue(item[name], `${path}.${name}`);
+  switch (kind) {
+    case "text": {
+      const item = object(value, path, ["kind", "text"]);
+      return { kind, text: text(item, "text") };
+    }
+    case "tool_use": {
+      const item = object(value, path, ["kind", "id", "name", "input"]);
+      return {
+        kind,
+        id: text(item, "id"),
+        name: text(item, "name"),
+        input: text(item, "input"),
+      };
+    }
+    case "tool_result": {
+      const item = object(value, path, ["kind", "id", "content", "failed"]);
+      return {
+        kind,
+        id: text(item, "id"),
+        content: text(item, "content"),
+        failed: booleanValue(item.failed, `${path}.failed`),
+      };
+    }
+    default:
+      object(value, path, ["kind"]);
+      return { kind };
+  }
+}
+export function decodeSharedMessagesPage(
+  value: unknown,
+  from: number,
+): SharedMessagesPage {
+  const path = "$sharedMessages";
+  const item = object(value, path, [
+    "generation",
+    "requestId",
+    "state",
+    "securityEpoch",
+    "first",
+    "messages",
+    "next",
+  ]);
+  let previous = from - 1;
+  const messages = arrayValue(
+    item.messages,
+    `${path}.messages`,
+    (entry, entryPath): SharedMessage => {
+      const message = object(entry, entryPath, [
+        "index",
+        "role",
+        "truncated",
+        "parts",
+      ]);
+      const index = countValue(message.index, `${entryPath}.index`);
+      if (index <= previous) fail(entryPath, "messages out of order");
+      previous = index;
+      return {
+        index,
+        role: enumValue(message.role, `${entryPath}.role`, [
+          "user",
+          "assistant",
+          "other",
+        ] as const),
+        truncated: booleanValue(message.truncated, `${entryPath}.truncated`),
+        parts: arrayValue(
+          message.parts,
+          `${entryPath}.parts`,
+          decodeSharedMessagePart,
+        ),
+      };
+    },
+  );
+  const next =
+    item.next === null ? null : countValue(item.next, `${path}.next`);
+  // A page that names a next one has moved on, so reading always ends.
+  if (next !== null && next <= previous) fail(path, "page does not advance");
+  if (next !== null && messages.length === 0)
+    fail(path, "page does not advance");
+  return {
+    generation: positiveWireId(item.generation, `${path}.generation`),
+    requestId: positiveWireId(item.requestId, `${path}.requestId`),
+    state: enumValue(item.state, `${path}.state`, ["ready", "stale"] as const),
+    first: countValue(item.first, `${path}.first`),
+    messages,
+    next,
+  };
+}
 export function decodeRunProcessPage(
   value: unknown,
   afterOrder: string,
@@ -3765,8 +3917,16 @@ function decodeRunMemory(value: unknown, path: string): RunMemory | null {
 }
 
 function decodeExecutionStatus(value: unknown, path: string): ExecutionStatus {
-  const item = object(value, path, ["availability", "restartAvailable"]);
-  const result = {
+  const refused =
+    typeof value === "object" &&
+    value !== null &&
+    Object.hasOwn(value, "refusal");
+  const item = object(value, path, [
+    "availability",
+    "restartAvailable",
+    ...(refused ? ["refusal"] : []),
+  ]);
+  const result: ExecutionStatus = {
     availability: enumValue(
       item.availability,
       `${path}.availability`,
@@ -3776,7 +3936,18 @@ function decodeExecutionStatus(value: unknown, path: string): ExecutionStatus {
       item.restartAvailable,
       `${path}.restartAvailable`,
     ),
+    ...(refused
+      ? {
+          refusal: enumValue(
+            item.refusal,
+            `${path}.refusal`,
+            executionRefusals,
+          ),
+        }
+      : {}),
   };
+  if (refused && result.availability !== "paused")
+    fail(path, "a refusal pauses starts");
   if (result.availability === "available" && result.restartAvailable)
     fail(path, "nothing holds starts back, so there is nothing to restart");
   return result;
@@ -3799,7 +3970,14 @@ function decodeRunRecovery(value: unknown, path: string): RunRecovery | null {
 
 function decodeRun(value: unknown, path: string): RunView {
   const fileReferences = Object.hasOwn(record(value, path), "fileReferences");
+  const refusedInput = Object.hasOwn(record(value, path), "refusedInput");
+  const leftConversation = Object.hasOwn(
+    record(value, path),
+    "leftConversation",
+  );
   const item = object(value, path, [
+    ...(leftConversation ? ["leftConversation"] : []),
+    ...(refusedInput ? ["refusedInput"] : []),
     "elapsedMs",
     "submittedAtUnixMs",
     "finishedAtUnixMs",
@@ -3931,6 +4109,23 @@ function decodeRun(value: unknown, path: string): RunView {
     editAdmitted: booleanValue(item.editAdmitted, `${path}.editAdmitted`),
     recovery,
     forgotten,
+    ...(refusedInput
+      ? {
+          refusedInput: decodeRefusedInput(
+            item.refusedInput,
+            `${path}.refusedInput`,
+          ),
+        }
+      : {}),
+    ...(leftConversation
+      ? {
+          leftConversation: enumValue(
+            item.leftConversation,
+            `${path}.leftConversation`,
+            ["rewound", "not_saved"] as const,
+          ),
+        }
+      : {}),
     contextCompacted: booleanValue(
       item.contextCompacted,
       `${path}.contextCompacted`,
@@ -5045,6 +5240,188 @@ function inputOperationId(value: unknown, path: string): string {
     fail(path, "expected bounded printable operation identity");
   return id;
 }
+function countValue(value: unknown, path: string) {
+  const count = numberValue(value, path);
+  if (count < 0) fail(path, "expected non-negative safe integer");
+  return count;
+}
+function decodeTaskSharing(value: unknown, path: string): TaskSharing {
+  const item = object(value, path, [
+    "state",
+    "product",
+    "pid",
+    "reason",
+    "sinceMs",
+    "wakeups",
+    "previousExecution",
+    "checking",
+    "loading",
+    "loadFailed",
+    "newerFormat",
+    "root",
+    "takeover",
+    "refusal",
+    "notice",
+    "fromCopy",
+    "wakeupsEnded",
+    "messageReturned",
+    "editReturned",
+    "loaded",
+    "controls",
+    "content",
+    "folder",
+  ]);
+  const controls = object(item.controls, `${path}.controls`, [
+    "send",
+    "takeOver",
+    "rename",
+    "archive",
+    "delete",
+    "change",
+    "copy",
+  ]);
+  const flag = (name: string) =>
+    booleanValue(controls[name], `${path}.controls.${name}`);
+  const content =
+    item.content === null
+      ? null
+      : object(item.content, `${path}.content`, [
+          "version",
+          "total",
+          "begins",
+          "rewritten",
+          "compactBoundary",
+          "writer",
+          "afterRunId",
+        ]);
+  const takeover = enumValue(
+    item.takeover,
+    `${path}.takeover`,
+    sharedTakeovers,
+  );
+  const refusal = nullableEnum(item.refusal, `${path}.refusal`, sharedRefusals);
+  if ((takeover === "refused") !== (refusal !== null))
+    fail(path, "inconsistent takeover");
+  return {
+    state: enumValue(item.state, `${path}.state`, sharedStates),
+    product: enumValue(item.product, `${path}.product`, sharedProducts),
+    pid: item.pid === null ? null : countValue(item.pid, `${path}.pid`),
+    reason: nullableEnum(item.reason, `${path}.reason`, sharedBusyReasons),
+    sinceMs:
+      item.sinceMs === null
+        ? null
+        : countValue(item.sinceMs, `${path}.sinceMs`),
+    wakeups: countValue(item.wakeups, `${path}.wakeups`),
+    previousExecution: booleanValue(
+      item.previousExecution,
+      `${path}.previousExecution`,
+    ),
+    checking: booleanValue(item.checking, `${path}.checking`),
+    loading: booleanValue(item.loading, `${path}.loading`),
+    loadFailed: booleanValue(item.loadFailed, `${path}.loadFailed`),
+    newerFormat: booleanValue(item.newerFormat, `${path}.newerFormat`),
+    root: nullableEnum(item.root, `${path}.root`, sharedRootProblems),
+    takeover,
+    refusal,
+    notice: enumValue(item.notice, `${path}.notice`, sharedNotices),
+    fromCopy: booleanValue(item.fromCopy, `${path}.fromCopy`),
+    wakeupsEnded: countValue(item.wakeupsEnded, `${path}.wakeupsEnded`),
+    messageReturned: booleanValue(
+      item.messageReturned,
+      `${path}.messageReturned`,
+    ),
+    editReturned: booleanValue(item.editReturned, `${path}.editReturned`),
+    loaded: countValue(item.loaded, `${path}.loaded`),
+    controls: {
+      send: flag("send"),
+      takeOver: controls.takeOver === null ? null : flag("takeOver"),
+      rename: flag("rename"),
+      archive: flag("archive"),
+      delete: flag("delete"),
+      change: flag("change"),
+      copy: flag("copy"),
+    },
+    content:
+      content === null
+        ? null
+        : {
+            version: countValue(content.version, `${path}.content.version`),
+            total: countValue(content.total, `${path}.content.total`),
+            begins: countValue(content.begins, `${path}.content.begins`),
+            rewritten: booleanValue(
+              content.rewritten,
+              `${path}.content.rewritten`,
+            ),
+            compactBoundary: countValue(
+              content.compactBoundary,
+              `${path}.content.compactBoundary`,
+            ),
+            writer: enumValue(
+              content.writer,
+              `${path}.content.writer`,
+              sharedProducts,
+            ),
+            afterRunId:
+              content.afterRunId === null
+                ? null
+                : String(
+                    countValue(
+                      content.afterRunId,
+                      `${path}.content.afterRunId`,
+                    ),
+                  ),
+          },
+    folder:
+      item.folder === null ? null : stringValue(item.folder, `${path}.folder`),
+  };
+}
+function decodeSharedSegments(value: unknown, path: string): SharedSegments {
+  const item = object(value, path, ["state", "version", "omitted", "items"]);
+  let previous = -1;
+  const items = arrayValue(
+    item.items,
+    `${path}.items`,
+    (entry, entryPath): SharedSegment => {
+      const segment = object(entry, entryPath, [
+        "first",
+        "last",
+        "kind",
+        "afterRunId",
+      ]);
+      const first = countValue(segment.first, `${entryPath}.first`);
+      const last = countValue(segment.last, `${entryPath}.last`);
+      if (first <= previous || last < first)
+        fail(entryPath, "shared segments out of order");
+      previous = last;
+      return {
+        first,
+        last,
+        kind: enumValue(segment.kind, `${entryPath}.kind`, sharedSegmentKinds),
+        afterRunId:
+          segment.afterRunId === null
+            ? null
+            : positiveWireId(segment.afterRunId, `${entryPath}.afterRunId`),
+      };
+    },
+  );
+  if (items.length === 0) fail(path, "shared segments must not be empty");
+  return {
+    state: enumValue(item.state, `${path}.state`, sharedSegmentStates),
+    version:
+      item.version === null
+        ? null
+        : countValue(item.version, `${path}.version`),
+    omitted: countValue(item.omitted, `${path}.omitted`),
+    items,
+  };
+}
+function decodeTaskSharingRow(value: unknown, path: string): TaskSharingRow {
+  const item = object(value, path, ["state", "product"]);
+  return {
+    state: nullableEnum(item.state, `${path}.state`, sharedStates),
+    product: enumValue(item.product, `${path}.product`, sharedProducts),
+  };
+}
 function decodeTask(
   value: unknown,
   path: string,
@@ -5052,6 +5429,13 @@ function decodeTask(
   runs: RunView[],
 ): TaskView {
   const item = object(value, path, [
+    ...(Object.hasOwn(record(value, path), "sharing") ? ["sharing"] : []),
+    ...(Object.hasOwn(record(value, path), "sharingEnded")
+      ? ["sharingEnded"]
+      : []),
+    ...(Object.hasOwn(record(value, path), "sharedSegments")
+      ? ["sharedSegments"]
+      : []),
     ...(Object.hasOwn(record(value, path), "conversationOutputs")
       ? ["conversationOutputs"]
       : []),
@@ -5666,7 +6050,21 @@ function decodeTask(
     item.sessionCloseRetryAvailable !== true
   )
     fail(path, "invalid Session close retry availability");
+  if (Object.hasOwn(item, "sharingEnded") && item.sharingEnded !== true)
+    fail(`${path}.sharingEnded`, "expected true");
   return {
+    ...(Object.hasOwn(item, "sharingEnded") ? { sharingEnded: true } : {}),
+    ...(Object.hasOwn(item, "sharing")
+      ? { sharing: decodeTaskSharing(item.sharing, `${path}.sharing`) }
+      : {}),
+    ...(Object.hasOwn(item, "sharedSegments")
+      ? {
+          sharedSegments: decodeSharedSegments(
+            item.sharedSegments,
+            `${path}.sharedSegments`,
+          ),
+        }
+      : {}),
     inputReady: booleanValue(item.inputReady, `${path}.inputReady`),
     ...(item.sessionCloseRetryAvailable === true
       ? { sessionCloseRetryAvailable: true as const }
@@ -6960,9 +7358,35 @@ function decodeRunManifest({
     ),
   };
 }
+function decodeSharedCopy(value: unknown, path: string): SharedCopyView {
+  const item = object(value, path, [
+    "published",
+    "archiving",
+    "deletionHeld",
+    "refused",
+  ]);
+  const refused =
+    item.refused === null
+      ? null
+      : object(item.refused, `${path}.refused`, ["change", "why"]);
+  return {
+    published: booleanValue(item.published, `${path}.published`),
+    archiving: booleanValue(item.archiving, `${path}.archiving`),
+    deletionHeld: booleanValue(item.deletionHeld, `${path}.deletionHeld`),
+    refused: refused && {
+      change: enumValue(
+        refused.change,
+        `${path}.refused.change`,
+        sharedChanges,
+      ),
+      why: enumValue(refused.why, `${path}.refused.why`, sharedChangeRefusals),
+    },
+  };
+}
 function decodeTaskSummary(value: unknown, path: string): TaskSummary {
   const item = record(value, path);
   const hasReplyTime = Object.hasOwn(item, "lastReplyAtUnixMs");
+  const isShared = Object.hasOwn(item, "sharedCopy");
   exactKeys(item, path, [
     "id",
     "signal",
@@ -6985,6 +7409,8 @@ function decodeTaskSummary(value: unknown, path: string): TaskSummary {
     "latestTerminal",
     "unreadCompletionRunId",
     ...(hasReplyTime ? ["lastReplyAtUnixMs"] : []),
+    ...(Object.hasOwn(item, "sharing") ? ["sharing"] : []),
+    ...(isShared ? ["sharedCopy"] : []),
   ]);
   const operation =
     item.activeOperation === null
@@ -7083,6 +7509,8 @@ function decodeTaskSummary(value: unknown, path: string): TaskSummary {
             `${path}.unreadCompletionRunId`,
           ),
   };
+  if (Object.hasOwn(item, "sharing"))
+    summary.sharing = decodeTaskSharingRow(item.sharing, `${path}.sharing`);
   if (hasReplyTime) {
     const timestampPath = `${path}.lastReplyAtUnixMs`;
     const timestamp = positiveWireId(item.lastReplyAtUnixMs, timestampPath);
@@ -7090,6 +7518,11 @@ function decodeTaskSummary(value: unknown, path: string): TaskSummary {
       fail(timestampPath, "invalid archived reply timestamp");
     summary.lastReplyAtUnixMs = timestamp;
   }
+  if (isShared)
+    summary.sharedCopy = decodeSharedCopy(
+      item.sharedCopy,
+      `${path}.sharedCopy`,
+    );
   if (summary.deletionStatus === "deleting" && summary.lifecycle !== "closing")
     fail(path, "invalid deletion facts");
   if (
@@ -7335,6 +7768,17 @@ function bindHistoryPage(
   return () => ({ beforeRunId, nextBeforeRunId, runs: decodeRuns() });
 }
 
+function decodeNewTasksNotShared(
+  value: unknown,
+  path: string,
+): NonNullable<AppSnapshot["newTasksNotShared"]> {
+  const item = object(value, path, ["reason", "path"]);
+  return {
+    reason: enumValue(item.reason, `${path}.reason`, newTasksNotSharedReasons),
+    path: item.path === null ? null : nonEmptyString(item.path, `${path}.path`),
+  };
+}
+
 export function decodeAppSnapshot(
   value: unknown,
   requested?: ViewScope,
@@ -7369,7 +7813,12 @@ export function decodeAppSnapshot(
     "$.securityEpoch",
   );
   const historyEpoch = positiveU64WireId(view.historyEpoch, "$.historyEpoch");
+  const told = record(view.context, "$.context");
+  const tellsNotShared = Object.hasOwn(told, "newTasksNotShared");
+  const tellsFolder = Object.hasOwn(told, "sharedFolder");
   const root = object(view.context, "$.context", [
+    ...(tellsNotShared ? ["newTasksNotShared"] : []),
+    ...(tellsFolder ? ["sharedFolder"] : []),
     "execution",
     "capabilities",
     "permissions",
@@ -8135,6 +8584,23 @@ export function decodeAppSnapshot(
     taskPage,
     historyPage,
     automaticWorkspaceRoot,
+    ...(tellsNotShared
+      ? {
+          newTasksNotShared: decodeNewTasksNotShared(
+            root.newTasksNotShared,
+            "$.context.newTasksNotShared",
+          ),
+        }
+      : {}),
+    ...(tellsFolder
+      ? {
+          sharedFolder: enumValue(
+            root.sharedFolder,
+            "$.context.sharedFolder",
+            sharedFolderStates,
+          ),
+        }
+      : {}),
     capabilities,
     permissions,
     ...context,
@@ -9186,7 +9652,10 @@ export function decodeTaskCreateResult(value: unknown): TaskCreateResult {
           : positiveWireId(item.projectId, "$.projectId"),
       taskId: positiveWireId(item.taskId, "$.taskId"),
       bindingEpoch: positiveWireId(item.bindingEpoch, "$.bindingEpoch"),
-      mcpAuthority: decodeTaskMcpAuthority(item.mcpAuthority, "$.mcpAuthority"),
+      mcpAuthority:
+        item.mcpAuthority === null
+          ? null
+          : decodeTaskMcpAuthority(item.mcpAuthority, "$.mcpAuthority"),
       reason: null,
     };
   }
@@ -9248,6 +9717,15 @@ export function decodeTaskCompletionSeenResult(
     runId,
     marked: booleanValue(item.marked, "$.marked"),
   };
+}
+export function decodeSharedTaskActionResult(
+  value: unknown,
+  expectedTaskId: string,
+) {
+  const item = object(value, "$", ["taskId", "accepted"]);
+  if (positiveWireId(item.taskId, "$.taskId") !== expectedTaskId)
+    fail("$", "shared Task response identity mismatch");
+  return booleanValue(item.accepted, "$.accepted");
 }
 export function decodeTaskApprovalModeResult(
   value: unknown,
@@ -9606,7 +10084,7 @@ export function assertUiResponseAccepted(
 export function assertTaskFlag(
   value: unknown,
   taskId: string,
-  flag: "renamed" | "deleting",
+  flag: "renamed" | "deleting" | "retried" | "kept",
 ) {
   const item = object(value, "$", ["taskId", flag]);
   if (

@@ -13,6 +13,7 @@ export function MessageInfoBar({
   latest = false,
   onCopy,
   onEdit,
+  editDisabled = false,
 }: {
   role: "user" | "assistant";
   time?: RunTimestamp | null;
@@ -23,6 +24,8 @@ export function MessageInfoBar({
   onCopy?: () => void | Promise<unknown>;
   /** Opens this message for editing, which reruns the conversation from it. */
   onEdit?: () => void;
+  /** It can be edited, but not now. */
+  editDisabled?: boolean;
 }) {
   const { t } = useI18n();
   const editLabel = t("input.edit");
@@ -47,6 +50,7 @@ export function MessageInfoBar({
                 size="icon"
                 className="message-info-edit"
                 aria-label={editLabel}
+                disabled={editDisabled}
                 onClick={onEdit}
               />
             }

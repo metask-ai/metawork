@@ -11,6 +11,7 @@ const task_state = @import("product_task_state");
 const task_policy = @import("product_task_policy");
 const task_execution = @import("product_task_execution");
 const task_agent_session = @import("product_task_agent_session");
+const holding = @import("holding.zig");
 const input_queue = @import("input_queue.zig");
 const model_binding = @import("model_binding.zig");
 const recovery_runtime = @import("recovery_runtime.zig");
@@ -184,58 +185,14 @@ pub fn prepareRun(
         .position => |position| position,
         .unavailable => |reason| return switch (reason) {
             .compacted => error.RewindCompacted,
+            // The shared conversation was opened for this edit, and there it
+            // turned out that the turn can no longer be replaced. No Run was
+            // prepared for it, and nothing was taken back: the message returns
+            // to the input like any other written before what is there now.
+            .continued_elsewhere, .not_in_conversation => error.ContinuedElsewhere,
             .no_position, .superseded, .no_message => error.RewindPositionRejected,
         },
     } else null;
-    var rewound = false;
-    if (rewind) |position| {
-        const outcome = access.rewindToUserMessage(position) catch |err| switch (err) {
-            // Core quiescence is the one condition Product cannot observe
-            // perfectly from its own facts. Being told to wait is not a
-            // reason to destroy the user's edited message: the queue
-            // treats this as busy and comes back.
-            error.SessionNotIdle => return error.TaskBusy,
-            else => |other| return other,
-        };
-        switch (outcome) {
-            .rewound => {
-                rewound = true;
-                task.conversation_observation.forgetSize();
-            },
-            // The Conversation already ending where the rerun needs it to:
-            // the edited Run's input never reached Core. Its turns still
-            // leave Product history below.
-            .unchanged => rewound = true,
-            .refused => |refusal| return switch (refusal.refusal) {
-                .compacted => error.RewindCompacted,
-                .invalid_position, .out_of_range, .not_user_message => {
-                    // Product recorded this position itself, from a
-                    // describe taken when the input was submitted. Being
-                    // refused means that record and Core's history
-                    // disagree, so say so with the numbers rather than
-                    // telling the user the edit is unsupported.
-                    if (self.log_sink) |sink| sink.record(.@"error", .@"task.rewind_position_rejected", .{
-                        .task_id = task.durable.id,
-                        .position = position,
-                        .refusal = refusal.refusal,
-                        .source = refusal.source,
-                        .message_count = if (bounds) |observed| observed.message_count else null,
-                        .compact_boundary = if (bounds) |observed| observed.compact_boundary else null,
-                        .origin = log.Origin.internal,
-                    });
-                    return error.RewindPositionRejected;
-                },
-            },
-        }
-    }
-    // A rewind is only as durable as the Run that performs it, and from
-    // here on any failure leaves no such Run. Poisoning the attachment
-    // closes this Session so the next operation restores the committed
-    // checkpoint, which predates the rewind and puts the dropped turns
-    // back. Product history recorded nothing, so the two agree again.
-    errdefer if (rewound) if (task.runtime.attached()) |attached| {
-        attached.health = .session_poisoned;
-    };
     var readers = if (effects.file_readers) |prep| try prep.prepare_fn(prep.context, prep.workspace_root, task, task.runtime.execution().?, input, interaction) else null;
     defer if (readers) |*value| value.deinit();
     const run_id = try access.prepareRunWithSchedule(agent_input, image, delivery, mcp_manage, video, audio, if (readers) |value| value.vision else null, if (readers) |value| value.office else null, scheduled_tasks, memory_tool);
@@ -269,7 +226,6 @@ pub fn prepareRun(
         observed.message_count + 1
     else
         null;
-    if (rewound) supersedeFrom(self, task, rewind.?, edited_run_id.?, run_id);
     if (origin == .queued) run_record.submission = task.input_submissions.items[origin.queued].submission;
     if (effects.image_execution) |owned| {
         run_record.image_execution = owned.*;
@@ -323,6 +279,11 @@ pub fn prepareRun(
         .model = run_record.execution_model,
     };
 
+    // Last of all that can fail before the Run starts. Where the Conversation
+    // is shared, AgentCore cuts what others see as it rewinds, and nothing puts
+    // that back.
+    if (rewind) |position| supersedeFrom(self, task, position, edited_run_id.?, run_id, try rewindFor(self, task, &access, run_id, position, bounds));
+
     const previous_title = task.durable.title;
     const previous_title_redacted = task.durable.title_redacted;
     const provisional_title_applied = applyProvisionalTitle(
@@ -363,7 +324,55 @@ pub fn prepareRun(
         .previous_title = previous_title,
         .previous_title_redacted = previous_title_redacted,
         .provisional_title_applied = provisional_title_applied,
+        .rewound = rewind != null,
     };
+}
+
+/// Takes the Conversation back to before `position` for the prepared Run. Whether
+/// the shorter one is what others find in the shared copy now. On an error the
+/// Conversation is what it was, or the Session is given up: the next one opened
+/// shows which.
+fn rewindFor(self: *Runtime, task: *task_state.Task, access: *task_agent_session.Access, run_id: u64, position: u64, bounds: ?agent.ConversationBounds) RunError!bool {
+    const outcome = access.rewindForPreparedRun(run_id, position) catch |err| {
+        // Core quiescence is the one condition Product cannot observe
+        // perfectly from its own facts. Being told to wait is not a
+        // reason to destroy the user's edited message: the queue
+        // treats this as busy and comes back.
+        if (err == error.SessionNotIdle) return error.TaskBusy;
+        // Core may have done it all the same.
+        if (task.runtime.attached()) |attached| attached.health = .session_poisoned;
+        return err;
+    };
+    switch (outcome) {
+        .rewound => |saved| {
+            task.conversation_observation.forgetSize();
+            return saved == .written;
+        },
+        // The Conversation already ending where the rerun needs it to:
+        // the edited Run's input never reached Core. Its turns still
+        // leave Product history.
+        .unchanged => return false,
+        .refused => |refusal| switch (refusal.refusal) {
+            .compacted => return error.RewindCompacted,
+            .invalid_position, .out_of_range, .not_user_message => {
+                // Product recorded this position itself, from a
+                // describe taken when the input was submitted. Being
+                // refused means that record and Core's history
+                // disagree, so say so with the numbers rather than
+                // telling the user the edit is unsupported.
+                if (self.log_sink) |sink| sink.record(.@"error", .@"task.rewind_position_rejected", .{
+                    .task_id = task.durable.id,
+                    .position = position,
+                    .refusal = refusal.refusal,
+                    .source = refusal.source,
+                    .message_count = if (bounds) |observed| observed.message_count else null,
+                    .compact_boundary = if (bounds) |observed| observed.compact_boundary else null,
+                    .origin = log.Origin.internal,
+                });
+                return error.RewindPositionRejected;
+            },
+        },
+    }
 }
 
 pub fn recordCompactFinished(self: *Runtime, task_id: u64, compact: *const task_state.CompactRecord, terminal: *const task_state.CompactTerminalPayload) void {
@@ -929,11 +938,18 @@ pub fn discardSelectedSkill(effects: OperationEffects, record: task_state.Select
 /// position, so it is left alone rather than guessed at. Turns the
 /// Conversation lost or never took in share the position of whatever came
 /// after them; one before the edited turn is not part of what the edit
-/// replaces.
-pub fn supersedeFrom(self: *Runtime, task: *task_state.Task, position: u64, edited_run_id: u64, by_run_id: u64) void {
+/// replaces. One an earlier edit replaced is out already, unless nothing came
+/// of that edit: then the turn is back, and this edit replaces it.
+///
+/// Between the rewind and the write of the history that has the new Run, whose
+/// place is set by then: all of it is stored at once. `written` says whether
+/// AgentCore wrote the rewind to the shared copy as well. Where it did, the
+/// turns have left it. Where it could not, they are there until the new Run is
+/// saved, and `noteSavedCopy` says so then.
+pub fn supersedeFrom(self: *Runtime, task: *task_state.Task, position: u64, edited_run_id: u64, by_run_id: u64, written: bool) void {
     for (task.durable.runs) |*entry| {
         const run = &(entry.* orelse continue);
-        if (run.id == by_run_id or run.superseded_by_run_id != null) continue;
+        if (run.id == by_run_id or task_policy.runSuperseded(task, run)) continue;
         const recorded = run.conversation_position orelse continue;
         if (recorded < position) continue;
         if (recorded == position and run.id < edited_run_id and (run.coverage == .excluded or !task_policy.turnTakenIn(run))) continue;
@@ -945,6 +961,8 @@ pub fn supersedeFrom(self: *Runtime, task: *task_state.Task, position: u64, edit
         // resend that can never be offered.
         for (run.additional_inputs) |*input| if (input.*) |*record| self.releaseAdditionalRetryInput(record);
     }
+    if (written) if (task.durable.shared.binding()) |binding|
+        task_policy.leaveCopy(task, binding, task_state.findRunConst(task.durable.runs, by_run_id) orelse return);
 }
 
 pub fn reserveRun(
@@ -1516,17 +1534,22 @@ fn refuse(self: *Runtime, admission: *Admission, err: anyerror, out: *Out) void 
     switch (admission.origin) {
         .queued => {
             const index = queuedIndex(self, admission) orelse return finishEnding(self, admission, .{ .published = false, .pass_done = false }, out);
-            const unit: task_policy.InputUnit = if (admission.stage == .restore) .queued_restore else .queued_run;
+            // A shared Session being let go for this message is made anew soon.
+            const reopening = refusal == error.RestoreBusy and if (find(self, admission.task_id)) |task| holding.lettingGo(task) else false;
+            const unit: task_policy.InputUnit = if (admission.stage == .restore and !reopening) .queued_restore else .queued_run;
             switch (task_policy.dispose(unit, refusal)) {
                 .wait => |reason| {
                     input_queue.recordInputWaiting(self, admission.task_id, index, reason.?);
                     finishEnding(self, admission, .{ .published = false, .pass_done = true }, out);
                 },
                 .fail => |failure| {
+                    const blocking = if (failure.reason == .session_close_failed) self.sessionCloseBlockers().close_failed else null;
                     input_queue.failWaitingInput(self, admission.task_id, index, .{
-                        .reason = failure.reason,
+                        // No close failed: a shared conversation was not let go
+                        // of, and there is nothing to retry but the message.
+                        .reason = if (failure.reason == .session_close_failed and blocking == null) .shared_conversation_unavailable else failure.reason,
                         .cause = err,
-                        .blocking_task_id = if (failure.reason == .session_close_failed) self.sessionCloseBlockers().close_failed else null,
+                        .blocking_task_id = blocking,
                     });
                     finishEnding(self, admission, .{ .published = true, .pass_done = false }, out);
                 },
@@ -2004,6 +2027,6 @@ pub fn releaseOutcome(outcome: protocol.Outcome, port: ?agent.RuntimePort, out: 
         .restore_inputs => |result| recovery_runtime.releaseRestoreInputs(result, port),
         .persist => |result| if (result == .capture) recovery_runtime.releaseAttemptOutcome(outcome, port),
         // None holds anything to release: a catalog offer is lent.
-        .skills, .removal, .retirement, .initial_catalog => {},
+        .skills, .removal, .deletion_mark, .retirement, .initial_catalog => {},
     }
 }
