@@ -102,6 +102,7 @@ const merged_migrations = [_]struct { []const u8, []const u8 }{
     .{ "requested_calls", "22045f0c84bb88259b130ac248c4f00e81c16e7dee731d24b23cba4464587e66" },
     .{ "skipped_requests", "7d7e57a4ac3c246048c4ccedd14084938f09e63a0f3d66c500ad36576d8cb131" },
     .{ "task_shared_session", "4c069cb86676fb58773b70635e294f2648817466eb92c19d03e7f3be669c95f3" },
+    .{ "task_title_by_user", "32ce74acde6c6dd5bd8c203fe711965ca9bb08497cd25f73a2006b789f54d49a" },
 };
 
 test "a merged history migration never changes" {
@@ -1215,6 +1216,8 @@ test "history schema preserves approval revisions and the approval checkpoint un
         "UPDATE tasks SET reasoning_effort='none'",
         "UPDATE tasks SET reasoning_effort=''",
         "UPDATE tasks SET reasoning_effort=X'6c6f77'",
+        "UPDATE tasks SET title_by_user=2",
+        "UPDATE tasks SET title_by_user='yes'",
         "UPDATE history_state SET failures_json='['",
         "UPDATE runs SET input_json='{'",
         "UPDATE runs SET commentary_ends_json='{'",
@@ -3665,6 +3668,54 @@ test "a history from before sharing upgrades with nothing shared, and a binding 
     }
     const whole: sql.Mutation = .{ .statement = .{ .sql = bound } };
     try std.testing.expectEqual(sql.MutationOutcome.committed, db.capability().mutate(&.{whole}));
+}
+
+test "a Task written by 0.3.11, by main at 0040 or 0041, or at 0042 does not say who gave its title, and one written since does" {
+    try std.testing.expectEqualStrings("task_title_by_user", schema.migrations[42].name);
+    for ([_]usize{ 35, 40, 41, 42 }) |version| {
+        errdefer std.debug.print("written at {d}\n", .{version});
+        var temporary = std.testing.tmpDir(.{});
+        defer temporary.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try temporaryPath(a, temporary.dir);
+        const state = try history.fixture(a);
+        const task = &state.tasks[0];
+        // Tasks are shared from 0042 on: what they share stays as it is.
+        if (version == 42) {
+            task.share_state = "shared";
+            task.shared = .{ .session_id = "0123456789abcdef01234567", .origin = "metawork", .root = "/shared", .published = true, .synced = .{ .title = "agreed", .archived = false }, .own = .{ .content_id = "120:ab:cd", .count = 2 } };
+        }
+        {
+            const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]);
+            defer old.destroy() catch unreachable;
+            try insertAtVersion(a, old.capability(), state, version);
+        }
+        {
+            const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+            defer db.destroy() catch unreachable;
+            try std.testing.expectEqual(@as(u32, schema.migrations.len), db.schemaVersion());
+            // Nothing else changed, and nobody is said to have given a title.
+            try expectSame(a, db.capability(), state);
+            for ((try history.load(a, db.capability())).tasks) |upgraded| try std.testing.expectEqual(null, upgraded.title_by_user);
+            try std.testing.expectEqual(@as(?i64, 0), try countWhere(db.capability(), "SELECT COUNT(*) FROM tasks WHERE title_by_user IS NOT NULL"));
+
+            var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+            defer repo.deinit();
+            try repo.seed(state, .{});
+            for ([_]?bool{ true, false, null }) |by_user| {
+                task.title_by_user = by_user;
+                var tx = try repo.prepare(state, .{}, @splat(1));
+                defer tx.deinit();
+                try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+                try expectSame(a, db.capability(), state);
+                try std.testing.expectEqual(by_user, (try history.load(a, db.capability())).tasks[0].title_by_user);
+            }
+        }
+        // The version before refuses the store and leaves it as it is.
+        try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]));
+    }
 }
 
 test "history refuses a binding that is not one" {

@@ -2965,8 +2965,8 @@ fn runtimeChangeSaved(context: ?*anyopaque, target: contract.saved_change.Target
     const generation = ownerOf(context).ensure() orelse return unreached;
     defer generation.release();
     return switch (change) {
-        .rename => |title| answered: {
-            var reply = call(generation, .shared_rename, 0, .{ .target = target, .title = title }) orelse break :answered unreached;
+        .rename => |rename| answered: {
+            var reply = call(generation, .shared_rename, 0, .{ .target = target, .rename = rename }) orelse break :answered unreached;
             defer reply.deinit();
             break :answered if (reply.answer == .ok) reply.answer.ok else unreached;
         },

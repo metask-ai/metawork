@@ -6,8 +6,15 @@
 //! cannot be interrupted: where the disk does not answer, the call does not
 //! come back. So nothing waits for it, neither the next message nor whoever
 //! wants the conversation nor the looks at other conversations. It has one
-//! thread of its own here and one of its own in the execution process, one Task
-//! has one reading at a time, and the application no more than one that runs.
+//! thread of its own here and one of its own in the execution process, and the
+//! application reads one at a time. The others are not queued behind it: they
+//! wait in their Tasks, where the latest version takes the place of the one
+//! before, and nothing of theirs waits for the one that is read.
+//!
+//! AgentCore needs the same lock of the file to write a title. A reading begins
+//! in one place only, `takeWantedSharedTail` on the main thread, which looks
+//! whether a title is being written there; and a title is asked for on that
+//! thread too, where no reading of the Task is under way.
 //! What was read late is taken only while it is still true
 //! (`task_policy.confirmSharedCopy`). Quitting waits for it last, and no longer
 //! than `shared_holder.QuitGuard` allows.
@@ -65,12 +72,15 @@ pub const Tails = struct {
     lane: ?*executor_impl.Executor = null,
     jobs: std.ArrayList(*Job) = .empty,
 
-    /// Takes what was read, and begins what is wanted. Part of the lifecycle
-    /// pass; what it takes down goes into the write that ends the pass.
+    /// Takes what was read, and begins the next one. Part of the lifecycle
+    /// pass, which every answer wakes; what it takes down goes into the write
+    /// that ends the pass.
     pub fn sync(self: *Tails, control: *Runtime) void {
         self.take(control);
-        while (control.task_runtime.takeWantedSharedTail()) |wanted| self.begin(control, &wanted) catch
-            note(control, wanted.task_id, &wanted, null);
+        while (self.jobs.items.len == 0) {
+            const wanted = control.task_runtime.takeWantedSharedTail() orelse return;
+            self.begin(control, &wanted) catch note(control, wanted.task_id, &wanted, null);
+        }
     }
 
     /// The last thing quitting does before it writes the history for the last
@@ -97,8 +107,7 @@ pub const Tails = struct {
         const allocator = control.allocator;
         try self.jobs.ensureUnusedCapacity(allocator, 1);
         const lane = self.lane orelse created: {
-            // One of each Task at most.
-            const lane = try executor_impl.Executor.create(control.io, allocator, .{ .worker_count = 1, .queue_capacity = @max(control.limits.max_tasks, 1) });
+            const lane = try executor_impl.Executor.create(control.io, allocator, .{ .worker_count = 1, .queue_capacity = 1 });
             self.lane = lane;
             break :created lane;
         };
@@ -111,7 +120,9 @@ pub const Tails = struct {
         self.jobs.appendAssumeCapacity(job);
     }
 
-    fn take(self: *Tails, control: *Runtime) void {
+    /// Takes what was read by now. Quitting does so before it writes the titles
+    /// that are owed: one whose reading is over need not wait for the next start.
+    pub fn take(self: *Tails, control: *Runtime) void {
         var index: usize = 0;
         while (index < self.jobs.items.len) {
             const job = self.jobs.items[index];

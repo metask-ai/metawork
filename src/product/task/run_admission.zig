@@ -1123,6 +1123,7 @@ pub fn applyProvisionalTitle(
     }
     task.durable.title = projected.value;
     task.durable.title_redacted = projected.redacted;
+    task.durable.title_by_user = false;
     return true;
 }
 

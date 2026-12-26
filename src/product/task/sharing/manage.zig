@@ -50,19 +50,42 @@ pub const Merge = enum {
     take,
 };
 
-/// `synced` is null before the first agreement: then MetaWork's title counts
-/// when it was `given`, by the user or by the model asked for one. One that is
-/// only made up from the first message is nobody's, and neither is AgentCore's
-/// own: `shared` is null while the other side has no other.
-pub fn mergeTitle(local: []const u8, given: bool, synced: ?[]const u8, shared: ?[]const u8) Merge {
+/// Who gave a Task its title.
+pub const Giver = enum {
+    /// The user, in MetaWork.
+    user,
+    /// The model that was asked for one, or another application.
+    other,
+    /// It was only made up from the first message, or there is none.
+    nobody,
+
+    /// Whether another title, given elsewhere, goes before one of this giver
+    /// while both sides have not agreed on any. Of two names that people gave
+    /// MetaWork's stays.
+    pub fn yields(self: Giver, to_user: bool) bool {
+        return switch (self) {
+            .user => false,
+            .other => to_user,
+            .nobody => true,
+        };
+    }
+};
+
+/// A title the shared copy was given: by a person, or else by the model.
+pub const SharedTitle = struct { text: []const u8, by_user: bool };
+
+/// `synced` is null before the first agreement: then who gave each title
+/// decides. AgentCore's own guess was given by nobody: `shared` is null while
+/// the other side has no other.
+pub fn mergeTitle(local: []const u8, giver: Giver, synced: ?[]const u8, shared: ?SharedTitle) Merge {
     const mine = sharedTitle(local);
     const theirs = shared orelse return if (synced) |last|
         (if (std.mem.eql(u8, mine, last)) .none else .push)
     else
         .push;
-    if (std.mem.eql(u8, mine, theirs))
+    if (std.mem.eql(u8, mine, theirs.text))
         return if (synced != null and std.mem.eql(u8, synced.?, mine)) .none else .record;
-    const last = synced orelse return if (given) .push else .take;
+    const last = synced orelse return if (giver.yields(theirs.by_user)) .take else .push;
     return if (std.mem.eql(u8, mine, last)) .take else .push;
 }
 
@@ -85,6 +108,9 @@ pub const Answer = union(enum) {
     /// Somebody wrote since the version the deletion was asked for. Nothing
     /// was deleted. Null when AgentCore did not name the version there now.
     content_changed: ?ContentId,
+    /// The session has a title that goes before the one asked for. Nothing was
+    /// written.
+    titled,
     newer_format,
     /// A Run, or the opening of the Session, is in the way.
     busy,
@@ -165,7 +191,7 @@ pub fn afterDelete(answer: Answer, asked: ContentId) AfterDelete {
         .newer_format => .{ .take_back = .newer_format },
         .busy => .{ .take_back = .busy },
         .workspace_missing => .{ .take_back = .workspace_missing },
-        .failed => .{ .take_back = .failed },
+        .failed, .titled => .{ .take_back = .failed },
         .unknown => .again,
     };
 }
@@ -199,6 +225,8 @@ pub fn afterArchive(answer: Answer) AfterArchive {
 pub const AfterRename = enum {
     /// Record the title that was written as what both agree on.
     record,
+    /// The title that is there becomes the Task's.
+    take,
     /// There is no shared copy yet. Its first Run brings the title.
     not_yet,
     /// Wait until the conversation can be written again.
@@ -211,6 +239,7 @@ pub const AfterRename = enum {
 pub fn afterRename(answer: Answer) AfterRename {
     return switch (answer) {
         .done => .record,
+        .titled => .take,
         .missing => |absence| switch (opening.judgeAbsence(absence)) {
             .not_created => .not_yet,
             else => .give_up,
@@ -229,7 +258,7 @@ fn whyNot(answer: Answer) Why {
         .busy => .busy,
         .root => |problem| whyRoot(problem),
         .workspace_missing => .workspace_missing,
-        .done, .missing, .failed, .unknown => .failed,
+        .done, .missing, .titled, .failed, .unknown => .failed,
     };
 }
 
@@ -332,7 +361,7 @@ test "a title is cut to what both sides keep, between characters" {
 }
 
 test "who changed the title decides whose counts" {
-    const Case = struct { local: []const u8, given: bool = true, synced: ?[]const u8, shared: ?[]const u8, merge: Merge };
+    const Case = struct { local: []const u8, giver: Giver = .user, synced: ?[]const u8, shared: ?[]const u8, merge: Merge };
     for ([_]Case{
         .{ .local = "A", .synced = "A", .shared = "A", .merge = .none },
         .{ .local = "B", .synced = "A", .shared = "A", .merge = .push },
@@ -343,18 +372,40 @@ test "who changed the title decides whose counts" {
         .{ .local = "A", .synced = null, .shared = "A", .merge = .record },
         .{ .local = "A", .synced = null, .shared = "B", .merge = .push },
         .{ .local = "A", .synced = null, .shared = null, .merge = .push },
-        // Only made up from the first message: any title somebody gave counts.
-        .{ .local = "A", .given = false, .synced = null, .shared = "B", .merge = .take },
-        .{ .local = "A", .given = false, .synced = null, .shared = "A", .merge = .record },
-        .{ .local = "A", .given = false, .synced = null, .shared = null, .merge = .push },
-        .{ .local = "A", .given = false, .synced = "A", .shared = "B", .merge = .take },
+        // Once both agreed on one it no longer matters who gave which.
+        .{ .local = "A", .giver = .nobody, .synced = "A", .shared = "B", .merge = .take },
+        .{ .local = "B", .giver = .other, .synced = "A", .shared = "C", .merge = .push },
         .{ .local = "A", .synced = "A", .shared = null, .merge = .none },
         .{ .local = "B", .synced = "A", .shared = null, .merge = .push },
         // Longer than the other side keeps, and nothing changed.
         .{ .local = "a" ** 300, .synced = "a" ** 256, .shared = "a" ** 256, .merge = .none },
     }) |case| {
         errdefer std.debug.print("{any}\n", .{case});
-        try testing.expectEqual(case.merge, mergeTitle(case.local, case.given, case.synced, case.shared));
+        for ([_]bool{ true, false }) |by_user| {
+            const shared: ?SharedTitle = if (case.shared) |text| .{ .text = text, .by_user = by_user } else null;
+            try testing.expectEqual(case.merge, mergeTitle(case.local, case.giver, case.synced, shared));
+        }
+    }
+}
+
+test "before both sides agree on a title, who gave each decides" {
+    const Case = struct { giver: Giver, theirs: enum { by_user, by_model, guessed }, merge: Merge };
+    for ([_]Case{
+        .{ .giver = .user, .theirs = .by_user, .merge = .push },
+        .{ .giver = .user, .theirs = .by_model, .merge = .push },
+        .{ .giver = .user, .theirs = .guessed, .merge = .push },
+        .{ .giver = .other, .theirs = .by_user, .merge = .take },
+        .{ .giver = .other, .theirs = .by_model, .merge = .push },
+        .{ .giver = .other, .theirs = .guessed, .merge = .push },
+        .{ .giver = .nobody, .theirs = .by_user, .merge = .take },
+        .{ .giver = .nobody, .theirs = .by_model, .merge = .take },
+        .{ .giver = .nobody, .theirs = .guessed, .merge = .push },
+    }) |case| {
+        errdefer std.debug.print("{any}\n", .{case});
+        const theirs: ?SharedTitle = if (case.theirs == .guessed) null else .{ .text = "theirs", .by_user = case.theirs == .by_user };
+        try testing.expectEqual(case.merge, mergeTitle("mine", case.giver, null, theirs));
+        // The same title is no other one, whoever gave it.
+        if (theirs) |given| try testing.expectEqual(.record, mergeTitle("mine", case.giver, null, .{ .text = "mine", .by_user = given.by_user }));
     }
 }
 
@@ -434,6 +485,7 @@ test "a title that could not be written waits, or is left" {
     const Case = struct { answer: Answer, next: AfterRename };
     for ([_]Case{
         .{ .answer = .done, .next = .record },
+        .{ .answer = .titled, .next = .take },
         .{ .answer = .{ .missing = .{ .root = .usable, .published = false } }, .next = .not_yet },
         .{ .answer = .{ .missing = deleted }, .next = .give_up },
         .{ .answer = .in_use, .next = .wait },

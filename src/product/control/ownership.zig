@@ -369,6 +369,8 @@ pub const task_port = [_]PortMethod{
     .{ .name = "prepareNextSharedChange", .category = .other },
     .{ .name = "settleSharedChange", .category = .other },
     .{ .name = "abandonSharedChange", .category = .other },
+    .{ .name = "prepareLastSharedTitle", .category = .other },
+    .{ .name = "takeSharedTitle", .category = .command },
     .{ .name = "archiveWaitsForSession", .category = .query },
     .{ .name = "retrySharedDeletion", .category = .command },
     .{ .name = "followShared", .category = .command },

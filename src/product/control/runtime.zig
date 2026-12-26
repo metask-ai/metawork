@@ -6537,7 +6537,7 @@ pub const Runtime = struct {
         while (self.shared_change_jobs.reap()) |job| {
             defer shared_change_job.Jobs.destroy(job);
             const task_id = job.work.prepared.task_id;
-            const settled = self.task_runtime.settleSharedChange(&job.work.prepared, job.work.outcome, shared_tasks.nowMs(self));
+            const settled = self.settleSharedChange(&job.work.prepared, job.work.outcome);
             changed = true;
             durable = durable or settled.durable;
             // The copy is gone; the Task goes in the deletion pass.
@@ -6566,12 +6566,31 @@ pub const Runtime = struct {
         return changed;
     }
 
+    fn settleSharedChange(self: *Runtime, prepared: *const product_task.PreparedSharedChange, outcome: lifecycle.saved_change.Outcome) product_task.SharedChangeSettled {
+        var settled = self.task_runtime.settleSharedChange(prepared, outcome, shared_tasks.nowMs(self));
+        if (settled.titled) |*title| if (self.task_runtime.takeSharedTitle(prepared.task_id, title, self.limits.max_task_title_bytes, self.taskRuntimeTextProjection())) {
+            settled.durable = true;
+        };
+        return settled;
+    }
+
+    /// Writes the title MetaWork still owes the shared copy before it lets go
+    /// of the Session on quitting. The Session is open here, so nobody else is
+    /// in the way; what cannot be written waits for the next start.
+    pub fn writeLastSharedTitle(self: *Runtime, task_id: u64) void {
+        std.debug.assert(self.executor_shutdown);
+        var prepared = self.task_runtime.prepareLastSharedTitle(task_id) orelse return;
+        defer prepared.deinit();
+        const outcome = self.agent_runtime.changeSaved(prepared.target, prepared.change);
+        if (self.settleSharedChange(&prepared, outcome).durable) self.history_writer.noteDurableChange();
+    }
+
     /// A deletion that was under way keeps its mark in the history, and the
     /// next start goes on with it.
     fn shutdownSharedChangeJobs(self: *Runtime) void {
         while (self.shared_change_jobs.stop()) |job| {
             defer shared_change_job.Jobs.destroy(job);
-            if (self.task_runtime.settleSharedChange(&job.work.prepared, job.work.outcome, shared_tasks.nowMs(self)).durable) {
+            if (self.settleSharedChange(&job.work.prepared, job.work.outcome).durable) {
                 self.history_writer.noteDurableChange();
                 self.history_writer.commitProjection();
             }
@@ -7812,6 +7831,7 @@ pub const Runtime = struct {
         self.settleCheckpointTransactionsForShutdown();
         self.task_runtime.dropSharingJobs();
         self.task_runtime.excludePendingConversationTailAfterShutdown();
+        self.shared_tails.take(self);
         self.shared_holder.quit(self);
         self.shared_tails.quit(self);
         self.history_writer.readBackAtShutdown();

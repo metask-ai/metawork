@@ -328,7 +328,7 @@ const Seen = ?struct {
     writer: ?sharing.shown.Product = null,
     /// Of a session that is there: its title, when somebody chose one, and
     /// whether it is archived.
-    named: ?struct { title: ?[]const u8, archived: bool } = null,
+    named: ?struct { title: ?[]const u8, title_by_user: bool, archived: bool } = null,
 };
 
 /// How to open the Task's conversation. Null while a look has to say first
@@ -417,7 +417,7 @@ fn lookAt(
                     .folder = folder,
                     .place = place,
                     .writer = if (present.writer) |writer| productOf(writer) else null,
-                    .named = .{ .title = present.title, .archived = present.archived },
+                    .named = .{ .title = present.title, .title_by_user = present.title_by_user, .archived = present.archived },
                 };
                 continue;
             },
@@ -857,7 +857,7 @@ fn settle(self: *Runtime, job: *Job) bool {
                         publishRow(self, target.task_id, sharing.machine.remoteOf(found.observation));
                     } else _ = shared_tasks.send(self, target.task_id, .{ .observed = found.observation });
                     goOnOpening(self, target.task_id);
-                    if (found.named) |named| self.followShared(target.task_id, .{ .title = named.title, .archived = named.archived });
+                    if (found.named) |named| self.followShared(target.task_id, .{ .title = named.title, .title_by_user = named.title_by_user, .archived = named.archived });
                 };
                 if (again or (missed and !now.own_changes.going)) look(self, target.task_id);
             }
@@ -1112,6 +1112,12 @@ pub fn publish(self: *Runtime, task_id: u64) void {
         sharing.shown.of(target.state.*, now, content, loaded)
     else
         sharing.shown.behind(target.state.*, now, content, loaded);
+    // What is sent now would wait for the close, and may come back for what is
+    // there then. Past its time a close holds nothing back: the message says why.
+    if (target.role == .writer and target.closing) {
+        shown.controls.send = false;
+        shown.controls.change = false;
+    }
     if (entry) |value| {
         shown.adopted = .{ .state = value.adopted.state, .version = value.adopted.version };
         noteChecking(self, task_id, value, shown.checking);
@@ -1272,6 +1278,7 @@ const FakePort = struct {
                 .format_supported = true,
                 .archived = false,
                 .title = null,
+                .title_by_user = false,
                 .writer = .metacodes,
             } },
         };

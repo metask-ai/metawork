@@ -1380,6 +1380,9 @@ pub const Runtime = struct {
     automatic_title_serial: u64 = 0,
     /// Names each change AgentCore is asked for on a shared copy.
     shared_change_serial: u64 = 0,
+    /// Where the next look for a last message to read begins, so that the Tasks
+    /// take turns.
+    shared_tail_next: usize = 0,
     approval_cleanup_leases: worker_lease.WorkerLeaseSet = .{},
     approval_jobs: [approval_job.max_operations]?struct { recipient: ApprovalJobRecipient, job: *approval_job.Job } = @splat(null),
     pending_model_intent: ?PreparedModelIntent = null,
@@ -2422,6 +2425,8 @@ pub const Runtime = struct {
         state: *const task_sharing.State,
         /// `closed`, watched, or held by MetaWork itself.
         role: std.meta.Tag(task_sharing.State),
+        /// Its Session is being closed, and may still be in time.
+        closing: bool,
         /// Somebody was asked to let go, and has not answered.
         asking: bool,
         /// Who has it, for one that is watched.
@@ -2456,6 +2461,7 @@ pub const Runtime = struct {
             .own_tail = if (binding.own) |own| own.tail_digest else null,
             .state = &task.sharing,
             .role = task.sharing,
+            .closing = task.runtime.hasClosingSession() and !task.runtime.close_failed and !task.runtime.close_overdue,
             .asking = task.sharing == .viewer and task.sharing.viewer.takeover == .requesting,
             .remote = if (task.sharing == .viewer) task.sharing.viewer.remote else null,
         };
@@ -2517,17 +2523,23 @@ pub const Runtime = struct {
         tail: task_state.SharedTail,
     };
 
-    /// The last message of a shared copy that is to be read now. Never two of
-    /// one Task at a time: each is answered with `noteSharedTail` first.
+    /// The last message of a shared copy that is read from now on, until
+    /// `noteSharedTail` is told what became of it. Never two of one Task at a
+    /// time, nor while a title is written there, which would have to wait for
+    /// it. Until this gives it out, one that is wanted keeps nothing waiting.
+    /// The Tasks take turns.
     pub fn takeWantedSharedTail(self: *Runtime) ?WantedTail {
-        for (self.tasks) |entry| if (entry) |task| {
-            if (task.shared_tail_reading) continue;
+        for (0..self.tasks.len) |offset| {
+            const slot = (self.shared_tail_next + offset) % self.tasks.len;
+            const task = self.tasks[slot] orelse continue;
+            if (task.shared_tail_reading or task.shared_progress.asking != null) continue;
             const tail = if (task.shared_tail) |*value| value else continue;
             if (tail.asked) continue;
             tail.asked = true;
             task.shared_tail_reading = true;
+            self.shared_tail_next = (slot + 1) % self.tasks.len;
             return .{ .task_id = task.durable.id, .workspace_root = task.durable.workspace_root, .tail = tail.* };
-        };
+        }
         return null;
     }
 
@@ -3749,7 +3761,8 @@ pub const Runtime = struct {
             .held, .handing_over => return error.TaskBusy,
             .unobserved, .free, .deleted, .root, .newer_format => {},
         };
-        return self.setTitle(task_id, title, max_title_bytes, text);
+        try self.setTitle(task_id, title, max_title_bytes, text);
+        task.durable.title_by_user = true;
     }
 
     /// The user's title, or the one the shared conversation was given elsewhere.
@@ -3830,6 +3843,18 @@ pub const Runtime = struct {
 
     pub fn settleSharedChange(self: *Runtime, prepared: *const PreparedSharedChange, outcome: agent.saved_change.Outcome, now_ms: i64) SharedChangeSettled {
         return shared_changes.settle(self, prepared, outcome, now_ms);
+    }
+
+    /// The title owed to the shared copy of a Task whose Session is about to be
+    /// let go of for good.
+    pub fn prepareLastSharedTitle(self: *Runtime, task_id: u64) ?PreparedSharedChange {
+        return shared_changes.prepareLastTitle(self, task_id);
+    }
+
+    /// The title that was there instead (`SharedChangeSettled.titled`). True
+    /// when the history has something to keep.
+    pub fn takeSharedTitle(self: *Runtime, task_id: u64, title: *const agent.saved_change.Title, max_title_bytes: usize, text: TextProjection) bool {
+        return shared_changes.takeTitle(self, task_id, title, max_title_bytes, text);
     }
 
     pub fn abandonSharedChange(self: *Runtime, prepared: *const PreparedSharedChange) void {
@@ -5051,6 +5076,7 @@ pub const Runtime = struct {
                             projection.discardPrevious(task.durable.title);
                             task.durable.title = title.value;
                             task.durable.title_redacted = redacted;
+                            task.durable.title_by_user = false;
                             result.durable_changed = true;
                         }
                     } else {
@@ -14935,6 +14961,23 @@ test "an edit takes out no more than its own turns where one of them was not kno
     }
 }
 
+test "nobody is said to use a conversation before a look has said who has it" {
+    const allocator = std.testing.allocator;
+    var task = testModelIntentTask();
+    task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+    defer task.durable.shared.deinit(allocator);
+    for ([_]struct { looked_at: ?i64, why: task_sharing.manage.Why }{
+        .{ .looked_at = null, .why = .busy },
+        .{ .looked_at = 5, .why = .in_use },
+    }) |case| {
+        task.sharing = .{ .viewer = .{ .remote = .{ .held = .{} }, .observed_at_ms = case.looked_at } };
+        try std.testing.expectEqual(.refused, shared_changes.requestArchive(&task, true));
+        try std.testing.expectEqual(case.why, task.shared_progress.refused.?.why);
+        try std.testing.expect(!shared_changes.mayDelete(&task));
+        try std.testing.expectEqual(case.why, task.shared_progress.refused.?.why);
+    }
+}
+
 test "a Task the user keeps in MetaWork alone holds no message back for the input any more" {
     const allocator = std.testing.allocator;
     var runtime = try Runtime.init(allocator, 1);
@@ -15489,6 +15532,175 @@ test "a conversation is opened once MetaWork has written its title there, or tha
         try std.testing.expectEqual(case.opens, due == .open);
         // What is not due yet still is, later.
         try std.testing.expectEqual(!case.opens, task.sharing_open_at_ms != null);
+    }
+}
+
+test "a title is asked to be written over another only by who gave it, and one an older history does not say who gave stays" {
+    const allocator = std.testing.allocator;
+    var runtime = try Runtime.init(allocator, 1);
+    defer runtime.deinitStorage();
+    var task = testModelIntentTask();
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(1, "Turn 01")};
+    task.durable.runs = &runs;
+    task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+    defer task.durable.shared.deinit(allocator);
+    const binding = task.durable.shared.binding().?;
+    binding.published = true;
+    task.sharing = .{ .writer = .{ .idle = .{ .since_ms = 0 } } };
+    runtime.tasks[0] = &task;
+    defer runtime.tasks[0] = null;
+    const YieldsTo = agent.saved_change.Rename.YieldsTo;
+    const Case = struct { title: []const u8 = "A name", by_user: ?bool, agreed: ?[]const u8 = null, yields_to: YieldsTo, last: bool = true };
+    for ([_]Case{
+        .{ .by_user = true, .yields_to = .nobody },
+        .{ .by_user = false, .yields_to = .user },
+        .{ .by_user = null, .yields_to = .nobody },
+        // Made up from the first message, unless the user is known to have
+        // given just that.
+        .{ .title = "Turn 01", .by_user = true, .yields_to = .nobody },
+        .{ .title = "Turn 01", .by_user = false, .yields_to = .anyone, .last = false },
+        .{ .title = "Turn 01", .by_user = null, .yields_to = .anyone, .last = false },
+        .{ .title = "", .by_user = false, .yields_to = .anyone, .last = false },
+        .{ .by_user = false, .agreed = "Before", .yields_to = .nobody },
+        .{ .title = "Turn 01", .by_user = false, .agreed = "Before", .yields_to = .nobody, .last = false },
+    }) |case| {
+        errdefer std.debug.print("{s}, by the user {?}, agreed {?s}\n", .{ case.title, case.by_user, case.agreed });
+        task.durable.title = @constCast(case.title);
+        task.durable.title_by_user = case.by_user;
+        if (case.agreed) |title| try binding.setSynced(allocator, title, false);
+        {
+            var prepared = runtime.prepareNextSharedChange(0) orelse return error.NothingAsked;
+            defer prepared.deinit();
+            try std.testing.expectEqualStrings(case.title, prepared.change.rename.title);
+            try std.testing.expectEqual(case.yields_to, prepared.change.rename.yields_to);
+            task.shared_progress = .{};
+        }
+        // On quitting only what somebody gave is still written.
+        var prepared = runtime.prepareLastSharedTitle(task.durable.id) orelse {
+            try std.testing.expect(!case.last);
+            continue;
+        };
+        defer prepared.deinit();
+        try std.testing.expect(case.last);
+        try std.testing.expectEqual(case.yields_to, prepared.change.rename.yields_to);
+        // One change at a time.
+        try std.testing.expect(runtime.prepareLastSharedTitle(task.durable.id) == null);
+        task.shared_progress = .{};
+    }
+}
+
+test "no title is written into the shared copy while its last message is read, nor that read while one is written" {
+    const allocator = std.testing.allocator;
+    var runtime = try Runtime.init(allocator, 1);
+    defer runtime.deinitStorage();
+    var saved: JustSaved = undefined;
+    try saved.init(&runtime);
+    defer saved.deinit(&runtime);
+    const task = &saved.task;
+    const id = task.durable.id;
+    task.durable.title = @constCast("A name");
+    task.durable.title_by_user = true;
+    task.sharing = .{ .writer = .{ .idle = .{ .since_ms = 0 } } };
+    _ = saved.exported(.{ .failure = .export_size_limit });
+    var effects: TailEffects = .{ .task = task };
+    try std.testing.expect(runtime.syncCheckpointPostprocesses(effects.effects()));
+
+    // One that only waits to be read keeps no title waiting, and does not begin
+    // while that is written.
+    var first = runtime.prepareNextSharedChange(0) orelse return error.NothingAsked;
+    defer first.deinit();
+    try std.testing.expectEqualStrings("A name", first.change.rename.title);
+    try std.testing.expect(runtime.takeWantedSharedTail() == null);
+    try std.testing.expect(runtime.settleSharedChange(&first, .done, 0).durable);
+
+    // While it is read neither the title nor quitting waits for it.
+    const wanted = runtime.takeWantedSharedTail() orelse return error.NothingToRead;
+    task.durable.title = @constCast("Another name");
+    try std.testing.expect(runtime.prepareNextSharedChange(0) == null);
+    try std.testing.expect(runtime.prepareLastSharedTitle(id) == null);
+    try std.testing.expect(runtime.noteSharedTail(id, &wanted.tail, @splat(3)));
+    var prepared = runtime.prepareNextSharedChange(0) orelse return error.NothingAsked;
+    defer prepared.deinit();
+    try std.testing.expectEqualStrings("Another name", prepared.change.rename.title);
+
+    // Another turn was saved by then: it is read once the title is written.
+    var again = task_state.SharedCopyReading.from(allocator, "360:01:02", 6).?;
+    defer again.deinit(allocator);
+    try std.testing.expect(task_policy.noteSharedCopy(allocator, task, &again));
+    task.shared_tail = .of(task.durable.shared.bindingConst().?, &again, 2);
+    try std.testing.expect(runtime.takeWantedSharedTail() == null);
+    try std.testing.expect(runtime.settleSharedChange(&prepared, .done, 0).durable);
+    const next = runtime.takeWantedSharedTail() orelse return error.NothingToRead;
+    try std.testing.expect(runtime.noteSharedTail(id, &next.tail, @splat(6)));
+    try saved.expectOwn("360:01:02", 6, @splat(6));
+}
+
+test "the Tasks take turns to have the last message of their shared copy read" {
+    const allocator = std.testing.allocator;
+    var runtime = try Runtime.init(allocator, 3);
+    defer runtime.deinitStorage();
+    var tasks: [2]task_state.Task = undefined;
+    for (&tasks, [_]u64{ 1, 2 }, [_]usize{ 0, 2 }) |*task, id, slot| {
+        task.* = testModelIntentTask();
+        task.durable.id = id;
+        runtime.tasks[slot] = task;
+    }
+    defer for ([_]usize{ 0, 2 }) |slot| {
+        runtime.tasks[slot] = null;
+    };
+    const tail: task_state.SharedTail = .{ .session_id = "0123456789abcdef01234567".*, .content_id = task_sharing.ContentId.of("240:cd:ef").?, .count = 4, .run_id = null, .before = null };
+    // The first is wanted again right after each answer.
+    tasks[1].shared_tail = tail;
+    for ([_]u64{ 1, 2, 1, 1 }) |expected| {
+        if (tasks[0].shared_tail == null) tasks[0].shared_tail = tail;
+        const wanted = runtime.takeWantedSharedTail() orelse return error.NothingToRead;
+        try std.testing.expectEqual(expected, wanted.task_id);
+        try std.testing.expect(!runtime.noteSharedTail(wanted.task_id, &wanted.tail, null));
+    }
+}
+
+test "a title found in the shared copy becomes the Task's, unless the user has given one meanwhile" {
+    const allocator = std.testing.allocator;
+    for ([_]bool{ false, true }) |renamed| {
+        errdefer std.debug.print("renamed meanwhile: {}\n", .{renamed});
+        var runtime = try Runtime.init(allocator, 1);
+        defer runtime.deinitStorage();
+        var projection: InputTestProjection = .{ .allocator = allocator };
+        const text = projection.effects().text;
+        var task = testModelIntentTask();
+        task.durable.title = (try text.project("The model's", 128, &.{}, 0)).value;
+        defer text.discardPrevious(task.durable.title);
+        task.durable.title_by_user = false;
+        task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+        defer task.durable.shared.deinit(allocator);
+        const binding = task.durable.shared.binding().?;
+        binding.published = true;
+        task.sharing = .{ .writer = .{ .idle = .{ .since_ms = 0 } } };
+        runtime.tasks[0] = &task;
+        defer runtime.tasks[0] = null;
+        const id = task.durable.id;
+
+        var prepared = runtime.prepareNextSharedChange(0) orelse return error.NothingAsked;
+        defer prepared.deinit();
+        try std.testing.expectEqual(.user, prepared.change.rename.yields_to);
+        if (renamed) try runtime.renameTask(id, "The user's", 128, text);
+        const theirs = agent.saved_change.Title.of("Their name", true).?;
+        const settled = runtime.settleSharedChange(&prepared, .{ .titled = theirs }, 0);
+        try std.testing.expectEqualStrings("Their name", settled.titled.?.slice());
+        try std.testing.expectEqual(!renamed, runtime.takeSharedTitle(id, &settled.titled.?, 128, text));
+        try std.testing.expectEqualStrings(if (renamed) "The user's" else "Their name", task.durable.title);
+        try std.testing.expectEqual(renamed, task.durable.title_by_user.?);
+
+        var next = runtime.prepareNextSharedChange(0) orelse {
+            try std.testing.expect(!renamed);
+            try std.testing.expectEqualStrings("Their name", binding.synced.?.title);
+            continue;
+        };
+        defer next.deinit();
+        try std.testing.expect(renamed);
+        try std.testing.expectEqualStrings("The user's", next.change.rename.title);
+        try std.testing.expectEqual(.nobody, next.change.rename.yields_to);
+        try std.testing.expectEqual(null, binding.synced);
     }
 }
 

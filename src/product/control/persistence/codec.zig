@@ -741,6 +741,7 @@ fn writeTask(batch: *Batch, v: wire.TaskWire) !void {
         .workspace_root = b(v.workspace_root),
         .title = b(v.title),
         .title_redacted = boolean(v.title_redacted),
+        .title_by_user = if (v.title_by_user) |value| boolean(value) else sql.Value.null_value,
         .archived = boolean(v.archived),
         .pinned = boolean(v.pinned),
         .permission_profile = t(v.permission_profile),
@@ -806,6 +807,7 @@ fn readTask(row: Record) !wire.TaskWire {
     v.workspace_root = try row.b("workspace_root");
     v.title = try row.b("title");
     v.title_redacted = try row.boolean("title_redacted");
+    v.title_by_user = if (try row.isNull("title_by_user")) null else try row.boolean("title_by_user");
     v.archived = try row.boolean("archived");
     v.pinned = try row.boolean("pinned");
     v.permission_profile = try row.t("permission_profile");
@@ -1113,7 +1115,7 @@ comptime {
     if (std.meta.fields(wire.StateWire).len != 10) @compileError("Review every history SQL field mapping after StateWire changes");
     if (std.meta.fields(wire.TaskFailureWire).len != 3) @compileError("Review every history SQL field mapping after TaskFailureWire changes");
     if (std.meta.fields(wire.WorkspaceWire).len != 9) @compileError("Review every history SQL field mapping after WorkspaceWire changes");
-    if (std.meta.fields(wire.TaskWire).len != 37) @compileError("Review every history SQL field mapping after TaskWire changes");
+    if (std.meta.fields(wire.TaskWire).len != 38) @compileError("Review every history SQL field mapping after TaskWire changes");
     if (std.meta.fields(wire.ModelIntentWire).len != 3) @compileError("Review every history SQL field mapping after ModelIntentWire changes");
     // model_error and environment_fault are nullable typed JSON values read
     // and written with their Run; recovery_source_run_id, execution_loss,
