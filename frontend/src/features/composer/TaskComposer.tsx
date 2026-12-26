@@ -88,6 +88,8 @@ export function TaskComposer({
     select(
       option: Composer["composerModelOption"],
       effort: ReasoningEffort,
+      /** The Task it is chosen in; null for the new Tasks to come. */
+      taskId: string | null,
     ): void;
   };
   /** The files of the conversation and its workspace (app layer). */
@@ -597,7 +599,11 @@ export function TaskComposer({
         }}
         reasoningEffortPending={reasoningEffort.pending}
         onSelectReasoningEffort={(effort) =>
-          void reasoningEffort.select(composerModelOption, effort)
+          void reasoningEffort.select(
+            composerModelOption,
+            effort,
+            newTaskDraftActive ? null : (activeTask?.id ?? null),
+          )
         }
       />
     </>

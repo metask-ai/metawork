@@ -220,14 +220,14 @@ const key_2 = "fedcba9876543210";
 const orphan_key = "00112233aabbccdd";
 
 /// A data directory, its cleaner and one start over it at a time.
-const Site = struct {
+pub const Site = struct {
     temporary: std.testing.TmpDir,
     fixture: Fixture,
     retired: [2][]const u8,
     cleaner: Cleaner,
     records: log.testing.Records = .{ .only = .@"storage.cleanup_failed" },
 
-    fn init(self: *Site) !void {
+    pub fn init(self: *Site) !void {
         self.temporary = std.testing.tmpDir(.{});
         errdefer self.temporary.cleanup();
         try self.fixture.init(&self.temporary);
@@ -235,7 +235,7 @@ const Site = struct {
         self.retired = .{ self.fixture.paths.directory(.updates), self.fixture.paths.directory(.@"builtin-office") };
     }
 
-    fn deinit(self: *Site) void {
+    pub fn deinit(self: *Site) void {
         self.fixture.deinit();
         self.temporary.cleanup();
     }
@@ -272,11 +272,16 @@ const Site = struct {
         try self.stopCleaner(start.control);
     }
 
-    const Saved = struct { session: ?[]const u8 = null, key: ?[]const u8 = null };
+    pub const Saved = struct {
+        session: ?[]const u8 = null,
+        key: ?[]const u8 = null,
+        /// A directory the user chose, in place of an automatic Workspace.
+        chosen: ?[]const u8 = null,
+    };
 
     /// A history whose Tasks, from 1 up, have these checkpoints and
-    /// automatic Workspaces. `failed` adds a Task that could not be read.
-    fn writeHistory(self: *Site, saved: []const Saved, failed: bool) !void {
+    /// Workspaces, from 2 up. `failed` adds a Task that could not be read.
+    pub fn writeHistory(self: *Site, saved: []const Saved, failed: bool) !void {
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -284,7 +289,7 @@ const Site = struct {
         const workspaces = try a.alloc(product_task.history.WorkspaceWire, saved.len + 1);
         workspaces[0] = state.workspaces[0];
         for (saved, workspaces[1..], @constCast(state.tasks), 2..) |entry, *workspace, *task, id| {
-            workspace.* = .{ .id = id, .epoch = 1, .kind = "automatic", .display_name = "Automatic workspace", .visible = false, .recent_order = 0, .canonical_root = if (entry.key) |key|
+            workspace.* = if (entry.chosen) |root| .{ .id = id, .epoch = 1, .kind = "manual", .display_name = "Chosen", .visible = true, .recent_order = id, .canonical_root = root } else .{ .id = id, .epoch = 1, .kind = "automatic", .display_name = "Automatic workspace", .visible = false, .recent_order = 0, .canonical_root = if (entry.key) |key|
                 try std.fs.path.join(a, &.{ self.fixture.paths.automaticWorkspaceSystemRoot().?, key })
             else
                 try std.fmt.allocPrint(a, "{s}-{d}", .{ self.fixture.paths.automaticWorkspaceSystemRoot().?, id }) };
@@ -302,6 +307,7 @@ const Site = struct {
         }
         state.workspaces = workspaces;
         state.next_workspace_id = workspaces.len + 1;
+        state.next_workspace_recent_order = workspaces.len + 1;
         var failures = [_]product_task.history.TaskFailureWire{.{ .task_id = 300, .recent_order = 300, .reason = "payload_checksum" }};
         if (failed) {
             state.failures = &failures;
@@ -345,7 +351,7 @@ const Site = struct {
         return exists(self.fixture.paths.automaticWorkspaceSystemRoot().?, key);
     }
 
-    fn makeFile(root: []const u8, directory: []const u8, name: []const u8) !void {
+    pub fn makeFile(root: []const u8, directory: []const u8, name: []const u8) !void {
         const path = try std.fs.path.join(testing.allocator, &.{ root, directory, name });
         defer testing.allocator.free(path);
         try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
@@ -388,6 +394,20 @@ test "storage cleanup deletes with a Task its long results and its empty Workspa
     try start.start(&site.fixture);
     defer start.stop();
     try site.startCleaner(start.control);
+    // What serves from a Workspace is told before its directory goes.
+    const Served = struct {
+        stopped: std.ArrayList([]const u8) = .empty,
+        fn revoke(context: *anyopaque, root: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.stopped.append(testing.allocator, testing.allocator.dupe(u8, std.fs.path.basename(root)) catch unreachable) catch unreachable;
+        }
+    };
+    var served: Served = .{};
+    defer {
+        for (served.stopped.items) |name| testing.allocator.free(name);
+        served.stopped.deinit(testing.allocator);
+    }
+    start.control.setWorkspaceRevocation(.{ .context = &served, .revoke_fn = Served.revoke });
     // A Session that opens after the start is no one's leftover.
     try site.makeSession(orphan_session);
     try testing.expect(try site.hasSession(session_1) and try site.hasWorkspace(key_1));
@@ -395,6 +415,8 @@ test "storage cleanup deletes with a Task its long results and its empty Workspa
     try start.control.deleteTask(2);
     try testing.expect(!start.control.draftsTaskExists(1) and !start.control.draftsTaskExists(2));
     try site.stopCleaner(start.control);
+    try testing.expectEqual(@as(usize, 2), served.stopped.items.len);
+    for ([_][]const u8{ key_1, key_2 }, served.stopped.items) |key, name| try testing.expectEqualStrings(key, name);
     try testing.expect(!try site.hasSession(session_1) and !try site.hasSession(session_2));
     try testing.expect(!try site.hasWorkspace(key_1));
     // One hidden file is enough to keep a directory.

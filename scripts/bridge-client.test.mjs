@@ -1172,6 +1172,43 @@ test("a model's reasoning effort is set through Models and its two refusals stay
   }
 });
 
+test("a Task's reasoning effort is set for the model it is shown with, and each refusal keeps its reason", async () => {
+  const calls = [];
+  const results = [
+    { accepted: true, taskId: "11", reason: null },
+    { accepted: false, taskId: "11", reason: "model_changed" },
+    { accepted: false, taskId: "11", reason: "persistence_failed" },
+  ];
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return results[calls.length - 1];
+    }),
+  });
+  const kimi = { sourceId: "metask", modelId: "kimi-k3.1-pro" };
+  for (const expected of results)
+    assert.deepEqual(
+      await client.tasks.setReasoningEffort("11", kimi, "low"),
+      expected,
+    );
+  assert.deepEqual(calls[0], {
+    command: "metawork.tasks.setReasoningEffort",
+    payload: { taskId: "11", modelRef: kimi, reasoningEffort: "low" },
+  });
+  for (const malformed of [
+    { accepted: true, taskId: "12", reason: null },
+    { accepted: true, taskId: "11", reason: "model_changed" },
+    { accepted: false, taskId: "11", reason: null },
+    { accepted: false, taskId: "11", reason: "unavailable" },
+    { accepted: true, taskId: "11", reason: null, selectionRevision: "2" },
+  ]) {
+    const rejecting = new BridgeClient({
+      bridge: bridgeWith(async () => malformed),
+    });
+    await assert.rejects(rejecting.tasks.setReasoningEffort("11", kimi, "low"));
+  }
+});
+
 test("Run wire preserves expanded UTF-8 text with JSON escapes", async () => {
   const text = '界\n"'.repeat(52428) + "xxxx";
   assert.equal(new TextEncoder().encode(text).byteLength, 256 * 1024);

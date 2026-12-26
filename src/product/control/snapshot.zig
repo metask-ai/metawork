@@ -431,9 +431,7 @@ pub fn writeReasoningEffort(writer: *std.Io.Writer, value: ?models_contract.Reas
         if (index != 0) try writer.writeByte(',');
         try writer.print("\"{s}\"", .{@tagName(effort)});
     }
-    try writer.writeAll("],\"selected\":");
-    if (view.selected) |effort| try writer.print("\"{s}\"", .{@tagName(effort)}) else try writer.writeAll("null");
-    try writer.writeByte('}');
+    try writer.print("],\"selected\":\"{s}\"}}", .{@tagName(view.selected)});
 }
 
 fn writeVipLock(writer: *std.Io.Writer, value: ?models_contract.VipLock) std.Io.Writer.Error!void {

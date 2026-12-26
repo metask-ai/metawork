@@ -41,6 +41,7 @@ const office_skill_root = @import("app/office_skill_root.zig");
 const app_platform = @import("app/platform.zig");
 const web_site = @import("app/web_site.zig");
 const web_pages = @import("app/web_pages.zig");
+const preview_resource = @import("app/preview_resource.zig");
 const attachment_images = @import("app/attachment_images.zig");
 const instance = @import("metawork_app_instance");
 const instance_lease = @import("app/instance_lease.zig");
@@ -566,7 +567,7 @@ const App = struct {
         control_storage.setFileDeliveryPreparation(.{ .context = self, .prepare_fn = prepareFileDelivery, .validate_path_fn = output_file.validatePath });
         control_storage.setFileEffects(self.platform.fileEffects());
         control_storage.setFileSave(self.platform.fileSave());
-        if (self.platform.web_sites) |sites| control_storage.setWorkspaceRevocation(.{ .context = sites, .revoke_fn = web_site.Sites.revokeWorkspaceContext });
+        control_storage.setWorkspaceRevocation(.{ .context = self, .revoke_fn = workspaceRevoked });
         models_management.setProbeNotifier(.{
             .context = &self.platform,
             .notify_fn = app_platform.Adapter.notifyRequired,
@@ -1155,6 +1156,15 @@ const App = struct {
         return false;
     }
 
+    /// Product no longer lets the Workspace at `root` be read: nothing is
+    /// served from it after this, and no page shows what it served.
+    fn workspaceRevoked(context: *anyopaque, root: []const u8) void {
+        const self: *App = @ptrCast(@alignCast(context));
+        const sites = self.platform.web_sites orelse return;
+        sites.revokeWorkspace(root);
+        if (self.web_pages) |*pages| pages.closeStopped();
+    }
+
     /// Tells the connected Renderer what became of a web page it opened.
     fn emitWebPage(context: *anyopaque, page: u64, news: bridge_api.web_page.Event) void {
         const dispatcher: *bridge_api.Dispatcher = @ptrCast(@alignCast(context));
@@ -1341,6 +1351,7 @@ const App = struct {
                 if (self.inbox) |*coordinator| coordinator.drain();
                 if (self.feedback) |*coordinator| coordinator.drain();
                 if (self.drafts) |*coordinator| coordinator.drain();
+                if (self.web_pages) |*pages| pages.incompleteChanged();
                 self.drainLaunches();
                 if (self.account_coordinator) |coordinator|
                     coordinator.drain();
@@ -2081,13 +2092,14 @@ pub fn run(init: std.process.Init) !void {
     app.migration_data_dir = paths_state.dataDir();
     var settings_state = app_settings.Store.open(std.heap.c_allocator, configs.file(.settings), log_sink);
     app.settings = &settings_state;
-    // HTML outputs in a folder of their Workspace open as local web sites.
-    // Nothing is read or bound until the first one opens.
+    // HTML files open as local web sites. Nothing is read or bound until the
+    // first one opens.
     var web_sites_state: web_site.Sites = undefined;
     web_sites_state.init(std.heap.c_allocator, .{
         .registry = configs.file(.web_sites),
         .ports = web_site.portsFor(app_identity.artifact_kind),
         .log_sink = log_sink,
+        .notifier = .{ .context = &app.platform, .wake_fn = app_platform.Adapter.notifySites },
     });
     defer web_sites_state.deinit();
     app.platform.web_sites = &web_sites_state;
@@ -2109,6 +2121,14 @@ pub fn run(init: std.process.Init) !void {
     defer std.heap.c_allocator.free(inbox_mirror_path);
     app.inbox_mirror_path = inbox_mirror_path;
     app.components_directory = paths_state.directory(.components);
+    // The instance lease is held, so no other launch is showing any of these.
+    const preview_files = fs_engine_state.files(@intFromEnum(fs_clients.Client.previews));
+    const preview_directory: ?std.Io.Dir = data_directories.open(init.io, preview_files, paths_state.directory(.previews), .{}) catch |err| failed: {
+        if (log_sink) |sink| sink.record(.@"error", .@"storage.open_failed", .{ .store = log.literal("previews"), .@"error" = @as(anyerror, err), .origin = log.storageFailureOrigin(err) });
+        break :failed null;
+    };
+    defer if (preview_directory) |directory| directory.close(init.io);
+    if (preview_directory) |directory| _ = preview_files.sweep(init.io, directory, product_control.FilePreviewCopies.prefix);
     app.mcp_configuration_store = if (stores_state.mcp_configuration) |*store| store else null;
 
     // The Application Account coordinator and Dispatcher need stable Product Control addresses before
@@ -2227,6 +2247,11 @@ pub fn run(init: std.process.Init) !void {
         .attachment_store = if (stores_state.attachments) |*store| store else null,
         .file_readers = .{ .decoder = .{ .context = &app.platform, .decode_fn = attachment_images.decode }, .transport = app.completion_transport.transport(), .open_file = output_file.openImageSource, .office_reader = @import("office_reader").read },
         .attachment_images = .{ .context = &app.platform, .decode_fn = attachment_images.decode },
+        .preview_copies = if (preview_directory) |directory| .{
+            .files = preview_files,
+            .dir = directory,
+            .path = paths_state.directory(.previews),
+        } else null,
         .attachment_archive_tool = archive_tool,
         .file_change_store = .{
             .file_store = if (stores_state.file_change) |*store| store else null,
@@ -2334,9 +2359,17 @@ pub fn run(init: std.process.Init) !void {
     dispatcher.stopIngress();
     defer dispatcher.deinit();
     app.dispatcher = &dispatcher;
-    app.web_pages = .{ .runtime = &app.platform.native_runtime, .sink = .{ .context = &dispatcher, .emit_fn = App.emitWebPage } };
+    app.web_pages = .{ .runtime = &app.platform.native_runtime, .sites = &web_sites_state, .sink = .{ .context = &dispatcher, .emit_fn = App.emitWebPage } };
+    app.platform.web_pages = &app.web_pages.?;
     dispatcher.setWebPageHost(app.web_pages.?.host());
     const mode = frontend.mode(init.environ_map);
+    var previews: preview_resource.Resource = .{
+        .dispatcher = &dispatcher,
+        .runtime = &app.platform.native_runtime,
+        .page_origin = bridge_api.policy.developmentPageOrigin(mode),
+    };
+    var preview_address_buffer: [128]u8 = undefined;
+    dispatcher.setPreviewAddresses(try previews.handler().absoluteUrl(&preview_address_buffer));
 
     var icon_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     try runner.runWithOptions(app.app(), .{
@@ -2347,6 +2380,7 @@ pub fn run(init: std.process.Init) !void {
         .bridge = app.bridge(mode),
         .builtin_bridge = app.automation.builtinPolicy(bridge_api.policy.builtin(mode)),
         .js_window_api = false,
+        .web_resource = previews.handler(),
         .security = securityPolicy(app.automation.allowedOrigins(bridge_api.policy.origins(mode))),
     }, init);
 }
@@ -2438,6 +2472,10 @@ test "identity migration runs only in the release build" {
     try std.testing.expectEqual(app_identity.artifact_kind == .release, startup_migrations.len == 1);
 }
 
+test "file preview resource Application test roots" {
+    std.testing.refAllDecls(preview_resource);
+}
+
 test "web pages Application test roots" {
     std.testing.refAllDecls(web_pages);
 }
@@ -2500,7 +2538,7 @@ test "web pages lose only themselves when their process ends, and are gone befor
                 .state => |state| problem = state.problem,
                 .new_window => asked += 1,
                 .download_refused => refused += 1,
-                .released => {},
+                .file_window, .released => {},
             }
         }
     };
@@ -2543,6 +2581,211 @@ test "web pages lose only themselves when their process ends, and are gone befor
     runtime.adoptDialogResults();
     try std.testing.expectEqual(2, Spy.loads);
     try std.testing.expectEqual(0, Spy.beside);
+}
+
+test "web pages show a file only as far as its Workspace allows, and end with it" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const cleanup = @import("app/storage_cleanup.zig");
+    const key = "0123456789abcdef";
+    var data: cleanup.Site = undefined;
+    try data.init();
+    defer data.deinit();
+    var chosen_dir = std.testing.tmpDir(.{});
+    defer chosen_dir.cleanup();
+    const chosen = try chosen_dir.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(chosen);
+    const own = data.fixture.paths.automaticWorkspaceSystemRoot().?;
+    for ([_][]const u8{ "report.html", "other.html", "private.json" }) |name| {
+        try cleanup.Site.makeFile(own, key, name);
+        try chosen_dir.dir.writeFile(io, .{ .sub_path = name, .data = "kept words" });
+    }
+    // Task 1 has a directory MetaWork made for it, Task 2 one the user chose.
+    try data.writeHistory(&.{ .{ .key = key }, .{ .chosen = chosen } }, false);
+    var start: @import("app/stores.zig").testing.Start = undefined;
+    try start.start(&data.fixture);
+    defer start.stop();
+    const control = start.control;
+
+    const harness = try native_sdk.TestHarness().create(allocator, .{});
+    defer harness.destroy(allocator);
+    harness.runtime.options.security = securityPolicy(bridge_api.policy.origins(.release));
+    harness.null_platform.default_app_id = "browser.app";
+    _ = try harness.runtime.createWindow(.{ .id = 1, .label = "main", .source = .html("") });
+    const Browser = struct {
+        var url: [web_site.max_url_bytes]u8 = undefined;
+        var url_len: usize = 0;
+        fn open(_: ?*anyopaque, value: []const u8) !void {
+            @memcpy(url[0..value.len], value);
+            url_len = value.len;
+        }
+    };
+    Browser.url_len = 0;
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var engine: fs_engine.Engine = undefined;
+    engine.init(io);
+    defer engine.deinit();
+    var registry_dir = std.testing.tmpDir(.{});
+    defer registry_dir.cleanup();
+    const registry_path = try registry_dir.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(registry_path);
+    var registry = @import("config_file").testing.file(.web_sites, registry_path);
+    registry.files = engine.files(0);
+    const Seen = struct {
+        states: [8]product_control.FileActionState = undefined,
+        count: usize = 0,
+        /// Which pages were last told to be incomplete.
+        incomplete: [4]bool = @splat(false),
+        released: [2]u64 = undefined,
+        released_count: usize = 0,
+        logged: std.ArrayList(u8) = .empty,
+        mutex: std.Io.Mutex = .init,
+
+        fn active(_: *anyopaque, _: u64) bool {
+            return true;
+        }
+        fn complete(context: *anyopaque, result: product_control.FileActionResult) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.states[self.count] = result.state;
+            self.count += 1;
+        }
+        fn news(context: *anyopaque, page: u64, event: bridge_api.web_page.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (event == .state) self.incomplete[page] = event.state.incomplete;
+            if (event != .released) return;
+            self.released[self.released_count] = page;
+            self.released_count += 1;
+        }
+        fn log_record(context: *anyopaque, _: log.Level, event: log.Event, fields: *const log.Fields) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.mutex.lockUncancelable(std.testing.io);
+            defer self.mutex.unlock(std.testing.io);
+            self.logged.print(std.testing.allocator, "{s} {s}\n", .{ @tagName(event), fields.json() }) catch unreachable;
+        }
+        /// The status a client gets for `name` from the site a page shows.
+        fn status(pages: *web_pages.Pages, index: usize, name: []const u8) !u16 {
+            const url = pages.pages[index].file.?.site.url();
+            var buffer: [web_site.max_url_bytes]u8 = undefined;
+            var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+            defer client.deinit();
+            const result = try client.fetch(.{ .location = .{ .url = try std.fmt.bufPrint(&buffer, "{s}{s}", .{ url[0 .. std.mem.lastIndexOfScalar(u8, url, '/').? + 1], name }) }, .keep_alive = false });
+            return @intFromEnum(result.status);
+        }
+        fn refused(url: []const u8) !void {
+            var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+            defer client.deinit();
+            if (client.fetch(.{ .location = .{ .url = url }, .keep_alive = false })) |_| return error.StillServed else |_| {}
+        }
+    };
+    var seen: Seen = .{};
+    defer seen.logged.deinit(allocator);
+    const log_sink = log.testing.sink(&seen, Seen.log_record);
+    var sites: web_site.Sites = undefined;
+    sites.init(allocator, .{ .registry = registry, .ports = web_site.portsFor(.automation), .log_sink = log_sink });
+    defer sites.deinit();
+    var host: App = .{ .io = io, .main_thread_id = std.Thread.getCurrentId(), .env_map = &env, .frontend_asset_root = "dist", .automation = undefined, .completion_transport = undefined, .platform = app_platform.Adapter.init(io, std.Thread.getCurrentId()) };
+    host.platform.native_runtime = &harness.runtime;
+    host.platform.platform_services = harness.runtime.options.platform.services;
+    host.platform.platform_services.?.open_external_url_fn = Browser.open;
+    host.platform.web_sites = &sites;
+    host.web_pages = .{ .runtime = &host.platform.native_runtime, .sites = &sites, .sink = .{ .context = &seen, .emit_fn = Seen.news } };
+    const pages = &host.web_pages.?;
+    defer pages.closeAll();
+    host.platform.web_pages = pages;
+    control.setFileEffects(host.platform.fileEffects());
+    control.setWorkspaceRevocation(.{ .context = &host, .revoke_fn = App.workspaceRevoked });
+    control.log_sink = log_sink;
+
+    const Open = struct {
+        fn target(task: u64, path: []const u8) product_control.FileTarget {
+            return .{ .workspace = .{ .task_id = task, .workspace_id = task + 1, .workspace_epoch = 1, .path = path } };
+        }
+        fn run(runtime: *product_control.Runtime, watcher: *Seen, page: u64, file: product_control.FileTarget) !product_control.FileActionState {
+            return settle(runtime, watcher, runtime.beginFilePage(page, file, .{ .id = page, .bounds = .{ .x = 0, .y = 0, .width = 400, .height = 600, .scale = 1 } }));
+        }
+        fn settle(runtime: *product_control.Runtime, watcher: *Seen, admission: product_control.Runtime.FileActionAdmission) !product_control.FileActionState {
+            if (admission == .immediate) return admission.immediate;
+            const told = watcher.count;
+            for (0..5000) |_| {
+                runtime.drainFileActions(.{ .context = watcher, .request_active_fn = Seen.active, .complete_fn = Seen.complete });
+                if (watcher.count != told) return watcher.states[told];
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
+            return error.TestTimeout;
+        }
+    };
+    try std.testing.expectEqual(.opened, try Open.run(control, &seen, 1, Open.target(1, "report.html")));
+    try std.testing.expectEqual(.opened, try Open.run(control, &seen, 2, Open.target(2, "report.html")));
+    try std.testing.expectEqual(.opened, try Open.run(control, &seen, 3, Open.target(2, "other.html")));
+    // Task 1's own directory is served whole; the user's gives each page its
+    // one file.
+    for ([_][3]u16{ .{ 200, 200, 200 }, .{ 200, 404, 404 }, .{ 404, 200, 404 } }, 0..) |expected, index| {
+        for ([_][]const u8{ "report.html", "other.html", "private.json" }, expected) |name, status|
+            try std.testing.expectEqual(status, try Seen.status(pages, index, name));
+    }
+    // Pages 2 and 3 are of their Workspace's root and just asked for files
+    // beside them; what page 1 shows may read them. A page's tab is told so
+    // only while it shows the file.
+    const Second = struct {
+        fn at(owner: *web_pages.Pages, url: []const u8, loading: bool) void {
+            owner.navigated(.{ .window_id = 1, .label = web_pages.policies[1].label, .url = url, .loading = loading, .can_go_back = true, .can_go_forward = false });
+        }
+    };
+    pages.incompleteChanged();
+    try std.testing.expectEqualSlices(bool, &.{ false, false, true, true }, &seen.incomplete);
+    const file_url = pages.pages[1].file.?.site.url();
+    Second.at(pages, "https://example.com/", false);
+    try std.testing.expect(!seen.incomplete[2]);
+    // It loads again and asks for nothing: what was told stands until it has
+    // loaded, and goes then.
+    Second.at(pages, file_url, true);
+    try std.testing.expectEqual(200, try Seen.status(pages, 1, "report.html"));
+    pages.incompleteChanged();
+    Second.at(pages, file_url, true);
+    try std.testing.expect(seen.incomplete[2]);
+    Second.at(pages, file_url, false);
+    try std.testing.expect(!seen.incomplete[2]);
+    // A file that is not there is no different.
+    try std.testing.expectEqual(404, try Seen.status(pages, 1, "missing.css"));
+    pages.incompleteChanged();
+    try std.testing.expect(seen.incomplete[2]);
+    // The default browser gets Task 1's file from the very site its page is
+    // on, and the user's as the file it is.
+    try std.testing.expectEqual(.opened, try Open.settle(control, &seen, control.beginFileAction(20, Open.target(1, "report.html"), .open)));
+    try std.testing.expectEqualStrings(pages.pages[0].file.?.site.url(), Browser.url[0..Browser.url_len]);
+    try std.testing.expectEqual(@as(usize, 0), harness.null_platform.open_path_count);
+    Browser.url_len = 0;
+    try std.testing.expectEqual(.opened, try Open.settle(control, &seen, control.beginFileAction(21, Open.target(2, "report.html"), .open)));
+    try std.testing.expectEqual(@as(usize, 0), Browser.url_len);
+    try std.testing.expectEqual(@as(usize, 1), harness.null_platform.open_path_count);
+    try std.testing.expectEqualStrings("browser.app", harness.null_platform.lastOpenedApp().?);
+    // What is no web page is not shown as one, and nothing is outside.
+    try std.testing.expectEqual(.restricted, try Open.run(control, &seen, 4, Open.target(2, "private.json")));
+    try std.testing.expectEqual(.restricted, try Open.run(control, &seen, 5, Open.target(2, "../report.html")));
+    try std.testing.expectEqual(3, harness.null_platform.webview_count);
+
+    var urls: [3][web_site.max_url_bytes]u8 = undefined;
+    var served: [3][]const u8 = undefined;
+    for (&urls, &served, 0..) |*buffer, *url, index| url.* = try std.fmt.bufPrint(buffer, "{s}", .{pages.pages[index].file.?.site.url()});
+    // Task 2 left its file for the web meanwhile: its page goes all the same.
+    pages.navigated(.{ .window_id = 1, .label = web_pages.policies[1].label, .url = "https://example.com/", .can_go_back = true, .can_go_forward = false });
+
+    try control.deleteTask(1);
+    try std.testing.expectEqualSlices(u64, &.{1}, seen.released[0..seen.released_count]);
+    try Seen.refused(served[0]);
+    try std.testing.expectEqual(200, try Seen.status(pages, 1, "report.html"));
+    seen.released_count = 0;
+    try control.removeWorkspace(3);
+    try std.testing.expectEqualSlices(u64, &.{ 2, 3 }, seen.released[0..seen.released_count]);
+    for (served[1..]) |url| try Seen.refused(url);
+    try std.testing.expectEqual(0, harness.null_platform.webview_count);
+    try std.testing.expect(try Open.run(control, &seen, 6, Open.target(2, "report.html")) != .opened);
+
+    // The logs say that sites served and stopped, and nothing of what.
+    try std.testing.expect(std.mem.indexOf(u8, seen.logged.items, "web_site.serving") != null);
+    for ([_][]const u8{ "127.0.0.1", "http", "report", "other", "private", "missing", "incomplete", key, std.fs.path.basename(chosen) }) |secret|
+        try std.testing.expect(std.mem.indexOf(u8, seen.logged.items, secret) == null);
 }
 
 test "Windows window chrome Application test roots" {
@@ -2953,6 +3196,7 @@ test {
     _ = unmade_sessions;
     _ = @import("app/volume.zig");
     _ = @import("app/history_store.zig");
+    _ = @import("app/earlier_reasoning_efforts_test.zig");
     _ = @import("app/message_cache.zig");
     _ = @import("app/system_time_zone.zig");
 }

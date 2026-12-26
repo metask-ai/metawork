@@ -1455,6 +1455,11 @@ function AppContent() {
                       ? taskPanel.openOutputPreview
                       : undefined
                   }
+                  onViewSource={
+                    taskPanel.workspaceFilesAvailable
+                      ? taskPanel.openOutputSource
+                      : undefined
+                  }
                   describe={run.describeFile}
                   filter={outputFilter}
                   onFilterChange={setOutputFilter}

@@ -6,7 +6,8 @@ const commands = @import("commands.zig");
 pub const Mode = enum { release, development };
 
 const release_origins = [_][]const u8{"zero://app"};
-const development_origins = [_][]const u8{ "zero://app", "http://127.0.0.1:5173" };
+const development_page_origin = "http://127.0.0.1:5173";
+const development_origins = [_][]const u8{ "zero://app", development_page_origin };
 pub const product_command_count = commands.product.len;
 
 /// The SDK updater requests the Renderer's update service sends. The SDK
@@ -52,6 +53,15 @@ pub fn builtin(mode: Mode) native_sdk.BridgePolicy {
             .release => &release_builtin_commands,
             .development => &development_builtin_commands,
         },
+    };
+}
+
+/// The origin the interface has beside the packaged one, when a development
+/// server serves it.
+pub fn developmentPageOrigin(mode: Mode) ?[]const u8 {
+    return switch (mode) {
+        .release => null,
+        .development => development_page_origin,
     };
 }
 

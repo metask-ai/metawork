@@ -14,7 +14,7 @@ const ProjectedText = runtime.ProjectedText;
 const growHistory = runtime.growHistory;
 const redactTrackedTextSecrets = runtime.redactTrackedTextSecrets;
 const takeActivityOrder = runtime.takeActivityOrder;
-const takeRunPresentationOrder = runtime.takeRunPresentationOrder;
+const takeRunOutputOrder = runtime.takeRunOutputOrder;
 const toolRouteDigest = runtime.toolRouteDigest;
 const replaceToolFileReferences = runtime.replaceToolFileReferences;
 
@@ -302,7 +302,7 @@ pub fn refreshOutput(run: *task_state.RunRecord, receipt: *const agent.OutputRec
 /// Task's presentation order. A receipt adopted after the Run ended, or a
 /// file the user added, lands at the end of the reply this way too.
 fn outputPlace(task: *task_state.Task, run: *task_state.RunRecord) error{ProjectionCapacity}!task_state.PresentationAnchor {
-    return .{ .after_output_count = run.outputPartCount(), .presentation_order = try takeRunPresentationOrder(task, run) };
+    return .{ .after_output_count = run.outputPartCount(), .presentation_order = try takeRunOutputOrder(task, run) };
 }
 
 pub fn replaceEventFileReferences(

@@ -128,6 +128,7 @@ function scheduleSnapshot(change = () => undefined) {
         modelRef: { sourceId: "metask", modelId: "old-model" },
         sourceGeneration: "1",
         protocol: "anthropic_messages",
+        reasoningEffort: null,
       },
       input: { kind: "text", text: "Review every line", redacted: false },
       recurrence: {

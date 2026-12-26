@@ -2,8 +2,10 @@
 // answers every turn with one short reply and reports whatever input usage
 // the test last asked for, which is what Core decides a compaction by. After
 // `steps <count> <at> <tokens>` the next turn first makes that many Bash
-// calls, and only the call numbered <at> reports <tokens>. After `hold` a turn
-// is reported at once and answered only by `release`.
+// calls, and only the call numbered <at> reports <tokens>. After
+// `refuse summaries` a summary is answered with an error, and between `fail`
+// and `answer` so is every turn. After `hold` a turn is reported at once and
+// answered only by `release`.
 // Each line on stdin is answered with one line: the turns the last turn
 // request carried, in order, and how many summaries were asked for so far.
 // `request` is also told which turns the summary in that request was made of.
@@ -25,6 +27,8 @@ let turns = [];
 let summaries = 0;
 let summarized = [];
 let held = null;
+let refuseSummaries = false;
+let failing = false;
 
 const server = createServer((request, response) => {
   const chunks = [];
@@ -32,6 +36,16 @@ const server = createServer((request, response) => {
   request.on("end", () => {
     const body = Buffer.concat(chunks).toString("utf8");
     const { messages = [], tools = [] } = JSON.parse(body);
+    if (tools.length === 0 && refuseSummaries) {
+      response.writeHead(400, { "content-type": "application/json" });
+      response.end('{"error":{"message":"no summary today"}}');
+      return;
+    }
+    if (tools.length !== 0 && failing) {
+      response.writeHead(400, { "content-type": "application/json" });
+      response.end('{"error":{"message":"no answer today"}}');
+      return;
+    }
     response.writeHead(200, { "content-type": "text/event-stream" });
     if (tools.length === 0) {
       summaries += 1;
@@ -75,6 +89,9 @@ commands.on("line", (line) => {
     for (const answer of held ?? []) answer();
     held = null;
   }
+  if (command === "refuse") refuseSummaries = true;
+  if (command === "fail") failing = true;
+  if (command === "answer") failing = false;
   if (command === "steps") {
     const [count, at, tokens] = values.map(Number);
     steps = { count, at, tokens };

@@ -155,6 +155,8 @@ import {
   type RunView,
   type RunToolLog,
   type RunProcess,
+  type ProcessStep,
+  type ProcessToolKind,
   type ThinkingView,
   processToolKinds,
   type RunFileReferences,
@@ -242,6 +244,7 @@ import {
   type TaskRestoreResult,
   type TaskRunResult,
   type TaskModelSelectionResult,
+  type TaskReasoningEffortResult,
   type ToolView,
   type FileReferenceView,
   type FileDescriptionResult,
@@ -1914,12 +1917,12 @@ function decodeReasoningEffortChoice(
   );
   if (efforts.length < 2 || new Set(efforts).size !== efforts.length)
     fail(`${path}.efforts`, "expected two distinct efforts or more");
-  const selected = nullableEnum(
+  const selected = enumValue(
     choice.selected,
     `${path}.selected`,
     reasoningEfforts,
-  ) as ReasoningEffort | null;
-  if (selected !== null && !efforts.includes(selected))
+  ) as ReasoningEffort;
+  if (!efforts.includes(selected))
     fail(`${path}.selected`, "expected one of the offered efforts");
   return { efforts, selected };
 }
@@ -2338,6 +2341,19 @@ function sourceSide(value: unknown, path: string): number {
     fail(path, "invalid image dimension");
   return value as number;
 }
+/** Where the Host serves what a preview hands over: under the origin its
+ * WebView gives the interface's own assets, on either platform. */
+const previewAddress =
+  /^(?:https:\/\/native-sdk-app\.localhost|zero:\/\/app)\/preview\/[a-f0-9]{48}$/;
+
+function handedOver(entry: Record<string, unknown>, path: string) {
+  const address = stringValue(entry.address, `${path}.address`);
+  const version = stringValue(entry.version, `${path}.version`);
+  if (!previewAddress.test(address) || !/^[a-f0-9]{16}$/.test(version))
+    fail(path, "invalid preview address");
+  return { address, version };
+}
+
 export function decodeFilePreview(value: unknown): FilePreviewResponse {
   const raw = record(value, "$");
   const hasImage = Object.hasOwn(raw, "image");
@@ -2371,12 +2387,13 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
   ] as const);
   const reason = hasReason
     ? enumValue(item.reason, "$.reason", [
+        "capacity",
         "image_limit",
         "animated_image",
       ] as const)
     : undefined;
-  if (reason && state !== "unsupported")
-    fail("$.reason", "reason requires unsupported preview");
+  if (reason && state !== (reason === "capacity" ? "error" : "unsupported"))
+    fail("$.reason", "reason does not go with this preview state");
   const content = stringValue(item.content, "$.content");
   const truncated = booleanValue(item.truncated, "$.truncated");
   const redacted = booleanValue(item.redacted, "$.redacted");
@@ -2386,13 +2403,12 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
   ) {
     const path = `$.${kind}`;
     const entry = object(item[kind], path, [
-      "token",
+      "address",
+      "version",
       "mediaType",
       "sizeBytes",
-      "chunkBytes",
       "securityEpoch",
     ]);
-    const token = stringValue(entry.token, `${path}.token`);
     const mediaType = enumValue(
       entry.mediaType,
       `${path}.mediaType`,
@@ -2400,9 +2416,6 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
     );
     const sizeBytes = Number(
       positiveU64WireId(entry.sizeBytes, `${path}.sizeBytes`),
-    );
-    const chunkBytes = Number(
-      positiveU64WireId(entry.chunkBytes, `${path}.chunkBytes`),
     );
     const securityEpoch = positiveU64WireId(
       entry.securityEpoch,
@@ -2412,13 +2425,16 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
       content !== "" ||
       truncated ||
       redacted ||
-      !/^[a-f0-9]{48}$/.test(token) ||
       sizeBytes < (kind === "video" ? 16 : 12) ||
-      sizeBytes > maxPreviewPlaybackBytes ||
-      chunkBytes !== 262143
+      sizeBytes > maxPreviewPlaybackBytes
     )
       fail(path, `invalid ${kind} preview descriptor`);
-    return { token, mediaType, sizeBytes, chunkBytes, securityEpoch };
+    return {
+      ...handedOver(entry, path),
+      mediaType,
+      sizeBytes,
+      securityEpoch,
+    };
   }
   const video = hasVideo
     ? playback("video", ["video/mp4"] as const)
@@ -2427,16 +2443,15 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
   let image: FilePreviewResponse["image"];
   if (hasImage) {
     const entry = object(item.image, "$.image", [
-      "token",
+      "address",
+      "version",
       "mediaType",
       "sizeBytes",
       "width",
       "height",
       "original",
-      "chunkBytes",
       "securityEpoch",
     ]);
-    const token = stringValue(entry.token, "$.image.token");
     const mediaType = enumValue(entry.mediaType, "$.image.mediaType", [
       "image/png",
       "image/jpeg",
@@ -2444,9 +2459,6 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
     ] as const);
     const sizeBytes = Number(
       positiveU64WireId(entry.sizeBytes, "$.image.sizeBytes"),
-    );
-    const chunkBytes = Number(
-      positiveU64WireId(entry.chunkBytes, "$.image.chunkBytes"),
     );
     const width = positiveNumber(entry.width, "$.image.width");
     const height = positiveNumber(entry.height, "$.image.height");
@@ -2479,22 +2491,19 @@ export function decodeFilePreview(value: unknown): FilePreviewResponse {
       content !== "" ||
       truncated ||
       redacted ||
-      !/^[a-f0-9]{48}$/.test(token) ||
       sizeBytes > maxPreviewImageBytes ||
-      chunkBytes !== 262143 ||
       !Number.isInteger(width) ||
       !Number.isInteger(height) ||
       !bounded
     )
       fail("$.image", "invalid bounded original-image descriptor");
     image = {
-      token,
+      ...handedOver(entry, "$.image"),
       mediaType,
       sizeBytes,
       width,
       height,
       original,
-      chunkBytes,
       securityEpoch,
     };
   }
@@ -2604,40 +2613,6 @@ export function decodeMediaThumbnail(value: unknown): MediaThumbnailResponse {
     },
   };
 }
-export function decodePreviewChunk(value: unknown) {
-  const raw = record(value, "$");
-  const state = enumValue(raw.state, "$.state", [
-    "ready",
-    "stale_security",
-    "restricted",
-    "expired",
-    "error",
-  ] as const);
-  if (state !== "ready") {
-    object(value, "$", ["state"]);
-    return { state };
-  }
-  const item = object(value, "$", [
-    "state",
-    "token",
-    "offset",
-    "bytes",
-    "dataBase64",
-  ]);
-  const token = stringValue(item.token, "$.token");
-  const offset = Number(wireId(item.offset, "$.offset"));
-  const bytes = Number(positiveU64WireId(item.bytes, "$.bytes"));
-  const dataBase64 = stringValue(item.dataBase64, "$.dataBase64");
-  if (
-    !/^[a-f0-9]{48}$/.test(token) ||
-    !Number.isSafeInteger(offset) ||
-    bytes > 262143 ||
-    dataBase64.length !== Math.ceil(bytes / 3) * 4 ||
-    !/^[A-Za-z0-9+/]+={0,2}$/.test(dataBase64)
-  )
-    fail("$", "invalid preview image chunk");
-  return { state, token, offset, bytes, dataBase64 };
-}
 export function decodePreviewRelease(
   value: unknown,
   generation: string,
@@ -2712,6 +2687,7 @@ function decodeToolEntry(
     "name",
     "mcpToolName",
     "connectorNamespace",
+    "approvalRequestId",
     "input",
     "progress",
     "content",
@@ -2785,6 +2761,10 @@ function decodeToolEntry(
       item.connectorNamespace === null
         ? null
         : nonEmptyString(item.connectorNamespace, `${path}.connectorNamespace`),
+    approvalRequestId: nullableWireId(
+      item.approvalRequestId,
+      `${path}.approvalRequestId`,
+    ),
     input: stringValue(item.input, `${path}.input`),
     progress: stringValue(item.progress, `${path}.progress`),
     content: stringValue(item.content, `${path}.content`),
@@ -3129,11 +3109,7 @@ function decodeModelError(value: unknown, path: string): RunModelError | null {
       item.retryAfterMs === null
         ? null
         : u64WireInteger(item.retryAfterMs, `${path}.retryAfterMs`),
-    // None when nothing was sent, and then no server answered.
-    attempts:
-      status === null
-        ? u64WireInteger(item.attempts, `${path}.attempts`)
-        : positiveU64WireId(item.attempts, `${path}.attempts`),
+    attempts: u64WireInteger(item.attempts, `${path}.attempts`),
     truncated: booleanValue(item.truncated, `${path}.truncated`),
     hostRedacted: booleanValue(item.hostRedacted, `${path}.hostRedacted`),
     hostTruncated: booleanValue(item.hostTruncated, `${path}.hostTruncated`),
@@ -3144,6 +3120,8 @@ function decodeModelError(value: unknown, path: string): RunModelError | null {
   };
   if (BigInt(result.attempts) > 4294967295n)
     fail(`${path}.attempts`, "expected u32");
+  if (result.attempts === "0" && result.httpStatus !== null)
+    fail(`${path}.attempts`, "an answered request was attempted");
   if (!result.message && !result.hostRedacted && !result.hostTruncated)
     fail(`${path}.message`, "expected model failure message");
   return result;
@@ -3415,8 +3393,11 @@ function processAnchor(value: unknown, path: string) {
   return n;
 }
 
-/** The tool a process line names, and the connector it belongs to. */
-function decodeProcessTool(tool: Record<string, unknown>, path: string) {
+/** The step a process line names, and the connector its tool belongs to. */
+function decodeProcessStep(
+  tool: Record<string, unknown>,
+  path: string,
+): ProcessStep {
   const kind = enumValue(tool.kind, path, processToolKinds);
   const connectorNamespace =
     tool.connectorNamespace === null
@@ -3425,10 +3406,21 @@ function decodeProcessTool(tool: Record<string, unknown>, path: string) {
   if (connectorNamespace !== null && kind !== "mcp")
     fail(path, "only a connector's tool has a connector");
   return {
+    order: positiveU64WireId(tool.order, path),
     kind,
     target: tool.target === null ? null : stringValue(tool.target, path),
     connectorNamespace,
   };
+}
+
+function decodeToolCounts(value: unknown, path: string) {
+  const counts: Partial<Record<ProcessToolKind, number>> = {};
+  for (const [key, count] of Object.entries(record(value, path))) {
+    const kind = enumValue(key, path, processToolKinds);
+    counts[kind] = nonNegativeNumber(count, path);
+    if (counts[kind] === 0) fail(path, "expected a nonempty tool category");
+  }
+  return counts;
 }
 
 function decodeRunProcess(value: unknown, path: string): RunProcess {
@@ -3445,9 +3437,11 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
       "firstOrder",
       "lastOrder",
       "tools",
+      "completed",
+      "changedFiles",
+      "lastTool",
       "failed",
       "thinking",
-      "firstTool",
       "thinkingElapsedMs",
       "unfinished",
       "runningCount",
@@ -3461,20 +3455,42 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
     )
       fail(p, "process segments must follow activity order");
     previous = BigInt(lastOrder);
-    const tools: RunProcess["segments"][number]["tools"] = {};
-    for (const [key, count] of Object.entries(record(s.tools, p))) {
-      const kind = enumValue(key, p, processToolKinds);
-      tools[kind] = nonNegativeNumber(count, p);
-      if (tools[kind] === 0) fail(p, "expected a nonempty tool category");
-    }
+    const tools = decodeToolCounts(s.tools, p);
     const toolCount = Object.values(tools).reduce((sum, n) => sum + n, 0);
-    const firstTool =
-      s.firstTool === null
+    const completed = decodeToolCounts(s.completed, p);
+    const changedFiles = arrayValue(s.changedFiles, p, (value, at) => {
+      const file = object(value, at, ["kind", "path"]);
+      return {
+        kind: enumValue(file.kind, at, ["write", "edit"] as const),
+        path: nonEmptyString(file.path, at),
+      };
+    });
+    const last =
+      s.lastTool === null
         ? null
-        : decodeProcessTool(
-            object(s.firstTool, p, ["kind", "target", "connectorNamespace"]),
-            p,
-          );
+        : object(s.lastTool, p, [
+            "order",
+            "kind",
+            "target",
+            "connectorNamespace",
+            "state",
+          ]);
+    const lastTool =
+      last === null
+        ? null
+        : {
+            ...decodeProcessStep(last, p),
+            state: enumValue(last.state, p, [
+              "running",
+              "completed",
+              "failed",
+            ] as const),
+          };
+    /** A step of this group: within its orders, of a kind it counts. */
+    const belongs = (step: ProcessStep) =>
+      BigInt(step.order) >= BigInt(firstOrder) &&
+      BigInt(step.order) <= BigInt(lastOrder) &&
+      Boolean(tools[step.kind]);
     const failed = nonNegativeNumber(s.failed, p);
     const unfinished = nonNegativeNumber(s.unfinished, p);
     const thinking = nonNegativeNumber(s.thinking, p);
@@ -3483,10 +3499,29 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
       failed + unfinished > toolCount ||
       (!thinking && (thinkingElapsedMs !== "0" || !toolCount)) ||
       toolCount > 20 ||
-      (firstTool === null) !== (toolCount === 0) ||
-      (firstTool && !tools[firstTool.kind])
+      (lastTool === null) !== (toolCount === 0) ||
+      (lastTool &&
+        (!belongs(lastTool) || (lastTool.state === "failed" && !failed)))
     )
       fail(p, "invalid process group");
+    if (
+      processToolKinds.some(
+        (kind) => (completed[kind] ?? 0) > (tools[kind] ?? 0),
+      ) ||
+      Object.values(completed).reduce((sum, n) => sum + n, 0) >
+        toolCount - failed
+    )
+      fail(p, "more steps succeeded than the group holds");
+    if (
+      changedFiles.length > 2 ||
+      (changedFiles.length &&
+        (["write", "edit"] as const).some(
+          (kind) =>
+            changedFiles.filter((file) => file.kind === kind).length !==
+            (completed[kind] ?? 0),
+        ))
+    )
+      fail(p, "changed files must be named together or not at all");
     const r =
       s.running === null
         ? null
@@ -3501,18 +3536,14 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
       r === null
         ? null
         : {
-            ...decodeProcessTool(r, p),
-            order: positiveU64WireId(r.order, p),
+            ...decodeProcessStep(r, p),
             startedAtMs: decodeSubmittedAtUnixMs(r.startedAtMs, p),
           };
     const runningCount = nonNegativeNumber(s.runningCount, p);
     if (
       runningCount > toolCount ||
       (running === null) !== (runningCount === 0) ||
-      (running &&
-        (BigInt(running.order) < BigInt(firstOrder) ||
-          BigInt(running.order) > BigInt(lastOrder) ||
-          !tools[running.kind]))
+      (running && !belongs(running))
     )
       fail(p, "invalid running tool");
     return {
@@ -3523,7 +3554,9 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
       failed,
       unfinished,
       thinking,
-      firstTool,
+      completed,
+      changedFiles,
+      lastTool,
       thinkingElapsedMs,
       runningCount,
       running,
@@ -5430,6 +5463,7 @@ function decodeTask(
     "permissionReviewStartedAtUnixMs",
     "binding",
     "modelIntent",
+    "reasoningEffort",
     "modelSelectionAvailability",
     "mcpAuthority",
     "skillCatalog",
@@ -5513,6 +5547,11 @@ function decodeTask(
             ] as const),
           };
         })();
+  const reasoningEffort = nullableEnum(
+    item.reasoningEffort,
+    `${path}.reasoningEffort`,
+    reasoningEfforts,
+  ) as ReasoningEffort | null;
   const modelSelectionAvailability = enumValue(
     item.modelSelectionAvailability,
     `${path}.modelSelectionAvailability`,
@@ -6071,6 +6110,7 @@ function decodeTask(
     permissionReviewStartedAtUnixMs,
     binding,
     modelIntent,
+    reasoningEffort,
     modelSelectionAvailability,
     mcpAuthority,
     skillCatalog: decodeSkillCatalog(item.skillCatalog, `${path}.skillCatalog`),
@@ -6213,6 +6253,7 @@ function decodeScheduledTask(value: unknown, path: string): ScheduledTaskView {
     "modelRef",
     "sourceGeneration",
     "protocol",
+    "reasoningEffort",
   ]);
   const bindingStatus = enumValue(
     bindingRoot.status,
@@ -6234,6 +6275,11 @@ function decodeScheduledTask(value: unknown, path: string): ScheduledTaskView {
       `${path}.binding.protocol`,
       protocols,
     ),
+    reasoningEffort: nullableEnum(
+      bindingRoot.reasoningEffort,
+      `${path}.binding.reasoningEffort`,
+      reasoningEfforts,
+    ) as ReasoningEffort | null,
   };
   if (
     typeof item.input !== "object" ||
@@ -9706,6 +9752,23 @@ export function decodeTaskApprovalModeResult(
     taskId,
     approvalRevision: null,
     reason: enumValue(item.reason, "$.reason", taskApprovalModeReasons),
+  };
+}
+export function decodeTaskReasoningEffortResult(
+  value: unknown,
+  expectedTaskId: string,
+): TaskReasoningEffortResult {
+  const item = object(value, "$", ["accepted", "taskId", "reason"]);
+  const taskId = positiveWireId(item.taskId, "$.taskId");
+  if (taskId !== expectedTaskId) fail("$.taskId", "response identity mismatch");
+  if (booleanValue(item.accepted, "$.accepted")) {
+    if (item.reason !== null) fail("$.reason", "expected null");
+    return { accepted: true, taskId, reason: null };
+  }
+  return {
+    accepted: false,
+    taskId,
+    reason: enumValue(item.reason, "$.reason", taskModelSelectionReasons),
   };
 }
 export function decodeTaskModelSelectionResult(

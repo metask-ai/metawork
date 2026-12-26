@@ -32,8 +32,8 @@ pub const ModelError = struct {
     truncated: bool,
 
     pub fn init(value: View) error{InvalidModelError}!ModelError {
-        // No attempt: Core refused before it sent anything, so nobody answered.
-        if (value.run_id == 0 or (value.attempts == 0 and value.http_status != null) or value.message.len == 0)
+        // Zero attempts: Core left the Run's input out, and no service answered.
+        if (value.run_id == 0 or value.message.len == 0 or (value.attempts == 0 and value.http_status != null))
             return error.InvalidModelError;
         return .{
             .run_id = value.run_id,
@@ -191,9 +191,9 @@ test "ModelError rejects missing Run message or attempt facts" {
     var value: ModelError.View = .{ .run_id = 0, .category = .unknown, .message = "valid", .retry = .unknown, .attempts = 1 };
     try std.testing.expectError(error.InvalidModelError, ModelError.init(value));
     value.run_id = 1;
-    // None only when nothing was sent, and then nobody answered.
     value.attempts = 0;
-    value.http_status = 500;
+    try std.testing.expectEqual(@as(u32, 0), (try ModelError.init(value)).view().attempts);
+    value.http_status = 400;
     try std.testing.expectError(error.InvalidModelError, ModelError.init(value));
     value.attempts = 1;
     value.http_status = null;

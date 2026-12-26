@@ -237,7 +237,7 @@ pub fn build(b: *std.Build) void {
     web_sites_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-web-sites", .root_module = test_modules.app, .filters = &.{"web site"} })).step);
     const web_pages_step = b.step("test-web-pages", "Run the Task panel's web pages: their views, policy and Bridge requests");
     web_pages_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-web-pages", .root_module = test_modules.app, .filters = &.{"web pages"} })).step);
-    web_pages_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-web-pages-bridge", .root_module = test_modules.bridge, .filters = &.{ "web page", "Dispatcher validates authority", "external link validation" } })).step);
+    web_pages_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-web-pages-bridge", .root_module = test_modules.bridge, .filters = &.{ "web page", "Dispatcher validates authority", "external link validation", "Output action Bridge" } })).step);
     const drafts_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-product-drafts", .root_module = test_modules.product_drafts }));
     const drafts_step = b.step("test-drafts", "Run the drafts format, the Application drafts store and coordinator, and the drafts Bridge commands");
     drafts_step.dependOn(&drafts_tests.step);
@@ -823,6 +823,8 @@ pub fn build(b: *std.Build) void {
             b.step("test-product-task-policy", "Run Product Task outcome and feedback policy tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_terminal)
             b.step("test-product-task-terminal", "Run the Run terminal legality rules").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == test_modules.product_task_view)
+            b.step("test-product-task-view", "Run Product Task view encoding tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_execution)
             b.step("test-product-task-execution", "Run Product Task executor and terminal publication tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_control_account_projection)
@@ -952,10 +954,11 @@ pub fn build(b: *std.Build) void {
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_image_metadata })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.metawork_audio_format })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.bridge, .filters = &.{"file preview"} })).step);
+    file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-file-preview", .root_module = test_modules.app, .filters = &.{"file preview"} })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_file_preview })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_file_target })).step);
     file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_media_source })).step);
-    file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_runtime, .filters = &.{ "file preview", "File Preview" } })).step);
+    file_preview_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_modules.product_control_runtime, .filters = &.{ "file preview", "File Preview", "both media tiers" } })).step);
     for ([_]*std.Build.Module{ test_modules.bridge, test_modules.product_task_view, test_modules.product_task_runtime, test_modules.product_control_runtime }) |module| {
         product_views_step.dependOn(&b.addRunArtifact(b.addTest(.{
             .root_module = module,
@@ -1508,6 +1511,14 @@ pub fn build(b: *std.Build) void {
         .optimize = test_modules.app.optimize,
     });
     stored_formats_module.addImport("app_settings", app_settings_module);
+    const web_site_registry_module = b.createModule(.{
+        .root_source_file = b.path("src/app/web_site_registry.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    for ([_][]const u8{ "metawork_fs_contract", "metawork_log_contract", "config_file" }) |name|
+        web_site_registry_module.addImport(name, existingImport(test_modules.app, name));
+    stored_formats_module.addImport("app_web_site_registry", web_site_registry_module);
     stored_formats_module.addImport("metawork_product_memory", existingImport(test_modules.app, "metawork_product_memory"));
     stored_formats_module.addImport("product_models_providers", test_modules.models_providers);
     stored_formats_module.addImport("product_models_runtime", test_modules.models_runtime);
@@ -1603,8 +1614,8 @@ pub fn build(b: *std.Build) void {
     ));
     single_instance_step.dependOn(&instance_launch_tests.step);
     artifacts.tests.step.dependOn(&instance_launch_tests.step);
-    // TEMPORARY, NOT FOR MERGE: AgentCore's development bundle carries no UBSan
-    // runtime, so Windows keeps Zig's own (agentcore_bundle.useBundledUbsan).
+    if (app_target.os.tag == .windows)
+        agentcore_bundle.useBundledUbsan(b, &.{ modules.agent_session, test_modules.agent_session });
 }
 
 fn addRendererWireGenerator(b: *std.Build) void {
@@ -3236,6 +3247,7 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     file_preview.addImport("product_control_file_target", file_target);
+    file_preview.addImport("metawork_fs_contract", app_fs_contract);
     const media_source = b.createModule(.{
         .root_source_file = b.path("src/product/control/media_source.zig"),
         .target = target,
@@ -3995,6 +4007,9 @@ fn wireAgentCore(
     product_control.addImport("metawork_product_attachment", product_attachment);
     product_control.addImport("metawork_product_workspace", product_workspace);
     product_control.addImport("metawork_product_skill", product_skill);
+    product_control.addImport("metawork_product_models", models);
+    product_control.addImport("metawork_product_models_contract", models_contract);
+    product_control.addImport("product_schedule_persistence", product_schedule_persistence);
 
     const bridge = b.createModule(.{
         .root_source_file = b.path("src/bridge.zig"),

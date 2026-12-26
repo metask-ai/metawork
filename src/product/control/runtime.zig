@@ -927,6 +927,18 @@ pub const ScheduledTaskDefinitionInput = struct {
     local_recurrence: ?ScheduledTaskLocalRecurrence = null,
     approval_mode: ApprovalMode,
     timezone: ?ScheduledTaskTimeZone = null,
+    reasoning_effort: ScheduledTaskEffort = .unsaid,
+};
+
+/// Where a plan's effort comes from.
+pub const ScheduledTaskEffort = union(enum) {
+    /// The plan's own while its model stays; for a new plan or another model,
+    /// the one last chosen for that model.
+    unsaid,
+    /// Picked on the page. It is no choice for new Tasks.
+    picked: models_contract.ReasoningEffort,
+    /// The one of the Run that makes the plan, with its model.
+    run: models_contract.KeptReasoningEffort,
 };
 
 pub const WorkspaceAuthorization = product_workspace.Authorization;
@@ -1034,6 +1046,9 @@ pub const Configuration = struct {
     /// The platform image decoder. Attachment staging and File Preview's
     /// derived previews both decode with it, on their own workers.
     attachment_images: product_attachment.ImagePreparation = .{},
+    /// Where checked images, video and audio are copied for the interface to
+    /// load. Borrowed; it outlives Product Control.
+    preview_copies: ?FilePreviewCopies = null,
     attachment_archive_tool: ?AttachmentArchiveTool = null,
     schedule_notifier: ScheduleNotifier = .{},
     run_notifier: RunNotifier = .{},
@@ -1681,6 +1696,7 @@ pub const McpApproval = control_ports.McpApproval;
 pub const McpHostOutcome = control_ports.McpHostOutcome;
 pub const FileSavePort = control_ports.FileSave;
 pub const FileSaveInput = control_ports.FileSaveInput;
+pub const PageBounds = control_ports.PageBounds;
 pub const FileActionCancel = enum { pending_cancelled, job_cancelling, committed, not_found };
 pub const FileActionState = file_action.State;
 pub const FileActionResult = struct { completion_id: u64, state: FileActionState, committed: bool = false };
@@ -1714,7 +1730,6 @@ pub const FileChangesPage = task_runtime.FileChangesPage;
 /// carries a remaining record, so this bounds the work, not the history.
 pub const tool_page_source_bytes: usize = 256 * 1024;
 pub const DirectoryEntry = file_preview.DirectoryEntry;
-pub const file_preview_chunk_bytes = file_preview.media_chunk_bytes;
 pub const max_file_preview_media = file_preview.max_media_slots;
 pub const file_preview_scan_bytes = 256 * 1024;
 
@@ -1731,7 +1746,27 @@ pub const FilePreviewMedia = struct {
     /// The original's upright size when this image is the Host's fit of an
     /// original past the WebView limits; null when it is the original.
     original: ?@import("metawork_image_pixels").Size = null,
+    /// Of the content: the same content has the same one.
+    version: u64,
 };
+/// One image, video or audio file between its read and its release.
+pub const PreviewMediaSlot = struct {
+    taken: file_preview.Taken,
+    security_epoch: u64,
+    overlap: usize,
+    scanned: usize = 0,
+    /// A worker is writing its copy.
+    copying: bool = false,
+    announced: bool = false,
+    /// Handed over to be played.
+    settled: bool = false,
+    cancelled: bool = false,
+    media_type: []const u8 = "",
+    created_at: std.Io.Timestamp,
+};
+pub const FilePreviewCopies = file_preview.Copies;
+/// Where one load of a preview's copy finds it.
+pub const FilePreviewCopy = struct { path: []const u8, media_type: []const u8 };
 pub const FileDescription = file_preview.Description;
 
 comptime {
@@ -2110,17 +2145,7 @@ pub const Runtime = struct {
     attachment_lane: *attachment_staging.Lane,
     preview_executor: *executor_impl.Executor,
     preview_lane: *file_preview.Lane,
-    preview_media: [file_preview.max_media_slots]?struct {
-        taken: file_preview.Taken,
-        security_epoch: u64,
-        overlap: usize,
-        scanned: usize = 0,
-        next_offset: usize = 0,
-        announced: bool = false,
-        cancelled: bool = false,
-        created_at: std.Io.Timestamp,
-        touched_at: std.Io.Timestamp,
-    } = @splat(null),
+    preview_media: [file_preview.max_media_slots]?PreviewMediaSlot = @splat(null),
     file_change_store: ?*file_change_store.FileStore,
     file_change_executor: ?*executor_impl.Executor,
     file_change_lane: ?*file_change_io.Lane,
@@ -2349,6 +2374,7 @@ pub const Runtime = struct {
             .context = configuration.change_notifier.context,
             .wake_fn = configuration.change_notifier.wake,
         }, filePreviewExecutor(preview_executor), configuration.attachment_images);
+        preview_lane.copies = configuration.preview_copies;
         var preview_lane_owned = true;
         errdefer if (preview_lane_owned) {
             preview_lane.stopAdmission();
@@ -2541,6 +2567,7 @@ pub const Runtime = struct {
     const workspaceLocation = control_files.workspaceLocation;
     pub const beginFileAction = control_files.beginFileAction;
     const registrationLocation = control_files.registrationLocation;
+    pub const beginFilePage = control_files.beginFilePage;
     pub const beginOutputRegistration = control_files.beginOutputRegistration;
     const revalidateFileAction = control_files.revalidateFileAction;
     const revalidateFileLocation = control_files.revalidateFileLocation;
@@ -2587,7 +2614,7 @@ pub const Runtime = struct {
     pub const drainFilePreviewCompletions = control_files.drainFilePreviewCompletions;
     const filePreviewCredentialOverlap = control_files.filePreviewCredentialOverlap;
     pub const releaseFilePreview = control_files.releaseFilePreview;
-    pub const readFilePreviewMedia = control_files.readFilePreviewMedia;
+    pub const filePreviewCopy = control_files.filePreviewCopy;
     pub const hasFilePreviews = control_files.hasFilePreviews;
     pub const hasFilePreviewMedia = control_files.hasFilePreviewMedia;
     const enqueueFileChangeDiff = control_files.enqueueFileChangeDiff;
@@ -4248,7 +4275,7 @@ pub const Runtime = struct {
         allow_unowned_automatic: bool,
         project: TaskInitialProject,
     ) Error!u64 {
-        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .new_task);
+        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, null, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .new_task);
         errdefer prepared.rollback(self);
         const created_project = project == .workspace and try self.workspace.ensureProjectEntry(workspace_id, expected_workspace_epoch);
         errdefer if (created_project) {
@@ -4470,7 +4497,7 @@ pub const Runtime = struct {
         try self.validateProject(project_id);
         const manual = workspace.manual;
         const facts = self.workspace.facts(manual.workspace_id) orelse return error.UnknownWorkspace;
-        var created = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, selection, catalog, skills, .{ .interactive = approval }, false, .handoff);
+        var created = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, selection, null, catalog, skills, .{ .interactive = approval }, false, .handoff);
         const id = created.id();
         const plan = plan: {
             errdefer created.rollback(self);
@@ -4499,6 +4526,9 @@ pub const Runtime = struct {
         workspace_id: u64,
         expected_workspace_epoch: u64,
         model_selection: NewTaskModelSelectionInput,
+        /// A plan's own effort. Null starts at the one last chosen for the
+        /// model, copied here: later choices elsewhere leave the Task alone.
+        plan_effort: ?models_contract.KeptReasoningEffort,
         expected_skill_catalog_revision: ?[]const u8,
         expected_skill_selection_revision: ?u64,
         permission: TaskPermissionRequest,
@@ -4580,6 +4610,7 @@ pub const Runtime = struct {
             .protocol = execution_input.target.protocol,
             .model = execution_input.target.model,
             .model_ref = model_selection.target,
+            .reasoning_effort = plan_effort orelse self.custom_providers.lastReasoningEffort(model_selection.target),
             .source_generation = model_selection.expected_source_generation,
             .credential_generation = credential_generation,
             .approval = permission,
@@ -5467,7 +5498,40 @@ pub const Runtime = struct {
         // writer decides whether that write may start.
         const gate = self.history_writer.gate(.model_intent);
         if (gate == .busy) return error.TaskBusy;
-        const revision = try self.task_runtime.prepareModelIntent(task_id, input.expected_selection_revision, input.target);
+        const revision = try self.task_runtime.prepareModelIntent(task_id, input.expected_selection_revision, input.target, self.custom_providers.lastReasoningEffort(input.target));
+        try self.commitPreparedModelIntent(gate);
+        return revision;
+    }
+
+    /// Commits the effort a person chose in a Task for `target`, the model of
+    /// its next Run, and nothing else: no other Task and no plan sees it. It
+    /// becomes the one last chosen for that model, which new Tasks start with.
+    // guard: reentry-root
+    pub fn selectTaskReasoningEffort(self: *Runtime, task_id: u64, target: models_contract.ModelRef, effort: models_contract.ReasoningEffort) Error!void {
+        return self.selectTaskReasoningEffortUnrecorded(task_id, target, effort) catch |err| {
+            self.recordCommandRejected(.select_model, err, task_id);
+            return err;
+        };
+    }
+
+    fn selectTaskReasoningEffortUnrecorded(self: *Runtime, task_id: u64, target: models_contract.ModelRef, effort: models_contract.ReasoningEffort) Error!void {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        self.syncLifecycle();
+        const gate = self.history_writer.gate(.model_intent);
+        if (gate == .busy) return error.TaskBusy;
+        // Task says first whether the model is still its own: an effort for
+        // the model just left is refused, whatever that one offers.
+        try self.task_runtime.prepareReasoningEffort(task_id, target, effort);
+        if (!self.custom_providers.offersReasoningEffort(target, effort)) {
+            _ = self.task_runtime.settleModelIntent(.failed);
+            return error.ModelSelectionChanged;
+        }
+        try self.commitPreparedModelIntent(gate);
+    }
+
+    /// Writes what `task_runtime` holds prepared, and settles it by what the
+    /// write came to.
+    fn commitPreparedModelIntent(self: *Runtime, gate: history_writer.Gate) Error!void {
         var rollback = true;
         defer if (rollback) {
             _ = self.task_runtime.settleModelIntent(.failed);
@@ -5484,16 +5548,14 @@ pub const Runtime = struct {
             },
             .busy, .outcome_unknown => unreachable,
         }
-        const settled_task_id = self.task_runtime.settleModelIntent(.committed).?;
-        std.debug.assert(settled_task_id == task_id);
+        const installed = self.task_runtime.settleModelIntent(.committed).?;
         rollback = false;
-        self.rememberTaskModelPreference(task_id);
+        self.rememberInstalledModelIntent(installed);
         self.bumpRevision();
-        return revision;
     }
 
-    /// Remembers the effort a Metask model is chosen at. Every Task's next
-    /// Run on that model uses it; a Run underway keeps its own.
+    /// Remembers the effort a Metask model was last chosen at outside a Task:
+    /// the next new Task on it starts there. No Task that exists sees it.
     pub fn setModelReasoningEffort(
         self: *Runtime,
         target: models_contract.ModelRef,
@@ -5505,10 +5567,19 @@ pub const Runtime = struct {
         return result;
     }
 
-    /// The effort Models remembers for the model a Task's next Run uses.
+    /// The effort the menu shows selected in a Task and its next Run uses;
+    /// null when the model of that Run offers no choice.
     pub fn taskReasoningEffort(self: *Runtime, task_id: u64) ?models_contract.ReasoningEffort {
         const facts = self.task_runtime.modelFacts(task_id) orelse return null;
-        return self.custom_providers.reasoningEffortToApply(facts.next_model orelse return null);
+        return self.custom_providers.reasoningEffortToApply(facts.next_model orelse return null, self.task_runtime.reasoningEffortChoice(task_id));
+    }
+
+    /// Models remembers a confirmed choice for the Tasks that come after. The
+    /// Task's own stands whether or not that is saved.
+    pub fn rememberInstalledModelIntent(self: *Runtime, installed: task_runtime.Runtime.InstalledModelIntent) void {
+        const effort = installed.effort orelse return self.rememberTaskModelPreference(installed.task_id);
+        const facts = self.task_runtime.modelFacts(installed.task_id) orelse return;
+        _ = self.custom_providers.setReasoningEffort(facts.next_model orelse return, effort);
     }
 
     pub fn rememberTaskModelPreference(self: *Runtime, task_id: u64) void {
@@ -7792,7 +7863,9 @@ pub const Runtime = struct {
         query: task_runtime.ProjectionAuthorityQuery,
     ) task_runtime.ProjectionAuthority {
         const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.observeTaskRecoveryAuthority(query);
+        var authority = self.observeTaskRecoveryAuthority(query);
+        authority.reasoning_effort = self.taskReasoningEffort(query.task_id);
+        return authority;
     }
 
     /// MCP is applying its configuration, and no Session is restored or
@@ -7823,6 +7896,7 @@ pub const Runtime = struct {
                 self.checkpoint_store_health.load(.acquire) == .ready,
             .execution_admission = if (binding == .blocked) .unavailable else .available,
             .workspace_identity_exact = workspace.identity_exact,
+            .workspace_root = control_files.rootKindOf(workspace.kind),
             .automatic_owner_exact = workspace.automatic_owner_exact,
             // What the Agent answers. Whether a full Runtime with an idle
             // Session to yield is enough is Task's to read.
@@ -8485,6 +8559,8 @@ pub const Runtime = struct {
         };
         switch (outcome) {
             .committed => if (removed_workspace) |*removed| {
+                // Before the directory goes: what still serves from it stops.
+                if (self.workspace_revocation) |revocation| revocation.revoke_fn(revocation.context, removed.record.canonical_root);
                 if (self.cleanup_port) |port| port.remove_workspace_fn(port.context, removed.record.canonical_root);
                 std.debug.assert(self.skill.unregisterWorkspace(
                     workspace_id,
@@ -10514,6 +10590,10 @@ pub const TestSupport = if (builtin.is_test) struct {
     pub const officeOpen = @import("file_readers.zig").testOfficeOpen;
     pub const attachment_images = product_attachment.testing;
     pub const viewFixture = testRuntime;
+    /// The same working Run 7 of Task 3, on a store of the caller's.
+    pub const workingFixture = testRuntimeWith;
+    pub const applyWorkingEvent = applyProcessFixture;
+    pub const recordAnswerFixture = recordAnswer;
 
     pub fn snapshotProgress(control: *const Runtime) struct { id: u64, produced: usize } {
         return .{ .id = control.snapshot.plan.id, .produced = control.snapshot.plan.produced };
@@ -10612,12 +10692,19 @@ pub const TestSupport = if (builtin.is_test) struct {
         return control.containsKnownCredential(text);
     }
 
+    /// Where a test sees what previews hand over.
+    pub const PreviewCopyDirectory = file_preview.testing.CopyDirectory;
+
+    pub fn setPreviewCopies(control: *Runtime, copies: ?FilePreviewCopies) void {
+        control.preview_lane.copies = copies;
+    }
+
     pub fn invalidatePreviewSecurity(control: *Runtime) void {
         control.invalidateProjectionSecurity();
     }
     pub fn expirePreview(control: *Runtime, id: u64) void {
         for (&control.preview_media) |*entry| if (entry.*) |*image| {
-            if (image.taken.completion.completion_id == id) image.touched_at = image.touched_at.subDuration(.fromMilliseconds(16000));
+            if (image.taken.completion.completion_id == id) image.created_at = image.created_at.subDuration(.fromMilliseconds(31_000));
         };
     }
     pub const maximumFixture = maximumProjectionFixture;
@@ -10824,6 +10911,14 @@ pub const TestSupport = if (builtin.is_test) struct {
             default_revision,
             catalog_generation,
         );
+        control.finishModelsCommitNoFail();
+    }
+
+    /// The account's next catalog, as the service sends it.
+    pub fn refreshMetaskCatalogResponse(control: *Runtime, response_body: []const u8) !void {
+        const principal = try std.testing.allocator.dupe(u8, control.modelsView().providers[0].principal_ref);
+        defer std.testing.allocator.free(principal);
+        try std.testing.expectEqual(models_contract.ModelsError.none, try models_aggregate.TestSupport.refreshMetaskCatalogResponse(&control.custom_providers, principal, response_body));
         control.finishModelsCommitNoFail();
     }
 
@@ -15526,6 +15621,7 @@ test "ManageScheduledTasks creates, lists, changes, pauses and deletes through t
         .cap = .auto_review,
         .source_id = binding.model_ref.source_id,
         .model_id = binding.model_ref.model_id,
+        .reasoning_effort = .low,
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -15548,6 +15644,8 @@ test "ManageScheduledTasks creates, lists, changes, pauses and deletes through t
     const stored = product_schedule.testing.item(&control.schedule, task.id).?;
     try std.testing.expectEqual(@as(?u64, 1_797_469_200), stored.next_run_at_unix_seconds);
     try std.testing.expectEqual(product_schedule.PermissionProfile.auto_review, control.schedule.itemView(task.id).?.permission_profile);
+    // The Run's own effort goes with its model.
+    try std.testing.expectEqual(@as(?models_contract.KeptReasoningEffort, .low), (try control.schedule.bindingAt(task.id, task.revision)).reasoning_effort);
 
     const listed = try scheduled_task_requests.perform(&control, a, run, try Call.request(a, "{\"action\":\"list\"}"));
     try std.testing.expectEqual(@as(usize, 1), listed.listed.len);
@@ -15566,6 +15664,7 @@ test "ManageScheduledTasks creates, lists, changes, pauses and deletes through t
     try std.testing.expectEqual(@as(?u16, 600), moved.task.schedule.minute);
     try std.testing.expectEqual(task.revision + 1, moved.task.revision);
     try std.testing.expectEqual(@as(?u64, 1_797_472_800), product_schedule.testing.item(&control.schedule, task.id).?.next_run_at_unix_seconds);
+    try std.testing.expectEqual(@as(?models_contract.KeptReasoningEffort, .low), (try control.schedule.bindingAt(task.id, moved.task.revision)).reasoning_effort);
     // The same call again names a revision that is gone.
     try std.testing.expectEqual(tool.Refusal.changed, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, moved_json))).refused.reason);
     try std.testing.expectEqual(tool.Refusal.not_found, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, "{\"action\":\"delete\",\"id\":\"99\",\"revision\":\"1\"}"))).refused.reason);
@@ -18487,10 +18586,10 @@ test "a connector's tool carries the name its server gives it, matched by its ca
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
     defer parsed.deinit();
     const segment = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object.get("process").?.object.get("segments").?.array.items[0].object;
-    inline for (.{ .{ "firstTool", "qa__stamp" }, .{ "running", longest } }) |expected| {
+    inline for (.{ .{ "running", longest }, .{ "lastTool", null } }) |expected| {
         const tool = segment.get(expected[0]).?.object;
         try std.testing.expectEqualStrings("mcp", tool.get("kind").?.string);
-        try std.testing.expectEqualStrings(expected[1], tool.get("target").?.string);
+        if (@as(?[]const u8, expected[1])) |name| try std.testing.expectEqualStrings(name, tool.get("target").?.string) else try std.testing.expect(tool.get("target").? == .null);
         try std.testing.expectEqualStrings("demo", tool.get("connectorNamespace").?.string);
     }
 }
@@ -18555,12 +18654,11 @@ test "a connector tool's name hides a credential, also one learned while it wait
     try std.testing.expectEqual(0, run.pending_mcp_tool_names.capacity);
 }
 
-test "45 continuous tools expose the running call in the third compact group" {
+test "45 continuous calls are one group that says what they did and what runs" {
     var limits = testLimits();
     limits.max_history_bytes = 1024 * 1024;
     var control = try testRuntimeWithLimits(limits, .{});
     defer control.deinit();
-    // The leading thinking block shares the first group without consuming a tool slot.
     try applyProcessFixture(&control, "{\"thinking_chunk\":\"choose\"}");
     for (1..45) |i| try applyLongRunTool(&control, 3, 7, i, "ok", false);
     try applyProcessFixture(&control, "{\"tool_start\":{\"id\":\"last\",\"name\":\"Edit\",\"input\":\"{\\\"file_path\\\":\\\"x.md\\\"}\"}}");
@@ -18570,21 +18668,227 @@ test "45 continuous tools expose the running call in the third compact group" {
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
     defer parsed.deinit();
     const segments = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object.get("process").?.object.get("segments").?.array.items;
-    try std.testing.expectEqual(3, segments.len);
-    for (segments, 0..) |segment, i| {
-        const group = segment.object;
-        try std.testing.expectEqual(if (i == 2) @as(i64, 4) else 20, group.get("tools").?.object.get("read").?.integer);
-        try std.testing.expectEqual(@intFromBool(i == 0), group.get("thinking").?.integer);
-        try std.testing.expectEqualStrings("read", group.get("firstTool").?.object.get("kind").?.string);
-        try std.testing.expectEqual(@intFromBool(i == 2), group.get("runningCount").?.integer);
-        if (i != 2) try std.testing.expect(group.get("running").? == .null);
+    try std.testing.expectEqual(1, segments.len);
+    const group = segments[0].object;
+    try std.testing.expectEqualStrings("1", group.get("firstOrder").?.string);
+    try std.testing.expectEqualStrings("46", group.get("lastOrder").?.string);
+    try std.testing.expectEqual(1, group.get("thinking").?.integer);
+    try std.testing.expectEqual(44, group.get("tools").?.object.get("read").?.integer);
+    try std.testing.expectEqual(1, group.get("tools").?.object.get("edit").?.integer);
+    try std.testing.expectEqual(44, group.get("completed").?.object.get("read").?.integer);
+    try std.testing.expect(group.get("completed").?.object.get("edit") == null);
+    try std.testing.expectEqualStrings("running", group.get("lastTool").?.object.get("state").?.string);
+    try std.testing.expectEqual(1, group.get("runningCount").?.integer);
+    const running = group.get("running").?.object;
+    try std.testing.expectEqualStrings("46", running.get("order").?.string);
+    try std.testing.expectEqualStrings("x.md", running.get("target").?.string);
+}
+
+/// One finished call, with the files its result names.
+fn applyStep(control: *Runtime, id: []const u8, name: []const u8, input: []const u8, files: []const []const u8, failed: bool) !void {
+    const Reference = struct { locator: struct { workspace_path: []const u8 }, title: []const u8 = "", kind: []const u8 = "file" };
+    var references: [4]Reference = undefined;
+    for (files, references[0..files.len]) |path, *reference| reference.* = .{ .locator = .{ .workspace_path = path } };
+    const start = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .tool_start = .{ .id = id, .name = name, .input = input } }, .{});
+    defer std.testing.allocator.free(start);
+    try applyProcessFixture(control, start);
+    const result = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .tool_result = .{ .id = id, .name = name, .input = input, .content = "done", .is_error = failed, .elapsed_ms = 1, .file_refs = references[0..files.len] } }, .{});
+    defer std.testing.allocator.free(result);
+    try applyProcessFixture(control, result);
+}
+
+/// The one Run's groups as the Renderer reads them.
+fn expectProcessGroups(control: *Runtime, expected: []const struct { completed: []const u8, changed: []const u8, last: []const u8 }) !void {
+    var storage: [128 * 1024]u8 = undefined;
+    const view = try control.writeViewFixture(&storage, .{ .task_id = 3 });
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
+    defer parsed.deinit();
+    const segments = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object.get("process").?.object.get("segments").?.array.items;
+    try std.testing.expectEqual(expected.len, segments.len);
+    for (segments, expected) |segment, group| {
+        inline for (.{ .{ "completed", group.completed }, .{ "changedFiles", group.changed } }) |field| {
+            const actual = try std.json.Stringify.valueAlloc(std.testing.allocator, segment.object.get(field[0]).?, .{});
+            defer std.testing.allocator.free(actual);
+            try std.testing.expectEqualStrings(field[1], actual);
+        }
+        const last = segment.object.get("lastTool").?.object;
+        var storage_last: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(group.last, try std.fmt.bufPrint(&storage_last, "{s} {s}", .{ last.get("kind").?.string, last.get("state").?.string }));
     }
-    const last = segments[2].object;
-    try std.testing.expectEqualStrings("42", last.get("firstOrder").?.string);
-    try std.testing.expectEqualStrings("46", last.get("lastOrder").?.string);
-    try std.testing.expectEqual(1, last.get("tools").?.object.get("edit").?.integer);
-    try std.testing.expectEqualStrings("46", last.get("running").?.object.get("order").?.string);
-    try std.testing.expectEqualStrings("x.md", last.get("running").?.object.get("target").?.string);
+}
+
+test "a process group counts what succeeded, a file once, and says how its last call ended" {
+    var control = try testRuntime();
+    defer control.deinit();
+    // The page is written, checked, corrected twice and read again.
+    try applyStep(&control, "write", "Write", "{}", &.{"page.html"}, false);
+    try applyStep(&control, "check", "Bash", "{\"command\":\"check\"}", &.{}, true);
+    try expectProcessGroups(&control, &.{.{ .completed = "{\"write\":1}", .changed = "[{\"kind\":\"write\",\"path\":\"page.html\"}]", .last = "bash failed" }});
+    try applyStep(&control, "edit-1", "Edit", "{}", &.{"page.html"}, false);
+    try applyStep(&control, "edit-2", "Edit", "{}", &.{"page.html"}, false);
+    try applyStep(&control, "read-1", "Read", "{}", &.{"page.html"}, false);
+    try applyStep(&control, "read-2", "Read", "{}", &.{"page.html"}, false);
+    try applyStep(&control, "again", "Bash", "{\"command\":\"check\"}", &.{}, false);
+    try applyStep(&control, "style", "Edit", "{}", &.{"style.css"}, false);
+    // A change that failed changed nothing.
+    try applyStep(&control, "failed", "Edit", "{}", &.{"other.css"}, true);
+    const two = "[{\"kind\":\"write\",\"path\":\"page.html\"},{\"kind\":\"edit\",\"path\":\"style.css\"}]";
+    try expectProcessGroups(&control, &.{.{ .completed = "{\"write\":1,\"read\":1,\"bash\":1,\"edit\":1}", .changed = two, .last = "edit failed" }});
+    // Past two files only their number is told.
+    try applyStep(&control, "third", "Edit", "{}", &.{"third.css"}, false);
+    try expectProcessGroups(&control, &.{.{ .completed = "{\"write\":1,\"read\":1,\"bash\":1,\"edit\":2}", .changed = "[]", .last = "edit completed" }});
+}
+
+test "a process group names no changed file it cannot name whole" {
+    for ([_][]const []const u8{ &.{}, &.{ "a.css", "b.css" }, &.{"SECRET-KEY.css"}, &.{"d/" ** 512 ++ "x"} }) |files| {
+        var control = try testRuntime();
+        defer control.deinit();
+        try applyStep(&control, "named", "Write", "{}", &.{"page.html"}, false);
+        try applyStep(&control, "unnamed", "Edit", "{}", files, false);
+        try expectProcessGroups(&control, &.{.{ .completed = "{\"write\":1,\"edit\":1}", .changed = "[]", .last = "edit completed" }});
+    }
+}
+
+test "many groups of long paths stop naming files at their budget and still tell their number" {
+    var limits = testLimits();
+    limits.max_history_bytes = 8 * 1024 * 1024;
+    limits.max_snapshot_bytes = (Limits{}).max_snapshot_bytes;
+    limits.max_file_ref_field_bytes = 8192;
+    var control = try testRuntimeWithLimits(limits, .{});
+    defer control.deinit();
+    const long = "d" ** 1000;
+    const groups = 300;
+    for (0..groups * 2) |index| {
+        var id: [16]u8 = undefined;
+        var path: [1024]u8 = undefined;
+        try applyStep(&control, try std.fmt.bufPrint(&id, "write-{d}", .{index}), "Write", "{}", &.{try std.fmt.bufPrint(&path, "{s}/{d}", .{ long, index })}, false);
+    }
+    // Every two calls follow a text of their own.
+    for (control.testTaskSlots()[0].?.durable.runs[0].?.tools, 0..) |*slot, index| if (slot.*) |*tool| {
+        tool.after_output_count = @intCast(index / 2);
+    };
+    const storage = try std.testing.allocator.alloc(u8, 4 * 1024 * 1024);
+    defer std.testing.allocator.free(storage);
+    const view = try control.writeViewFixture(storage, .{ .task_id = 3 });
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, view, .{});
+    defer parsed.deinit();
+    const process = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object.get("process").?;
+    const segments = process.object.get("segments").?.array.items;
+    try std.testing.expectEqual(groups, segments.len);
+    var named: usize = 0;
+    var bytes: usize = 0;
+    for (segments, 0..) |segment, index| {
+        try std.testing.expectEqual(2, segment.object.get("completed").?.object.get("write").?.integer);
+        const files = segment.object.get("changedFiles").?.array.items;
+        if (files.len == 0) continue;
+        // Both or none, and never one after a group that went without.
+        try std.testing.expectEqual(2, files.len);
+        try std.testing.expectEqual(named, index);
+        named += 1;
+        for (files) |file| bytes += file.object.get("path").?.string.len;
+    }
+    try std.testing.expect(named > 0 and named < groups);
+    try std.testing.expect(bytes <= task_test_view.run_changed_file_source_bytes);
+    const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, process, .{});
+    defer std.testing.allocator.free(encoded);
+    try std.testing.expect(encoded.len < 256 * 1024);
+}
+
+test "a file handed over divides no process group" {
+    var control = try testRuntime();
+    defer control.deinit();
+    const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
+    try applyStep(&control, "write", "Write", "{}", &.{"page.html"}, false);
+    var delivered = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"deliver\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"verified\",\"is_error\":false}}");
+    defer delivered.deinit();
+    try attachTestReceipts(&delivered, &.{try testOutputReceipt(1, "page.html", 10, .file)});
+    try control.applyEvent(&delivered);
+    try std.testing.expect(run.outputs.items[0].anchor != null);
+    try applyStep(&control, "after", "Read", "{}", &.{"notes.md"}, false);
+    try expectProcessGroups(&control, &.{.{ .completed = "{\"write\":1,\"deliver_file\":1,\"read\":1}", .changed = "[{\"kind\":\"write\",\"path\":\"page.html\"}]", .last = "read completed" }});
+}
+
+/// An answered request of the Run, recorded before its call is reported; the
+/// call is the one `applyStep` reports under the same id.
+fn recordAnswer(control: *Runtime, request_id: u64, state: task_test_state.UiRecordState, call: []const u8, tool: []const u8, arguments: []const u8) *UiRecord {
+    const task = control.testTaskSlots()[0].?;
+    const run = &task.durable.runs[0].?;
+    var record: UiRecord = .{ .request_id = request_id, .run_id = run.id, .order = run.next_activity_order, .kind = .permission, .state = state, .answered_by = if (state == .unanswered) null else .user };
+    run.next_activity_order += 1;
+    var request = testPermissionRequest(tool, arguments);
+    request.tool_call_id = call;
+    task_testing.fillUiRecord(&record, request, &.{});
+    const slot = &task.durable.ui_history[task.durable.ui_history_next];
+    slot.* = record;
+    task.durable.ui_history_next += 1;
+    task.durable.ui_history_count += 1;
+    return &slot.*.?;
+}
+
+test "a call names the request that asked about it, whatever another call looks like" {
+    var control = try testRuntime();
+    defer control.deinit();
+    const long = "{\"file_path\":\"page.html\",\"content\":\"" ++ "x" ** 2048;
+    const check = "{\"command\":\"check\"}";
+    // A batch asks about each of its calls before the first one starts. The
+    // record keeps the start of the arguments, which both writes share.
+    _ = recordAnswer(&control, 11, .allowed_once, "one", "Write", long ++ "a\"}");
+    _ = recordAnswer(&control, 12, .denied, "two", "Bash", check);
+    _ = recordAnswer(&control, 13, .allowed_once, "three", "Bash", check);
+    // From before a record kept its call: nothing is inferred.
+    recordAnswer(&control, 14, .allowed_once, "four", "Bash", check).tool_call = null;
+    // A write like the first one that nobody asked about comes before it.
+    try applyStep(&control, "unasked", "Write", long ++ "b\"}", &.{}, false);
+    try applyStep(&control, "one", "Write", long ++ "a\"}", &.{}, false);
+    try applyStep(&control, "two", "Bash", check, &.{}, true);
+    try applyStep(&control, "three", "Bash", check, &.{}, false);
+    try applyStep(&control, "four", "Bash", check, &.{}, false);
+    try expectStepRequests(&control, &.{ null, "11", "12", "13", null });
+}
+
+test "a call the conversation says did not run is no part of the work around it" {
+    for ([_]task_test_state.UiRecordState{ .denied, .denied_session, .unanswered }) |refusal| for ([_]bool{ true, false }) |refused_first| {
+        var control = try testRuntime();
+        defer control.deinit();
+        const check = "{\"command\":\"check\"}";
+        _ = recordAnswer(&control, 21, if (refused_first) refusal else .allowed_once, "one", "Bash", check);
+        _ = recordAnswer(&control, 22, if (refused_first) .allowed_once else refusal, "two", "Bash", check);
+        // Both are reported, the refused one as failed.
+        try applyStep(&control, "one", "Bash", check, &.{}, refused_first);
+        try applyStep(&control, "two", "Bash", check, &.{}, !refused_first);
+        try expectStepRequests(&control, &.{ "21", "22" });
+        try expectProcessGroups(&control, &.{.{ .completed = "{\"bash\":1}", .changed = "[]", .last = "bash completed" }});
+    };
+    // A call asked about again goes by the last answer.
+    for ([_][2]task_test_state.UiRecordState{ .{ .allowed_once, .denied }, .{ .denied, .allowed_once } }) |answers| {
+        var control = try testRuntime();
+        defer control.deinit();
+        const ran = answers[1] == .allowed_once;
+        for (answers, 24..) |answer, id| _ = recordAnswer(&control, id, answer, "one", "Bash", "{}");
+        try applyStep(&control, "one", "Bash", "{}", &.{}, !ran);
+        try expectStepRequests(&control, &.{"25"});
+        if (ran) try expectProcessGroups(&control, &.{.{ .completed = "{\"bash\":1}", .changed = "[]", .last = "bash completed" }}) else try expectProcessGroups(&control, &.{});
+    }
+    // One recorded before its call was kept counts as any that failed.
+    var control = try testRuntime();
+    defer control.deinit();
+    recordAnswer(&control, 23, .denied, "one", "Bash", "{}").tool_call = null;
+    try applyStep(&control, "one", "Bash", "{}", &.{}, true);
+    try expectProcessGroups(&control, &.{.{ .completed = "{}", .changed = "[]", .last = "bash failed" }});
+}
+
+/// The request each call of the one Run names, in the order of the calls.
+fn expectStepRequests(control: *Runtime, expected: []const ?[]const u8) !void {
+    const storage = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(storage);
+    const page = try control.writeProcessPage(storage, 3, 7, 0, null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, page.json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(expected.len, parsed.value.array.items.len);
+    for (expected, parsed.value.array.items) |request, entry| {
+        const actual = entry.object.get("approvalRequestId").?;
+        if (request) |id| try std.testing.expectEqualStrings(id, actual.string) else try std.testing.expect(actual == .null);
+    }
 }
 
 fn expectBashProcessGroups(control: *Runtime, expected_counts: []const i64, expected_approvals: usize) !void {
@@ -18732,7 +19036,7 @@ test "tool started after a classified final stays after the answer" {
     var storage: [96 * 1024]u8 = undefined;
     const snapshot = try control.writeViewFixture(&storage, .{ .task_id = 3 });
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"segments\":[{\"afterOutputCount\":1,") != null);
-    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"firstTool\":{\"kind\":\"read\",\"target\":null,\"connectorNamespace\":null}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"lastTool\":{\"order\":\"1\",\"kind\":\"read\",\"target\":null,\"connectorNamespace\":null,\"state\":\"running\"}") != null);
 }
 
 test "tools reserve the continued output slot before a withheld suffix becomes visible" {
@@ -18775,7 +19079,7 @@ test "thinking uses chunk clocks and anchors before a continued final response" 
     defer parsed.deinit();
     const group = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items[0].object.get("process").?.object.get("segments").?.array.items[0].object;
     try std.testing.expectEqual(0, group.get("afterOutputCount").?.integer);
-    try std.testing.expect(group.get("firstTool").? == .null);
+    try std.testing.expect(group.get("lastTool").? == .null);
     try std.testing.expectEqualStrings("5000", group.get("thinkingElapsedMs").?.string);
     const run = &control.testTaskSlots()[0].?.durable.runs[0].?;
     try std.testing.expectEqual(@as(?u64, 5000), run.thinking.items[0].elapsed_ms);
@@ -21558,7 +21862,7 @@ test "Bash presentation interprets only bounded known evidence and sanitizes dec
             named.order = std.math.maxInt(u64);
             named.after_output_count = std.math.maxInt(u32);
             var writer = std.Io.Writer.fixed(&storage);
-            try task_test_view.writeToolPageEntry(&writer, control.liveViewText().task(), &named, true);
+            try task_test_view.writeToolPageEntry(&writer, control.liveViewText().task(), &named, std.math.maxInt(u64), true);
             try std.testing.expect(writer.end <= tool_snapshot_overhead + json_string_expansion * (named.id.len + named.name.len +
                 named.mcp_tool_name.?.len + named.input.len + named.progress.len + named.content.len));
         }
@@ -23130,15 +23434,19 @@ test "file preview plays a generated MP4 output by its content and rejects malfo
     defer std.testing.allocator.free(root);
     const io = std.testing.io;
     const path = "clip.mp4";
-    const bytes = try std.testing.allocator.alloc(u8, file_preview_chunk_bytes + 17);
+    const bytes = try std.testing.allocator.alloc(u8, file_preview_scan_bytes + 17);
     defer std.testing.allocator.free(bytes);
     @memset(bytes, 'a');
     @memcpy(bytes[0..16], "\x00\x00\x00\x10ftypisom\x00\x00\x00\x00");
     try tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+    var copies: file_preview.testing.CopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
     try testImagePreviewRuntime(control, root);
     defer control.deinit();
+    control.preview_lane.copies = copies.copies();
     var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"generated-video\",\"name\":\"GenerateVideo\",\"input\":\"{}\",\"content\":\"{}\",\"is_error\":false,\"elapsed_ms\":1}}");
     defer envelope.deinit();
     try attachTestReceipts(&envelope, &.{try testOutputReceipt(5, path, bytes.len, .video)});
@@ -23151,10 +23459,7 @@ test "file preview plays a generated MP4 output by its content and rejects malfo
     try capture.wait(control);
     try std.testing.expectEqual(FilePreviewState.ready, capture.state);
     try std.testing.expectEqualStrings("video/mp4", capture.image.?.media_type);
-    const first = try control.readFilePreviewMedia(2, 0);
-    try std.testing.expectEqualSlices(u8, bytes[0..file_preview_chunk_bytes], first);
-    const rest = try control.readFilePreviewMedia(2, first.len);
-    try std.testing.expectEqualSlices(u8, bytes[first.len..], rest);
+    try expectPreviewCopy(control, 2, "video/mp4", bytes);
     try std.testing.expect(control.releaseFilePreview(2));
 
     bytes[4] = 'b';
@@ -23232,10 +23537,14 @@ test "file preview describes and delivers a delivered video in place and leaves 
     defer std.testing.allocator.free(root);
     const bytes = "\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2 SECRET-KEY is never read to describe";
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "clip.mp4", .data = bytes });
+    var copies: file_preview.testing.CopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
     try testImagePreviewRuntime(control, root);
     defer control.deinit();
+    control.preview_lane.copies = copies.copies();
     try recordTestOutput(control, @splat(3), "clip.mp4");
     const output: FileTarget = .{ .output = .{ .task_id = 3, .run_id = 7, .id = @splat(3) } };
     var capture: PreviewTestCapture = .{};
@@ -23276,10 +23585,14 @@ test "file preview describes and delivers audio in its own type, as an output an
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
+    var copies: file_preview.testing.CopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
     try testImagePreviewRuntime(control, root);
     defer control.deinit();
+    control.preview_lane.copies = copies.copies();
     try recordTestOutput(control, @splat(3), "speech.bin");
     const targets = [_]FileTarget{
         .{ .output = .{ .task_id = 3, .run_id = 7, .id = @splat(3) } },
@@ -23304,7 +23617,7 @@ test "file preview describes and delivers audio in its own type, as an output an
         try capture.wait(control);
         try std.testing.expectEqual(FilePreviewState.ready, capture.state);
         try std.testing.expectEqualStrings(sample[0], capture.image.?.media_type);
-        try std.testing.expectEqualStrings(sample[1], try control.readFilePreviewMedia(id, 0));
+        try expectPreviewCopy(control, id, sample[0], sample[1]);
         try std.testing.expect(control.releaseFilePreview(id));
     };
     // Delivering it scans every byte it holds.
@@ -23420,10 +23733,14 @@ test "file preview derives a thumbnail and fits an original past the limits, sca
     std.mem.writeInt(u16, jpeg[7..9], 6016, .big);
     std.mem.writeInt(u16, jpeg[9..11], 6016, .big);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = &jpeg ++ "trailer SECRET-KEY" });
+    var copies: file_preview.testing.CopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
     try initTestRuntimeWithLimits(control, testLimits(), .{ .attachment_images = .{ .decode_fn = Decoder.decode } });
     defer control.deinit();
+    control.preview_lane.copies = copies.copies();
     try bindTestImageWorkspace(control, root);
 
     var thumbnail: PreviewTestCapture = .{};
@@ -23448,8 +23765,11 @@ test "file preview derives a thumbnail and fits an original past the limits, sca
     try std.testing.expectEqual(@as(u32, 2880), fit.height);
     try std.testing.expectEqual(@as(u32, 6016), fit.original.?.width);
     try std.testing.expectEqualStrings("image/jpeg", fit.media_type);
-    const first = try control.readFilePreviewMedia(fit.id, 0);
-    try std.testing.expect(std.mem.startsWith(u8, first, "\xff\xd8\xff"));
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const encoded = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, (try control.filePreviewCopy(fit.id, &path)).path, std.testing.allocator, .limited(1024 * 1024));
+    defer std.testing.allocator.free(encoded);
+    try std.testing.expectEqual(fit.size_bytes, encoded.len);
+    try std.testing.expect(std.mem.startsWith(u8, encoded, "\xff\xd8\xff"));
     try std.testing.expect(control.releaseFilePreview(fit.id));
 
     // Text has no thumbnail.
@@ -23461,42 +23781,241 @@ test "file preview derives a thumbnail and fits an original past the limits, sca
     try std.testing.expect(text.thumbnail == null);
 }
 
-test "file preview immutable original transfer is sequential and revoked by security epoch" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(root);
-    const bytes = try std.testing.allocator.alloc(u8, file_preview_chunk_bytes + 17);
-    defer std.testing.allocator.free(bytes);
-    @memset(bytes, 'a');
-    const jpeg = "\xff\xd8\xff\xc0\x00\x0b\x08\x00\x02\x00\x03\x01\x01\x11\x00" ++ "\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x01\xff\xd9";
-    @memcpy(bytes[0..jpeg.len], jpeg);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = bytes });
-    const control = try std.testing.allocator.create(Runtime);
-    defer std.testing.allocator.destroy(control);
-    try testImagePreviewRuntime(control, root);
-    defer control.deinit();
-    var capture: PreviewTestCapture = .{};
-    _ = control.beginFilePreview(72, testReference(7, "file-3-1-1-1"));
-    for (0..5000) |_| {
-        control.drainFilePreviewCompletions(capture.sink());
-        if (capture.calls != 0) break;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+/// A Workspace with `image.jpg` and the MP4 output `clip.mp4`, whose previews
+/// are handed over as copies.
+const PreviewCopyFixture = struct {
+    tmp: std.testing.TmpDir,
+    root: [:0]u8,
+    copies: file_preview.testing.CopyDirectory,
+    control: *Runtime,
+
+    const image: FileTarget = .{ .reference = .{ .task_id = 3, .run_id = 7, .id = "file-3-1-1-1" } };
+    const clip: FileTarget = .{ .output = .{ .task_id = 3, .run_id = 7, .id = @splat(5) } };
+    const clip_bytes = "\x00\x00\x00\x10ftypisom\x00\x00\x00\x00" ++ "f" ** 400;
+
+    fn init(self: *PreviewCopyFixture) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        self.root = try self.tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = staged_jpeg });
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "clip.mp4", .data = clip_bytes });
+        try self.copies.init();
+        self.control = try std.testing.allocator.create(Runtime);
+        try testImagePreviewRuntime(self.control, self.root);
+        self.control.preview_lane.copies = self.copies.copies();
+        var envelope = try testEnvelope(3, 7, "{\"tool_result\":{\"id\":\"generated-video\",\"name\":\"GenerateVideo\",\"input\":\"{}\",\"content\":\"{}\",\"is_error\":false,\"elapsed_ms\":1}}");
+        defer envelope.deinit();
+        try attachTestReceipts(&envelope, &.{try testOutputReceipt(5, "clip.mp4", clip_bytes.len, .video)});
+        try self.control.applyEvent(&envelope);
     }
-    try std.testing.expectEqual(@as(usize, 1), capture.calls);
-    try std.testing.expectEqual(FilePreviewState.ready, capture.state);
-    const image = capture.image.?;
-    try std.testing.expectEqual(bytes.len, image.size_bytes);
-    try std.testing.expectEqualStrings("image/jpeg", image.media_type);
-    try std.testing.expectError(error.InvalidOffset, control.readFilePreviewMedia(image.id, 1));
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = "replaced on disk" });
-    const first = try control.readFilePreviewMedia(image.id, 0);
-    try std.testing.expectEqualSlices(u8, bytes[0..file_preview_chunk_bytes], first);
-    try std.testing.expectError(error.InvalidOffset, control.readFilePreviewMedia(image.id, 0));
-    control.invalidateProjectionSecurity();
-    try std.testing.expectError(error.StaleSecurityEpoch, control.readFilePreviewMedia(image.id, file_preview_chunk_bytes));
+
+    fn deinit(self: *PreviewCopyFixture) void {
+        self.control.deinit();
+        std.testing.allocator.destroy(self.control);
+        self.copies.deinit();
+        std.testing.allocator.free(self.root);
+        self.tmp.cleanup();
+    }
+
+    fn open(self: *PreviewCopyFixture, id: u64, target: FileTarget) !PreviewTestCapture {
+        try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, self.control.beginFilePreview(id, target));
+        var capture: PreviewTestCapture = .{};
+        try capture.wait(self.control);
+        return capture;
+    }
+
+    /// Drains until a worker has the copy of `id` to write.
+    fn writing(self: *PreviewCopyFixture, id: u64, capture: *PreviewTestCapture) !void {
+        for (0..5000) |_| {
+            self.control.drainFilePreviewCompletions(capture.sink());
+            for (self.control.preview_media) |slot| if (slot) |image_slot| {
+                if (image_slot.copying and image_slot.taken.completion.completion_id == id) return;
+            };
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        return error.CopyNotBegun;
+    }
+
+    fn expectServed(self: *PreviewCopyFixture, id: u64, media_type: []const u8, bytes: []const u8) !void {
+        try expectPreviewCopy(self.control, id, media_type, bytes);
+    }
+};
+
+/// What a load of the preview `id` gets now.
+fn expectPreviewCopy(control: *Runtime, id: u64, media_type: []const u8, bytes: []const u8) !void {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const copy = try control.filePreviewCopy(id, &buffer);
+    try std.testing.expectEqualStrings(media_type, copy.media_type);
+    try std.testing.expect(std.fs.path.isAbsolute(copy.path));
+    const read = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, copy.path, std.testing.allocator, .limited(1024 * 1024));
+    defer std.testing.allocator.free(read);
+    try std.testing.expectEqualSlices(u8, bytes, read);
+}
+
+test "file preview hands over a copy of what was checked until it is released" {
+    var fixture: PreviewCopyFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const control = fixture.control;
+    const picture = try fixture.open(1, PreviewCopyFixture.image);
+    try std.testing.expectEqual(FilePreviewState.ready, picture.state);
+    try std.testing.expectEqual(staged_jpeg.len, picture.image.?.size_bytes);
+    const clip = try fixture.open(2, PreviewCopyFixture.clip);
+    try std.testing.expectEqual(FilePreviewState.ready, clip.state);
+    try std.testing.expect(clip.image.?.version != picture.image.?.version);
+    // The files themselves may change meanwhile.
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = "other" });
+    try fixture.tmp.dir.deleteFile(std.testing.io, "clip.mp4");
+    try fixture.expectServed(1, "image/jpeg", staged_jpeg);
+    for (0..3) |_| try fixture.expectServed(2, "video/mp4", PreviewCopyFixture.clip_bytes);
+    // Nothing of either is in memory, and neither is read in chunks.
+    for (control.preview_media) |slot| if (slot) |held| try std.testing.expectEqual(@as(usize, 0), held.taken.completion.content.len);
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try std.testing.expect(control.releaseFilePreview(1));
+    try std.testing.expectError(error.MissingPreview, control.filePreviewCopy(1, &buffer));
+    try std.testing.expectEqual(@as(usize, 1), try fixture.copies.count());
+    // What is being played is not in flight, so no timer runs for it.
     try std.testing.expect(!control.hasFilePreviews());
-    try std.testing.expect(control.releaseFilePreview(image.id));
+    try std.testing.expect(control.releaseFilePreview(2));
+    try std.testing.expectEqual(@as(usize, 0), try fixture.copies.count());
+    // The same content again is known by its version.
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = staged_jpeg });
+    const again = try fixture.open(3, PreviewCopyFixture.image);
+    try std.testing.expectEqual(picture.image.?.version, again.image.?.version);
+    try std.testing.expect(control.releaseFilePreview(3));
+}
+
+test "file preview writes nothing of a file that holds a known credential" {
+    var fixture: PreviewCopyFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = staged_jpeg ++ " SECRET-KEY" });
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "clip.mp4", .data = PreviewCopyFixture.clip_bytes ++ " SECRET-KEY" });
+    for ([_]FileTarget{ PreviewCopyFixture.image, PreviewCopyFixture.clip }, 1..) |target, id| {
+        const capture = try fixture.open(id, target);
+        try std.testing.expectEqual(FilePreviewState.restricted, capture.state);
+        try std.testing.expect(capture.image == null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fixture.copies.staged);
+}
+
+test "file preview ends a copy with the authority it was handed over under" {
+    const Revoke = struct {
+        fn epoch(control: *Runtime) void {
+            control.invalidateProjectionSecurity();
+        }
+        fn workspace(control: *Runtime) void {
+            control.testTaskSlots()[0].?.durable.workspace_id = 9;
+        }
+    };
+    for ([_]*const fn (*Runtime) void{ Revoke.epoch, Revoke.workspace }, [_]anyerror{ error.StaleSecurityEpoch, error.RestrictedPreview }) |revoke, reason| {
+        // Refused by the next load, or ended by the next drain, whichever is
+        // first.
+        for ([_]bool{ true, false }) |loads| {
+            var fixture: PreviewCopyFixture = undefined;
+            try fixture.init();
+            defer fixture.deinit();
+            const target: FileTarget = .{ .workspace = testWorkspacePath(3, fixture.control.workspace.binding(2).?.epoch, "image.jpg") };
+            try std.testing.expectEqual(FilePreviewState.ready, (try fixture.open(1, target)).state);
+            revoke(fixture.control);
+            if (loads) {
+                var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                try std.testing.expectError(reason, fixture.control.filePreviewCopy(1, &buffer));
+            } else {
+                var ended: PreviewTestCapture = .{};
+                fixture.control.drainFilePreviewCompletions(ended.sink());
+                try std.testing.expectEqual(@as(usize, 0), ended.calls);
+            }
+            try std.testing.expect(!fixture.control.hasFilePreviewMedia(1));
+            try std.testing.expectEqual(@as(usize, 0), try fixture.copies.count());
+        }
+    }
+}
+
+test "file preview keeps what is played past every deadline and ends an image that is not fetched" {
+    var fixture: PreviewCopyFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const control = fixture.control;
+    _ = try fixture.open(1, PreviewCopyFixture.image);
+    _ = try fixture.open(2, PreviewCopyFixture.clip);
+    for (&control.preview_media) |*slot| if (slot.*) |*held| {
+        held.created_at = held.created_at.subDuration(.fromMilliseconds(31_000));
+    };
+    var capture: PreviewTestCapture = .{};
+    control.drainFilePreviewCompletions(capture.sink());
+    try std.testing.expect(!control.hasFilePreviewMedia(1));
+    try fixture.expectServed(2, "video/mp4", PreviewCopyFixture.clip_bytes);
+    try std.testing.expectEqual(@as(usize, 1), try fixture.copies.count());
+}
+
+test "file preview answers once when its copy fails, is cancelled or is too many" {
+    var fixture: PreviewCopyFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const control = fixture.control;
+    var records: TestSupport.RunLog = .{ .only = .@"file.operation_failed" };
+    control.log_sink = records.sink();
+    defer control.log_sink = null;
+    for ([_]FileTarget{ PreviewCopyFixture.image, PreviewCopyFixture.clip }, 0..) |target, index| {
+        const base = 10 * (index + 1);
+        fixture.copies.fail = .stage;
+        const full = try fixture.open(base, target);
+        try std.testing.expectEqual(FilePreviewState.failed, full.state);
+        fixture.copies.fail = .nothing;
+        try std.testing.expectEqual(index + 1, records.count);
+        // Released while a worker has it: the release waits for the worker,
+        // and the request is answered once, by the drain that ends it.
+        try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, control.beginFilePreview(base + 1, target));
+        var capture: PreviewTestCapture = .{};
+        try fixture.writing(base + 1, &capture);
+        try std.testing.expect(!control.releaseFilePreview(base + 1));
+        try capture.wait(control);
+        try std.testing.expectEqual(@as(usize, 1), capture.calls);
+        try std.testing.expectEqual(FilePreviewState.failed, capture.state);
+        try std.testing.expect(!control.hasFilePreviews());
+        try std.testing.expectEqual(@as(usize, 0), try fixture.copies.count());
+        // A cancelled one is no failure to record.
+        try std.testing.expectEqual(index + 1, records.count);
+    }
+    for (0..file_preview.max_playbacks) |index| try std.testing.expectEqual(FilePreviewState.ready, (try fixture.open(100 + index, PreviewCopyFixture.clip)).state);
+    try std.testing.expectEqual(FilePreviewState.capacity, (try fixture.open(110, PreviewCopyFixture.clip)).state);
+    // An image has places of its own.
+    try std.testing.expectEqual(FilePreviewState.ready, (try fixture.open(111, PreviewCopyFixture.image)).state);
+    try std.testing.expect(control.releaseFilePreview(100));
+    try std.testing.expectEqual(FilePreviewState.ready, (try fixture.open(112, PreviewCopyFixture.clip)).state);
+    // Where the directory for them could not be opened each says so.
+    control.preview_lane.copies = null;
+    for ([_]FileTarget{ PreviewCopyFixture.image, PreviewCopyFixture.clip }, 0..) |target, index| {
+        const before = records.count;
+        try std.testing.expectEqual(FilePreviewState.failed, (try fixture.open(120 + index, target)).state);
+        try std.testing.expectEqual(before + 1, records.count);
+    }
+    control.preview_lane.copies = fixture.copies.copies();
+}
+
+test "file preview leaves no copy behind when Product Control ends with some handed over and one being written" {
+    var fixture: PreviewCopyFixture = undefined;
+    try fixture.init();
+    {
+        defer {
+            fixture.control.deinit();
+            std.testing.allocator.destroy(fixture.control);
+        }
+        _ = try fixture.open(1, PreviewCopyFixture.image);
+        _ = try fixture.open(2, PreviewCopyFixture.clip);
+        try std.testing.expectEqual(Runtime.FilePreviewAdmission.queued, fixture.control.beginFilePreview(3, PreviewCopyFixture.clip));
+        var capture: PreviewTestCapture = .{};
+        try fixture.writing(3, &capture);
+        fixture.control.stopFilePreviewAdmission();
+        fixture.control.shutdownFilePreviewExecutor();
+        fixture.control.drainFilePreviewCompletions(capture.sink());
+        try std.testing.expectEqual(@as(usize, 1), capture.calls);
+        try std.testing.expectEqual(FilePreviewState.failed, capture.state);
+    }
+    try std.testing.expectEqual(@as(usize, 0), try fixture.copies.count());
+    fixture.copies.deinit();
+    std.testing.allocator.free(fixture.root);
+    fixture.tmp.cleanup();
 }
 
 fn testAttachmentMediaRuntime(control: *Runtime, store: *AttachmentFileStore) !void {
@@ -23626,10 +24145,14 @@ test "attachment file preview reads the staged original and loses authority with
     defer std.testing.allocator.free(root);
     var store = try AttachmentFileStore.init(std.testing.io, std.testing.allocator, root);
     defer store.deinit();
+    var copies: file_preview.testing.CopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
     try testAttachmentMediaRuntime(control, &store);
     defer control.deinit();
+    control.preview_lane.copies = copies.copies();
 
     var output: [1]product_attachment.Descriptor = undefined;
     const staged = try control.stageAttachments(&.{.{ .display_name = "shot.jpg", .bytes = staged_jpeg }}, &output);
@@ -23647,12 +24170,14 @@ test "attachment file preview reads the staged original and loses authority with
     const image = capture.image.?;
     try std.testing.expectEqual(staged_jpeg.len, image.size_bytes);
     try std.testing.expectEqualStrings("image/jpeg", image.media_type);
-    try std.testing.expectEqualSlices(u8, staged_jpeg, try control.readFilePreviewMedia(image.id, 0));
+    try expectPreviewCopy(control, image.id, "image/jpeg", staged_jpeg);
 
     // The draft owns this target: releasing the attachment revokes a delivered
-    // grant on the spot instead of reading a file the draft no longer owns.
+    // copy on the spot instead of serving a file the draft no longer owns.
     try std.testing.expect(control.releaseAttachment(staged[0].id));
-    try std.testing.expectError(error.RestrictedPreview, control.readFilePreviewMedia(image.id, 0));
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try std.testing.expectError(error.RestrictedPreview, control.filePreviewCopy(image.id, &path));
+    try std.testing.expectEqual(@as(usize, 0), try copies.count());
     try std.testing.expect(!control.hasFilePreviews());
     try std.testing.expectEqual(
         Runtime.FilePreviewAdmission{ .immediate = .missing },
@@ -24070,10 +24595,14 @@ test "a sent image attachment serves both media tiers from the identity its mess
     defer std.testing.allocator.free(root);
     var store = try AttachmentFileStore.init(std.testing.io, std.testing.allocator, root);
     defer store.deinit();
+    var copies: file_preview.testing.CopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
     try testAttachmentMediaRuntime(control, &store);
     defer control.deinit();
+    control.preview_lane.copies = copies.copies();
 
     // Accept the image the way sending a message does: borrow the batch for
     // the Task, read the identity while it is still borrowed, retain it.
@@ -24148,8 +24677,9 @@ test "a sent image attachment serves both media tiers from the identity its mess
     const image = capture.image.?;
     try std.testing.expectEqual(staged_jpeg.len, image.size_bytes);
     try std.testing.expectEqualStrings("image/jpeg", image.media_type);
-    try std.testing.expectEqualSlices(u8, staged_jpeg, try control.readFilePreviewMedia(image.id, 0));
+    try expectPreviewCopy(control, image.id, "image/jpeg", staged_jpeg);
     try std.testing.expect(control.releaseFilePreview(image.id));
+    try std.testing.expectEqual(@as(usize, 0), try copies.count());
 
     // A redacted record hands out neither tier, and an image sent before the
     // identity existed has nothing to resolve.
@@ -24539,15 +25069,15 @@ test "a Run keeps all 1000 Tool records and a cold restore reads the same ones" 
         defer parsed.deinit();
         const process = parsed.value.object.get("tasks").?.array.items[0].object.get("runs").?.array.items[0].object.get("process").?;
         const segments = process.object.get("segments").?.array.items;
-        try std.testing.expectEqual(50, segments.len);
-        for (segments, 0..) |segment, i| {
-            try std.testing.expectEqual(20, segment.object.get("tools").?.object.get("read").?.integer);
-            try std.testing.expectEqual(i * 20 + 1, try std.fmt.parseInt(usize, segment.object.get("firstOrder").?.string, 10));
-            try std.testing.expectEqual((i + 1) * 20, try std.fmt.parseInt(usize, segment.object.get("lastOrder").?.string, 10));
-        }
+        try std.testing.expectEqual(1, segments.len);
+        try std.testing.expectEqual(1000, segments[0].object.get("tools").?.object.get("read").?.integer);
+        try std.testing.expectEqualStrings("1", segments[0].object.get("firstOrder").?.string);
+        try std.testing.expectEqualStrings("1000", segments[0].object.get("lastOrder").?.string);
         const summary = try std.json.Stringify.valueAlloc(std.testing.allocator, process, .{});
         defer std.testing.allocator.free(summary);
-        try std.testing.expect(summary.len < 256 * segments.len);
+        // However many calls, they read as one line of facts, not as their
+        // records.
+        try std.testing.expect(summary.len < 512);
         for ([_]usize{ 33, 1000 }) |position| {
             const entry = records.entry(position);
             var expected: [32]u8 = undefined;
@@ -24854,10 +25384,14 @@ test "Tool slots grow while a snapshot read and a file preview are in flight" {
     const jpeg = "\xff\xd8\xff\xc0\x00\x0b\x08\x00\x02\x00\x03\x01\x01\x11\x00" ++ "\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x01\xff\xd9";
     @memcpy(bytes[0..jpeg.len], jpeg);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.jpg", .data = &bytes });
+    var copies: file_preview.testing.CopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
     const control = try std.testing.allocator.create(Runtime);
     defer std.testing.allocator.destroy(control);
     try testImagePreviewRuntime(control, root);
     defer control.deinit();
+    control.preview_lane.copies = copies.copies();
     // The preview fixture's Workspace also needs a catalog to be projected.
     try control.skill.registerWorkspaceOwned(.{
         .id = 2,
@@ -28169,12 +28703,15 @@ const FileActionHarness = struct {
     releases: usize = 0,
     requester_active: bool = true,
     kind: control_ports.FileEffect = .locate,
+    root: ?control_ports.RootKind = null,
     reveals: usize = 0,
     copies: usize = 0,
     copy_error: ?anyerror = null,
     /// The error the delivery reports behind a failed inspection.
     delivery_error: ?anyerror = null,
     opens: usize = 0,
+    pages: usize = 0,
+    page_error: ?anyerror = null,
     results: [32]?FileActionResult = @splat(null),
     count: usize = 0,
 
@@ -28200,17 +28737,18 @@ const FileActionHarness = struct {
         return if (cancelled.load(.acquire)) .{ .failed = .cancelled } else self.outcome;
     }
 
-    fn prepareEffect(context: *anyopaque, _: []const u8, relative: []const u8, kind: control_ports.FileEffect) anyerror!control_ports.OwnedFileEffect {
+    fn prepareEffect(context: *anyopaque, _: []const u8, root: control_ports.RootKind, relative: []const u8, kind: control_ports.FileEffect) anyerror!control_ports.OwnedFileEffect {
         const self: *FileActionHarness = @ptrCast(@alignCast(context));
         try std.testing.expectEqual(self.main_thread_id, std.Thread.getCurrentId());
         try std.testing.expectEqualStrings(self.relative, relative);
         self.prepares += 1;
         self.kind = kind;
+        self.root = root;
         return .{ .context = self, .inspect_fn = locate, .perform_fn = perform, .release_fn = release };
     }
 
     /// A list of its own: what it names has nothing to do with the real one.
-    pub fn openKind(_: *anyopaque, relative: []const u8) ?control_ports.FileOpenKind {
+    pub fn openKind(_: *anyopaque, _: control_ports.RootKind, relative: []const u8) ?control_ports.FileOpenKind {
         if (std.mem.endsWith(u8, relative, ".docx") or std.mem.endsWith(u8, relative, ".jpg")) return .default_app;
         return if (std.mem.endsWith(u8, relative, ".html")) .browser else null;
     }
@@ -28235,6 +28773,10 @@ const FileActionHarness = struct {
                 self.copies += 1;
             },
             .open => self.opens += 1,
+            .page => {
+                if (self.page_error) |err| return err;
+                self.pages += 1;
+            },
         }
     }
 
@@ -28269,7 +28811,7 @@ const FileActionHarness = struct {
         control.setFileEffects(.{ .context = self, .open_kind_fn = openKind, .prepare_fn = prepareEffect });
     }
 
-    fn waitEntered(self: *FileActionHarness) !void {
+    pub fn waitEntered(self: *FileActionHarness) !void {
         for (0..5000) |_| {
             if (self.entered.load(.acquire)) return;
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
@@ -28611,6 +29153,52 @@ test "File actions refuse to open an unlisted type before any worker exists, and
     }
 }
 
+test "what opens a file in a Workspace's root is asked by whose directory it is, wherever it is asked" {
+    const OwnOnly = struct {
+        fn kind(_: *anyopaque, root: control_ports.RootKind, relative: []const u8) ?control_ports.FileOpenKind {
+            return if (root == .own and std.mem.endsWith(u8, relative, ".html")) .browser else null;
+        }
+        /// `open` of the one output, as the Run and the conversation list it.
+        fn offered(control: *Runtime) !bool {
+            const storage = try std.testing.allocator.alloc(u8, 256 * 1024);
+            defer std.testing.allocator.free(storage);
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, try control.writeAggregateFixture(storage), .{});
+            defer parsed.deinit();
+            const view = parsed.value.object.get("tasks").?.array.items[0].object;
+            const in_run = view.get("runs").?.array.items[0].object.get("outputs").?.array.items[0].object.get("open") != null;
+            const in_conversation = view.get("conversationOutputs").?.array.items[0].object.get("open") != null;
+            try std.testing.expectEqual(in_run, in_conversation);
+            return in_run;
+        }
+    };
+    var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .relative = "report.html" };
+    var control = try testRuntime();
+    defer control.deinit();
+    try recordTestOutput(&control, @splat(3), "report.html");
+    control.setFileEffects(.{ .context = &harness, .open_kind_fn = OwnOnly.kind, .prepare_fn = FileActionHarness.prepareEffect });
+    const bounds: control_ports.PageBounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 };
+
+    try std.testing.expect(!try OwnOnly.offered(&control));
+    try std.testing.expectEqual(FileActionState.open_unsupported, control.beginFileAction(1, testOutput(@splat(3)), .open).immediate);
+    try std.testing.expect(control.beginFilePage(2, testOutput(@splat(3)), .{ .id = 7, .bounds = bounds }) == .queued);
+    try std.testing.expectEqual(control_ports.RootKind.chosen, harness.root.?);
+    try harness.drainAll(&control);
+
+    product_workspace.testing.makeAutomatic(&control.workspace, 1, 3);
+    try std.testing.expect(try OwnOnly.offered(&control));
+    for ([_]enum { browser, page }{ .browser, .page }, 3..) |place, id| {
+        harness.root = null;
+        try std.testing.expect((switch (place) {
+            .browser => control.beginFileAction(id, testOutput(@splat(3)), .open),
+            .page => control.beginFilePage(id, testOutput(@splat(3)), .{ .id = 7, .bounds = bounds }),
+        }) == .queued);
+        try std.testing.expectEqual(control_ports.RootKind.own, harness.root.?);
+        try harness.drainAll(&control);
+    }
+    try std.testing.expectEqual(@as(usize, 1), harness.opens);
+    try std.testing.expectEqual(@as(usize, 2), harness.pages);
+}
+
 test "File actions drop their effect when anything admitted changed before the main loop" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -28627,7 +29215,8 @@ test "File actions drop their effect when anything admitted changed before the m
     const reference: FileTarget = testReference(7, "file-3-1-1-1");
     const workspace: FileTarget = .{ .workspace = testWorkspacePath(3, 1, "image.jpg") };
     const Change = enum { deletion, authorization, security, requester, cancelled };
-    const Request = struct { target: FileTarget, action: FileAction };
+    // Without an action it is shown in a web page.
+    const Request = struct { target: FileTarget, action: ?FileAction = null };
     var id: u64 = 0;
     for ([_]Request{
         .{ .target = reference, .action = .reveal },
@@ -28639,12 +29228,19 @@ test "File actions drop their effect when anything admitted changed before the m
         .{ .target = reference, .action = .open },
         .{ .target = workspace, .action = .open },
         .{ .target = testOutput(@splat(3)), .action = .open },
+        .{ .target = reference },
+        .{ .target = workspace },
+        .{ .target = testOutput(@splat(3)) },
     }) |request| for (std.enums.values(Change)) |change| {
         harness.count = 0;
         harness.entered.store(false, .release);
         harness.blocked.store(true, .release);
         id += 1;
-        try std.testing.expect(control.beginFileAction(id, request.target, request.action) == .queued);
+        const admission = if (request.action) |action|
+            control.beginFileAction(id, request.target, action)
+        else
+            control.beginFilePage(id, request.target, .{ .id = 7, .bounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 } });
+        try std.testing.expect(admission == .queued);
         try harness.waitEntered();
         switch (change) {
             .deletion => task.deletion = .deleting,
@@ -28668,7 +29264,18 @@ test "File actions drop their effect when anything admitted changed before the m
     try std.testing.expectEqual(@as(usize, 0), harness.reveals);
     try std.testing.expectEqual(@as(usize, 0), harness.copies);
     try std.testing.expectEqual(@as(usize, 0), harness.opens);
+    try std.testing.expectEqual(@as(usize, 0), harness.pages);
     try std.testing.expectEqual(id, harness.releases);
+
+    // Unchanged, it is shown in the page asked for, as a file of a
+    // directory the user chose.
+    harness.count = 0;
+    try std.testing.expect(control.beginFilePage(id + 1, workspace, .{ .id = 7, .bounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 } }) == .queued);
+    try harness.drainAll(control);
+    try std.testing.expectEqual(FileActionState.opened, harness.lastState());
+    try std.testing.expectEqual(@as(usize, 1), harness.pages);
+    try std.testing.expectEqual(@as(u64, 7), harness.kind.page.id);
+    try std.testing.expectEqual(control_ports.RootKind.chosen, harness.root.?);
 }
 
 const FileSaveHarness = struct {
@@ -28981,6 +29588,11 @@ test "File actions record what the system refused, and not what Product's rule o
     try std.testing.expect(control.beginFileAction(5, target, .check) == .queued);
     try harness.drainAll(&control);
     try std.testing.expectEqual(FileActionState.failed, harness.lastState());
+    // The user took the Workspace's access away: a page that showed one of
+    // its files asks once more, and is refused by rule.
+    product_workspace.testing.setAuthorization(&control.workspace, 1, .removing);
+    try std.testing.expectEqual(FileActionState.restricted, control.beginFilePage(6, target, .{ .id = 7, .bounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 } }).immediate);
+    try std.testing.expectEqual(FileActionState.restricted, control.beginFileAction(7, target, .open).immediate);
 
     try std.testing.expectEqual(@as(usize, 3), records.count);
     try records.expect(0, .@"file.operation_failed", .@"error", .{ .operation = "copy_path", .stage = "perform", .state = "copy_failed", .@"error" = "ClipboardWriteFailed", .origin = "environment", .completion_id = 1, .task_id = 3, .run_id = 7, .path = test_output_path_features });

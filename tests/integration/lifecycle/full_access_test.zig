@@ -434,7 +434,20 @@ const Rig = struct {
     /// Sends `steps` for the model to take and answers exactly the cards in
     /// `asks`, in that order.
     fn play(self: *Rig, task_id: u64, steps: []const Step, asks: []const Ask) !*state.RunRecord {
-        const run_id = try self.begin(task_id, steps);
+        return self.follow(task_id, try self.begin(task_id, steps), asks);
+    }
+
+    /// The same in place of the message of `run_id`.
+    fn playInstead(self: *Rig, task_id: u64, run_id: u64, steps: []const Step, asks: []const Ask) !*state.RunRecord {
+        const text = try stepsLine(steps);
+        defer allocator.free(text);
+        var operation: [32]u8 = undefined;
+        const sent = try self.control.editTaskInput(try std.fmt.bufPrint(&operation, "instead-{d}-{d}", .{ task_id, run_id }), task_id, run_id, .{ .text = text });
+        try std.testing.expectEqual(.accepted, sent.outcome);
+        return self.follow(task_id, try self.started(task_id, run_id), asks);
+    }
+
+    fn follow(self: *Rig, task_id: u64, run_id: u64, asks: []const Ask) !*state.RunRecord {
         const task = self.control.testTask(task_id).?;
         var answered: u64 = 0;
         var next: usize = 0;
@@ -472,6 +485,12 @@ const Rig = struct {
         var operation: [32]u8 = undefined;
         const sent = try self.control.sendInput(try std.fmt.bufPrint(&operation, "steps-{d}-{d}", .{ task_id, before }), task_id, .{ .text = text });
         try std.testing.expectEqual(.accepted, sent.outcome);
+        return self.started(task_id, before);
+    }
+
+    /// The Run after `before`, once there is one.
+    fn started(self: *Rig, task_id: u64, before: u64) !u64 {
+        const task = self.control.testTask(task_id).?;
         var wait = self.wakes.begin();
         while (true) : (try wait.next()) {
             try self.turn();
@@ -1083,6 +1102,34 @@ test "what was remembered about a write holds for its Task alone, through a mode
         _ = try rig.play(tasks[1], &.{.write(rig.other_file, "other Task")}, &.{.{ .tool = "Write", .answer = once }});
         try rig.expectFile(name, if (allowed) "fourth" else "other Task");
     }
+}
+
+test "a write denied for the session stays denied by either name of the file, also after its message was edited" {
+    // Making a link takes a right there that a test has not.
+    if (windows) return error.SkipZigTest;
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.tmp.dir.symLink(io, "elsewhere", "way", .{ .is_directory = true });
+    const by_link = try std.fs.path.join(allocator, &.{ rig.root, "way", "note.txt" });
+    defer allocator.free(by_link);
+    const task_id = try rig.control.createTask(.{
+        .workspace_root = rig.workspace,
+        .trust = .explicitly_trusted,
+        .approval_mode = .manual,
+    }, try control_api.TestSupport.fixtureModelSelection(&rig.control));
+    const denied = (try rig.play(task_id, &.{.write(by_link, "first")}, &.{.{ .tool = "Write", .answer = .deny_session }})).id;
+    try rig.expectFile("elsewhere/note.txt", null);
+
+    const task = rig.control.testTask(task_id).?;
+    _ = try rig.control.setApprovalMode(task_id, .auto_review, task.durable.binding_epoch, task.durable.approval_revision);
+    var changed = rig.wakes.begin();
+    while (task.approval_change != null) : (try changed.next()) try rig.turn();
+    try std.testing.expect(task.durable.permission_review_delegated);
+    // The message that led to the answer is gone. The answer is not.
+    const again = try rig.playInstead(task_id, denied, &.{ .write(rig.other_file, "second"), .write(by_link, "third") }, &.{});
+    try std.testing.expectEqual(@as(u32, 0), again.permission_asks);
+    try rig.expectFile("elsewhere/note.txt", null);
 }
 
 test "a fork Skill keeps the mode it started in while the Run around it goes on in the new one" {

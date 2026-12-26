@@ -13,6 +13,7 @@ import { vipLockText } from "../../stores/new-task-model-selection.ts";
 import {
   ModelLoad,
   ModelMetrics,
+  multiplierText,
   type ModelPresentation,
 } from "./ModelPresentation.tsx";
 
@@ -321,7 +322,8 @@ export function ModelSelector({
                             }
                           >
                             {typeof model.presentation?.multiplier ===
-                              "number" && `${model.presentation.multiplier}×`}
+                              "number" &&
+                              multiplierText(model.presentation.multiplier)}
                           </span>
                         )}
                       </Select.Item>

@@ -3378,15 +3378,11 @@ fn emitModelRunState(session: *FakeSession, handle: ?*wire.SessionHandle, run_id
     return emitInputEvent(session, handle, run_id, json);
 }
 
-/// Core sends none for a request it never made. The locked SDK does not decode
-/// that yet, so the stand-in says one until the package that does is locked.
-const unsent_attempts = "1";
-
 fn emitModelError(session: *FakeSession, handle: ?*wire.SessionHandle, run_id: u64, plan: Plan) bool {
     var buffer: [2048]u8 = undefined;
     const over_window: ?struct { []const u8, []const u8, []const u8 } = switch (plan) {
-        .message_too_long => .{ "message_exceeds_context_window", "The message is about 402K tokens. The model takes at most 197K tokens.", "null,\"request_id\":null,\"retry\":\"not_retryable\",\"attempts\":" ++ unsent_attempts },
-        .pending_message_too_long => .{ "pending_message_exceeds_context_window", "An unanswered message is about 402K tokens. The model takes at most 197K tokens.", "null,\"request_id\":null,\"retry\":\"not_retryable\",\"attempts\":" ++ unsent_attempts },
+        .message_too_long => .{ "message_exceeds_context_window", "The message is about 402K tokens. The model takes at most 197K tokens.", "null,\"request_id\":null,\"retry\":\"not_retryable\",\"attempts\":0" },
+        .pending_message_too_long => .{ "pending_message_exceeds_context_window", "An unanswered message is about 402K tokens. The model takes at most 197K tokens.", "null,\"request_id\":null,\"retry\":\"not_retryable\",\"attempts\":0" },
         .context_window_error => .{ "context_length_exceeded", "prompt is too long", "400,\"request_id\":\"fixture_request\",\"retry\":\"not_retryable\",\"attempts\":1" },
         else => null,
     };

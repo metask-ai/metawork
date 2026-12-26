@@ -93,7 +93,11 @@ pub fn extendedObservation(event: sdk.DecodedCoreEvent) ?ExtendedObservation {
             .session_lifecycle,
             .agent_lifecycle,
             .tasks_changed,
+            // MetaWork reads a shared session's title from its saved copy.
             .session_title_updated,
+            // Words for a person beside what other events already say: Core
+            // sends one when it compacts by itself without a summary, which
+            // `auto_compact` reports. No flag closes it.
             .notification,
             => .dropped,
             else => null,
@@ -431,12 +435,12 @@ test "opened extended observations decode and say how the Session treats them" {
         "{\"session_lifecycle\":{\"created\":\"0123456789abcdef01234567\"}}",
         "{\"agent_lifecycle\":{\"spawned\":{\"id\":\"job_1\",\"agent_type\":\"Explore\",\"desc\":\"look around\",\"foreground\":true}}}",
         "{\"tasks_changed\":{\"invalidated\":{}}}",
-        "{\"session_title_updated\":{\"session_id\":\"0123456789abcdef01234567\",\"title\":\"Renamed\",\"display_label\":\"Renamed\",\"title_source\":\"user\"}}",
-        "{\"notification\":{\"message\":\"Older messages were dropped without a summary.\"}}",
         "{\"context_projection\":{\"kind\":\"large_tool_result_truncation\",\"changed_items\":1,\"bytes_before\":10,\"bytes_after\":5,\"active_messages\":3,\"cause\":\"pressure\"}}",
         "{\"ui_request_pending\":{\"tool_use_id\":\"tu_3\",\"request_json\":\"{}\"}}",
         "{\"ui_request_resolved\":null}",
         "{\"policy_decision\":{\"trace_id\":\"0123456789ab\",\"depth\":0,\"id\":\"tool-1\",\"tool\":\"Bash\",\"decision\":\"allow\",\"source\":\"permission_chain\",\"allowed\":true}}",
+        "{\"notification\":{\"message\":\"Older messages were dropped from the model's context without a summary.\"}}",
+        "{\"session_title_updated\":{\"session_id\":\"0123456789abcdef01234567\",\"title\":\"Fix it\",\"display_label\":\"Fix it\",\"title_source\":\"auto\"}}",
     }) |encoded| {
         var parsed = try decodeCoreEvent(std.testing.allocator, encoded);
         defer parsed.deinit();

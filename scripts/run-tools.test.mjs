@@ -36,6 +36,7 @@ function tool(order, state = "completed", overrides = {}) {
     errorDetail: null,
     mcpToolName: null,
     connectorNamespace: null,
+    approvalRequestId: null,
     id: `tool-${order}`,
     order: String(order),
     name: "Read",
@@ -136,7 +137,7 @@ async function settled(cache, key) {
 
 const range = { firstOrder: "21", lastOrder: "40" };
 const groupKey = runToolsKey("1", "1", "1") + ":21";
-test("expanding a group reads only its range across pages, including thinking", async () => {
+test("expanding a group reads only its range across pages, and keeps its calls", async () => {
   const cache = new RunToolsCache(),
     calls = [];
   const thought = { kind: "thinking", order: "22", text: "reason" };
@@ -158,11 +159,59 @@ test("expanding a group reads only its range across pages, including thinking", 
   assert.deepEqual(calls, ["20", "22"]);
   // Every read asks the Host to stop at the group's last order.
   assert.deepEqual(bounds, ["40", "40"]);
+  // Thinking is never shown among the steps.
   assert.deepEqual(
     cache.get(groupKey).entries.map((x) => x.order),
-    ["21", "22", "40"],
+    ["21", "40"],
   );
-  assert.equal(cache.get(groupKey).entries[1].text, "reason");
+});
+test("a group of any length is read while its Run moves on, then only from its first call still in flight", async () => {
+  const cache = new RunToolsCache();
+  const long = { firstOrder: "1", lastOrder: "45" };
+  const key = runToolsKey("1", "1", "1") + ":1";
+  let inFlight = 12;
+  let revision = 7;
+  const reads = [];
+  // Pages of twenty; the Run reports something new before each of them.
+  const loader = async (task, run, cursor, through) => {
+    reads.push(Number(cursor));
+    const last = Math.min(Number(cursor) + 20, Number(through));
+    const calls = [];
+    for (let order = Number(cursor) + 1; order <= last; order += 1)
+      calls.push(tool(order, order === inFlight ? "running" : "completed"));
+    return page(calls, {
+      revision: String(revision++),
+      nextAfterOrder: last < Number(through) ? String(last) : null,
+    });
+  };
+  await cache.read(loader, "1", "1", "1", long, "7");
+  const states = () =>
+    cache.get(key).entries.map((call) => `${call.order} ${call.state}`);
+  assert.equal(cache.get(key).status, "ready");
+  assert.deepEqual(reads, [0, 20, 40]);
+  assert.equal(states().length, 45);
+  assert.equal(states()[11], "12 running");
+  // It counts as old as its first page: the call may have ended since.
+  assert.equal(cache.get(key).revision, "7");
+
+  reads.length = 0;
+  inFlight = 46;
+  const grown = { firstOrder: "1", lastOrder: "46" };
+  await cache.read(loader, "1", "1", "1", grown, "10");
+  assert.deepEqual(reads, [11, 31]);
+  assert.equal(states().length, 46);
+  assert.equal(states()[11], "12 completed");
+  assert.equal(states()[45], "46 running");
+
+  // What had ended is not read again, and a group that ended asks nothing.
+  reads.length = 0;
+  inFlight = 0;
+  await cache.read(loader, "1", "1", "1", grown, "12");
+  assert.deepEqual(reads, [45]);
+  await cache.read(loader, "1", "1", "1", grown, "14");
+  assert.deepEqual(reads, [45]);
+  assert.equal(states().length, 46);
+  assert.equal(new Set(states()).size, 46);
 });
 test("a withdrawn entry and a late page cannot overwrite a newer revision", async () => {
   const cache = new RunToolsCache();

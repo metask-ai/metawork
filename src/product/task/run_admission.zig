@@ -127,6 +127,7 @@ pub fn prepareRun(
     errdefer if (access_live) access.deinit();
     try applyModelIntent(self, task, &access, effects);
     try applyReasoningEffort(self.log_sink, task, &access, effects.reasoning_effort);
+    task.runtime.execution().?.reasoning_effort = task.durable.reasoning_effort orelse .unset;
     // The Session is idle and stays so until the Run is prepared: the one
     // place a changed instruction file reaches this Run and not a later one.
     const installed = try applyInstructions(self.log_sink, task, &access, effects, interaction);
@@ -933,10 +934,10 @@ pub fn discardSelectedSkill(effects: OperationEffects, record: task_state.Select
 /// do the files and other effects they produced: only the Conversation lost
 /// them. A Run with no recorded position cannot be placed against the
 /// position, so it is left alone rather than guessed at. Turns the
-/// Conversation lost share the position of whatever came after them; one
-/// before the edited turn is not part of what the edit replaces. One an earlier
-/// edit replaced is out already, unless nothing came of that edit: then the turn
-/// is back, and this edit replaces it.
+/// Conversation lost or never took in share the position of whatever came
+/// after them; one before the edited turn is not part of what the edit
+/// replaces. One an earlier edit replaced is out already, unless nothing came
+/// of that edit: then the turn is back, and this edit replaces it.
 ///
 /// Between the rewind and the write of the history that has the new Run, whose
 /// place is set by then: all of it is stored at once. `written` says whether
@@ -949,7 +950,7 @@ pub fn supersedeFrom(self: *Runtime, task: *task_state.Task, position: u64, edit
         if (run.id == by_run_id or task_policy.runSuperseded(task, run)) continue;
         const recorded = run.conversation_position orelse continue;
         if (recorded < position) continue;
-        if (recorded == position and run.id < edited_run_id and run.coverage == .excluded) continue;
+        if (recorded == position and run.id < edited_run_id and (run.coverage == .excluded or !task_policy.turnTakenIn(run))) continue;
         run.superseded_by_run_id = by_run_id;
         run.noteProjectionChange();
         // The one explicit resend a retired message gets is offered in its own

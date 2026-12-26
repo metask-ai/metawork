@@ -1581,6 +1581,13 @@ pub const EditablePosition = union(enum) {
     unavailable: EditUnavailable,
 };
 
+/// Why the Run's message goes back into the input, when it does: AgentCore took
+/// nothing of it in, and the Conversation is shared. In MetaWork alone it stays
+/// where it is, and is edited there.
+pub fn returnedInput(task: *const task_state.Task, run: *const task_state.RunRecord) ?task_state.RefusedInput {
+    return if (task.durable.shared.bindingConst() == null) null else run.refusedInput();
+}
+
 /// The Conversation position an edit-and-rerun would name for this Run, or
 /// why there is none. Both the acceptance path and the projection that offers
 /// the edit entry read this, so the answer is the same in the window the user
@@ -1592,14 +1599,17 @@ pub fn editablePosition(
 ) EditablePosition {
     if (runSuperseded(task, run)) return .{ .unavailable = .superseded };
     if (run.input == .retry) return .{ .unavailable = .no_message };
-    // Its place is that of the message sent after it.
-    if (run.refusedInput() != null) return .{ .unavailable = .not_in_conversation };
+    if (returnedInput(task, run) != null) return .{ .unavailable = .not_in_conversation };
     if (task_state.sharing.adoption.editBlock(run.id, run.shared_copy, task.durable.foreign_segments.items)) |block| return .{ .unavailable = switch (block) {
         .continued_elsewhere => .continued_elsewhere,
         .not_in_conversation => .not_in_conversation,
     } };
     const position = run.conversation_position orelse return .{ .unavailable = .no_position };
     if (position <= task.durable.compact_boundary) return .{ .unavailable = .compacted };
+    // Its place is that of the message sent after it, which may be somebody
+    // else's, from when the Task was shared.
+    if (run.refusedInput() != null) for (task.durable.foreign_segments.items) |segment|
+        if (segment.last_message >= position -| 1) return .{ .unavailable = .continued_elsewhere };
     return .{ .position = position };
 }
 
@@ -1789,10 +1799,13 @@ fn endedUnanswered(run: *const task_state.RunRecord, terminal: *const task_state
 /// and did not refuse it at admission. A turn it never took in (stopped
 /// before the Run began, a begin that failed, an executor that could not
 /// take it, history too old to say, or Core's own refusal) left nothing to
-/// continue: a resend is its recovery, if any.
+/// continue: a resend is its recovery, if any. Nor did it take in a message
+/// that does not fit the model, which it leaves out before the Run's first
+/// step; only such a Run has a model error without an attempt.
 pub fn turnTakenIn(run: *const task_state.RunRecord) bool {
     const payload = task_state.terminalPayload(run) orelse return false;
     if (run.core_handoff.load(.acquire) != .handed or payload.exclude_on_product_terminal or run.retryableBudgetRefusal() or run.refusedInput() != null) return false;
+    if (payload.model_error) |failure| if (failure.detail.attempts == 0) return false;
     if (payload.cause) |cause| switch (cause) {
         .stale_catalog, .skill_not_found, .invalid_skill_arguments, .skill_policy_violation, .skill_unavailable, .image_input_unsupported, .admission_budget_unknown, .resource_limit => return false,
         .conversation_too_large, .checkpoint_item_too_large, .edit_and_rerun, .user_cancel, .approval_mode_change, .account_logout, .timeout, .session_close, .app_shutdown, .event_pipeline_failure, .event_payload_too_large, .queue_capacity_failure, .ui_pipeline_failure, .permission_required, .agent_failure, .provider_failure, .tool_failure, .environment_unavailable, .max_turns, .dependency_contract_failure => {},

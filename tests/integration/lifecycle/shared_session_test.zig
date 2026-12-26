@@ -11,6 +11,7 @@ const control_api = f.product_control;
 const task_api = f.product_task;
 const state = task_api.testing.state_module;
 const shared_session = state.shared_session;
+const policy = task_api.testing.policy_module;
 const machine = task_api.sharing.machine;
 const options = @import("shared_session_options");
 const renderer_options = @import("shared_renderer_options");
@@ -164,15 +165,25 @@ fn configureProvider(control: *control_api.Runtime, endpoint: []const u8) !void 
     const id = try allocator.dupe(u8, created.id);
     defer allocator.free(id);
     const model = "claude-sonnet-4-20250514";
+    try addModel(control, index, .{ .id = model });
+    try std.testing.expect(control.custom_providers.rememberPreference(.{ .source_id = id, .model_id = model }).accepted);
+}
+
+/// Adds a model to a source and has its connection tested, which is what lets
+/// a Task choose it.
+fn addModel(control: *control_api.Runtime, index: usize, model: f.models_contract.CustomModelInput) !void {
+    const created = control.modelsView().custom_providers[index];
+    const id = try allocator.dupe(u8, created.id);
+    defer allocator.free(id);
     try std.testing.expect(control.submitCustomProviderCommand(.{ .add_custom_model = .{
         .source_id = id,
         .expected_provider_revision = created.provider_revision,
         .expected_catalog_generation = created.catalog_generation,
-        .model = .{ .id = model },
+        .model = model,
     } }).accepted);
     const configured = control.modelsView().custom_providers[index];
     const command: f.models_contract.CustomModelTestCommand = .{
-        .model = .{ .source_id = id, .model_id = model },
+        .model = .{ .source_id = id, .model_id = model.id },
         .expected_provider_revision = configured.provider_revision,
         .expected_source_generation = configured.source_generation,
         .expected_catalog_generation = configured.catalog_generation,
@@ -183,8 +194,11 @@ fn configureProvider(control: *control_api.Runtime, endpoint: []const u8) !void 
     };
     candidate.deinit();
     try std.testing.expect(control.completeCustomModelTest(command, .connected).accepted);
-    try std.testing.expect(control.custom_providers.rememberPreference(.{ .source_id = id, .model_id = model }).accepted);
 }
+
+/// Text no message can be made of for `narrow_model`, and for the other one can.
+const too_long = "h" ** (200 * 1024);
+const narrow_model = "claude-narrow-window-fixture";
 
 const Shown = task_api.sharing.shown.Shown;
 
@@ -593,6 +607,8 @@ const Rig = struct {
     /// Whether AgentCore runs in a process of its own, as in the application,
     /// and all that is said to it crosses the link.
     across_link: bool = false,
+    /// What starts that process, where it is not the program alone.
+    started_by: ?[7][]const u8 = null,
     /// What went wrong by the app's own account, for a test that fails.
     trouble: Trouble = .{},
     /// While `slow`, the closing of a Session does not end before `close_goes`.
@@ -704,7 +720,7 @@ const Rig = struct {
                     .identity = .{ .version = "fixture-0", .core_manifest_sha256 = @splat('1'), .core_abi_revision = 28 },
                     .message_limits = .{ .event = 1 << 20, .request = 4 << 20, .response = 4 << 20, .ui_request = 1 << 16, .ui_response = 1 << 16 },
                     .queue_limits = .{ .data_bytes = 4 << 20 },
-                    .spawn = .{ .explicit = &.{ options.execution_path, "--with-runtime", "--canonical-core", "--large-messages" } },
+                    .spawn = .{ .explicit = if (rig.started_by) |*arguments| arguments else &.{ options.execution_path, "--with-runtime", "--canonical-core", "--large-messages" } },
                     .wake = notifier,
                     .data_root = rig.root,
                     .shared_sessions = .{ .context = rig, .settle_fn = sharedSessions },
@@ -993,6 +1009,83 @@ const Rig = struct {
 
     fn runOf(self: *Rig, task_id: u64, run_id: u64) *state.RunRecord {
         return state.findRun(self.task(task_id).durable.runs, run_id).?;
+    }
+
+    /// Changes the Task to a model `too_long` does not fit.
+    fn chooseNarrowModel(self: *Rig, task_id: u64) !void {
+        const control = &self.host.control;
+        try addModel(control, 0, .{ .id = narrow_model, .metadata = .{ .max_input_tokens = 60_000, .max_output_tokens = 4_096 } });
+        const provider = control.modelsView().custom_providers[0];
+        const intent = self.task(task_id).durable.model_intent;
+        _ = try control.selectTaskModel(task_id, .{
+            .expected_selection_revision = if (intent) |value| value.revision else 0,
+            .target = .{ .source_id = provider.id, .model_id = narrow_model },
+            .expected_source_generation = provider.source_generation,
+            .expected_catalog_generation = provider.catalog_generation,
+        });
+    }
+
+    /// The Run that follows `before`, once it failed and nothing works any more.
+    fn failedRun(self: *Rig, task_id: u64, before: u64) !u64 {
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (began.durationTo(.now(io, .awake)).toMilliseconds() < 30_000) : (try self.nextPass()) {
+            try self.host.control.drainAgentEvents();
+            self.host.control.syncLifecycle();
+            const current = self.task(task_id);
+            const run_id = latestRun(current);
+            if (run_id == before) continue;
+            const run = self.runOf(task_id, run_id);
+            const facts = state.productTerminalFacts(run) orelse continue;
+            const checkpointed = run.coverage != .pending or run.checkpoint.state.load(.acquire) == .settled;
+            if (!run.event_stream_finalized or !checkpointed or current.runtime.active_operation != .none or current.runtime.worker_leases.hasLive()) continue;
+            try std.testing.expectEqual(task_api.RunOutcome.failed, facts.outcome);
+            return run_id;
+        }
+        self.tellWhere(task_id, "the turn did not end");
+        return error.TurnNotSettled;
+    }
+
+    /// Sends one turn that is to fail. The Run it had.
+    fn sayAndFail(self: *Rig, task_id: u64, operation_id: []const u8, text: []const u8) !u64 {
+        const before = latestRun(self.task(task_id));
+        try std.testing.expectEqual(.accepted, (try self.host.control.sendInput(operation_id, task_id, .{ .text = text })).outcome);
+        return self.failedRun(task_id, before);
+    }
+
+    /// The same of one AgentCore takes nothing of in.
+    fn sayTooLong(self: *Rig, task_id: u64, operation_id: []const u8, text: []const u8) !u64 {
+        const run_id = try self.sayAndFail(task_id, operation_id, text);
+        try self.expectNotTakenIn(task_id, run_id);
+        return run_id;
+    }
+
+    /// It is no turn, and cannot be edited where it is.
+    fn expectNotTakenIn(self: *Rig, task_id: u64, run_id: u64) !void {
+        errdefer self.tellWhere(task_id, "the message was to be left out");
+        const current = self.task(task_id);
+        const run = self.runOf(task_id, run_id);
+        try std.testing.expect(!policy.turnTakenIn(run));
+        try std.testing.expectEqual(.excluded, run.coverage);
+        try std.testing.expect(run.shared_copy != .saved);
+        try std.testing.expectEqual(policy.EditablePosition{ .unavailable = .not_in_conversation }, policy.editablePosition(current, run));
+        // It was never known, so it is not said to be forgotten.
+        try std.testing.expect(!policy.turnForgotten(current, run));
+    }
+
+    /// What a view says of a Run whose message AgentCore did not take in.
+    fn expectRefusedShown(self: *Rig, task_id: u64, run_id: u64, expected: ?[]const u8) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const view = try self.host.control.writeViewFixture(try arena.alloc(u8, 4 * 1024 * 1024), .{ .task_id = task_id });
+        const page = (try std.json.parseFromSliceLeaky(std.json.Value, arena, view, .{})).object.get("taskPage").?.object;
+        for (page.get("task").?.object.get("runs").?.array.items) |run| {
+            if (try std.fmt.parseInt(u64, run.object.get("id").?.string, 10) != run_id) continue;
+            const refused = run.object.get("refusedInput") orelse return std.testing.expectEqual(expected, null);
+            const shown = try std.json.Stringify.valueAlloc(arena, refused, .{});
+            return std.testing.expectEqualStrings(expected orelse return error.SaidToBeRefused, shown);
+        }
+        return error.NotOnScreen;
     }
 
     /// Sends one turn that cannot take place, and waits until it is given back:
@@ -2673,7 +2766,6 @@ test "an edited message no checkpoint has leaves the history shown once, and lat
 fn editInVain(shared: bool, at: Fault.At) !void {
     defer stuck.fault = null;
     errdefer |err| std.debug.print("edit in vain, {s}, {t}: {t}\n", .{ if (shared) "shared" else "alone", at, err });
-    const policy = task_api.testing.policy_module;
     var rig: Rig = undefined;
     try rig.initWith(at == .process);
     defer rig.deinit();
@@ -3384,7 +3476,6 @@ test "an edit cut short takes what it was to replace out of the conversation, an
         try rig.expectLastTurns(if (answered) "Turn 01,Turn 12,Turn 03" else "Turn 01,Turn 03");
         const kept = rig.runOf(task_id, second);
         try std.testing.expectEqual(.rewound, kept.shared_copy);
-        const policy = task_api.testing.policy_module;
         try std.testing.expect(policy.runProjected(rig.task(task_id), kept) and policy.turnForgotten(rig.task(task_id), kept));
         // The history is not shown over again as somebody else's.
         const segments = rig.task(task_id).durable.foreign_segments.items;
@@ -5955,6 +6046,231 @@ test "a conversation nobody has begun is not begun in another shared directory t
     try rig.open();
     try rig.say(task_id, "Turn 02");
     try rig.expectSaved(&.{&rig.binding(task_id).?.session_id});
+}
+
+test "a message AgentCore finds too long is no turn in a shared conversation: it comes back, and the conversation goes on" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    try rig.chooseNarrowModel(task_id);
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "Turn 01");
+    const route = rig.task(task_id).runtime.routeId();
+    const refused = try rig.sayTooLong(task_id, "far-too-long", "Turn 02 " ++ too_long);
+    try rig.expectRefusedShown(task_id, refused, "{\"kind\":\"message_too_long\",\"returned\":true,\"replacedTurnGone\":false,\"goBackTo\":null}");
+
+    // The input has the text now, and the record stays.
+    try std.testing.expectEqual(.deleted, rig.host.control.deleteTaskInput(task_id, "far-too-long"));
+    try std.testing.expectEqual(.not_stopped, rig.host.control.deleteTaskInput(task_id, "far-too-long"));
+    try rig.expectRefusedShown(task_id, refused, "{\"kind\":\"message_too_long\",\"returned\":false,\"replacedTurnGone\":false,\"goBackTo\":null}");
+    try rig.expectConversation(&id, &.{"Turn 01"});
+
+    // The Session is the same one, and takes the next message.
+    try rig.say(task_id, "Turn 03");
+    try std.testing.expectEqual(route, rig.task(task_id).runtime.routeId());
+    try rig.expectRefusedShown(task_id, Rig.latestRun(rig.task(task_id)), null);
+    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 03" });
+    // After a restart it is no more than it was.
+    try rig.restart();
+    try rig.expectNotTakenIn(task_id, refused);
+    try rig.expectRefusedShown(task_id, refused, "{\"kind\":\"message_too_long\",\"returned\":false,\"replacedTurnGone\":false,\"goBackTo\":null}");
+}
+
+test "an edit that is too long comes back in a shared conversation, and says that the turn it was to replace is gone" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    try rig.chooseNarrowModel(task_id);
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "Turn 01");
+    try rig.say(task_id, "Turn 02");
+    const second = Rig.latestRun(rig.task(task_id));
+    try std.testing.expectEqual(.accepted, (try rig.host.control.editTaskInput("edit-too-long", task_id, second, .{ .text = "Turn 03 " ++ too_long })).outcome);
+    const refused = try rig.failedRun(task_id, second);
+    try rig.expectNotTakenIn(task_id, refused);
+    // Others see the rewind too, so it is not undone.
+    try rig.expectRefusedShown(task_id, refused, "{\"kind\":\"message_too_long\",\"returned\":true,\"replacedTurnGone\":true,\"goBackTo\":null}");
+    try rig.expectConversation(&id, &.{"Turn 01"});
+}
+
+test "behind a message that was too long for its model, the way out of a shared conversation is the first one no answer followed" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "Turn 01");
+    // Two turns that ended before the model said anything. The first fits the
+    // model it was sent to, and not the one the Task goes on with.
+    allocator.free(try rig.provider.tell("fail"));
+    const unanswered = try rig.sayAndFail(task_id, "no-answer", "Turn 02 " ++ too_long);
+    try std.testing.expect(policy.turnTakenIn(rig.runOf(task_id, unanswered)));
+    _ = try rig.sayAndFail(task_id, "and-another", "Turn 03");
+    allocator.free(try rig.provider.tell("answer"));
+    try rig.chooseNarrowModel(task_id);
+    const refused = [_]u64{ try rig.sayTooLong(task_id, "short", "Turn 04"), try rig.sayTooLong(task_id, "shorter", "Turn 05") };
+    var expected: [128]u8 = undefined;
+    for (refused) |run_id|
+        try rig.expectRefusedShown(task_id, run_id, try std.fmt.bufPrint(&expected, "{{\"kind\":\"earlier_message_too_long\",\"returned\":true,\"replacedTurnGone\":false,\"goBackTo\":\"{d}\"}}", .{unanswered}));
+    try std.testing.expect(policy.editablePosition(rig.task(task_id), rig.runOf(task_id, unanswered)) == .position);
+
+    // Whether a turn whose answer broke off left some of it in the Conversation
+    // is not known here: then nothing is named.
+    const last = rig.runOf(task_id, refused[1]);
+    try std.testing.expectEqual(@as(?u64, unanswered), policy.unansweredMessage(rig.task(task_id), last));
+    const half = rig.runOf(task_id, unanswered).terminal_payload.model_error.?;
+    const whole = half.detail;
+    half.detail.category = .stream_interrupted;
+    half.detail.http_status = null;
+    try std.testing.expectEqual(null, policy.unansweredMessage(rig.task(task_id), last));
+    try rig.expectRefusedShown(task_id, refused[1], "{\"kind\":\"earlier_message_too_long\",\"returned\":true,\"replacedTurnGone\":false,\"goBackTo\":null}");
+    half.detail = whole;
+
+    // The input has the text now, and the record stays.
+    try std.testing.expectEqual(.deleted, rig.host.control.deleteTaskInput(task_id, "shorter"));
+    try std.testing.expectEqual(.not_stopped, rig.host.control.deleteTaskInput(task_id, "shorter"));
+    try rig.expectRefusedShown(task_id, refused[1], try std.fmt.bufPrint(&expected, "{{\"kind\":\"earlier_message_too_long\",\"returned\":false,\"replacedTurnGone\":false,\"goBackTo\":\"{d}\"}}", .{unanswered}));
+
+    // Taken back before that one, the conversation goes on.
+    _ = try rig.edit(task_id, unanswered, "Turn 06");
+    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 06" });
+    try rig.say(task_id, "Turn 07");
+    try rig.provider.expectTurns("Turn 01,Turn 06,Turn 07");
+}
+
+test "a message the Run in flight has no room for comes back in a shared conversation when it is too long by itself" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    try rig.chooseNarrowModel(task_id);
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "Turn 01");
+    try rig.provider.hold();
+    try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("under-way", task_id, .{ .text = "Turn 02" })).outcome);
+    const sent = std.Io.Timestamp.now(io, .awake);
+    while (rig.task(task_id).runtime.active_operation != .run) try rig.passSince(sent, task_id, "the turn to begin");
+    try rig.provider.untilAsked("Turn 02");
+    const first = rig.task(task_id).runtime.active_operation.run;
+    try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("one-more", task_id, .{ .text = "Turn 03 " ++ too_long })).outcome);
+    try std.testing.expect(rig.host.control.insertTaskInput(task_id, "one-more") == .accepted);
+    const asked = std.Io.Timestamp.now(io, .awake);
+    while ((try messageOf(&rig, task_id, "one-more")).insert_notice == null) try rig.passSince(asked, task_id, "the Run in flight to say that it has no room");
+    // It keeps its place, says why, and the Run goes on.
+    const waiting = try messageOf(&rig, task_id, "one-more");
+    try std.testing.expectEqual(.waiting, waiting.state);
+    try std.testing.expectEqual(.resource_limit, waiting.insert_notice.?);
+    try std.testing.expect(rig.task(task_id).runtime.active_operation == .run);
+    try rig.provider.release();
+    const next = try rig.failedRun(task_id, first);
+    try std.testing.expectEqual(.completed, state.productTerminalFacts(rig.runOf(task_id, first)).?.outcome);
+    try rig.expectNotTakenIn(task_id, next);
+    try std.testing.expect(rig.runOf(task_id, next).unsent_input != null);
+    try rig.expectRefusedShown(task_id, next, "{\"kind\":\"message_too_long\",\"returned\":true,\"replacedTurnGone\":false,\"goBackTo\":null}");
+    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02" });
+}
+
+test "what others write behind a message that was too long is theirs, and MetaWork's own turns stay its own" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    try rig.chooseNarrowModel(task_id);
+    const id = rig.binding(task_id).?.session_id;
+    var own: [2]u64 = undefined;
+    for (&own, [_][]const u8{ "Turn 01", "Turn 02" }) |*run_id, text| {
+        try rig.say(task_id, text);
+        run_id.* = Rig.latestRun(rig.task(task_id));
+    }
+    const refused = try rig.sayTooLong(task_id, "far-too-long", "Turn 03 " ++ too_long);
+    try rig.say(task_id, "Turn 04");
+    const replaced = Rig.latestRun(rig.task(task_id));
+    const edited = try rig.edit(task_id, replaced, "Turn 05");
+    try rig.goOnElsewhere(&id, "Turn 06");
+    _ = try rig.watch(task_id, news);
+    try rig.say(task_id, "Turn 07");
+    const last = Rig.latestRun(rig.task(task_id));
+    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02", "Turn 05", "Turn 06", "Turn 07" });
+    try rig.provider.expectTurns("Turn 01,Turn 02,Turn 05,Turn 06,Turn 07");
+    try std.testing.expectEqualDeep(@as([]const shared_session.Segment, &.{
+        .{ .after_run_id = edited, .first_message = 6, .last_message = 7, .kind = .metacodes },
+    }), rig.task(task_id).durable.foreign_segments.items);
+    for ([_]u64{ own[0], own[1], edited, last }) |run_id| try std.testing.expectEqual(.saved, rig.runOf(task_id, run_id).shared_copy);
+    try std.testing.expectEqual(.rewound, rig.runOf(task_id, replaced).shared_copy);
+    try rig.expectNotTakenIn(task_id, refused);
+}
+
+test "a message that was too long takes nothing of what others wrote with it, once its Task shares nothing any more" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    try rig.chooseNarrowModel(task_id);
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "Turn 01");
+    const refused = try rig.sayTooLong(task_id, "far-too-long", "Turn 02 " ++ too_long);
+    // Their first message has the place this one was to have.
+    for ([_][]const u8{ "Turn 03", "Turn 04" }) |text| try rig.goOnElsewhere(&id, text);
+    _ = try rig.watch(task_id, news);
+    try rig.say(task_id, "Turn 05");
+    const segments = rig.task(task_id).durable.foreign_segments.items;
+    try std.testing.expect(segments.len > 0);
+    try std.testing.expectEqual(2, segments[0].first_message);
+    try std.testing.expectEqual(5, segments[segments.len - 1].last_message);
+    try std.testing.expectEqual(3, rig.runOf(task_id, refused).conversation_position.?);
+
+    const content_id = try allocator.dupe(u8, rig.binding(task_id).?.own.?.content_id);
+    defer allocator.free(content_id);
+    rig.close();
+    const deleted = rig.deleteElsewhere(&id, content_id);
+    try rig.open();
+    try deleted;
+    _ = try rig.watch(task_id, struct {
+        fn gone(shown: *const Shown) bool {
+            return shown.state == .deleted;
+        }
+    }.gone);
+    try rig.host.control.keepTaskUnshared(task_id);
+    try std.testing.expectEqual(null, rig.binding(task_id));
+
+    // Here it would be edited where it is, and that is no longer its own place.
+    for ([_][]const u8{ "edit-refused", "edit-after-restart" }) |operation_id| {
+        try std.testing.expectEqual(null, policy.returnedInput(rig.task(task_id), rig.runOf(task_id, refused)));
+        try std.testing.expectEqual(policy.EditablePosition{ .unavailable = .continued_elsewhere }, policy.editablePosition(rig.task(task_id), rig.runOf(task_id, refused)));
+        try std.testing.expectEqual(.rejected, (try rig.host.control.editTaskInput(operation_id, task_id, refused, .{ .text = "Turn 09" })).outcome);
+        try rig.restart();
+    }
+    try rig.say(task_id, "Turn 06");
+    try rig.expectLastTurns("Turn 01,Turn 03,Turn 04,Turn 05,Turn 06");
+}
+
+test "a Task's conversation is kept where the application says, whatever METASK_HOME names for the execution process" {
+    // The program that sets it there is of these systems.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Somewhere else, and the directory the shared one is in.
+    for ([_]?[]const u8{ "elsewhere", null }) |place| {
+        errdefer std.debug.print("METASK_HOME is {s}\n", .{place orelse "the directory above"});
+        var rig: Rig = undefined;
+        try rig.initWith(true);
+        defer rig.deinit();
+        const named = if (place) |name| try std.fmt.allocPrint(arena, "METASK_HOME={s}/{s}", .{ rig.root, name }) else try std.fmt.allocPrint(arena, "METASK_HOME={s}", .{rig.root});
+        const home = try std.fmt.allocPrint(arena, "HOME={s}", .{rig.home});
+        rig.close();
+        rig.started_by = .{ "/usr/bin/env", named, home, options.execution_path, "--with-runtime", "--canonical-core", "--large-messages" };
+        try rig.open();
+        const task_id = try rig.create();
+        const id = rig.binding(task_id).?.session_id;
+        try rig.say(task_id, "Turn 01");
+        try rig.expectSaved(&.{&id});
+        try rig.expectConversation(&id, &.{"Turn 01"});
+        for ([_][]const u8{ "elsewhere", "sessions", "home/.metask" }) |unmade|
+            try std.testing.expectError(error.FileNotFound, rig.dir.statFile(io, unmade, .{}));
+    }
 }
 
 test "AgentCore says which directory MetaCodes keeps its sessions in" {

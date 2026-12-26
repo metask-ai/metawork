@@ -6,10 +6,8 @@ import type {
   FileTarget,
 } from "../../contracts/contracts.ts";
 import {
-  createTaskPanelPreviewTab,
   taskPanelFileTarget,
-  type TaskPanelOutputTab,
-  type TaskPanelWorkspaceTab,
+  type TaskPanelFileTab,
 } from "./task-panel-state.ts";
 type FilePreviewIdentity = {
   tabId: string;
@@ -40,50 +38,41 @@ const unreadable: FilePreview = {
   redacted: false,
 };
 
+function fileId(tab: TaskPanelFileTab): string {
+  switch (tab.kind) {
+    case "preview":
+      return tab.referenceId;
+    case "output":
+      return tab.outputId;
+    case "workspace":
+      return tab.path;
+  }
+}
+
 function release(resource: FilePreviewTabState | undefined) {
   if (!resource || resource.kind === "loading") return;
   resource.preview.release?.();
   resource.next?.release?.();
 }
 
-async function sameBytes(left: Blob, right: Blob): Promise<boolean> {
-  if (left.size !== right.size) return false;
-  const step = 4 * 1024 * 1024;
-  for (let offset = 0; offset < left.size; offset += step) {
-    const [a, b] = await Promise.all(
-      [left, right].map(
-        async (blob) =>
-          new Uint8Array(await blob.slice(offset, offset + step).arrayBuffer()),
-      ),
-    );
-    if (a!.some((byte, index) => byte !== b![index])) return false;
-  }
-  return true;
-}
-
 /**
  * Whether two reads gave the same content. What is shown then stays as it is:
- * a player keeps playing, and nothing is highlighted or decoded again.
+ * a player keeps playing, and nothing is highlighted or decoded again. One let
+ * go meanwhile, as by a player that failed, shows nothing to keep.
  */
-async function sameContent(
-  shown: FilePreview,
-  read: FilePreview,
-): Promise<boolean> {
-  if (
-    shown.state !== "ready" ||
-    read.state !== "ready" ||
-    shown.content !== read.content ||
-    shown.truncated !== read.truncated ||
-    shown.redacted !== read.redacted ||
-    shown.image?.src !== read.image?.src
-  )
-    return false;
-  const [played, replayed] = [shown, read].map(
-    (preview) => preview.video ?? preview.audio,
+function sameContent(shown: FilePreview, read: FilePreview): boolean {
+  const [had, has] = [shown, read].map(
+    ({ image, video, audio }) => image ?? video ?? audio,
   );
-  if (!played || !replayed) return played === replayed;
-  const [before, after] = [played.bytes, replayed.bytes];
-  return !!before && !!after && sameBytes(before, after);
+  return (
+    shown.state === "ready" &&
+    read.state === "ready" &&
+    shown.content === read.content &&
+    shown.truncated === read.truncated &&
+    shown.redacted === read.redacted &&
+    had?.version === has?.version &&
+    (had?.valid() ?? true)
+  );
 }
 
 /**
@@ -171,7 +160,7 @@ export function useFilePreviewTabs(
       preview = await attempt();
     }
     const unchanged =
-      isCurrent() && kept !== null && (await sameContent(kept, preview));
+      isCurrent() && kept !== null && sameContent(kept, preview);
     if (!isCurrent()) {
       preview.release?.();
       return;
@@ -215,18 +204,11 @@ export function useFilePreviewTabs(
       },
     }));
   }
-  function open(taskId: string, runId: string, reference: FileReferenceView) {
-    void read(
-      createTaskPanelPreviewTab(taskId, runId, reference).tabId,
-      { kind: "reference", taskId, runId, fileReferenceId: reference.id },
-      reference,
-    );
-  }
-  function openFile(tab: TaskPanelWorkspaceTab | TaskPanelOutputTab) {
+  function open(tab: TaskPanelFileTab) {
     const target = taskPanelFileTarget(tab);
     if (!target) return;
     void read(tab.tabId, target, {
-      id: tab.kind === "output" ? tab.outputId : tab.path,
+      id: fileId(tab),
       title: tab.title,
       displayPath: tab.displayPath,
     });
@@ -263,7 +245,6 @@ export function useFilePreviewTabs(
   return {
     resources,
     open,
-    openFile,
     showNext,
     close,
     clear,

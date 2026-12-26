@@ -65,6 +65,7 @@ pub const Event = enum {
     @"storage.health_changed",
     @"storage.recovery_failed",
     @"storage.cleanup_failed",
+    @"storage.upgrade_failed",
     @"settings.operation_failed",
     @"web_site.serving",
     @"web_site.stopped",
@@ -733,6 +734,16 @@ pub fn storageFailureOrigin(err: anyerror) Origin {
 
 pub fn storageOpenFailed(sink: ?Sink, store: Store, err: anyerror) void {
     if (sink) |observer| observer.record(.@"error", .@"storage.open_failed", .{
+        .store = store,
+        .@"error" = err,
+        .origin = storageFailureOrigin(err),
+    });
+}
+
+/// The store opened, and what an earlier version wrote stays as it was until
+/// the next start.
+pub fn storageUpgradeFailed(sink: ?Sink, store: Store, err: anyerror) void {
+    if (sink) |observer| observer.record(.warn, .@"storage.upgrade_failed", .{
         .store = store,
         .@"error" = err,
         .origin = storageFailureOrigin(err),

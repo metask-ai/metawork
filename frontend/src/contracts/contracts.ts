@@ -293,10 +293,10 @@ export const reasoningEfforts = [
   "max",
 ] as const;
 export type ReasoningEffort = (typeof reasoningEfforts)[number];
-/** The efforts a Metask model offers, in catalog order, and the one Host shows chosen. */
+/** The efforts a Metask model offers, in catalog order, and the one its next Run uses. */
 export type ReasoningEffortChoice = {
   efforts: ReasoningEffort[];
-  selected: ReasoningEffort | null;
+  selected: ReasoningEffort;
 };
 export type ReasoningEffortResult = {
   accepted: boolean;
@@ -397,6 +397,10 @@ export type FilePreviewImage = {
   /// the original's own size. Null when it is the original.
   readonly original: PreviewSourceSize | null;
   readonly src: string;
+  /** What `src` is of, where that is a blob URL its release revokes. */
+  readonly bytes?: Blob | null;
+  /** Of the content: the same content has the same one. */
+  readonly version?: string;
   readonly securityEpoch: string;
   valid: () => boolean;
   /** Whether what it was checked under still holds, released or not. */
@@ -404,15 +408,16 @@ export type FilePreviewImage = {
   subscribe: (changed: () => void) => () => void;
   beginDecode: (signal: AbortSignal) => Promise<() => void>;
 };
-/// A video or an audio file read whole, to be played from this window.
+/// A video or an audio file to be played from this window, at the address the
+/// Host serves it from until its release.
 export type FilePreviewPlayback = {
   readonly src: string;
-  /** What was read, until its release. */
-  readonly bytes: Blob | null;
+  /** Of the content: the same content has the same one. */
+  readonly version: string;
   valid: () => boolean;
   subscribe: (changed: () => void) => () => void;
 };
-/// Both a file's limit and that of all a window holds at once.
+/// The largest video or audio file the Host hands over.
 export const maxPreviewPlaybackBytes = 64 * 1024 * 1024;
 export const audioMediaTypes = [
   "audio/mpeg",
@@ -450,27 +455,25 @@ export type FilePreviewResponse = Omit<
   "image" | "video" | "audio" | "state" | "reason" | "release"
 > & {
   state: FilePreview["state"] | "busy" | "stale_security";
-  reason?: "image_limit" | "animated_image";
-  image?: {
-    token: string;
+  reason?: "capacity" | "image_limit" | "animated_image";
+  image?: HandedOver & {
     mediaType: PreviewMediaType;
     sizeBytes: number;
     width: number;
     height: number;
     original: PreviewSourceSize | null;
-    chunkBytes: number;
     securityEpoch: string;
   };
   video?: PlaybackDescriptor<"video/mp4">;
   audio?: PlaybackDescriptor<(typeof audioMediaTypes)[number]>;
 };
-type PlaybackDescriptor<MediaType extends string> = {
-  token: string;
+type PlaybackDescriptor<MediaType extends string> = HandedOver & {
   mediaType: MediaType;
   sizeBytes: number;
-  chunkBytes: number;
   securityEpoch: string;
 };
+/// Where the content is loaded from. The same content has the same version.
+type HandedOver = { address: string; version: string };
 /// One Workspace file, in the shape its kind declares: a file a Run already
 /// refers to, a delivered output, or a path in the Task's Workspace. The Host
 /// alone decides which file that is; no kind carries an absolute path.
@@ -678,6 +681,8 @@ export type ToolView = {
   mcpToolName: string | null;
   /** The MCP namespace of the connector the call went to. */
   connectorNamespace: string | null;
+  /** The answered request that let this call run, as `uiHistory` keeps it. */
+  approvalRequestId: string | null;
   input: string;
   progress: string;
   content: string;
@@ -721,6 +726,14 @@ export const processToolKinds = [
   "other",
 ] as const;
 export type ProcessToolKind = (typeof processToolKinds)[number];
+/** A step as a process line names it. For `mcp` the target is the
+ * connector's own name for the tool. */
+export type ProcessStep = {
+  order: string;
+  kind: ProcessToolKind;
+  target: string | null;
+  connectorNamespace: string | null;
+};
 export type RunProcess = {
   revision: string;
   segments: {
@@ -728,24 +741,20 @@ export type RunProcess = {
     firstOrder: string;
     lastOrder: string;
     tools: Partial<Record<ProcessToolKind, number>>;
+    /** What succeeded: files for `read`, `write` and `edit`, each counted
+     * once, and calls for every other kind. */
+    completed: Partial<Record<ProcessToolKind, number>>;
+    /** The files the group changed, by the paths `fileChanges` shows; empty
+     * when they are too many or cannot all be named. */
+    changedFiles: { kind: "write" | "edit"; path: string }[];
+    /** Its last call and how that ended; null when the group only thought. */
+    lastTool: (ProcessStep & { state: ToolView["state"] }) | null;
     failed: number;
     unfinished: number;
     thinking: number;
-    /** For `mcp` the target is the connector's own name for the tool. */
-    firstTool: {
-      kind: ProcessToolKind;
-      target: string | null;
-      connectorNamespace: string | null;
-    } | null;
     thinkingElapsedMs: string | null;
     runningCount: number;
-    running: {
-      order: string;
-      kind: ProcessToolKind;
-      target: string | null;
-      connectorNamespace: string | null;
-      startedAtMs: string | null;
-    } | null;
+    running: (ProcessStep & { startedAtMs: string | null }) | null;
   }[];
   thinkingLive?: {
     order: string;
@@ -928,6 +937,8 @@ export type ScheduledTaskBinding = {
   modelRef: ModelRef;
   sourceGeneration: string;
   protocol: Protocol;
+  /** The effort the plan's next run uses; null when the model offers none. */
+  reasoningEffort: ReasoningEffort | null;
 };
 export type ScheduledTaskStoredBinding = {
   status: "bound";
@@ -997,6 +1008,8 @@ export type ScheduledTaskView = {
 export type ScheduledTaskMutation = {
   title: string;
   modelSelection: NewTaskModelSelectionIntent | null;
+  /** The effort picked in the form; null when none was. */
+  reasoningEffort: ReasoningEffort | null;
   approvalMode: ApprovalMode;
   input: { kind: "text"; text: string };
   recurrence: ScheduledTaskRecurrence | ScheduledTaskLocalRecurrence;
@@ -2111,6 +2124,8 @@ export type TaskView = {
     selectionRevision: string;
     state: "committed" | "outcome_unknown";
   } | null;
+  /** The effort of the Task's next Run; null when its model offers none. */
+  reasoningEffort: ReasoningEffort | null;
   modelSelectionAvailability: TaskModelSelectionAvailability;
   /** Null until this process creates the Session or a Run replaces its MCP selection. */
   mcpAuthority: TaskMcpAuthority | null;
@@ -3246,6 +3261,9 @@ export type TaskModelSelectionResult =
       selectionRevision: null;
       reason: TaskModelSelectionReason;
     };
+export type TaskReasoningEffortResult =
+  | { accepted: true; taskId: string; reason: null }
+  | { accepted: false; taskId: string; reason: TaskModelSelectionReason };
 export type TaskCompactReason =
   | "binding_changed"
   | "binding_unavailable"

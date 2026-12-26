@@ -753,6 +753,7 @@ fn writeTask(batch: *Batch, v: wire.TaskWire) !void {
         .protocol = t(v.binding.protocol),
         .model = b(v.binding.model),
         .model_intent_json = try batch.ojson(v.model_intent),
+        .reasoning_effort = ot(v.reasoning_effort),
         .next_run_generation = try batch.u(v.next_run_generation),
         .compact_boundary = try batch.u(v.compact_boundary),
         .checkpoint_anchor = t(v.checkpoint_anchor),
@@ -817,6 +818,7 @@ fn readTask(row: Record) !wire.TaskWire {
     v.binding.protocol = try row.t("protocol");
     v.binding.model = try row.b("model");
     v.model_intent = try row.ojson(wire.ModelIntentWire, "model_intent_json");
+    v.reasoning_effort = try row.ot("reasoning_effort");
     v.next_run_generation = try row.u("next_run_generation");
     v.compact_boundary = try row.u("compact_boundary");
     v.checkpoint_anchor = try row.t("checkpoint_anchor");
@@ -1111,7 +1113,7 @@ comptime {
     if (std.meta.fields(wire.StateWire).len != 10) @compileError("Review every history SQL field mapping after StateWire changes");
     if (std.meta.fields(wire.TaskFailureWire).len != 3) @compileError("Review every history SQL field mapping after TaskFailureWire changes");
     if (std.meta.fields(wire.WorkspaceWire).len != 9) @compileError("Review every history SQL field mapping after WorkspaceWire changes");
-    if (std.meta.fields(wire.TaskWire).len != 36) @compileError("Review every history SQL field mapping after TaskWire changes");
+    if (std.meta.fields(wire.TaskWire).len != 37) @compileError("Review every history SQL field mapping after TaskWire changes");
     if (std.meta.fields(wire.ModelIntentWire).len != 3) @compileError("Review every history SQL field mapping after ModelIntentWire changes");
     // model_error and environment_fault are nullable typed JSON values read
     // and written with their Run; recovery_source_run_id, execution_loss,
@@ -1126,7 +1128,7 @@ comptime {
     if (std.meta.fields(wire.FileChangeWire).len != 11) @compileError("Review every history SQL field mapping after FileChangeWire changes");
     if (std.meta.fields(wire.CompactWire).len != 11) @compileError("Review every history SQL field mapping after CompactWire changes");
     // task_ui_history.payload stores the complete typed record, including review and output anchor.
-    if (std.meta.fields(wire.UiRecordWire).len != 18) @compileError("Review every history SQL field mapping after UiRecordWire changes");
+    if (std.meta.fields(wire.UiRecordWire).len != 19) @compileError("Review every history SQL field mapping after UiRecordWire changes");
     // task_permission_grants.payload stores the complete typed grant record.
     if (std.meta.fields(wire.PermissionGrantWire).len != 12) @compileError("Review history grant JSON mapping after PermissionGrantWire changes");
     if (std.meta.fields(wire.SharedSessionWire).len != 7) @compileError("Review every history SQL field mapping after SharedSessionWire changes");

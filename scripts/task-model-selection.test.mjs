@@ -149,6 +149,56 @@ test("an existing Task sees newly added sources without changing its selection",
   );
 });
 
+test("a Task's own model shows the Task's effort, and the others what they start at", () => {
+  const models = modelsWithCustomSource();
+  const [model] = models.providers[0].models;
+  const efforts = ["low", "high", "max"];
+  models.providers[0].models = [
+    { ...model, id: "kimi", reasoningEffort: { efforts, selected: "max" } },
+    { ...model, id: "glm", reasoningEffort: { efforts, selected: "high" } },
+    { ...model, id: "plain", reasoningEffort: null },
+  ];
+  const { options } = newTaskModelSelectionState(models, null);
+  const shown = (modelId, reasoningEffort) =>
+    Object.fromEntries(
+      taskModelSelectionState(
+        {
+          ...task("available"),
+          modelIntent: { modelRef: { sourceId: "metask", modelId } },
+          reasoningEffort,
+        },
+        options,
+      )
+        .options.filter((option) => option.modelRef.sourceId === "metask")
+        .map((option) => [
+          option.modelRef.modelId,
+          option.reasoningEffort?.selected ?? null,
+        ]),
+    );
+  assert.deepEqual(shown("kimi", "low"), {
+    kimi: "low",
+    glm: "high",
+    plain: null,
+  });
+  assert.deepEqual(shown("glm", "low"), {
+    kimi: "max",
+    glm: "low",
+    plain: null,
+  });
+  // A model that offers none has none to show.
+  assert.deepEqual(shown("plain", null), {
+    kimi: "max",
+    glm: "high",
+    plain: null,
+  });
+  // The draft's own options stay as they were.
+  assert.equal(
+    options.find((option) => option.modelRef.modelId === "kimi").reasoningEffort
+      .selected,
+    "max",
+  );
+});
+
 test("Task model candidates agree with the Host availability fixture", () => {
   const cases = JSON.parse(
     readFileSync(

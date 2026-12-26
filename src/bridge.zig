@@ -120,6 +120,7 @@ pub const policy = struct {
     pub const product = policy_impl.product;
     pub const builtin = policy_impl.builtin;
     pub const origins = policy_impl.origins;
+    pub const developmentPageOrigin = policy_impl.developmentPageOrigin;
 };
 
 pub const workspace_grant = struct {

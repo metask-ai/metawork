@@ -340,12 +340,12 @@ const Rig = struct {
         return run.id;
     }
 
-    fn chooseWideModel(self: *Rig) !void {
+    fn chooseModel(self: *Rig, model_id: []const u8) !void {
         const control = &self.host.control;
         const provider = control.modelsView().custom_providers[0];
         _ = try control.selectTaskModel(self.task_id, .{
             .expected_selection_revision = if (self.task().durable.model_intent) |intent| intent.revision else 0,
-            .target = .{ .source_id = provider.id, .model_id = wide_model },
+            .target = .{ .source_id = provider.id, .model_id = model_id },
             .expected_source_generation = provider.source_generation,
             .expected_catalog_generation = provider.catalog_generation,
         });
@@ -478,6 +478,37 @@ const Rig = struct {
         try self.host.open(self);
     }
 
+    /// Closes the app, has the history say of `run_id`, whose message AgentCore
+    /// left out, what a build said that took it for a turn of the Conversation:
+    /// that the last checkpoint is of that Run and has it.
+    fn countAsTurn(self: *Rig, run_id: u64) !void {
+        self.host.close();
+        {
+            var arena: std.heap.ArenaAllocator = .init(allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const limits = control_api.persistenceLimits(.{}, 16);
+            const store = try std.fs.path.join(a, &.{ self.root, "store" });
+            var file = try task_api.history.FileStore.init(io, store);
+            defer file.deinit();
+            var saved = try task_api.history.decodeRecovering(allocator, (try file.loadAlloc(a)).?, limits);
+            defer saved.deinit();
+            const old = &saved.value.tasks[0];
+            for (old.runs) |*run| {
+                if (run.id == run_id) run.coverage = "covered";
+            }
+            const checkpoint = &old.checkpoint.?;
+            // AgentCore itself named that Run at the export.
+            try std.testing.expectEqual(run_id, checkpoint.session.told.?.last_run_id);
+            checkpoint.session.last_run_id = run_id;
+            checkpoint.session.told = null;
+            checkpoint.anchor.terminal = .{ .kind = "run", .id = run_id };
+            const bytes = try task_api.history.encodeAlloc(a, saved.value, .{}, limits);
+            try std.testing.expectEqual(.committed, file.commitConfirmed(allocator, bytes));
+        }
+        try self.host.open(self);
+    }
+
     fn editable(self: *Rig, run_id: u64) bool {
         _ = self.host.control.taskEditablePosition(self.task_id, run_id) catch return false;
         return true;
@@ -598,7 +629,7 @@ test "a Conversation its model has no room for goes on with a larger model, and 
         if (way == .reopened) try addWideModel(&rig.host.control);
         if (way == .restored) try rig.release();
         const route = rig.task().runtime.routeId();
-        try rig.chooseWideModel();
+        try rig.chooseModel(wide_model);
         _ = try rig.say("Turn 04");
         try rig.provider.expect("Turn 01,Turn 02,Turn 03,Turn 04", 0);
         try std.testing.expectEqualStrings(wide_model, rig.task().durable.execution_model);
@@ -606,6 +637,76 @@ test "a Conversation its model has no room for goes on with a larger model, and 
         _ = try rig.say("Turn 05");
         try rig.provider.expect("Turn 01,Turn 02,Turn 03,Turn 04,Turn 05", 0);
     }
+}
+
+test "a message its model cannot take is not sent, and can be made shorter" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const control = &rig.host.control;
+    const narrow_model = "claude-narrow-window-fixture";
+    try addModel(control, .{ .id = narrow_model, .metadata = .{ .max_input_tokens = 60_000, .max_output_tokens = 4_096 } });
+    try rig.chooseModel(narrow_model);
+    _ = try rig.say("Turn 01");
+    const unsent = try rig.sayTooMuch("Turn 02 " ++ "h" ** (200 * 1024));
+    try std.testing.expectEqual(0, state.findRun(rig.task().durable.runs, unsent).?.terminal_payload.model_error.?.detail.attempts);
+    try rig.provider.expect("Turn 01", 0);
+    // Core counts the Run, and the next checkpoint is held against that.
+    const route = rig.task().runtime.routeId();
+    _ = try control.setApprovalMode(rig.task_id, .manual, rig.task().durable.binding_epoch, rig.task().durable.approval_revision);
+    try rig.untilIdle();
+    try std.testing.expect(rig.task().durable.checkpoint.?.anchor.terminal == .approval);
+    try std.testing.expectEqual(route, rig.task().runtime.routeId());
+    // The model never saw the message, so there is nothing to continue.
+    try std.testing.expectEqual(policy.RecoveryDecision.none, policy.recoveryDecision(rig.task(), state.findRun(rig.task().durable.runs, unsent).?, .{ .accepts_input = true }));
+    // The next message takes the same place. Editing that one leaves this one.
+    _ = try rig.edit(try rig.say("Turn 03"), "Edited 03");
+    try rig.provider.expect("Turn 01,Edited 03", 0);
+    try rig.restart();
+    try std.testing.expect(policy.runProjected(rig.task(), state.findRun(rig.task().durable.runs, unsent).?));
+    _ = try rig.edit(unsent, "Edited 02");
+    try rig.provider.expect("Turn 01,Edited 02", 0);
+}
+
+test "a checkpoint that counts a message AgentCore left out as a turn still opens the Conversation, and edits in it stay exact" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const control = &rig.host.control;
+    const narrow_model = "claude-narrow-window-fixture";
+    try addModel(control, .{ .id = narrow_model, .metadata = .{ .max_input_tokens = 60_000, .max_output_tokens = 4_096 } });
+    try rig.chooseModel(narrow_model);
+    _ = try rig.say("Turn 01");
+    const unsent = try rig.sayTooMuch("Turn 02 " ++ "h" ** (200 * 1024));
+    _ = try control.setApprovalMode(rig.task_id, .manual, rig.task().durable.binding_epoch, rig.task().durable.approval_revision);
+    try rig.untilIdle();
+    try rig.countAsTurn(unsent);
+    try std.testing.expectEqual(.covered, state.findRun(rig.task().durable.runs, unsent).?.coverage);
+
+    const third = try rig.say("Turn 03");
+    try rig.provider.expect("Turn 01,Turn 03", 0);
+    // Both have the same place, and only the later one is replaced.
+    _ = try rig.edit(third, "Edited 03");
+    try rig.provider.expect("Turn 01,Edited 03", 0);
+    try std.testing.expect(policy.runProjected(rig.task(), state.findRun(rig.task().durable.runs, unsent).?));
+    try rig.restart();
+    _ = try rig.edit(unsent, "Edited 02");
+    try rig.provider.expect("Turn 01,Edited 02", 0);
+}
+
+test "a turn goes on when Core compacts by itself and cannot make the summary" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var runs: [6]u64 = undefined;
+    try rig.sayFrom(1, &runs);
+    try rig.provider.reportUsage(auto_compact_usage);
+    _ = try rig.say("Turn 07");
+    try rig.provider.reportUsage(1);
+    var refused = try rig.provider.ask("refuse summaries\n");
+    refused.deinit();
+    try std.testing.expect(rig.compactedByItself(try rig.say("Turn 08")));
+    _ = try rig.say("Turn 09");
 }
 
 /// Nothing sent before the upgrade offers an edit, before its Conversation is

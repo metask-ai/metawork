@@ -26,6 +26,9 @@ pub const Action = enum {
 
 pub const Subject = union(enum) {
     file: struct { target: file_target.Target, action: Action },
+    /// A file shown in a web page of the Task panel. It names the page too,
+    /// so it is a request of its own and no `Action`.
+    page: struct { target: file_target.Target, page: ports.FilePage },
     registration: Registration,
 
     pub const Registration = struct { task_id: u64, run_id: u64, change_id: []const u8 };
@@ -33,6 +36,7 @@ pub const Subject = union(enum) {
     fn clone(self: Subject, allocator: std.mem.Allocator) std.mem.Allocator.Error!Subject {
         switch (self) {
             .file => |value| return .{ .file = .{ .target = try value.target.clone(allocator), .action = value.action } },
+            .page => |value| return .{ .page = .{ .target = try value.target.clone(allocator), .page = value.page } },
             .registration => |value| {
                 var copy = value;
                 copy.change_id = try allocator.dupe(u8, value.change_id);
@@ -44,6 +48,7 @@ pub const Subject = union(enum) {
     fn free(self: Subject, allocator: std.mem.Allocator) void {
         switch (self) {
             .file => |value| value.target.free(allocator),
+            .page => |value| value.target.free(allocator),
             .registration => |value| allocator.free(value.change_id),
         }
     }

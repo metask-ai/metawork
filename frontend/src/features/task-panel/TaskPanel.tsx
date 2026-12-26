@@ -93,7 +93,7 @@ type TaskPanelProps = {
   activeTabId: string | null;
   /** The file a tab shows, whose menu its button opens. */
   fileOf?: (tab: TaskPanelTab) => MenuFile | null;
-  /** The web page of a tab that shows one. */
+  /** The web page a tab shows now, which may be an HTML file's. */
   webPageOf?: (tab: TaskPanelTab) => WebPage | undefined;
   /** Opens a tab for a web page; without it there is no button for one. */
   onOpenWebPage?: (opener: HTMLButtonElement) => void;
@@ -204,15 +204,25 @@ function TaskPanelFrame({
     revealTab(activeTabId);
   }, [activeTabId]);
 
+  /**
+   * Whether a tab shows a page of the web. A file's tab does once its page
+   * has gone there, and then does not go by the file's name.
+   */
+  function onWeb(tab: TaskPanelTab): boolean {
+    if (tab.kind === "web") return true;
+    return webPageOf?.(tab)?.file === null;
+  }
+
   function labelFor(tab: TaskPanelTab): string {
     if (tab.kind === "outputs") return t("outputs.title");
-    if (tab.kind === "web") {
+    if (onWeb(tab)) {
       const page = webPageOf?.(tab);
       return (
         page?.title ||
         (page?.address ? addressHost(page.address) : t("web_page.new_tab"))
       );
     }
+    if (tab.kind === "web") return t("web_page.new_tab");
     return tab.kind === "review"
       ? t("file_changes.review")
       : (labels.get(tab.tabId) ?? tab.displayPath);
@@ -297,7 +307,7 @@ function TaskPanelFrame({
                     title={
                       isList
                         ? t("outputs.all_files")
-                        : "displayPath" in tab
+                        : "displayPath" in tab && !onWeb(tab)
                           ? tab.displayPath
                           : // A page names itself; its address says what it is.
                             (webPageOf?.(tab)?.address ?? label)
@@ -319,10 +329,12 @@ function TaskPanelFrame({
                   >
                     {isList ? (
                       <Files size={16} strokeWidth={1.7} aria-hidden="true" />
+                    ) : onWeb(tab) ? (
+                      <Icon name="globe" />
                     ) : "displayPath" in tab ? (
                       <FileTypeIcon name={tab.displayPath} />
                     ) : (
-                      <Icon name={tab.kind === "web" ? "globe" : "file-diff"} />
+                      <Icon name="file-diff" />
                     )}
                     {!isList && <span>{label}</span>}
                   </button>

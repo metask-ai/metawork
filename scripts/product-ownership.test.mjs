@@ -309,6 +309,10 @@ const TASK_EXPORTS = [
   "ProjectionText",
   "FileOpenKind",
   "FileOpen",
+  // What a Workspace's root is, from its kind: Control says it with the
+  // facts of the projection, and the opening rule Application answers takes
+  // it with the file's name.
+  "RootKind",
   "ToolProjection",
   "writeInput",
   "writeSendInputResult",

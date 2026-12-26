@@ -55,6 +55,9 @@ const { useModelMenu } = await vite.ssrLoadModule(
 const { ModelSelector } = await vite.ssrLoadModule(
   "/src/features/composer/ModelSelector.tsx",
 );
+const { multiplierText } = await vite.ssrLoadModule(
+  "/src/features/composer/ModelPresentation.tsx",
+);
 const { HostProvider } = await vite.ssrLoadModule(
   "/src/services/react/host.tsx",
 );
@@ -458,6 +461,22 @@ test("without a Metask account or model the menu asks nothing and keeps its look
   }
 });
 
+test("a multiplier shows two decimals or more, and always the number given", () => {
+  for (const [given, shown] of [
+    [1, "1.00×"],
+    [0.1, "0.10×"],
+    [0.84, "0.84×"],
+    [12.5, "12.50×"],
+    [100, "100.00×"],
+    [0.059, "0.059×"],
+    // Rounded to two decimals these would be other numbers.
+    [1.005, "1.005×"],
+    [0.999, "0.999×"],
+    [0.001, "0.001×"],
+  ])
+    assert.equal(multiplierText(given), shown);
+});
+
 test("the menu shows each Metask model's multiplier, and no line for one without", async (ctx) => {
   const app = await start(ctx);
   assert.equal(app.ratioReads.length, 0);
@@ -468,12 +487,20 @@ test("the menu shows each Metask model's multiplier, and no line for one without
     screen.getAllByRole("option").map((row) => row.getAttribute("aria-label"));
   const before = order();
   await act(async () => app.ratioReads[0].resolve(ready(ratios)));
-  assert.deepEqual(numbers(), ["1.19×", "0.059×", "1×", "", "", "", ""]);
+  assert.deepEqual(numbers(), ["1.19×", "0.059×", "1.00×", "", "", "", ""]);
   assert.deepEqual(order(), before);
   const details = [];
   for (const index of catalog.keys())
     details.push(await detailOf(app.user, index, "Usage multiplier"));
-  assert.deepEqual(details, ["1.19×", "0.059×", "1×", null, null, null, null]);
+  assert.deepEqual(details, [
+    "1.19×",
+    "0.059×",
+    "1.00×",
+    null,
+    null,
+    null,
+    null,
+  ]);
   assert.equal(app.ratioReads.length, 1);
 });
 
@@ -514,7 +541,7 @@ test("a reopened menu starts from the last multipliers and asks for new ones onc
   assert.equal(app.ratioReads.length, 1);
   await app.open();
   assert.equal(app.ratioReads.length, 2);
-  assert.deepEqual(numbers().slice(0, 3), ["1.19×", "0.059×", "1×"]);
+  assert.deepEqual(numbers().slice(0, 3), ["1.19×", "0.059×", "1.00×"]);
   await act(async () =>
     app.ratioReads[1].resolve(ready([{ modelId: "calm", ratio: 2.38 }])),
   );

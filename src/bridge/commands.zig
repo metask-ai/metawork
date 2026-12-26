@@ -15,6 +15,7 @@ pub const window_chrome_control = "metawork.host.windowChrome.control";
 pub const window_chrome_disconnect = "metawork.host.windowChrome.disconnect";
 pub const open_external_link = "metawork.host.links.openExternal";
 pub const web_page_open = "metawork.host.webPages.open";
+pub const web_page_open_file = "metawork.host.webPages.openFile";
 pub const web_page_place = "metawork.host.webPages.place";
 pub const web_page_act = "metawork.host.webPages.act";
 pub const web_page_close = "metawork.host.webPages.close";
@@ -98,9 +99,6 @@ pub const read_shared_messages = "metawork.tasks.sharedMessages";
 pub const preview_file = "metawork.files.preview";
 pub const describe_file = "metawork.files.describe";
 pub const list_directory = "metawork.files.listDirectory";
-pub const read_preview_image = "metawork.files.preview.readImageChunk";
-pub const read_preview_video = "metawork.files.preview.readVideoChunk";
-pub const read_preview_audio = "metawork.files.preview.readAudioChunk";
 pub const release_preview = "metawork.files.preview.release";
 pub const media_thumbnail = "metawork.media.thumbnail";
 pub const media_preview = "metawork.media.preview";
@@ -155,6 +153,7 @@ pub const restart_execution = "metawork.execution.restart";
 pub const stop = "metawork.tasks.stop";
 pub const set_approval_mode = "metawork.tasks.setApprovalMode";
 pub const select_task_model = "metawork.tasks.selectModel";
+pub const set_task_reasoning_effort = "metawork.tasks.setReasoningEffort";
 pub const restore_task = "metawork.tasks.restore";
 pub const retry_session_close = "metawork.tasks.retrySessionClose";
 pub const compact = "metawork.tasks.compact";
@@ -193,6 +192,7 @@ pub const product = [_][]const u8{
     window_chrome_disconnect,
     open_external_link,
     web_page_open,
+    web_page_open_file,
     web_page_place,
     web_page_act,
     web_page_close,
@@ -274,9 +274,6 @@ pub const product = [_][]const u8{
     preview_file,
     describe_file,
     list_directory,
-    read_preview_image,
-    read_preview_video,
-    read_preview_audio,
     release_preview,
     media_thumbnail,
     media_preview,
@@ -331,6 +328,7 @@ pub const product = [_][]const u8{
     stop,
     set_approval_mode,
     select_task_model,
+    set_task_reasoning_effort,
     restore_task,
     retry_session_close,
     compact,

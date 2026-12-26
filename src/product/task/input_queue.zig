@@ -1166,7 +1166,7 @@ pub fn finishWaitingInput(self: *Runtime, task_id: u64, index: usize, run_id: u6
     // A continuation keeps no copy to resend: its own text says nothing
     // without the turn it continues, and that turn is offered again in its
     // place (#701, `task_policy.recoveryTarget`).
-    if (input_id == null and record.recovery == null and run.durable_budget != null and (!run.event_stream_finalized or run.retryableBudgetRefusal() or run.refusedInput() != null)) {
+    if (input_id == null and record.recovery == null and run.durable_budget != null and (!run.event_stream_finalized or run.retryableBudgetRefusal() or task_policy.returnedInput(task, run) != null)) {
         run.unsent_input = record.payload;
         record.payload = null;
         // Task history now owns these files. A resend uses the very same

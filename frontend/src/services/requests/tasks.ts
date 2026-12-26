@@ -7,7 +7,9 @@ import type {
   HandoffCreate,
   HandoffSource,
   InputDelivery,
+  ModelRef,
   NewTaskModelSelectionIntent,
+  ReasoningEffort,
   RunProcessPage,
   SharedMessagesPage,
   SharedTaskAction,
@@ -33,6 +35,7 @@ import {
   decodeTaskCompactResult,
   decodeTaskCreateResult,
   decodeTaskModelSelectionResult,
+  decodeTaskReasoningEffortResult,
   decodeTaskPinnedResult,
   decodeTaskProjectResult,
   decodeWithdrawInputResult,
@@ -323,6 +326,24 @@ export class TaskRequests {
         targetModelRef,
         expectedSourceGeneration,
         expectedCatalogGeneration,
+      }),
+      taskId,
+    );
+  }
+  /**
+   * The effort of the shown Task's next Run, chosen for `modelRef`: Host
+   * refuses it once that Run uses another model.
+   */
+  async setReasoningEffort(
+    taskId: string,
+    modelRef: ModelRef,
+    reasoningEffort: ReasoningEffort,
+  ) {
+    return decodeTaskReasoningEffortResult(
+      await this.#invoke(commands.setTaskReasoningEffort, {
+        taskId,
+        modelRef,
+        reasoningEffort,
       }),
       taskId,
     );

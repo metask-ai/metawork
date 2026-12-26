@@ -2937,6 +2937,12 @@ fn expectProductGeneratedImagePreview(control: *image_product.control_api.Runtim
         }
     };
     var capture: Capture = .{};
+    const Support = image_product.control_api.TestSupport;
+    var copies: Support.PreviewCopyDirectory = undefined;
+    try copies.init();
+    defer copies.deinit();
+    Support.setPreviewCopies(control, copies.copies());
+    defer Support.setPreviewCopies(control, null);
     switch (control.beginFilePreview(77, .{ .output = .{ .task_id = task_id, .run_id = run_id, .id = outputs[0].id } })) {
         .queued => {},
         .immediate => return error.TestUnexpectedResult,
@@ -2949,8 +2955,9 @@ fn expectProductGeneratedImagePreview(control: *image_product.control_api.Runtim
     try std.testing.expectEqual(@as(usize, 1), capture.calls);
     try std.testing.expectEqual(image_product.control_api.FilePreviewState.ready, capture.state);
     try std.testing.expect(capture.image_len > 0);
-    const chunk = try control.readFilePreviewMedia(capture.image_id, 0);
-    try std.testing.expect(chunk.len > 0);
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const shown = try control.filePreviewCopy(capture.image_id, &path);
+    try std.testing.expectEqual(@as(u64, capture.image_len), (try std.Io.Dir.cwd().statFile(std.testing.io, shown.path, .{})).size);
     try std.testing.expect(control.releaseFilePreview(capture.image_id));
     // The Renderer gets one output by its kind and place; nothing says how
     // it became one.
@@ -4720,6 +4727,12 @@ test "GenerateImage canonical Product lists an image generated through the execu
                 }
             };
             var capture: Capture = .{};
+            const Support = image_product.control_api.TestSupport;
+            var copies: Support.PreviewCopyDirectory = undefined;
+            try copies.init();
+            defer copies.deinit();
+            Support.setPreviewCopies(runtime, copies.copies());
+            defer Support.setPreviewCopies(runtime, null);
             switch (runtime.beginFilePreview(91, .{ .output = .{ .task_id = task_page, .run_id = run_id, .id = id } })) {
                 .queued => {},
                 .immediate => return error.TestUnexpectedResult,

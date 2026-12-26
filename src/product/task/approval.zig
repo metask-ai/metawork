@@ -765,10 +765,10 @@ pub const LaneEvent = union(enum) {
     /// A confirmed mode is installed and admission reopened.
     published,
     /// The readback of a model intent's unknown write: what it found (null:
-    /// it did not run), and the Task whose intent it installed.
+    /// it did not run), and the change it installed.
     model_intent: struct {
         commit: ?DurableCommit,
-        installed: ?u64 = null,
+        installed: ?model_binding.InstalledModelIntent = null,
         failure_origin: task_persistence.FailureOrigin = .unknown,
     },
 };

@@ -8,8 +8,6 @@ on:
 
 permissions:
   contents: read
-  # TEMPORARY, NOT FOR MERGE: with install-dev-agentcore.mjs below.
-  actions: read
 
 env:
   ZIG_VERSION: 0.16.0
@@ -113,14 +111,6 @@ jobs:
 
       - *cache-node-modules
       - *npm-ci
-
-      # TEMPORARY, NOT FOR MERGE: AgentCore revision 39 from a development
-      # bundle, pinned by commit and SHA-256, until its npm package is out.
-      - &dev-agentcore
-        name: Install the pinned AgentCore development bundle
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node scripts/ci/install-dev-agentcore.mjs
 
       - name: Run Node tests
         run: npm run test:node
@@ -266,7 +256,6 @@ jobs:
       - *prepare-zig-cache
       - *cache-node-modules
       - *npm-ci
-      - *dev-agentcore
 
       - name: Run strict Native SDK checks
         run: npm run check:sdk
@@ -377,7 +366,6 @@ jobs:
       - *prepare-zig-cache
       - *cache-node-modules
       - *npm-ci
-      - *dev-agentcore
 
       - name: Install the pinned NSIS compiler
         if: runner.os == 'Windows'
@@ -468,7 +456,6 @@ jobs:
       - *prepare-zig-cache
       - *cache-node-modules
       - *npm-ci
-      - *dev-agentcore
 
       - name: Install the pinned NSIS compiler
         shell: pwsh
