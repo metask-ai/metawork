@@ -62,6 +62,7 @@ import {
   ShieldCheck,
   Info,
   Square,
+  SquareArrowUp,
   SquarePen,
   Sunrise,
   Terminal,
@@ -92,6 +93,7 @@ type IconName =
   | "chevron-right"
   | "stop"
   | "send"
+  | "stop-and-send"
   | "workspace"
   | "folder-minus"
   | "folder-open"
@@ -173,6 +175,7 @@ const icons: Record<IconName, LucideIcon> = {
   "chevron-right": ChevronRight,
   stop: Square,
   send: ArrowUp,
+  "stop-and-send": SquareArrowUp,
   workspace: Folder,
   "folder-minus": FolderMinus,
   search: Search,

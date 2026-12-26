@@ -1,6 +1,8 @@
-//! The files a Run's ViewImage and ReadOffice may open: originals of the
-//! attachments this Task registered, and files below its Workspace root,
-//! opened without following links.
+//! The files a Run's ViewImage, ReadOffice and GenerateImage may open:
+//! originals of the attachments this Task registered, and files below its
+//! Workspace root, opened without following links. GenerateImage sends what
+//! it opens to an image model and asks nobody, so it refuses a Workspace file
+//! in a sensitive place, in every approval mode.
 //!
 //! Long-term compatibility rule T5, registered as 读取工具认旧路径 in
 //! docs/transition-compatibility.md. When the data root moved as a whole,
@@ -134,6 +136,8 @@ const Files = struct {
     relocation_growth: usize = 0,
     limit: usize,
     decoder: attachment.ImagePreparation,
+    /// Task's, which outlive the Run.
+    sensitive_places: []const task.sensitive_places.Root = &.{},
     credential: ?*Preparation.Credential,
     cursor_key: [32]u8,
     /// LoadPythonRuntime' answer, frozen when the Run started.
@@ -258,7 +262,7 @@ const Files = struct {
         if (cancel.load(.acquire)) return .{ .failed = .cancelled };
         var scratch = std.heap.ArenaAllocator.init(allocator);
         defer scratch.deinit();
-        const file = self.open(scratch.allocator(), args.path) catch |err| return .{
+        const opened = self.open(scratch.allocator(), args.path) catch |err| return .{
             .failed = switch (err) {
                 error.OutOfMemory => .out_of_memory,
                 // Only a path the Run may read gets this far: nothing is there.
@@ -266,8 +270,8 @@ const Files = struct {
                 else => .path_denied,
             },
         };
-        defer file.close(self.io);
-        return self.office_reader(self.io, allocator, file, args, self.cursor_key, cancel);
+        defer opened.file.close(self.io);
+        return self.office_reader(self.io, allocator, opened.file, args, self.cursor_key, cancel);
     }
 
     /// The frozen answer, copied out. A Run that has the user to ask also
@@ -287,20 +291,41 @@ const Files = struct {
         return outcome;
     }
 
-    fn open(self: *Files, a: Allocator, path: []const u8) !std.Io.File {
+    /// An open file, and whether it is an attachment's original.
+    const Opened = struct { file: std.Io.File, original: bool };
+
+    fn open(self: *Files, a: Allocator, path: []const u8) !Opened {
         const absolute = if (std.fs.path.isAbsolute(path)) a.dupe(u8, path) else std.fs.path.join(a, &.{ self.workspace, path });
         const given = normalizeAbsolute(try absolute) orelse return error.PathDenied;
         const normalized = self.current(given, try a.alloc(u8, given.len + self.relocation_growth)) orelse return error.PathDenied;
-        var root = self.workspace;
-        const relative = allowed: {
-            if (self.store) |store| if (under(store, normalized)) |rel| {
-                if (!self.originals.contains(rel)) return error.PathDenied;
-                root = store;
-                break :allowed rel;
-            };
-            break :allowed under(root, normalized) orelse return error.PathDenied;
+        if (self.store) |store| if (under(store, normalized)) |relative| {
+            if (!self.originals.contains(relative)) return error.PathDenied;
+            return .{ .file = try self.open_file(self.io, store, relative), .original = true };
         };
-        return self.open_file(self.io, root, relative);
+        const relative = under(self.workspace, normalized) orelse return error.PathDenied;
+        return .{ .file = try self.open_file(self.io, self.workspace, relative), .original = false };
+    }
+
+    /// The whole of an open file of at most `limit` bytes, in `allocator`.
+    fn load(self: *Files, allocator: Allocator, file: std.Io.File, limit: usize, cancel: *const agent.CompletionCancellation) union(enum) { bytes: []u8, failed: Vision.Failure } {
+        const stat = file.stat(self.io) catch return .{ .failed = .path_denied };
+        if (stat.kind != .file) return .{ .failed = .path_denied };
+        if (stat.size > limit) return .{ .failed = .{ .size_limit = .input } };
+        const bytes = allocator.alloc(u8, @intCast(stat.size)) catch return .{ .failed = .{ .size_limit = .resource } };
+        const failure: Vision.Failure = failed: {
+            var offset: usize = 0;
+            while (offset < bytes.len) {
+                if (cancel.isRequested()) break :failed .cancelled;
+                const chunk = bytes[offset..][0..@min(64 * 1024, bytes.len - offset)];
+                if ((file.readPositionalAll(self.io, chunk, offset) catch 0) != chunk.len) break :failed .path_denied;
+                offset += chunk.len;
+            }
+            const after = file.stat(self.io) catch break :failed .path_denied;
+            if (after.size != stat.size or after.mtime.nanoseconds != stat.mtime.nanoseconds) break :failed .path_denied;
+            return .{ .bytes = bytes };
+        };
+        attachment.image.wipe(allocator, bytes);
+        return .{ .failed = failure };
     }
 
     fn read(ctx: *anyopaque, allocator: Allocator, path: []const u8, cancel: *const agent.CompletionCancellation) Vision.Read {
@@ -309,21 +334,12 @@ const Files = struct {
         var scratch = std.heap.ArenaAllocator.init(allocator);
         defer scratch.deinit();
         const a = scratch.allocator();
-        const file = self.open(a, path) catch |err| return .{ .failed = if (err == error.OutOfMemory) .{ .size_limit = .resource } else .path_denied };
-        defer file.close(self.io);
-        const stat = file.stat(self.io) catch return .{ .failed = .path_denied };
-        if (stat.kind != .file) return .{ .failed = .path_denied };
-        if (stat.size > self.limit) return .{ .failed = .{ .size_limit = .input } };
-        const bytes = a.alloc(u8, @intCast(stat.size)) catch return .{ .failed = .{ .size_limit = .resource } };
-        var offset: usize = 0;
-        while (offset < bytes.len) {
-            if (cancel.isRequested()) return .{ .failed = .cancelled };
-            const chunk = bytes[offset..][0..@min(64 * 1024, bytes.len - offset)];
-            if ((file.readPositionalAll(self.io, chunk, offset) catch 0) != chunk.len) return .{ .failed = .path_denied };
-            offset += chunk.len;
-        }
-        const after = file.stat(self.io) catch return .{ .failed = .path_denied };
-        if (after.size != stat.size or after.mtime.nanoseconds != stat.mtime.nanoseconds) return .{ .failed = .path_denied };
+        const opened = self.open(a, path) catch |err| return .{ .failed = if (err == error.OutOfMemory) .{ .size_limit = .resource } else .path_denied };
+        defer opened.file.close(self.io);
+        const bytes = switch (self.load(a, opened.file, self.limit, cancel)) {
+            .bytes => |bytes| bytes,
+            .failed => |failure| return .{ .failed = failure },
+        };
         const format = attachment.image.visionFormat(bytes) catch return .{ .failed = .unsupported_format };
         var work = attachment.image.Work.fromOriginal(a, bytes, format) catch return .{ .failed = .{ .size_limit = .resource } };
         defer work.deinit(a);
@@ -340,6 +356,40 @@ const Files = struct {
             },
             .bytes = allocator.dupe(u8, work.model) catch return .{ .failed = .{ .size_limit = .resource } },
         } };
+    }
+
+    /// A picture for GenerateImage. Its large buffers come from `allocator`
+    /// one by one, so the file is given back before the picture is encoded.
+    fn readForGeneration(ctx: *anyopaque, allocator: Allocator, path: []const u8, cancel: *const agent.CompletionCancellation) Vision.Read {
+        const self: *Files = @ptrCast(@alignCast(ctx));
+        if (cancel.isRequested()) return .{ .failed = .cancelled };
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const opened = self.open(a, path) catch |err| return .{ .failed = if (err == error.OutOfMemory) .{ .size_limit = .resource } else .path_denied };
+        defer opened.file.close(self.io);
+        // By where the open file is, whatever its path said. One the OS will
+        // not name is refused.
+        if (!opened.original) {
+            const name = agent.permission_facts.openedName(a, self.io, opened.file) catch return .{ .failed = .{ .size_limit = .resource } };
+            if (task.sensitive_places.holds(self.sensitive_places, name orelse return .{ .failed = .path_denied })) return .{ .failed = .path_denied };
+        }
+        const bytes = switch (self.load(allocator, opened.file, @min(self.limit, attachment.max_generation_file_bytes), cancel)) {
+            .bytes => |bytes| bytes,
+            .failed => |failure| return .{ .failed = failure },
+        };
+        _ = attachment.image.visionFormat(bytes) catch {
+            attachment.image.wipe(allocator, bytes);
+            return .{ .failed = .unsupported_format };
+        };
+        const encoded = attachment.image.encodeForGeneration(allocator, bytes, self.decoder) catch |err| return .{
+            .failed = switch (err) {
+                error.UnsupportedType => .unsupported_format,
+                // It always fits the bytes in some size, so memory ran out.
+                else => .{ .size_limit = .resource },
+            },
+        };
+        return .{ .image = .{ .format = if (encoded.format == .png) .png else .jpeg, .bytes = encoded.bytes } };
     }
 };
 
@@ -379,12 +429,12 @@ fn reasonOf(failure: office_component.Failure) PythonRuntime.Reason {
     };
 }
 
-pub fn prepare(sources: Sources, root: []const u8, record: *const Preparation.Task, execution: *Preparation.Execution, input: task.RunInput, interaction: task.PermissionInteraction) Allocator.Error!?task.OwnedFileReaders {
+pub fn prepare(sources: Sources, root: []const u8, record: *const Preparation.Task, execution: *Preparation.Execution, input: task.RunInput, interaction: task.PermissionInteraction, sensitive: []const task.sensitive_places.Root) Allocator.Error!?task.OwnedFileReaders {
     const route = sources.vision;
     const effects = sources.effects;
     const self = try sources.allocator.create(Files);
     errdefer sources.allocator.destroy(self);
-    self.* = .{ .arena = .init(sources.allocator), .io = sources.io, .workspace = undefined, .store = null, .limit = sources.attachments.maxFileBytes(), .decoder = effects.decoder, .open_file = effects.open_file, .credential = if (route != null) try execution.reader(sources.io) else null, .office_reader = effects.office_reader, .cursor_key = undefined };
+    self.* = .{ .arena = .init(sources.allocator), .io = sources.io, .workspace = undefined, .store = null, .limit = sources.attachments.maxFileBytes(), .decoder = effects.decoder, .open_file = effects.open_file, .credential = if (route != null) try execution.reader(sources.io) else null, .office_reader = effects.office_reader, .cursor_key = undefined, .sensitive_places = sensitive };
     errdefer if (self.credential) |credential| credential.release();
     errdefer self.arena.deinit();
     const a = self.arena.allocator();
@@ -412,6 +462,7 @@ pub fn prepare(sources: Sources, root: []const u8, record: *const Preparation.Ta
         .office = .{ .context = self, .read_fn = Files.readOffice, .python_runtime_fn = Files.loadPythonRuntime },
         .release_fn = Files.destroy,
         .original_name_fn = Files.originalName,
+        .images = .{ .context = self, .read_fn = Files.readForGeneration },
         .vision = if (route) |selected| .{
             .context = self,
             .read_fn = Files.read,
@@ -469,7 +520,35 @@ pub fn testWorkspaceRead(open: Open) !void {
         try std.testing.expectEqual(Vision.Failure.path_denied, Files.read(&files, a, "link", &cancel).failed);
         try dir.dir.symLink(io, "..", "workspace/linked-dir", .{ .is_directory = true });
         try std.testing.expectEqual(Vision.Failure.path_denied, Files.read(&files, a, "linked-dir/outside.png", &cancel).failed);
+        for ([_][]const u8{ "link", "linked-dir/outside.png" }) |path|
+            try std.testing.expectEqual(Vision.Failure.path_denied, Files.readForGeneration(&files, a, path, &cancel).failed);
     }
+    // GenerateImage reads the same files, and never one in a sensitive place,
+    // but for this Task's own originals. The bytes it sends are its own.
+    try dir.dir.createDir(io, "workspace/keys", .default_dir);
+    try dir.dir.writeFile(io, .{ .sub_path = "workspace/keys/photo.png", .data = attachment.testing.png });
+    const place = try files.arena.allocator().dupe(u8, root);
+    if (builtin.os.tag == .windows or builtin.os.tag == .macos) for (place) |*byte| {
+        byte.* = std.ascii.toLower(byte.*);
+    };
+    const places = [_]task.sensitive_places.Root{
+        .{ .id = .ssh, .key = try std.fmt.allocPrint(files.arena.allocator(), "{s}/keys", .{place}) },
+        .{ .id = .metawork_data, .key = try std.fmt.allocPrint(files.arena.allocator(), "{s}/sub", .{place}) },
+    };
+    files.sensitive_places = &places;
+    for ([_][]const u8{ "screenshot.bin", alias }) |path| {
+        const sent = Files.readForGeneration(&files, a, path, &cancel);
+        try std.testing.expect(sent == .image);
+        defer a.free(sent.image.bytes);
+        try std.testing.expect(!std.mem.eql(u8, attachment.testing.png, sent.image.bytes));
+    }
+    try dir.dir.writeFile(io, .{ .sub_path = "workspace/sub/other.bin", .data = attachment.testing.png });
+    for ([_][]const u8{ "keys/photo.png", "KEYS/photo.png", "sub/other.bin", outside, "../outside.png" }) |path|
+        try std.testing.expectEqual(Vision.Failure.path_denied, Files.readForGeneration(&files, a, path, &cancel).failed);
+    try std.testing.expectEqual(Vision.Failure.unsupported_format, Files.readForGeneration(&files, a, "notes.png", &cancel).failed);
+    const viewed = Files.read(&files, a, "keys/photo.png", &cancel);
+    try std.testing.expect(viewed == .image);
+    a.free(viewed.image.bytes);
     var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
     const no_memory = Files.read(&files, failing.allocator(), "screenshot.bin", &cancel).failed;
     try std.testing.expect(no_memory == .size_limit);
@@ -478,6 +557,7 @@ pub fn testWorkspaceRead(open: Open) !void {
     const too_large = Files.read(&files, a, "screenshot.bin", &cancel).failed;
     try std.testing.expect(too_large == .size_limit);
     try std.testing.expectEqual(.user, too_large.origin());
+    try std.testing.expectEqual(too_large, Files.readForGeneration(&files, a, "screenshot.bin", &cancel).failed);
     cancel.request();
     try std.testing.expectEqual(Vision.Failure.cancelled, Files.read(&files, a, "screenshot.bin", &cancel).failed);
 }

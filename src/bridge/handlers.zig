@@ -642,6 +642,8 @@ pub const InputDelivery = enum { next_run, current_run };
 pub const TaskSendInput = struct { operationId: []const u8, taskId: []const u8, input: std.json.Value, delivery: InputDelivery };
 /// A queued message, by identity only: insert it, or take it back.
 pub const TaskQueuedInput = struct { taskId: []const u8, operationId: []const u8 };
+/// A queued message to go next in place of `runId`, the Run the user saw.
+pub const TaskInterruptInput = struct { taskId: []const u8, runId: []const u8, operationId: []const u8 };
 /// A stopped or queued message `stopInput` and `deleteInput` name (#701).
 pub const TaskInputRef = struct { taskId: WireText, operationId: WireText };
 pub const TaskRetryInput = struct { operationId: []const u8, originalOperationId: []const u8, taskId: []const u8 };
@@ -2021,6 +2023,18 @@ test "queued message payloads name a delivery, an identity or a place for the qu
         \\{"taskId":"3","operationId":"op-1","text":"edited"},
     };
     for (invalid_queued) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(TaskQueuedInput, payload));
+    // Stopping a Run for a message names the Run too.
+    var interrupt = try parsePayload(TaskInterruptInput,
+        \\{"taskId":"3","runId":"4","operationId":"op-1"}
+    );
+    defer interrupt.deinit();
+    try std.testing.expectEqualStrings("4", interrupt.value.runId);
+    const invalid_interrupts = [_][]const u8{
+        \\{"taskId":"3","operationId":"op-1"},
+        \\{"taskId":"3","runId":null,"operationId":"op-1"},
+        \\{"taskId":"3","runId":"4","operationId":"op-1","text":"edited"},
+    };
+    for (invalid_interrupts) |payload| try std.testing.expectError(error.InvalidBridgePayload, parsePayload(TaskInterruptInput, payload));
     // Nothing goes back to a draft any more (#701): a stop names the Task.
     const invalid_stops = [_][]const u8{
         \\{"taskId":"3","returnToDraft":[]},

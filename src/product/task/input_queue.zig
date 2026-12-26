@@ -13,6 +13,7 @@ const run_logging = @import("run_logging.zig");
 const office_request = @import("office_request.zig");
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
+const ControlError = runtime.ControlError;
 const EditError = runtime.EditError;
 const InputAction = runtime.InputAction;
 const InputSubmission = runtime.InputSubmission;
@@ -917,6 +918,59 @@ pub fn requestInsert(self: *Runtime, task_id: u64, operation_id: []const u8) Ins
         .origin = log.Origin.user,
     });
     return .accepted;
+}
+
+/// What asking for a queued message in place of the Run in flight found
+/// (docs/renderer-bridge-contract.md).
+pub const InterruptOutcome = union(enum) {
+    accepted,
+    blocked: task_state.InsertBlocker,
+    /// The Run the user saw is not the one in flight any more: nothing is
+    /// stopped in its place.
+    run_changed,
+    task_unavailable,
+};
+
+/// The user asks for this queued message to go next, in place of `run_id`,
+/// the Run they saw in flight. That Run stops as Stop stops it; the message
+/// goes to the front of the queue, and what else waits stays behind it in its
+/// order. A stop that fails leaves the queue as it was.
+pub fn interruptWithInput(self: *Runtime, task_id: u64, run_id: u64, operation_id: []const u8, effects: OperationEffects) ControlError!InterruptOutcome {
+    const task = find(self, task_id) orelse return .task_unavailable;
+    if (!acceptsOrdinaryInput(task)) return .task_unavailable;
+    const index = queuedIndexOf(task, operation_id) orelse return .{ .blocked = .not_waiting };
+    switch (task.runtime.active_operation) {
+        .run => |id| if (id != run_id) return .run_changed,
+        .none, .compact, .restore => return .run_changed,
+    }
+    if (task_policy.insertBlocker(task, &task.input_submissions.items[index])) |blocker| switch (blocker) {
+        .not_waiting, .rewind, .no_run, .run_finishing, .run_stopping => return .{ .blocked = blocker },
+        // These keep a message out of this Run, not from a Run of its own.
+        .unsupported_input, .skill_run, .capacity_reached => {},
+    };
+    _ = try self.cancelRun(task_id, run_id, .user_cancel, effects);
+    // The user settled what this stop does to the queue: it goes on.
+    task_state.findRun(task.durable.runs, run_id).?.input_stop_requested = true;
+    if (self.log_sink) |sink| sink.record(.info, .@"input.interrupt_requested", .{
+        .task_id = task_id,
+        .run_id = run_id,
+        .input_order = task.input_submissions.items[index].submission.presentation_order,
+        .origin = log.Origin.user,
+    });
+    moveToQueueHead(task, index);
+    return .accepted;
+}
+
+/// Puts a waiting message ahead of every other one that waits.
+fn moveToQueueHead(task: *task_state.Task, index: usize) void {
+    const items = task.input_submissions.items;
+    const head = for (items, 0..) |record, position| {
+        if (record.state == .waiting and record.payload != null) break position;
+    } else return;
+    if (head == index) return;
+    // The preparation ticket was the previous head's.
+    task.skill_preparation = null;
+    std.mem.rotate(InputSubmission, items[head .. index + 1], index - head);
 }
 
 /// The Run an insert named will not take it: the message keeps its place

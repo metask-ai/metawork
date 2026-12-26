@@ -230,6 +230,14 @@ pub fn place(roots: Roots, key: []const u8) ?Id {
     return null;
 }
 
+/// Whether the file the OS names `path` is one of `roots` or in one, for a
+/// tool that then refuses it. A name that cannot be compared counts as in one.
+pub fn holds(roots: []const Root, path: []const u8) bool {
+    var buffer: [4096]u8 = undefined;
+    const key = @import("decision.zig").pathKey(&buffer, path, null, .{}) orelse return true;
+    return place(.{ .roots = roots }, key) != null;
+}
+
 /// The place a search rooted at `key` would reach: one it lies in, or one
 /// inside it.
 pub fn reachedBySearch(roots: Roots, key: []const u8) ?Id {

@@ -1856,11 +1856,14 @@ fn performCallback(
             defer arena.deinit();
             return encodeAnswer(generation, method, load(input.context, arena.allocator(), request.run_id));
         },
-        .vision_read => {
+        .vision_read, .image_read => {
             const loan = EffectsLoan.take(generation, handle, request.run_id);
             defer if (loan) |value| value.giveBack();
-            const input = (if (loan) |value| value.effects.vision else null) orelse
-                return encodeAnswer(generation, method, .{ .failed = .vision_unavailable });
+            const reader: ?contract.view_image.Reader = if (loan) |value| switch (method) {
+                .vision_read => if (value.effects.vision) |vision| .{ .context = vision.context, .read_fn = vision.read_fn } else null,
+                else => if (value.effects.image) |image| image.images else null,
+            } else null;
+            const input = reader orelse return encodeAnswer(generation, method, .{ .failed = .vision_unavailable });
             var cancel: contract.CompletionCancellation = .{};
             callback.watchHttp(&cancel);
             defer callback.unwatchHttp();

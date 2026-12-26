@@ -5012,6 +5012,21 @@ pub const Runtime = struct {
         return outcome;
     }
 
+    pub const InterruptOutcome = task_runtime.Runtime.InterruptOutcome;
+
+    /// The user asks for a queued message in place of the Run they see: that
+    /// Run stops as `stopTask` stops it, and the queue goes on with this one.
+    // guard: reentry-root
+    pub fn interruptWithTaskInput(self: *Runtime, task_id: u64, run_id: u64, operation_id: []const u8) Error!InterruptOutcome {
+        _ = self.syncLifecycleFacts();
+        defer self.reconcileMcpInstallation(null);
+        const outcome = try self.task_runtime.interruptWithInput(task_id, run_id, operation_id, self.taskRuntimeOperationEffects());
+        if (outcome != .accepted) return outcome;
+        self.history_writer.commitProjection();
+        self.bumpRevision();
+        return outcome;
+    }
+
     pub const StopInputOutcome = task_runtime.Runtime.StopInputOutcome;
 
     /// The user takes a queued message back to edit it: it stays in the
@@ -9374,7 +9389,7 @@ pub const Runtime = struct {
     /// A Run's file readers, prepared from what Control gathers for them
     /// (S12): the readers never hold Control.
     // guard: owner-callback
-    fn prepareTaskFileReaders(ctx: *anyopaque, root: []const u8, record: *const task_runtime.FileReaderPreparation.Task, execution: *task_runtime.FileReaderPreparation.Execution, input: task_runtime.RunInput, interaction: task_runtime.PermissionInteraction) std.mem.Allocator.Error!?task_runtime.OwnedFileReaders {
+    fn prepareTaskFileReaders(ctx: *anyopaque, root: []const u8, record: *const task_runtime.FileReaderPreparation.Task, execution: *task_runtime.FileReaderPreparation.Execution, input: task_runtime.RunInput, interaction: task_runtime.PermissionInteraction, sensitive: []const product_task.sensitive_places.Root) std.mem.Allocator.Error!?task_runtime.OwnedFileReaders {
         const self: *Runtime = @ptrCast(@alignCast(ctx));
         const effects = self.file_readers orelse return null;
         return @import("file_readers.zig").prepare(.{
@@ -9389,7 +9404,7 @@ pub const Runtime = struct {
             .office_jobs = self.office_jobs,
             .office_handoff = &self.office_handoff,
             .notifier = .{ .context = self.change_notifier.context, .wake = self.change_notifier.wake },
-        }, root, record, execution, input, interaction);
+        }, root, record, execution, input, interaction, sensitive);
     }
 
     pub fn taskRedactionEffects(self: *Runtime) task_runtime.RedactionEffects {

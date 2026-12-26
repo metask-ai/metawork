@@ -341,6 +341,10 @@ codec 按内容签名和有界容器结构接纳 PNG、JPEG 与静态 WebP，并
 
 Windows x86_64 的已授权正式请求取得可完整解码的 JPEG。临时探针在记录诊断签名长度时因整数类型收窄溢出而退出，完整图片字节已保留；随后将同一字节经修复后的 Agent codec、真实 Application worker 与文件输出零网络回放，得到 JPEG receipt，文件扩展名、MIME、字节数与原字节完全一致。此证据分别覆盖正式接口返回、原字节兼容和真实文件输出，不冒充同一次正式 Core Run 的连续端到端验收，也不证明其他格式的正式返回或其他平台。收费探测须按用户明确授权范围执行，不得因格式或诊断失败自动重试。
 
+### GenerateImage 图片输入验证
+
+离线回归核对带图请求的字节、顺序与不带图时逐字节不变，工作区外、链接、其他任务附件与敏感位置的拒绝，重新编码后的方向、尺寸与内存上限，等待内存时的停止，以及经执行进程的完整 Product 链路。真实模型修改和参考图片的效果没有自动覆盖，须用真实账号验收。
+
 ### GenerateImage 工具集合迁移的恢复缺口
 
 历史 Windows x86_64 canonical AgentCore `0.11.0-dev+68ac95c2d42b`（ABI revision 24）在旧集合无 Session grant 的 checkpoint 恢复到新增 `GenerateImage` 的集合时，返回 `health = degraded`、所有 invalidation 计数为 0、`issues = []`。同一 bundle 的官方 SDK 明确拒绝这个自相矛盾的 summary；MetaWork 因而返回 `RestoreContractFailed`，未安装 Session。该 artifact 的 fail-closed 结果不能作为迁移已支持的证据。

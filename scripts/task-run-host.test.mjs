@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -133,6 +133,7 @@ const command = {
   restartExecution: "metawork.execution.restart",
   sendInput: "metawork.tasks.sendInput",
   insertInput: "metawork.tasks.insertInput",
+  interruptWithInput: "metawork.tasks.interruptWithInput",
 };
 
 function deferred() {
@@ -1224,6 +1225,32 @@ function typeAndSend(text, keys = {}) {
   fireEvent.keyDown(composerInput(), { key: "Enter", ...keys });
 }
 
+// WebKit lays a size container out before nodes just inserted in it have
+// boxes, which pulls the position up from the bottom; jsdom has no layout.
+test("neither the conversation's scroller nor anything around it is a size container", async (ctx) => {
+  await renderApp(ctx, {});
+  const css = readdirSync("frontend/src", { recursive: true })
+    .filter((file) => file.endsWith(".css"))
+    .map((file) => readFileSync(join("frontend/src", file), "utf8"))
+    .join("\n")
+    .replace(/\/\*[\s\S]*?\*\//g, "");
+  const declared = /(?<![\w-])container(?:-type)?\s*:/g;
+  const containers = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, , body]) => body.search(declared) >= 0)
+    .map(([, selector]) => selector.trim());
+  assert.ok(containers.length > 0);
+  assert.equal(containers.length, css.match(declared).length);
+  const found = [];
+  let element = document.querySelector(".ai-conversation-viewport");
+  assert.ok(element !== null);
+  for (; element; element = element.parentElement)
+    found.push(
+      ...containers.filter((selector) => element.matches(selector)),
+      ...[...element.classList].filter((name) => name.startsWith("@container")),
+    );
+  assert.deepEqual(found, []);
+});
+
 test("a message to an idle Task brings a scrolled-up conversation to the latest at once, and a refusal leaves it there", async (ctx) => {
   const view = layOutConversation(ctx, 2000);
   const app = await renderApp(ctx, {
@@ -1370,6 +1397,108 @@ test("a queued message moves nothing when it is sent, waits or starts its turn",
   await app.publish();
   assert.equal(view.top(), 300);
   assert.equal(jumpShown(), true);
+});
+
+/** Task 3 at work on Run 7 with two messages queued, scrolled up. */
+async function queuedBehindRun(ctx, blocker = null) {
+  const view = layOutConversation(ctx, 2000);
+  const app = await renderApp(ctx, {
+    setup: (task) => {
+      working(task, goingRun("7"));
+      task.inputSubmissions = ["queued-1", "queued-2"].map((id) => {
+        const input = queuedInput(id);
+        input.queue.insertBlocker = blocker;
+        return input;
+      });
+    },
+  });
+  view.scrollUp(300);
+  const buttons = () =>
+    screen.getAllByRole("button", { name: t("queue.interrupt") });
+  return { app, view, buttons };
+}
+
+test("Stop and send names the Run on screen, goes once, and follows its turn when that starts", async (ctx) => {
+  const { app, view, buttons } = await queuedBehindRun(ctx);
+  assert.equal(buttons().length, 2);
+  fireEvent.click(buttons()[1]);
+  fireEvent.click(buttons()[1]);
+  await waitFor(() =>
+    assert.equal(app.named(command.interruptWithInput).length, 1),
+  );
+  assert.deepEqual(app.named(command.interruptWithInput)[0][1], {
+    taskId: "3",
+    runId: "7",
+    operationId: "queued-2",
+  });
+  await app.answer(command.interruptWithInput, {
+    taskId: "3",
+    operationId: "queued-2",
+    accepted: true,
+    reason: null,
+  });
+  // The Run is stopping: neither row can ask for that again.
+  app.task.currentRunPhase = "stopping";
+  app.task.runs.at(-1).phase = "stopping";
+  app.task.runs.at(-1).activity = { kind: "stopping" };
+  app.task.inputSubmissions = ["queued-2", "queued-1"].map((id) => {
+    const input = queuedInput(id);
+    input.queue.insertBlocker = "run_stopping";
+    return input;
+  });
+  await app.publish();
+  for (const button of buttons()) {
+    assert.equal(button.disabled, true);
+    assert.equal(button.title, t("queue.insert_blocker.run_stopping"));
+  }
+  assert.equal(view.top(), 300);
+  app.task.inputSubmissions = [queuedInput("queued-1")];
+  working(app.task, finishedRun({ id: "7" }), goingRun("8", "queued-2"));
+  await app.publish();
+  assert.equal(view.top(), view.latest);
+  assert.equal(jumpShown(), false);
+  assert.equal(app.named(command.interruptWithInput).length, 1);
+});
+
+test("Stop and send that comes too late says so and moves nothing", async (ctx) => {
+  const { app, view, buttons } = await queuedBehindRun(ctx);
+  fireEvent.click(buttons()[1]);
+  await waitFor(() =>
+    assert.equal(app.named(command.interruptWithInput).length, 1),
+  );
+  await app.answer(command.interruptWithInput, {
+    taskId: "3",
+    operationId: "queued-2",
+    accepted: false,
+    reason: "run_changed",
+  });
+  await screen.findAllByText(t("queue.interrupt_run_changed"));
+  // The message keeps its place, and starts by itself later.
+  app.task.inputSubmissions = [];
+  working(app.task, finishedRun({ id: "7" }), goingRun("8", "queued-2"));
+  await app.publish();
+  assert.equal(view.top(), 300);
+  assert.equal(jumpShown(), true);
+});
+
+test("Stop and send is offered for a message that cannot be inserted, and not for a waiting retry", async (ctx) => {
+  const { app, buttons } = await queuedBehindRun(ctx, "unsupported_input");
+  for (const button of buttons()) {
+    assert.equal(button.disabled, false);
+    assert.equal(button.title, t("queue.interrupt"));
+  }
+  for (const button of screen.getAllByRole("button", {
+    name: t("queue.insert_now"),
+  }))
+    assert.equal(button.disabled, true);
+  app.task.inputSubmissions = [
+    { ...queuedInput("again"), input: { kind: "retry" } },
+  ];
+  await app.publish();
+  assert.equal(
+    screen.queryAllByRole("button", { name: t("queue.interrupt") }).length,
+    0,
+  );
 });
 
 /** The ways to add to the turn that is going; each leaves its command. */

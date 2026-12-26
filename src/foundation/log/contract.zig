@@ -116,6 +116,7 @@ pub const Event = enum {
     @"input.rejected",
     @"input.waiting",
     @"input.insert_requested",
+    @"input.interrupt_requested",
     @"input.withdrawn",
     @"input.stopped",
     @"input.deleted",

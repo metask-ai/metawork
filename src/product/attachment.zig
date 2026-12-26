@@ -56,6 +56,13 @@ pub const max_image_preview_pixels: usize = 2_100_000;
 // JPEG at this quality, which keeps a photograph's pixels within the byte
 // budget where PNG would have to shrink it.
 pub const model_image_jpeg_quality: u8 = 85;
+// A picture an image model edits or follows keeps the size such models make,
+// and more of its detail than one a model only looks at.
+pub const max_generation_file_bytes: usize = 40_000_000;
+pub const max_generation_image_side: u32 = 2048;
+pub const max_generation_image_pixels: usize = 2048 * 2048;
+pub const max_generation_image_bytes: usize = 4 * 1024 * 1024;
+pub const generation_image_jpeg_quality: u8 = 92;
 // One chip-sized derivative per staged image, so a thumbnail never reads an
 // original or holds a preview slot. 256 px on the longest side is what a
 // 56-64 px chip and a 120 px inline thumbnail need at 2x device pixels; the

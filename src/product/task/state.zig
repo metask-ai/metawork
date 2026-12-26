@@ -1513,6 +1513,8 @@ pub const UpdatedOutput = struct {
 
 pub const OwnedFileReaders = struct {
     vision: ?agent.view_image.Input,
+    /// The pictures GenerateImage sends, with or without a vision model.
+    images: agent.view_image.Reader,
     office: agent.read_office.Input,
     original_name_fn: *const fn (*anyopaque, []const u8) ?[]const u8,
     release_fn: *const fn (*anyopaque) void,

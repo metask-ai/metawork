@@ -1267,6 +1267,34 @@ test("sendInput addresses Task acceptance and validates its exact operation", as
   }
 });
 
+test("asking for a queued message in place of a Run names the Run", async () => {
+  const calls = [];
+  const answer = {
+    taskId: "1",
+    operationId: "input-1",
+    accepted: false,
+    reason: "run_changed",
+  };
+  const client = new BridgeClient({
+    bridge: bridgeWith(async (command, payload) => {
+      calls.push({ command, payload });
+      return answer;
+    }),
+  });
+  assert.deepEqual(
+    await client.tasks.interruptWithInput("1", "4", "input-1"),
+    answer,
+  );
+  assert.deepEqual(calls, [
+    {
+      command: "metawork.tasks.interruptWithInput",
+      payload: { taskId: "1", runId: "4", operationId: "input-1" },
+    },
+  ]);
+  answer.operationId = "input-2";
+  await assert.rejects(client.tasks.interruptWithInput("1", "4", "input-1"));
+});
+
 test("queued and stopped message commands name the message, and Stop names only the Task", async () => {
   const calls = [];
   const answers = {

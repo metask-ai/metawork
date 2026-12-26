@@ -492,8 +492,9 @@ pub const FileReaderPreparation = struct {
     pub const Credential = owned_task_execution.credential.Source;
     context: *anyopaque,
     workspace_root: []const u8,
-    /// The last argument says whether someone can answer the Run.
-    prepare_fn: *const fn (*anyopaque, []const u8, *const Task, *Execution, RunInput, task_state.PermissionInteraction) std.mem.Allocator.Error!?task_state.OwnedFileReaders,
+    /// The last two arguments say whether someone can answer the Run, and name
+    /// the sensitive places, which outlive every Run.
+    prepare_fn: *const fn (*anyopaque, []const u8, *const Task, *Execution, RunInput, task_state.PermissionInteraction, []const sensitive_places.Root) std.mem.Allocator.Error!?task_state.OwnedFileReaders,
 };
 
 pub const MemoryPreparation = task_state.MemoryPreparation;
@@ -2540,6 +2541,12 @@ pub const Runtime = struct {
 
     pub fn requestInsert(self: *Runtime, task_id: u64, operation_id: []const u8) InsertOutcome {
         return input_queue.requestInsert(self, task_id, operation_id);
+    }
+
+    pub const InterruptOutcome = input_queue.InterruptOutcome;
+
+    pub fn interruptWithInput(self: *Runtime, task_id: u64, run_id: u64, operation_id: []const u8, effects: OperationEffects) ControlError!InterruptOutcome {
+        return input_queue.interruptWithInput(self, task_id, run_id, operation_id, effects);
     }
 
     pub const WithdrawOutcome = input_queue.WithdrawOutcome;
@@ -11364,6 +11371,99 @@ test "Whether a queued message can be inserted has one answer for the command, t
     copy = task.input_submissions.items[0];
     copy.state = .failed;
     try std.testing.expectEqual(@as(?task_state.InsertBlocker, .not_waiting), task_policy.insertBlocker(task, &copy));
+}
+
+test "a Run makes way for a queued message only while it is the Run the user saw and is not ending" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+    defer projection.clear(&runtime);
+    const effects = projection.effects();
+    const task = runtime.find(1).?;
+    var slots: [1]?task_state.AdditionalInput = @splat(null);
+    var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(9, "running")};
+    runs[0].?.additional_inputs = &slots;
+    task.durable.runs = &runs;
+    defer task.durable.runs = &.{};
+    _ = try runtime.receiveInput(1, "A", .{ .text = "first" }, effects);
+    _ = try runtime.receiveInput(1, "B", .{ .text = "second" }, effects);
+    const Check = struct {
+        runtime: *Runtime,
+        effects: OperationEffects,
+        fn answers(self: @This(), run_id: u64, operation_id: []const u8, expected: Runtime.InterruptOutcome) !void {
+            const task_ = self.runtime.find(1).?;
+            try std.testing.expectEqual(expected, try self.runtime.interruptWithInput(1, run_id, operation_id, self.effects));
+            // Nothing stopped, and nothing moved.
+            try std.testing.expect(!task_.durable.runs[0].?.input_stop_requested);
+            try std.testing.expectEqualStrings("A", task_.input_submissions.items[0].submission.operationId());
+        }
+    };
+    const check: Check = .{ .runtime = &runtime, .effects = effects };
+    // Over, or a compaction's turn now; or another Run is in flight.
+    for ([_]task_state.ActiveOperation{ .none, .{ .compact = 3 }, .{ .restore = .{ .id = 8 } }, .{ .run = 10 } }) |operation| {
+        task.runtime.active_operation = operation;
+        try check.answers(9, "B", .run_changed);
+    }
+    task.runtime.active_operation = .{ .run = 9 };
+    try check.answers(9, "missing", .{ .blocked = .not_waiting });
+    task.runtime.cancel_requested = true;
+    try check.answers(9, "B", .{ .blocked = .run_stopping });
+    // A message Core cannot insert is told the same: the Run is what ends.
+    var with_skill = task.input_submissions.items[1];
+    with_skill.payload.?.input = .{ .skill = .{ .skill_id = "s", .catalog_revision = "r", .selection_revision = 1, .argument_values = &.{}, .quotes = &.{} } };
+    try std.testing.expectEqual(@as(?task_state.InsertBlocker, .run_stopping), task_policy.insertBlocker(task, &with_skill));
+    task.runtime.cancel_requested = false;
+    runs[0].?.agent_handoff.store(.finishing, .release);
+    try check.answers(9, "B", .{ .blocked = .run_finishing });
+    try std.testing.expectEqual(@as(?task_state.InsertBlocker, .run_finishing), task_policy.insertBlocker(task, &with_skill));
+    runs[0].?.agent_handoff.store(.queued, .release);
+    task.durable.archived = true;
+    try check.answers(9, "B", .task_unavailable);
+    task.durable.archived = false;
+    // A stop that cannot be asked for leaves the queue as it was.
+    try std.testing.expectError(error.TaskClosing, runtime.interruptWithInput(1, 9, "B", effects));
+    try std.testing.expect(!runs[0].?.input_stop_requested);
+    try std.testing.expectEqualStrings("A", task.input_submissions.items[0].submission.operationId());
+}
+
+test "messages wait on behind a Run stopped for one of them only when it ended as stopped" {
+    const Ending = struct { outcome: task_state.RunOutcome, cause: ?task_state.RunCause, waits: bool };
+    for ([_]Ending{
+        .{ .outcome = .cancelled, .cause = .user_cancel, .waits = true },
+        .{ .outcome = .completed, .cause = null, .waits = true },
+        .{ .outcome = .stopped, .cause = .max_turns, .waits = true },
+        .{ .outcome = .failed, .cause = .provider_failure, .waits = false },
+        // Its execution process went away.
+        .{ .outcome = .interrupted, .cause = .session_close, .waits = false },
+    }) |ending| {
+        errdefer std.debug.print("ended {t}\n", .{ending.outcome});
+        var runtime = try Runtime.init(std.testing.allocator, 1);
+        defer runtime.deinitStorage();
+        var task_fixture = testModelIntentTask();
+        runtime.tasks[0] = &task_fixture;
+        var projection: InputTestProjection = .{ .allocator = std.testing.allocator };
+        defer projection.clear(&runtime);
+        const task = runtime.find(1).?;
+        var runs = [_]?task_state.RunRecord{reviewHistoryTestRun(9, "stopped for B")};
+        task.durable.runs = &runs;
+        defer task.durable.runs = &.{};
+        task.runtime.active_run_id = 9;
+        task.runtime.active_operation = .{ .run = 9 };
+        _ = try runtime.receiveInput(1, "A", .{ .text = "first" }, projection.effects());
+        _ = try runtime.receiveInput(1, "B", .{ .text = "second" }, projection.effects());
+        const run = &runs[0].?;
+        run.input_stop_requested = true;
+        run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = task_policy.phaseForOutcome(ending.outcome), .outcome = ending.outcome, .cause = ending.cause, .session_disposition_at_completion = .reusable };
+        run.terminal_publication.store(.published, .release);
+        run.event_stream_finalized = true;
+        try std.testing.expect(runtime.settleActiveRunTerminal(task));
+        for (task.input_submissions.items) |record| {
+            try std.testing.expectEqual(@as(@TypeOf(record.state), if (ending.waits) .waiting else .failed), record.state);
+            try std.testing.expectEqual(!ending.waits, record.retry_payload != null);
+        }
+    }
 }
 
 const quoted_fixture = [_]task_state.quote.Quote{

@@ -1483,6 +1483,8 @@ export const enUS = {
   "queue.label": "Queued messages",
   "queue.insert_now": "Insert now",
   "queue.insert_now_shortcut": "Insert now ({shortcut})",
+  "queue.interrupt": "Stop and send",
+  "queue.interrupt_run_changed": "The run you wanted to stop has ended",
   "queue.inserting": "Inserting…",
   "queue.starting": "Starting…",
   "queue.sending": "Sending…",
