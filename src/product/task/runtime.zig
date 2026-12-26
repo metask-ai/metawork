@@ -16299,6 +16299,84 @@ test "a title is asked to be written over another only by who gave it, and one a
     }
 }
 
+test "an archive mark only the Task has is written once after the start, behind what the user asks for, and nothing is said when it is not" {
+    const allocator = std.testing.allocator;
+    const Outcome = agent.saved_change.Outcome;
+    var runtime = try Runtime.init(allocator, 2);
+    defer runtime.deinitStorage();
+    const Case = struct { outcome: Outcome = .done, by: enum { itself, brought_back, asked_for } = .itself };
+    for ([_]Case{
+        .{},
+        .{ .outcome = .workspace_missing },
+        .{ .outcome = .in_use },
+        .{ .outcome = .failed },
+        .{ .outcome = .unknown },
+        // The user brings the Task back while AgentCore is asked, or has it
+        // written by a look first.
+        .{ .by = .brought_back },
+        .{ .by = .brought_back, .outcome = .in_use },
+        .{ .by = .asked_for },
+    }) |case| {
+        errdefer std.debug.print("{t}, {t}\n", .{ case.by, case.outcome });
+        var tasks = [_]task_state.Task{ testModelIntentTask(), testModelIntentTask() };
+        for (&tasks, 0..) |*task, index| {
+            task.durable.id = index + 1;
+            task.durable.title = @constCast("A name");
+            task.durable.title_by_user = true;
+            task.durable.shared = .{ .shared = try .init(allocator, "0123456789abcdef01234567".*, .metawork, "/r") };
+            const binding = task.durable.shared.binding().?;
+            binding.published = true;
+            // The other's title is still to be written.
+            try binding.setSynced(allocator, if (index == 0) "A name" else "Before", false);
+            runtime.tasks[index] = task;
+        }
+        defer for (&tasks, 0..) |*task, index| {
+            task.durable.shared.deinit(allocator);
+            runtime.tasks[index] = null;
+        };
+        const task = &tasks[0];
+        const binding = task.durable.shared.binding().?;
+        task.durable.archived = true;
+        task.shared_progress.archive_unasked = true;
+        {
+            var title = runtime.prepareNextSharedChange(0) orelse return error.NothingAsked;
+            defer title.deinit();
+            try std.testing.expectEqual(2, title.task_id);
+            try std.testing.expect(runtime.prepareNextSharedChange(0) == null);
+            try std.testing.expect(runtime.settleSharedChange(&title, .done, 0).durable);
+        }
+        if (case.by == .asked_for) {
+            task.shared_progress.archive = true;
+            var asked = runtime.prepareNextSharedChange(0) orelse return error.NothingAsked;
+            defer asked.deinit();
+            try std.testing.expect(runtime.settleSharedChange(&asked, .done, 0).durable);
+            try std.testing.expect(binding.synced.?.archived);
+            try std.testing.expect(runtime.prepareNextSharedChange(0) == null);
+            continue;
+        }
+        var prepared = runtime.prepareNextSharedChange(0) orelse return error.NothingAsked;
+        defer prepared.deinit();
+        try std.testing.expectEqual(1, prepared.task_id);
+        try std.testing.expect(prepared.change.set_archived);
+        // No row says that it is being archived.
+        try std.testing.expectEqual(null, task.shared_progress.archive);
+        if (case.by == .brought_back) try std.testing.expectEqual(.asked, shared_changes.requestArchive(task, false));
+        const written = case.outcome == .done;
+        try std.testing.expectEqual(written, runtime.settleSharedChange(&prepared, case.outcome, 0).durable);
+        try std.testing.expectEqual(written, binding.synced.?.archived);
+        try std.testing.expect(task.durable.archived);
+        try std.testing.expectEqual(null, task.shared_progress.refused);
+        var next = runtime.prepareNextSharedChange(0) orelse {
+            try std.testing.expect(case.by == .itself);
+            continue;
+        };
+        defer next.deinit();
+        try std.testing.expect(case.by == .brought_back and !next.change.set_archived);
+        try std.testing.expect(runtime.settleSharedChange(&next, .done, 0).durable);
+        try std.testing.expect(!task.durable.archived and !binding.synced.?.archived);
+    }
+}
+
 test "no title is written into the shared copy while its last message is read, nor that read while one is written" {
     const allocator = std.testing.allocator;
     var runtime = try Runtime.init(allocator, 1);

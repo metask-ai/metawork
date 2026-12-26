@@ -7551,28 +7551,69 @@ fn withoutWorkspace(rig: *Rig, on_screen: bool) !u64 {
 }
 
 test "a Task whose Workspace is gone is archived, and the shared copy once that is back" {
-    for ([_]bool{ false, true }) |on_screen| {
-        errdefer std.debug.print("on screen: {}\n", .{on_screen});
+    const Case = struct { on_screen: bool = false, then: enum { started, started_again, looked_at, gone_on, in_use } };
+    for ([_]Case{
+        .{ .then = .started },
+        .{ .on_screen = true, .then = .started },
+        // It is still gone at the first start after that.
+        .{ .then = .started_again },
+        // It is back while the app runs, and the user opens the Task.
+        .{ .then = .looked_at },
+        // Before the app starts MetaCodes goes on in the conversation, or opens it.
+        .{ .then = .gone_on },
+        .{ .then = .in_use },
+    }) |case| {
+        errdefer std.debug.print("on screen: {}, then {t}\n", .{ case.on_screen, case.then });
         var arena_state: std.heap.ArenaAllocator = .init(allocator);
         defer arena_state.deinit();
+        const arena = arena_state.allocator();
         var rig: Rig = undefined;
-        const task_id = try withoutWorkspace(&rig, on_screen);
+        const task_id = try withoutWorkspace(&rig, case.on_screen);
         defer rig.deinit();
+        const id = rig.binding(task_id).?.session_id;
         try std.testing.expect(try rig.archive(task_id));
         try std.testing.expectEqual(null, rig.task(task_id).shared_progress.refused);
         // What both sides agreed on stays what it was.
         try std.testing.expect(!rig.binding(task_id).?.synced.?.archived);
-        rig.close();
+        if (case.then == .started_again) {
+            try rig.restart();
+            // Asked once, and nothing is said of it.
+            const began = std.Io.Timestamp.now(io, .awake);
+            while (rig.task(task_id).shared_progress.archive_unasked or rig.task(task_id).shared_progress.asking != null)
+                try rig.passSince(began, task_id, "AgentCore to be asked for the archive mark");
+            try std.testing.expectEqual(null, rig.task(task_id).shared_progress.refused);
+            try std.testing.expect(!rig.binding(task_id).?.synced.?.archived);
+        }
+        if (case.then != .looked_at) rig.close();
         try rig.dir.rename("away", rig.dir, "workspace", io);
-        try rig.open();
+        if (case.then == .gone_on) try rig.writeElsewhere(&id, "Turn 02");
+        var metacodes = if (case.then == .in_use) try rig.startElsewhere() else null;
+        defer if (metacodes) |*peer| peer.deinit();
+        if (metacodes) |*peer| try rig.openElsewhere(peer, &id);
+        if (case.then == .looked_at) try rig.host.control.watchShared(task_id, &.{}) else try rig.open();
         try std.testing.expect(rig.task(task_id).durable.archived);
-        try std.testing.expect(!(try lookedAt(&rig, arena_state.allocator(), task_id)).archived);
-        // The next look tells MetaWork's change from one of the other side's.
-        try rig.host.control.watchShared(task_id, &.{});
+        if (metacodes) |*peer| {
+            const asked = std.Io.Timestamp.now(io, .awake);
+            while (rig.task(task_id).shared_progress.archive_unasked or rig.task(task_id).shared_progress.asking != null)
+                try rig.passSince(asked, task_id, "AgentCore to be asked for the archive mark");
+            // It stays as it is for whoever has it, and nothing is said.
+            try std.testing.expect(!rig.binding(task_id).?.synced.?.archived);
+            try std.testing.expectEqual(null, rig.task(task_id).shared_progress.refused);
+            try std.testing.expect(!(try lookedAt(&rig, arena, task_id)).archived);
+            try peer.run(1, "Turn 02");
+            try peer.close();
+            try peer.finish();
+            try rig.restart();
+        }
         const began = std.Io.Timestamp.now(io, .awake);
         while (!rig.binding(task_id).?.synced.?.archived) try rig.passSince(began, task_id, "the shared copy to be archived");
         try std.testing.expect(rig.task(task_id).durable.archived);
-        try std.testing.expect((try lookedAt(&rig, arena_state.allocator(), task_id)).archived);
+        try std.testing.expect((try lookedAt(&rig, arena, task_id)).archived);
+        // Nothing that was said is gone, whoever said it.
+        try rig.expectConversation(&id, if (case.then == .gone_on or case.then == .in_use) &.{ "Turn 01", "Turn 02" } else &.{"Turn 01"});
+        // The history has it: nothing is asked at the next start.
+        try rig.restart();
+        try std.testing.expect(rig.task(task_id).durable.archived and rig.binding(task_id).?.synced.?.archived);
     }
 }
 

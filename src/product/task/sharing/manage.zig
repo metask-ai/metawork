@@ -300,7 +300,8 @@ pub const Progress = struct {
     /// The archive mark the user asked for, until both sides have it.
     archive: ?bool = null,
     /// The change AgentCore is being asked for. `serial` is new for each.
-    asking: ?struct { serial: u64, change: Change, when: ?When = null } = null,
+    /// `by_itself`: nobody asked for it, and nobody is told how it went.
+    asking: ?struct { serial: u64, change: Change, when: ?When = null, by_itself: bool = false } = null,
     /// The `serial` of the last change that was asked for, also once it is over.
     asked: u64 = 0,
     /// The title that could not be written, and what the Task was then. The
@@ -310,6 +311,9 @@ pub const Progress = struct {
     /// The Task is from before MetaWork started, and no look has told since
     /// what title the shared copy has: another application may have given one.
     title_unseen: bool = false,
+    /// The Task is from before MetaWork started, and nobody has asked since for
+    /// an archive mark only the Task had then.
+    archive_unasked: bool = false,
     /// The last change that did not happen, for the user.
     refused: ?struct { change: Change, why: Why } = null,
 

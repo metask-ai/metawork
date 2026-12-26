@@ -2750,7 +2750,7 @@ pub fn restoreTask(
         // MetaWork ended between the mark and the record: the deletion goes on
         // with the shared copy, which may be gone already.
         .deletion = if (resumes_deletion) .deleting else .idle,
-        .shared_progress = if (resumes_deletion) .{ .deletion = .marked, .resumed = true, .title_unseen = true } else .{ .title_unseen = true },
+        .shared_progress = if (resumes_deletion) .{ .deletion = .marked, .resumed = true, .title_unseen = true } else .{ .title_unseen = true, .archive_unasked = true },
     };
 }
 
