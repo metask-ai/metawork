@@ -11090,7 +11090,7 @@ fn expectReturnedForModel(task: *task_state.Task, expected: []const []const u8) 
     for (task.input_submissions.items, expected) |*record, text| {
         try std.testing.expectEqualStrings(text, record.submission.operationId());
         try std.testing.expectEqual(.failed, record.state);
-        try std.testing.expectEqual(.model_not_changed, record.reason.?);
+        try std.testing.expectEqual(@as(?task_state.SendInputReason, .model_not_changed), record.reason);
         try std.testing.expectEqualStrings(text, record.input.text.value);
         try std.testing.expect(record.retry_payload != null);
         if (shown) |before| try std.testing.expect(record.submission.presentation_order.? > before);
@@ -11206,7 +11206,7 @@ test "messages that wait behind a Run are given back where the model chosen for 
         if (write == .outcome_unknown) {
             try std.testing.expectError(error.TaskPersistenceOutcomeUnknown, failed);
             // Until it is read back it may have been saved.
-            for (messages) |message| try std.testing.expectEqual(.waiting, findSubmission(task, message).?.state);
+            for (messages) |message| try std.testing.expectEqual(.waiting, (findSubmission(task, message) orelse return error.MessageNotThere).state);
             _ = control.recoverTaskHistory(control.currentRevision());
             var wait = beginControlWait(&control);
             while (true) : (try wait.next()) {
@@ -11243,7 +11243,7 @@ test "a message to be inserted that the Run in flight has not taken in begins no
         try control.drainAgentEvents();
         control.syncLifecycle();
     }
-    const record = findSubmission(task, "inserted").?;
+    const record = findSubmission(task, "inserted") orelse return error.MessageNotThere;
     try std.testing.expect(record.state == .waiting and record.delivery.insertsInto(run_id));
     control.task_runtime.returnInputsForModel(id);
     try expectReturnedForModel(task, &.{"inserted"});
@@ -11253,7 +11253,8 @@ test "a message to be inserted that the Run in flight has not taken in begins no
     try settleInputScenario(scenario);
     try expectReturnedForModel(task, &.{"inserted"});
     try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
-    for (task_state.findRun(task.durable.runs, run_id).?.additional_inputs) |message| try std.testing.expect(message == null);
+    const run = task_state.findRun(task.durable.runs, run_id) orelse return error.RunNotThere;
+    for (run.additional_inputs) |message| try std.testing.expect(message == null);
 }
 
 test "a message AgentCore was handed is not given back where its model was not changed, taken in or not known to be" {
@@ -11283,9 +11284,11 @@ test "a message AgentCore was handed is not given back where its model was not c
             control.task_runtime.returnInputsForModel(id);
             // Only what is in the queue goes back into the input.
             try std.testing.expectEqual(0, task.input_submissions.items.len);
-            const run = task_state.findRun(task.durable.runs, run_id).?;
-            const message = &run.additional_inputs[0].?;
-            try std.testing.expectEqualStrings("inserted", message.submission.?.operationId());
+            const run = task_state.findRun(task.durable.runs, run_id) orelse return error.RunNotThere;
+            try std.testing.expect(run.additional_inputs.len != 0);
+            const message = if (run.additional_inputs[0]) |*first| first else return error.MessageNotThere;
+            const submission = message.submission orelse return error.MessageNotThere;
+            try std.testing.expectEqualStrings("inserted", submission.operationId());
             try std.testing.expectEqualStrings("inserted", message.text);
             for (run.additional_inputs[1..]) |other| try std.testing.expect(other == null);
             if (!taken) try std.testing.expectEqual(.unknown, message.state);
@@ -11294,7 +11297,9 @@ test "a message AgentCore was handed is not given back where its model was not c
             try control.drainAgentEvents();
             control.syncLifecycle();
         }
-        const message = &task_state.findRun(task.durable.runs, run_id).?.additional_inputs[0].?;
+        const ended = task_state.findRun(task.durable.runs, run_id) orelse return error.RunNotThere;
+        try std.testing.expect(ended.additional_inputs.len != 0);
+        const message = if (ended.additional_inputs[0]) |*first| first else return error.MessageNotThere;
         try std.testing.expectEqual(if (taken) task_state.AdditionalInputState.adopted else .unknown, message.state);
         try std.testing.expect(message.raw_input == null and message.retry_input == null);
         try std.testing.expectEqual(0, task.input_submissions.items.len);
@@ -11350,13 +11355,13 @@ test "an edit, a continue and a retry given back for a model leave their turn as
             try control.drainAgentEvents();
             control.syncLifecycle();
         }
-        try std.testing.expectEqual(.waiting, findSubmission(task, "first").?.state);
+        try std.testing.expectEqual(.waiting, (findSubmission(task, "first") orelse return error.MessageNotThere).state);
         control.task_runtime.returnInputsForModel(id);
         control.task_runtime.holdInputsForModel(id, false);
         try settleInputScenario(scenario);
-        const record = findSubmission(task, "first").?;
+        const record = findSubmission(task, "first") orelse return error.MessageNotThere;
         try std.testing.expectEqual(.failed, record.state);
-        try std.testing.expectEqual(if (kind == .edit) task_state.SendInputReason.edit_model_not_changed else .model_not_changed, record.reason.?);
+        try std.testing.expectEqual(@as(?task_state.SendInputReason, if (kind == .edit) .edit_model_not_changed else .model_not_changed), record.reason);
         // What a continue or a retry says is nothing without its turn.
         try std.testing.expectEqual(kind == .edit, record.retry_payload != null);
         // Nothing went out, and the turn is as it was.
@@ -11368,13 +11373,13 @@ test "an edit, a continue and a retry given back for a model leave their turn as
         try Ask.again(control, id, source_id, kind, "again");
         try settleInputScenario(scenario);
         try std.testing.expectEqual(calls + 1, fake_core.run_calls);
-        const next = &task.durable.runs[1].?;
+        const next = if (task.durable.runs[1]) |*run| run else return error.RunNotThere;
         switch (kind) {
             .edit => {
                 try std.testing.expectEqualStrings("edited", next.input.text.value);
-                try std.testing.expectEqual(next.id, task.durable.runs[0].?.superseded_by_run_id.?);
+                try std.testing.expectEqual(@as(?u64, next.id), task.durable.runs[0].?.superseded_by_run_id);
             },
-            .@"continue", .retry => try std.testing.expectEqual(source_id, next.recovery_source_run_id.?),
+            .@"continue", .retry => try std.testing.expectEqual(@as(?u64, source_id), next.recovery_source_run_id),
         }
     }
 }

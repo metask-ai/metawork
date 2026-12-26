@@ -11716,7 +11716,7 @@ test "what waits is given back where the model chosen for it was not taken, once
     for (task.input_submissions.items, [_][]const u8{ "A", "B", "C" }) |*record, message| {
         try std.testing.expectEqualStrings(message, record.submission.operationId());
         try std.testing.expectEqual(.failed, record.state);
-        try std.testing.expectEqual(SendInputReason.model_not_changed, record.reason.?);
+        try std.testing.expectEqual(@as(?SendInputReason, .model_not_changed), record.reason);
         try std.testing.expect(record.delivery == .next_run and record.retry_payload != null);
     }
     // An edit says so: sent again it replaces nothing.
@@ -11724,9 +11724,9 @@ test "what waits is given back where the model chosen for it was not taken, once
     task.input_submissions.items[3].edited_run_id = 4;
     runtime.returnInputsForModel(1);
     const edit = &task.input_submissions.items[3];
-    try std.testing.expectEqual(SendInputReason.edit_model_not_changed, edit.reason.?);
+    try std.testing.expectEqual(@as(?SendInputReason, .edit_model_not_changed), edit.reason);
     try std.testing.expect(edit.state == .failed and edit.retry_payload != null);
-    try std.testing.expectEqual(SendInputReason.model_not_changed, task.input_submissions.items[0].reason.?);
+    try std.testing.expectEqual(@as(?SendInputReason, .model_not_changed), task.input_submissions.items[0].reason);
     // Once the input has its text, the copy here can go.
     for ([_][]const u8{ "A", "edit" }) |message|
         try std.testing.expectEqual(.deleted, runtime.deleteStoppedInput(1, message, projection.effects().release));
