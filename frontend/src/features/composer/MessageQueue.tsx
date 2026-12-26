@@ -4,6 +4,7 @@ import { useI18n } from "../../i18n/context.ts";
 import {
   firstInsertableQueuedMessage,
   insertUnavailable,
+  interruptUnavailable,
   queuedMessageEdit,
   queuedMessageSummary,
   sendingSummary,
@@ -11,7 +12,7 @@ import {
 } from "./message-queue.ts";
 import { composerInsertsQueued, type ComposerDraft } from "./slash.ts";
 
-export type QueueAction = "insert" | "edit" | "remove";
+export type QueueAction = "insert" | "interrupt" | "edit" | "remove";
 
 /**
  * The Task's queue, right above the composer: the messages that wait for a
@@ -49,6 +50,7 @@ export function MessageQueue({
         const summary = queuedMessageSummary(message);
         const phase = message.queue.phase;
         const insertBlocked = insertUnavailable(message);
+        const interruptBlocked = interruptUnavailable(message);
         const isInsertShortcutTarget =
           message.submission.operationId === firstInsertableId;
         const edit = queuedMessageEdit(message, draft, draftOf);
@@ -96,25 +98,38 @@ export function MessageQueue({
             <div className="composer-queue-actions">
               {phase === "queued" ? (
                 retry ? null : (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    aria-label={t("queue.insert_now")}
-                    title={
-                      insertBlocked
-                        ? t(insertBlocked)
-                        : isInsertShortcutTarget
-                          ? t("queue.insert_now_shortcut", {
-                              shortcut: "Ctrl+Enter",
-                            })
-                          : t("queue.insert_now")
-                    }
-                    disabled={insertBlocked !== null}
-                    onClick={() => onAction(message, "insert")}
-                  >
-                    <Icon name="send" />
-                  </Button>
+                  <>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      aria-label={t("queue.insert_now")}
+                      title={
+                        insertBlocked
+                          ? t(insertBlocked)
+                          : isInsertShortcutTarget
+                            ? t("queue.insert_now_shortcut", {
+                                shortcut: "Ctrl+Enter",
+                              })
+                            : t("queue.insert_now")
+                      }
+                      disabled={insertBlocked !== null}
+                      onClick={() => onAction(message, "insert")}
+                    >
+                      <Icon name="send" />
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      aria-label={t("queue.interrupt")}
+                      title={t(interruptBlocked ?? "queue.interrupt")}
+                      disabled={interruptBlocked !== null}
+                      onClick={() => onAction(message, "interrupt")}
+                    >
+                      <Icon name="stop-and-send" />
+                    </Button>
+                  </>
                 )
               ) : (
                 <span className="composer-queue-status" role="status">

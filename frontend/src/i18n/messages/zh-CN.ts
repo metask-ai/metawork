@@ -1312,6 +1312,8 @@ export const zhCN: Record<MessageId, string> = {
   "queue.label": "排队的消息",
   "queue.insert_now": "立即插入",
   "queue.insert_now_shortcut": "立即插入 ({shortcut})",
+  "queue.interrupt": "停止本轮并发送",
+  "queue.interrupt_run_changed": "你要停的那一轮已经结束",
   "queue.inserting": "正在插入…",
   "queue.starting": "正在开始…",
   "queue.sending": "发送中…",
