@@ -3012,6 +3012,7 @@ test("Control review and title jobs own their data without holding Task lifecycl
   for (const path of [
     "src/product/control/permission_job.zig",
     "src/product/control/title_job.zig",
+    "src/product/control/shared_change_job.zig",
   ]) {
     const job = read(path);
     assert.doesNotMatch(
@@ -3026,6 +3027,7 @@ test("Control review and title jobs own their data without holding Task lifecycl
       "pub const PreparedPermissionReview = struct {",
     ],
     ["src/product/task/automatic_title.zig", "pub const Prepared = struct {"],
+    ["src/product/task/shared_changes.zig", "pub const Prepared = struct {"],
   ]) {
     const preparation = read(path).split(marker)[1]?.split("pub fn deinit")[0];
     assert.ok(preparation);
@@ -4186,6 +4188,127 @@ function usesStandardLog(source) {
   return members.some(([, receiver]) => standard.has(receiver));
 }
 
+/**
+ * Comparisons of the folder a shared Task was saved in, letter by letter. The
+ * folder may have been moved since, with a link left in its place: whether it
+ * is the one in use, only `saved_change.sameDirectory` tells. Finds a `.root`
+ * given to a comparison in a file that knows shared Tasks, also by the name of
+ * a constant it was put in, or of a parameter it is passed as in that file.
+ */
+function storedFolderComparisons(file, source) {
+  if (file === "src/agent/session/saved_change.zig") return [];
+  const code = zigWithoutTests(source).replace(/\/\/[^\n]*/gu, "");
+  if (
+    !/\b(?:shared_session|saved_change|[sS]haredTarget|UnmadeSession)\b|\bdurable\.shared\b/u.test(
+      code,
+    )
+  )
+    return [];
+  // From the bracket at `open` to the one that closes it.
+  const bracketed = (open) => {
+    const [start, stop] = code[open] === "(" ? "()" : "{}";
+    let end = open + 1;
+    for (let depth = 1; end < code.length && depth > 0; end += 1)
+      depth += code[end] === start ? 1 : code[end] === stop ? -1 : 0;
+    return code.slice(open, end);
+  };
+  const names = [
+    ...code.matchAll(
+      /\b(?:const|var)\s+(\w+)\s*(?::[^=;]+)?=\s*[^;{]*\.root\b\s*(?:orelse[^;]*)?;/gu,
+    ),
+  ].map(([, name]) => name);
+  const scopes = [{ text: code, names }];
+  for (const [declared, name] of code.matchAll(/\bfn\s+(\w+)\(/gu)) {
+    const at = code.indexOf(declared) + declared.length - 1;
+    const parameters = bracketed(at);
+    const calls = [
+      ...code.matchAll(new RegExp(`(?<!fn\\s)\\b${name}\\(`, "gu")),
+    ].map((call) => bracketed(call.index + call[0].length - 1));
+    const passed = [...parameters.matchAll(/(\w+)\s*:/gu)]
+      .map(([, parameter]) => parameter)
+      .filter((_, index) =>
+        calls.some((call) =>
+          /\.root$/u.test(call.slice(1, -1).split(",")[index]?.trim() ?? ""),
+        ),
+      );
+    if (passed.length > 0)
+      scopes.push({
+        text: bracketed(code.indexOf("{", at + parameters.length)),
+        names: passed,
+      });
+  }
+  const found = new Set();
+  for (const scope of scopes) {
+    const stored = new RegExp(
+      `\\.root\\b${scope.names.map((name) => `|(?<![.\\w])${name}\\b`).join("")}`,
+      "u",
+    );
+    for (const call of scope.text.matchAll(
+      /\b(?:mem\.(?:eql|order|startsWith|endsWith|indexOf)|ascii\.\w*IgnoreCase|spelledAlike)(?=\()/gu,
+    )) {
+      let end = call.index + call[0].length + 1;
+      for (let depth = 1; end < scope.text.length && depth > 0; end += 1)
+        depth += scope.text[end] === "(" ? 1 : scope.text[end] === ")" ? -1 : 0;
+      const text = scope.text.slice(call.index, end);
+      if (stored.test(text)) found.add(`${file}: ${text}`);
+    }
+  }
+  return [...found];
+}
+
+/**
+ * Where the same spelling saves asking the disk, and another decides nothing:
+ * an opening then waits for a look, and folders are listed once more.
+ */
+const spelledAlikeUses = new Set([
+  "src/product/control/shared_watch.zig: spelledAlike(root, target.root)",
+  "src/product/control/shared_watch.zig: spelledAlike(known.root, root)",
+  "src/product/task/sharing_runtime.zig: spelledAlike(known, saved.root)",
+]);
+
+test("only one function tells whether a shared Task's folder is the one in use", () => {
+  const found = zigFiles("src/").flatMap((file) =>
+    storedFolderComparisons(file, read(file)),
+  );
+  assert.deepEqual(new Set(found), spelledAlikeUses);
+});
+
+test("the shared folder rule rejects comparisons letter by letter", () => {
+  const knows = 'const saved_change = @import("x");\n';
+  for (const source of [
+    "if (std.mem.eql(u8, session.root, directory)) {}",
+    "const same = std.mem.eql(u8, folder orelse return, (binding.root));",
+    "if (std.ascii.eqlIgnoreCase(task.durable.shared.binding().?.root, root)) {}",
+    "const kept = target.root;\nif (!mem.eql(u8, root, kept)) {}",
+    "if (saved_change.spelledAlike(binding.root, root)) return .same;",
+    "fn elsewhere(root: []const u8, saved: []const u8) bool {\n  return !std.mem.eql(u8, saved, root);\n}\nconst moved = elsewhere(root, target.root);",
+  ])
+    assert.equal(
+      storedFolderComparisons("src/product/x.zig", knows + source).length,
+      1,
+      source,
+    );
+  for (const source of [
+    "const same = try saved_change.sameDirectory(arena, io, root, binding.root);",
+    "if (std.mem.eql(u8, id, &binding.session_id)) use(binding.root);",
+    "// std.mem.eql(u8, binding.root, root)",
+    'test "a" { try expect(std.mem.eql(u8, binding.root, root)); }',
+  ])
+    assert.deepEqual(
+      storedFolderComparisons("src/product/x.zig", knows + source),
+      [],
+      source,
+    );
+  // Folders of something else, in a file that knows nothing of shared Tasks.
+  assert.deepEqual(
+    storedFolderComparisons(
+      "src/product/x.zig",
+      "std.mem.eql(u8, info.root, root)",
+    ),
+    [],
+  );
+});
+
 test("product logging uses registered events", () => {
   for (const file of zigFiles("src/"))
     assert.equal(usesStandardLog(read(file)), false, file);
@@ -4633,6 +4756,8 @@ test("only the owners of the whole data directory are handed it", () => {
       "const claim = instance.claim(init.io, init.gpa, init.minimal.args, paths_state.dataDir());",
       "var lease = (instance_lease.acquireWithin(init.io, paths_state.dataDir(), instance_lease.wait_ms) catch |err| {",
       // The execution process, which closes it to the Agent.
+      ".data_root = paths_state.dataDir(),",
+      // The check that sessions shared with MetaCodes stay out of it.
       ".data_root = paths_state.dataDir(),",
       // The identity migration, before and after history, and on request.
       ".data_dir = paths_state.dataDir(),",
@@ -5265,6 +5390,7 @@ test("inbox, update, feedback and startup events expose only reviewed fields", (
     "app.previous_exit_unclean": "fault report_bytes origin",
     "app.fault_capture_unavailable": "origin reason",
     "app.office_skill_unavailable": "error origin",
+    "app.shared_sessions_resolved": "enabled source reason origin",
   };
   const seen = new Set();
   for (const path of [
@@ -5272,6 +5398,7 @@ test("inbox, update, feedback and startup events expose only reviewed fields", (
     "src/app/inbox_coordinator.zig",
     "src/app/update_log.zig",
     "src/app/feedback_coordinator.zig",
+    "src/app/shared_sessions.zig",
     "src/app.zig",
   ]) {
     for (const [, event, args] of read(path).matchAll(
@@ -5352,6 +5479,7 @@ test("execution logging owners only emit classified failures, identifiers and me
       "commit_available_mib",
       "commit_limit_mib",
     ],
+    "execution.start_refused": ["origin", "process_number", "reason"],
     "execution.exiting": [
       "origin",
       "reason",
@@ -5371,6 +5499,7 @@ test("execution logging owners only emit classified failures, identifiers and me
     ],
     "agent.runtime_shutdown_failed": ["origin", "reason"],
     "agent.write_rules_not_carried": ["origin", "patterns", "not_carried"],
+    "agent.observation_dropped": ["origin", "kind", "recognized"],
     "app.timer_gap": ["observer", "gap_ms"],
     "host_tool.failed": [
       "task_id",

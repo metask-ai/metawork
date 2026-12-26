@@ -175,6 +175,25 @@ pub fn writeAutomaticWorkspaceRootConfiguration(
     }) catch return error.SnapshotTooLarge;
 }
 
+/// What there is to say of the shared directory: to a Task in it, and why new
+/// ones keep out of it. Each is left out unless there is something. A path with a credential in it,
+/// or a very long one, is not told; the reason is.
+pub fn writeSharedFolder(self: *const Runtime, writer: *std.Io.Writer, text: *const view_read.Text) Error!void {
+    const port = self.sharing_port orelse return;
+    if (port.folder != .usable) writer.print(",\"sharedFolder\":\"{t}\"", .{port.folder}) catch return error.SnapshotTooLarge;
+    const not_shared = self.newTasksNotShared() orelse return;
+    writer.print(",\"newTasksNotShared\":{{\"reason\":\"{t}\",\"path\":", .{not_shared.reason}) catch return error.SnapshotTooLarge;
+    const path = not_shared.path orelse "";
+    var encoded: [product_task.max_shared_path_bytes]u8 = undefined;
+    var measured: std.Io.Writer = .fixed(&encoded);
+    const fits = if (std.json.Stringify.value(path, .{}, &measured)) |_| true else |_| false;
+    if (path.len != 0 and fits and !text.contains(path))
+        try text.writeJson(writer, path)
+    else
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeByte('}') catch return error.SnapshotTooLarge;
+}
+
 pub fn writeModelMetadata(writer: *std.Io.Writer, metadata: models_contract.ModelMetadata) Error!void {
     var input_buffer: [20]u8 = undefined;
     var output_buffer: [20]u8 = undefined;
