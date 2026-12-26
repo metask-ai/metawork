@@ -109,6 +109,7 @@ import {
   type WaitingInputView,
   type WaitingInputQueue,
   type InsertInputResult,
+  type InterruptInputResult,
   type WithdrawInputResult,
   type StopInputResult,
   type AdditionalInputView,
@@ -10627,6 +10628,38 @@ export function decodeInsertInputResult(
     accepted: false,
     reason: enumValue(item.reason, "$.reason", [
       ...insertBlockers,
+      "task_unavailable",
+    ] as const),
+  };
+}
+
+/** `{ taskId, operationId, accepted, reason }` of `tasks.interruptWithInput`. */
+export function decodeInterruptInputResult(
+  value: unknown,
+  expectedTaskId: string,
+  expectedOperationId: string,
+): InterruptInputResult {
+  const item = object(value, "$", [
+    "taskId",
+    "operationId",
+    "accepted",
+    "reason",
+  ]);
+  const identity = queuedInputIdentity(
+    item,
+    expectedTaskId,
+    expectedOperationId,
+  );
+  if (booleanValue(item.accepted, "$.accepted")) {
+    if (item.reason !== null) fail("$", "an accepted request has no reason");
+    return { ...identity, accepted: true, reason: null };
+  }
+  return {
+    ...identity,
+    accepted: false,
+    reason: enumValue(item.reason, "$.reason", [
+      ...insertBlockers,
+      "run_changed",
       "task_unavailable",
     ] as const),
   };

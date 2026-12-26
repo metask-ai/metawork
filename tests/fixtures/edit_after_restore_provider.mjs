@@ -6,7 +6,8 @@
 // `write <path>` the next turn first makes one Write call for that path, and
 // after `call <tool> <input>` one of the tool whose name is or begins with that.
 // Between `cut` and `mend` the connection breaks in the middle of every answer
-// that is no tool call. After `refuse summaries` a summary is answered with an
+// that is no tool call. After `half` the next such answer stops in its middle,
+// and no more of it comes. After `refuse summaries` a summary is answered with an
 // error, and between `fail` and `answer` so is every turn. After `hold` a turn
 // is reported at once and answered only by `release`.
 // Each line on stdin is answered with one line: the turns the last turn
@@ -31,6 +32,7 @@ let calls = 0;
 let writing = null;
 let calling = null;
 let cutting = false;
+let halving = false;
 let turns = [];
 let summaries = 0;
 let summarized = [];
@@ -96,12 +98,13 @@ const server = createServer((request, response) => {
     const called = working || file_path !== null ? null : calling;
     if (called !== null) calling = null;
     if (working || file_path !== null || called !== null) calls += 1;
-    else if (cutting) {
+    else if (cutting || halving) {
       const partly = protocolTextSse("anthropic", "Partly answered");
       response.write(
         partly.slice(0, partly.indexOf("event: content_block_stop")),
       );
-      setImmediate(() => response.destroy());
+      if (cutting) setImmediate(() => response.destroy());
+      halving = false;
       return;
     }
     const reply = working
@@ -146,6 +149,7 @@ commands.on("line", (line) => {
     };
   if (command === "cut") cutting = true;
   if (command === "mend") cutting = false;
+  if (command === "half") halving = true;
   if (command === "carried") {
     const text = line.slice("carried ".length);
     process.stdout.write(

@@ -245,6 +245,7 @@ pub const task_port = [_]PortMethod{
     .{ .name = "rejectInput", .category = .command },
     .{ .name = "renameTask", .category = .command },
     .{ .name = "requestInsert", .category = .command },
+    .{ .name = "interruptWithInput", .category = .command },
     .{ .name = "retryFailedSessionClose", .category = .command },
     .{ .name = "setArchived", .category = .command },
     .{ .name = "setCreationReceipt", .category = .command },

@@ -25,6 +25,7 @@ import {
   decodeHandoffReceipt,
   decodeHandoffSessions,
   decodeInsertInputResult,
+  decodeInterruptInputResult,
   decodePersistenceRecoveryResult,
   decodeTaskApprovalModeResult,
   decodeTaskCompletionSeenResult,
@@ -398,6 +399,18 @@ export class TaskRequests {
   async insertInput(taskId: string, operationId: string) {
     return decodeInsertInputResult(
       await this.#invoke(commands.insertInput, { taskId, operationId }),
+      taskId,
+      operationId,
+    );
+  }
+  /** Asks for a queued message to go next, in place of `runId`. */
+  async interruptWithInput(taskId: string, runId: string, operationId: string) {
+    return decodeInterruptInputResult(
+      await this.#invoke(commands.interruptWithInput, {
+        taskId,
+        runId,
+        operationId,
+      }),
       taskId,
       operationId,
     );

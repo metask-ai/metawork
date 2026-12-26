@@ -145,6 +145,7 @@ pub const retry_input = "metawork.tasks.retryInput";
 pub const edit_input = "metawork.tasks.editInput";
 pub const discard_input_retry = "metawork.tasks.discardInputRetry";
 pub const insert_input = "metawork.tasks.insertInput";
+pub const interrupt_with_input = "metawork.tasks.interruptWithInput";
 pub const withdraw_input = "metawork.tasks.withdrawInput";
 pub const stop_input = "metawork.tasks.stopInput";
 pub const delete_input = "metawork.tasks.deleteInput";
@@ -320,6 +321,7 @@ pub const product = [_][]const u8{
     edit_input,
     discard_input_retry,
     insert_input,
+    interrupt_with_input,
     withdraw_input,
     stop_input,
     delete_input,

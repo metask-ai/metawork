@@ -192,6 +192,7 @@
             .{ .name = "metawork.tasks.editInput", .origins = .{"zero://app"} },
             .{ .name = "metawork.tasks.discardInputRetry", .origins = .{"zero://app"} },
             .{ .name = "metawork.tasks.insertInput", .origins = .{"zero://app"} },
+            .{ .name = "metawork.tasks.interruptWithInput", .origins = .{"zero://app"} },
             .{ .name = "metawork.tasks.withdrawInput", .origins = .{"zero://app"} },
             .{ .name = "metawork.tasks.stopInput", .origins = .{"zero://app"} },
             .{ .name = "metawork.tasks.deleteInput", .origins = .{"zero://app"} },
