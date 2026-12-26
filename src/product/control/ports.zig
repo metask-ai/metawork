@@ -461,8 +461,25 @@ pub const NativeDialog = struct {
     };
 };
 
-pub const FileEffect = enum { locate, reveal, copy_path, open };
+pub const FileEffect = union(enum) {
+    locate,
+    reveal,
+    copy_path,
+    open,
+    /// Shows it in a web page of the Task panel.
+    page: FilePage,
+};
+/// Where a page stands in the window: the Renderer's own pixels, and how
+/// many device pixels each of them is.
+pub const PageBounds = struct { x: f64, y: f64, width: f64, height: f64, scale: f64 };
+/// The page a file is shown in. Product carries it to Application unread.
+pub const FilePage = struct {
+    /// The Renderer's identity for the page.
+    id: u64,
+    bounds: PageBounds,
+};
 pub const FileOpenKind = product_task.FileOpenKind;
+pub const RootKind = product_task.RootKind;
 
 /// Effects on one currently authorized Workspace file. `inspect_fn` runs on the
 /// worker and proves which file the name is without publishing anything;
@@ -472,12 +489,13 @@ pub const FileEffects = struct {
     context: *anyopaque,
     /// Whether, and where, a file of this name may be opened. The one answer
     /// the projection, the admission of `open` and its effect all use.
-    open_kind_fn: *const fn (*anyopaque, []const u8) ?FileOpenKind,
-    prepare_fn: *const fn (*anyopaque, []const u8, []const u8, FileEffect) anyerror!OwnedFileEffect,
+    open_kind_fn: *const fn (*anyopaque, RootKind, []const u8) ?FileOpenKind,
+    prepare_fn: *const fn (*anyopaque, root: []const u8, RootKind, relative: []const u8, FileEffect) anyerror!OwnedFileEffect,
 };
 
-/// Application's effect when Product starts revoking a Workspace: whatever
-/// it still serves from files below `root` stops before this returns. A
+/// Application's effect when a Workspace may no longer be read, because
+/// Product revokes it or has deleted the Task it was made for: whatever it
+/// still serves from `root` or shows of it stops before this returns. A
 /// leaf: it answers nothing, cannot refuse, and never calls back into Product.
 pub const WorkspaceRevocation = struct {
     context: *anyopaque,

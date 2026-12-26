@@ -28,17 +28,33 @@ export function taskModelSelectionPolicy(
   }
 }
 
-/** Share the draft's catalog, never its selection or starting preference. */
+/**
+ * Share the draft's catalog, never its selection or starting preference: the
+ * Task's own model shows the Task's effort, the others what they start at.
+ */
 export function taskModelSelectionState(
   task: TaskView | null,
   options: NewTaskModelOption[],
 ) {
   const policy = taskModelSelectionPolicy(task);
+  const selectedModelId = task?.modelIntent
+    ? modelOptionId(task.modelIntent.modelRef)
+    : "";
+  const selected = task?.reasoningEffort;
   return {
     ...policy,
-    options: policy.showsSelector ? options : [],
-    selectedModelId: task?.modelIntent
-      ? modelOptionId(task.modelIntent.modelRef)
-      : "",
+    options: policy.showsSelector
+      ? options.map((option) =>
+          selected &&
+          option.reasoningEffort &&
+          option.selectionId === selectedModelId
+            ? {
+                ...option,
+                reasoningEffort: { ...option.reasoningEffort, selected },
+              }
+            : option,
+        )
+      : [],
+    selectedModelId,
   };
 }

@@ -237,7 +237,7 @@ pub fn build(b: *std.Build) void {
     web_sites_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-web-sites", .root_module = test_modules.app, .filters = &.{"web site"} })).step);
     const web_pages_step = b.step("test-web-pages", "Run the Task panel's web pages: their views, policy and Bridge requests");
     web_pages_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-web-pages", .root_module = test_modules.app, .filters = &.{"web pages"} })).step);
-    web_pages_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-web-pages-bridge", .root_module = test_modules.bridge, .filters = &.{ "web page", "Dispatcher validates authority", "external link validation" } })).step);
+    web_pages_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-web-pages-bridge", .root_module = test_modules.bridge, .filters = &.{ "web page", "Dispatcher validates authority", "external link validation", "Output action Bridge" } })).step);
     const drafts_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-product-drafts", .root_module = test_modules.product_drafts }));
     const drafts_step = b.step("test-drafts", "Run the drafts format, the Application drafts store and coordinator, and the drafts Bridge commands");
     drafts_step.dependOn(&drafts_tests.step);
@@ -1430,6 +1430,14 @@ pub fn build(b: *std.Build) void {
         .optimize = test_modules.app.optimize,
     });
     stored_formats_module.addImport("app_settings", app_settings_module);
+    const web_site_registry_module = b.createModule(.{
+        .root_source_file = b.path("src/app/web_site_registry.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+    });
+    for ([_][]const u8{ "metawork_fs_contract", "metawork_log_contract", "config_file" }) |name|
+        web_site_registry_module.addImport(name, existingImport(test_modules.app, name));
+    stored_formats_module.addImport("app_web_site_registry", web_site_registry_module);
     stored_formats_module.addImport("metawork_product_memory", existingImport(test_modules.app, "metawork_product_memory"));
     stored_formats_module.addImport("product_models_providers", test_modules.models_providers);
     stored_formats_module.addImport("product_models_runtime", test_modules.models_runtime);
@@ -3882,6 +3890,9 @@ fn wireAgentCore(
     product_control.addImport("metawork_product_attachment", product_attachment);
     product_control.addImport("metawork_product_workspace", product_workspace);
     product_control.addImport("metawork_product_skill", product_skill);
+    product_control.addImport("metawork_product_models", models);
+    product_control.addImport("metawork_product_models_contract", models_contract);
+    product_control.addImport("product_schedule_persistence", product_schedule_persistence);
 
     const bridge = b.createModule(.{
         .root_source_file = b.path("src/bridge.zig"),

@@ -13,6 +13,15 @@ export type ModelLoadState = ModelLoadLevel | "pending" | "unknown" | "failed";
  */
 export type ModelMultiplier = number | "pending" | "none" | "failed";
 
+/**
+ * A multiplier as the list and the details both show it: the service's own
+ * number, with zeros up to two decimals. It is never rounded.
+ */
+export function multiplierText(multiplier: number) {
+  const padded = multiplier.toFixed(2);
+  return `${Number(padded) === multiplier ? padded : multiplier}×`;
+}
+
 /** Optional display data only. The catalog itself supplies none of it. */
 export type ModelPresentation = {
   recommendation?: string;
@@ -121,7 +130,7 @@ export function ModelMetrics({
                 {t("model_picker.check_failed")}
               </span>
             ) : (
-              `${multiplier}×`
+              multiplierText(multiplier)
             )}
           </dd>
         </dl>

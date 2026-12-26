@@ -98,6 +98,7 @@ const merged_migrations = [_]struct { []const u8, []const u8 }{
     .{ "audio_outputs", "c2e8c9c2867e1ad7ffbb20f526fb4a4939c61178ca46b5690deacf29541cded4" },
     .{ "message_quotes", "6aa31ee209495fa0847ddd5670b7c53b966786491f34fa735ba7144aeca107a1" },
     .{ "run_context_compacted", "09b12307d5425eeaf5f97ae953f216f8c562d3fd6f6756dd03fa0e28aab08cf2" },
+    .{ "task_reasoning_effort", "2384afc825bac879e85270dcb2c8bc4fdaa56ba452e34c365bb526c5bdefc689" },
 };
 
 test "a merged history migration never changes" {
@@ -1208,6 +1209,9 @@ test "history schema preserves approval revisions and the approval checkpoint un
         "UPDATE tasks SET checkpoint_terminal_kind='unknown'",
         "UPDATE tasks SET permission_review_delegated=2",
         "UPDATE tasks SET model_intent_json='{'",
+        "UPDATE tasks SET reasoning_effort='none'",
+        "UPDATE tasks SET reasoning_effort=''",
+        "UPDATE tasks SET reasoning_effort=X'6c6f77'",
         "UPDATE history_state SET failures_json='['",
         "UPDATE runs SET input_json='{'",
         "UPDATE runs SET commentary_ends_json='{'",
@@ -3311,7 +3315,7 @@ test "Runs written by 0.3.11, at 0035, and at 0037 never say they compacted, and
         {
             const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
             defer db.destroy() catch unreachable;
-            try std.testing.expectEqual(@as(u32, 38), db.schemaVersion());
+            try std.testing.expectEqual(@as(u32, schema.migrations.len), db.schemaVersion());
             try expectSame(a, db.capability(), state);
             const upgraded = try history.load(a, db.capability());
             for (upgraded.tasks) |task| for (task.runs) |run| try std.testing.expect(!run.context_compacted);
@@ -3347,4 +3351,41 @@ fn countWhere(database: sql.Database, text: []const u8) !?i64 {
     var count: Count = .{};
     try std.testing.expectEqual(sql.QueryOutcome.ok, database.query(text, &.{}, count.receiver()));
     return count.value;
+}
+
+test "a Task written at 0038, or by 0.3.11, has no effort yet, and one written since keeps its own" {
+    try std.testing.expectEqualStrings("task_reasoning_effort", schema.migrations[38].name);
+    for ([_]usize{ 35, 38 }) |version| {
+        var temporary = std.testing.tmpDir(.{});
+        defer temporary.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try temporaryPath(a, temporary.dir);
+        const state = try history.fixture(a);
+        {
+            const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]);
+            defer old.destroy() catch unreachable;
+            try insertAtVersion(a, old.capability(), state, version);
+        }
+        {
+            const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
+            defer db.destroy() catch unreachable;
+            try expectSame(a, db.capability(), state);
+            try std.testing.expect((try history.load(a, db.capability())).tasks[0].reasoning_effort == null);
+
+            var repo = schema.repository.Repository.init(std.testing.allocator, db.capability(), history.limits, digest_key);
+            defer repo.deinit();
+            try repo.seed(state, .{});
+            for ([_][]const u8{ "unset", "minimal", "low", "medium", "high", "xhigh", "max" }) |name| {
+                state.tasks[0].reasoning_effort = name;
+                var tx = try repo.prepare(state, .{}, @splat(1));
+                defer tx.deinit();
+                try std.testing.expectEqual(sql.MutationOutcome.committed, repo.commit(&tx));
+                try expectSame(a, db.capability(), state);
+            }
+        }
+        // The version before refuses the store and leaves it as it is.
+        try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..version]));
+    }
 }

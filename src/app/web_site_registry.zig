@@ -15,12 +15,14 @@ const fs = @import("metawork_fs_contract");
 const log = @import("metawork_log_contract");
 
 pub const schema: u32 = 1;
-/// Sites remembered; the one opened longest ago goes first, its port stays used.
-pub const max_records = 256;
-/// A site folder's canonical path.
+/// Sites remembered; the one opened longest ago goes first, its port stays
+/// used. A site forgotten takes another port when it opens again, and what its
+/// pages stored is out of their reach, so this is far more than anyone returns to.
+pub const max_records = 4096;
+/// The canonical path of a site's folder or file.
 pub const max_path_bytes = 4096;
 /// Every record at its longest, escaped, with the bitmap.
-pub const max_file_bytes = 4 * 1024 * 1024;
+pub const max_file_bytes = 40 * 1024 * 1024;
 
 /// The ports one identity hands out, inclusive.
 pub const PortRange = struct {
@@ -40,8 +42,31 @@ pub const PortRange = struct {
     }
 };
 
+/// What a site is: the folder it gives out, or the one file. A path can name
+/// a folder now and a file later; those are two sites.
+pub const Identity = struct {
+    /// Canonical.
+    path: []const u8,
+    file: bool = false,
+
+    pub fn eql(self: Identity, other: Identity) bool {
+        return self.file == other.file and std.mem.eql(u8, self.path, other.path);
+    }
+
+    const Context = struct {
+        pub fn hash(_: Context, identity: Identity) u64 {
+            return std.hash.Wyhash.hash(@intFromBool(identity.file), identity.path);
+        }
+
+        pub fn eql(_: Context, left: Identity, right: Identity) bool {
+            return left.eql(right);
+        }
+    };
+};
+
 pub const Record = struct {
-    path: []u8,
+    /// Its path is the registry's own.
+    site: Identity,
     port: u16,
     last_opened_ms: u64,
 };
@@ -60,7 +85,7 @@ pub const Registry = struct {
     }
 
     pub fn deinit(self: *Registry) void {
-        for (self.records.items) |record| self.allocator.free(record.path);
+        for (self.records.items) |record| self.allocator.free(record.site.path);
         self.records.deinit(self.allocator);
         self.allocator.free(self.used);
         self.* = undefined;
@@ -72,14 +97,14 @@ pub const Registry = struct {
         @memcpy(copy.used, self.used);
         try copy.records.ensureTotalCapacity(self.allocator, self.records.items.len + 1);
         for (self.records.items) |record| {
-            const path = try self.allocator.dupe(u8, record.path);
-            copy.records.appendAssumeCapacity(.{ .path = path, .port = record.port, .last_opened_ms = record.last_opened_ms });
+            const path = try self.allocator.dupe(u8, record.site.path);
+            copy.records.appendAssumeCapacity(.{ .site = .{ .path = path, .file = record.site.file }, .port = record.port, .last_opened_ms = record.last_opened_ms });
         }
         return copy;
     }
 
-    pub fn find(self: *const Registry, path: []const u8) ?usize {
-        for (self.records.items, 0..) |record, index| if (std.mem.eql(u8, record.path, path)) return index;
+    pub fn find(self: *const Registry, site: Identity) ?usize {
+        for (self.records.items, 0..) |record, index| if (record.site.eql(site)) return index;
         return null;
     }
 
@@ -106,35 +131,35 @@ pub const Registry = struct {
         return null;
     }
 
-    /// Records `path` at `port`, now. A new site past the limit takes the
+    /// Records `site` at `port`, now. A new site past the limit takes the
     /// place of the one opened longest ago that `live` does not hold.
-    pub fn put(self: *Registry, path: []const u8, port: u16, now_ms: u64, live: anytype) !void {
-        std.debug.assert(path.len <= max_path_bytes);
+    pub fn put(self: *Registry, site: Identity, port: u16, now_ms: u64, live: anytype) !void {
+        std.debug.assert(site.path.len <= max_path_bytes);
         self.markUsed(port);
-        if (self.find(path)) |index| {
+        if (self.find(site)) |index| {
             self.records.items[index].port = port;
             self.records.items[index].last_opened_ms = now_ms;
             return;
         }
-        const owned = try self.allocator.dupe(u8, path);
+        const owned = try self.allocator.dupe(u8, site.path);
         errdefer self.allocator.free(owned);
         if (self.records.items.len >= max_records) {
             var oldest: ?usize = null;
             for (self.records.items, 0..) |record, index| {
-                if (live.holds(record.path)) continue;
+                if (live.holds(record.site)) continue;
                 if (oldest == null or record.last_opened_ms < self.records.items[oldest.?].last_opened_ms) oldest = index;
             }
             const index = oldest orelse return error.RegistryFull;
-            self.allocator.free(self.records.items[index].path);
+            self.allocator.free(self.records.items[index].site.path);
             _ = self.records.swapRemove(index);
         }
-        try self.records.append(self.allocator, .{ .path = owned, .port = port, .last_opened_ms = now_ms });
+        try self.records.append(self.allocator, .{ .site = .{ .path = owned, .file = site.file }, .port = port, .last_opened_ms = now_ms });
     }
 
     pub fn encode(self: *const Registry, allocator: std.mem.Allocator) ![]u8 {
         const sites = try allocator.alloc(WireSite, self.records.items.len);
         defer allocator.free(sites);
-        for (self.records.items, sites) |record, *site| site.* = .{ .path = record.path, .port = record.port, .last_opened_ms = record.last_opened_ms };
+        for (self.records.items, sites) |record, *site| site.* = .{ .path = record.site.path, .file = record.site.file, .port = record.port, .last_opened_ms = record.last_opened_ms };
         const encoder = std.base64.standard.Encoder;
         const used = try allocator.alloc(u8, encoder.calcSize(self.used.len));
         defer allocator.free(used);
@@ -158,14 +183,18 @@ pub const Registry = struct {
         const spare = registry.used.len * 8 - ports.count();
         if (spare != 0 and registry.used[registry.used.len - 1] >> @intCast(8 - spare) != 0) return error.InvalidBitmap;
         try registry.records.ensureTotalCapacity(allocator, wire.sites.len + 1);
-        for (wire.sites, 0..) |site, index| {
+        var seen: std.HashMapUnmanaged(Identity, void, Identity.Context, std.hash_map.default_max_load_percentage) = .empty;
+        defer seen.deinit(allocator);
+        try seen.ensureTotalCapacity(allocator, @intCast(wire.sites.len));
+        var taken = try initEmpty(allocator, ports);
+        defer taken.deinit();
+        for (wire.sites) |site| {
             if (!validPath(site.path)) return error.InvalidSitePath;
             if (!ports.contains(site.port) or !registry.isUsed(site.port)) return error.InvalidSitePort;
-            for (wire.sites[0..index]) |earlier| {
-                if (earlier.port == site.port) return error.DuplicateSitePort;
-                if (std.mem.eql(u8, earlier.path, site.path)) return error.DuplicateSitePath;
-            }
-            registry.records.appendAssumeCapacity(.{ .path = try allocator.dupe(u8, site.path), .port = site.port, .last_opened_ms = site.last_opened_ms });
+            if (taken.isUsed(site.port)) return error.DuplicateSitePort;
+            taken.markUsed(site.port);
+            if (seen.getOrPutAssumeCapacity(.{ .path = site.path, .file = site.file }).found_existing) return error.DuplicateSitePath;
+            registry.records.appendAssumeCapacity(.{ .site = .{ .path = try allocator.dupe(u8, site.path), .file = site.file }, .port = site.port, .last_opened_ms = site.last_opened_ms });
         }
         return registry;
     }
@@ -179,6 +208,8 @@ const Wire = struct {
 
 const WireSite = struct {
     path: []const u8,
+    /// Absent in what 0.3.11 and earlier wrote: every site was a folder.
+    file: bool = false,
     port: u16,
     last_opened_ms: u64,
 };
@@ -222,7 +253,7 @@ const fs_engine = @import("metawork_fs_engine");
 const file_name = config_file.Config.web_sites.fileName();
 
 const no_live = struct {
-    fn holds(_: @This(), _: []const u8) bool {
+    fn holds(_: @This(), _: Identity) bool {
         return false;
     }
 }{};
@@ -250,35 +281,38 @@ test "web site registry: the site opened longest ago goes first, never a live on
     var name: [64]u8 = undefined;
     for (0..max_records) |index| {
         const path = try std.fmt.bufPrint(&name, "{s}{d}", .{ testPath("site-"), index });
-        try registry.put(path, @intCast(20000 + index), 1000 + index, no_live);
+        try registry.put(.{ .path = path }, @intCast(20000 + index), 1000 + index, no_live);
     }
     const Live = struct {
-        fn holds(_: @This(), path: []const u8) bool {
-            return std.mem.endsWith(u8, path, "site-0");
+        fn holds(_: @This(), site: Identity) bool {
+            return std.mem.endsWith(u8, site.path, "site-0");
         }
     };
-    try registry.put(testPath("new"), 21000, 5000, Live{});
+    try registry.put(.{ .path = testPath("new") }, 25000, 5000, Live{});
     try testing.expectEqual(@as(usize, max_records), registry.records.items.len);
-    try testing.expect(registry.find(testPath("site-0")) != null);
-    try testing.expect(registry.find(testPath("site-1")) == null);
+    try testing.expect(registry.find(.{ .path = testPath("site-0") }) != null);
+    try testing.expect(registry.find(.{ .path = testPath("site-1") }) == null);
     try testing.expect(registry.isUsed(20001));
     // Reopening a remembered site keeps its record and takes its new time.
-    try registry.put(testPath("site-2"), 20002, 9000, no_live);
-    try testing.expectEqual(@as(u64, 9000), registry.records.items[registry.find(testPath("site-2")).?].last_opened_ms);
+    try registry.put(.{ .path = testPath("site-2") }, 20002, 9000, no_live);
+    try testing.expectEqual(@as(u64, 9000), registry.records.items[registry.find(.{ .path = testPath("site-2") }).?].last_opened_ms);
 }
 
 test "web site registry: what it writes it reads back, and nothing else" {
     var registry = try Registry.initEmpty(testing.allocator, test_ports);
     defer registry.deinit();
-    try registry.put(testPath("中文 站点"), 40003, 77, no_live);
+    try registry.put(.{ .path = testPath("中文 站点") }, 40003, 77, no_live);
+    try registry.put(.{ .path = testPath("中文 站点"), .file = true }, 40004, 78, no_live);
     registry.markUsed(40005);
     const bytes = try registry.encode(testing.allocator);
     defer testing.allocator.free(bytes);
     var decoded = try Registry.decode(testing.allocator, test_ports, bytes);
     defer decoded.deinit();
     try testing.expectEqualSlices(u8, registry.used, decoded.used);
-    try testing.expectEqualStrings(testPath("中文 站点"), decoded.records.items[0].path);
+    try testing.expectEqualStrings(testPath("中文 站点"), decoded.records.items[0].site.path);
     try testing.expectEqual(@as(u16, 40003), decoded.records.items[0].port);
+    // One path as a folder and as a file is two sites.
+    try testing.expectEqual(@as(u16, 40004), decoded.records.items[decoded.find(.{ .path = testPath("中文 站点"), .file = true }).?].port);
 
     const path = if (@import("builtin").os.tag == .windows) "C:\\\\sites\\\\a" else "/sites/a";
     for ([_][]const u8{
@@ -291,6 +325,7 @@ test "web site registry: what it writes it reads back, and nothing else" {
         "{\"schema\":1,\"sites\":[{\"path\":\"" ++ path ++ "\",\"port\":39999,\"last_opened_ms\":1}],\"used\":\"AAA=\"}",
         "{\"schema\":1,\"sites\":[{\"path\":\"relative\",\"port\":40000,\"last_opened_ms\":1}],\"used\":\"AQA=\"}",
         "{\"schema\":1,\"sites\":[{\"path\":\"" ++ path ++ "\",\"port\":40000,\"last_opened_ms\":1},{\"path\":\"" ++ path ++ "\",\"port\":40001,\"last_opened_ms\":1}],\"used\":\"AwA=\"}",
+        "{\"schema\":1,\"sites\":[{\"path\":\"" ++ path ++ "\",\"port\":40000,\"last_opened_ms\":1},{\"path\":\"" ++ path ++ "\",\"file\":true,\"port\":40000,\"last_opened_ms\":1}],\"used\":\"AQA=\"}",
         "{\"schema\":1,\"sites\":[{\"path\":\"" ++ path ++ "\",\"port\":40000,\"last_opened_ms\":1,\"x\":0}],\"used\":\"AQA=\"}",
         "not json",
     }) |text| {
@@ -343,12 +378,12 @@ test "web site registry: a committed registry survives a reload" {
     defer fixture.deinit();
     var loaded = try load(testing.allocator, fixture.file(), test_ports);
     defer loaded.deinit();
-    try loaded.put(testPath("a"), 40002, 5, no_live);
+    try loaded.put(.{ .path = testPath("a") }, 40002, 5, no_live);
     var diagnostic: fs.Diagnostic = undefined;
     try commit(testing.allocator, fixture.file(), &loaded, &diagnostic);
     var again = try load(testing.allocator, fixture.file(), test_ports);
     defer again.deinit();
-    try testing.expectEqual(@as(u16, 40002), again.records.items[again.find(testPath("a")).?].port);
+    try testing.expectEqual(@as(u16, 40002), again.records.items[again.find(.{ .path = testPath("a") }).?].port);
 }
 
 test "web site registry: a write nobody could confirm is committed only when the file holds it" {
@@ -357,7 +392,7 @@ test "web site registry: a write nobody could confirm is committed only when the
     defer fixture.deinit();
     var registry = try Registry.initEmpty(testing.allocator, test_ports);
     defer registry.deinit();
-    try registry.put(testPath("a"), 40002, 5, no_live);
+    try registry.put(.{ .path = testPath("a") }, 40002, 5, no_live);
     var diagnostic: fs.Diagnostic = undefined;
     {
         // Replaced, and then not confirmed.
@@ -365,12 +400,12 @@ test "web site registry: a write nobody could confirm is committed only when the
         defer fs_engine.testing.disarm();
         try commit(testing.allocator, fixture.file(), &registry, &diagnostic);
     }
-    try registry.put(testPath("b"), 40003, 6, no_live);
+    try registry.put(.{ .path = testPath("b") }, 40003, 6, no_live);
     try testing.expectError(error.OutcomeUnknown, commit(testing.allocator, config_file.testing.unwritten(fixture.file()), &registry, &diagnostic));
     var again = try load(testing.allocator, fixture.file(), test_ports);
     defer again.deinit();
     try testing.expectEqual(@as(usize, 1), again.records.items.len);
-    try testing.expectEqual(@as(u16, 40002), again.records.items[again.find(testPath("a")).?].port);
+    try testing.expectEqual(@as(u16, 40002), again.records.items[again.find(.{ .path = testPath("a") }).?].port);
 }
 
 test "web site registry: a damaged file is set aside and the registry starts empty" {

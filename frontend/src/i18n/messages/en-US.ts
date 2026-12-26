@@ -52,6 +52,8 @@ export const enUS = {
     "This reasoning effort can't be set right now.",
   "model_picker.effort_not_saved":
     "The reasoning effort wasn't saved; the previous one still applies.",
+  "model_picker.effort_unconfirmed":
+    "It isn't confirmed that the reasoning effort was saved. Recover the task history before you send.",
   "model_picker.effort_read_failed":
     "Your saved reasoning effort cannot be read right now, so it cannot be changed. The original file was not changed. Restart MetaWork to try again.",
   "task.project_change_body":
@@ -2172,12 +2174,15 @@ export const enUS = {
   "web_page.reload": "Reload",
   "web_page.stop": "Stop loading",
   "web_page.address": "Web address",
+  "web_page.file": "File shown",
   "web_page.address_placeholder": "Enter a web address",
   "web_page.open_in_browser": "Open in browser",
   "web_page.not_address":
     "That isn’t a web address. Enter one, such as example.com.",
   "web_page.download_refused":
     "Files can’t be downloaded here. Open the page in your browser to download.",
+  "web_page.incomplete":
+    "This page also uses files next to it, so it’s incomplete here. Open it in your browser.",
   "web_page.problem.network":
     "Couldn’t connect to this site. Check your network and try again.",
   "web_page.problem.host_not_found":

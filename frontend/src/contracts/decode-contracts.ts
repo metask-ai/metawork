@@ -220,6 +220,7 @@ import {
   type TaskRestoreResult,
   type TaskRunResult,
   type TaskModelSelectionResult,
+  type TaskReasoningEffortResult,
   type ToolView,
   type FileReferenceView,
   type FileDescriptionResult,
@@ -5044,6 +5045,7 @@ function decodeTask(
     "permissionReviewStartedAtUnixMs",
     "binding",
     "modelIntent",
+    "reasoningEffort",
     "modelSelectionAvailability",
     "mcpAuthority",
     "skillCatalog",
@@ -5127,6 +5129,11 @@ function decodeTask(
             ] as const),
           };
         })();
+  const reasoningEffort = nullableEnum(
+    item.reasoningEffort,
+    `${path}.reasoningEffort`,
+    reasoningEfforts,
+  ) as ReasoningEffort | null;
   const modelSelectionAvailability = enumValue(
     item.modelSelectionAvailability,
     `${path}.modelSelectionAvailability`,
@@ -5671,6 +5678,7 @@ function decodeTask(
     permissionReviewStartedAtUnixMs,
     binding,
     modelIntent,
+    reasoningEffort,
     modelSelectionAvailability,
     mcpAuthority,
     skillCatalog: decodeSkillCatalog(item.skillCatalog, `${path}.skillCatalog`),
@@ -5813,6 +5821,7 @@ function decodeScheduledTask(value: unknown, path: string): ScheduledTaskView {
     "modelRef",
     "sourceGeneration",
     "protocol",
+    "reasoningEffort",
   ]);
   const bindingStatus = enumValue(
     bindingRoot.status,
@@ -5834,6 +5843,11 @@ function decodeScheduledTask(value: unknown, path: string): ScheduledTaskView {
       `${path}.binding.protocol`,
       protocols,
     ),
+    reasoningEffort: nullableEnum(
+      bindingRoot.reasoningEffort,
+      `${path}.binding.reasoningEffort`,
+      reasoningEfforts,
+    ) as ReasoningEffort | null,
   };
   if (
     typeof item.input !== "object" ||
@@ -9226,6 +9240,23 @@ export function decodeTaskApprovalModeResult(
     taskId,
     approvalRevision: null,
     reason: enumValue(item.reason, "$.reason", taskApprovalModeReasons),
+  };
+}
+export function decodeTaskReasoningEffortResult(
+  value: unknown,
+  expectedTaskId: string,
+): TaskReasoningEffortResult {
+  const item = object(value, "$", ["accepted", "taskId", "reason"]);
+  const taskId = positiveWireId(item.taskId, "$.taskId");
+  if (taskId !== expectedTaskId) fail("$.taskId", "response identity mismatch");
+  if (booleanValue(item.accepted, "$.accepted")) {
+    if (item.reason !== null) fail("$.reason", "expected null");
+    return { accepted: true, taskId, reason: null };
+  }
+  return {
+    accepted: false,
+    taskId,
+    reason: enumValue(item.reason, "$.reason", taskModelSelectionReasons),
   };
 }
 export function decodeTaskModelSelectionResult(

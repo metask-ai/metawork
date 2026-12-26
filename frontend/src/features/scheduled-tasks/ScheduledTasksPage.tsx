@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type {
   ApprovalMode,
+  ReasoningEffort,
   ScheduledTaskCalendarFrequency,
   ScheduledTaskMutation,
   ScheduledTaskView,
@@ -41,6 +42,8 @@ import { calendarInstant } from "./calendar-time.ts";
 type Draft = {
   modelId: string;
   modelChanged: boolean;
+  /** Picked in this form for the draft's model; null leaves it to the Host. */
+  effort: ReasoningEffort | null;
   title: string;
   text: string;
   approvalMode: ApprovalMode;
@@ -76,6 +79,7 @@ function defaultDraft(approvalMode: ApprovalMode): Draft {
   return {
     modelId: "",
     modelChanged: true,
+    effort: null,
     title: "",
     text: "",
     approvalMode,
@@ -126,6 +130,7 @@ function draftFromTask(task: ScheduledTaskView): Draft {
       task.admission === "model_unavailable" ||
       task.admission === "source_changed" ||
       task.admission === "other_account",
+    effort: null,
     title: task.title,
     text: task.input.text,
     approvalMode: task.approvalMode,
@@ -158,6 +163,32 @@ function modelOptions(snapshot: AppSnapshot) {
   ].flatMap((provider) => readyModelOptions(snapshot.models, provider.id));
 }
 
+/**
+ * The efforts the draft's model offers, the one picked here, and the one the
+ * plan would run with: that pick, or the plan's own while it keeps its model,
+ * or what a new Task on the model starts at.
+ */
+function draftEffort(
+  draft: Draft,
+  plan: ScheduledTaskView | null,
+  option: ReturnType<typeof modelOptions>[number] | undefined,
+) {
+  const choice = option?.reasoningEffort;
+  if (!choice) return null;
+  const offered = (effort: ReasoningEffort | null | undefined) =>
+    effort && choice.efforts.includes(effort) ? effort : null;
+  const picked = offered(draft.effort);
+  const own =
+    plan && modelOptionId(plan.binding.modelRef) === draft.modelId
+      ? offered(plan.binding.reasoningEffort)
+      : null;
+  return {
+    efforts: choice.efforts,
+    picked,
+    shown: picked ?? own ?? choice.selected,
+  };
+}
+
 function draftUnixSeconds(draft: Draft): number | null {
   if (draft.originalStart !== null) return draft.originalStart;
   if (draft.recurrenceKind === "interval")
@@ -183,6 +214,7 @@ function toMutation(
   draft: Draft,
   start: number | null,
   availableModels: ReturnType<typeof modelOptions>,
+  reasoningEffort: ReasoningEffort | null,
 ): ScheduledTaskMutation | null {
   const absolute =
     draft.recurrenceKind === "once" || draft.recurrenceKind === "interval";
@@ -225,6 +257,7 @@ function toMutation(
             expectedCatalogGeneration: option.catalogGeneration,
           }
         : null,
+    reasoningEffort,
     approvalMode: draft.approvalMode,
     input: { kind: "text", text: draft.text.trim() },
     recurrence:
@@ -395,12 +428,19 @@ export function ScheduledTasksPage({
   const availableModels = modelOptions(snapshot);
   const draftStart = draftUnixSeconds(draft);
   const expiredOnce = isExpiredOnce(draft, draftStart, Date.now());
-  const mutation = expiredOnce
-    ? null
-    : toMutation(snapshot, draft, draftStart, availableModels);
   const draftModel = availableModels.find(
     (option) => option.selectionId === draft.modelId,
   );
+  const effort = draftEffort(draft, selected, draftModel);
+  const mutation = expiredOnce
+    ? null
+    : toMutation(
+        snapshot,
+        draft,
+        draftStart,
+        availableModels,
+        effort?.picked ?? null,
+      );
   const modelHeldBack = !draft.modelChanged
     ? null
     : draftModel?.vipLock
@@ -1245,9 +1285,34 @@ export function ScheduledTasksPage({
                               ...value,
                               modelId,
                               modelChanged: true,
+                              effort:
+                                modelId === value.modelId ? value.effort : null,
                             }))
                           }
                         />
+                        {effort && (
+                          <SelectionMenu
+                            value={effort.shown}
+                            ariaLabel={t("model_picker.reasoning_effort")}
+                            placeholder={t("model_picker.reasoning_effort")}
+                            title={t("model_picker.reasoning_effort")}
+                            helper={t("model_picker.reasoning_effort")}
+                            disabled={false}
+                            triggerClassName="composer-model-trigger w-auto shrink-0"
+                            compact
+                            contentClassName="scheduled-editor-neutral composer-model-menu"
+                            options={effort.efforts.map((value) => ({
+                              value,
+                              label: t(`model_picker.effort.${value}`),
+                            }))}
+                            onValueChange={(value) =>
+                              setDraft((current) => ({
+                                ...current,
+                                effort: value as ReasoningEffort,
+                              }))
+                            }
+                          />
+                        )}
                       </div>
                     </div>
                   </section>
