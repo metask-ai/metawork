@@ -372,13 +372,15 @@ const Files = struct {
     /// Why no picture is taken from the file the OS names `name`, if so. The
     /// shared sessions directory counts by the names Application has for it:
     /// its disk may not answer, and nothing here would end that wait. While
-    /// nobody could say where it is, a Workspace that may hold it gives none.
+    /// nobody could say where it is, a Workspace that may hold it gives none, nor
+    /// one on a share while it may be on that.
     fn withheld(self: *const Files, name: []const u8) ?Vision.Failure {
         if (task.sensitive_places.holds(self.sensitive_places, name)) return .path_denied;
         const source = self.shared_directory orelse return null;
         const shared = source.ask_fn(source.context);
         var storage: [2][]const u8 = undefined;
         for (shared.names(&storage)) |directory| if (task.sensitive_places.holdsIn(directory, name)) return .path_denied;
+        if (shared.maybe_share and std.mem.startsWith(u8, name, "//")) return .shared_sessions_unlocated;
         const expected = shared.expected orelse return null;
         const may_hold = task.sensitive_places.holdsIn(self.workspace, expected) or task.sensitive_places.holdsIn(expected, self.workspace);
         return if (may_hold) .shared_sessions_unlocated else null;
@@ -619,6 +621,15 @@ pub fn testWorkspaceRead(open: Open) !void {
         try std.testing.expectEqual(case.withheld, files.withheld("//SERVER/share/metask/sessions/projects/photo.png"));
         try std.testing.expectEqual(null, files.withheld("//server/share/metask/sessions-old.png"));
     };
+    // Known by a letter that may be a share's, it may hold any file of a share,
+    // and none of this machine's own disks.
+    for ([_]bool{ true, false }) |maybe_share| {
+        var known: task.SharedDirectory = .{ .named = "Z:\\metask\\sessions", .maybe_share = maybe_share };
+        files.shared_directory = .{ .context = &known, .ask_fn = askKnown };
+        defer files.shared_directory = null;
+        try std.testing.expectEqual(if (maybe_share) Vision.Failure.shared_sessions_unlocated else null, files.withheld("//server/share/project/photo.png"));
+        try expectWithheld(&files, known, "screenshot.bin", null);
+    }
     // A name nothing can be compared with holds nothing.
     try expectWithheld(&files, .{ .named = "sessions" }, "Kept/sessions-old.png", null);
     // Nobody could say where it is: no file of a Workspace that holds the place

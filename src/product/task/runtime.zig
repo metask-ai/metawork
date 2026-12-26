@@ -1636,6 +1636,10 @@ pub const Runtime = struct {
         /// Where it is by itself, when nobody could say where it is. Null when
         /// that is known, and when there is none.
         expected: ?[]const u8 = null,
+        /// It is known by a drive letter alone, which may stand for a share of
+        /// another machine. A file open on a share is named by its server, so
+        /// whether one there is in the directory cannot be told.
+        maybe_share: bool = false,
 
         /// Each name once; not where it is only expected.
         pub fn names(self: SharedDirectory, storage: *[2][]const u8) []const []const u8 {

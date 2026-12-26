@@ -428,6 +428,13 @@ fn onShare(path: []const u8) bool {
     return builtin.os.tag == .windows and path.len >= 2 and isSeparator(path[0]) and isSeparator(path[1]);
 }
 
+/// Whether `path` starts with a drive letter that is not one of this machine's
+/// own disks now: it is mapped, or nothing yet. Windows says so without asking
+/// any server, and at every call, as a drive may be connected later.
+fn maybeShare(path: []const u8) bool {
+    return builtin.os.tag == .windows and path.len >= 2 and path[1] == ':' and volume.kindOf(path) != .local;
+}
+
 fn isSeparator(byte: u8) bool {
     return byte == '/' or (builtin.os.tag == .windows and byte == '\\');
 }
@@ -845,6 +852,14 @@ pub const Decision = struct {
     pub fn directoryNames(self: *Decision) product_control.SharedDirectory {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        var names = self.namesNow();
+        if (names.real == null) if (names.named orelse names.expected) |path| {
+            names.maybe_share = maybeShare(path);
+        };
+        return names;
+    }
+
+    fn namesNow(self: *const Decision) product_control.SharedDirectory {
         const known = if (self.late) |*value| value else if (self.conclusion) |*value| value else return .{ .expected = self.apart(if (self.candidate) |candidate| candidate.path() else self.expected) };
         return switch (known.outcome) {
             .shared => |value| .{ .named = value.directory, .real = known.realDirectory() },
@@ -1320,6 +1335,9 @@ test "shared sessions: a disk that does not answer in time is not shared, and it
     // Tasks may be in it: it is named, though not where it really is.
     try testing.expectEqualStrings(wanted, decision.directoryNames().named.?);
     try testing.expect(decision.directoryNames().real == null);
+    // On Windows its letter is no disk of this machine: what is on a share may be
+    // in it.
+    try testing.expectEqual(builtin.os.tag == .windows, decision.directoryNames().maybe_share);
 
     HeldDisk.answer.set(testing.io);
     waitForThread(decision);
@@ -1331,6 +1349,7 @@ test "shared sessions: a disk that does not answer in time is not shared, and it
 
     // Its names count at once: that takes nothing from anybody.
     try testing.expect(decision.directoryNames().real != null);
+    try testing.expect(!decision.directoryNames().maybe_share);
     // Then it counts for everything, and what was lent before is still there.
     const late = decision.lateAnswer().?;
     decision.adopt();
@@ -1787,6 +1806,8 @@ test "shared sessions: only this machine's own disk is shared" {
         for ([_]Resolution{ network, unknown }) |refused| try testing.expectEqualStrings(real, refused.outcome.unavailable.real.?);
         try testing.expect((try judge(testing.io, allocator, candidate, places, onLocalDisk)).directory() != null);
     }
+    // By its letter this disk is the machine's own, and a share has none.
+    for ([_][]const u8{ path, "\\\\server\\share\\sessions" }) |own| try testing.expect(!maybeShare(own));
     // Both names reach whoever keeps the model from reading it.
     const Mapped = struct {
         fn judgeMapped(memory: std.mem.Allocator, io: std.Io, candidate: Candidate, known: Places) std.mem.Allocator.Error!Resolution {
