@@ -505,17 +505,17 @@ pub fn prepare(sources: Sources, root: []const u8, record: *const Preparation.Ta
     };
 }
 
+/// A test's answer to where the shared sessions are: `context` holds it.
+fn askKnown(context: *anyopaque) task.SharedDirectory {
+    return @as(*const task.SharedDirectory, @ptrCast(@alignCast(context))).*;
+}
+
 /// What a picture is answered with while `directory` is what is known of the
 /// shared sessions; null when it is read.
 fn expectWithheld(files: *Files, directory: task.SharedDirectory, path: []const u8, withheld: ?Vision.Failure) !void {
-    const Known = struct {
-        fn ask(context: *anyopaque) task.SharedDirectory {
-            return @as(*const task.SharedDirectory, @ptrCast(@alignCast(context))).*;
-        }
-    };
     errdefer std.debug.print("{s}, named {s}, expected {s}\n", .{ path, directory.named orelse "nothing", directory.expected orelse "nowhere" });
     var known = directory;
-    files.shared_directory = .{ .context = &known, .ask_fn = Known.ask };
+    files.shared_directory = .{ .context = &known, .ask_fn = askKnown };
     defer files.shared_directory = null;
     var cancel: agent.CompletionCancellation = .{};
     const read = Files.readForGeneration(files, std.testing.allocator, path, &cancel);
@@ -606,6 +606,19 @@ pub fn testWorkspaceRead(open: Open) !void {
     try expectWithheld(&files, .{ .named = kept }, "Kept/sessions-old.png", null);
     // All of a Workspace that is in it.
     try expectWithheld(&files, .{ .named = root }, "Kept/sessions-old.png", .path_denied);
+    // On a mapped drive an open file is named by its server and share: the
+    // letter alone would not tell it. No such drive is made here; these are the
+    // names Windows gives for one.
+    if (builtin.os.tag == .windows) for ([_]struct { real: ?[]const u8, withheld: ?Vision.Failure }{
+        .{ .real = null, .withheld = null },
+        .{ .real = "//server/share/metask/sessions", .withheld = .path_denied },
+    }) |case| {
+        var known: task.SharedDirectory = .{ .named = "Z:\\metask\\sessions", .real = case.real };
+        files.shared_directory = .{ .context = &known, .ask_fn = askKnown };
+        defer files.shared_directory = null;
+        try std.testing.expectEqual(case.withheld, files.withheld("//SERVER/share/metask/sessions/projects/photo.png"));
+        try std.testing.expectEqual(null, files.withheld("//server/share/metask/sessions-old.png"));
+    };
     // A name nothing can be compared with holds nothing.
     try expectWithheld(&files, .{ .named = "sessions" }, "Kept/sessions-old.png", null);
     // Nobody could say where it is: no file of a Workspace that holds the place

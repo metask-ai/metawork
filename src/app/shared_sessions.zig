@@ -361,11 +361,12 @@ fn examine(io: std.Io, allocator: std.mem.Allocator, candidate: Candidate, place
     if (path.len > execution_host.max_root_bytes) return .{ .objection = .{ .why = .path_too_long } };
     if (onShare(path)) return .{ .objection = .{ .why = .network_path } };
     // Windows tells a mapped drive by its letter, without asking its server.
-    if (builtin.os.tag == .windows and path.len >= 2 and path[1] == ':') {
-        if (refusedVolume(volume_of(path))) |why| return .{ .objection = .{ .why = why } };
-    }
-    var place = try finalPlace(io, allocator, path) orelse return .{ .objection = .{ .why = .unresolved } };
+    // Where that leads is asked all the same: a file opened there is named by
+    // its server and share, never by the letter.
+    const mapped = if (builtin.os.tag == .windows and path.len >= 2 and path[1] == ':') refusedVolume(volume_of(path)) else null;
+    var place = try finalPlace(io, allocator, path) orelse return .{ .objection = .{ .why = mapped orelse .unresolved } };
     defer place.deinit(allocator);
+    if (mapped) |why| return Examined.refusedAt(allocator, place.path, why);
     if (onShare(place.path)) return Examined.refusedAt(allocator, place.path, .network_path);
     if (refusedVolume(volume_of(place.existing()))) |why| return Examined.refusedAt(allocator, place.path, why);
     if (place.path.len > execution_host.max_root_bytes) return Examined.refusedAt(allocator, place.path, .path_too_long);
@@ -1737,6 +1738,7 @@ test "shared sessions: only this machine's own disk is shared" {
     const allocator = disk.arena.allocator();
     const places: Places = .{ .data_root = try disk.path(&.{"data"}), .installation = null };
     const path = try disk.path(&.{ "metask", "sessions" });
+    const real = try std.fmt.allocPrint(allocator, "{s}/sessions", .{(try agent.permission_facts.finalName(allocator, try disk.path(&.{"metask"}))).?});
     const Answers = struct {
         var asked: []const u8 = "";
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -1758,9 +1760,36 @@ test "shared sessions: only this machine's own disk is shared" {
         try testing.expectEqualStrings(path, network.outcome.unavailable.path.?);
         // The part that exists is asked about, on Windows the drive at first.
         if (builtin.os.tag != .windows) try testing.expectEqualStrings(try disk.path(&.{"metask"}), Answers.asked);
-        try testing.expectEqual(Reason.unresolved, (try judge(testing.io, allocator, candidate, places, Answers.unknown)).reason().?);
+        const unknown = try judge(testing.io, allocator, candidate, places, Answers.unknown);
+        try testing.expectEqual(Reason.unresolved, unknown.reason().?);
+        // Where it really is stays known, refused by its letter or later.
+        for ([_]Resolution{ network, unknown }) |refused| try testing.expectEqualStrings(real, refused.outcome.unavailable.real.?);
         try testing.expect((try judge(testing.io, allocator, candidate, places, onLocalDisk)).directory() != null);
     }
+    // Both names reach whoever keeps the model from reading it.
+    const Mapped = struct {
+        fn judgeMapped(memory: std.mem.Allocator, io: std.Io, candidate: Candidate, known: Places) std.mem.Allocator.Error!Resolution {
+            return judge(io, memory, candidate, known, Answers.network);
+        }
+    };
+    var environment = std.process.Environ.Map.init(testing.allocator);
+    defer environment.deinit();
+    try environment.put("METASK_HOME", try disk.path(&.{"metask"}));
+    const decision = Decision.begin(testing.allocator, testing.io, .{
+        .kind = .release,
+        .environment = &environment,
+        .describe = answerFrom(&environment),
+        .core_directory = "/data/agentcore",
+        .data_root = places.data_root,
+        .sink = null,
+        .limit_ms = 60_000,
+        .judge_fn = Mapped.judgeMapped,
+    }).?;
+    defer decision.release();
+    waitForThread(decision);
+    try testing.expectEqual(Reason.network_path, decision.settle().reason().?);
+    try testing.expectEqualStrings(path, decision.directoryNames().named.?);
+    try testing.expectEqualStrings(real, decision.directoryNames().real.?);
 }
 
 test "shared sessions: a path the execution process cannot be given is not shared" {
