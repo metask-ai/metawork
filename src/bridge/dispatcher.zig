@@ -816,6 +816,7 @@ pub const Dispatcher = struct {
             .{ .name = commands.edit_input, .function = editInput },
             .{ .name = commands.discard_input_retry, .function = discardInputRetry },
             .{ .name = commands.insert_input, .function = insertInput },
+            .{ .name = commands.interrupt_with_input, .function = interruptWithInput },
             .{ .name = commands.withdraw_input, .function = withdrawInput },
             .{ .name = commands.stop_input, .function = stopInput },
             .{ .name = commands.delete_input, .function = deleteInput },
@@ -5387,6 +5388,29 @@ pub const Dispatcher = struct {
         return encodeQueuedInputResult(output, task_id, request.operationId, "accepted", reason);
     }
 
+    fn interruptWithInput(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
+        const self: *Dispatcher = @ptrCast(@alignCast(context));
+        var callback = try self.callbacks.enter();
+        defer callback.deinit();
+        try self.requireWindow(invocation.source.window_id);
+        var parsed = try handlers.parsePayload(handlers.TaskInterruptInput, invocation.request.payload);
+        defer parsed.deinit();
+        const request = parsed.value;
+        const task_id = try handlers.parseWireId(request.taskId);
+        const run_id = try handlers.parseWireId(request.runId);
+        if (task_id == 0 or run_id == 0) return error.InvalidBridgePayload;
+        try handlers.validateInputOperationId(request.operationId);
+        const control = try self.requireProductControl();
+        const reason: ?[]const u8 = switch (try control.interruptWithTaskInput(task_id, run_id, request.operationId)) {
+            .accepted => null,
+            .blocked => |blocker| @tagName(blocker),
+            .run_changed => "run_changed",
+            .task_unavailable => "task_unavailable",
+        };
+        self.notifyCommitted();
+        return encodeQueuedInputResult(output, task_id, request.operationId, "accepted", reason);
+    }
+
     fn withdrawInput(context: *anyopaque, invocation: native_sdk.bridge.Invocation, output: []u8) anyerror![]const u8 {
         const self: *Dispatcher = @ptrCast(@alignCast(context));
         var callback = try self.callbacks.enter();
@@ -7734,7 +7758,7 @@ fn commandFailureOrigin(name: commands.Name, err: anyerror) ?log.Origin {
             else => .internal,
         },
         // The Task or Run the person acted on has ended or moved on.
-        @field(commands.Name, commands.stop), @field(commands.Name, commands.cancel) => switch (err) {
+        @field(commands.Name, commands.stop), @field(commands.Name, commands.cancel), @field(commands.Name, commands.interrupt_with_input) => switch (err) {
             error.UnknownTask, error.TaskClosing, error.NoSuchRun => null,
             else => .internal,
         },

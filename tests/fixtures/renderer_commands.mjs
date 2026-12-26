@@ -169,6 +169,9 @@ try {
       client.tasks.markCompletionSeen(id, "1"),
     );
     await ask("insertInput", () => client.tasks.insertInput(id, "nothing"));
+    await ask("interruptWithInput", () =>
+      client.tasks.interruptWithInput(id, "1", "nothing"),
+    );
     await ask("stopInput", () => client.tasks.stopInput(id, "nothing"));
     await ask("withdrawInput", () => client.tasks.withdrawInput(id, "nothing"));
     await ask("deleteInput", () => client.tasks.deleteInput(id, "nothing"));
