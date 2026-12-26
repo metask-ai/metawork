@@ -4566,13 +4566,28 @@ test "PresentFiles canonical Core approval gates file reads and refuses Session 
     }
 }
 
+const output_file = @import("app_output_file");
+
 const ProductDeliveryEffect = struct {
     reader: DeliveryReader,
     released: usize = 0,
     fn prepare(context: *anyopaque, authority: image_product.fixture_api.product_workspace.TaskAuthority) ?image_product.task_api.OwnedFileDelivery {
         const self: *@This() = @ptrCast(@alignCast(context));
         if (!std.mem.eql(u8, self.reader.root, authority.canonical_root)) return null;
-        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release };
+        return .{ .input = .{ .context = self, .inspect_fn = inspect }, .release_fn = release, .stamp_fn = stamp, .files_of_size_fn = filesOfSize };
+    }
+    fn request(self: *const @This(), path: []const u8) output_file.Request {
+        return .{ .workspace_root = self.reader.root, .relative_path = path, .main_thread_id = self.reader.main_thread_id };
+    }
+    fn stamp(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) image_product.task_api.OwnedFileDelivery.OutputStamp {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        const proof = output_file.locate(std.testing.io, self.request(path), cancelled) catch |err|
+            return if (output_file.isGone(std.testing.io, self.reader.root, err)) .gone else .unknown;
+        return .{ .file = .{ .size_bytes = proof.file.size, .modified_ns = proof.file.mtime.nanoseconds } };
+    }
+    fn filesOfSize(context: *anyopaque, arena: std.mem.Allocator, folder: []const u8, sizes: []const u64, cancelled: *const std.atomic.Value(bool)) ?[]const []const u8 {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        return output_file.filesOfSize(std.testing.io, arena, self.request(folder), sizes, cancelled) catch null;
     }
     fn inspect(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) agent.FileDeliveryInspection {
         const self: *@This() = @ptrCast(@alignCast(context));
@@ -4678,6 +4693,9 @@ test "GenerateImage canonical Product lists an image generated through the execu
     // No card: GenerateImage is routine, in manual approval too.
     try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&control, task_id, first_id, null));
     try std.testing.expectEqual(@as(usize, 1), effects.image_calls.load(.acquire));
+    // Between the turns the user gives the picture a name of their own.
+    const saved = control.testTask(task_id).?.durable.runs[0].?.outputs.items[0];
+    try h.tmp.dir.rename(saved.locator, h.tmp.dir, "generated-images/menu.png", std.testing.io);
     const second_id = try @import("lifecycle_fixture").runPreparedTask(&control, task_id, .{ .text = "Thanks." });
     try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&control, task_id, second_id, null));
     try std.testing.expectEqual(@as(usize, 1), effects.image_calls.load(.acquire));
@@ -4687,6 +4705,10 @@ test "GenerateImage canonical Product lists an image generated through the execu
     try std.testing.expectEqual(@as(usize, 1), task.durable.runs[0].?.outputs.items.len);
     try std.testing.expectEqual(@as(usize, 0), task.durable.runs[1].?.outputs.items.len);
     try std.testing.expect(task.durable.runs[0].?.outputs.items[0].digest != null);
+    // The turn that ended followed the file: the same output, under its new
+    // name, is what opens below, also after a restart.
+    try std.testing.expectEqualStrings("generated-images/menu.png", task.durable.runs[0].?.outputs.items[0].locator);
+    try std.testing.expectEqual(saved.id, task.durable.runs[0].?.outputs.items[0].id);
 
     const Listed = struct {
         fn output(runtime: *image_product.control_api.Runtime, task_page: u64, generated_by: u64, shown: u64) ![16]u8 {

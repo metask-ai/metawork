@@ -28514,6 +28514,99 @@ test "Outputs persist through real history restore and sanitized locators lose f
     try std.testing.expectEqualStrings("generated-images/restored.png", tool.file_refs.?[0].?.locator);
 }
 
+/// What a Run's worker found of the files that were gone as it ended.
+fn setTestMissingOutputs(run: *task_test_state.RunRecord, missing: []const [2]?[]const u8) !void {
+    const execution = run.execution.?;
+    execution.missing_outputs.arena = .init(execution.allocator);
+    const entries = try execution.missing_outputs.arena.?.allocator().alloc(task_test_state.MissingOutputs.Entry, missing.len);
+    for (missing, entries) |entry, *found| found.* = .{ .path = entry[0].?, .now = entry[1] };
+    execution.missing_outputs.items = entries;
+    // A Run has facts to adopt only where it showed a file, or an earlier one did.
+    try execution.terminal_receipts.shown.append(execution.allocator, try testOutputReceipt(99, "shown.txt", 1, .file));
+}
+
+test "renamed outputs stay one output each, in their turn, in later turns and after a restart" {
+    const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(storage);
+    var history = TestTaskPersistence{ .storage = storage };
+    {
+        var control = try testRuntimeWith(.{ .task_persistence = history.capability(null) });
+        defer control.deinit();
+        const task = control.testTask(3).?;
+        for ([_][]const u8{ "one.png", "two.png", "three.png", "secret.png" }, 1..) |name, id| try applyTestGeneratedMedia(&control, @intCast(id), name, .image);
+        try recordTestOutput(&control, @splat(8), "report.docx");
+        try recordTestOutput(&control, @splat(9), "generated-images/menu.png");
+        const run = &task.durable.runs[0].?;
+        const placed = run.outputs.items[0].anchor.?;
+        // A generation's record keeps the identity of the output it made.
+        const reference = run.tools[0].?.file_refs.?[0].?;
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(run.outputs.items[0].id, .lower), reference.id);
+
+        // The first was renamed and shown again, the second only renamed, the
+        // third deleted; the fourth's new name holds a credential.
+        try setTestMissingOutputs(run, &.{
+            .{ "generated-images/one.png", "generated-images/menu.png" },
+            .{ "generated-images/two.png", "generated-images/tea.png" },
+            .{ "generated-images/three.png", null },
+            .{ "generated-images/secret.png", "generated-images/SECRET-KEY.png" },
+        });
+        try finishTestRun(&control, 3, 7);
+        finalizeTestTerminalEvents(&control);
+        try std.testing.expectEqual(@as(usize, 4), run.outputs.items.len);
+        for ([_][]const u8{ "generated-images/menu.png", "generated-images/tea.png", "generated-images/secret.png", "report.docx" }, [_]u8{ 1, 2, 4, 8 }, run.outputs.items) |path, id, output| {
+            try std.testing.expectEqualStrings(path, output.locator);
+            try std.testing.expectEqual(@as([16]u8, @splat(id)), output.id);
+        }
+        try std.testing.expectEqual(placed, run.outputs.items[0].anchor.?);
+        // The file as the turn showed it last, under its first identity.
+        try std.testing.expectEqual(@as(u64, 42), run.outputs.items[0].digest.?.size_bytes);
+
+        // A later turn renames one of them and the document, shows the picture
+        // under its new name, and finds another of them nowhere.
+        task.runtime.active_run_id = 0;
+        const slot = try control.reserveRunRecord(task, .{ .text = "rename them" });
+        const earlier = &task.durable.runs[0].?;
+        const later = &task.durable.runs[slot].?;
+        later.id = 8;
+        later.route_id = task.runtime.routeId();
+        later.agent_handoff.store(.finishing, .release);
+        task.runtime.active_run_id = later.id;
+        task.runtime.active_operation = .{ .run = later.id };
+        var shown = try testEnvelope(3, later.id, "{\"tool_result\":{\"id\":\"again\",\"name\":\"PresentFiles\",\"input\":\"{}\",\"content\":\"\",\"is_error\":false}}");
+        defer shown.deinit();
+        try attachTestReceipts(&shown, &.{try testOutputReceipt(10, "generated-images/final.png", 42, .image)});
+        try control.applyEvent(&shown);
+        try setTestMissingOutputs(later, &.{ .{ "generated-images/menu.png", "generated-images/final.png" }, .{ "report.docx", "年度报告.docx" } });
+        const version = earlier.projection_content_version;
+        try finishTestRun(&control, 3, later.id);
+        finalizeTestTerminalEvents(&control);
+        try std.testing.expect(earlier.projection_content_version > version);
+        try std.testing.expectEqual(@as(usize, 1), later.outputs.items.len);
+        try std.testing.expect(control.projection_bytes <= control.limits.max_projection_bytes);
+        try TestSupport.commitTaskHistory(&control);
+    }
+    var restored = try Runtime.init(std.testing.allocator, std.testing.io, test_agent_port, testLimits(), .{
+        .task_persistence = history.capability(storage[0..history.len]),
+    });
+    defer restored.deinit();
+    var parsed = try readTestConversationOutputs(&restored, .{ .task_id = 3 });
+    defer parsed.deinit();
+    // One entry each, under the first identity, where the files are now.
+    const outputs = testConversationOutputs(&parsed);
+    try std.testing.expectEqual(@as(usize, 4), outputs.len);
+    for ([_][]const u8{ "generated-images/final.png", "generated-images/tea.png", "generated-images/secret.png", "年度报告.docx" }, [_]u8{ 1, 2, 4, 8 }, outputs) |path, id, output| {
+        try std.testing.expectEqualStrings(path, output.object.get("displayPath").?.string);
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(@as([16]u8, @splat(id)), .lower), output.object.get("id").?.string);
+    }
+    // The later reply shows the same output, and opens the same file.
+    const runs = parsed.value.object.get("taskPage").?.object.get("task").?.object.get("runs").?.array.items;
+    const again = runs[1].object.get("outputs").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), again.len);
+    try std.testing.expectEqualStrings(outputs[0].object.get("id").?.string, again[0].object.get("id").?.string);
+    for ([_]u64{ 7, 8 }) |run_id|
+        try std.testing.expectEqualStrings("generated-images/final.png", restored.task_runtime.outputFileReference(3, run_id, @splat(1)).?.locator);
+}
+
 test "late credential discovery revokes Output locators in current and durable projections" {
     var storage: [256 * 1024]u8 = undefined;
     var history = TestTaskPersistence{ .storage = &storage };

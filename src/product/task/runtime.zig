@@ -4691,6 +4691,8 @@ pub const Runtime = struct {
         for (execution.terminal_receipts.shown.items) |*receipt| {
             if (try refreshOutput(run, receipt)) changed = true;
         }
+        // Last, those whose files were no longer where they were shown.
+        if (task_events.adoptMissingOutputs(&context, task, run, execution.missing_outputs.items)) changed = true;
         execution.terminal_receipts.deinit(execution.allocator);
         return changed;
     }
@@ -5048,6 +5050,7 @@ pub const Runtime = struct {
                 releaseRunEffects(self, run, effects);
                 releaseAutomaticTitle(&execution.automatic_title);
                 freeTrackedOutputs(self.allocator, execution.tracked_outputs);
+                execution.missing_outputs.deinit();
                 execution.terminal_receipts.deinit(execution.allocator);
                 self.allocator.destroy(execution);
                 run.execution = null;
@@ -8495,6 +8498,7 @@ pub fn deinitRun(
     if (run.execution) |execution| {
         releaseAutomaticTitle(&execution.automatic_title);
         freeTrackedOutputs(self.allocator, execution.tracked_outputs);
+        execution.missing_outputs.deinit();
         execution.terminal_receipts.deinit(execution.allocator);
         self.allocator.destroy(execution);
         run.execution = null;
