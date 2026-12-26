@@ -252,11 +252,11 @@ UI callback 的 answered bytes 由官方 encoder 构造并按 SDK ownership 释�
 
 `ManageMemory` 走同样的路径：Agent 工具合同（`src/agent/manage_memory.zig`）拥有名字、说明、严格 schema、结果与拒绝的固定文字，以及 `host:memory` 段的固定部分；参数不合格的调用不越过链路。经本轮冻结的 capability 交给 Product 的信箱（`memory_requests.zig`），回答经 `answerMemory` 回到 Session，链路上是 `memory` callback 与 `answer_memory` 方法（链路修订 21）。只有带着记忆的 Run（有人回答、记忆开着、段装上了）拿到 capability。其他 Run 不传 capability，Session 改用带约束的入口 `run_input_constrained`，policy 只给 `allowed_tools`：这个 Session 能提供的全部工具（内置、Host、Core 自带的 `ReadArtifact`、`Skill`、`ToolSearch`、`CallTool`，以及 describe 报告的 MCP 工具）去掉 `ManageMemory`；模型硬调时由 Core 拒绝，执行器再拒绝一次兜底。记忆段随用户指令一起装：`surface.Instructions.memory` 是 MetaWork 拼好的整段文本，`host:memory`、order 9700、`PROMPT_OP_ADD`、`interpolate = 0`，排在内核段之后、用户指令之前；Core 拒绝带段的 profile 时，Agent 先去掉记忆段再按原阶梯重试，`InstructionsApplied.memory` 报告段是否装上。
 
-普通 Runtime 固定注册 `GenerateImage`、`PresentFiles`、`ManageMcp`、`GenerateVideo`、`ViewImage`、`ReadOffice`、`LoadPythonRuntime`、`ManageScheduledTasks`、`ManageMemory`、`GenerateAudio`，fresh 与 restore Session 使用相同的 built-in 加 Host tool allowlist。注册、schema 和 wire name 由 Agent 拥有，Product Control 和 Application 只交付执行输入，不按 Account、Models 或 Office 状态增删工具，也不开放任意工具 registry 或运行时能力开关。callback 必须携带并验证 `RunContext`。`GenerateImage` 只接收 `prompt` 和可选的 `aspect_ratio`，一次调用请求一张图片，按内容签名与有界容器结构校验接纳 PNG、JPEG 或静态 WebP，返回 owning Workspace 的真实文件引用或有界分类结果，不接收模型提供的 endpoint、model、credential 或输出路径。
+普通 Runtime 固定注册 `GenerateImage`、`PresentFiles`、`ManageMcp`、`GenerateVideo`、`ViewImage`、`ReadOffice`、`LoadPythonRuntime`、`ManageScheduledTasks`、`ManageMemory`、`GenerateAudio`，fresh 与 restore Session 使用相同的 built-in 加 Host tool allowlist。注册、schema 和 wire name 由 Agent 拥有，Product Control 和 Application 只交付执行输入，不按 Account、Models 或 Office 状态增删工具，也不开放任意工具 registry 或运行时能力开关。callback 必须携带并验证 `RunContext`。`GenerateImage` 只接收 `prompt`、可选的 `aspect_ratio` 和可选的 `images`（要修改或参考的 1–3 张图），一次调用请求一张图片，按内容签名与有界容器结构校验接纳 PNG、JPEG 或静态 WebP，返回 owning Workspace 的真实文件引用或有界分类结果，不接收模型提供的 endpoint、model、credential 或输出路径。
 
 生图、生视频和生音频按创建 POST 的发送事实判断是否可能已收费。DNS、TCP 或 TLS 失败且尚未取得发送许可时，工具返回 `not_sent`。取得发送许可后丢失响应时，返回 `outcome_unknown`。执行进程通过媒体 RPC 接收相同的发送事实；RPC 已入队后失去回执也按结果未知处理。视频和音频后续查询和下载沿用创建结果。`GenerateImage` 没有每 Run 的调用次数上限。三个生成工具在一个 Run 中合计至多保存 64 个文件（已保存的和仍可能保存的调用都计入，见 [Product 架构](product-architecture.md#43-workbench-历史存储)），超出时返回 `capacity`；这是快照与历史的边界，不是面向用户的数量限制。
 
-本地并发只按真实的资源约束限制，不设调用数量上限：Session 跟踪在途调用只为停止它们，不限制条数。`GenerateImage` 受进程级图片内存预算约束，预算不足时调用按到达顺序排队（跨 Session 先到先得，后到的即使放得下也不插队），不返回 `capacity`；等待不计入调用期限，期限从拿到内存后才开始；Stop、Session 关闭或 Runtime 关闭立即结束等待，调用返回 `cancelled`，不算发送。`GenerateVideo` 和 `GenerateAudio` 只占 64 KiB JSON 缓冲并流式写入文件，不设本地并发约束，同一 Session 的多个调用并行，账号级并发交给网关。`capacity` 只剩申请内存失败和每 Run 生成文件上限。
+本地并发只按真实的资源约束限制，不设调用数量上限：Session 跟踪在途调用只为停止它们，不限制条数。`GenerateImage` 受进程级图片内存预算约束，预算不足时调用按到达顺序排队（跨 Session 先到先得，后到的即使放得下也不插队），不返回 `capacity`；带图的调用按张数多占：每张编码后至多 4 MiB，另算它的 base64 在请求和执行链路两份副本里的大小，三张约 86 MiB，256 MiB 够两路同时进行。拿到这部分以后才逐张读图，每张读取期间另占下述 `ViewImage` 的读取预留，读完归还；`ViewImage` 从不反过来等图片内存，两边不会互相等住。等待和读图都不计入调用期限，期限从拿到内存、读完图后才开始；Stop、Session 关闭或 Runtime 关闭立即结束等待，调用返回 `cancelled`，不算发送。`GenerateVideo` 和 `GenerateAudio` 只占 64 KiB JSON 缓冲并流式写入文件，不设本地并发约束，同一 Session 的多个调用并行，账号级并发交给网关。`capacity` 只剩申请内存失败和每 Run 生成文件上限。
 
 Metask 网关在授权的并发已满时，于转发给服务商之前返回 HTTP 429，错误体 `error.code` 为 `concurrency_limited`。这样的请求未生成也未计费：Agent 视为未发送，等待后重发同一请求（生图）或重新提交创建请求（生视频、生音频），直到成功、收到其他答复、Stop 或调用期限。等待从 1 秒起按 1、2、4、8 秒翻倍，之后每次 10 秒；Agent transport 不交出响应头，因此不读 `Retry-After`。其他 429、402、4xx、5xx 都不重发。
 
@@ -269,10 +269,14 @@ Metask 网关在授权的并发已满时，于转发给服务商之前返回 HTT
 | 400，`error.code` 为 `content_policy_violation`（Metask 数据面对服务商内容审核拒绝的统一答复） | `content_rejected` |
 | 调用期限用尽；或请求已发出、结果未知，且不是 Run 停止造成的 | `timeout` |
 | `GenerateVideo` 或 `GenerateAudio` 因下述护栏未提交（`status` 为 `not_sent`） | `previous_outcome_unknown` |
+| `images` 里有一张不能用，没有发送（`status` 为 `not_sent`），`image` 是它的序号，从 1 起 | `path_denied`、`unsupported_format` 或 `size_limit` |
+| 带图的请求得到 400，`error.code` 为 `unsupported_content` | `images_unsupported` |
 
 调用期限内一直因 `concurrency_limited` 未能发出的生图返回 `{"status":"not_sent","reason":"timeout"}`。
 
 `aspect_ratio` 写成 `宽:高`，两边都是正整数，从 1:8 到 8:1，只在用户要求形状时才传；写错或超出范围按 `invalid_arguments` 返回，不发送。Agent 按比例算出请求的 `size`：总像素不超过 2048×2048 并尽量接近，两边是 16 的倍数，取整后也不超出 1:8 到 8:1，如 16:9 是 `2720x1536`。不传时请求里没有 `size`，由模型决定。
+
+`images` 按顺序写 1–3 个路径，张数不对按 `invalid_arguments` 返回。能用的文件和 `ViewImage` 一样：本任务的附件原件，以及已授权工作区里的普通文件，不跟随链接；由界面进程读取，没有可用的视觉模型时也能读，定时任务同样能用。工作区文件在[敏感位置](architecture.md#6-安全边界)里的一律拒绝，不询问，完全访问模式也一样；按打开后的文件由 OS 给出的最终路径判断，拿不到就拒绝。原文件至多 40 MB。每张图都解码后重新编码，方向已转正，不带原文件的拍摄信息；总像素不超过 2048×2048、最长边不超过 2048、编码后不超过 4 MiB，先用 PNG，放不下时不透明的改用质量 92 的 JPEG，有透明的缩小后仍用 PNG。请求把它们按顺序作为 `data:` 地址放在 `images` 里；不带图时请求里没有这个字段。Agent 不判断模型收不收图，也不因此换模型。
 
 保存成功的结果带实际使用的 `model`，以及从图片字节读出的 `width` 和 `height`（按图片自带方向显示时的宽高）。
 
@@ -290,7 +294,7 @@ Metask 网关在授权的并发已满时，于转发给服务商之前返回 HTT
 
 当前 Host Tool ABI 只返回文本，Agent 不改写 Core event 或伪造 `file_refs`。`PresentFiles`、`GenerateImage`、`GenerateVideo`、`GenerateAudio` 让文件成为成果时，Agent 都对该文件做同一次 Workspace 文件检查，产出统一回执 `OutputReceipt{id, path, size, sha256, kind}`：随机非零身份、工具给出的工作区相对路径、实际读出的大小与摘要，以及由 Product Control 唯一规则按内容判断的类型。生成工具在保存成功后检查；检查不随 Stop 取消，因为文件已保存、已计费，读取有界；检查失败或无处保存回执时文件仍在、模型结果不变，只是不成为成果。一次调用的回执连同该调用返回内容的摘要记在当前 Session/Run 的待匹配表中；仅当同一 Run 中同名工具的真实成功 `tool_result` 与返回内容精确匹配时，才把这组回执作为 owning event 唯一的 sideband `output_receipts` 交出（执行链路 Event 只有这一个旁路字段，链路修订号 20 起），owning event 成功入队后才从表中移除。消费者关闭导致未入队时，已匹配的回执通过 TerminalResult 的 `unsent` 尾部交接；`shown` 另列本 Run 每个路径最近一次的回执（含修改时间），Product 在 Run 结束时据此复查这些文件。下一 Run 不继承任何表。队列把回执内存计入既有预算，保留原 JSON 长度校验。Product 把回执接纳为成果记录，生成工具的 Tool 记录只以普通文件引用指向它保存的文件；普通工具文本、失败结果、模型回复及未经匹配的结果都不能产生回执。该表不缓存生成结果、不去重、不重试，也不表示模型已经看过图片。
 
-`ViewImage` 的并发同样只受内存约束：每次调用在 Host 读取并准备图片期间预留 112 MiB（整份不超过 100 MB 附件上限的文件、至多 210 万像素的解码缓冲，以及缩放编码出的模型图片），图片准备好后归还这部分，只保留 8 MiB 直到调用结束（至多 560 KB 的模型图片及其副本、携带它的请求和 4 MiB 响应）。Runtime 共用 256 MiB，可同时读取两张图片，或一张读取、多张描述。预算不足时调用按到达顺序排队，Stop、Session 关闭或 Runtime 关闭结束等待并返回 `cancelled`；`size_limit` 只表示输入超过大小限制（`input`）或内存申请失败（`resource`）。视觉模型请求收到网关 429 `concurrency_limited` 时按上述退避重发，直到成功、收到其他答复或调用被停止；Completion 本身不重试，重发只在 ViewImage 的 transport 一层做。Product 的默认附件上限与解码、编码上限之和须不超过 Agent 的读取预留，由编译期断言保证。
+`ViewImage` 的并发同样只受内存约束：每次调用在 Host 读取并准备图片期间预留 112 MiB（整份不超过 100 MB 附件上限的文件、至多 210 万像素的解码缓冲，以及缩放编码出的模型图片），图片准备好后归还这部分，只保留 8 MiB 直到调用结束（至多 560 KB 的模型图片及其副本、携带它的请求和 4 MiB 响应）。Runtime 共用 256 MiB，可同时读取两张图片，或一张读取、多张描述。预算不足时调用按到达顺序排队，Stop、Session 关闭或 Runtime 关闭结束等待并返回 `cancelled`；`size_limit` 只表示输入超过大小限制（`input`）或内存申请失败（`resource`）。视觉模型请求收到网关 429 `concurrency_limited` 时按上述退避重发，直到成功、收到其他答复或调用被停止；Completion 本身不重试，重发只在 ViewImage 的 transport 一层做。Product 的默认附件上限与解码、编码上限之和须不超过 Agent 的读取预留，由编译期断言保证。`GenerateImage` 读一张图占用同一份读取预留：先放掉原文件再编码。
 
 `PresentFiles` 只接收 1–32 个 Workspace 相对路径（`paths`），同一次调用里重复的路径只算一个；它只展示文件，不创建、编辑或转换文件，也不检查文件内容。每个路径按同一路径规则校验并各做一次文件检查。一个 Run 至多呈现 64 个不同路径（与用户加入合计的每轮上限）：新路径在检查期间占位，回执被持有后才计入，没展示的路径和失败的调用都不占名额；单个文件至多 256 MiB；一个 Session 至多两次调用同时读取文件。结果只说哪些路径已展示、哪些没有及原因：`{"shown":[…]}`，有未展示的路径时加 `"not_shown":[{"path","reason"}]`，一个都没展示时记为工具出错；整次调用不成立时为 `{"error":"…"}`。记为出错的结果由 Core 包进它自己的错误（`{"error":{"code","category","detail","recoverable"}}`），Host 的文字原样放在 `detail` 里。结果不含大小、摘要或成果身份。Product 在 Run admission 后把 Application-owned 文件校验 capability 与 Workspace 身份一起冻结；Agent callback 不持有 Product aggregate 指针。文件读取只能在 worker 上执行，须拒绝链接和路径逃逸、约束大小、流式计算 SHA-256，并验证实际读出的文件身份保持稳定；取消必须通知在途校验并等待 callback quiescence。缺少本 Run capability 时明确不可用，不能复用上轮或恢复历史中的能力。
 

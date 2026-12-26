@@ -26,6 +26,9 @@ pub const default_attachment_file_bytes: usize = 100_000_000;
 comptime {
     std.debug.assert(default_attachment_file_bytes + 2 * 4 * product_attachment.max_image_preview_pixels +
         product_attachment.max_image_preview_bytes <= lifecycle.view_image.read_bytes);
+    // GenerateImage reads a picture within the same reservation.
+    std.debug.assert(product_attachment.max_generation_file_bytes + 4 * product_attachment.max_generation_image_pixels <= lifecycle.view_image.read_bytes);
+    std.debug.assert(product_attachment.max_generation_image_bytes <= lifecycle.image_generation.max_input_image_bytes);
 }
 pub const default_attachment_count: usize = product_attachment.max_files_per_message;
 

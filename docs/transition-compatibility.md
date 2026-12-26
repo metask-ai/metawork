@@ -289,7 +289,7 @@
 ### 读取工具认旧路径
 
 - **类型**：长期。
-- **做什么**：数据根整体搬走以后，ViewImage 和 ReadOffice 遇到对话和 AgentCore checkpoint 里写着的旧路径时，把正好是旧根或在旧根下面的路径换成新根下面的同一路径，再按现有规则判断能不能读：附件只认本 Task 登记过的原件，工作区文件只认本 Task 自己的 Workspace 根下面。
+- **做什么**：数据根整体搬走以后，ViewImage、ReadOffice 和 GenerateImage 遇到对话和 AgentCore checkpoint 里写着的旧路径时，把正好是旧根或在旧根下面的路径换成新根下面的同一路径，再按现有规则判断能不能读：附件只认本 Task 登记过的原件，工作区文件只认本 Task 自己的 Workspace 根下面。
 - **代码**：`src/product/control/file_readers.zig` 的 `Files.current` 和 `Relocations`，模块注释写明这条规则和边界。搬迁记录由 `src/product/control/persistence/codec.zig` 的 `loadRelocations` 读出，经 `src/app/history_store.zig` 的 `Store.load` 随历史交出（`RecoveredState.relocations`），Product Control 在 `restoreTaskState` 里保存为 `Runtime.data_root_relocations`。测试：`file_readers.zig` 的单元测试；`tests/agent/image_generation_test.zig` 里用正式打开函数读旧附件和旧工作区路径的用例；`history_store.zig` 里搬迁记录随历史交出、不合法的记录让历史读取失败的用例。没有 guard：这一项不含旧身份字面量，也不是过渡模块。
 - **owner**：Product Control。
 - **为什么需要**：0.1.0 至 0.3.9 的前一个版本在 macOS 上把数据放在 `MetaWork Dev`，从 0.3.9 起搬到 `MetaWork/Data`（见[正式版身份迁移](#正式版身份迁移)）。对话和 checkpoint 按合同不改写，只要迁移前的 Task 还在，模型就会按旧路径读附件和自动工作区里的文件。

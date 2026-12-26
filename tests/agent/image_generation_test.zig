@@ -4802,6 +4802,14 @@ test "GenerateImage canonical Product lists an image generated through the execu
     configuration.task_persistence = typed_history.capability();
     configuration.checkpoint_store = .{ .file_store = &checkpoints };
     configuration.directories.canonical_user_home = h.root;
+    // The dialogue model sees no pictures and no vision model is set.
+    configuration.file_readers = .{ .transport = h.network.transport(), .decoder = .{ .decode_fn = image_product.control_api.TestSupport.attachment_images.decode }, .open_file = @import("app_output_file").openImageSource, .office_reader = @import("office_reader").read };
+    const keys = try std.fs.path.join(std.testing.allocator, &.{ h.root, "keys" });
+    defer std.testing.allocator.free(keys);
+    configuration.directories.sensitive_places = &.{.{ .id = .ssh, .path = keys }};
+    try h.tmp.dir.createDir(std.testing.io, "keys", .default_dir);
+    for ([_][]const u8{ "photo.png", "keys/photo.png" }) |path|
+        try h.tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = image_product.control_api.TestSupport.attachment_images.png });
     // The Run executes in the real execution process, over the link.
     var wake: std.Io.Event = .unset;
     var execution: @import("app_execution_client").Owner = undefined;
@@ -4851,14 +4859,23 @@ test "GenerateImage canonical Product lists an image generated through the execu
     control.setImageRunPreparation(coordinator.imageRunPreparation());
     const task_id = try control.createTask(.{ .workspace_root = h.root, .trust = .{ .explicitly_trusted = {} }, .approval_mode = .manual }, try image_product.control_api.TestSupport.fixtureModelSelection(&control));
 
-    // The first Run generates the image and delivers nothing; the second only answers.
-    const first_id = try @import("lifecycle_fixture").runPreparedTask(&control, task_id, .{ .text = "Generate the fixture image." });
+    // The first Run generates the image from one in the Workspace and
+    // delivers nothing; the second may not send the one it names.
+    const first_id = try @import("lifecycle_fixture").runPreparedTask(&control, task_id, .{ .text = "Generate the fixture image. images=[\"photo.png\"]" });
     // No card: GenerateImage is routine, in manual approval too.
     try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&control, task_id, first_id, null));
     try std.testing.expectEqual(@as(usize, 1), effects.image_calls.load(.acquire));
-    const second_id = try @import("lifecycle_fixture").runPreparedTask(&control, task_id, .{ .text = "Thanks." });
+    const second_id = try @import("lifecycle_fixture").runPreparedTask(&control, task_id, .{ .text = "Generate the fixture image. images=[\"keys/photo.png\"]" });
+    // It lies in a sensitive place: refused, and nobody is asked.
     try std.testing.expectEqual(@as(usize, 0), try image_product.finish(&control, task_id, second_id, null));
     try std.testing.expectEqual(@as(usize, 1), effects.image_calls.load(.acquire));
+    {
+        const trace = try h.trace();
+        defer std.testing.allocator.free(trace);
+        try std.testing.expectEqual(@as(usize, 0), count(trace, "fixture_error"));
+        try std.testing.expect(std.mem.indexOf(u8, trace, "\"images\":[\"data:image/png;base64,iVBORw0KGgo") != null);
+        try std.testing.expect(std.mem.indexOf(u8, trace, "\\\\\\\"reason\\\\\\\":\\\\\\\"path_denied\\\\\\\",\\\\\\\"image\\\\\\\":1") != null);
+    }
     // The image is an output of the first Run without being presented: one
     // record, with its size and digest, so it can be checked.
     const task = control.testTask(task_id).?;

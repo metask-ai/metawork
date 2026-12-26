@@ -492,8 +492,9 @@ pub const FileReaderPreparation = struct {
     pub const Credential = owned_task_execution.credential.Source;
     context: *anyopaque,
     workspace_root: []const u8,
-    /// The last argument says whether someone can answer the Run.
-    prepare_fn: *const fn (*anyopaque, []const u8, *const Task, *Execution, RunInput, task_state.PermissionInteraction) std.mem.Allocator.Error!?task_state.OwnedFileReaders,
+    /// The last two arguments say whether someone can answer the Run, and name
+    /// the sensitive places, which outlive every Run.
+    prepare_fn: *const fn (*anyopaque, []const u8, *const Task, *Execution, RunInput, task_state.PermissionInteraction, []const sensitive_places.Root) std.mem.Allocator.Error!?task_state.OwnedFileReaders,
 };
 
 pub const MemoryPreparation = task_state.MemoryPreparation;
