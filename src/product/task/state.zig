@@ -1952,6 +1952,10 @@ pub const UiRecordState = enum {
     /// asked about, and the Run went on. Never a person's decision, so
     /// `answered_by` is null.
     unanswered,
+    /// The user inserted a message into the Run, and the model had not seen
+    /// it yet: the step was dropped and the Run went on. Nobody decided
+    /// about the step itself, so `answered_by` is null.
+    skipped_for_input,
 };
 
 pub const UiRecord = struct {
@@ -2010,9 +2014,10 @@ pub const UiRecord = struct {
 
     /// The conversation shows a line of its own at this record, so the Run's
     /// process groups split there: a step that did not run, whoever denied
-    /// it, or a step nobody answered. Steps that ran stay inside their group.
+    /// it, a step nobody answered, or one an inserted message dropped.
+    /// Steps that ran stay inside their group.
     pub fn splitsProcessGroup(self: *const UiRecord) bool {
-        return self.isDenial() or self.state == .unanswered;
+        return self.isDenial() or self.state == .unanswered or self.state == .skipped_for_input;
     }
 
     pub fn detailSlice(self: *const UiRecord) []const u8 {

@@ -1101,6 +1101,13 @@ test("every step that did not run reads on its own line; the reviewed ones that 
     // A scheduled run's step nobody answered in time: not the user's denial.
     { state: "unanswered", answeredBy: null, permission: { toolName: "Bash" } },
     { state: "unanswered", answeredBy: null, permission: null },
+    // Dropped for a message the user inserted: nobody's denial either.
+    {
+      state: "skipped_for_input",
+      answeredBy: null,
+      permission: { toolName: "Bash" },
+    },
+    { state: "skipped_for_input", answeredBy: null, permission: null },
   ].map((record, index) => ({
     requestId: `request-history-${index}`,
     runId: waiting.id,
@@ -1140,6 +1147,8 @@ test("every step that did not run reads on its own line; the reviewed ones that 
             "你拒绝了授权，本次操作未执行。",
             "没人确认，本次 Bash 已跳过。",
             "没人确认，这一步已跳过。",
+            "你插入了新消息，本次 Bash 未执行。",
+            "你插入了新消息，这一步未执行。",
           ]
         : [
             "Automatic review denied Bash, so it did not run.Reason: Denied by reviewer.",
@@ -1147,6 +1156,8 @@ test("every step that did not run reads on its own line; the reviewed ones that 
             "The operation did not run because you denied permission.",
             "Nobody answered, so Bash was skipped.",
             "Nobody answered, so this step was skipped.",
+            "Bash did not run because you inserted a message.",
+            "This step did not run because you inserted a message.",
           ],
     );
     // The reviewer's allow and the person's allow after review ran: one

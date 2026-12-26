@@ -308,6 +308,11 @@ const session_vtable: port.SessionPort.VTable = .{
             return sessionOf(context).releaseUiUnanswered(run_id, request_id);
         }
     }.call,
+    .cancel_ui_request = struct {
+        fn call(context: ?*anyopaque, run_id: u64, request_id: u64) surface.Error!void {
+            return sessionOf(context).cancelUiRequest(run_id, request_id);
+        }
+    }.call,
     .answer_scheduled_tasks = struct {
         fn call(context: ?*anyopaque, run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8) (surface.Error || std.mem.Allocator.Error)!void {
             return sessionOf(context).answerScheduledTasks(run_id, request_id, succeeded, bytes);

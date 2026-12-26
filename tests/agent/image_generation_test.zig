@@ -94,7 +94,7 @@ const CoreProbe = struct {
             std.debug.assert(copy.host_tool_count == current_host_tools);
             var tools = copy.host_tools.?[0..current_host_tools].*;
             const tool = &tools[0];
-            tool.input_schema_json = sdk.bytesView("{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"maxLength\":1000}},\"required\":[\"prompt\"],\"additionalProperties\":false}");
+            tool.input_schema_json = sdk.bytesView("{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"maxLength\":1000},\"aspect_ratio\":{\"type\":\"string\"}},\"required\":[\"prompt\"],\"additionalProperties\":false}");
             copy.host_tools = &tools;
             return active.original.runtime().create()(&copy, plugins, output, diagnostic);
         }
@@ -3199,6 +3199,7 @@ test "GenerateImage downloads the picture an answer names through the execution 
     const Case = struct {
         mode: []const u8,
         status: []const u8,
+        sent: []const u8 = "",
         saved: usize = 0,
         downloads: usize = 0,
         answered_with: []const u8,
@@ -3207,6 +3208,7 @@ test "GenerateImage downloads the picture an answer names through the execution 
     };
     for ([_]Case{
         .{ .mode = "success", .status = "saved", .saved = 1, .answered_with = "b64_json" },
+        .{ .mode = "ratio", .status = "\\\"model\\\":\\\"fixture-image\\\",\\\"width\\\":1,\\\"height\\\":1,", .sent = "\"size\":\"2720x1536\"", .saved = 1, .answered_with = "b64_json" },
         .{ .mode = "picture-data", .status = "saved", .saved = 1, .answered_with = "data_url" },
         // The first transfer breaks off half way; only it is repeated.
         .{ .mode = "picture-broken", .status = "saved", .saved = 1, .downloads = 2, .answered_with = "https_url" },
@@ -3291,6 +3293,7 @@ test "GenerateImage downloads the picture an answer names through the execution 
         }
         // What the model was told; a stopped Run asks it nothing more.
         try std.testing.expectEqual(!stopped, std.mem.indexOf(u8, trace, case.status) != null);
+        try std.testing.expect(std.mem.indexOf(u8, trace, case.sent) != null);
 
         var filename: [32]u8 = undefined;
         const contents = try h.tmp.dir.readFileAlloc(io, try std.fmt.bufPrint(&filename, "execution.{d}.log", .{pid}), std.testing.allocator, .limited(64 * 1024));

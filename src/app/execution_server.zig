@@ -1172,6 +1172,7 @@ fn answerSession(
         .request_compact_cancellation => reply(self, method, session.requestCompactCancellation(request.operation_id, request.interruption)),
         .respond_permission => reply(self, method, session.respondPermission(request.run_id, request.request_id, request.choice)),
         .release_ui_unanswered => reply(self, method, session.releaseUiUnanswered(request.run_id, request.request_id)),
+        .cancel_ui_request => reply(self, method, session.cancelUiRequest(request.run_id, request.request_id)),
         .answer_scheduled_tasks => reply(self, method, session.answerScheduledTasks(request.run_id, request.request_id, request.succeeded, request.bytes)),
         .answer_memory => reply(self, method, session.answerMemory(request.run_id, request.request_id, request.succeeded, request.bytes)),
         .fail_ui_request_identity_contract => reply(self, method, session.failUiRequestIdentityContract(request.run_id)),

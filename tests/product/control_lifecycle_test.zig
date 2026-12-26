@@ -487,6 +487,13 @@ const ReviewScenario = struct {
         /// Counts the Agent's event wakes, for a wait on what Product takes
         /// next. Wire Control's change notifier to it in the configuration.
         wakes: ?*ControlWakes = null,
+        /// Takes the Agent's event wakes instead.
+        event_ready: ?lifecycle.EventReadyNotifier = null,
+        /// How often `ui_wait_repeated` asks, and before which request it
+        /// takes an input and adopts it (the fixture fields of these names).
+        requests: usize = 2,
+        input_before_request: ?usize = null,
+        adopt_before_request: ?usize = null,
         /// The generation of the first checkpoint the fixture Core exports;
         /// one that is restored needs a real one.
         checkpoint_generation: u64 = 0,
@@ -522,13 +529,16 @@ const ReviewScenario = struct {
         fake_core.permission_tool_namespace = permission.tool_namespace;
         fake_core.permission_arguments_json = permission.arguments_json;
         fake_core.permission_hard_to_undo = permission.hard_to_undo;
+        fake_core.repeated_permission_count = permission.requests;
+        fake_core.input_before_request = permission.input_before_request;
+        fake_core.adopt_before_request = permission.adopt_before_request;
         fake_core.setCheckpointGeneration(permission.checkpoint_generation);
         fake_core.setNextPlan(plan);
         const runtime = try createTestComposition(.{
             .worker_count = 1,
             .queue_capacity = 1,
             .max_sessions = 1,
-            .event_ready_notifier = if (permission.wakes) |wakes| .{ .context = wakes, .notify_fn = ControlWakes.eventReady } else fixture.default_event_ready_notifier,
+            .event_ready_notifier = if (permission.event_ready) |notifier| notifier else if (permission.wakes) |wakes| .{ .context = wakes, .notify_fn = ControlWakes.eventReady } else fixture.default_event_ready_notifier,
         });
         errdefer {
             shutdownTestComposition(runtime) catch unreachable;
@@ -1777,6 +1787,200 @@ test "a message inserted while the reviewer holds a request, or before it takes 
     }
 }
 
+/// Inserts `text` into the scenario's Run, as the user does from the queue.
+fn insertMessage(scenario: *ReviewScenario, text: []const u8) !void {
+    _ = try scenario.control.sendInput("insert", scenario.task_id, .{ .text = text });
+    try std.testing.expect(scenario.control.insertTaskInput(scenario.task_id, "insert") == .accepted);
+}
+
+fn expectSkipped(record: *const task_state.UiRecord) !void {
+    try std.testing.expectEqual(.skipped_for_input, record.state);
+    try std.testing.expect(record.answered_by == null);
+}
+
+test "an inserted message drops each step asked about before the model saw it, and none after" {
+    // The step the message finds waiting, the next one, then one the model
+    // asked about once it had read the message.
+    for ([_]product_control.ApprovalMode{ .manual, .auto_review }) |mode| {
+        errdefer std.debug.print("approval mode {t}\n", .{mode});
+        const reviewed = mode == .auto_review;
+        var wakes: ControlWakes = .{};
+        var transport: ReviewerTransport = .{};
+        var persistence: TaskPersistenceProbe = .{};
+        var spy: AnnouncementSpy = .{};
+        var configuration = productControlConfiguration();
+        configuration.task_persistence = persistence.capability();
+        configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+        configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
+        configuration.run_notifier = spy.notifier();
+        const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait_repeated, true, mode, "\"currentRunPhase\":\"waiting_ui\"", .{ .wakes = &wakes, .requests = 3, .adopt_before_request = 2 });
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        defer transport.released.store(true, .release);
+        const control = &scenario.control;
+        const task = control.testTask(scenario.task_id).?;
+        const first = task.runtime.pending_ui_request_id;
+        if (reviewed) try transport.awaitEntered(control);
+
+        try insertMessage(scenario, "never mind, leave it");
+        // Gone within that command, before anything else could answer it.
+        try expectSkipped(&(task.durable.ui_history[0] orelse return error.StepStillWaiting));
+        try std.testing.expect(!reviewed or task.permissionReviewPhase() != .reviewing);
+        // Answers that come after it change nothing and remember nothing:
+        // the person's, and the reviewer's own.
+        if (control.respondUi(scenario.task_id, task.runtime.active_run_id, first, .{ .permission = .allow_session })) |_|
+            return error.AnsweredASkippedStep
+        else |err|
+            try std.testing.expect(err == error.StaleUiResponse or err == error.NoPendingUiRequest);
+        transport.released.store(true, .release);
+
+        var third = wakes.begin();
+        while (true) : (try third.next()) {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+            if (if (reviewed) task.durable.ui_history_count == 3 else task.runtime.pending_ui_request_id > first + 1) break;
+        }
+        const run = task.durable.runs[0].?;
+        try std.testing.expectEqual(.adopted, run.additional_inputs[0].?.state);
+        try expectSkipped(&task.durable.ui_history[1].?);
+        try std.testing.expectEqual(@as(usize, 2), fake_core.ui_cancelled_callbacks);
+        try std.testing.expectEqual(@as(usize, 0), task.durable.permission_grants.items.items.len);
+        // The step between was never announced and never sent to review.
+        try std.testing.expectEqual(@as(usize, if (reviewed) 0 else 2), spy.approvals());
+        try std.testing.expectEqual(@as(usize, if (reviewed) 2 else 0), transport.calls.load(.acquire));
+        try std.testing.expectEqual(@as(u32, @intFromBool(reviewed)), run.permission_auto_allowed);
+        if (reviewed) try std.testing.expectEqual(.reviewer, task.durable.ui_history[2].?.answered_by.?);
+    }
+}
+
+test "stopping on one request of a batch stops the Run, though Core goes on to ask about the next" {
+    // A stop on a lone request is what the batch has to match.
+    for ([_]usize{ 1, 2 }) |requests| for ([_]product_control.ApprovalMode{ .manual, .auto_review }) |mode| {
+        errdefer std.debug.print("{d} requests, approval mode {t}\n", .{ requests, mode });
+        var wakes: ControlWakes = .{};
+        var transport: ReviewerTransport = .{};
+        var configuration = productControlConfiguration();
+        configuration.change_notifier = .{ .context = &wakes, .wake = ControlWakes.changed };
+        configuration.completion_factory = .{ .context = &transport, .create_fn = ReviewerTransport.create };
+        const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait_repeated, true, mode, "\"currentRunPhase\":\"waiting_ui\"", .{ .wakes = &wakes, .requests = requests });
+        defer scenario.deinit();
+        defer transport.released.store(true, .release);
+        const control = &scenario.control;
+        const task = control.testTask(scenario.task_id).?;
+        if (mode == .auto_review) try transport.awaitEntered(control);
+        const run_id = task.runtime.active_run_id;
+        const first = task.runtime.pending_ui_request_id;
+        try control.cancel(scenario.task_id, run_id);
+        // The stop came first: a message can no longer join this Run, so
+        // nothing reads as dropped for one.
+        _ = try control.sendInput("late", scenario.task_id, .{ .text = "never mind, leave it" });
+        try std.testing.expectEqual(.run_stopping, control.insertTaskInput(scenario.task_id, "late").blocked);
+
+        var ended = wakes.begin();
+        const run = while (true) : (try ended.next()) {
+            try control.drainAgentEvents();
+            const run = task_state.findRun(task.durable.runs, run_id).?;
+            if (task_state.productTerminalFacts(run)) |_| break run;
+            // Nobody answers a request of a stopping Run, so one that waits
+            // now would keep it from ending.
+            var access = task.runtime.acquireAccess() catch continue;
+            defer access.deinit();
+            if (access.pendingUiObservation()) |waiting| if (waiting.request_id != first) {
+                // Let the Run end, so that this failure is reported.
+                access.cancelUiRequest(run_id, waiting.request_id) catch {};
+                return error.RequestWaitsInAStoppedRun;
+            };
+        };
+        try std.testing.expectEqual(.cancelled, task_state.productTerminalFacts(run).?.outcome);
+        try std.testing.expectEqual(@as(usize, 1), task.durable.ui_history_count);
+        try std.testing.expectEqual(.cancelled, task.durable.ui_history[0].?.state);
+        try std.testing.expectEqual(requests, fake_core.ui_cancelled_callbacks);
+        try std.testing.expectEqual(@as(usize, 0), fake_core.decoded_permission_answers);
+    };
+}
+
+/// Holds an inserted message's receipt until the Run has adopted the message
+/// and asked about its next step.
+const ReceiptAfterRequest = struct {
+    wakes: ControlWakes = .{},
+    receipt: fixture.CallbackSignal = .{},
+
+    fn eventReady(context: ?*anyopaque) lifecycle.EventReadyNotification {
+        const self: *@This() = @ptrCast(@alignCast(context.?));
+        // The Agent notifies with the request already published.
+        if (fake_core.request_raised.load(.acquire)) self.receipt.markFinished();
+        return ControlWakes.eventReady(&self.wakes);
+    }
+};
+
+test "a step asked about once the model saw the inserted message is kept, though Product has yet to hear it did" {
+    var held: ReceiptAfterRequest = .{};
+    var configuration = productControlConfiguration();
+    configuration.change_notifier = .{ .context = &held.wakes, .wake = ControlWakes.changed };
+    const scenario = try ReviewScenario.initPermission(configuration, 2, .ui_wait_repeated, true, .manual, null, .{
+        .event_ready = .{ .context = &held, .notify_fn = ReceiptAfterRequest.eventReady },
+        .requests = 1,
+        .adopt_before_request = 0,
+    });
+    defer scenario.deinit();
+    defer fake_core.releaseControlled();
+    const control = &scenario.control;
+    const task = control.testTask(scenario.task_id).?;
+    held.receipt.arm();
+    fake_core.input_signal = &held.receipt;
+    try insertMessage(scenario, "also change the title");
+    // Core has the message, the Run waits on a new request, and neither the
+    // adoption nor the request has reached Product.
+    var access = try task.runtime.acquireAccess();
+    defer access.deinit();
+    const request_id = access.pendingUiObservation().?.request_id;
+    try std.testing.expectEqual(.pending, task.durable.runs[0].?.additional_inputs[0].?.state);
+    control.syncLifecycle();
+    try std.testing.expectEqual(@as(u64, 0), task.runtime.pending_ui_request_id);
+    try std.testing.expectEqual(@as(usize, 0), fake_core.ui_cancelled_callbacks);
+
+    var asked = held.wakes.begin();
+    while (true) : (try asked.next()) {
+        try control.drainAgentEvents();
+        control.syncLifecycle();
+        if (task.runtime.pending_ui_request_id == request_id) break;
+    }
+    try std.testing.expectEqual(.adopted, task.durable.runs[0].?.additional_inputs[0].?.state);
+    try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+    try std.testing.expectEqual(@as(usize, 0), fake_core.ui_cancelled_callbacks);
+}
+
+test "an inserted message leaves what MetaWork answers itself alone, and a refused one leaves the card" {
+    {
+        // A routine read, asked about while the message waits to be seen.
+        const scenario = try ReviewScenario.initPermission(configurationWithPlaces(), 2, .ui_wait_repeated, true, .manual, null, .{
+            .tool_name = "Read",
+            .arguments_json = "{\"file_path\":\"notes/plan.md\"}",
+            .requests = 1,
+            .input_before_request = 0,
+        });
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        try insertMessage(scenario, "never mind, leave it");
+        try waitPermissionAnswers(&scenario.control, 1);
+        try std.testing.expectEqual(fixture.sdk.protocol.PermissionChoice.allow_once, lastPermissionAnswer().?);
+        try std.testing.expectEqual(@as(usize, 0), fake_core.ui_cancelled_callbacks);
+    }
+    {
+        const scenario = try ReviewScenario.initApproval(productControlConfiguration(), 2, .ui_wait, true, .manual, null);
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        fake_core.forced_input_status = wire.STATUS_RESOURCE_LIMIT;
+        const task = scenario.control.testTask(scenario.task_id).?;
+        const request_id = task.runtime.pending_ui_request_id;
+        try insertMessage(scenario, "never mind, leave it");
+        try std.testing.expectEqual(.next_run, findSubmission(task, "insert").?.delivery);
+        scenario.control.syncLifecycle();
+        try std.testing.expectEqual(request_id, task.runtime.pending_ui_request_id);
+        try std.testing.expectEqual(@as(usize, 0), task.durable.ui_history_count);
+    }
+}
+
 test "an approval mode change announces the request the reviewer held, and never one already announced" {
     const Case = enum { reviewing_to_manual, handed_to_manual, manual_to_auto_review };
     for (std.enums.values(Case)) |case| {
@@ -2560,7 +2764,7 @@ fn expectAuditAccepted(control: *product_control.Runtime, shape: AuditShape) !vo
     return error.AuditShapeNotInFixture;
 }
 
-const AuditPath = enum { user_answer, reviewer_answer, stop, close };
+const AuditPath = enum { user_answer, reviewer_answer, stop, close, insert };
 const AuditPhase = enum { never, reviewing, handed_concern, handed_deny, handed_failure, not_started, decided_allow };
 
 const sensitive_read_arguments = "{\"file_path\":\"" ++ (if (@import("builtin").os.tag == .windows) "C:/METAWORK-TEST-HOME/.ssh/config" else "/metawork-test-home/.ssh/config") ++ "\"}";
@@ -2573,7 +2777,7 @@ fn driveInteractiveAudit(path: AuditPath, phase: AuditPhase) !void {
     const scenario = if (phase == .not_started) blk: {
         configuration.directories.sensitive_places = &test_places;
         break :blk try ReviewScenario.initPermission(configuration, 2, .ui_wait, false, .manual, null, .{ .tool_name = "Read", .arguments_json = sensitive_read_arguments });
-    } else try ReviewScenario.initWithConfiguration(configuration);
+    } else try ReviewScenario.initConfigured(configuration, 2, .ui_wait, path == .insert);
     defer scenario.deinit();
     const task = scenario.control.testTask(scenario.task_id).?;
     const run_id = task.runtime.active_run_id;
@@ -2607,6 +2811,7 @@ fn driveInteractiveAudit(path: AuditPath, phase: AuditPhase) !void {
         .reviewer_answer => {},
         .stop => try scenario.control.stopTask(scenario.task_id),
         .close => try std.testing.expect(try product_control.TestSupport.retryTaskSessionClose(&scenario.control, scenario.task_id)),
+        .insert => try insertMessage(scenario, "never mind, leave it"),
     }
     try std.testing.expectEqual(request_id, lastUiRecord(task).request_id);
     try expectAuditAccepted(&scenario.control, AuditShape.of(@tagName(path), @tagName(phase), task, lastUiRecord(task)));
@@ -2792,6 +2997,9 @@ test "every way Product ends a request writes a review audit its own history and
         .{ .stop, .handed_concern },
         .{ .stop, .handed_deny },
         .{ .close, .reviewing },
+        .{ .insert, .never },
+        .{ .insert, .reviewing },
+        .{ .insert, .handed_deny },
     };
     for (interactive) |entry| driveInteractiveAudit(entry[0], entry[1]) catch |err| {
         std.debug.print("review audit path {t} at phase {t}\n", .{ entry[0], entry[1] });

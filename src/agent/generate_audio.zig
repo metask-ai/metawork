@@ -7,9 +7,9 @@ const images = @import("image_generation.zig");
 const media_job = @import("media_job.zig");
 
 pub const name = "GenerateAudio";
-pub const description = "Generate one new MP3 audio file from a prompt and save it in the current workspace: a narration, a conversation between several voices or a podcast, with background music and sound effects if wanted. The audio plays in the conversation after a successful save. The saved audio becomes a result of this turn automatically. If it is material for another file, present that other file instead. After submission, the remote job may complete and be charged even if the local call fails or stops. Do not automatically submit another generation after a failure.";
+pub const description = "Generate one new MP3 audio file from a prompt and save it in the current workspace: a narration, a conversation between several voices or a podcast, with background music and sound effects if wanted, or music or sound effects alone. The audio plays in the conversation after a successful save. The saved audio becomes a result of this turn automatically. If it is material for another file, present that other file instead. After submission, the remote job may complete and be charged even if the local call fails or stops. Do not automatically submit another generation after a failure.";
 pub const schema =
-    \\{"type":"object","properties":{"prompt":{"type":"string","description":"Describe the requested audio, in at most 10,000 characters: the voices and their tone, every line to be spoken, any music or sound effects, and the length, up to 6 minutes. Write out all the spoken lines in full. A request with nothing to speak, such as music or sound effects alone, may be rejected."}},"required":["prompt"],"additionalProperties":false}
+    \\{"type":"object","properties":{"prompt":{"type":"string","description":"Describe the requested audio, in at most 10,000 characters: the voices and their tone, every line to be spoken, any music or sound effects, and the length, up to 6 minutes. Write out all the spoken lines in full."}},"required":["prompt"],"additionalProperties":false}
 ;
 
 /// What the gateway takes in one request.
@@ -53,9 +53,9 @@ fn acceptMp3(_: ?[]const u8, _: ?u64, reader: *std.Io.Reader) media_job.Tool.Acc
 }
 
 test "GenerateAudio says what it makes, what the prompt must hold and that a job may be charged" {
-    for ([_][]const u8{ "narration", "conversation", "podcast", "music and sound effects", "result of this turn automatically", "present that other file", "material for another file", "charged even if", "Do not automatically submit" }) |required|
+    for ([_][]const u8{ "narration", "conversation", "podcast", "music and sound effects", "or music or sound effects alone", "result of this turn automatically", "present that other file", "material for another file", "charged even if", "Do not automatically submit" }) |required|
         try std.testing.expect(std.mem.indexOf(u8, description, required) != null);
-    for ([_][]const u8{ "10,000 characters", "every line to be spoken", "up to 6 minutes", "may be rejected" }) |required|
+    for ([_][]const u8{ "10,000 characters", "every line to be spoken", "up to 6 minutes" }) |required|
         try std.testing.expect(std.mem.indexOf(u8, schema, required) != null);
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, schema, .{});
     defer parsed.deinit();

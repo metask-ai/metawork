@@ -100,6 +100,7 @@ const merged_migrations = [_]struct { []const u8, []const u8 }{
     .{ "run_context_compacted", "09b12307d5425eeaf5f97ae953f216f8c562d3fd6f6756dd03fa0e28aab08cf2" },
     .{ "task_reasoning_effort", "2384afc825bac879e85270dcb2c8bc4fdaa56ba452e34c365bb526c5bdefc689" },
     .{ "requested_calls", "22045f0c84bb88259b130ac248c4f00e81c16e7dee731d24b23cba4464587e66" },
+    .{ "skipped_requests", "7d7e57a4ac3c246048c4ccedd14084938f09e63a0f3d66c500ad36576d8cb131" },
     .{ "task_shared_session", "4c069cb86676fb58773b70635e294f2648817466eb92c19d03e7f3be669c95f3" },
 };
 
@@ -3445,17 +3446,17 @@ test "a Task written at 0038, or by 0.3.11, has no effort yet, and one written s
     }
 }
 
-/// Trial builds had the migration that is 0041 now in the place of 0038, and
-/// later of 0039.
+/// Trial builds had the migration that is 0042 now in the place of 0038, later
+/// of 0039, and then of 0041.
 fn trialMigrations(comptime version: usize) ![version]sql.Migration {
-    var trial = schema.migrations[40];
+    var trial = schema.migrations[41];
     try std.testing.expectEqualStrings("task_shared_session", trial.name);
     trial.version = version;
     return schema.migrations[0 .. version - 1].* ++ [_]sql.Migration{trial};
 }
 
-test "a history whose 0038 or 0039 is the one trial builds had for sharing is refused, and nothing of it changes" {
-    inline for (.{ 38, 39 }) |version| try expectTrialRefused(version);
+test "a history whose 0038, 0039 or 0041 is the one trial builds had for sharing is refused, and nothing of it changes" {
+    inline for (.{ 38, 39, 41 }) |version| try expectTrialRefused(version);
 }
 
 fn expectTrialRefused(comptime version: usize) !void {
@@ -3487,7 +3488,7 @@ fn expectTrialRefused(comptime version: usize) !void {
 }
 
 test "such a history from a build that crashed is refused too, and loses nothing its log alone still has" {
-    inline for (.{ 38, 39 }) |version| try expectCrashedTrialRefused(version);
+    inline for (.{ 38, 39, 41 }) |version| try expectCrashedTrialRefused(version);
 }
 
 fn expectCrashedTrialRefused(comptime version: usize) !void {
@@ -3572,11 +3573,11 @@ test "a history from before sharing upgrades with nothing shared, and a binding 
     const a = arena.allocator();
     const path = try temporaryPath(a, temporary.dir);
     const state = try history.fixture(a);
-    try std.testing.expectEqualStrings("task_shared_session", schema.migrations[40].name);
+    try std.testing.expectEqualStrings("task_shared_session", schema.migrations[41].name);
     {
-        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..40]);
+        const old = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..41]);
         defer old.destroy() catch unreachable;
-        try insertAtVersion(a, old.capability(), state, 40);
+        try insertAtVersion(a, old.capability(), state, 41);
     }
     const db = try sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations);
     defer db.destroy() catch unreachable;
@@ -3634,7 +3635,7 @@ test "a history from before sharing upgrades with nothing shared, and a binding 
         try expectSame(a, db.capability(), state);
     }
     // An older build cannot open the store any more.
-    try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..40]));
+    try std.testing.expectError(error.VersionUnknown, sqlite.Database.create(std.testing.io, std.testing.allocator, .{ .file = path }, schema.migrations[0..41]));
 
     const bound = "UPDATE tasks SET share_state='shared',shared_session_id='" ++ id ++ "',share_origin='metawork',share_root=X'2F72',share_published=0,share_deleting=0";
     for ([_][]const u8{

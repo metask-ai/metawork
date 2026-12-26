@@ -5742,6 +5742,75 @@ test "Session UI requests allocate above the Product history floor" {
     try closeSession(session, .session_close);
 }
 
+test "cancelling one request ends that wait alone: the Run goes on and its next request is asked and answered" {
+    fake_core.reset();
+    fake_core.setNextPlan(.ui_wait_repeated);
+    const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+    defer {
+        shutdownTestComposition(runtime) catch unreachable;
+        deinitTestComposition(runtime);
+    }
+    const session = try openSession(runtime);
+    const run_id = try submitSession(session, "the first request is dropped");
+    try session.waitForState(.waiting_ui);
+    const first = session.pendingUiRequest() orelse return error.TestExpectedPendingUi;
+    try std.testing.expectError(error.StaleUiResponse, session.cancelUiRequest(run_id, first + 1));
+    try session.cancelUiRequest(run_id, first);
+    // An answer that comes later finds the request gone.
+    try std.testing.expectError(error.StaleUiResponse, session.respondPermission(run_id, first, .allow_once));
+    var asked = fixture.default_wakes.begin();
+    while (session.pendingUiRequest() == null) try asked.next();
+    const second = session.pendingUiRequest().?;
+    try std.testing.expect(second > first);
+    try session.respondPermission(run_id, second, .allow_once);
+    fake_core.releaseControlled();
+    try session.waitRun(run_id);
+    var terminal = takeTestTerminal(session, run_id);
+    defer terminal.deinit();
+    try std.testing.expect(terminal.termination_signal == null);
+    try std.testing.expectEqual(@as(?sdk.StopReason, .end_turn), terminal.stop_reason);
+    fake_core.lock();
+    defer fake_core.unlock();
+    try std.testing.expectEqual(@as(usize, 1), fake_core.ui_cancelled_callbacks);
+    try std.testing.expectEqual(@as(usize, 1), fake_core.decoded_permission_answers);
+}
+
+test "a Run already asked to end waits on no further request, whatever ended it" {
+    // A Host failure is recorded without asking Core to abort.
+    for ([_]enum { stop, host_failure }{ .stop, .host_failure }) |cause| {
+        errdefer std.debug.print("ended by {t}\n", .{cause});
+        fake_core.reset();
+        fake_core.setNextPlan(.ui_wait_repeated);
+        const runtime = try createTestComposition(.{ .worker_count = 1, .queue_capacity = 1, .max_sessions = 1 });
+        defer {
+            shutdownTestComposition(runtime) catch unreachable;
+            deinitTestComposition(runtime);
+        }
+        const session = try openSession(runtime);
+        const run_id = try submitSession(session, "two requests in one batch");
+        try session.waitForState(.waiting_ui);
+        const first = session.pendingUiRequest().?;
+        switch (cause) {
+            .stop => try session.requestTermination(run_id, .{ .interrupted = .user_cancel }),
+            .host_failure => {
+                session.recordTerminationSignal(.{ .event_pump_failure = .allocation });
+                try session.respondPermission(run_id, first, .deny_once);
+            },
+        }
+        fake_core.releaseControlled();
+        // Until the first wait is over, the Session still reads as waiting.
+        while (session.waitForState(.waiting_ui)) |_| : (std.Thread.yield() catch {}) {
+            if (session.pendingUiRequest()) |waiting| if (waiting != first) return error.RequestWaitsInAnEndedRun;
+        } else |err| try std.testing.expectEqual(error.StateNotReached, err);
+        try session.waitRun(run_id);
+        var terminal = takeTestTerminal(session, run_id);
+        defer terminal.deinit();
+        // The refused request is no fault of the Agent's or of Core's.
+        try std.testing.expectEqual(cause == .host_failure, terminal.termination_signal.? != .interrupted);
+        try std.testing.expect(terminal.failure == null);
+    }
+}
+
 test "an unanswered release ends the wait as unavailable, encodes nothing and lets the Run finish" {
     fake_core.reset();
     fake_core.setNextPlan(.ui_wait);

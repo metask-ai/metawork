@@ -18814,7 +18814,7 @@ test "a file handed over divides no process group" {
 fn recordAnswer(control: *Runtime, request_id: u64, state: task_test_state.UiRecordState, call: []const u8, tool: []const u8, arguments: []const u8) *UiRecord {
     const task = control.testTaskSlots()[0].?;
     const run = &task.durable.runs[0].?;
-    var record: UiRecord = .{ .request_id = request_id, .run_id = run.id, .order = run.next_activity_order, .kind = .permission, .state = state, .answered_by = if (state == .unanswered) null else .user };
+    var record: UiRecord = .{ .request_id = request_id, .run_id = run.id, .order = run.next_activity_order, .kind = .permission, .state = state, .answered_by = if (state == .unanswered or state == .skipped_for_input) null else .user };
     run.next_activity_order += 1;
     var request = testPermissionRequest(tool, arguments);
     request.tool_call_id = call;
@@ -18848,7 +18848,7 @@ test "a call names the request that asked about it, whatever another call looks 
 }
 
 test "a call the conversation says did not run is no part of the work around it" {
-    for ([_]task_test_state.UiRecordState{ .denied, .denied_session, .unanswered }) |refusal| for ([_]bool{ true, false }) |refused_first| {
+    for ([_]task_test_state.UiRecordState{ .denied, .denied_session, .unanswered, .skipped_for_input }) |refusal| for ([_]bool{ true, false }) |refused_first| {
         var control = try testRuntime();
         defer control.deinit();
         const check = "{\"command\":\"check\"}";

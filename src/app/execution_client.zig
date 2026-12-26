@@ -3371,6 +3371,13 @@ fn sessionReleaseUiUnanswered(context: ?*anyopaque, run_id: u64, request_id: u64
     });
 }
 
+fn sessionCancelUiRequest(context: ?*anyopaque, run_id: u64, request_id: u64) Error!void {
+    return sessionCall(remoteOf(context), .cancel_ui_request, Error, .{
+        .run_id = run_id,
+        .request_id = request_id,
+    });
+}
+
 fn sessionAnswerMemory(context: ?*anyopaque, run_id: u64, request_id: u64, succeeded: bool, bytes: []const u8) Allocating!void {
     return sessionCall(remoteOf(context), .answer_memory, Allocating, .{
         .run_id = run_id,
@@ -3481,6 +3488,7 @@ const session_vtable: port.SessionPort.VTable = .{
     .request_compact_cancellation = sessionRequestCompactCancellation,
     .respond_permission = sessionRespondPermission,
     .release_ui_unanswered = sessionReleaseUiUnanswered,
+    .cancel_ui_request = sessionCancelUiRequest,
     .answer_scheduled_tasks = sessionAnswerScheduledTasks,
     .answer_memory = sessionAnswerMemory,
     .fail_ui_request_identity_contract = sessionFailUiRequestIdentityContract,
