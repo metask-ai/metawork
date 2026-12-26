@@ -13,6 +13,7 @@ const state = @import("product_task_state");
 const policy = @import("product_task_policy");
 const terminal_rules = @import("product_task_terminal");
 const worker_lease = @import("product_task_worker_lease");
+pub const missing_outputs = @import("missing_outputs.zig");
 
 pub const Notifier = struct {
     context: ?*anyopaque = null,
@@ -260,6 +261,7 @@ pub fn executeRun(context: *anyopaque) void {
     observeOutputs(run, .before, &.{}, job.exiting);
     var terminal = agent_run.execute();
     if (terminal.coreWasInvoked()) {
+        findMissingOutputs(run, terminal.receipts.shown.items, job.exiting);
         refreshShownOutputs(run, terminal.receipts.shown.items, job.exiting);
         observeOutputs(run, .after, terminal.receipts.shown.items, job.exiting);
     }
@@ -287,10 +289,23 @@ pub fn executeRun(context: *anyopaque) void {
     job.notifier.notify();
 }
 
+/// Finds where the files of the Task's outputs went that are no longer at
+/// their paths, by the content each was last known with: so before the files
+/// this Run showed are read again. Cut short, it says nothing of any.
+fn findMissingOutputs(run: *state.RunRecord, shown: []const agent.OutputReceipt, exiting: *const std.atomic.Value(bool)) void {
+    const delivery = run.file_delivery orelse return;
+    const execution = run.execution orelse return;
+    const missing = &execution.missing_outputs;
+    missing.arena = .init(execution.allocator);
+    missing.items = missing_outputs.find(missing.arena.?.allocator(), &delivery, shown, execution.tracked_outputs, exiting) catch &.{};
+    if (endCheckCut(run, exiting)) missing.deinit();
+}
+
 /// Reads every file this Run showed once more as it ended, so its record
 /// holds what the file is when the turn is over: a file shown early and
-/// changed later needs no second showing. One that cannot be read now (gone,
-/// changing, the check cut short) keeps the facts it was shown with.
+/// changed later needs no second showing. One that cannot be read now (in
+/// use, changing, the check cut short) keeps the facts it was shown with, and
+/// one that is gone is `findMissingOutputs`'s.
 fn refreshShownOutputs(run: *state.RunRecord, shown: []agent.OutputReceipt, exiting: *const std.atomic.Value(bool)) void {
     const delivery = run.file_delivery orelse return;
     for (shown) |*receipt| {
@@ -351,8 +366,10 @@ fn endCheckCut(run: *const state.RunRecord, exiting: *const std.atomic.Value(boo
 /// cannot be located has nothing to say.
 fn mayHaveChanged(delivery: *const state.OwnedFileDelivery, path: []const u8, size_bytes: u64, modified_ns: i96, exiting: *const std.atomic.Value(bool)) bool {
     const stamp = delivery.stamp_fn orelse return true;
-    const now = stamp(delivery.input.context, path, exiting) orelse return false;
-    return now.size_bytes != size_bytes or now.modified_ns != modified_ns;
+    return switch (stamp(delivery.input.context, path, exiting)) {
+        .file => |now| now.size_bytes != size_bytes or now.modified_ns != modified_ns,
+        .gone, .unknown => false,
+    };
 }
 
 const never_exiting: std.atomic.Value(bool) = .init(false);
@@ -390,17 +407,15 @@ test "the end of a Run reads a shown file again only when its size or modificati
         modified_ns: i96 = 10,
         byte: u8 = 2,
         reads: usize = 0,
-        missing: bool = false,
+        unreadable: ?state.OwnedFileDelivery.OutputStamp = null,
         fn inspect(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) agent.FileDeliveryInspection {
             const self: *@This() = @ptrCast(@alignCast(context));
             self.reads += 1;
-            if (self.missing) return .{ .failed = .missing };
             return .{ .verified = .{ .size_bytes = self.size, .sha256 = @splat(self.byte), .kind = .image, .modified_ns = self.modified_ns } };
         }
-        fn stamp(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) ?state.OwnedFileDelivery.OutputStamp {
+        fn stamp(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) state.OwnedFileDelivery.OutputStamp {
             const self: *@This() = @ptrCast(@alignCast(context));
-            if (self.missing) return null;
-            return .{ .size_bytes = self.size, .modified_ns = self.modified_ns };
+            return if (self.unreadable) |answer| answer else .{ .file = .{ .size_bytes = self.size, .modified_ns = self.modified_ns } };
         }
         fn release(_: *anyopaque) void {}
     };
@@ -426,11 +441,14 @@ test "the end of a Run reads a shown file again only when its size or modificati
     try std.testing.expectEqual(agent.OutputKind.image, shown[0].kind);
     try std.testing.expectEqualStrings("report.docx", shown[0].pathView());
 
-    source.missing = true;
+    // What cannot be read now, or is gone, keeps the facts it was read with.
     source.modified_ns = 12;
-    refreshShownOutputs(&run, &shown, &never_exiting);
-    try std.testing.expectEqual(@as(usize, 1), source.reads);
-    try std.testing.expectEqual(@as(i96, 11), shown[0].modified_ns);
+    for ([_]state.OwnedFileDelivery.OutputStamp{ .unknown, .gone }) |answer| {
+        source.unreadable = answer;
+        refreshShownOutputs(&run, &shown, &never_exiting);
+        try std.testing.expectEqual(@as(usize, 1), source.reads);
+        try std.testing.expectEqual(@as(i96, 11), shown[0].modified_ns);
+    }
 }
 
 test "a Run is checked as it ends whatever stopped it, except the exit" {
@@ -442,9 +460,12 @@ test "a Run is checked as it ends whatever stopped it, except the exit" {
             self.reads += 1;
             return .{ .verified = .{ .size_bytes = 4, .sha256 = @splat(@intCast(self.modified_ns)), .kind = .file, .modified_ns = self.modified_ns } };
         }
-        fn stamp(context: *anyopaque, _: []const u8, _: *const std.atomic.Value(bool)) ?state.OwnedFileDelivery.OutputStamp {
+        fn stamp(context: *anyopaque, path: []const u8, _: *const std.atomic.Value(bool)) state.OwnedFileDelivery.OutputStamp {
             const self: *@This() = @ptrCast(@alignCast(context));
-            return .{ .size_bytes = 4, .modified_ns = self.modified_ns };
+            return if (std.mem.eql(u8, path, "deleted.docx")) .gone else .{ .file = .{ .size_bytes = 4, .modified_ns = self.modified_ns } };
+        }
+        fn filesOfSize(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u64, _: *const std.atomic.Value(bool)) ?[]const []const u8 {
+            return &.{};
         }
         fn release(_: *anyopaque) void {}
     };
@@ -452,7 +473,7 @@ test "a Run is checked as it ends whatever stopped it, except the exit" {
         errdefer std.debug.print("{t}, exits {}\n", .{ reason, exits });
         var source: Source = .{};
         var tracked = [_]state.TrackedOutput{.{ .id = ("01" ** 16).*, .locator = @constCast("earlier.docx") }};
-        var execution: state.RunExecution = .{ .tracked_outputs = &tracked };
+        var execution: state.RunExecution = .{ .allocator = std.testing.allocator, .tracked_outputs = &tracked };
         var run: state.RunRecord = undefined;
         run.execution = &execution;
         run.pending_termination = .init(.none);
@@ -460,6 +481,7 @@ test "a Run is checked as it ends whatever stopped it, except the exit" {
             .input = .{ .context = &source, .inspect_fn = Source.inspect },
             .release_fn = Source.release,
             .stamp_fn = Source.stamp,
+            .files_of_size_fn = Source.filesOfSize,
         };
         var shown = [_]agent.OutputReceipt{try .init(("02" ** 8).*, "report.docx", .{ .size_bytes = 4, .sha256 = @splat(10), .kind = .file, .modified_ns = 10 })};
         observeOutputs(&run, .before, &.{}, &never_exiting);
@@ -479,6 +501,13 @@ test "a Run is checked as it ends whatever stopped it, except the exit" {
         try std.testing.expectEqual(@as(usize, if (checked) 3 else 1), source.reads);
         try std.testing.expectEqual(@as(u8, if (checked) 11 else 10), shown[0].sha256[0]);
         try std.testing.expectEqual(checked, tracked[0].after != null);
+
+        // Nothing is given up by a search the exit cut short.
+        const deleted = [_]agent.OutputReceipt{try .init(("03" ** 8).*, "deleted.docx", .{ .size_bytes = 4, .sha256 = @splat(10), .kind = .file, .modified_ns = 10 })};
+        findMissingOutputs(&run, &deleted, &exiting);
+        defer execution.missing_outputs.deinit();
+        try std.testing.expectEqual(@as(usize, if (checked) 1 else 0), execution.missing_outputs.items.len);
+        if (checked) try std.testing.expect(execution.missing_outputs.items[0].now == null);
     };
 }
 

@@ -13915,8 +13915,10 @@ test "the context shown is what Core describes when a turn or a compaction ends"
     try settleInputScenario(scenario);
     try expectShownContext(scenario, .{ .used = "20000", .window = "200000" });
 
-    // A turn whose reading is lost leaves nothing that still holds.
-    fake_core.forceNextCheckpointExportStatus(wire.STATUS_CORE_ERROR);
+    // A turn whose reading is lost leaves nothing that still holds. The export
+    // fails in a way that keeps the Session: once a poisoned one is closed,
+    // the size shown is the one saved with the last checkpoint.
+    fake_core.forceNextCheckpointExportStatus(wire.STATUS_RESOURCE_LIMIT);
     try std.testing.expectEqual(.accepted, (try scenario.control.sendInput("third", scenario.task_id, .{ .text = "And the date" })).outcome);
     try settleInputScenario(scenario);
     try expectShownContext(scenario, null);
@@ -17691,6 +17693,10 @@ fn settleInputScenario(scenario: *ReviewScenario) !void {
     while (true) : (try wait.next()) {
         try scenario.control.drainAgentEvents();
         const task = scenario.control.testTask(scenario.task_id).?;
+        // A turn that ended without a reading leaves the size read before it
+        // outdated until a pass finds no worker. The worker can go right after
+        // a pass looked, and then wakes Control for the next one.
+        if (task.conversation_observation.usage) |usage| if (usage.outdated) continue;
         // Retiring the source worker can precede event/checkpoint finalization.
         // A continuation or accepted waiting message is still work while idle.
         if (!task.runtime.worker_leases.hasLive() and task.runtime.active_operation == .none and

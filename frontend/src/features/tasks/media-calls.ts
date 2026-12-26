@@ -36,7 +36,7 @@ export type MediaCall = {
   order: string;
   state: "generating" | "saved" | "failed" | "stopped";
   /** The files its result referenced: a saved one shows in its place. */
-  paths: readonly string[];
+  files: readonly { id: string; path: string }[];
   /** Only for a failed call whose result names a known reason. */
   reason: MediaFailureReason | null;
 };
@@ -59,18 +59,18 @@ function resultFields(content: string): Record<string, unknown> {
 }
 
 export function mediaCall(tool: ToolView): MediaCall {
-  const paths = tool.fileRefs
-    .map((reference) => reference.displayPath)
-    .filter(Boolean);
+  const files = tool.fileRefs
+    .map(({ id, displayPath }) => ({ id, path: displayPath }))
+    .filter(({ path }) => path);
   if (tool.state === "running")
-    return { order: tool.order, state: "generating", paths, reason: null };
+    return { order: tool.order, state: "generating", files, reason: null };
   const result = resultFields(tool.content);
   if (result.status === "cancelled")
-    return { order: tool.order, state: "stopped", paths, reason: null };
+    return { order: tool.order, state: "stopped", files, reason: null };
   if (tool.state === "completed" && !tool.isError)
-    return { order: tool.order, state: "saved", paths, reason: null };
+    return { order: tool.order, state: "saved", files, reason: null };
   const reason = knownReasons.find((known) => known === result.reason) ?? null;
-  return { order: tool.order, state: "failed", paths, reason };
+  return { order: tool.order, state: "failed", files, reason };
 }
 
 /**
@@ -112,9 +112,15 @@ export function mediaTiles(
   calls: readonly MediaCall[] | null,
   terminal: boolean,
 ): MediaTile[] {
-  const byPath = new Map<string, OutputView>();
-  for (const output of outputs)
-    if (!output.redacted) byPath.set(output.displayPath, output);
+  const shown = outputs.filter((output) => !output.redacted);
+  const byId = new Map(shown.map((output) => [output.id, output]));
+  const byPath = new Map(shown.map((output) => [output.displayPath, output]));
+  // A saved file and its output have one identity, which holds when the file
+  // is renamed. Older history has only the path in common.
+  const outputOf = (call: MediaCall) =>
+    call.files
+      .map(({ id, path }) => byId.get(id) ?? byPath.get(path))
+      .find((found) => found !== undefined);
   // A path saved again keeps one record: it shows where it was saved last.
   const savedBy = new Map<string, string>();
   const ordered = [...(calls ?? [])].sort((a, b) =>
@@ -122,18 +128,14 @@ export function mediaTiles(
   );
   for (const call of ordered) {
     if (call.state !== "saved") continue;
-    const output = call.paths
-      .map((path) => byPath.get(path))
-      .find((found) => found !== undefined);
+    const output = outputOf(call);
     if (output) savedBy.set(output.id, call.order);
   }
   const placed: { order: string | null; tile: MediaTile }[] = [];
   for (const call of ordered) {
     const key = `call:${call.order}`;
     if (call.state === "saved") {
-      const output = call.paths
-        .map((path) => byPath.get(path))
-        .find((found) => found !== undefined);
+      const output = outputOf(call);
       if (output) {
         if (savedBy.get(output.id) === call.order)
           placed.push({ order: call.order, tile: { key, output } });

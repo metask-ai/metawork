@@ -1569,12 +1569,23 @@ pub const OwnedFileDelivery = struct {
     /// record. The inspection result itself crosses the execution link and
     /// names only the kind of failure.
     last_error_fn: ?*const fn (*anyopaque) ?anyerror = null,
-    /// A file's size and modification time, read without reading the file:
-    /// the check at the end of a Run reads a file again only when these moved
-    /// since the Run last read it. Null when the file cannot be located.
-    stamp_fn: ?*const fn (*anyopaque, []const u8, *const std.atomic.Value(bool)) ?OutputStamp = null,
+    /// Whether a file is at its path, asked without reading the file.
+    stamp_fn: ?*const fn (*anyopaque, []const u8, *const std.atomic.Value(bool)) OutputStamp = null,
+    /// The names of the files right in a folder, empty for the Workspace
+    /// root, that have one of these sizes. Null when the folder was not looked
+    /// through to the end. Allocated in the caller's arena.
+    files_of_size_fn: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, []const u64, *const std.atomic.Value(bool)) ?[]const []const u8 = null,
 
-    pub const OutputStamp = struct { size_bytes: u64, modified_ns: i96 };
+    pub const OutputStamp = union(enum) {
+        /// The check at the end of a Run reads a file again only when these
+        /// moved since the Run last read it.
+        file: struct { size_bytes: u64, modified_ns: i96 },
+        /// The Workspace is there and the file is not.
+        gone,
+        /// Nothing certain: in use, no permission, being written, its disk
+        /// away, or the check cut short.
+        unknown,
+    };
 
     pub fn lastError(self: *const OwnedFileDelivery) ?anyerror {
         const read = self.last_error_fn orelse return null;
@@ -1629,11 +1640,29 @@ pub const RunExecution = struct {
     /// bounded trusted tail before finalization, without borrowing Agent state.
     terminal_receipts: agent.TerminalReceipts = .{},
     tracked_outputs: []TrackedOutput = &.{},
+    missing_outputs: MissingOutputs = .{},
+};
+
+/// The outputs whose files were gone from their paths when a Run ended.
+pub const MissingOutputs = struct {
+    arena: ?std.heap.ArenaAllocator = null,
+    items: []const Entry = &.{},
+
+    /// `now` is where the same content is; null for an output of that Run
+    /// whose content is nowhere.
+    pub const Entry = struct { path: []const u8, now: ?[]const u8 };
+
+    pub fn deinit(self: *MissingOutputs) void {
+        if (self.arena) |*arena| arena.deinit();
+        self.* = .{};
+    }
 };
 
 pub const TrackedOutput = struct {
     id: [32]u8,
     locator: []u8,
+    /// What the last Run to touch the file left in it, as far as recorded.
+    recorded: ?OutputRecord.Digest = null,
     /// What the file was as the Run began.
     before: ?@FieldType(agent.FileDeliveryInspection, "verified") = null,
     /// What the Run left in the file, once it changed it.

@@ -443,14 +443,30 @@ const Studio = struct {
     }
 
     fn delivery(context: *anyopaque, _: Authority) ?task_api.OwnedFileDelivery {
-        return .{ .input = .{ .context = context, .inspect_fn = inspect }, .release_fn = keep };
+        return .{ .input = .{ .context = context, .inspect_fn = inspect }, .release_fn = keep, .stamp_fn = stamp, .files_of_size_fn = filesOfSize };
     }
 
     fn keep(_: *anyopaque) void {}
 
+    fn at(self: *const Studio, path: []const u8) output_file.Request {
+        return .{ .workspace_root = self.workspace, .relative_path = path, .main_thread_id = main_thread };
+    }
+
+    fn stamp(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) task_api.OwnedFileDelivery.OutputStamp {
+        const self: *const Studio = @ptrCast(@alignCast(context));
+        const proof = output_file.locate(io, self.at(path), cancelled) catch |err|
+            return if (output_file.isGone(io, self.workspace, err)) .gone else .unknown;
+        return .{ .file = .{ .size_bytes = proof.file.size, .modified_ns = proof.file.mtime.nanoseconds } };
+    }
+
+    fn filesOfSize(context: *anyopaque, arena: std.mem.Allocator, folder: []const u8, sizes: []const u64, cancelled: *const std.atomic.Value(bool)) ?[]const []const u8 {
+        const self: *const Studio = @ptrCast(@alignCast(context));
+        return output_file.filesOfSize(io, arena, self.at(folder), sizes, cancelled) catch null;
+    }
+
     fn inspect(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) f.lifecycle.FileDeliveryInspection {
         const self: *const Studio = @ptrCast(@alignCast(context));
-        const found = output_file.inspect(io, .{ .workspace_root = self.workspace, .relative_path = path, .main_thread_id = main_thread }, cancelled) catch |err| return .{ .failed = switch (err) {
+        const found = output_file.inspect(io, self.at(path), cancelled) catch |err| return .{ .failed = switch (err) {
             error.FileNotFound => .missing,
             error.Cancelled => .cancelled,
             else => .read_failed,
@@ -3734,6 +3750,90 @@ test "a picture, a sound and a film made in a shared Task are there after a rest
         const kept = try studio.read(path);
         defer allocator.free(kept);
         try std.testing.expectEqualSlices(u8, studio.made[0], kept);
+    }
+}
+
+/// An output as the turn that made it has it: one, with this identity, here.
+fn expectMade(rig: *Rig, task_id: u64, run_id: u64, id: [16]u8, path: []const u8) !void {
+    const outputs = rig.runOf(task_id, run_id).outputs.items;
+    errdefer std.debug.print("run {d}, to be at {s}, has {d}\n", .{ run_id, path, outputs.len });
+    try std.testing.expectEqual(1, outputs.len);
+    try std.testing.expectEqualStrings(path, outputs[0].locator);
+    try std.testing.expectEqual(id, outputs[0].id);
+}
+
+test "what a shared Task made stays with the turn that made it, whatever becomes of the files, through a stay elsewhere, an edit and a restart" {
+    var rig: Rig = undefined;
+    try rig.init();
+    var studio: Studio = Studio.init(rig.root) catch |err| {
+        rig.deinit();
+        return err;
+    };
+    defer studio.deinit();
+    defer rig.deinit();
+    Studio.main_thread = std.Thread.getCurrentId();
+    rig.studio = &studio;
+    try rig.restart();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.host.control.watchShared(task_id, &.{});
+    // The picture, the sound and the film, each by the turn that makes it.
+    var runs: [3]u64 = undefined;
+    var ids: [3][16]u8 = undefined;
+    var paths: [3][]u8 = @splat(&.{});
+    defer for (paths) |path| allocator.free(path);
+    const makes = struct {
+        fn turn(of: *Rig, task: u64, text: []const u8, tool: []const u8, run: *u64, output: *[16]u8, path: *[]u8) !void {
+            try of.provider.call(tool, "{\"prompt\":\"Something small and red.\"}");
+            try of.say(task, text);
+            run.* = Rig.latestRun(of.task(task));
+            const outputs = of.runOf(task, run.*).outputs.items;
+            try std.testing.expectEqual(1, outputs.len);
+            output.* = outputs[0].id;
+            path.* = try allocator.dupe(u8, outputs[0].locator);
+        }
+    };
+    try makes.turn(&rig, task_id, "Turn 01", "GenerateImage", &runs[0], &ids[0], &paths[0]);
+    try makes.turn(&rig, task_id, "Turn 02", "GenerateAudio", &runs[1], &ids[1], &paths[1]);
+    const ours = rig.binding(task_id).?.own.?.count;
+
+    // While the other application goes on, the picture gets another name and
+    // the sound is deleted.
+    var metacodes = try rig.startElsewhere();
+    defer metacodes.deinit();
+    try rig.takeElsewhere(&metacodes, &id);
+    try metacodes.run(1, "Turn 03");
+    var workspace = try rig.dir.openDir(io, "workspace", .{});
+    defer workspace.close(io);
+    try workspace.rename(paths[0], workspace, "generated-images/menu.png", io);
+    try workspace.deleteFile(io, paths[1]);
+    _ = try rig.watch(task_id, Rig.canTakeOver);
+    try rig.takeBack(&metacodes, task_id);
+    const theirs: shared_session.Segment = .{ .after_run_id = runs[1], .first_message = ours, .last_message = ours + 1, .kind = .metacodes };
+
+    // MetaWork's next turn ends, and looks after the files of all before it.
+    try makes.turn(&rig, task_id, "Turn 04", "GenerateVideo", &runs[2], &ids[2], &paths[2]);
+    try expectMade(&rig, task_id, runs[0], ids[0], "generated-images/menu.png");
+    // Nothing earlier is given up, also when its file is nowhere.
+    try expectMade(&rig, task_id, runs[1], ids[1], paths[1]);
+    try std.testing.expectEqualDeep(@as([]const shared_session.Segment, &.{theirs}), @as([]const shared_session.Segment, rig.task(task_id).durable.foreign_segments.items));
+    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02", "Turn 03", "Turn 04" });
+    try metacodes.finish();
+
+    // The turn after theirs is said in other words. The film stays with the turn
+    // that made it, which is no longer shown, and the new one has nothing.
+    try workspace.rename("generated-images/menu.png", workspace, "generated-images/last.png", io);
+    const edited = try rig.edit(task_id, runs[2], "Turn 05");
+    try rig.untilRead(task_id);
+    for ([_]bool{ false, true }) |restarted| {
+        errdefer std.debug.print("restarted: {}\n", .{restarted});
+        if (restarted) try rig.restart();
+        try expectMade(&rig, task_id, runs[0], ids[0], "generated-images/last.png");
+        try expectMade(&rig, task_id, runs[1], ids[1], paths[1]);
+        try expectMade(&rig, task_id, runs[2], ids[2], paths[2]);
+        try std.testing.expectEqual(0, rig.runOf(task_id, edited).outputs.items.len);
+        try std.testing.expectEqualDeep(@as([]const shared_session.Segment, &.{theirs}), @as([]const shared_session.Segment, rig.task(task_id).durable.foreign_segments.items));
+        try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02", "Turn 03", "Turn 05" });
     }
 }
 

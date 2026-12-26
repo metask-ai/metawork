@@ -2,12 +2,17 @@ import { useEffect, useState, type RefObject } from "react";
 import type { FilePreview, FileTarget } from "../../contracts/contracts.ts";
 import { previewNotInline, type FilePreviewLoader } from "./reply-files.ts";
 
-/** One read of a video or audio file: the file, and the content it is of. */
+/** One read of a video or audio file: the file, where it is, and the content. */
 export function playbackId(item: {
   target: FileTarget;
+  displayPath: string;
   contentVersion?: string | null;
 }): string {
-  return JSON.stringify([item.target, item.contentVersion ?? null]);
+  return JSON.stringify([
+    item.target,
+    item.displayPath,
+    item.contentVersion ?? null,
+  ]);
 }
 
 export function useVisible(

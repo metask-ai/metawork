@@ -1216,7 +1216,7 @@ test "shared sessions: whether new Tasks are shared is the person's to say, and 
         if (local) try testing.expectEqualStrings(decision.directoryNames().shown().?, off.path.?) else try testing.expect(off.path == null);
         try testing.expectEqual(local, Decision.settleShared(decision) != null);
         try testing.expectEqual(local, Decision.watchedRoot(decision) != null);
-        if (local) try testing.expectEqualStrings(off.path.?, ForNewTasks.directory(&sharing).named.?);
+        if (Decision.settleShared(decision)) |handed| try testing.expectEqualStrings(handed.given, ForNewTasks.directory(&sharing).named.?);
         // Turned on, what was found out counts, from the next Task on.
         try store.commit(.{ .share_new_tasks = true });
         try testing.expectEqual(local, ForNewTasks.root(&sharing) != null);

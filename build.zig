@@ -862,6 +862,11 @@ pub fn build(b: *std.Build) void {
             });
             b.step("test-product-ownership", "Run the Product ownership type guards (G1, G6, G7) and characterization tables").dependOn(&b.addRunArtifact(ownership).step);
         }
+        if (spec.root_module == test_modules.output_file) {
+            const output_file_step = b.step("test-output-file", "Run Workspace output file tests, and what the end of a Run makes of missing ones");
+            output_file_step.dependOn(&b.addRunArtifact(tests).step);
+            output_file_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "metawork-app-file-delivery", .root_module = test_modules.app, .filters = &.{"Application file delivery"} })).step);
+        }
         if (spec.root_module == test_modules.image_output)
             b.step("test-image-output", "Run Workspace image output tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.metawork_oauth_loopback_transport)

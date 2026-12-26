@@ -194,6 +194,41 @@ test("an image no generation made joins where it was registered", () => {
   ]);
 });
 
+test("a renamed image stays in the tile of the call that made it, and a deleted one leaves none", () => {
+  // The file a call saved and its output have one identity.
+  const calls = [2, 3, 4, 5].map((order) =>
+    mediaCall(
+      generation(order, "saved", {
+        fileRefs: [
+          {
+            id: `out-${order}`,
+            title: "",
+            displayPath: `generated-images/${order}.png`,
+          },
+        ],
+      }),
+    ),
+  );
+  // They finished in another order than they started.
+  const saved = [generated(5, 6), generated(3, 7), generated(2, 8)];
+  const tiles = ["call:2=out-2", "call:3=out-3", "call:5=out-5"];
+  assert.deepEqual(tileLabels(mediaTiles(saved, calls, true)), tiles);
+  const renamed = saved.map((item) =>
+    item.id === "out-5"
+      ? item
+      : { ...item, displayPath: `menu/${item.id}.png` },
+  );
+  assert.deepEqual(tileLabels(mediaTiles(renamed, calls, true)), tiles);
+  // While the turn works its new name, shown by the model, is a file more.
+  const shown = [...saved, image("shown", "menu/2.png", 9)];
+  assert.deepEqual(tileLabels(mediaTiles(shown, calls.slice(0, 2), false)), [
+    "call:2=out-2",
+    "call:3=out-3",
+    "output:out-5=out-5",
+    "output:shown=shown",
+  ]);
+});
+
 test("a failed or stopped generation says why while the turn works, and leaves no tile once it ended", () => {
   const calls = [
     mediaCall(generation(2, "saved")),
