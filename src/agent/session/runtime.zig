@@ -526,6 +526,7 @@ pub const Runtime = struct {
     /// Whether this Runtime was given the shared sessions directory. Without
     /// it AgentCore would save a Session wherever the environment says.
     shares_sessions: bool = false,
+    large_copy_bytes: u64 = checkpoint.large_copy_bytes,
     /// That directory, as AgentCore was given it: where it really is, never a
     /// link to it. Whether it is there is judged by this path alone.
     shared_directory: ?[]u8 = null,
@@ -795,6 +796,7 @@ pub const Runtime = struct {
             .log_sink = limits.log_sink,
             .permission_rules = permission_rules,
             .shares_sessions = limits.shared_sessions != null,
+            .large_copy_bytes = limits.large_copy_bytes,
             .shared_directory = shared_directory,
             .image_test = image_test,
             .image_budget = .{ .limit = if (image_test) |options| options.limits.memory_bytes else image.production_limits.memory_bytes },

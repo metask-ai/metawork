@@ -43,6 +43,9 @@ pub const Remote = union(enum) {
     handing_over: ?facts.ProductName,
     held: facts.Holder,
     deleted,
+    /// It is there, nobody has it, and nobody can open it any more
+    /// (`facts.max_copy_bytes`).
+    too_large,
     root: facts.RootProblem,
     newer_format,
 };
@@ -156,7 +159,11 @@ pub const Syncing = struct {
     };
 };
 
-pub const LetGo = enum { requested, idle, capacity, model_change, archive, quit };
+pub const LetGo = enum { requested, idle, capacity, model_change, archive, large_copy, quit };
+
+/// What became of leaving the shared copy: the history has it, nobody can tell
+/// yet, or the Task stays shared.
+pub const Leaving = enum { left, later, stays };
 
 pub const Yielding = struct {
     cause: LetGo,
@@ -293,6 +300,9 @@ pub const Action = union(enum) {
     /// A new Task cannot be created in the shared folder. Clear its id, tell
     /// it once, and send the message as an unshared Task does.
     stop_sharing: ?MessageId,
+    /// Let go of as this version, because it got too large. Go on in MetaWork
+    /// alone where nothing is forgotten by that, and answer with `unshared`.
+    leave_sharing: ContentId,
 };
 
 pub const ReturnedMessage = struct {
@@ -471,6 +481,10 @@ fn stepViewer(state: *State, viewer: *Viewer, event: Event, now_ms: i64, out: *A
                     viewer.remote = .deleted;
                     failOpen(viewer, .none, out);
                 },
+                .too_large => {
+                    viewer.remote = .too_large;
+                    failOpen(viewer, .none, out);
+                },
                 .root => |problem| {
                     viewer.remote = .{ .root = problem };
                     failOpen(viewer, .none, out);
@@ -579,7 +593,7 @@ fn observe(viewer: *Viewer, observation: facts.Observation, now_ms: i64, out: *A
                 viewer.shown = facts.never_saved;
                 viewer.shown_hint = present.hint;
             }
-            if (viewer.opening == null and !isCurrent(viewer)) out.add(.read);
+            if (viewer.opening == null and !isCurrent(viewer) and present.hint.bytes <= facts.max_copy_bytes) out.add(.read);
         },
         .not_created => {
             viewer.shown = facts.never_saved;
@@ -638,7 +652,7 @@ fn observe(viewer: *Viewer, observation: facts.Observation, now_ms: i64, out: *A
             if (request.last_look) refuse(viewer, .no_response, out);
         },
         .handing_over => refuse(viewer, .request_pending, out),
-        .unobserved, .deleted, .root, .newer_format => {
+        .unobserved, .deleted, .too_large, .root, .newer_format => {
             out.add(.{ .withdraw_request = request.id });
             viewer.takeover = .none;
         },
@@ -662,6 +676,7 @@ pub fn observationOf(viewer: *const Viewer, published: bool) facts.Observation {
     return switch (viewer.remote) {
         .unobserved => if (published) .{ .present = .{ .hint = hint } } else .not_created,
         .free => if (published or hint.messages != 0 or hint.bytes != 0) .{ .present = .{ .hint = hint } } else .not_created,
+        .too_large => .{ .present = .{ .hint = hint } },
         .held => |holder| .{ .present = .{ .holder = holder, .hint = hint } },
         .handing_over => |product| .{ .present = .{ .request = .{ .id = @splat('0'), .product = product }, .hint = hint } },
         .deleted => .deleted,
@@ -681,7 +696,8 @@ pub fn remoteOf(observation: facts.Observation) Remote {
             if (!present.format_supported) return .newer_format;
             if (present.holder) |holder| return .{ .held = holder };
             if (present.request) |request| if (!request.mine) return .{ .handing_over = request.product };
-            return .free;
+            // Whoever has it open goes on; once it is let go nobody opens it.
+            return if (present.hint.bytes > facts.max_copy_bytes) .too_large else .free;
         },
     };
 }
@@ -972,6 +988,9 @@ fn stepYielding(state: *State, writer: *Writer, yielding: *Yielding, event: Even
                 return;
             }
             const was = yielding.*;
+            // Not for somebody who asked: the conversation is theirs now, and
+            // gets another turn here before it is asked about again.
+            if (was.cause == .large_copy) if (was.shown) |shown| out.add(.{ .leave_sharing = shown });
             state.* = .{ .viewer = .{
                 .shown = was.shown,
                 .shown_hint = was.shown_hint,
@@ -1009,7 +1028,7 @@ fn loseSession(state: *State, writer: *Writer, out: *Actions) void {
 }
 
 /// The state codes of the design, one per thing the user can see.
-pub const Code = enum { closed, free, held_idle, held_busy, held_unsupported, handing_over, requesting, deleted, unavailable, syncing, idle, busy, yielding };
+pub const Code = enum { closed, free, held_idle, held_busy, held_unsupported, handing_over, requesting, deleted, too_large, unavailable, syncing, idle, busy, yielding };
 
 pub fn codeOf(state: State) Code {
     return switch (state) {
@@ -1029,6 +1048,7 @@ pub fn codeOfRemote(remote: Remote) Code {
         .free => .free,
         .handing_over => .handing_over,
         .deleted => .deleted,
+        .too_large => .too_large,
         .unobserved, .root => .unavailable,
         .newer_format => .held_unsupported,
         .held => |holder| {
@@ -1064,7 +1084,8 @@ pub fn controlsOf(state: State, now_ms: i64) Controls {
                     else => null,
                 },
                 .rename = change,
-                .archive = change,
+                // AgentCore marks one without reading it, however large it is.
+                .archive = change or (viewer.remote == .too_large and isSettled(viewer, now_ms)),
                 // One that is not there takes nothing with it, whether or not
                 // AgentCore can say that somebody deleted it.
                 .delete = change or viewer.remote == .deleted or std.meta.eql(viewer.remote, .{ .root = .emptied }),
@@ -1100,8 +1121,13 @@ pub fn isCurrent(viewer: *const Viewer) bool {
 }
 
 fn canChange(viewer: *const Viewer, now_ms: i64) bool {
+    return viewer.remote == .free and isSettled(viewer, now_ms);
+}
+
+/// Nothing is under way with it, and the last look still stands.
+fn isSettled(viewer: *const Viewer, now_ms: i64) bool {
     if (viewer.takeover == .asking or viewer.takeover == .requesting) return false;
-    return viewer.remote == .free and !viewer.format_refused and viewer.opening == null and !isStale(viewer, now_ms);
+    return !viewer.format_refused and viewer.opening == null and !isStale(viewer, now_ms);
 }
 
 fn canSend(viewer: *const Viewer, now_ms: i64) bool {
@@ -1198,6 +1224,12 @@ fn seen(holder: ?facts.Holder) facts.Observation {
     return .{ .present = .{ .holder = holder, .hint = test_hint } };
 }
 
+fn tooLarge(holder: ?facts.Holder) facts.Observation {
+    var large = seen(holder);
+    large.present.hint.bytes = facts.max_copy_bytes + 1;
+    return large;
+}
+
 fn busyWith(reason: facts.BusyReason) facts.Holder {
     var holder = other;
     holder.phase = .{ .busy = reason };
@@ -1229,6 +1261,9 @@ test "a look decides the state and what may be started" {
         .{ .observation = .{ .present = .{ .hint = test_hint, .request = .{ .id = request_id, .mine = true } } }, .code = .free, .controls = .{ .send = true, .rename = true, .archive = true, .delete = true, .change = true, .copy = true } },
         .{ .observation = .{ .present = .{ .hint = test_hint, .format_supported = false } }, .code = .held_unsupported, .controls = locked },
         .{ .observation = .deleted, .code = .deleted, .controls = .{ .delete = true } },
+        // Whoever has it open goes on with it, however large it is.
+        .{ .observation = tooLarge(null), .code = .too_large, .controls = .{ .archive = true, .copy = true } },
+        .{ .observation = tooLarge(other), .code = .held_idle, .controls = .{ .take_over = true, .copy = true } },
         // Nothing is removed while the folder itself is the problem.
         .{ .observation = .{ .root = .unavailable }, .code = .unavailable, .controls = locked },
         .{ .observation = .{ .root = .moved }, .code = .unavailable, .controls = locked },
@@ -1527,6 +1562,7 @@ test "taking over ends in an open session, or in a withdrawn request" {
         .{ .observation = seen(busyWith(.awaiting_user)), .refusal = .awaiting_user },
         .{ .observation = .{ .present = .{ .hint = test_hint, .request = .{ .id = @splat('f') } } }, .refusal = .request_pending },
         .{ .observation = .deleted, .refusal = null },
+        .{ .observation = tooLarge(null), .refusal = null },
         .{ .observation = .{ .root = .unavailable }, .refusal = null },
     }) |case| {
         var walk = try Walk.requesting();
@@ -1732,6 +1768,38 @@ test "a yield that is not ready goes back to where it came from" {
     try walk.send(.{ .yield_answered = .{ .ready = .{ .content_id = version("8:a:b") } } }, &.{.{ .close_session = version("8:a:b") }});
     try walk.send(.{ .release_failed = .{ .usable = true } }, &.{.abort_yield});
     try walk.expect(.idle);
+}
+
+test "one let go because it got too large asks to go on alone, and one somebody asked for does not" {
+    const asked: facts.Request = .{ .id = request_id, .product = metacodes };
+    const let_go = version("50331648:a:b");
+    const Case = struct { event: Event, request: ?RequestId = null, expected: []const Action, code: Code = .free };
+    for ([_]Case{
+        .{ .event = .{ .let_go = .large_copy }, .expected = &.{ .{ .leave_sharing = let_go }, .look } },
+        .{ .event = .{ .requested = asked }, .request = request_id, .expected = &.{.look}, .code = .handing_over },
+        .{ .event = .{ .let_go = .capacity }, .expected = &.{.look} },
+        .{ .event = .{ .let_go = .model_change }, .expected = &.{.look} },
+        .{ .event = .{ .let_go = .archive }, .expected = &.{.look} },
+    }) |case| {
+        errdefer std.debug.print("{any}\n", .{case.event});
+        var walk = try Walk.idle();
+        try walk.send(case.event, &.{.{ .prepare_yield = case.request }});
+        try walk.send(.{ .yield_answered = .{ .ready = .{ .content_id = let_go, .hint = test_hint } } }, &.{.{ .close_session = let_go }});
+        try walk.send(.released, case.expected);
+        try walk.expect(case.code);
+    }
+    // AgentCore keeps it: nothing changes.
+    var walk = try Walk.idle();
+    try walk.send(.{ .let_go = .large_copy }, &.{.{ .prepare_yield = null }});
+    try walk.send(.{ .yield_answered = .{ .refused = .background_job } }, &.{});
+    try walk.expect(.busy);
+    // Quitting goes before it.
+    walk = try Walk.idle();
+    try walk.send(.{ .let_go = .large_copy }, &.{.{ .prepare_yield = null }});
+    try walk.send(.quit, &.{});
+    try walk.send(.{ .yield_answered = .{ .ready = .{ .content_id = let_go } } }, &.{.{ .close_session = let_go }});
+    try walk.send(.released, &.{});
+    try walk.expect(.closed);
 }
 
 test "two idle minutes let the session go, and retry_later does not start them over" {

@@ -13741,6 +13741,14 @@ test "a snapshot says why the execution process will not run, and nothing of it 
     control.setExecutionStatusPort(null);
 }
 
+/// The one field of `snapshot` that says whether new Tasks are shared, as an
+/// object of its own, the next in a list.
+fn writeToldOfSharing(writer: *std.Io.Writer, snapshot: []const u8) !void {
+    const from = std.mem.indexOf(u8, snapshot, "\"newTasksShared\":") orelse std.mem.indexOf(u8, snapshot, "\"newTasksNotShared\":") orelse return error.NothingTold;
+    const to = std.mem.indexOfScalarPos(u8, snapshot, from, '}').? + 1;
+    try writer.print("{s}{{{s}}}", .{ if (writer.end == 0) "[" else ",", snapshot[from..to] });
+}
+
 test "a snapshot says why new Tasks are not shared only while there is something to show" {
     const Shared = struct {
         fn root(_: *anyopaque) ?[]const u8 {
@@ -13826,6 +13834,22 @@ test "a snapshot says why new Tasks are not shared only while there is something
         try std.testing.expect(std.mem.indexOf(u8, snapshot, "newTasksShared") == null);
         try std.testing.expect(std.mem.indexOf(u8, snapshot, field) != null);
     }
+    // Every word of it as the Renderer's own test reads it.
+    var written: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer written.deinit();
+    const place = "/home/u/.metask/sessions";
+    for (std.enums.values(NewTasksNotShared.Reason)) |reason| {
+        control.setSharedFolder(.{ .reason = reason, .path = place }, .usable, .{ .named = place, .real = place });
+        try writeToldOfSharing(&written.writer, try control.writeAggregateFixture(&storage));
+    }
+    control.setSharedFolder(.{ .reason = .no_home, .path = null }, .usable, .{});
+    try writeToldOfSharing(&written.writer, try control.writeAggregateFixture(&storage));
+    for ([_][]const u8{ place, "/share/SECRET-KEY" }) |path| {
+        control.setSharedFolder(null, .usable, .{ .named = path, .real = path });
+        try writeToldOfSharing(&written.writer, try control.writeAggregateFixture(&storage));
+    }
+    try written.writer.writeByte(']');
+    try std.testing.expectEqualStrings(std.mem.trim(u8, contract_fixture.shared_folder, "\r\n"), written.written());
     // Not even where it is told of when the path holds a credential.
     control.setSharedFolder(null, .usable, .{ .named = "/share/SECRET-KEY", .real = "/share/SECRET-KEY" });
     try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), "\"newTasksShared\":{\"path\":null}") != null);
@@ -14596,6 +14620,9 @@ test "explicit Task history recovery is revision bound and preserves live Produc
     try std.testing.expectEqualStrings(title_before, control.testTaskSlots()[0].?.durable.title);
     try std.testing.expect(control.canCreateTask());
     try std.testing.expect(control.taskHistoryRecoveryAvailable());
+    var storage: [contract_fixture.snapshot.len + 1024]u8 = undefined;
+    const told = std.mem.trim(u8, contract_fixture.history_unconfirmed, "{}\r\n");
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), told) != null);
 
     persistence.result = .committed;
     persistence.resolution_result = .committed;

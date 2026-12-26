@@ -1365,6 +1365,10 @@ pub const CheckpointCandidate = struct {
     compact_boundary: u64 = 0,
     /// The shared copy at the export, for the Task to take down.
     shared_copy: ?SharedCopyReading = null,
+    /// It has all of that version, which is too large to be gone on with. Only
+    /// that: every Run in memory has room for a candidate, and the Task takes
+    /// the version down (`Task.large_copy`).
+    copy_is_large: bool = false,
     metrics: struct {
         chunk_count: u64,
         export_duration_ns: i128,
@@ -2518,6 +2522,16 @@ pub const Task = struct {
     /// It shares nothing any more, and nobody asked for that: its session could
     /// not be made. Told until it is dismissed.
     sharing_ended: bool = false,
+    /// The version of the shared copy that is too large to be gone on with and
+    /// that the last checkpoint was exported with. Only this launch has seen
+    /// that: after a start a checkpoint may be missing though the history names
+    /// the version, or what others wrote may have come in since.
+    large_copy: ?sharing.ContentId = null,
+    /// AgentCore let go of that very version, and the history is to take that
+    /// the Task leaves it. Until that is settled nothing opens or changes it.
+    leaves_large_copy: bool = false,
+    /// It shares nothing any more because of that. Told until it is dismissed.
+    sharing_outgrown: bool = false,
 
     /// Its arguments wait for Control, which writes the card's
     /// presentation and the reviewer's Host facts from Schedule's own

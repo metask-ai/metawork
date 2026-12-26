@@ -18,6 +18,8 @@ const task_state = @import("product_task_state");
 const task_deletion = @import("product_task_deletion");
 const task_policy = @import("product_task_policy");
 const sharing = @import("product_task_sharing");
+const shared_session = task_state.shared_session;
+const sharing_runtime = @import("sharing_runtime.zig");
 const runtime_module = @import("runtime.zig");
 const Runtime = runtime_module.Runtime;
 const find = runtime_module.findTask;
@@ -91,6 +93,7 @@ fn whyNow(task: *const Task) manage.Why {
             .deleted => .deleted,
             .root => |problem| manage.whyRoot(problem),
             .newer_format => .newer_format,
+            .too_large => .failed,
             .free => .busy,
         },
     };
@@ -171,7 +174,7 @@ pub fn prepareNext(self: *Runtime, now_ms: i64) ?Prepared {
     for (self.tasks) |entry| {
         const task = entry orelse continue;
         const binding = task.durable.shared.bindingConst() orelse continue;
-        if (task.shared_progress.asking != null or task.read_only_history != null) continue;
+        if (task.shared_progress.asking != null or task.read_only_history != null or task.leaves_large_copy) continue;
         const change = nextChange(task, now_ms) orelse continue;
         const prepared = prepare(self, task, binding, change) catch return null;
         task.shared_progress.asking = .{ .serial = prepared.serial, .change = switch (change) {
@@ -525,15 +528,74 @@ fn record(self: *Runtime, task: *Task, title: []const u8) bool {
     return true;
 }
 
-/// The user keeps a Task whose shared copy was deleted elsewhere. False, and
-/// nothing changed, unless this one session is known to be gone.
+/// The user keeps a Task whose shared copy was deleted elsewhere, or can be
+/// opened by nobody any more. False, and nothing changed, unless this one
+/// session is known to be so.
 pub fn keepUnshared(self: *Runtime, task_id: u64) bool {
     const task = find(self, task_id) orelse return false;
-    const gone = task.sharing == .viewer and task.sharing.viewer.remote == .deleted;
-    if (!gone or task.deletion != .idle or task.shared_progress.asking != null) return false;
-    if (!task.durable.shared.detach(self.allocator, .absent, true)) return false;
+    if (task.sharing != .viewer) return false;
+    return switch (task.sharing.viewer.remote) {
+        .deleted => detach(self, task, .absent),
+        .too_large => sharing_runtime.checkpointUsable(task) and detach(self, task, .present),
+        else => false,
+    };
+}
+
+/// The Task goes on in MetaWork alone, from its checkpoint, before its shared
+/// copy gets too large for anybody to open. AgentCore has let go of it as
+/// `let_go_as`. False, and nothing changes, unless the checkpoint is known to
+/// have been exported with that very version: what it lacked would be forgotten
+/// for good. It has not left yet: `beginLeavingShared` is next, and nothing
+/// opens the conversation before that is settled.
+pub fn leaveLargeCopy(self: *Runtime, task_id: u64, let_go_as: ContentId) bool {
+    const task = find(self, task_id) orelse return false;
+    const exported = task.large_copy orelse return false;
+    task.large_copy = null;
+    task.leaves_large_copy = std.mem.eql(u8, exported.slice(), let_go_as.slice());
+    return task.leaves_large_copy;
+}
+
+/// The Task is as it will be once it has left its shared copy, for the history
+/// to take. The binding is the caller's until `finishLeavingShared`, right
+/// after. Null where it stays shared: something came in between, or the
+/// checkpoint cannot take the place of the copy.
+pub fn beginLeavingShared(self: *Runtime, task_id: u64) ?shared_session.Binding {
+    const task = find(self, task_id) orelse return null;
+    if (!task.leaves_large_copy) return null;
+    task.leaves_large_copy = false;
+    const viewer = if (task.sharing == .viewer) &task.sharing.viewer else return null;
+    // Somebody else has it, or wrote in it since.
+    if (viewer.opening != null or viewer.remote != .free or !std.meta.eql(viewer.disk_hint, viewer.shown_hint)) return null;
+    if (task.deletion != .idle or task.shared_progress.asking != null) return null;
+    if (!sharing_runtime.checkpointUsable(task) or !sharing_runtime.allSaved(task)) return null;
+    return task.durable.shared.leave();
+}
+
+/// `left`: the history has it. The copy stays as it is, for MetaCodes to go on
+/// with. `later`: nobody can tell yet, or the history is busy; it is asked
+/// again. `stays`: the history does not take it, and the next turn tries again.
+pub fn finishLeavingShared(self: *Runtime, task_id: u64, binding: shared_session.Binding, outcome: sharing.machine.Leaving) void {
+    const task = find(self, task_id).?;
+    if (outcome == .left) {
+        var gone = binding;
+        gone.deinit(self.allocator);
+        task.sharing_outgrown = true;
+        return sharesNothing(self, task);
+    }
+    task.durable.shared = .{ .shared = binding };
+    task.leaves_large_copy = outcome == .later;
+}
+
+fn detach(self: *Runtime, task: *Task, presence: shared_session.Presence) bool {
+    if (task.deletion != .idle or task.shared_progress.asking != null) return false;
+    if (!task.durable.shared.detach(self.allocator, presence, true)) return false;
+    sharesNothing(self, task);
+    return true;
+}
+
+fn sharesNothing(self: *Runtime, task: *Task) void {
     // What was still to go back into the input stays where it is from now on.
     for (task.durable.runs) |*entry| if (entry.*) |*run| if (run.refusedInput() != null) self.releaseUnsentInput(run);
     task.shared_progress = .{};
-    return true;
+    task.shared_tail = null;
 }

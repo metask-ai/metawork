@@ -145,7 +145,7 @@ fn addRemote(shown: *Shown, remote: machine.Remote) void {
         .handing_over => |product| shown.product = .of(product),
         .root => |problem| shown.root = problem,
         .newer_format => shown.newer_format = true,
-        .unobserved, .free, .deleted => {},
+        .unobserved, .free, .deleted, .too_large => {},
     }
 }
 

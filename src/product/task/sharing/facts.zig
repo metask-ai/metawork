@@ -105,6 +105,10 @@ pub const Refusal = enum {
 
 pub const Reply = struct { id: RequestId, reason: Refusal };
 
+/// AgentCore reads no saved conversation larger than this, whoever asks and
+/// whatever for. It writes one all the same.
+pub const max_copy_bytes: u64 = 128 * 1024 * 1024;
+
 /// Cheap signs that the conversation changed. They start a read; they prove
 /// nothing.
 pub const Hint = struct {

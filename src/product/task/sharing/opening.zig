@@ -47,6 +47,9 @@ pub const PlanFacts = struct {
     all_saved: bool = false,
     /// The user chose the shared copy over a checkpoint that cannot be used.
     from_copy: bool = false,
+    /// The checkpoint was exported for a Session that saves nothing, since the
+    /// copy had got too large by then. AgentCore binds none of those to a copy.
+    unbound: bool = false,
     /// The Task has a Run, or something of it was saved there. False also says
     /// that nothing is lost when it goes on without sharing.
     begun: bool = true,
@@ -63,6 +66,7 @@ pub const Plan = union(enum) {
     handing_over,
     newer_format,
     deleted,
+    too_large,
     root: facts.RootProblem,
     deleting,
 };
@@ -85,9 +89,10 @@ fn choose(input: PlanFacts, binding: *const shared_session.Binding) Plan {
     if (!present.format_supported) return .newer_format;
     if (present.holder != null) return .in_use;
     if (present.request) |request| if (!request.mine) return .handing_over;
+    if (present.hint.bytes > facts.max_copy_bytes) return .too_large;
     // A directory with only a lock file is a session that was never made.
     if (!binding.published and present.hint.messages == 0 and present.hint.bytes == 0) return .{ .open = unmade(input) };
-    if (!input.has_checkpoint or input.from_copy) return .{ .open = .init(.transcript, binding.published) };
+    if (!input.has_checkpoint or input.from_copy or (input.unbound and input.all_saved)) return .{ .open = .init(.transcript, binding.published) };
     // The checkpoint would be refused, so the call is saved. With something of
     // MetaWork's own unsaved, only AgentCore can tell whether it still fits.
     if (input.all_saved) if (binding.own) |own|
@@ -250,6 +255,7 @@ test "the stored binding, the checkpoint and one look decide the way" {
         checkpoint: bool = true,
         saved: bool = true,
         from_copy: bool = false,
+        unbound: bool = false,
         observation: facts.Observation = .{ .present = .{ .hint = .{ .messages = 4, .bytes = 400 } } },
         shown: ?[]const u8 = "4:a:b",
         expected: Expected,
@@ -262,6 +268,12 @@ test "the stored binding, the checkpoint and one look decide the way" {
         .{ .name = "another version, but something unsaved", .shown = "6:c:d", .saved = false, .expected = .{ .way = .checkpoint } },
         .{ .name = "the user chose the shared copy", .saved = false, .from_copy = true, .expected = .{ .way = .transcript } },
         .{ .name = "no checkpoint", .checkpoint = false, .expected = .{ .way = .transcript } },
+        .{ .name = "a checkpoint for no copy", .unbound = true, .expected = .{ .way = .transcript } },
+        // A turn that could not be saved is in the checkpoint alone.
+        .{ .name = "a large copy, but something unsaved", .unbound = true, .saved = false, .expected = .{ .way = .checkpoint } },
+        .{ .name = "as large as can be read", .observation = .{ .present = .{ .hint = .{ .messages = 4, .bytes = facts.max_copy_bytes } } }, .expected = .{ .way = .checkpoint } },
+        .{ .name = "larger than can be read", .observation = .{ .present = .{ .hint = .{ .messages = 4, .bytes = facts.max_copy_bytes + 1 } } }, .expected = .{ .plan = .too_large } },
+        .{ .name = "larger than can be read, held", .observation = .{ .present = .{ .holder = .{}, .hint = .{ .messages = 4, .bytes = facts.max_copy_bytes + 1 } } }, .expected = .{ .plan = .in_use } },
         .{ .name = "never made", .published = false, .observation = .not_created, .own = null, .checkpoint = false, .expected = .{ .way = .fresh } },
         .{ .name = "made, nothing saved", .published = false, .observation = .{ .present = .{} }, .own = null, .checkpoint = false, .expected = .{ .way = .fresh } },
         // The first turn could not be saved, and only the checkpoint has it.
@@ -288,6 +300,7 @@ test "the stored binding, the checkpoint and one look decide the way" {
             .has_checkpoint = case.checkpoint,
             .all_saved = case.saved,
             .from_copy = case.from_copy,
+            .unbound = case.unbound,
             .observation = case.observation,
             .shown = if (case.shown) |text| facts.ContentId.of(text) else null,
         });
@@ -311,8 +324,8 @@ test "a Task without a binding is not this module's, whatever is seen" {
 // decision here cannot even be asked with it.
 test "whether new Tasks are shared does not reach a Task that is" {
     const names = std.meta.fieldNames(PlanFacts);
-    try testing.expectEqual(7, names.len);
-    for (names, [_][]const u8{ "binding", "has_checkpoint", "all_saved", "from_copy", "begun", "observation", "shown" }) |name, expected|
+    try testing.expectEqual(8, names.len);
+    for (names, [_][]const u8{ "binding", "has_checkpoint", "all_saved", "from_copy", "unbound", "begun", "observation", "shown" }) |name, expected|
         try testing.expectEqualStrings(expected, name);
 }
 

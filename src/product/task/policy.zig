@@ -2527,6 +2527,15 @@ pub fn checkpointMatchesCurrentHistory(
     };
 }
 
+/// The stored checkpoint is there, whole, the one the history names, and of
+/// the conversation the Task shares.
+pub fn sharedCheckpointUsable(task: *const task_state.Task) bool {
+    const record = task.durable.checkpoint orelse return false;
+    const binding = task.durable.shared.bindingConst() orelse return false;
+    if (!std.mem.eql(u8, record.session.logical_session_id, &binding.session_id)) return false;
+    return task.durable.checkpoint_anchor == .available and checkpointMatchesCurrentHistory(task, record);
+}
+
 pub fn foldTerminalDisposition(
     task: *task_state.Task,
     disposition: agent.SessionDisposition,

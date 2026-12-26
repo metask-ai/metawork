@@ -2960,6 +2960,10 @@ export const zhCN: Record<MessageId, string> = {
   "shared.lost_race": "{product} 刚刚开始使用这条会话，消息没有发出。",
   "shared.checking": "检查中…",
   "shared.deleted": "这条会话已在 {product} 里删除。",
+  "shared.too_large":
+    "这条对话的共享记录太大，MetaWork 和 MetaCodes 都打不开。可以改为只在 MetaWork 里继续，从上次保存的地方接着聊，助手不记得那之后的内容。",
+  "shared.too_large_no_point":
+    "这条对话的共享记录太大，MetaWork 和 MetaCodes 都打不开了。请新建任务继续，这里的内容仍然可以查看和复制。",
   "shared.newer_format":
     "这条会话是用更新的版本保存的。升级 MetaWork 后才能在这里继续。",
   "shared.root.unavailable":
@@ -2999,6 +3003,8 @@ export const zhCN: Record<MessageId, string> = {
   "shared.wakeups_confirm": "停掉循环并继续",
   "shared.placeholder.held": "正在 {product} 里使用，这里只能查看",
   "shared.placeholder.deleted": "这条会话已在 {product} 里删除",
+  "shared.placeholder.too_large":
+    "这条对话的共享记录太大，打不开。看上面的说明",
   "shared.placeholder.root": "共享会话目录不可用，暂时只能查看",
   "shared.placeholder.syncing": "正在载入最新内容，暂时不能发送",
   "shared.placeholder.closing": "正在收尾，稍后就能发送",
@@ -3006,12 +3012,19 @@ export const zhCN: Record<MessageId, string> = {
   "shared.row.running": "正在 {product} 里运行",
   "shared.row.open": "在 {product} 里打开着",
   "shared.row.deleted": "已在 {product} 里删除",
+  "shared.row.too_large": "共享记录太大，打不开",
   "shared.row.folder": "共享目录不可用",
   "shared.wakeups_ended": "定时循环已停止。",
   "shared.blocked": "正在 {product} 里使用，请先在这里继续",
   "shared.keep_unshared": "留作只在 MetaWork 的任务",
   "shared.delete_too": "从 MetaWork 也删除",
   "shared.ended": "共享会话没能建好，这条任务只保存在 MetaWork，可以照常继续。",
+  "shared.outgrown":
+    "这条对话很长了，以后只保存在 MetaWork，可以照常继续。之前的内容 MetaCodes 里还在。",
+  "shared.outgrown_theirs":
+    "在 MetaCodes 里写的部分请到那边查看，助手仍然记得。",
+  "shared.saved_here_only":
+    "这条任务只保存在 MetaWork，MetaCodes 里看不到新的内容。",
   "shared.from_copy": "从共享的对话记录恢复。",
   "shared.archive_refused.in_use":
     "没有归档：这条会话正在 {product} 里使用。等那边放开后再试。",
@@ -3030,7 +3043,8 @@ export const zhCN: Record<MessageId, string> = {
   "shared.messages.rewritten": "这条会话在别处回退过，下面是当前对话的内容。",
   "shared.messages.earlier": "更早的内容没有载入。",
   "shared.messages.unavailable": "这一段暂时无法显示。",
-  "shared.messages.gone": "这一段来自已删除的共享会话，无法显示。",
+  "shared.messages.gone":
+    "这一段是在 MetaCodes 里写的。这条任务现在只保存在 MetaWork，这里无法显示它的正文。",
   "shared.messages.image": "[图片]",
   "shared.messages.unknown": "[这一段无法显示]",
   "shared.messages.truncated": "内容较长，已截断",

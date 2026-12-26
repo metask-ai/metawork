@@ -927,6 +927,7 @@ fn postprocessCheckpoint(
             const chunk_count = success.checkpoint.chunk_count;
             const context_usage = success.description.context;
             const compact_boundary = success.description.compact_boundary;
+            const copy_is_large = success.copy_is_large;
             var candidate = state.CheckpointCandidate{
                 .context = context_usage,
                 .shared_copy = .from(resources.allocator, success.description.content_id, success.description.message_count),
@@ -938,6 +939,7 @@ fn postprocessCheckpoint(
                     context.binding_epoch,
                 ),
                 .compact_boundary = compact_boundary,
+                .copy_is_large = copy_is_large,
                 .metrics = .{ .chunk_count = chunk_count, .export_duration_ns = duration_ns },
             };
             outcome = undefined;

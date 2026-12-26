@@ -555,6 +555,8 @@ pub const Limits = struct {
     /// during Runtime creation. Null leaves AgentCore's own choice, which no
     /// Session without a transcript uses.
     shared_sessions: ?SharedSessions = null,
+    /// See `checkpoint.large_copy_bytes`. Less for a test alone.
+    large_copy_bytes: u64 = checkpoint.large_copy_bytes,
     /// Absolute path patterns no built-in Write or Edit may target, in
     /// AgentCore's path syntax after its filesystem-root anchor: `*` within
     /// one segment, `**` across segments. Every Session this Runtime opens
@@ -2491,13 +2493,17 @@ pub const Session = struct {
         self.state = .checkpointing;
         self.unlock();
 
+        // The copy is asked about before anything is exported: what a turn
+        // could not save there is in no other place but a `full` one.
+        const large = self.saved and if (self.savedVersion(raw_session)) |*version| (version.content_id.savedBytes() orelse 0) >= self.agent_runtime.large_copy_bytes else false;
         var outcome = checkpoint.create(
             self.agent_runtime.allocator,
             self.agent_runtime.api,
             raw_session,
             // A saved Session's own checkpoint has to be able to say which
-            // version of the saved copy it goes with.
-            if (self.saved) .full else .active,
+            // version of the saved copy it goes with. Once that is too large
+            // the Task goes on without it, and needs what it goes on from.
+            if (self.saved and !large) .full else .active,
             limits,
             sink,
             expected_last_run_id,
@@ -2511,6 +2517,7 @@ pub const Session = struct {
         // that whoever waits for the Session does not wait for a disk.
         if (self.saved and outcome == .failure and outcome.failure.disposition == .reusable and outcome.failure.reason != .cancelled)
             outcome.failure.saved_version = self.savedVersion(raw_session);
+        if (outcome == .success) outcome.success.copy_is_large = large;
 
         self.lock();
         if (outcome == .success) {

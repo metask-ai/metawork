@@ -1137,8 +1137,16 @@ test("a Task history that could not be read asks for a restart first, and offers
 test("while nobody can tell whether the last change was saved the notice says that messages wait, and offers to check again, not to replace", async (ctx) => {
   const app = await renderApp(ctx, {
     setup(snapshot) {
-      snapshot.capabilities.taskHistoryPersistenceHealth = "outcome_unknown";
-      snapshot.capabilities.taskHistoryRecoveryAvailable = true;
+      // As the Host writes it.
+      Object.assign(
+        snapshot.capabilities,
+        JSON.parse(
+          readFileSync(
+            "frontend/src/contracts/__fixtures__/history-unconfirmed.fixture",
+            "utf8",
+          ),
+        ),
+      );
     },
   });
   const notice = document.querySelector(".task-persistence-error");

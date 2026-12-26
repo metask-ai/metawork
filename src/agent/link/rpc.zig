@@ -978,6 +978,7 @@ pub fn outcomeToWire(value: *const checkpoint.Outcome) shapes.CheckpointOutcome 
             .checkpoint = success.checkpoint,
             .placement = success.placement,
             .description = descriptionToWire(&success.description),
+            .copy_is_large = success.copy_is_large,
         } },
         .failure => |failure| .{ .failure = failure },
     };

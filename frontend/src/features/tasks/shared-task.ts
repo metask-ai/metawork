@@ -129,6 +129,14 @@ export function sharedBanner(
         ],
         "warning",
       );
+    case "too_large":
+      return sharing.canKeep
+        ? say(
+            "shared.too_large",
+            [{ action: "keep_unshared", id: "shared.keep_unshared" }],
+            "warning",
+          )
+        : say("shared.too_large_no_point", [], "warning");
     case "syncing":
       return say("shared.syncing");
     case "closed":
@@ -270,6 +278,8 @@ export function sharedPlaceholder(
   switch (sharing.state) {
     case "deleted":
       return "shared.placeholder.deleted";
+    case "too_large":
+      return "shared.placeholder.too_large";
     case "syncing":
       return "shared.placeholder.syncing";
     case "idle":
@@ -328,6 +338,8 @@ export function sharedRowMark(
       return { mark: "open", label: "shared.row.open" };
     case "deleted":
       return { mark: "deleted", label: "shared.row.deleted" };
+    case "too_large":
+      return { mark: "folder", label: "shared.row.too_large" };
     case "unavailable":
       return { mark: "folder", label: "shared.row.folder" };
     default:
@@ -367,7 +379,14 @@ export function sharedSegmentShown(
   const { first, last, kind } = items[index];
   const heading = segmentHeadings[kind];
   if (state === "gone")
-    return { heading, note: "shared.messages.gone", messages: [] };
+    return {
+      heading,
+      note:
+        kind === "metacodes"
+          ? "shared.messages.gone"
+          : "shared.messages.unknown",
+      messages: [],
+    };
   const messages =
     text?.messages.filter(
       (message) => message.index >= first && message.index <= last,

@@ -142,6 +142,52 @@ test("letting go of the shared copy is offered for a deleted one, never for a br
     );
 });
 
+test("a shared copy nobody can open is said to be too large, and never to be in use or unwritable", () => {
+  // What a look, a reading or an opening left behind goes behind it.
+  for (const left of [
+    {},
+    { loadFailed: true },
+    { loading: true },
+    { checking: true },
+    { notice: "copy_unwritable" },
+    { notice: "lost_race" },
+  ]) {
+    const large = (canKeep) =>
+      sharing({ state: "too_large", canKeep, ...left });
+    assert.deepEqual(says(large(true)), [
+      "shared.too_large",
+      ["keep_unshared"],
+    ]);
+    // Without anything saved in MetaWork there is nothing to go on from.
+    assert.deepEqual(says(large(false)), ["shared.too_large_no_point", []]);
+    assert.equal(
+      sharedPlaceholder(large(true), true),
+      "shared.placeholder.too_large",
+    );
+  }
+});
+
+test("a Task that left its shared copy says what is where, in both languages", () => {
+  for (const [id, zh, en] of [
+    [
+      "shared.outgrown",
+      /只保存在 MetaWork.*MetaCodes 里还在/,
+      /MetaWork only.*still in MetaCodes/,
+    ],
+    ["shared.outgrown_theirs", /请到那边查看/, /Open MetaCodes/],
+    ["shared.saved_here_only", /只保存在 MetaWork/, /MetaWork only/],
+    [
+      "shared.too_large",
+      /助手不记得那之后的内容/,
+      /not remember anything after that/,
+    ],
+    ["shared.too_large_no_point", /请新建任务继续/, /Start a new task/],
+  ]) {
+    assert.match(translate("zh-CN", id), zh);
+    assert.match(translate("en-US", id), en);
+  }
+});
+
 test("a folder MetaWork is not using is not tried again: it comes by itself, or after reopening", () => {
   const value = sharing({
     state: "unavailable",
@@ -229,6 +275,10 @@ test("a row is marked only while something is to be said", () => {
   assert.equal(sharedRowMark(row("held_busy")).mark, "busy");
   assert.equal(sharedRowMark(row("held_idle")).mark, "open");
   assert.equal(sharedRowMark(row("deleted")).mark, "deleted");
+  assert.deepEqual(sharedRowMark(row("too_large")), {
+    mark: "folder",
+    label: "shared.row.too_large",
+  });
   assert.equal(sharedRowMark(row("unavailable")).mark, "folder");
 });
 
@@ -368,6 +418,17 @@ test("what others wrote is still there after a restart, each part with its own m
     shown(0, segments({ state: "gone", version: null }), held, false),
     [theirs, "shared.messages.gone", []],
   );
+  // MetaCodes has nothing of what MetaWork was cut off in.
+  const broken = segments({ state: "gone", version: null });
+  broken.items = broken.items.map((item) => ({
+    ...item,
+    kind: "interrupted_run",
+  }));
+  assert.deepEqual(shown(0, broken, held, false), [
+    "shared.messages.metawork",
+    "shared.messages.unknown",
+    [],
+  ]);
 });
 
 test("each part goes behind the Run it follows, and waits for Runs that are not loaded", () => {

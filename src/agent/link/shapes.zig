@@ -486,6 +486,7 @@ pub const CheckpointOutcome = union(enum) {
         /// Where the bytes are. Plain data already, so it crosses as it is.
         placement: checkpoint.Placement,
         description: CheckpointDescription,
+        copy_is_large: bool,
     },
     failure: checkpoint.Failure,
 
@@ -498,6 +499,7 @@ pub const CheckpointOutcome = union(enum) {
                 .checkpoint = success.checkpoint,
                 .placement = success.placement,
                 .description = try success.description.into(allocator),
+                .copy_is_large = success.copy_is_large,
             } },
             .failure => |failure| .{ .failure = failure },
         };

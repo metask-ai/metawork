@@ -2572,8 +2572,9 @@ pub const Runtime = struct {
             task.shared_message_returned = false;
             task.shared_edit_returned = false;
             task.sharing_ended = false;
+            task.sharing_outgrown = false;
         }
-        return task.sharing_from_copy or task.shared_wakeups_ended != 0 or task.shared_message_returned or task.shared_edit_returned or task.sharing_ended;
+        return task.sharing_from_copy or task.shared_wakeups_ended != 0 or task.shared_message_returned or task.shared_edit_returned or task.sharing_ended or task.sharing_outgrown;
     }
 
     /// True when it says something else than before.
@@ -3839,7 +3840,7 @@ pub const Runtime = struct {
         // Whoever has the shared conversation may be giving it a title too.
         if (task.sharing == .viewer) switch (task.sharing.viewer.remote) {
             .held, .handing_over => return error.TaskBusy,
-            .unobserved, .free, .deleted, .root, .newer_format => {},
+            .unobserved, .free, .deleted, .too_large, .root, .newer_format => {},
         };
         try self.setTitle(task_id, title, max_title_bytes, text);
         task.durable.title_by_user = true;
@@ -3959,6 +3960,18 @@ pub const Runtime = struct {
 
     pub fn keepTaskUnshared(self: *Runtime, task_id: u64) bool {
         return shared_changes.keepUnshared(self, task_id);
+    }
+
+    pub fn leaveLargeCopy(self: *Runtime, task_id: u64, let_go_as: task_sharing.ContentId) bool {
+        return shared_changes.leaveLargeCopy(self, task_id, let_go_as);
+    }
+
+    pub fn beginLeavingShared(self: *Runtime, task_id: u64) ?task_state.shared_session.Binding {
+        return shared_changes.beginLeavingShared(self, task_id);
+    }
+
+    pub fn finishLeavingShared(self: *Runtime, task_id: u64, binding: task_state.shared_session.Binding, outcome: task_sharing.machine.Leaving) void {
+        return shared_changes.finishLeavingShared(self, task_id, binding, outcome);
     }
 
     /// Test-only invalidation seam; no production per-Task delegation toggle.
@@ -5396,7 +5409,10 @@ pub const Runtime = struct {
                 // A fact about the live Session, so it stands whether or not
                 // this checkpoint is committed; the commit writes both.
                 task.durable.compact_boundary = @max(task.durable.compact_boundary, candidate.compact_boundary);
-                if (first_observed) takeSharedCopy(self, task, run_id, &candidate.shared_copy);
+                if (first_observed) {
+                    task.large_copy = if (!candidate.copy_is_large) null else if (candidate.shared_copy) |*reading| .of(reading.content_id) else null;
+                    takeSharedCopy(self, task, run_id, &candidate.shared_copy);
+                }
                 switch (effects.commit(.{
                     .task_id = task.durable.id,
                     .record = &candidate.record,
@@ -5413,6 +5429,7 @@ pub const Runtime = struct {
                     },
                     .failed => {
                         rollbackCheckpointCoverageOverlay(task, overlay);
+                        task.large_copy = null;
                         candidate.deinit(self.allocator);
                         postprocess.payload = .none;
                         postprocess.state.store(.settled, .release);
@@ -5421,6 +5438,7 @@ pub const Runtime = struct {
                     },
                     .outcome_unknown => {
                         rollbackCheckpointCoverageOverlay(task, overlay);
+                        task.large_copy = null;
                         task.durable.checkpoint_attempt = .outcome_unknown;
                         candidate.deinit(self.allocator);
                         postprocess.payload = .none;
@@ -5435,6 +5453,7 @@ pub const Runtime = struct {
                 candidate.record = undefined;
                 task.durable.checkpoint_anchor = .available;
                 task.durable.checkpoint_attempt = .none;
+                holding.outgrow(task);
                 postprocess.payload = .none;
                 postprocess.state.store(.settled, .release);
                 releaseCheckpointLease(postprocess);
@@ -9042,6 +9061,28 @@ test "a shared Session is let go before it is closed, and a refusal is asked for
     try std.testing.expect(actions.items[0] == .abort_yield);
     try std.testing.expect(!task.runtime.close_failed);
     try std.testing.expectEqual(task_sharing.machine.Code.idle, task_sharing.codeOf(task.sharing));
+
+    // Its copy got too large: it is let go, and that AgentCore kept it is
+    // nothing anybody else has to know. Nor does it come before a close.
+    const large = task_sharing.ContentId.of("50331648:ab:cd").?;
+    task.large_copy = large;
+    holding.outgrow(&task);
+    try std.testing.expect(holding.lettingGo(&task));
+    actions.clearRetainingCapacity();
+    try Sharing.settle(&runtime, &task, 0, &actions);
+    try std.testing.expect(actions.items[0] == .prepare_yield);
+    _ = task_sharing.step(&task.sharing, .{ .yield_answered = .{ .refused = .retry_later } }, 0);
+    try Sharing.settle(&runtime, &task, 0, &actions);
+    try std.testing.expect(!holding.lettingGo(&task) and !task.runtime.let_go_refused and task.large_copy == null);
+    task.model_intent_prepared = true;
+    task.large_copy = large;
+    holding.outgrow(&task);
+    task.model_intent_prepared = false;
+    task.runtime.close_requested = true;
+    task.large_copy = large;
+    holding.outgrow(&task);
+    task.runtime.close_requested = false;
+    try std.testing.expect(!holding.lettingGo(&task) and task.large_copy == null);
 
     // Two idle minutes let it go too.
     const idle = task_sharing.step(&task.sharing, .tick, task_sharing.machine.idle_release_ms);
@@ -15203,6 +15244,230 @@ test "a Task the user keeps in MetaWork alone holds no message back for the inpu
     try std.testing.expectEqual(0, runtime.pending_input_bytes);
     // What was said stays, and is edited there.
     try std.testing.expectEqualStrings("far too long", runs[0].?.input.text.value);
+}
+
+/// A shared Task whose one turn is in both the shared copy and the checkpoint,
+/// which were made as the same version. AgentCore has let go of it.
+const LargeCopy = struct {
+    const version = "50331648:ab:cd";
+
+    runs: [1]?task_state.RunRecord,
+    session_id: [24]u8 = "0123456789abcdef01234567".*,
+    model: [15]u8 = "installed-model".*,
+    task: task_state.Task,
+
+    fn init(self: *LargeCopy, runtime: *Runtime) !void {
+        self.* = .{ .runs = .{reviewHistoryTestRun(1, "one")}, .task = testModelIntentTask() };
+        const run = &self.runs[0].?;
+        run.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+        run.terminal_publication = .init(.published);
+        run.event_stream_finalized = true;
+        run.coverage = .covered;
+        run.shared_copy = .saved;
+        self.task.durable.runs = &self.runs;
+        self.task.durable.shared = .{ .shared = try .init(std.testing.allocator, self.session_id, .metawork, "/r") };
+        self.task.durable.shared.binding().?.published = true;
+        self.task.durable.checkpoint = .{
+            .blob = .{ .task_id = 1, .generation = 1, .digest = @splat(7), .byte_size = 1 },
+            .session = .{ .logical_session_id = &self.session_id, .last_run_id = 1, .last_compact_id = 0, .model = &self.model, .message_count = 2 },
+            .anchor = .{ .terminal = .{ .run = 1 }, .binding_epoch = 1 },
+        };
+        self.task.durable.checkpoint_anchor = .available;
+        self.task.sharing = .{ .viewer = .{ .remote = .free } };
+        self.task.large_copy = task_sharing.ContentId.of(version);
+        runtime.tasks[0] = &self.task;
+    }
+
+    fn deinit(self: *LargeCopy, runtime: *Runtime) void {
+        self.task.durable.shared.deinit(std.testing.allocator);
+        runtime.tasks[0] = null;
+    }
+
+    /// AgentCore let go of it as `let_go`, and the history takes what follows.
+    fn leave(runtime: *Runtime, let_go: []const u8) bool {
+        if (!runtime.leaveLargeCopy(1, task_sharing.ContentId.of(let_go).?)) return false;
+        const binding = runtime.beginLeavingShared(1) orelse return false;
+        runtime.finishLeavingShared(1, binding, .left);
+        return true;
+    }
+};
+
+test "a Task leaves a shared copy that got too large only with a checkpoint known to have all of it" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    const Why = enum { ready, started_since, saved_again, compacted_since, no_checkpoint, a_turn_unsaved, a_turn_without_checkpoint, title_under_way, deleting, taken, written_since, being_opened };
+    for (std.enums.values(Why)) |why| {
+        errdefer std.debug.print("{t}\n", .{why});
+        var large: LargeCopy = undefined;
+        try large.init(&runtime);
+        defer large.deinit(&runtime);
+        const task = &large.task;
+        var let_go: []const u8 = LargeCopy.version;
+        switch (why) {
+            .ready => {},
+            .started_since => task.large_copy = null,
+            .saved_again => let_go = "50331999:ef:cd",
+            .compacted_since => let_go = "50331648:ab:ef",
+            .no_checkpoint => task.durable.checkpoint_anchor = .blob_missing,
+            .a_turn_unsaved => large.runs[0].?.shared_copy = .unsaved,
+            .a_turn_without_checkpoint => large.runs[0].?.coverage = .pending,
+            .title_under_way => task.shared_progress.asking = .{ .serial = 1, .change = .rename, .when = .of(task.sharing) },
+            .deleting => task.deletion = .deleting,
+            .taken => task.sharing.viewer.remote = .{ .held = .{} },
+            .written_since => task.sharing.viewer.disk_hint = .{ .messages = 4 },
+            .being_opened => task.sharing.viewer.opening = .{},
+        }
+        defer task.deletion = .idle;
+        const left = LargeCopy.leave(&runtime, let_go);
+        try std.testing.expectEqual(why == .ready, left);
+        try std.testing.expectEqual(why == .ready, task.sharing_outgrown);
+        try std.testing.expectEqual(@as(std.meta.Tag(task_state.shared_session.State), if (why == .ready) .detached_copy else .shared), std.meta.activeTag(task.durable.shared));
+        // It is asked about once for each turn.
+        try std.testing.expect(!LargeCopy.leave(&runtime, LargeCopy.version));
+        try std.testing.expect(runtime.takeSharingDue(1, 0) != .leave);
+    }
+}
+
+test "a Task has left a shared copy that got too large once the history has that, and is as before until then" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var large: LargeCopy = undefined;
+    try large.init(&runtime);
+    defer large.deinit(&runtime);
+    const task = &large.task;
+    try std.testing.expect(runtime.leaveLargeCopy(1, task_sharing.ContentId.of(LargeCopy.version).?));
+    for ([_]task_sharing.machine.Leaving{ .later, .later, .stays }) |outcome| {
+        // Nothing opens it, and no title is written there, before it is settled.
+        try std.testing.expect(runtime.takeSharingDue(1, 0) == .leave);
+        try std.testing.expect(runtime.prepareNextSharedChange(0) == null);
+        const binding = runtime.beginLeavingShared(1).?;
+        try std.testing.expect(task.durable.shared == .detached_copy);
+        runtime.finishLeavingShared(1, binding, outcome);
+        try std.testing.expectEqualStrings(&large.session_id, &task.durable.shared.bindingConst().?.session_id);
+        try std.testing.expect(!task.sharing_outgrown);
+    }
+    try std.testing.expect(runtime.takeSharingDue(1, 0) != .leave);
+    try std.testing.expect(runtime.beginLeavingShared(1) == null);
+    var prepared = runtime.prepareNextSharedChange(0) orelse return error.NothingAsked;
+    prepared.deinit();
+}
+
+test "what the Host tells of a shared copy that got too large matches the independent Renderer fixture" {
+    const Text = struct {
+        fn contains(_: *const anyopaque, _: []const u8) bool {
+            return false;
+        }
+        fn write(_: *const anyopaque, writer: *std.Io.Writer, value: []const u8) task_view.Error!void {
+            std.json.Stringify.encodeJsonString(value, .{}, writer) catch return error.SnapshotTooLarge;
+        }
+        fn output(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: []const u64) task_view.Error!bool {
+            unreachable;
+        }
+        fn parts(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: []const u8) task_view.Error!bool {
+            unreachable;
+        }
+    };
+    const text: task_view.TextProjection = .{ .context = undefined, .contains_sensitive_fn = Text.contains, .write_json_fn = Text.write, .write_json_output_fn = Text.output, .write_json_parts_fn = Text.parts };
+    const allocator = std.testing.allocator;
+    var runtime = try Runtime.init(allocator, 1);
+    defer runtime.deinitStorage();
+    var storage: [16 * 1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    try writer.writeAll("{\"tasks\":{");
+    for ([_]enum { tooLarge, tooLargeWithoutCheckpoint, outgrown, outgrownWithMetaCodes, outgrownWithSomebody, savedHereOnly, sharingEnded }{ .tooLarge, .tooLargeWithoutCheckpoint, .outgrown, .outgrownWithMetaCodes, .outgrownWithSomebody, .savedHereOnly, .sharingEnded }, 0..) |name, index| {
+        var large: LargeCopy = undefined;
+        try large.init(&runtime);
+        defer large.deinit(&runtime);
+        const task = &large.task;
+        defer task.durable.foreign_segments.deinit(allocator);
+        switch (name) {
+            .tooLarge, .tooLargeWithoutCheckpoint => {
+                task.sharing.viewer.remote = .too_large;
+                task.sharing.viewer.observed_at_ms = 0;
+                if (name == .tooLargeWithoutCheckpoint) task.durable.checkpoint_anchor = .blob_missing;
+            },
+            .outgrownWithMetaCodes, .outgrownWithSomebody => {
+                try task.durable.foreign_segments.append(allocator, .{ .after_run_id = 1, .first_message = 2, .last_message = 3, .kind = if (name == .outgrownWithMetaCodes) .metacodes else .other });
+                try std.testing.expect(LargeCopy.leave(&runtime, LargeCopy.version));
+            },
+            .outgrown, .savedHereOnly => {
+                try std.testing.expect(LargeCopy.leave(&runtime, LargeCopy.version));
+                if (name == .savedHereOnly) try std.testing.expect(runtime.dismissSharedNote(1));
+            },
+            .sharingEnded => {
+                task.durable.shared.deinit(allocator);
+                task.durable.shared = .none;
+                task.sharing_ended = true;
+            },
+        }
+        if (task.durable.shared == .shared) task.shared_shown = task_sharing.shown.of(task.sharing, 0, null, 0);
+        try writer.print("{s}\"{t}\":{{", .{ if (index == 0) "" else ",", name });
+        const from = writer.end;
+        try task_view.writeShared(&writer, text, task);
+        // Each field comes with a comma before it.
+        std.mem.copyForwards(u8, storage[from .. writer.end - 1], storage[from + 1 .. writer.end]);
+        writer.end -= 1;
+        try writer.writeByte('}');
+    }
+    var large: LargeCopy = undefined;
+    try large.init(&runtime);
+    defer large.deinit(&runtime);
+    large.task.shared_shown = task_sharing.shown.ofRow(.too_large);
+    try writer.writeAll("},\"row\":{");
+    const from = writer.end;
+    try task_view.writeSharingRow(&writer, &large.task);
+    std.mem.copyForwards(u8, storage[from .. writer.end - 1], storage[from + 1 .. writer.end]);
+    writer.end -= 1;
+    try writer.print("}},\"states\":{f}}}", .{std.json.fmt(std.enums.values(task_sharing.machine.Code), .{})});
+    try std.testing.expectEqualStrings(std.mem.trim(u8, @import("task_view_fixture").shared_task, "\r\n"), writer.buffered());
+}
+
+test "what was still under way about a shared copy does not share a Task again that has left it" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var large: LargeCopy = undefined;
+    try large.init(&runtime);
+    defer large.deinit(&runtime);
+    const task = &large.task;
+    var reading = task_state.SharedCopyReading.from(std.testing.allocator, LargeCopy.version, 2).?;
+    defer reading.deinit(std.testing.allocator);
+    const tail = task_state.SharedTail.of(task.durable.shared.bindingConst().?, &reading, 1).?;
+    task.shared_tail_reading = true;
+    try std.testing.expect(LargeCopy.leave(&runtime, LargeCopy.version));
+    try std.testing.expect(runtime.stepSharing(1, .unshared, 0) != null);
+
+    const later = task_sharing.ContentId.of("60331648:ef:cd").?;
+    const present: task_sharing.facts.Observation = .{ .present = .{ .hint = .{ .messages = 4, .bytes = 60_331_648 } } };
+    for ([_]task_sharing.Event{ .{ .observed = present }, .{ .read = .{ .shown = later, .unseen = true } }, .viewed, .{ .open = 7 }, .released, .tick, .{ .adopted = true } }) |event|
+        try std.testing.expectEqual(null, runtime.stepSharing(1, event, 0));
+    try std.testing.expect(!runtime.noteSharedTail(1, &tail, @splat(7)));
+    try std.testing.expect(!runtime.keepSharedVersion(1, later.slice()));
+    try std.testing.expect(!task_policy.noteSharedCopy(std.testing.allocator, task, &reading));
+    try std.testing.expectEqual(null, runtime.sharedTarget(1));
+    try std.testing.expectEqual(task_state.shared_session.State.detached_copy, task.durable.shared);
+    try std.testing.expectEqual(task_sharing.State.closed, task.sharing);
+}
+
+test "a shared copy nobody can open any more is left only where a checkpoint takes its place" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    for ([_]struct { remote: task_sharing.machine.Remote, checkpoint: bool, left: bool }{
+        .{ .remote = .too_large, .checkpoint = true, .left = true },
+        .{ .remote = .too_large, .checkpoint = false, .left = false },
+        .{ .remote = .free, .checkpoint = true, .left = false },
+        .{ .remote = .unobserved, .checkpoint = true, .left = false },
+        .{ .remote = .deleted, .checkpoint = false, .left = true },
+    }) |case| {
+        errdefer std.debug.print("{t}, checkpoint: {}\n", .{ case.remote, case.checkpoint });
+        var large: LargeCopy = undefined;
+        try large.init(&runtime);
+        defer large.deinit(&runtime);
+        large.task.sharing.viewer.remote = case.remote;
+        if (!case.checkpoint) large.task.durable.checkpoint_anchor = .blob_missing;
+        try std.testing.expectEqual(case.left, runtime.keepTaskUnshared(1));
+        // The user asked for it, and is told nothing.
+        try std.testing.expect(!large.task.sharing_outgrown);
+    }
 }
 
 test "an edited message takes what it replaced out of the shared copy once it is saved there" {

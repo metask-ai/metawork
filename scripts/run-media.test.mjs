@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { JSDOM } from "jsdom";
@@ -281,12 +282,17 @@ test("a generation's failure reads as the reason its result names, and as a plai
     ],
   );
   assert.deepEqual(
-    says({
-      status: "not_sent",
-      reason: "shared_sessions_unlocated",
-      image: 1,
-      hint: "…",
-    }),
+    says(
+      JSON.parse(
+        readFileSync(
+          new URL(
+            "../frontend/src/contracts/__fixtures__/image-not-sent.fixture",
+            import.meta.url,
+          ),
+          "utf8",
+        ),
+      ),
+    ),
     [
       "Not sent: couldn't find out where the shared folder is",
       "未发送：查不清共享文件夹在哪里",

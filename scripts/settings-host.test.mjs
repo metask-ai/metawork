@@ -7,6 +7,8 @@ import { JSDOM } from "jsdom";
 import { createElement } from "react";
 import { createServer } from "vite";
 
+import { decodeAppSnapshot } from "../frontend/src/contracts/decode-contracts.ts";
+
 // The Settings page as the App opens it (app/settings/Settings.tsx): each
 // feature's section with the wiring it took over from the App, under a
 // HostProvider whose connection never talks to a Host. The views themselves
@@ -114,6 +116,28 @@ test.after(async () => {
 const text = (id, values) => translate("en-US", id, values);
 /** Whether `words` show anywhere on the page. */
 const shown = (words) => document.body.textContent.includes(words);
+
+/** What the Host says of the shared folder, the one of its sayings that is
+ * `wanted`, as the decoder of the real connection reads it. */
+function toldByHost(wanted) {
+  const read = (name) =>
+    JSON.parse(
+      readFileSync(
+        new URL(
+          `../frontend/src/contracts/__fixtures__/${name}.fixture`,
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    );
+  const view = read("product-view");
+  Object.assign(view.context, read("shared-folder").find(wanted));
+  const { newTasksShared, newTasksNotShared } = decodeAppSnapshot(view);
+  return {
+    ...(newTasksShared && { newTasksShared }),
+    ...(newTasksNotShared && { newTasksNotShared }),
+  };
+}
 
 function deferred() {
   let resolve;
@@ -540,7 +564,7 @@ test("the General section says in one row whether new Tasks are shared, where, o
     [elsewhere, unusable].filter((words) => screen.queryByText(words) !== null);
   const app = await renderSettings(ctx);
   assert.equal(screen.queryByText(title), null);
-  app.rerender({ newTasksShared: { path: "/home/u/.metask/sessions" } });
+  app.rerender(toldByHost(({ newTasksShared }) => newTasksShared?.path));
   assert.equal(row().on, true);
   assert.deepEqual(states(), []);
   const told = within(row().element);
@@ -554,10 +578,18 @@ test("the General section says in one row whether new Tasks are shared, where, o
     /start in MetaCodes do not show/,
   );
   // Without a path to show the rest is told all the same.
-  app.rerender({ newTasksShared: { path: null } });
+  app.rerender(
+    toldByHost(({ newTasksShared }) => newTasksShared?.path === null),
+  );
   assert.equal(row().element.querySelector("code"), null);
+  const place = "/home/u/.metask/sessions";
   for (const reason of newTasksNotSharedReasons) {
-    app.rerender({ newTasksNotShared: { reason, path: "/other/sessions" } });
+    // As the Host writes it and the connection reads it.
+    const told = toldByHost(
+      ({ newTasksNotShared }) =>
+        newTasksNotShared?.reason === reason && newTasksNotShared.path !== null,
+    );
+    app.rerender(told);
     const off = reason === "turned_off";
     assert.equal(row().on, !off);
     assert.deepEqual(
@@ -568,7 +600,7 @@ test("the General section says in one row whether new Tasks are shared, where, o
     said.getByText(text(`settings.new_tasks_not_shared.${reason}`));
     said.getByText(text(`settings.new_tasks_not_shared.${reason}_help`));
     assert.equal(shown(text("settings.shared_folder.keys")), false);
-    said.getByText("/other/sessions");
+    said.getByText(place);
     assert.equal(said.queryByRole("button"), null);
   }
   // Turned off, the Tasks shared already are said to stay so.

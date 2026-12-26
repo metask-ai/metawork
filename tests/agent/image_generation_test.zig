@@ -3255,6 +3255,12 @@ const NamedPictures = struct {
     }
 };
 
+test "a picture kept back for the shared sessions is told as the independent Renderer fixture has it" {
+    var buffer: [32 * 1024]u8 = undefined;
+    const told = try @import("metawork_agent_contract").generate_image.result(&buffer, .{ .failed = .not_sent }, .{ .reason = .shared_sessions_unlocated, .image = 1 });
+    try std.testing.expectEqualStrings(std.mem.trim(u8, options.not_sent, "\r\n"), told);
+}
+
 test "GenerateImage sends the pictures a call names, in order, through the execution process, and says which one it cannot" {
     const io = std.testing.io;
     var h: Harness = undefined;

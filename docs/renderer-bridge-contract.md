@@ -295,10 +295,10 @@ Task Snapshot 必填 `inputReady`、`inputAcceptance:{ available, reason }` 和 
 
 ### 共享会话
 
-只有与其他应用共享会话的 Task 才有下面的字段；不共享的 Task，`taskIndex` 和 `taskPage` 里都没有它们。唯一的例外是 `taskPage` 的 `sharingEnded: true`：共享会话没能建成，任务自己变成不共享，用户还没有看过这条说明；`dismiss` 之后不再出现，重启后也不再出现。
+只有与其他应用共享会话的 Task 才有下面的字段；不共享的 Task，`taskIndex` 和 `taskPage` 里都没有它们。唯一的例外是 `taskPage` 的 `sharingEnded: true`：共享会话没能建成，任务自己变成不共享，用户还没有看过这条说明；`dismiss` 之后不再出现，重启后也不再出现。`sharingOutgrown: true` 同样只到 `dismiss` 或重启为止，表示共享副本太大，任务自己改成了只在 MetaWork 保存。`savedHereOnly: true` 一直都在，表示任务以前共享过、现在只在 MetaWork 保存，不论是怎么改的。
 
 - `taskIndex` 摘要的 `sharing` 为 `{ state, product }`，`state` 在看过之前为 null，看不出结果时也是；`unavailable` 只表示共享目录有问题。`product` 只取 `metacodes | metawork | other`：其他应用自报的名字不进 wire，认不出或没有名字都是 `other`。
-- `taskPage` 的 `sharing` 说明谁在用、能做什么（`controls`）、正在请对方让出的进度、上一次值得告诉用户的事（`notice`），以及共享目录有问题时的路径（`folder`）。`fromCopy`、`wakeupsEnded`（让出时停掉的定时循环个数）、`messageReturned`（会话和用户看到的不一样了，消息没有发出，已退回输入框；可能是别处写的，也可能是 MetaWork 自己没做成的编辑，Renderer 只在最后写入者是 MetaCodes 时点名）和 `editReturned`（编辑没有发出，不能替换原消息，文字退回输入框）各提示一次，`dismiss` 一起清掉；再发一条消息也会清掉后两样。Renderer 按 `controls` 决定按钮能不能用，不自行推断。`controls.send` 为 false 时只禁用发送，草稿照常能写。MetaWork 自己的会话正在关时 `send` 和 `change` 也是 false，关完恢复；关闭失败或超过等待上限（30 秒）时不再禁用，这时发出的消息会退回，并说明原因。`state = deleted` 只在 AgentCore 明确说这条会话被删除时出现；其余找不到会话的情况是 `root`，Renderer 只提供重试。`root = emptied` 时仍可以删除 Task：那里没有会话会被一起删掉。
+- `taskPage` 的 `sharing` 说明谁在用、能做什么（`controls`）、正在请对方让出的进度、上一次值得告诉用户的事（`notice`），以及共享目录有问题时的路径（`folder`）。`fromCopy`、`wakeupsEnded`（让出时停掉的定时循环个数）、`messageReturned`（会话和用户看到的不一样了，消息没有发出，已退回输入框；可能是别处写的，也可能是 MetaWork 自己没做成的编辑，Renderer 只在最后写入者是 MetaCodes 时点名）和 `editReturned`（编辑没有发出，不能替换原消息，文字退回输入框）各提示一次，`dismiss` 一起清掉；再发一条消息也会清掉后两样。Renderer 按 `controls` 决定按钮能不能用，不自行推断。`controls.send` 为 false 时只禁用发送，草稿照常能写。MetaWork 自己的会话正在关时 `send` 和 `change` 也是 false，关完恢复；关闭失败或超过等待上限（30 秒）时不再禁用，这时发出的消息会退回，并说明原因。`state = deleted` 只在 AgentCore 明确说这条会话被删除时出现；其余找不到会话的情况是 `root`，Renderer 只提供重试。`state = too_large` 表示会话在、没有人占着，但已经大到 AgentCore 打不开；只有这时另有 `canKeep`，说明 Task 能不能从自己的 checkpoint 只在 MetaWork 里继续。`root = emptied` 时仍可以删除 Task：那里没有会话会被一起删掉。
 - 别处写的内容不进 Snapshot。`sharing.content` 给出 `version`、消息范围和它接在哪一轮之后（`afterRunId`）；正文用 `metawork.tasks.sharedMessages` 分页读，请求为 `{ generation, requestId, taskId, version, from }`，响应为 `{ generation, requestId, state, securityEpoch, first, messages, next }`。`version` 已过期时 `state = stale`、`messages` 为空，Renderer 改读视图里的新版本。凭据在写出时替换；被截断的文字末尾若是已知凭据的开头，一并去掉。图片数据、思考内容、宿主注入的文字和工具结果旁边的文字不进 wire。用户在别处运行 Skill 时，AgentCore 的调用记录写成 `/名字 参数`；紧跟在它后面的 Skill 全文留着序号，`parts` 为空，前面没有调用记录或开头对不上时照原样给出。
 - `taskPage` 的 `sharedSegments` 列出历史里不是 MetaWork 写的段，没有这样的段就没有这个字段；Task 不再共享后仍然有。形状为 `{ state, version, omitted, items }`，`items` 每项为 `{ first, last, kind, afterRunId }`：消息的起止序号（含两端）、`kind = interrupted_run | metacodes | other`、接在哪一轮之后（null 表示在第一轮之前）。最多列最近 64 段，`omitted` 是没有列出的更早的段数。正文也用 `metawork.tasks.sharedMessages` 按 `version` 读，一次得到各段的消息，Renderer 按序号分到各段。`state = loading` 表示正在读；`failed` 表示现在读不到；`gone` 表示已不再共享，读不到了。Renderer 对没有正文的段写明无法显示，不留空。接在未载入的 Run 之后的段等那些 Run 载入后再显示。
 - `metawork.tasks.watchShared` 接收 `{ taskId, rows }`：正在显示的共享 Task（或 null）和列表里的共享 Task，最多 200 条。Host 只观察这些；换了连接要重新发。
@@ -311,7 +311,7 @@ Task Snapshot 必填 `inputReady`、`inputAcceptance:{ available, reason }` 和 
 
 共享任务的 `taskIndex` 摘要另有 `sharedCopy`，不共享的任务没有这个字段：`published` 表示别的产品看得到这条会话，此时删除确认必须写明共享文件夹里的对话也会一起删除，MetaCodes 里不再显示；`archiving` 表示归档在等共享副本；`deletionHeld` 表示删除停在说不清副本还在不在的地方；`refused` 是上一次没做成的 `{ change, why }` 或 null，`change` 取 `rename | archive | delete`。共享任务的归档和删除成功返回只表示已受理，结果看后续 snapshot。
 
-`metawork.tasks.retrySharedDeletion` 只接受 `{ taskId }`，返回 `{ taskId, retried: true }`，让停下的删除再问一次；没有停下的删除时不做任何事。`metawork.tasks.keepUnshared` 只接受 `{ taskId }`，返回 `{ taskId, kept: true }`，把共享副本已在别处删除的任务留作只在 MetaWork 的任务；AgentCore 没有明确说它被删了时拒绝。
+`metawork.tasks.retrySharedDeletion` 只接受 `{ taskId }`，返回 `{ taskId, retried: true }`，让停下的删除再问一次；没有停下的删除时不做任何事。`metawork.tasks.keepUnshared` 只接受 `{ taskId }`，返回 `{ taskId, kept: true }`，把共享副本已在别处删除，或 `sharing.state` 为 `too_large` 且 `sharing.canKeep` 为 true 的任务留作只在 MetaWork 的任务；其余情况拒绝。
 
 每个 Task snapshot 必须发布 `unreadCompletionRunId: canonical decimal u64 | null`。非空时必须精确引用该 Task `runs` 中最新的 terminal Run，且其 `terminal.outcome = completed`；不存在成功完成、最新 terminal 是其他 outcome，或该 Run 已由 Product receipt 确认时必须为 null。Renderer 不从 Run 数组另建未读真源。
 

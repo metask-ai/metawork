@@ -3362,6 +3362,10 @@ export const enUS = {
     "This conversation was just opened in {product}. Your message was not sent.",
   "shared.checking": "Checking…",
   "shared.deleted": "This conversation was deleted in {product}.",
+  "shared.too_large":
+    "The shared copy of this conversation is too large for MetaWork or MetaCodes to open. You can go on in MetaWork only, from where it was last saved. The assistant will not remember anything after that.",
+  "shared.too_large_no_point":
+    "The shared copy of this conversation is too large for MetaWork or MetaCodes to open. Start a new task to go on. You can still read and copy what is here.",
   "shared.newer_format":
     "A newer version saved this conversation. Update MetaWork to continue it here.",
   "shared.root.unavailable":
@@ -3409,6 +3413,8 @@ export const enUS = {
   "shared.wakeups_confirm": "Stop the loop and continue",
   "shared.placeholder.held": "In use in {product}; read-only here",
   "shared.placeholder.deleted": "This conversation was deleted in {product}",
+  "shared.placeholder.too_large":
+    "The shared copy of this conversation is too large to open. See the note above",
   "shared.placeholder.root":
     "Shared conversation folder unavailable; read-only for now",
   "shared.placeholder.syncing": "Loading the latest content; sending is paused",
@@ -3418,6 +3424,7 @@ export const enUS = {
   "shared.row.running": "Running in {product}",
   "shared.row.open": "Open in {product}",
   "shared.row.deleted": "Deleted in {product}",
+  "shared.row.too_large": "Shared copy too large to open",
   "shared.row.folder": "Shared folder unavailable",
   "shared.wakeups_ended": "The timed loop has stopped.",
   "shared.blocked": "In use in {product}. Continue here first.",
@@ -3425,6 +3432,12 @@ export const enUS = {
   "shared.delete_too": "Also delete from MetaWork",
   "shared.ended":
     "The shared conversation could not be created. This task is kept in MetaWork alone and works as usual.",
+  "shared.outgrown":
+    "This conversation has become very long. From now on it is saved in MetaWork only, and you can go on as usual. What came before is still in MetaCodes.",
+  "shared.outgrown_theirs":
+    "Open MetaCodes to read the parts written there. The assistant still remembers them.",
+  "shared.saved_here_only":
+    "This task is saved in MetaWork only. MetaCodes shows nothing new from it.",
   "shared.from_copy": "Restored from the shared conversation.",
   "shared.archive_refused.in_use":
     "Not archived: this conversation is in use in {product}. Try again once it is released there.",
@@ -3447,7 +3460,7 @@ export const enUS = {
   "shared.messages.earlier": "Earlier content is not loaded.",
   "shared.messages.unavailable": "This part cannot be shown right now.",
   "shared.messages.gone":
-    "This part is from a shared conversation that was deleted. It cannot be shown.",
+    "This part was written in MetaCodes. This task is now saved in MetaWork only, so its text cannot be shown here.",
   "shared.messages.image": "[Image]",
   "shared.messages.unknown": "[This part cannot be shown]",
   "shared.messages.truncated": "Long content, cut short",

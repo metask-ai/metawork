@@ -2189,6 +2189,7 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
     fixture_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/image_generation.mjs"));
     fixture_options.addOption([]const u8, "office_fixture_dir", b.pathFromRoot("tests/fixtures/office/read"));
     fixture_options.addOption([]const u8, "png_path", b.pathFromRoot("src/agent/testdata/generated.png"));
+    fixture_options.addOption([]const u8, "not_sent", @embedFile("frontend/src/contracts/__fixtures__/image-not-sent.fixture"));
     fixture_options.addOptionPath("execution_fixture", execution_fixture);
     fixture_options.addOption([]const u8, "mp4_path", b.pathFromRoot("tests/fixtures/generated-video.mp4"));
     fixture_options.addOption([]const u8, "mp3_path", b.pathFromRoot("tests/fixtures/generated-audio.mp3"));
@@ -2199,6 +2200,7 @@ fn addImageGenerationTests(b: *std.Build, modules: WiredModules, link_libc: bool
     backend.addImport("metawork_http_transport", existingImport(modules.app, "metawork_http_transport"));
     const cases = b.createModule(.{ .root_source_file = b.path("tests/agent/image_generation_test.zig"), .target = modules.agent.resolved_target, .optimize = modules.agent.optimize, .link_libc = link_libc });
     cases.addImport("metawork_agent", modules.agent);
+    cases.addImport("metawork_agent_contract", modules.agent_contract);
     cases.addImport("metawork_log_contract", existingImport(modules.agent_contract, "metawork_log_contract"));
     cases.addImport("image_http_backend", backend);
     cases.addImport("office_reader", existingImport(modules.app, "office_reader"));
@@ -3709,6 +3711,7 @@ fn wireAgentCore(
     task_view.addImport("product_task_view_contract", task_view_contract);
     const task_view_fixture = b.addOptions();
     task_view_fixture.addOption([]const u8, "interrupted_compact", @embedFile("frontend/src/contracts/__fixtures__/compact-interrupted.fixture"));
+    task_view_fixture.addOption([]const u8, "shared_task", @embedFile("frontend/src/contracts/__fixtures__/shared-task.fixture"));
     task_view_fixture.addOption([]const u8, "shared_segments", @embedFile("frontend/src/contracts/__fixtures__/shared-segments.fixture"));
     task_view_fixture.addOption([]const u8, "multimodal_skill_input", @embedFile("frontend/src/contracts/__fixtures__/multimodal-skill-input.fixture"));
     task_view_fixture.addOption([]const u8, "quoted_input", @embedFile("frontend/src/contracts/__fixtures__/quoted-input.fixture"));
@@ -3988,6 +3991,8 @@ fn wireAgentCore(
     product_control_contract_fixture.addOption([]const u8, "file_changes", @embedFile("frontend/src/contracts/__fixtures__/file-changes.fixture"));
     product_control_contract_fixture.addOption([]const u8, "output_action", @embedFile("frontend/src/contracts/__fixtures__/output-action.fixture"));
     product_control_contract_fixture.addOption([]const u8, "run_output", @embedFile("frontend/src/contracts/__fixtures__/run-output.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "history_unconfirmed", @embedFile("frontend/src/contracts/__fixtures__/history-unconfirmed.fixture"));
+    product_control_contract_fixture.addOption([]const u8, "shared_folder", @embedFile("frontend/src/contracts/__fixtures__/shared-folder.fixture"));
     product_control_contract_fixture.addOption([]const u8, "product_view", @embedFile("frontend/src/contracts/__fixtures__/product-view.fixture"));
     product_control_contract_fixture.addOption([]const u8, "conversation_context", @embedFile("frontend/src/contracts/__fixtures__/conversation-context.fixture"));
     product_control_contract_fixture.addOption([]const u8, "session_pressure", @embedFile("frontend/src/contracts/__fixtures__/session-pressure.fixture"));

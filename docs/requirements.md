@@ -312,6 +312,7 @@ Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两
 - 崩溃后不得自动重放可能产生副作用的工具；
 - AgentCore checkpoint export/restore 已接入 Application 重启后的 Conversation 恢复；它不是 transcript 重放，不恢复 checkpoint 之后未完成的 Run，不自动重放工具、permission 或结果不确定的 mutation；
 - 共享任务的对话以共享会话为准：checkpoint 只在没有别人写过时使用，否则从共享会话打开，另一个应用续写、回退或压缩的结果照样生效，被回退的内容不会回来。先看到、再发送：消息发出前共享会话里出现了没显示过的内容时，先载入，消息退回输入框，一字不少。没能进入共享会话的一轮仍然看得到，并写明原因。checkpoint 读不了时，只有确认每一轮都在共享会话里才自动改用它，并提示已从共享的对话记录恢复；拿不准时由用户选择；Task 记住的授权由 MetaWork 保存，不受影响；
+- 共享任务的对话长到一定大小时，自动改成只在 MetaWork 保存，用户照常继续，并且说明一次；以后任务里一直看得出它只保存在 MetaWork。已经分享过的内容留在共享会话里，MetaCodes 仍能打开和接着写，两边从此互不影响。共享会话已经大到谁都打不开时，写明是太大，不说成别人在用或写不进去，并在能继续时提供只在 MetaWork 里继续；
 - async pending、可恢复 suspend/resume 和执行进程崩溃后的 in-flight Run 恢复仍属于后续 capability；
 - 成本预算、轮数上限或工具循环熔断后，Task 进入等待用户状态，只有用户明确继续后才创建新 Run。
 

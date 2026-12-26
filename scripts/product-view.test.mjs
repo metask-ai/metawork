@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { processToolKinds } from "../frontend/src/contracts/contracts.ts";
+import {
+  newTasksNotSharedReasons,
+  processToolKinds,
+} from "../frontend/src/contracts/contracts.ts";
 import { TaskDetailContractError } from "../frontend/src/contracts/contract-error.ts";
 import {
   processToolsFixture,
@@ -31,6 +34,59 @@ test("Product view decodes the exact Host fixture without reconstructing missing
   assert.equal(view.skillManagement.availability, "unavailable");
   assert.equal(view.mcp, null);
   assert.equal(view.scheduledTasks, null);
+});
+
+test("Product view takes every word the Host has about new Tasks being shared or not", () => {
+  const written = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/shared-folder.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  for (const told of written) {
+    const view = decodeAppSnapshot({
+      ...fixture,
+      context: { ...fixture.context, ...told },
+    });
+    for (const field of ["newTasksShared", "newTasksNotShared"])
+      assert.deepEqual(view[field], told[field]);
+  }
+  assert.deepEqual(
+    [
+      ...new Set(
+        written.flatMap((told) => told.newTasksNotShared?.reason ?? []),
+      ),
+    ].sort(),
+    [...newTasksNotSharedReasons].sort(),
+  );
+});
+
+test("Product view takes from the Host that nobody can tell whether the history was saved", () => {
+  const told = JSON.parse(
+    readFileSync(
+      new URL(
+        "../frontend/src/contracts/__fixtures__/history-unconfirmed.fixture",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const { capabilities } = decodeAppSnapshot({
+    ...fixture,
+    context: {
+      ...fixture.context,
+      capabilities: { ...fixture.context.capabilities, ...told },
+    },
+  });
+  assert.deepEqual(
+    Object.fromEntries(
+      Object.keys(told).map((name) => [name, capabilities[name]]),
+    ),
+    told,
+  );
 });
 
 test("Product view says why new Tasks are not shared only when the Host does", () => {

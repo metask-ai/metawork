@@ -40,6 +40,11 @@ pub fn advance(self: *Runtime) void {
             .record_id => if (!recordId(self, task_id)) break,
             .open => open(self, task_id),
             .commit => if (!commit(self, task_id)) break,
+            .leave => switch (leave(self, task_id)) {
+                .left => _ = send(self, task_id, .unshared),
+                .later => break,
+                .stays => {},
+            },
         };
     }
 }
@@ -87,6 +92,29 @@ fn commit(self: *Runtime, task_id: u64) bool {
     self.task_runtime.finishSharedCommit(task_id);
     _ = send(self, task_id, .{ .adopted = committed });
     return true;
+}
+
+/// Has the history take that the Task leaves its shared copy, whose checkpoint
+/// it has by now. Only then it has left: before, a start finds a Task that is
+/// still shared, and the copy has everything. `later` while the outcome is open,
+/// as in `commit`; no message opens the conversation until then.
+fn leave(self: *Runtime, task_id: u64) sharing.machine.Leaving {
+    const binding = self.task_runtime.beginLeavingShared(task_id) orelse return .stays;
+    if (self.history_writer.commitIfConfigured(.required)) |_| {
+        self.task_runtime.finishLeavingShared(task_id, binding, .left);
+        return .left;
+    } else |err| switch (err) {
+        error.TaskBusy, error.TaskPersistenceOutcomeUnknown => {
+            self.task_runtime.finishLeavingShared(task_id, binding, .later);
+            // It may be there. What is true until then is written after it.
+            if (err == error.TaskPersistenceOutcomeUnknown) self.history_writer.noteDurableChange();
+            return .later;
+        },
+        else => {
+            self.task_runtime.finishLeavingShared(task_id, binding, .stays);
+            return .stays;
+        },
+    }
 }
 
 /// Tells the Task what happened and carries out what follows. On the main
@@ -173,6 +201,7 @@ fn perform(self: *Runtime, task_id: u64, action: Action) ?Event {
             self.history_writer.commitProjection();
         },
         .note_from_copy => self.task_runtime.noteSharedFromCopy(task_id),
+        .leave_sharing => |let_go_as| if (self.task_runtime.leaveLargeCopy(task_id, let_go_as) and leave(self, task_id) == .left) return .unshared,
     }
     return null;
 }
@@ -208,6 +237,7 @@ fn refusal(action: Action) ?Event {
         .return_message,
         .export_checkpoint,
         .stop_sharing,
+        .leave_sharing,
         .announce,
         .decline,
         .abort_yield,

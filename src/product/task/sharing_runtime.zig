@@ -29,6 +29,8 @@ pub const Due = union(enum) {
     open,
     /// Write the adoption that is already applied.
     commit,
+    /// Have the history take that the Task leaves its shared copy.
+    leave,
 };
 
 /// How long an opening waits for a title MetaWork is writing into the same
@@ -61,6 +63,7 @@ pub fn takeDue(self: *Runtime, task_id: u64, now_ms: i64) Due {
         }
     };
     if (task.sharing_commit_pending) return .commit;
+    if (task.leaves_large_copy) return .leave;
     if (task.sharing_open_at_ms) |at| if (now_ms >= at and !waitsForTitle(task, now_ms - at)) {
         if (task.shared_id_unrecorded) return .record_id;
         task.sharing_open_at_ms = null;
@@ -139,6 +142,7 @@ pub fn planOpening(self: *const Runtime, task_id: u64, from_copy: bool) sharing.
         .has_checkpoint = task.durable.checkpoint != null,
         .all_saved = allSaved(task),
         .from_copy = from_copy,
+        .unbound = if (binding.own) |own| if (agent.SyncConfirmation.ContentId.from(own.content_id)) |id| (id.savedBytes() orelse 0) >= agent.large_copy_bytes else false else false,
         .begun = task_policy.anythingSaid(task),
         .observation = machine.observationOf(viewer, binding.published),
         .shown = viewer.shown,
@@ -154,14 +158,7 @@ pub fn allSaved(task: *const task_state.Task) bool {
     return true;
 }
 
-/// The stored checkpoint is there, whole, the one the history names, and of
-/// the conversation the Task shares.
-pub fn checkpointUsable(task: *const task_state.Task) bool {
-    const record = task.durable.checkpoint orelse return false;
-    const binding = task.durable.shared.bindingConst() orelse return false;
-    if (!std.mem.eql(u8, record.session.logical_session_id, &binding.session_id)) return false;
-    return task.durable.checkpoint_anchor == .available and task_policy.checkpointMatchesCurrentHistory(task, record);
-}
+pub const checkpointUsable = task_policy.sharedCheckpointUsable;
 
 pub fn openAt(self: *Runtime, task_id: u64, at_ms: i64) void {
     const task = find(self, task_id) orelse return;

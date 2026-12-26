@@ -1144,6 +1144,9 @@ const Rig = struct {
     /// What the window says it is, when that is not the one there was.
     window_root: ?[]const u8 = null,
     core_shares: bool = true,
+    /// From how many bytes on the shared copy is too large to be gone on with,
+    /// from the app's next start on.
+    large_copy_bytes: u64 = 48 * 1024 * 1024,
     /// Whether the app has Skills, from its next start on.
     skills: bool = false,
     /// Whether the app takes files with a message, from its next start on.
@@ -1317,6 +1320,7 @@ const Rig = struct {
                 .max_sessions = 4,
                 .state_dir = state_directory,
                 .shared_sessions = .{ .directory = rig.shared, .writer_product = "metawork", .write_patterns = &rig.shared_patterns },
+                .large_copy_bytes = rig.large_copy_bytes,
                 .event_ready_notifier = notifier,
             });
             Folder.runtimeCreated();
@@ -2179,6 +2183,119 @@ const Rig = struct {
         return .{ task_id, id };
     }
 
+    /// Two turns, each of which reads something first: 48 KB of text, and a
+    /// picture of 190 KB.
+    fn readTwice(self: *Rig, task_id: u64) !void {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(allocator);
+        while (text.items.len < 48 * 1024) try text.print(allocator, "    const field_{d} = \"{x}\";\n", .{ text.items.len, std.hash.Wyhash.hash(0, text.items) });
+        const drawn = try std.Io.Dir.cwd().readFileAlloc(io, options.png_path, allocator, .limited(64 * 1024));
+        defer allocator.free(drawn);
+        var picture: std.ArrayList(u8) = .empty;
+        defer picture.deinit(allocator);
+        // What no reader of pictures knows is passed over.
+        const end = drawn.len - 12;
+        try picture.appendSlice(allocator, drawn[0..end]);
+        const filled = 190 * 1024 - drawn.len;
+        try picture.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u32, @intCast(filled))));
+        const chunk = picture.items.len;
+        try picture.appendSlice(allocator, "fiLl");
+        var random: std.Random.DefaultPrng = .init(1);
+        random.random().bytes(try picture.addManyAsSlice(allocator, filled));
+        try picture.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u32, std.hash.Crc32.hash(picture.items[chunk..]))));
+        try picture.appendSlice(allocator, drawn[end..]);
+        for ([_]struct { []const u8, []const u8, []const u8 }{ .{ "workspace/source.txt", text.items, "Turn 01" }, .{ "workspace/picture.png", picture.items, "Turn 02" } }) |one| {
+            const path, const bytes, const said = one;
+            try self.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+            const whole = try std.fs.path.join(allocator, &.{ self.root, path });
+            defer allocator.free(whole);
+            const argument = try std.json.Stringify.valueAlloc(allocator, .{ .file_path = whole }, .{});
+            defer allocator.free(argument);
+            try self.provider.call("Read", argument);
+            try self.say(task_id, said);
+        }
+    }
+
+    /// The app is closed, and the saved conversation, which `readTwice` began,
+    /// gets the same two turns again and again until it has `size` bytes. A
+    /// conversation of that length was summed up on the way, unless nobody did.
+    /// What it is then: `said` tells the Task that MetaWork wrote all of it.
+    fn makeHeavy(self: *Rig, arena: std.mem.Allocator, id: *const [24]u8, size: u64, summed_up: bool) !Heavy {
+        const directory = try self.sessionDirectory(arena, id);
+        const path = try std.fs.path.join(arena, &.{ directory, "transcript.jsonl" });
+        const text = try self.dir.readFileAlloc(io, path, arena, .limited(4 * 1024 * 1024));
+        try std.testing.expect(std.mem.endsWith(u8, text, "\n") and std.mem.count(u8, text, "switch_read_") >= 4);
+        const said = try std.mem.replaceOwned(u8, arena, try std.mem.replaceOwned(u8, arena, text, "Turn 0", "Filler "), "Answered.", "Replied.");
+        const messages = std.mem.count(u8, text, "\n");
+        var file = try self.dir.openFile(io, path, .{ .mode = .write_only });
+        defer file.close(io);
+        var written: u64 = text.len;
+        var digest: std.crypto.hash.sha2.Sha256 = .init(.{});
+        digest.update(text);
+        var count = messages;
+        while (written + said.len <= size) : (count += messages) {
+            var name: [32]u8 = undefined;
+            // Every call has a name of its own.
+            const again = try std.mem.replaceOwned(u8, allocator, said, "switch_read_", try std.fmt.bufPrint(&name, "switch_read_{d}_", .{count}));
+            defer allocator.free(again);
+            if (written + again.len > size) break;
+            try file.writePositionalAll(io, again, written);
+            digest.update(again);
+            written += again.len;
+        }
+        // One more turn, whose answer takes what is left of `size`.
+        const asked = said[0 .. std.mem.indexOfScalar(u8, said, '\n').? + 1];
+        const answer = said[std.mem.lastIndexOfScalar(u8, said[0 .. said.len - 1], '\n').? + 1 ..];
+        const replied = std.mem.indexOf(u8, answer, "Replied.").? + "Replied.".len;
+        if (written + asked.len + answer.len <= size) {
+            const last = try allocator.alloc(u8, size - written);
+            defer allocator.free(last);
+            @memset(last, 'x');
+            @memcpy(last[0..asked.len], asked);
+            @memcpy(last[asked.len..][0..replied], answer[0..replied]);
+            @memcpy(last[last.len - (answer.len - replied) ..], answer[replied..]);
+            try file.writePositionalAll(io, last, written);
+            digest.update(last);
+            written = size;
+            count += 2;
+        }
+        const summary = "Summary of the older turns. #01 #02";
+        var compaction: std.crypto.hash.sha2.Sha256 = .init(.{});
+        compaction.update(if (summed_up) try std.fmt.allocPrint(arena, "{d}\x00{s}", .{ count, summary }) else "0\x00");
+        const heavy: Heavy = .{ .count = count, .content_id = try std.fmt.allocPrint(arena, "{d}:{x}:{x}", .{ written, &digest.finalResult(), &compaction.finalResult() }) };
+        if (!summed_up) return heavy;
+        const meta_path = try std.fs.path.join(arena, &.{ directory, "meta.json" });
+        const meta = try self.dir.readFileAlloc(io, meta_path, arena, .limited(1024 * 1024));
+        const nothing = "\"compact_boundary\":0,\"compact_summary\":null";
+        try std.testing.expectEqual(1, std.mem.count(u8, meta, nothing));
+        const something = try std.fmt.allocPrint(arena, "\"compact_boundary\":{d},\"compact_summary\":\"{s}\"", .{ count, summary });
+        try self.dir.writeFile(io, .{ .sub_path = meta_path, .data = try std.mem.replaceOwned(u8, arena, meta, nothing, something) });
+        return heavy;
+    }
+
+    const Heavy = struct {
+        count: u64,
+        content_id: []const u8,
+
+        /// Before anybody looks at it. What others wrote would all be read, to
+        /// be shown.
+        fn said(self: *const Heavy, rig: *Rig, task_id: u64) !void {
+            try rig.binding(task_id).?.setOwn(allocator, self.content_id, self.count, null);
+        }
+    };
+
+    /// The same as `expectConversation` for one that `makeHeavy` made: these
+    /// turns, each once and in this order, whatever fills the space between.
+    fn expectHeavy(self: *Rig, arena: std.mem.Allocator, id: *const [24]u8, expected: []const []const u8) !void {
+        const path = try std.fs.path.join(arena, &.{ try self.sessionDirectory(arena, id), "transcript.jsonl" });
+        const text = try self.dir.readFileAlloc(io, path, allocator, .limited(256 * 1024 * 1024));
+        defer allocator.free(text);
+        var at: usize = 0;
+        for (expected) |turn| at = 1 + (std.mem.indexOfPos(u8, text, at, turn) orelse return error.TurnOutOfOrder);
+        try std.testing.expectEqual(expected.len, std.mem.count(u8, text, "Turn "));
+        try std.testing.expectEqual(std.mem.count(u8, text, "Filler "), std.mem.count(u8, text, "Replied."));
+    }
+
     fn expectFillers(self: *Rig, arena: std.mem.Allocator, id: *const [24]u8) !void {
         const path = try std.fs.path.join(arena, &.{ try self.sessionDirectory(arena, id), "transcript.jsonl" });
         const text = try self.dir.readFileAlloc(io, path, arena, .limited(16 * 1024 * 1024));
@@ -2268,6 +2385,12 @@ const Rig = struct {
             try io.sleep(.fromMilliseconds(5), .awake);
         }
         return error.AlwaysLocked;
+    }
+
+    /// Passes until the Task shares nothing any more.
+    fn untilAlone(self: *Rig, task_id: u64) !void {
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (self.binding(task_id) != null) try self.passSince(began, task_id, "the Task to go on alone");
     }
 
     /// The conversation has been idle for as long as it is kept for.
@@ -4168,6 +4291,364 @@ test "a conversation too long for a checkpoint is handed over with every turn, a
     try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02", "Turn 03", "Turn 04" });
     try rig.expectFillers(arena, &id);
     for (rig.task(task_id).durable.runs) |entry| if (entry) |run| try std.testing.expectEqual(.saved, run.shared_copy);
+}
+
+/// From here on a turn makes the shared copy too large, whatever was said.
+fn startWithLittleRoom(rig: *Rig) !void {
+    rig.close();
+    rig.large_copy_bytes = 1;
+    try rig.open();
+}
+
+fn viewHas(rig: *Rig, task_id: u64, field: []const u8) !bool {
+    const storage = try allocator.alloc(u8, 8 * 1024 * 1024);
+    defer allocator.free(storage);
+    return std.mem.indexOf(u8, try rig.host.control.writeViewFixture(storage, .{ .task_id = task_id }), field) != null;
+}
+
+test "a conversation that gets too large to be shared goes on in MetaWork alone, and what was shared stays as it is" {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "Turn 01");
+    try rig.expectAllOwn(task_id);
+    try startWithLittleRoom(&rig);
+    try rig.say(task_id, "Turn 02");
+    try rig.untilAlone(task_id);
+    try std.testing.expect(try viewHas(&rig, task_id, "\"sharingOutgrown\":true") and try viewHas(&rig, task_id, "\"savedHereOnly\":true"));
+    const left = try rig.sharedFiles(arena);
+
+    try rig.say(task_id, "Turn 03");
+    try rig.expectLastTurns("Turn 01,Turn 02,Turn 03");
+    try rig.restart();
+    // It says for good where it is saved, and once that this has changed.
+    try std.testing.expect(try viewHas(&rig, task_id, "\"savedHereOnly\":true") and !try viewHas(&rig, task_id, "\"sharingOutgrown\""));
+    try rig.say(task_id, "Turn 04");
+    try rig.expectLastTurns("Turn 01,Turn 02,Turn 03,Turn 04");
+    _ = try rig.edit(task_id, Rig.latestRun(rig.task(task_id)), "Turn 05");
+    try rig.expectLastTurns("Turn 01,Turn 02,Turn 03,Turn 05");
+    try rig.host.control.renameTask(task_id, "A name of my own");
+    try rig.host.control.setTaskArchived(task_id, true);
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (!rig.task(task_id).durable.archived) try rig.passSince(began, task_id, "the Task to be archived");
+    try std.testing.expectEqualDeep(left, try rig.sharedFiles(arena));
+    try rig.host.control.deleteTask(task_id);
+    while (rig.host.control.testTask(task_id) != null) try rig.pass();
+    try std.testing.expectEqualDeep(left, try rig.sharedFiles(arena));
+
+    // It is MetaCodes' to go on with.
+    try rig.writeElsewhere(&id, "Turn 06");
+    try rig.provider.expectTurns("Turn 01,Turn 02,Turn 06");
+}
+
+test "a Task that leaves its shared copy remembers what others wrote in it" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "Turn 01");
+    rig.large_copy_bytes = 1;
+    try rig.goOnElsewhere(&id, "Turn 02");
+    _ = try rig.watch(task_id, news);
+    try rig.say(task_id, "Turn 03");
+    try rig.untilAlone(task_id);
+    for ([_][]const u8{ "Turn 04", "Turn 05" }) |text| {
+        try std.testing.expect(try viewHas(&rig, task_id, "\"sharedSegments\":{\"state\":\"gone\""));
+        try rig.say(task_id, text);
+        try rig.restart();
+    }
+    try rig.say(task_id, "Turn 06");
+    try rig.expectLastTurns("Turn 01,Turn 02,Turn 03,Turn 04,Turn 05,Turn 06");
+}
+
+test "a conversation of more messages than a checkpoint takes leaves its shared copy with a summary of them" {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id, _ = try rig.createLong(arena_state.allocator());
+    try startWithLittleRoom(&rig);
+    _ = try rig.watch(task_id, Rig.canSend);
+    try rig.say(task_id, "Turn 03");
+    if (rig.binding(task_id) != null and rig.task(task_id).durable.checkpoint_attempt == .export_size_limit) {
+        // Not summed up yet, it has no smaller checkpoint, and stays shared.
+        _ = try rig.host.control.compactTaskAtBinding(task_id, rig.task(task_id).durable.binding_epoch);
+    }
+    try rig.untilAlone(task_id);
+    try std.testing.expectEqual(.none, rig.task(task_id).durable.checkpoint_attempt);
+    try rig.restart();
+    try rig.say(task_id, "Turn 04");
+    try rig.expectLastTurns("Turn 04");
+    try std.testing.expectEqual(.covered, rig.runOf(task_id, Rig.latestRun(rig.task(task_id))).coverage);
+}
+
+test "a crash before a Task has left its shared copy leaves it shared, with all that was said, also by others" {
+    for ([_]bool{ false, true }) |others_wrote| {
+        errdefer std.debug.print("others wrote: {}\n", .{others_wrote});
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        const task_id = try rig.create();
+        const id = rig.binding(task_id).?.session_id;
+        try rig.say(task_id, "Turn 01");
+        try startWithLittleRoom(&rig);
+        try sayAndStopLeaving(&rig, task_id, "Turn 02");
+        try rig.keepStore();
+        rig.close();
+        try rig.dir.deleteTree(io, "store");
+        try rig.copyStore("kept", "store");
+        if (others_wrote) try rig.writeElsewhere(&id, "Turn 03");
+        try rig.open();
+        try std.testing.expect(rig.binding(task_id) != null);
+        if (others_wrote) _ = try rig.watch(task_id, news);
+        try rig.say(task_id, "Turn 04");
+        const said = if (others_wrote) "Turn 01,Turn 02,Turn 03,Turn 04" else "Turn 01,Turn 02,Turn 04";
+        try rig.expectLastTurns(said);
+        try rig.untilAlone(task_id);
+        try rig.restart();
+        try rig.say(task_id, "Turn 05");
+        try rig.expectLastTurns(if (others_wrote) "Turn 01,Turn 02,Turn 03,Turn 04,Turn 05" else "Turn 01,Turn 02,Turn 04,Turn 05");
+    }
+}
+
+/// Says a turn that makes the shared copy too large, and keeps AgentCore's
+/// Session from closing: the checkpoint is in the history, and the Task is
+/// about to leave.
+fn sayAndStopLeaving(rig: *Rig, task_id: u64, text: []const u8) !void {
+    rig.slow = true;
+    rig.close_goes = .unset;
+    try rig.say(task_id, text);
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (!rig.task(task_id).runtime.hasClosingSession()) try rig.passSince(began, task_id, "the Session to be closed");
+    try std.testing.expect(rig.binding(task_id) != null);
+    rig.slow = false;
+}
+
+test "a Task stays shared for as long as the history has not taken that it left its shared copy" {
+    for ([_]enum { full, busy, unknown, unknown_and_there }{ .full, .busy, .unknown, .unknown_and_there }) |trouble| {
+        errdefer std.debug.print("the history: {t}\n", .{trouble});
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        const task_id = try rig.create();
+        const id = rig.binding(task_id).?.session_id;
+        try rig.say(task_id, "Turn 01");
+        try startWithLittleRoom(&rig);
+        try sayAndStopLeaving(&rig, task_id, "Turn 02");
+        try rig.untilQuiet(task_id);
+        const history = &rig.host.refusing;
+        switch (trouble) {
+            .full => history.refuse_all.store(true, .release),
+            .busy => try rig.holdHistory(task_id),
+            .unknown, .unknown_and_there => {
+                history.landed = trouble == .unknown_and_there;
+                history.unread.store(true, .release);
+            },
+        }
+        const before = Rig.latestRun(rig.task(task_id));
+        rig.close_goes.set(io);
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (rig.task(task_id).sharing == .writer) try rig.passSince(began, task_id, "the Session to be let go");
+        for (0..50) |_| try rig.pass();
+        try std.testing.expect(rig.binding(task_id) != null and !try viewHas(&rig, task_id, "\"sharingOutgrown\""));
+        try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("send-03", task_id, .{ .text = "Turn 03" })).outcome);
+
+        if (trouble == .full) {
+            // As ever, a shared conversation is not gone on with while the
+            // history cannot take that: the message comes back, and when the
+            // power goes now nothing is lost.
+            try std.testing.expect(!try rig.settled(task_id, "send-03", before));
+            try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02" });
+            try rig.restart();
+            try std.testing.expect(rig.binding(task_id) != null);
+            try rig.say(task_id, "Turn 03");
+            try rig.expectLastTurns("Turn 01,Turn 02,Turn 03");
+            try rig.untilAlone(task_id);
+            continue;
+        }
+        // Until then nothing opens it again, and the message waits.
+        for (0..50) |_| try rig.pass();
+        try std.testing.expect(rig.binding(task_id) != null and rig.task(task_id).sharing == .viewer);
+        try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02" });
+        history.unread.store(false, .release);
+        history.letGo();
+        try rig.untilAlone(task_id);
+        try std.testing.expect(try viewHas(&rig, task_id, "\"sharingOutgrown\":true"));
+        try std.testing.expect(try rig.settled(task_id, "send-03", before));
+        try rig.expectLastTurns("Turn 01,Turn 02,Turn 03");
+        try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02" });
+        try rig.restart();
+        try std.testing.expect(rig.binding(task_id) == null);
+        try rig.say(task_id, "Turn 04");
+        try rig.expectLastTurns("Turn 01,Turn 02,Turn 03,Turn 04");
+    }
+}
+
+test "a conversation summed up before it got too large is known by its newest version when a crash comes before the Task left it" {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]bool{ false, true }) |to_the_line| {
+        errdefer std.debug.print("as large as in the app: {}\n", .{to_the_line});
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        const task_id = try rig.create();
+        const id = rig.binding(task_id).?.session_id;
+        try rig.readTwice(task_id);
+        if (!to_the_line) try rig.compact(task_id);
+        try rig.untilRead(task_id);
+        const count = (try rig.readCopy(arena, task_id, 0)).total;
+        if (to_the_line) {
+            rig.close();
+            const made = rig.makeHeavy(arena, &id, task_api.sharing.facts.max_copy_bytes * 3 / 8 + 1024 * 1024, true);
+            try rig.open();
+            try (try made).said(&rig, task_id);
+            _ = try rig.watch(task_id, Rig.canSend);
+        } else try startWithLittleRoom(&rig);
+        try sayAndStopLeaving(&rig, task_id, "Turn 03");
+        // AgentCore counts what was summed up as well.
+        const own = rig.binding(task_id).?.own.?;
+        const there = try rig.readCopy(arena, task_id, 0);
+        try std.testing.expect(own.count == there.total and there.total > count);
+        try std.testing.expectEqualStrings(there.content_id, own.content_id);
+        try rig.keepStore();
+        try rig.crashedThen();
+
+        try std.testing.expectEqualStrings(there.content_id, rig.binding(task_id).?.own.?.content_id);
+        _ = try rig.watch(task_id, Rig.canSend);
+        // The checkpoint is none that could be bound to it, and with the line as
+        // it is in the app that is known beforehand.
+        if (to_the_line) try std.testing.expectEqual(.transcript, rig.host.control.task_runtime.planSharedOpening(task_id, false).open.way);
+        try rig.say(task_id, "Turn 04");
+        try std.testing.expectEqual(0, rig.task(task_id).durable.foreign_segments.items.len);
+        for (rig.task(task_id).durable.runs) |entry| if (entry) |run| try std.testing.expectEqual(.saved, run.shared_copy);
+        try rig.expectLastTurns("Turn 03,Turn 04");
+        try rig.untilAlone(task_id);
+        try rig.restart();
+        try rig.say(task_id, "Turn 05");
+        try rig.expectLastTurns("Turn 03,Turn 04,Turn 05");
+    }
+}
+
+test "messages that wait while a Task leaves its shared copy go out behind it, each once and in order" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.say(task_id, "Turn 01");
+    try startWithLittleRoom(&rig);
+    for ([_][]const u8{ "send-02", "send-03", "send-04" }, [_][]const u8{ "Turn 02", "Turn 03", "Turn 04" }) |operation_id, text|
+        try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput(operation_id, task_id, .{ .text = text })).outcome);
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (rig.task(task_id).input_submissions.items.len != 0 or Rig.latestRun(rig.task(task_id)) < 4 or rig.task(task_id).runtime.active_operation != .none)
+        try rig.passSince(began, task_id, "every message to be answered");
+    try rig.expectLastTurns("Turn 01,Turn 02,Turn 03,Turn 04");
+    try std.testing.expectEqual(4, Rig.latestRun(rig.task(task_id)));
+    try std.testing.expectEqual(null, rig.binding(task_id));
+    // The first of them was the last to be shared.
+    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02" });
+}
+
+test "a Task whose turn the shared copy could not take stays shared until that is there" {
+    // As in the test of a turn that is in neither.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]bool{ false, true }) |starts_again| {
+        errdefer std.debug.print("starts again: {}\n", .{starts_again});
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        const task_id = try rig.create();
+        const id = rig.binding(task_id).?.session_id;
+        try rig.say(task_id, "Turn 01");
+        try startWithLittleRoom(&rig);
+        {
+            try rig.setTranscriptWritable(arena, &id, false);
+            defer rig.setTranscriptWritable(arena, &id, true) catch {};
+            try rig.say(task_id, "Turn 02");
+            for (0..50) |_| try rig.pass();
+            try std.testing.expect(rig.binding(task_id) != null);
+            // The turn is in the checkpoint alone then.
+            if (starts_again) rig.close();
+        }
+        if (starts_again) try rig.open();
+        try rig.say(task_id, "Turn 03");
+        try rig.expectLastTurns("Turn 01,Turn 02,Turn 03");
+        try rig.untilAlone(task_id);
+        try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02", "Turn 03" });
+        try rig.say(task_id, "Turn 04");
+        try rig.expectLastTurns("Turn 01,Turn 02,Turn 03,Turn 04");
+    }
+}
+
+test "a shared copy too large for anybody to open is said to be so, and the Task goes on from what MetaWork saved" {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.readTwice(task_id);
+    rig.close();
+    const made = rig.makeHeavy(arena_state.allocator(), &id, task_api.sharing.facts.max_copy_bytes + 1024 * 1024, true);
+    try rig.open();
+    _ = try made;
+    const TooLarge = struct {
+        fn told(shown: *const Shown) bool {
+            return shown.state == .too_large and shown.controls.archive;
+        }
+    };
+    _ = try rig.watch(task_id, TooLarge.told);
+    // It can be put away, and brought back, all the same.
+    try std.testing.expect(try rig.archive(task_id));
+    try rig.host.control.setTaskArchived(task_id, false);
+    const began = std.Io.Timestamp.now(io, .awake);
+    while (rig.task(task_id).durable.archived) try rig.passSince(began, task_id, "the Task to be brought back");
+    const shown = try rig.watch(task_id, TooLarge.told);
+    try std.testing.expect(!shown.controls.send and !shown.loading and !shown.load_failed);
+    try std.testing.expect(try viewHas(&rig, task_id, "\"state\":\"too_large\"") and try viewHas(&rig, task_id, "\"canKeep\":true"));
+    try rig.host.control.keepTaskUnshared(task_id);
+    try rig.say(task_id, "Turn 03");
+    try rig.expectLastTurns("Turn 01,Turn 02,Turn 03");
+}
+
+test "a turn that makes the shared copy larger than anybody can open is not the last one" {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.readTwice(task_id);
+    rig.close();
+    const made = rig.makeHeavy(arena_state.allocator(), &id, task_api.sharing.facts.max_copy_bytes - 1024, true);
+    try rig.open();
+    try (try made).said(&rig, task_id);
+    _ = try rig.watch(task_id, Rig.canSend);
+    try rig.say(task_id, "Turn 03" ++ " and a good deal more" ** 100);
+    try rig.passIdleTime(task_id);
+    // Nobody has it open now, and nobody could open it.
+    var metacodes = try rig.startElsewhere();
+    defer metacodes.deinit();
+    try std.testing.expect(try metacodes.open(&id, .transcript, false) != wire.STATUS_OK);
+    try metacodes.finish();
+    try rig.say(task_id, "Turn 04");
+    try rig.restart();
+    try rig.say(task_id, "Turn 05");
+    try rig.expectLastTurns("Turn 03,Turn 04,Turn 05");
 }
 
 test "a turn neither a checkpoint nor the shared copy has keeps the conversation here, and says so at once" {
