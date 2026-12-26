@@ -2576,11 +2576,11 @@ export const enUS = {
   "settings.new_tasks_not_shared.confirming":
     "MetaWork is still checking whether the shared folder can be used:",
   "settings.new_tasks_not_shared.confirming_help":
-    "Once it can, the tasks you create from then on are shared. Those created before that are not. Tasks that are already shared can go on from then too.",
+    "New tasks work as usual. Those you create now are kept in MetaWork alone. Tasks that are already shared can go on once it is found to be usable.",
   "settings.new_tasks_not_shared.unconfirmed":
     "The shared folder could not be checked in time. MetaWork is not using it for now:",
   "settings.new_tasks_not_shared.unconfirmed_help":
-    "Reopen MetaWork. Once the shared folder can be used, the tasks you create from then on are shared. Those created before that are not.",
+    "Reopen MetaWork to have it checked again. New tasks work as usual. Those you create now are kept in MetaWork alone.",
   "settings.new_tasks_not_shared.network_path":
     "The shared folder is on a network location. MetaWork does not use it:",
   "settings.new_tasks_not_shared.network_path_help":

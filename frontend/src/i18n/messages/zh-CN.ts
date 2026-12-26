@@ -2277,11 +2277,11 @@ export const zhCN: Record<MessageId, string> = {
   "settings.new_tasks_not_shared.confirming":
     "MetaWork 正在确认共享文件夹能不能用：",
   "settings.new_tasks_not_shared.confirming_help":
-    "确认能用以后，新建的任务会共享；在那之前新建的任务不会。已经共享的任务也要等到那时才能继续。",
+    "新任务照常能用，现在新建的只保存在 MetaWork。已经共享的任务要等确认能用后才能继续。",
   "settings.new_tasks_not_shared.unconfirmed":
     "共享文件夹没有及时确认好，MetaWork 这次先不使用它：",
   "settings.new_tasks_not_shared.unconfirmed_help":
-    "请重新打开 MetaWork。共享文件夹能用以后，新建的任务会共享；在那之前新建的任务不会。",
+    "重新打开 MetaWork 会再确认一次。新任务照常能用，现在新建的只保存在 MetaWork。",
   "settings.new_tasks_not_shared.network_path":
     "共享文件夹在网络位置，MetaWork 不使用它：",
   "settings.new_tasks_not_shared.network_path_help":
