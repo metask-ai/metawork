@@ -12541,9 +12541,10 @@ test "Output action Bridge binds fixture identities and refuses replay cancellat
     }
     const fourth = "{\"generation\":\"1\",\"operationId\":\"72\",\"target\":{\"kind\":\"output\",\"taskId\":\"3\",\"runId\":\"7\",\"outputId\":\"03030303030303030303030303030303\"},\"action\":\"reveal\"}";
     effect.blocked.store(true, .release);
+    const before = capture.count;
     try capture.invoke(native, fourth, 3);
     boundary.breakConnection();
-    try capture.wait(control, &boundary, 45);
+    try capture.wait(control, &boundary, before + 1);
     try std.testing.expect(std.mem.indexOf(u8, capture.response.?, "\"state\":\"cancelled\"") != null);
     try std.testing.expectEqual(@as(usize, 1), effect.reveals);
     try std.testing.expect(!control.hasFileActions());
