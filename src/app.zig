@@ -3827,7 +3827,10 @@ test "shared sessions: the rules the window checked are the ones the execution p
             .sink = null,
             .limit_ms = 60_000,
         });
-        defer if (decision) |value| value.release();
+        defer if (decision) |value| {
+            shared_sessions.waitForThread(value);
+            value.release();
+        };
         const settled = if (decision) |value| shared_sessions.Decision.settleShared(value) else null;
         try std.testing.expectEqual(on, settled != null);
         const window = try agent.permissionRuleTextsForTesting(arena, .{
