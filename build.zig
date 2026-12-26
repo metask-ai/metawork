@@ -400,6 +400,56 @@ pub fn build(b: *std.Build) void {
     const edit_after_restore_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-edit-after-restore", .root_module = edit_after_restore_cases }));
     b.step("test-edit-after-restore", "Run canonical Core and Product edit of an earlier message after a compaction and a restore against a local provider").dependOn(&edit_after_restore_tests.step);
     artifacts.tests.step.dependOn(&edit_after_restore_tests.step);
+    const saved_checkpoint_options = b.addOptions();
+    saved_checkpoint_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the saved checkpoint provider fixture"));
+    saved_checkpoint_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/edit_after_restore_provider.mjs"));
+    const saved_checkpoint_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/saved_checkpoint_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    saved_checkpoint_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    saved_checkpoint_cases.addOptions("saved_checkpoint_options", saved_checkpoint_options);
+    const saved_checkpoint_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-saved-checkpoint", .root_module = saved_checkpoint_cases }));
+    b.step("test-saved-checkpoint", "Run canonical Core's whole export of a saved Session back into its saved conversation against a local provider").dependOn(&saved_checkpoint_tests.step);
+    artifacts.tests.step.dependOn(&saved_checkpoint_tests.step);
+    // Another product that shares saved sessions. AgentCore's settings belong
+    // to a process, so it is one of its own.
+    const shared_peer_module = b.createModule(.{
+        .root_source_file = b.path("tests/support/shared_session_peer.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    shared_peer_module.addImport("lifecycle_fixture", lifecycle_fixture);
+    const shared_peer = b.addExecutable(.{ .name = "metawork-shared-session-peer", .root_module = shared_peer_module });
+    const shared_sessions = b.createModule(.{
+        .root_source_file = b.path("tests/support/shared_sessions.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    shared_sessions.addImport("lifecycle_fixture", lifecycle_fixture);
+    const shared_restore_options = b.addOptions();
+    shared_restore_options.addOptionPath("peer_path", shared_peer.getEmittedBin());
+    shared_restore_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the shared restore provider fixture"));
+    shared_restore_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/edit_after_restore_provider.mjs"));
+    const shared_restore_cases = b.createModule(.{
+        .root_source_file = b.path("tests/integration/lifecycle/shared_restore_test.zig"),
+        .target = test_modules.app.resolved_target,
+        .optimize = test_modules.app.optimize,
+        .link_libc = bundle.link_libc,
+    });
+    shared_restore_cases.addImport("lifecycle_fixture", lifecycle_fixture);
+    shared_restore_cases.addImport("shared_sessions", shared_sessions);
+    shared_restore_cases.addOptions("shared_restore_options", shared_restore_options);
+    const shared_restore_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-shared-restore", .root_module = shared_restore_cases }));
+    // The options alone tie the peer to its tests only after this function, too
+    // late for agentcore_bundle.useBundledUbsan to find it.
+    shared_restore_tests.step.dependOn(&shared_peer.step);
+    b.step("test-shared-restore", "Run canonical Core's answers to opening a conversation two products share against a local provider").dependOn(&shared_restore_tests.step);
+    artifacts.tests.step.dependOn(&shared_restore_tests.step);
     const storage_cleanup = b.createModule(.{
         .root_source_file = b.path("src/app/storage_cleanup.zig"),
         .target = test_modules.app.resolved_target,
@@ -1625,6 +1675,7 @@ fn addLifecycleTests(
         // Control's memory cases open the store over the engine Application
         // composes.
         cases.addImport("metawork_fs_engine", existingImport(modules.app, "metawork_fs_engine"));
+        cases.addImport("metawork_log_contract", existingImport(modules.agent_contract, "metawork_log_contract"));
         cases.addOptions("review_audit_fixture", review_audit_fixture);
         const artifact = b.addTest(.{
             .root_module = cases,

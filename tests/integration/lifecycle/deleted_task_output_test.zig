@@ -230,6 +230,10 @@ const Rig = struct {
         while (true) : (try settled.next()) {
             try self.step();
             const task = self.host.control.testTask(task_id).?;
+            for (task.input_submissions.items) |record| if (record.state == .failed) {
+                std.debug.print("message refused: {any}\n", .{record.reason});
+                return error.MessageRefused;
+            };
             const run_id = latestRun(task);
             if (run_id == before) continue;
             const run = state.findRun(task.durable.runs, run_id).?;

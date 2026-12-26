@@ -384,8 +384,9 @@ const Rig = struct {
 
     fn endedRun(self: *Rig, before: u64) !*state.RunRecord {
         var started = self.host.wakes.begin();
-        while (self.latestRunId() == before) : (try started.next()) {
+        while (true) : (try started.next()) {
             try self.step();
+            if (self.latestRunId() != before) break;
             for (self.task().input_submissions.items) |record| if (record.state == .failed) {
                 std.debug.print("message refused: {any}\n", .{record.reason});
                 return error.MessageRefused;
@@ -472,6 +473,37 @@ const Rig = struct {
             defer after.destroy() catch unreachable;
             const upgraded = try history_schema.codec.load(a, allocator, after.capability(), history_fixture.limits);
             const bytes = try task_api.history.encodeAlloc(a, upgraded, .{}, limits);
+            try std.testing.expectEqual(.committed, file.commitConfirmed(allocator, bytes));
+        }
+        try self.host.open(self);
+    }
+
+    /// Closes the app, has the history say of `run_id`, whose message AgentCore
+    /// left out, what a build said that took it for a turn of the Conversation:
+    /// that the last checkpoint is of that Run and has it.
+    fn countAsTurn(self: *Rig, run_id: u64) !void {
+        self.host.close();
+        {
+            var arena: std.heap.ArenaAllocator = .init(allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const limits = control_api.persistenceLimits(.{}, 16);
+            const store = try std.fs.path.join(a, &.{ self.root, "store" });
+            var file = try task_api.history.FileStore.init(io, store);
+            defer file.deinit();
+            var saved = try task_api.history.decodeRecovering(allocator, (try file.loadAlloc(a)).?, limits);
+            defer saved.deinit();
+            const old = &saved.value.tasks[0];
+            for (old.runs) |*run| {
+                if (run.id == run_id) run.coverage = "covered";
+            }
+            const checkpoint = &old.checkpoint.?;
+            // AgentCore itself named that Run at the export.
+            try std.testing.expectEqual(run_id, checkpoint.session.told.?.last_run_id);
+            checkpoint.session.last_run_id = run_id;
+            checkpoint.session.told = null;
+            checkpoint.anchor.terminal = .{ .kind = "run", .id = run_id };
+            const bytes = try task_api.history.encodeAlloc(a, saved.value, .{}, limits);
             try std.testing.expectEqual(.committed, file.commitConfirmed(allocator, bytes));
         }
         try self.host.open(self);
@@ -632,6 +664,32 @@ test "a message its model cannot take is not sent, and can be made shorter" {
     try rig.provider.expect("Turn 01,Edited 03", 0);
     try rig.restart();
     try std.testing.expect(policy.runProjected(rig.task(), state.findRun(rig.task().durable.runs, unsent).?));
+    _ = try rig.edit(unsent, "Edited 02");
+    try rig.provider.expect("Turn 01,Edited 02", 0);
+}
+
+test "a checkpoint that counts a message AgentCore left out as a turn still opens the Conversation, and edits in it stay exact" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const control = &rig.host.control;
+    const narrow_model = "claude-narrow-window-fixture";
+    try addModel(control, .{ .id = narrow_model, .metadata = .{ .max_input_tokens = 60_000, .max_output_tokens = 4_096 } });
+    try rig.chooseModel(narrow_model);
+    _ = try rig.say("Turn 01");
+    const unsent = try rig.sayTooMuch("Turn 02 " ++ "h" ** (200 * 1024));
+    _ = try control.setApprovalMode(rig.task_id, .manual, rig.task().durable.binding_epoch, rig.task().durable.approval_revision);
+    try rig.untilIdle();
+    try rig.countAsTurn(unsent);
+    try std.testing.expectEqual(.covered, state.findRun(rig.task().durable.runs, unsent).?.coverage);
+
+    const third = try rig.say("Turn 03");
+    try rig.provider.expect("Turn 01,Turn 03", 0);
+    // Both have the same place, and only the later one is replaced.
+    _ = try rig.edit(third, "Edited 03");
+    try rig.provider.expect("Turn 01,Edited 03", 0);
+    try std.testing.expect(policy.runProjected(rig.task(), state.findRun(rig.task().durable.runs, unsent).?));
+    try rig.restart();
     _ = try rig.edit(unsent, "Edited 02");
     try rig.provider.expect("Turn 01,Edited 02", 0);
 }
