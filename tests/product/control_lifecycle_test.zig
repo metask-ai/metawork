@@ -11256,6 +11256,53 @@ test "a message to be inserted that the Run in flight has not taken in begins no
     try std.testing.expect(task_state.findRun(task.durable.runs, run_id).?.additional_inputs[0] == null);
 }
 
+test "a message AgentCore was handed is not given back where its model was not changed, taken in or not known to be" {
+    for ([_]bool{ true, false }) |taken| {
+        errdefer std.debug.print("taken in: {}\n", .{taken});
+        const scenario = try ReviewScenario.initConfigured(productControlConfiguration(), 3, .controlled, true);
+        defer scenario.deinit();
+        defer fake_core.releaseControlled();
+        const control = &scenario.control;
+        const id = scenario.task_id;
+        const task = control.testTask(id).?;
+        const run_id = task.runtime.active_run_id;
+        try std.testing.expectEqual(.accepted, (try control.sendInput("inserted", id, .{ .text = "inserted" })).outcome);
+        try std.testing.expectEqual(1, task.input_submissions.items.len);
+        // An answer that is no refusal leaves open whether it was taken in.
+        if (taken) fake_core.adopt_input_before_receipt = true else fake_core.forced_input_status = wire.STATUS_CORE_ERROR;
+        defer fake_core.forced_input_status = null;
+        try insertQueued(control, id, "inserted");
+
+        // Right after it was handed over, and again once the Run is over.
+        for ([_]bool{ false, true }) |over| {
+            errdefer std.debug.print("the Run is over: {}\n", .{over});
+            if (over) {
+                fake_core.releaseControlled();
+                try settleInputScenario(scenario);
+            }
+            control.task_runtime.returnInputsForModel(id);
+            // Only what is in the queue goes back into the input.
+            try std.testing.expectEqual(0, task.input_submissions.items.len);
+            const run = task_state.findRun(task.durable.runs, run_id).?;
+            const message = &run.additional_inputs[0].?;
+            try std.testing.expectEqualStrings("inserted", message.submission.?.operationId());
+            try std.testing.expectEqualStrings("inserted", message.text);
+            for (run.additional_inputs[1..]) |other| try std.testing.expect(other == null);
+            if (!taken) try std.testing.expectEqual(.unknown, message.state);
+        }
+        for (0..5) |_| {
+            try control.drainAgentEvents();
+            control.syncLifecycle();
+        }
+        const message = &task_state.findRun(task.durable.runs, run_id).?.additional_inputs[0].?;
+        try std.testing.expectEqual(if (taken) task_state.AdditionalInputState.adopted else .unknown, message.state);
+        try std.testing.expect(message.raw_input == null and message.retry_input == null);
+        try std.testing.expectEqual(0, task.input_submissions.items.len);
+        try std.testing.expectEqual(@as(usize, 1), fake_core.run_calls);
+        for (task.durable.runs) |entry| if (entry) |run| try std.testing.expectEqual(run_id, run.id);
+    }
+}
+
 test "an edit, a continue and a retry given back for a model leave their turn as it was, and it can be taken up again" {
     const Kind = enum { edit, @"continue", retry };
     for ([_]Kind{ .edit, .@"continue", .retry }) |kind| {
