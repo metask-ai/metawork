@@ -5012,6 +5012,21 @@ pub const Runtime = struct {
         return outcome;
     }
 
+    pub const InterruptOutcome = task_runtime.Runtime.InterruptOutcome;
+
+    /// The user asks for a queued message in place of the Run they see: that
+    /// Run stops as `stopTask` stops it, and the queue goes on with this one.
+    // guard: reentry-root
+    pub fn interruptWithTaskInput(self: *Runtime, task_id: u64, run_id: u64, operation_id: []const u8) Error!InterruptOutcome {
+        _ = self.syncLifecycleFacts();
+        defer self.reconcileMcpInstallation(null);
+        const outcome = try self.task_runtime.interruptWithInput(task_id, run_id, operation_id, self.taskRuntimeOperationEffects());
+        if (outcome != .accepted) return outcome;
+        self.history_writer.commitProjection();
+        self.bumpRevision();
+        return outcome;
+    }
+
     pub const StopInputOutcome = task_runtime.Runtime.StopInputOutcome;
 
     /// The user takes a queued message back to edit it: it stays in the

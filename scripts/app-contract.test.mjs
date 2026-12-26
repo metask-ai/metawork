@@ -13,6 +13,7 @@ import {
   decodeStopInputResult,
   decodeExecutionRestartResult,
   decodeInsertInputResult,
+  decodeInterruptInputResult,
   decodeSendInputResult,
   decodeWithdrawInputResult,
 } from "../frontend/src/contracts/decode-contracts.ts";
@@ -6976,6 +6977,40 @@ test("insert, withdraw and delete results name the message and say why not", () 
       { ...identity, [done]: true, reason: null, runId: "4" },
     ])
       assert.throws(() => decode(invalid, "3", "op-1"));
+});
+
+test("a message asked for in place of a Run is accepted, or says why that Run goes on", () => {
+  const identity = { taskId: "3", operationId: "op-1" };
+  const decode = (result) =>
+    decodeInterruptInputResult({ ...identity, ...result }, "3", "op-1");
+  assert.deepEqual(decode({ accepted: true, reason: null }), {
+    ...identity,
+    accepted: true,
+    reason: null,
+  });
+  for (const reason of [
+    "run_changed",
+    "run_finishing",
+    "not_waiting",
+    "task_unavailable",
+  ])
+    assert.equal(decode({ accepted: false, reason }).reason, reason);
+  for (const invalid of [
+    { accepted: true, reason: "run_changed" },
+    { accepted: false, reason: null },
+    { accepted: false, reason: "too_late" },
+    { accepted: true, reason: null, operationId: "op-2" },
+    { accepted: true, reason: null, runId: "4" },
+  ])
+    assert.throws(() => decode(invalid));
+  // An insert names no Run, so none can have changed.
+  assert.throws(() =>
+    decodeInsertInputResult(
+      { ...identity, accepted: false, reason: "run_changed" },
+      "3",
+      "op-1",
+    ),
+  );
 });
 
 test("a continuation is answered like any message, and refused when the turn cannot be continued", () => {

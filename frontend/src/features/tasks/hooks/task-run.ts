@@ -223,18 +223,22 @@ export function useTaskRun(input: TaskRunInput) {
    * Notes an input the user sends to a Task themselves, as it goes: once it
    * reads in the conversation, the conversation shows it and follows. A
    * message that waits in the Task's queue is not noted, so the reader keeps
-   * their place now and when its turn starts by itself.
+   * their place now and when its turn starts by itself. One the user asked
+   * for `in_place` of the turn that is going starts the next one.
    */
   function noteSentInput(
     taskId: string,
     operationId: string,
-    delivery: InputDelivery = "next_run",
+    delivery: InputDelivery | "in_place" = "next_run",
   ) {
     const working = taskHasWork(
       snapshotStore.get()?.tasks.find((task) => task.id === taskId),
     );
     if (working && delivery === "next_run") return;
-    taskReadingMemory.sent.set(taskId, { operationId, intoRun: working });
+    taskReadingMemory.sent.set(taskId, {
+      operationId,
+      intoRun: working && delivery !== "in_place",
+    });
   }
 
   // The Host result is already committed. A failed follow-up refresh is

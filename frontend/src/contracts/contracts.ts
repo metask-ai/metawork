@@ -1787,6 +1787,14 @@ export type InsertInputResult = { taskId: string; operationId: string } & (
   | { accepted: true; reason: null }
   | { accepted: false; reason: InsertBlocker | "task_unavailable" }
 );
+/** Of a queued message asked for in place of the Run in flight. */
+export type InterruptInputResult = { taskId: string; operationId: string } & (
+  | { accepted: true; reason: null }
+  | {
+      accepted: false;
+      reason: InsertBlocker | "run_changed" | "task_unavailable";
+    }
+);
 export const withdrawInputReasons = [
   "not_waiting",
   "starting",

@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   firstInsertableQueuedMessage,
   insertUnavailable,
+  interruptUnavailable,
   localSubmissionQueued,
   queuedMessageEdit,
   queuedMessages,
@@ -70,6 +71,29 @@ test("the queue is the Task's waiting messages that are still queued, in its ord
     ["a", "b"],
   );
   assert.deepEqual(queuedMessages(undefined), []);
+});
+
+test("a queued message can go in place of the Run unless that Run is ending or gone", () => {
+  const unavailable = (insertBlocker, phase = "queued") =>
+    interruptUnavailable(
+      record("a", text("x"), { queue: queue({ phase, insertBlocker }) }),
+    );
+  // What keeps it out of the Run does not keep it from the next one.
+  for (const blocker of [
+    null,
+    "unsupported_input",
+    "skill_run",
+    "capacity_reached",
+  ])
+    assert.equal(unavailable(blocker), null);
+  for (const blocker of [
+    "not_waiting",
+    "rewind",
+    "no_run",
+    "run_finishing",
+    "run_stopping",
+  ])
+    assert.equal(unavailable(blocker), `queue.insert_blocker.${blocker}`);
 });
 
 test("a queue row says what the message carries and why it cannot be inserted", () => {

@@ -373,7 +373,7 @@ owner 在自己的分类函数中逐个写明每个错误枚举值对应的 `ori
   - 命令的原因只由 Product Control 决定（`task_rejection.zig`），Bridge 只编码；没有原因的错误由 Bridge 当作命令失败返回，由 `bridge.command_failed` 记，Product 不再记第二次。`task.create_rejected` 也照此只记有原因的拒绝。
 - 定时任务「立即运行」因 Host 时钟不可用而没能开始时，`bridge.command_failed` 记一次，`origin=environment`；以前这个错误被当作正常结果跳过。
 - 运行中追加的消息没能续上当前 Run 时，Task 记一条 `input.failed`，带 `kind=additional` 和原因背后的 `error`；级别和 `origin` 与排队消息失败的规则相同。
-- 用户把排队的消息「立即插入」当前 Run 时，Task 记一条 info 的 `input.insert_requested`，带 Task、Run 和消息的展示序号，`origin=user`；同一轮重复请求不再记。用户删除排队的消息时记一条 info 的 `input.withdrawn`，带 Task 和展示序号，`origin=user`；取回编辑把它停下时记 `input.stopped`，字段相同。用户删除一条已停止、没有执行过的消息时记一条 info 的 `input.deleted`，字段相同。继续一轮的命令（#701）未被接收时照普通消息记 `input.rejected`，动作为 `recover`。插入没能进行而回到下一轮时不另记事件。
+- 用户把排队的消息「立即插入」当前 Run 时，Task 记一条 info 的 `input.insert_requested`，带 Task、Run 和消息的展示序号，`origin=user`；同一轮重复请求不再记。用户对排队的消息用「停止本轮并发送」并被受理时记一条 info 的 `input.interrupt_requested`，字段相同，Run 是被停止的那一轮。用户删除排队的消息时记一条 info 的 `input.withdrawn`，带 Task 和展示序号，`origin=user`；取回编辑把它停下时记 `input.stopped`，字段相同。用户删除一条已停止、没有执行过的消息时记一条 info 的 `input.deleted`，字段相同。继续一轮的命令（#701）未被接收时照普通消息记 `input.rejected`，动作为 `recover`。插入没能进行而回到下一轮时不另记事件。
 - 用户要求恢复历史库或定时任务存储而恢复失败时，记一次 `storage.recovery_failed`：`store`、`stage`（历史库分回读、投影、构建、凭据检查、恢复；定时任务分复制、分配、编码、凭据检查、另存、恢复）、步骤返回的 `error`、`origin`。恢复后存储健康状态不变，`storage.health_changed` 不会再记。
 - 后台清理没删掉一个目录，或者列不出要清理的位置时，记 `storage.cleanup_failed`（warn）：`leftover`（`session` 是任务的长输出，`workspace` 是空的自动工作目录，`retired` 是旧版本留下的程序目录）、`error`、`origin`，不带路径和编号。自动工作目录里有东西、目录已经不在不算失败，不记。
 - 存储已经打开，但启动时没能把旧版本的数据补齐，记一次 `storage.upgrade_failed`（warn）：`store`（`history` 或 `schedules`）、`error`、`origin`。这次照原样使用，下次启动再补。

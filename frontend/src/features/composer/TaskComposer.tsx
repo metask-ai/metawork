@@ -534,7 +534,7 @@ export function TaskComposer({
               draftOf={queuedMessageDraft}
               shortcutEnabled={queueShortcutEnabled}
               onAction={(message, action) =>
-                void queueAction(activeTask.id, message, action)
+                void queueAction(activeTask, message, action)
               }
             />
           ) : null
@@ -574,8 +574,7 @@ export function TaskComposer({
         onSubmit={(delivery) => void submitRun(delivery)}
         onInsertQueued={
           activeTask && nextInsertableQueued
-            ? () =>
-                void queueAction(activeTask.id, nextInsertableQueued, "insert")
+            ? () => void queueAction(activeTask, nextInsertableQueued, "insert")
             : undefined
         }
         onStop={() => void submission.cancelRun()}

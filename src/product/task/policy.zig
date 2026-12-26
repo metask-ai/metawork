@@ -1250,20 +1250,22 @@ pub fn hasActiveOperation(task: *const task_state.Task) bool {
 /// Why this waiting message cannot be inserted into the Run in flight, or
 /// null when it can (docs/product-architecture.md §2.2). The insert command,
 /// the queue and the view all ask here, so they never disagree. A Run that
-/// is not ready yet is no blocker: the insert waits for it.
+/// is not ready yet is no blocker: the insert waits for it. What the Run is
+/// comes before what the message is: a queued message can go next in place of
+/// a Run it cannot join, unless that Run is ending (`interruptWithInput`).
 pub fn insertBlocker(task: *const task_state.Task, record: *const task_state.InputSubmission) ?task_state.InsertBlocker {
     if (record.state != .waiting) return .not_waiting;
     const payload = record.payload orelse return .not_waiting;
     if (record.edited_run_id != null) return .rewind;
-    if (payload.input != .text and payload.input != .quoted) return .unsupported_input;
     const run_id = switch (task.runtime.active_operation) {
         .run => |id| id,
         .none, .compact, .restore => return .no_run,
     };
     const run = task_state.findRunConst(task.durable.runs, run_id) orelse return .no_run;
-    if (run.input == .skill) return .skill_run;
     if (task.runtime.cancel_requested or run.pending_termination.load(.acquire) != .none) return .run_stopping;
     if (task_state.terminalPayload(run) != null or run.agent_handoff.load(.acquire) == .finishing) return .run_finishing;
+    if (payload.input != .text and payload.input != .quoted) return .unsupported_input;
+    if (run.input == .skill) return .skill_run;
     for (run.additional_inputs) |entry| if (entry == null) return null;
     return .capacity_reached;
 }

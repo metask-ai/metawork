@@ -52,6 +52,7 @@ import {
 import { newComposerOperationId, unscopedNewTaskDraftId } from "../drafts.ts";
 import { createTaskInputHistoryReader } from "../input-history.ts";
 import { queuedMessageEdit, type QueuedMessage } from "../message-queue.ts";
+import type { QueueAction } from "../MessageQueue.tsx";
 import { draftWithReturned, returnedMessages } from "../returned-messages.ts";
 import {
   composerDraftHasContent,
@@ -101,6 +102,7 @@ type ComposerHost = {
     BridgeClient["tasks"],
     | "selectModel"
     | "insertInput"
+    | "interruptWithInput"
     | "withdrawInput"
     | "stopInput"
     | "deleteInput"
@@ -191,7 +193,7 @@ export type ComposerInput = {
   noteSentInput(
     taskId: string,
     operationId: string,
-    delivery: InputDelivery,
+    delivery: InputDelivery | "in_place",
   ): void;
 };
 
@@ -615,9 +617,10 @@ export function useComposer(input: ComposerInput) {
   // the message only; the Task decides, and the snapshot shows the result.
   const queueActions = useRef(new Set<string>());
   async function queueAction(
-    taskId: string,
+    /** The Task as the user sees it: an `interrupt` names its Run. */
+    { id: taskId, currentRunId }: TaskView,
     message: QueuedMessage,
-    action: "insert" | "edit" | "remove",
+    action: QueueAction,
   ) {
     const operationId = message.submission.operationId;
     const key = `queue:${taskId}:${operationId}`;
@@ -635,6 +638,27 @@ export function useComposer(input: ComposerInput) {
             ? null
             : attentionStatus(
                 `queue.insert_blocker.${result.reason}`,
+                audience,
+              ),
+        );
+        return;
+      }
+      if (action === "interrupt") {
+        const result = await client.tasks.interruptWithInput(
+          taskId,
+          currentRunId,
+          operationId,
+        );
+        if (result.accepted)
+          input.noteSentInput(taskId, operationId, "in_place");
+        settleOperationFeedback(
+          feedbackToken,
+          result.accepted || result.reason === "task_unavailable"
+            ? null
+            : attentionStatus(
+                result.reason === "run_changed"
+                  ? "queue.interrupt_run_changed"
+                  : `queue.insert_blocker.${result.reason}`,
                 audience,
               ),
         );

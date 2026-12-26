@@ -1965,7 +1965,7 @@ test("a waiting retry reads as Retry in the queue and can only be removed", () =
   assert.deepEqual(labels(retry), ["Queued messages", "Delete"]);
   assert.deepEqual(
     labels(row({ kind: "text", text: "hello", redacted: false })).length,
-    4,
+    5,
   );
 });
 
