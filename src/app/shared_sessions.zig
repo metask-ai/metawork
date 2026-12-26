@@ -1048,7 +1048,7 @@ test "shared sessions: the disk is looked at beside the window, and the answer i
 }
 
 /// Until the decision's thread has let go, so that the test may end.
-fn waitForThread(decision: *Decision) void {
+pub fn waitForThread(decision: *Decision) void {
     while (decision.holders.load(.acquire) != 1) std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
 }
 

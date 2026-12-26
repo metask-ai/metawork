@@ -1100,6 +1100,8 @@ const Rig = struct {
 
     /// Changes the Task to a model `too_long` does not fit.
     fn chooseNarrowModel(self: *Rig, task_id: u64) !void {
+        // While the history is being written the user is told to try again.
+        try self.untilWritten();
         const control = &self.host.control;
         try addModel(control, 0, .{ .id = narrow_model, .metadata = .{ .max_input_tokens = 60_000, .max_output_tokens = 4_096 } });
         const provider = control.modelsView().custom_providers[0];
@@ -1618,9 +1620,21 @@ const Rig = struct {
         return error.MessageStillWaiting;
     }
 
-    /// The history as it is on disk now, for a crash at this point.
+    /// The history as it is on disk now, for a crash at this point. What it is
+    /// about to write without anybody waiting for it is there.
     fn keepStore(self: *Rig) !void {
+        try self.untilWritten();
         try self.copyStore("store", "kept");
+    }
+
+    /// Passes until the history has all there is, and nothing writes it.
+    fn untilWritten(self: *Rig) !void {
+        const control = &self.host.control;
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (control.task_runtime.approvalHistoryWorkerActive() or control.history_writer.dirty) {
+            if (began.durationTo(.now(io, .awake)).toMilliseconds() > 30_000) return error.HistoryNotWritten;
+            try self.pass();
+        }
     }
 
     /// What an app that ended there would find.
@@ -1744,6 +1758,8 @@ const Rig = struct {
 
     /// Changes the Task to the model of the source configured last.
     fn chooseLastSource(self: *Rig, task_id: u64) !void {
+        // As in `chooseNarrowModel`.
+        try self.untilWritten();
         const control = &self.host.control;
         const chosen = try control_api.TestSupport.fixtureModelSelection(control);
         const intent = self.task(task_id).durable.model_intent;
@@ -2930,7 +2946,9 @@ fn editInVain(shared: bool, at: Fault.At) !void {
     // With the answer lost MetaWork does not know that AgentCore went back, and
     // a message sent while the old Session is still being closed is given back
     // (`oneWhileClosing`). This one is written with what is there on screen.
-    if (shared) _ = try rig.watch(task_id, if (at == .answer) Rig.canSend else maySend);
+    // Whatever came after the rewind closes that Session, which until then says
+    // that a message may be sent.
+    if (shared) _ = try rig.watch(task_id, if (at == .prepare) maySend else Rig.canSend);
     try rig.say(task_id, "Turn 09");
     try rig.expectLastTurns(if (whole) "Turn 01,Turn 02,Turn 03,Turn 09" else "Turn 01,Turn 09");
     if (shared) {

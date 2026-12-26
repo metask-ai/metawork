@@ -509,7 +509,10 @@ test "storage cleanup leaves the shared sessions alone, wherever sharing may put
                 .sink = null,
                 .limit_ms = 60_000,
             }) orelse return error.NothingDecided;
-            defer decision.release();
+            defer {
+                shared_sessions.waitForThread(decision);
+                decision.release();
+            }
             const shared = shared_sessions.Decision.settleShared(decision) orelse return null;
             return try a.dupe(u8, shared.given);
         }
