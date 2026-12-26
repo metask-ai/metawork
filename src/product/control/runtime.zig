@@ -2306,6 +2306,7 @@ pub const Runtime = struct {
             },
         );
         errdefer workspace.deinitEmpty();
+        workspace.restores_chosen = !build_options.automation;
         var attachments = try product_attachment.Runtime.init(allocator, .{
             .max_files = limits.max_attachments_per_draft,
             .max_display_name_bytes = limits.max_attachment_display_name_bytes,
@@ -13283,6 +13284,75 @@ test "Project removal survives Host restart while Workspace authority remains av
     try std.testing.expectEqual(WorkspaceAuthorization.available, workspace.authorization);
     try std.testing.expectEqual(@as(u64, 1), try restored.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted }));
     try std.testing.expect(restored.workspace.facts(1).?.project_entry);
+}
+
+/// Chooses a directory with an AGENTS.md in it, has `change` happen to it, and
+/// starts again. Whether the file is read then, and whether a Task may work there.
+fn expectChosenAfterRestart(change: enum { none, off_the_project_list, revoked, replaced_by_a_link }, read: bool) !void {
+    if (build_options.automation) return error.SkipZigTest;
+    errdefer std.debug.print("{t}\n", .{change});
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "chosen", "other" }) |name| {
+        try tmp.dir.createDir(io, name, .default_dir);
+        var directory = try tmp.dir.openDir(io, name, .{});
+        defer directory.close(io);
+        try directory.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "Use tabs." });
+    }
+    const root = try tmp.dir.realPathFileAlloc(io, "chosen", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const storage = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(storage);
+    var persistence = TestTaskPersistence{ .storage = storage };
+    const limits: Limits = .{ .max_tasks = 1 };
+    const id = id: {
+        var control = try Runtime.init(std.testing.allocator, io, test_agent_port, limits, .{ .task_persistence = persistence.capability(null) });
+        defer control.deinit();
+        const id = try control.openWorkspace(.{ .workspace_root = root, .trust = .explicitly_trusted });
+        var before = try control.prepareRunInstructions(0, control.workspace.recoveryBinding(id).?, false);
+        defer before.deinit();
+        try std.testing.expect(before.found.changed.project.? == .document);
+        switch (change) {
+            .none, .replaced_by_a_link => {},
+            .off_the_project_list => try control.removeProjectAtEpoch(id, 1),
+            .revoked => try control.removeWorkspace(id),
+        }
+        break :id id;
+    };
+    if (change == .replaced_by_a_link) {
+        try tmp.dir.deleteTree(io, "chosen");
+        tmp.dir.symLink(io, "other", "chosen", .{ .is_directory = true }) catch |err| {
+            // Windows makes links only for administrators or in Developer Mode.
+            if (builtin.os.tag == .windows) return error.SkipZigTest;
+            return err;
+        };
+    }
+    var restored = try Runtime.init(std.testing.allocator, io, test_agent_port, limits, .{ .task_persistence = persistence.capability(persistence.storage[0..persistence.len]) });
+    defer restored.deinit();
+    // A revoked one that nothing refers to need not be kept.
+    const workspace = restored.workspace.recoveryBinding(id) orelse return std.testing.expect(change == .revoked);
+    if (read)
+        _ = try restored.workspace.taskRunAuthority(id, workspace.epoch)
+    else
+        try std.testing.expectError(error.WorkspaceUnavailable, restored.workspace.taskRunAuthority(id, workspace.epoch));
+    var after = try restored.prepareRunInstructions(0, workspace, false);
+    defer after.deinit();
+    try std.testing.expectEqual(read, after.project_path != null);
+    if (read)
+        try std.testing.expectEqualStrings("Use tabs.", after.found.changed.project.?.document.text)
+    else
+        try std.testing.expect(after.found.changed.project == null);
+}
+
+test "the AGENTS.md of a chosen directory is read after a restart, on the project list or off it, and not once it was revoked" {
+    try expectChosenAfterRestart(.none, true);
+    try expectChosenAfterRestart(.off_the_project_list, true);
+    try expectChosenAfterRestart(.revoked, false);
+}
+
+test "the AGENTS.md behind a link in the place of a chosen directory is not read after a restart" {
+    try expectChosenAfterRestart(.replaced_by_a_link, false);
 }
 
 test "Project removal retains running Task state, Workspace epoch and durable Task authority" {

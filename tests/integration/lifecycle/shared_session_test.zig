@@ -3598,7 +3598,7 @@ test "a picture, a sound and a film made in a shared Task are there after a rest
     Studio.main_thread = std.Thread.getCurrentId();
     rig.studio = &studio;
     try rig.restart();
-    const task_id = try rig.create();
+    const task_id = try rig.createIn(.manual);
     const turns = [_][]const u8{ "Turn 01", "Turn 02", "Turn 03" };
     const tools = [_][]const u8{ "GenerateImage", "GenerateAudio", "GenerateVideo" };
     const folders = [_][]const u8{ "generated-images", "generated-audio", "generated-videos" };
@@ -3607,7 +3607,7 @@ test "a picture, a sound and a film made in a shared Task are there after a rest
     for (turns, tools, folders, &paths, studio.made) |turn, tool, folder, *path, made| {
         errdefer std.debug.print("{s}\n", .{tool});
         try rig.provider.call(tool, "{\"prompt\":\"Something small and red.\"}");
-        // A film costs more, and a person is asked in every mode.
+        // A film costs more, and this step waits for a person.
         if (std.mem.eql(u8, tool, "GenerateVideo")) try rig.sayAndAllow(task_id, turn) else try rig.say(task_id, turn);
         path.* = try rig.onlyFile(folder);
         const saved = try studio.read(path.*);

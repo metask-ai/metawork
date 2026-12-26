@@ -1036,7 +1036,7 @@ fn settleAttempt(self: *Runtime, task: *task_state.Task, settling: *Settling) vo
                 // Nothing saved is of the epoch before, so nothing waits for
                 // the history to hold this one. Its next write does, as for a
                 // Task made with its Session.
-                if (allowed and job.rebind == null and job.binding_commit == .not_started and task_policy.beginsAlone(task)) {
+                if (allowed and job.binding_commit == .not_started and task_policy.beginsAlone(task)) {
                     job.binding_commit = .committed;
                     settling.sync.durable_changed = true;
                 }
