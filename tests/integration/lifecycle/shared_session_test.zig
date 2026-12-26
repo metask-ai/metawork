@@ -3803,6 +3803,12 @@ test "what a shared Task made stays with the turn that made it, whatever becomes
     defer metacodes.deinit();
     try rig.takeElsewhere(&metacodes, &id);
     try metacodes.run(1, "Turn 03");
+    // It can be asked from the first time it looks whether anybody does.
+    {
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        defer arena.deinit();
+        try std.testing.expectEqual(null, try metacodes.poll(arena.allocator(), 0));
+    }
     var workspace = try rig.dir.openDir(io, "workspace", .{});
     defer workspace.close(io);
     try workspace.rename(paths[0], workspace, "generated-images/menu.png", io);
