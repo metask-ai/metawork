@@ -86,7 +86,10 @@ pub fn syncLifecycleFactsWithScheduleTimer(self: *Runtime, timer_elapsed: bool) 
     });
     // What became of the Sessions other products may continue, now that this
     // pass settled their Runs and closes.
-    if (!self.shutting_down) self.shared_holder.sync(self);
+    if (!self.shutting_down) {
+        self.shared_tails.sync(self);
+        self.shared_holder.sync(self);
+    }
     // A rebind's settled close lets its restore go on in this turn.
     if (task_sync.rebind_close_settled) recovery.include(task_driver.driveRecovery(self));
     changed = task_sync.changed or recovery.changed or changed;

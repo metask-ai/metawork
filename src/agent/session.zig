@@ -2505,20 +2505,11 @@ pub const Session = struct {
             self.opened_at,
             self.left_out_run_id,
         );
-        // While nothing else runs here, so the version is still the one the
-        // checkpoint names. The checkpoint is whole without it.
-        if (self.saved and outcome == .success) {
-            const description = &outcome.success.description;
-            if (description.content_id) |content_id| description.tail_digest = saved_session.readTailDigest(
-                self.agent_runtime.allocator,
-                self.agent_runtime.api,
-                self.agent_runtime.runtime.?,
-                self.workspace_root,
-                description.session_id,
-                description.message_count,
-                content_id,
-            ) catch null;
-        }
+        // Without a checkpoint nothing else tells what is saved there. While
+        // nothing else runs here, and from memory: the file is not read, so
+        // that whoever waits for the Session does not wait for a disk.
+        if (self.saved and outcome == .failure and outcome.failure.disposition == .reusable and outcome.failure.reason != .cancelled)
+            outcome.failure.saved_version = self.savedVersion(raw_session);
 
         self.lock();
         if (outcome == .success) {
@@ -2562,6 +2553,29 @@ pub const Session = struct {
         if (self.state == .checkpointing) self.state = .idle;
         self.unlock();
         return outcome;
+    }
+
+    /// Which version of the Conversation the saved copy holds, and how many
+    /// messages. Null when AgentCore does not say so, or could not save all of
+    /// it. For who has the Session's one operation.
+    fn savedVersion(self: *const Session, raw_session: *wire.SessionHandle) ?checkpoint.SavedVersion {
+        const allocator = self.agent_runtime.allocator;
+        const api = self.agent_runtime.api;
+        var encoded = emptyOwnedBytes();
+        defer releaseOwned(api, &encoded);
+        var diagnostic = emptyOwnedBytes();
+        defer releaseOwned(api, &diagnostic);
+        if (api.sessionControl().describe()(raw_session, &encoded, &diagnostic) != wire.STATUS_OK) return null;
+        const bytes = sdk.borrowedBytes(.{ .ptr = encoded.ptr, .len = encoded.len }) catch return null;
+        const Described = struct {
+            conversation: struct { message_count: u64 },
+            transcript: struct { persisting: bool, last_outcome: []const u8, content_id: ?[]const u8 = null },
+        };
+        const parsed = std.json.parseFromSlice(Described, allocator, bytes, .{ .ignore_unknown_fields = true }) catch return null;
+        defer parsed.deinit();
+        const transcript = parsed.value.transcript;
+        if (!transcript.persisting or !std.mem.eql(u8, transcript.last_outcome, "written")) return null;
+        return .of(transcript.content_id, parsed.value.conversation.message_count);
     }
 
     /// Whether somebody waits for this Session. The first call tells others

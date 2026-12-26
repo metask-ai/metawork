@@ -1419,6 +1419,8 @@ pub fn forgetReplacement(task: *task_state.Task, run_id: u64) void {
 /// `run` and what follows it. Of what was confirmed there no more is known than
 /// what comes before.
 pub fn leaveCopy(task: *task_state.Task, binding: *task_state.shared_session.Binding, run: *const task_state.RunRecord) void {
+    // As in `supersedeFrom`: what is still read there may be of before.
+    task.shared_tail = null;
     retireReplaced(task, run);
     const position = run.conversation_position orelse return;
     if (binding.own) |*own| if (own.count > position -| 1) {
@@ -4144,11 +4146,38 @@ pub fn noteSavedCopy(task: *task_state.Task, run: ?*task_state.RunRecord, saved:
 
 /// Takes down which version of the shared copy a checkpoint goes with. Not
 /// while a Run is missing from it: the copy is then older than the checkpoint.
-/// False, and nothing changed, then and when memory ran out.
+/// How much of it is known does not grow before its last message was read
+/// (`confirmSharedCopy`). False when there is nothing to read.
 pub fn noteSharedCopy(allocator: std.mem.Allocator, task: *task_state.Task, reading: *const task_state.SharedCopyReading) bool {
     const binding = task.durable.shared.binding() orelse return false;
     if (!binding.published) return false;
     for (task.durable.runs) |entry| if (entry) |run| if (run.shared_copy == .unsaved) return false;
-    binding.setOwn(allocator, reading.content_id, reading.count, reading.tail_digest) catch return false;
+    // Shorter than what was confirmed, it is not told by that.
+    if (binding.own) |own| if (own.count <= reading.count)
+        binding.setOwn(allocator, reading.content_id, own.count, own.tail_digest) catch {};
+    return true;
+}
+
+/// Takes down how much of the shared copy is MetaWork's own, now that the last
+/// message of the version it wrote was read. That may be long after, so only
+/// while the binding is what it was, but for the name of that very version: too
+/// little may be known, and never too much. False when nothing was taken down.
+pub fn confirmSharedCopy(allocator: std.mem.Allocator, task: *task_state.Task, tail: *const task_state.SharedTail, digest: [32]u8) bool {
+    const binding = task.durable.shared.binding() orelse return false;
+    if (!binding.published or binding.deleting or !std.mem.eql(u8, &binding.session_id, &tail.session_id)) return false;
+    // What is there is about to be sorted, from what was confirmed until now.
+    const opening = switch (task.sharing) {
+        .writer => |writer| writer == .syncing,
+        .viewer => |viewer| viewer.opening != null,
+        .closed => false,
+    };
+    if (opening) return false;
+    for (task.durable.runs) |entry| if (entry) |run| if (run.shared_copy == .unsaved) return false;
+    if (binding.own) |own| {
+        const before = if (tail.before) |*known| known else return false;
+        if (own.count != before.count or !std.meta.eql(own.tail_digest, before.tail_digest)) return false;
+        if (!std.mem.eql(u8, own.content_id, tail.content_id.slice()) and !std.mem.eql(u8, own.content_id, before.content_id.slice())) return false;
+    } else if (tail.before != null) return false;
+    binding.setOwn(allocator, tail.content_id.slice(), tail.count, digest) catch return false;
     return true;
 }

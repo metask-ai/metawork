@@ -3450,7 +3450,14 @@ fn sessionExportCheckpoint(
     while (offset < exported.bytes.len) {
         const count = @min(@as(usize, limits.chunk_bytes), exported.bytes.len - offset);
         const written = sink.write_fn(sink.context, exported.bytes[offset..][0..count]);
-        if (written != .ok) return .{ .failure = checkpoint.sinkWriteFailure(written) };
+        if (written != .ok) {
+            // The other half has told what is saved, with the checkpoint that
+            // is not stored here.
+            const description = &exported.outcome.success.description;
+            var failure = checkpoint.sinkWriteFailure(written);
+            if (failure.disposition == .reusable and failure.reason != .cancelled) failure.saved_version = .of(description.content_id, description.message_count);
+            return .{ .failure = failure };
+        }
         offset += count;
     }
     return exported.outcome.into(remote.generation.owner.allocator) catch .{ .failure = .{

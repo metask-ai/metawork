@@ -1295,7 +1295,8 @@ test "an export's bytes and a restore's source cross whole" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const blob = "checkpoint-bytes";
-    const failure: checkpoint.Failure = .{ .stage = .checkpoint_export, .reason = .io_failed, .disposition = .reusable };
+    const version = checkpoint.SavedVersion.of("120:ab:cd", 4_204).?;
+    const failure: checkpoint.Failure = .{ .stage = .checkpoint_export, .reason = .io_failed, .disposition = .reusable, .saved_version = version };
     const bytes = try encodeOk(.export_checkpoint, testing.allocator, .{ .outcome = .{ .failure = failure }, .bytes = blob });
     defer testing.allocator.free(bytes);
     const back = (try decodeResponse(.export_checkpoint, arena.allocator(), bytes)).ok;

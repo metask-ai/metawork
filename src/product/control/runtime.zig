@@ -38,6 +38,7 @@ const permission_job = @import("permission_job.zig");
 pub const shared_tasks = @import("shared_tasks.zig");
 pub const shared_watch = @import("shared_watch.zig");
 const shared_holder = @import("shared_holder.zig");
+const shared_tail = @import("shared_tail.zig");
 const shared_page = @import("shared_page.zig");
 const title_job = @import("title_job.zig");
 const shared_change_job = @import("shared_change_job.zig");
@@ -257,6 +258,7 @@ test {
     _ = @import("shared_reading.zig");
     _ = shared_change_job;
     _ = shared_holder;
+    _ = shared_tail;
 }
 test "Product ownership: input admission dispositions are pinned (S0 table a)" {
     for (input_admission_dispositions.rows) |row| {
@@ -2128,6 +2130,8 @@ pub const Runtime = struct {
     system_time_zone: SystemTimeZone = .{},
     /// The shared Sessions this process has, and giving them up.
     shared_holder: shared_holder.Holder = .{},
+    /// Reading how much of each shared conversation is MetaWork's own.
+    shared_tails: shared_tail.Tails = .{},
     unattended_wait_timer: UnattendedWaitTimer = .{},
     /// What the timer is armed at, so a pass that changes nothing re-arms
     /// nothing. Cleared when it fires.
@@ -7698,6 +7702,7 @@ pub const Runtime = struct {
         self.executor.deinit();
         self.approval_executor.deinit();
         self.shared_holder.deinit(self.allocator);
+        self.shared_tails.deinit(self.allocator);
         if (self.mcp_executor) |lane| lane.deinit();
         for (&self.preview_media) |*slot| if (slot.*) |image| {
             self.preview_lane.release(image.taken);
@@ -7808,6 +7813,7 @@ pub const Runtime = struct {
         self.task_runtime.dropSharingJobs();
         self.task_runtime.excludePendingConversationTailAfterShutdown();
         self.shared_holder.quit(self);
+        self.shared_tails.quit(self);
         self.history_writer.readBackAtShutdown();
         self.history_writer.commitProjection();
     }
@@ -14596,6 +14602,7 @@ test "the shared Session timer and thread exist only while a Task has a shared S
     control.onSharedSessionTimer();
     try std.testing.expectEqual(@as(usize, 0), timer.armed);
     try std.testing.expect(control.shared_holder.lane == null);
+    try std.testing.expect(control.shared_tails.lane == null);
     try std.testing.expectEqual(@as(usize, 0), control.shared_holder.jobs.items.len);
     // An event for a Task that shares nothing changes nothing.
     try std.testing.expect(!shared_tasks.send(&control, 1, .tick));
