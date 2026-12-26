@@ -696,6 +696,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "metawork-product-task-checkpoint-store", .root_module = test_modules.product_task_checkpoint_store },
         .{ .name = "metawork-product-task-file-change-store", .root_module = test_modules.product_task_file_change_store },
         .{ .name = "metawork-product-task-checkpoint-record", .root_module = test_modules.product_task_checkpoint_record },
+        .{ .name = "metawork-product-task-shared-session", .root_module = test_modules.product_task_shared_session },
+        .{ .name = "metawork-product-task-sharing", .root_module = test_modules.product_task_sharing },
         .{ .name = "metawork-product-task-worker-lease", .root_module = test_modules.product_task_worker_lease },
         .{ .name = "metawork-product-task-agent-session", .root_module = test_modules.product_task_agent_session },
         .{ .name = "metawork-product-task-attachment", .root_module = test_modules.product_task_attachment },
@@ -742,6 +744,8 @@ pub fn build(b: *std.Build) void {
             b.step("test-product-task-runtime", "Run Product Task runtime kernel tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_agent_session)
             b.step("test-product-task-agent-session", "Run Product Task Session binding and Conversation numbering tests").dependOn(&b.addRunArtifact(tests).step);
+        if (spec.root_module == test_modules.product_task_sharing)
+            b.step("test-product-task-sharing", "Run the rules of a conversation shared with other products").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_policy)
             b.step("test-product-task-policy", "Run Product Task outcome and feedback policy tests").dependOn(&b.addRunArtifact(tests).step);
         if (spec.root_module == test_modules.product_task_terminal)
@@ -1766,6 +1770,8 @@ const WiredModules = struct {
     product_task_checkpoint_store: *std.Build.Module,
     product_task_file_change_store: *std.Build.Module,
     product_task_checkpoint_record: *std.Build.Module,
+    product_task_shared_session: *std.Build.Module,
+    product_task_sharing: *std.Build.Module,
     product_task_worker_lease: *std.Build.Module,
     product_task_execution_binding: *std.Build.Module,
     product_task_agent_session: *std.Build.Module,
@@ -3303,6 +3309,18 @@ fn wireAgentCore(
         .optimize = root_module.optimize,
     });
     checkpoint_record.addImport("product_task_checkpoint_store", checkpoint_store);
+    const shared_session = b.createModule(.{
+        .root_source_file = b.path("src/product/task/shared_session.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    shared_session.addImport("product_task_checkpoint_record", checkpoint_record);
+    const task_sharing = b.createModule(.{
+        .root_source_file = b.path("src/product/task/sharing.zig"),
+        .target = target,
+        .optimize = root_module.optimize,
+    });
+    task_sharing.addImport("product_task_shared_session", shared_session);
     const catalog_snapshot = b.createModule(.{
         .root_source_file = b.path("src/product/skill/catalog.zig"),
         .target = target,
@@ -4264,6 +4282,8 @@ fn wireAgentCore(
         .product_task_checkpoint_store = checkpoint_store,
         .product_task_file_change_store = file_change_store,
         .product_task_checkpoint_record = checkpoint_record,
+        .product_task_shared_session = shared_session,
+        .product_task_sharing = task_sharing,
         .product_task_worker_lease = task_worker_lease,
         .product_task_execution_binding = owned_task_execution,
         .product_task_agent_session = task_agent_session,
