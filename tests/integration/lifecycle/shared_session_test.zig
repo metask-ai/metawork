@@ -21,6 +21,14 @@ const shared_peer = @import("shared_sessions");
 const log = @import("metawork_log_contract");
 const execution_client = @import("app_execution_client");
 const execution_host = @import("app_execution_host");
+const http_transport = @import("metawork_http_transport");
+const mcp_platform = @import("metawork_mcp_platform");
+const mcp_configuration = @import("metawork_product_mcp").contract;
+const image_output = @import("image_output");
+const media_job_output = @import("media_job_output");
+const output_file = @import("app_output_file");
+const office_reader = @import("office_reader");
+const fs_engine = @import("metawork_fs_engine");
 const Folder = shared_peer.Folder;
 
 const allocator = std.testing.allocator;
@@ -94,6 +102,54 @@ const Provider = struct {
         _ = try reader.interface.takeDelimiterExclusive('\n');
     }
 
+    /// The next turn first calls the tool whose name is `tool`, or begins with
+    /// that, and no turn is answered where there is none.
+    fn call(self: *Provider, tool: []const u8, input: []const u8) !void {
+        const line = try std.mem.concat(allocator, u8, &.{ "call ", tool, " ", input });
+        defer allocator.free(line);
+        allocator.free(try self.ask(line));
+    }
+
+    /// From now on the connection breaks in the middle of every answer, until
+    /// `mend`. A tool is called all the same.
+    fn cut(self: *Provider) !void {
+        allocator.free(try self.tell("cut"));
+    }
+
+    fn mend(self: *Provider) !void {
+        allocator.free(try self.tell("mend"));
+    }
+
+    /// Of the next answer the first words come, and then nothing more.
+    fn half(self: *Provider) !void {
+        allocator.free(try self.tell("half"));
+    }
+
+    /// The last request for a turn had a tool's result with this in it.
+    fn expectResult(self: *Provider, text: []const u8) !void {
+        const found = try self.carried(text);
+        if (!found.result) std.debug.print("no tool's result had {s}; the request did: {}\n", .{ text, found.anywhere });
+        try std.testing.expect(found.result);
+    }
+
+    /// The last request for a turn had this somewhere.
+    fn expectCarried(self: *Provider, text: []const u8) !void {
+        errdefer std.debug.print("the request had no {s}\n", .{text});
+        try std.testing.expect((try self.carried(text)).anywhere);
+    }
+
+    const Carried = struct { result: bool, anywhere: bool };
+
+    fn carried(self: *Provider, text: []const u8) !Carried {
+        const line = try std.mem.concat(allocator, u8, &.{ "carried ", text });
+        defer allocator.free(line);
+        const reply = try self.ask(line);
+        defer allocator.free(reply);
+        const report = try std.json.parseFromSlice(Carried, allocator, reply, .{});
+        defer report.deinit();
+        return report.value;
+    }
+
     /// From now on a turn is not answered, until `release`.
     fn hold(self: *Provider) !void {
         allocator.free(try self.tell("hold"));
@@ -116,7 +172,14 @@ const Provider = struct {
 
     /// The caller's.
     fn tell(self: *Provider, comptime command: []const u8) ![]u8 {
-        try self.child.stdin.?.writeStreamingAll(io, command ++ "\n");
+        return self.ask(command);
+    }
+
+    /// The caller's.
+    fn ask(self: *Provider, command: []const u8) ![]u8 {
+        const line = try std.mem.concat(allocator, u8, &.{ command, "\n" });
+        defer allocator.free(line);
+        try self.child.stdin.?.writeStreamingAll(io, line);
         var storage: [1024]u8 = undefined;
         var reader = self.child.stdout.?.readerStreaming(io, &storage);
         return allocator.dupe(u8, try reader.interface.takeDelimiterExclusive('\n'));
@@ -126,6 +189,300 @@ const Provider = struct {
         self.child.kill(io);
         allocator.free(self.endpoint);
     }
+};
+
+/// A connector with the one tool `echo`, over HTTP. It is there for longer than
+/// any launch of the app, and each connects to it anew.
+const Connector = struct {
+    server: std.process.Child,
+    endpoint: []u8,
+    engine: http_transport.Engine = undefined,
+    /// What the launch there is reaches it by.
+    build: ?mcp_platform.RuntimeBuild = null,
+
+    /// What the app takes over when it starts.
+    const Connection = struct {
+        preparation: mcp_configuration.Preparation,
+        manifest: mcp_configuration.RuntimeManifest,
+        activation: *f.lifecycle.McpActivation,
+
+        fn startup(self: *Connection) @FieldType(control_api.Configuration, "mcp") {
+            return .{
+                .preparation = &self.preparation,
+                .activation = self.activation,
+                .management = .{
+                    .persistence = .{ .available = true },
+                    .credentials = .{ .available = true },
+                    .limits = .{
+                        .max_servers = 8,
+                        .max_tools_per_server = 32,
+                        .max_namespace_bytes = 128,
+                        .max_credential_locators = 64,
+                        .max_runtime_secrets_per_server = (f.lifecycle.McpRuntimeLimits{}).max_secrets,
+                        .max_runtime_secret_bytes_per_server = (f.lifecycle.McpRuntimeLimits{}).max_secret_bytes,
+                    },
+                    .runtime_manifest = &self.manifest,
+                },
+            };
+        }
+
+        fn deinit(self: *Connection) void {
+            self.activation.deinit();
+            self.manifest.deinit();
+            self.preparation.deinit();
+        }
+    };
+
+    fn start(self: *Connector) !void {
+        var server = try std.process.spawn(io, .{
+            .argv = &.{ options.node_path, options.connector_path, "--transport", "http", "--protocol", "2025-11-25", "--framing", "json" },
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .inherit,
+            .create_no_window = true,
+        });
+        errdefer server.kill(io);
+        var storage: [1024]u8 = undefined;
+        var reader = server.stdout.?.readerStreaming(io, &storage);
+        const ready = try std.json.parseFromSlice(struct { endpoint: []const u8 }, allocator, try reader.interface.takeDelimiterExclusive('\n'), .{ .ignore_unknown_fields = true });
+        defer ready.deinit();
+        self.* = .{ .server = server, .endpoint = try allocator.dupe(u8, ready.value.endpoint) };
+        self.engine.init(allocator, io);
+    }
+
+    /// Once nothing uses it any more.
+    fn deinit(self: *Connector) void {
+        self.engine.deinit();
+        self.server.kill(io);
+        allocator.free(self.endpoint);
+    }
+
+    fn connect(self: *Connector, runtime: *f.lifecycle.Runtime) !Connection {
+        var preparation = try self.approved();
+        errdefer preparation.deinit();
+        var manifest = (try mcp_configuration.RuntimeManifest.candidate(allocator, &preparation)).?;
+        errdefer manifest.deinit();
+        self.build = try mcp_platform.buildRuntime(io, allocator, &preparation, .{ .http_engine = &self.engine });
+        try std.testing.expectEqual(.applied, try runtime.applyMcpConfiguration(&self.build.?.input.?));
+        const activation = switch (try runtime.activateMcp()) {
+            .activated => |value| value,
+            else => return error.NotConnected,
+        };
+        return .{ .preparation = preparation, .manifest = manifest, .activation = activation };
+    }
+
+    /// The Runtime that was connected is gone.
+    fn disconnected(self: *Connector) void {
+        if (self.build) |*build| build.deinit();
+        self.build = null;
+    }
+
+    /// The user has added the connector and allowed its tool.
+    fn approved(self: *const Connector) !mcp_configuration.Preparation {
+        const registry_json = try std.fmt.allocPrint(
+            allocator,
+            "{{\"schema_version\":{d},\"generation\":1,\"oauth_operation\":null,\"servers\":[{{\"id\":\"echoes\",\"namespace\":\"echoes\",\"display_name\":\"Echoes\",\"enabled\":true,\"negotiation\":\"automatic\",\"timeout_ms\":20000,\"transport\":{{\"kind\":\"streamable_http\",\"url\":\"{s}\",\"headers\":[]}},\"auth\":{{\"kind\":\"none\",\"oauth\":null}},\"connection_approval\":{{\"fingerprint\":\"\"}},\"tools\":[\"echo\"]}}]}}",
+            .{ mcp_configuration.schema_version, self.endpoint },
+        );
+        defer allocator.free(registry_json);
+        const registry = try std.json.parseFromSlice(mcp_configuration.RegistryWire, allocator, registry_json, .{ .allocate = .alloc_always });
+        errdefer registry.deinit();
+        const server = &registry.value.servers[0];
+        const fingerprint = mcp_configuration.connectionFingerprint(server.*);
+        server.connection_approval = .{ .fingerprint = try registry.arena.allocator().dupe(u8, &fingerprint) };
+        const states = try allocator.alloc(mcp_configuration.ServerPreparationState, 1);
+        states[0] = .eligible;
+        return .{ .allocator = allocator, .state = .available, .registry = registry, .server_states = states };
+    }
+};
+
+/// The service that makes pictures, sounds and films, and the server that keeps
+/// the sounds. All is done as soon as it is asked for. The files are saved, and
+/// read again, by the application's own code.
+const Studio = struct {
+    workspace: []u8,
+    /// By `Kind`.
+    made: [3][]u8,
+
+    const Kind = enum(u2) { image, audio, video };
+    const kept = "https://files.example.test/sound.mp3";
+
+    fn init(root: []const u8) !Studio {
+        var self: Studio = .{ .workspace = try std.fs.path.join(allocator, &.{ root, "workspace" }), .made = @splat(&.{}) };
+        errdefer self.deinit();
+        for (&self.made, [_][]const u8{ options.png_path, options.mp3_path, options.mp4_path }) |*bytes, path|
+            bytes.* = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024));
+        return self;
+    }
+
+    fn deinit(self: *Studio) void {
+        for (self.made) |bytes| allocator.free(bytes);
+        allocator.free(self.workspace);
+    }
+
+    fn opens(self: *Studio, control: *control_api.Runtime) void {
+        control.setImageRunPreparation(.{ .context = self, .prepare_fn = image });
+        control.setAudioRunPreparation(.{ .context = self, .prepare_fn = audio });
+        control.setVideoRunPreparation(.{ .context = self, .prepare_fn = video });
+        control.setFileDeliveryPreparation(.{ .context = self, .prepare_fn = delivery });
+    }
+
+    const Authority = f.product_workspace.TaskAuthority;
+
+    fn image(context: *anyopaque, authority: Authority) ?task_api.OwnedImageExecution {
+        const output = place(image_output.Output, image_output.Output.init(allocator, io, std.Thread.getCurrentId(), authority) catch return null) orelse return null;
+        var result: task_api.OwnedImageExecution = .{
+            .candidate = candidate(.image) orelse {
+                release(image_output.Output)(output);
+                return null;
+            },
+            .transport = transport(context),
+            .output = output.port(),
+            .output_owner = output,
+            .release_output_fn = release(image_output.Output),
+        };
+        result.enableCredentialRenewal(allocator, io, 1) catch {
+            result.deinit();
+            return null;
+        };
+        return result;
+    }
+
+    fn audio(context: *anyopaque, authority: Authority) ?task_api.OwnedMediaJobExecution {
+        return job(context, authority, .audio, media_job_output.audio);
+    }
+
+    fn video(context: *anyopaque, authority: Authority) ?task_api.OwnedMediaJobExecution {
+        return job(context, authority, .video, media_job_output.videos);
+    }
+
+    fn job(context: *anyopaque, authority: Authority, kind: f.models_contract.MediaKind, where: media_job_output.Place) ?task_api.OwnedMediaJobExecution {
+        const output = place(media_job_output.Output, media_job_output.Output.init(allocator, io, std.Thread.getCurrentId(), authority, where, .{}) catch return null) orelse return null;
+        var result: task_api.OwnedMediaJobExecution = .{
+            .candidate = candidate(kind) orelse {
+                release(media_job_output.Output)(output);
+                return null;
+            },
+            .transport = transport(context),
+            .output = output.port(),
+            .release_output_fn = release(media_job_output.Output),
+        };
+        result.authorization.enable(allocator, io, result.candidate.input().bearer, 1) catch {
+            result.deinit();
+            return null;
+        };
+        return result;
+    }
+
+    fn candidate(kind: f.models_contract.MediaKind) ?f.models_contract.OwnedMediaCandidate {
+        return f.models_contract.OwnedMediaCandidate.copy(allocator, kind, "fixture-studio", "fixture-studio-key", 1) catch null;
+    }
+
+    fn place(comptime Output: type, value: Output) ?*Output {
+        var given = value;
+        const output = allocator.create(Output) catch {
+            given.deinit();
+            return null;
+        };
+        output.* = given;
+        return output;
+    }
+
+    fn release(comptime Output: type) *const fn (*anyopaque) void {
+        return struct {
+            fn call(context: *anyopaque) void {
+                const output: *Output = @ptrCast(@alignCast(context));
+                output.deinit();
+                allocator.destroy(output);
+            }
+        }.call;
+    }
+
+    fn transport(context: *anyopaque) f.lifecycle.CompletionTransport {
+        return .{ .context = context, .perform_fn = perform };
+    }
+
+    fn perform(context: ?*anyopaque, request: f.lifecycle.CompletionHttpRequest, _: *const f.lifecycle.CompletionCancellation, buffer: []u8) f.lifecycle.CompletionTransportError!f.lifecycle.CompletionTransportResponse {
+        const self: *const Studio = @ptrCast(@alignCast(context.?));
+        const models = f.models_contract;
+        if (request.stream) |stream| {
+            const sound = std.mem.eql(u8, request.url, kept);
+            if (!sound and !std.mem.eql(u8, request.url, models.metask_videos_url ++ "/made-1/content")) return error.InvalidHttp;
+            const bytes = self.of(if (sound) .audio else .video);
+            var reader: std.Io.Reader = .fixed(bytes);
+            stream.receive_fn(stream.context, if (sound) "audio/mpeg" else "video/mp4", bytes.len, &reader);
+            return .{ .status = 200, .body = &.{} };
+        }
+        const body = if (std.mem.eql(u8, request.url, models.metask_images_generations_url)) picture: {
+            const picture = self.of(.image);
+            const size = std.base64.standard.Encoder.calcSize(picture.len);
+            const encoded = allocator.alloc(u8, size) catch return error.OutOfMemory;
+            defer allocator.free(encoded);
+            break :picture std.fmt.bufPrint(buffer, "{{\"data\":[{{\"b64_json\":\"{s}\"}}]}}", .{std.base64.standard.Encoder.encode(encoded, picture)});
+        } else if (std.mem.eql(u8, request.url, models.metask_audio_generations_url))
+            std.fmt.bufPrint(buffer, "{s}", .{"{\"id\":\"made-1\",\"status\":\"completed\",\"files\":[{\"role\":\"audio\",\"url\":\"" ++ kept ++ "\"}]}"})
+        else if (std.mem.eql(u8, request.url, models.metask_videos_url))
+            std.fmt.bufPrint(buffer, "{s}", .{"{\"id\":\"made-1\",\"status\":\"completed\"}"})
+        else
+            return error.InvalidHttp;
+        return .{ .status = 200, .body = body catch return error.ResponseTooLarge };
+    }
+
+    /// A file it made, by its path in the workspace. The caller's.
+    fn read(self: *const Studio, path: []const u8) ![]u8 {
+        const whole = try std.fs.path.join(allocator, &.{ self.workspace, path });
+        defer allocator.free(whole);
+        return std.Io.Dir.cwd().readFileAlloc(io, whole, allocator, .limited(64 * 1024));
+    }
+
+    fn of(self: *const Studio, kind: Kind) []const u8 {
+        return self.made[@intFromEnum(kind)];
+    }
+
+    fn delivery(context: *anyopaque, _: Authority) ?task_api.OwnedFileDelivery {
+        return .{ .input = .{ .context = context, .inspect_fn = inspect }, .release_fn = keep, .stamp_fn = stamp, .files_of_size_fn = filesOfSize };
+    }
+
+    fn keep(_: *anyopaque) void {}
+
+    fn at(self: *const Studio, path: []const u8) output_file.Request {
+        return .{ .workspace_root = self.workspace, .relative_path = path, .main_thread_id = main_thread };
+    }
+
+    fn stamp(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) task_api.OwnedFileDelivery.OutputStamp {
+        const self: *const Studio = @ptrCast(@alignCast(context));
+        const proof = output_file.locate(io, self.at(path), cancelled) catch |err|
+            return if (output_file.isGone(io, self.workspace, err)) .gone else .unknown;
+        return .{ .file = .{ .size_bytes = proof.file.size, .modified_ns = proof.file.mtime.nanoseconds } };
+    }
+
+    fn filesOfSize(context: *anyopaque, arena: std.mem.Allocator, folder: []const u8, sizes: []const u64, cancelled: *const std.atomic.Value(bool)) ?[]const []const u8 {
+        const self: *const Studio = @ptrCast(@alignCast(context));
+        return output_file.filesOfSize(io, arena, self.at(folder), sizes, cancelled) catch null;
+    }
+
+    fn inspect(context: *anyopaque, path: []const u8, cancelled: *const std.atomic.Value(bool)) f.lifecycle.FileDeliveryInspection {
+        const self: *const Studio = @ptrCast(@alignCast(context));
+        const found = output_file.inspect(io, self.at(path), cancelled) catch |err| return .{ .failed = switch (err) {
+            error.FileNotFound => .missing,
+            error.Cancelled => .cancelled,
+            else => .read_failed,
+        } };
+        return .{ .verified = .{
+            .size_bytes = found.size_bytes,
+            .sha256 = found.sha256,
+            .kind = switch (@import("product_control_file_preview").outputKind(found.headerView(), found.size_bytes)) {
+                .image => .image,
+                .video => .video,
+                .audio => .audio,
+                .file => .file,
+            },
+            .modified_ns = found.modified.nanoseconds,
+        } };
+    }
+
+    /// Where the app runs, which is where a file is not read.
+    var main_thread: std.Thread.Id = undefined;
 };
 
 /// The model that reviews what a Task asks permission for. It allows
@@ -762,6 +1119,8 @@ fn adopting(task: *const state.Task) bool {
 var stuck: Stuck = .{};
 
 const Rig = struct {
+    /// What `Stopped.not_begun` keeps the app's one worker with.
+    busy: [2]Busy = .{ .{}, .{} },
     dir: std.Io.Dir,
     root: [:0]u8,
     home: [:0]u8,
@@ -788,6 +1147,15 @@ const Rig = struct {
     takes_files: bool = false,
     /// Who reviews what a Task asks permission for, from the app's next start on.
     reviewer: ?*Reviewer = null,
+    /// A connector the app has, from its next start on. It outlives the Rig.
+    connector: ?*Connector = null,
+    /// Who makes pictures, sounds and films for the app, from its next start on.
+    /// It outlives the Rig.
+    studio: ?*Studio = null,
+    /// Whether Office files can be read, from the app's next start on.
+    reads_office: bool = false,
+    /// Whether the app has a memory, from its next start on.
+    remembers: bool = false,
     /// Whether AgentCore runs in a process of its own, as in the application,
     /// and all that is said to it crosses the link.
     across_link: bool = false,
@@ -825,9 +1193,17 @@ const Rig = struct {
         attachments: control_api.AttachmentFileStore,
         automatic_root: control_api.AutomaticWorkspaceRoot,
         control: control_api.Runtime,
+        connector: ?*Connector,
+        /// What the memory is kept with, where there is one.
+        remembers: bool,
+        files: fs_engine.Engine,
 
         fn open(self: *Host, rig: *Rig) !void {
             self.wakes = .{};
+            self.connector = rig.connector;
+            self.remembers = rig.remembers;
+            if (self.remembers) self.files.init(io);
+            errdefer if (self.remembers) self.files.deinit();
             try self.startCore(rig);
             errdefer self.stopCore();
             const store = try std.fs.path.join(allocator, &.{ rig.root, "store" });
@@ -859,6 +1235,12 @@ const Rig = struct {
                 configuration.attachment_store = &self.attachments;
                 configuration.attachment_images = .{ .decode_fn = control_api.TestSupport.attachment_images.decode };
             }
+            if (rig.reads_office) configuration.file_readers = .{
+                .transport = .{ .perform_fn = notAsked },
+                .decoder = .{ .decode_fn = control_api.TestSupport.attachment_images.decode },
+                .open_file = output_file.openImageSource,
+                .office_reader = office_reader.read,
+            };
             if (rig.reviewer) |reviewer| configuration.completion_factory = .{ .context = reviewer, .create_fn = Reviewer.create };
             configuration.log_sink = rig.trouble.sink();
             configuration.history_readback_timer = .{ .context = rig, .enabled = true, .arm_after = readBackLater, .cancel = readBackNever };
@@ -872,6 +1254,9 @@ const Rig = struct {
             self.enablement = .{ .file = self.configuration.file(.skill_enablement) };
             if (rig.skills) configuration.skill_enablement = .{ .file_store = &self.enablement };
             configuration.shared_watch = .{ .root_context = rig, .root_fn = watchedRoot, .place_wait_ms = rig.place_wait_ms };
+            var connection: ?Connector.Connection = if (self.connector) |connector| try connector.connect(self.core.here) else null;
+            errdefer if (connection) |*value| value.deinit();
+            if (connection) |*value| configuration.mcp = value.startup();
             self.control = try control_api.Runtime.init(allocator, io, stuck.around(switch (self.core) {
                 .here => |runtime| runtime.runtimePort(),
                 .there => |*owner| owner.runtimePort(),
@@ -881,9 +1266,16 @@ const Rig = struct {
                 .max_tasks = 4,
                 .max_runs_per_task = 8,
             }, configuration);
+            // Control has it from here on.
+            connection = null;
             errdefer self.control.deinit();
             self.typed_history.fixture_restore = null;
             self.control.setSharingPort(.{ .context = rig, .new_task_root_fn = newTaskRoot });
+            if (rig.studio) |studio| studio.opens(&self.control);
+            if (self.remembers) {
+                const files = self.files.files(0);
+                self.control.openMemory(files, files.ensureDir(io, rig.dir, "memory", null), self.configuration.file(.memory));
+            }
             try self.control.startCustomProviders(f.models_ports.testing.files(self.configuration.path()), rig.vault.capability());
         }
 
@@ -893,6 +1285,7 @@ const Rig = struct {
             self.refusing.letGo();
             self.control.shutdownExecutor();
             self.control.deinit();
+            if (self.remembers) self.files.deinit();
             self.automatic_root.deinit();
             self.attachments.deinit();
             self.checkpoints.deinit();
@@ -930,11 +1323,17 @@ const Rig = struct {
             self.core = .{ .here = runtime };
         }
 
+        /// No model looks at a picture here.
+        fn notAsked(_: ?*anyopaque, _: f.lifecycle.CompletionHttpRequest, _: *const f.lifecycle.CompletionCancellation, _: []u8) f.lifecycle.CompletionTransportError!f.lifecycle.CompletionTransportResponse {
+            return error.InvalidHttp;
+        }
+
         fn stopCore(self: *Host) void {
             switch (self.core) {
                 .here => |runtime| {
                     runtime.shutdown() catch unreachable;
                     runtime.deinit();
+                    if (self.connector) |connector| connector.disconnected();
                     Folder.runtimeDestroyed();
                 },
                 .there => |*owner| owner.deinit(),
@@ -1035,6 +1434,7 @@ const Rig = struct {
 
     fn close(self: *Rig) void {
         self.close_goes.set(io);
+        for (&self.busy) |*one| one.goes.set(io);
         if (self.host_open) self.host.close();
         self.host_open = false;
     }
@@ -1418,6 +1818,73 @@ const Rig = struct {
             for (self.runOf(task_id, run_id).additional_inputs) |*entry| if (entry.*) |*record| {
                 if (record.sequence != null and std.mem.eql(u8, record.text, text)) return;
             };
+        }
+    }
+
+    /// The user has the turn of `run_id` stopped, for a message that waits or
+    /// for none, and it ends as stopped.
+    fn stopFor(self: *Rig, task_id: u64, run_id: u64, message: ?[]const u8) !void {
+        if (message) |operation_id|
+            try std.testing.expect(try self.host.control.interruptWithTaskInput(task_id, run_id, operation_id) == .accepted)
+        else
+            try self.host.control.stopTask(task_id);
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (true) : (try self.passSince(began, task_id, "the turn to stop")) {
+            const facts = state.productTerminalFacts(self.runOf(task_id, run_id)) orelse continue;
+            try std.testing.expectEqual(.cancelled, facts.outcome);
+            return std.testing.expectEqual(.user_cancel, facts.cause.?);
+        }
+    }
+
+    /// Passes until the turn `text`, the last one there is to be, was answered
+    /// and is counted as far as it can be. The Run it had.
+    fn untilTurn(self: *Rig, task_id: u64, text: []const u8) !u64 {
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (true) : (try self.passSince(began, task_id, text)) {
+            const current = self.task(task_id);
+            const run_id = self.runSaying(task_id, text) orelse continue;
+            const run = self.runOf(task_id, run_id);
+            const facts = state.productTerminalFacts(run) orelse continue;
+            // As in `say`: without a checkpoint of it a Run stays pending.
+            const checkpointed = run.coverage != .pending or run.checkpoint.state.load(.acquire) == .settled;
+            if (!run.event_stream_finalized or !checkpointed or current.runtime.active_operation != .none or current.runtime.worker_leases.hasLive()) continue;
+            if (reads(current)) continue;
+            try std.testing.expectEqual(run_id, latestRun(current));
+            try std.testing.expectEqual(task_api.RunOutcome.completed, facts.outcome);
+            return run_id;
+        }
+    }
+
+    /// The Run whose message is `text`.
+    fn runSaying(self: *Rig, task_id: u64, text: []const u8) ?u64 {
+        for (self.task(task_id).durable.runs) |*entry| if (entry.*) |*run| {
+            if (run.input == .text and std.mem.eql(u8, run.input.text.value, text)) return run.id;
+        };
+        return null;
+    }
+
+    /// The shared copy is these messages and no others, each as whoever opens
+    /// it reads it: `>` and what a person said, or `<` and what was answered.
+    /// Of what a step was called with or gave there is only who it was from.
+    fn expectCopy(self: *Rig, task_id: u64, expected: []const []const u8) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        var at: usize = 0;
+        while (at < expected.len) {
+            const page = try self.readCopy(arena_state.allocator(), task_id, at);
+            try std.testing.expectEqual(expected.len, page.total);
+            if (page.messages.len == 0) return error.NotInTheSharedCopy;
+            for (page.messages) |message| {
+                const wanted = expected[at];
+                errdefer std.debug.print("message {d} is not {s}\n", .{ at, wanted });
+                try std.testing.expect(if (wanted[0] == '>') message.role == .user else message.role == .assistant);
+                var there = wanted.len == 1;
+                for (message.parts) |part| {
+                    if (part == .text and std.mem.indexOf(u8, part.text, wanted[1..]) != null) there = true;
+                }
+                try std.testing.expect(there);
+                at += 1;
+            }
         }
     }
 
@@ -2044,6 +2511,55 @@ const Rig = struct {
         }
         try std.testing.expectEqual(expected.len, std.mem.count(u8, text, "Turn "));
         try std.testing.expectEqual(expected.len, std.mem.count(u8, text, "Answered."));
+    }
+
+    /// Sends a turn with one step in it that waits for a person, who allows it.
+    fn sayAndAllow(self: *Rig, task_id: u64, text: []const u8) !void {
+        const control = &self.host.control;
+        const before = latestRun(self.task(task_id));
+        try std.testing.expectEqual(.accepted, (try control.sendInput("allowed", task_id, .{ .text = text })).outcome);
+        const began = std.Io.Timestamp.now(io, .awake);
+        while (self.task(task_id).runtime.pending_ui_request_id == 0) try self.passSince(began, task_id, "the step to ask for approval");
+        try control.respondUi(task_id, latestRun(self.task(task_id)), self.task(task_id).runtime.pending_ui_request_id, .{ .permission = .allow_once });
+        try std.testing.expect(try self.settled(task_id, "allowed", before));
+    }
+
+    /// The app starts again, and the Task goes on from the shared copy with
+    /// `next`. All that is there is still MetaWork's own, and each turn is there
+    /// once.
+    fn goesOnAfterRestart(self: *Rig, task_id: u64, said: []const []const u8, next: []const u8) !void {
+        const id = self.binding(task_id).?.session_id;
+        try self.expectAllOwn(task_id);
+        try self.restart();
+        try std.testing.expectEqualStrings(&id, &self.binding(task_id).?.session_id);
+        try self.say(task_id, next);
+        try self.expectAllOwn(task_id);
+        const turns = try std.mem.concat(allocator, []const u8, &.{ said, &.{next} });
+        defer allocator.free(turns);
+        try self.expectConversation(&id, turns);
+    }
+
+    /// The one file in this folder of the workspace, as a tool names it. The
+    /// caller's.
+    fn onlyFile(self: *Rig, folder: []const u8) ![]u8 {
+        const whole = try std.fs.path.join(allocator, &.{ self.root, "workspace", folder });
+        defer allocator.free(whole);
+        var directory = try std.Io.Dir.openDirAbsolute(io, whole, .{ .iterate = true });
+        defer directory.close(io);
+        var entries = directory.iterate();
+        const entry = (try entries.next(io)) orelse return error.NothingMade;
+        const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ folder, entry.name });
+        errdefer allocator.free(path);
+        try std.testing.expect(try entries.next(io) == null);
+        return path;
+    }
+
+    /// Every message of the shared copy is counted, and none is somebody else's.
+    fn expectAllOwn(self: *Rig, task_id: u64) !void {
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        defer arena.deinit();
+        try std.testing.expectEqual((try self.readCopy(arena.allocator(), task_id, 0)).total, self.binding(task_id).?.own.?.count);
+        try std.testing.expectEqual(0, self.task(task_id).durable.foreign_segments.items.len);
     }
 
     fn deleteElsewhere(self: *Rig, id: *const [24]u8, content_id: []const u8) !void {
@@ -3143,6 +3659,225 @@ test "the first message of a Task waits while nobody can tell whether the histor
     }
 }
 
+test "a connector's tool is used in a shared Task, and what it answered is there after a restart, as the connector is" {
+    var connector: Connector = undefined;
+    try connector.start();
+    defer connector.deinit();
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.connector = &connector;
+    try rig.restart();
+    const task_id = try rig.create();
+    try rig.provider.call("mcp__echoes__", "{\"text\":\"echoed first\"}");
+    try rig.say(task_id, "Turn 01");
+    try rig.provider.expectResult("echoed first");
+    try rig.provider.call("mcp__echoes__", "{\"text\":\"echoed next\"}");
+    try rig.goesOnAfterRestart(task_id, &.{"Turn 01"}, "Turn 02");
+    for ([_][]const u8{ "echoed first", "echoed next" }) |text| try rig.provider.expectResult(text);
+}
+
+test "a picture, a sound and a film made in a shared Task are there after a restart, and so is what was said of them" {
+    var rig: Rig = undefined;
+    try rig.init();
+    var studio: Studio = Studio.init(rig.root) catch |err| {
+        rig.deinit();
+        return err;
+    };
+    defer studio.deinit();
+    defer rig.deinit();
+    Studio.main_thread = std.Thread.getCurrentId();
+    rig.studio = &studio;
+    try rig.restart();
+    const task_id = try rig.createIn(.manual);
+    const turns = [_][]const u8{ "Turn 01", "Turn 02", "Turn 03" };
+    const tools = [_][]const u8{ "GenerateImage", "GenerateAudio", "GenerateVideo" };
+    const folders = [_][]const u8{ "generated-images", "generated-audio", "generated-videos" };
+    var paths: [3][]u8 = @splat(&.{});
+    defer for (paths) |path| allocator.free(path);
+    for (turns, tools, folders, &paths, studio.made) |turn, tool, folder, *path, made| {
+        errdefer std.debug.print("{s}\n", .{tool});
+        try rig.provider.call(tool, "{\"prompt\":\"Something small and red.\"}");
+        // A film costs more, and this step waits for a person.
+        if (std.mem.eql(u8, tool, "GenerateVideo")) try rig.sayAndAllow(task_id, turn) else try rig.say(task_id, turn);
+        path.* = try rig.onlyFile(folder);
+        const saved = try studio.read(path.*);
+        defer allocator.free(saved);
+        try std.testing.expectEqualSlices(u8, made, saved);
+        try rig.provider.expectResult(path.*);
+    }
+    try rig.goesOnAfterRestart(task_id, &turns, "Turn 04");
+    // The page shows each beside its turn, and the model is told where it is.
+    const last = Rig.latestRun(rig.task(task_id));
+    for (paths, [_]u64{ last - 3, last - 2, last - 1 }) |path, run_id| {
+        errdefer std.debug.print("{s}\n", .{path});
+        try rig.provider.expectResult(path);
+        const outputs = rig.runOf(task_id, run_id).outputs.items;
+        try std.testing.expectEqual(1, outputs.len);
+        try std.testing.expectEqualStrings(path, outputs[0].locator);
+        const saved = try studio.read(path);
+        allocator.free(saved);
+    }
+}
+
+/// An output as the turn that made it has it: one, with this identity, here.
+fn expectMade(rig: *Rig, task_id: u64, run_id: u64, id: [16]u8, path: []const u8) !void {
+    const outputs = rig.runOf(task_id, run_id).outputs.items;
+    errdefer std.debug.print("run {d}, to be at {s}, has {d}\n", .{ run_id, path, outputs.len });
+    try std.testing.expectEqual(1, outputs.len);
+    try std.testing.expectEqualStrings(path, outputs[0].locator);
+    try std.testing.expectEqual(id, outputs[0].id);
+}
+
+test "what a shared Task made stays with the turn that made it, whatever becomes of the files, through a stay elsewhere, an edit and a restart" {
+    var rig: Rig = undefined;
+    try rig.init();
+    var studio: Studio = Studio.init(rig.root) catch |err| {
+        rig.deinit();
+        return err;
+    };
+    defer studio.deinit();
+    defer rig.deinit();
+    Studio.main_thread = std.Thread.getCurrentId();
+    rig.studio = &studio;
+    try rig.restart();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.host.control.watchShared(task_id, &.{});
+    // The picture, the sound and the film, each by the turn that makes it.
+    var runs: [3]u64 = undefined;
+    var ids: [3][16]u8 = undefined;
+    var paths: [3][]u8 = @splat(&.{});
+    defer for (paths) |path| allocator.free(path);
+    const makes = struct {
+        fn turn(of: *Rig, task: u64, text: []const u8, tool: []const u8, run: *u64, output: *[16]u8, path: *[]u8) !void {
+            try of.provider.call(tool, "{\"prompt\":\"Something small and red.\"}");
+            try of.say(task, text);
+            run.* = Rig.latestRun(of.task(task));
+            const outputs = of.runOf(task, run.*).outputs.items;
+            try std.testing.expectEqual(1, outputs.len);
+            output.* = outputs[0].id;
+            path.* = try allocator.dupe(u8, outputs[0].locator);
+        }
+    };
+    try makes.turn(&rig, task_id, "Turn 01", "GenerateImage", &runs[0], &ids[0], &paths[0]);
+    try makes.turn(&rig, task_id, "Turn 02", "GenerateAudio", &runs[1], &ids[1], &paths[1]);
+    const ours = rig.binding(task_id).?.own.?.count;
+
+    // While the other application goes on, the picture gets another name and
+    // the sound is deleted.
+    var metacodes = try rig.startElsewhere();
+    defer metacodes.deinit();
+    try rig.takeElsewhere(&metacodes, &id);
+    try metacodes.run(1, "Turn 03");
+    // It can be asked from the first time it looks whether anybody does.
+    {
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        defer arena.deinit();
+        try std.testing.expectEqual(null, try metacodes.poll(arena.allocator(), 0));
+    }
+    var workspace = try rig.dir.openDir(io, "workspace", .{});
+    defer workspace.close(io);
+    try workspace.rename(paths[0], workspace, "generated-images/menu.png", io);
+    try workspace.deleteFile(io, paths[1]);
+    _ = try rig.watch(task_id, Rig.canTakeOver);
+    try rig.takeBack(&metacodes, task_id);
+    const theirs: shared_session.Segment = .{ .after_run_id = runs[1], .first_message = ours, .last_message = ours + 1, .kind = .metacodes };
+
+    // MetaWork's next turn ends, and looks after the files of all before it.
+    try makes.turn(&rig, task_id, "Turn 04", "GenerateVideo", &runs[2], &ids[2], &paths[2]);
+    try expectMade(&rig, task_id, runs[0], ids[0], "generated-images/menu.png");
+    // Nothing earlier is given up, also when its file is nowhere.
+    try expectMade(&rig, task_id, runs[1], ids[1], paths[1]);
+    try std.testing.expectEqualDeep(@as([]const shared_session.Segment, &.{theirs}), @as([]const shared_session.Segment, rig.task(task_id).durable.foreign_segments.items));
+    try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02", "Turn 03", "Turn 04" });
+    try metacodes.finish();
+
+    // The turn after theirs is said in other words. The film stays with the turn
+    // that made it, which is no longer shown, and the new one has nothing.
+    try workspace.rename("generated-images/menu.png", workspace, "generated-images/last.png", io);
+    const edited = try rig.edit(task_id, runs[2], "Turn 05");
+    try rig.untilRead(task_id);
+    for ([_]bool{ false, true }) |restarted| {
+        errdefer std.debug.print("restarted: {}\n", .{restarted});
+        if (restarted) try rig.restart();
+        try expectMade(&rig, task_id, runs[0], ids[0], "generated-images/last.png");
+        try expectMade(&rig, task_id, runs[1], ids[1], paths[1]);
+        try expectMade(&rig, task_id, runs[2], ids[2], paths[2]);
+        try std.testing.expectEqual(0, rig.runOf(task_id, edited).outputs.items.len);
+        try std.testing.expectEqualDeep(@as([]const shared_session.Segment, &.{theirs}), @as([]const shared_session.Segment, rig.task(task_id).durable.foreign_segments.items));
+        try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02", "Turn 03", "Turn 05" });
+    }
+}
+
+test "an Office file read in a shared Task is still known after a restart, and can be read again" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, options.docx_path, allocator, .limited(1024 * 1024));
+        defer allocator.free(bytes);
+        try rig.dir.writeFile(io, .{ .sub_path = "workspace/pages.docx", .data = bytes });
+    }
+    rig.reads_office = true;
+    try rig.restart();
+    const task_id = try rig.create();
+    try rig.provider.call("ReadOffice", "{\"path\":\"pages.docx\"}");
+    try rig.say(task_id, "Turn 01");
+    try rig.provider.expectResult("表前");
+    try rig.goesOnAfterRestart(task_id, &.{"Turn 01"}, "Turn 02");
+    try rig.provider.expectResult("表前");
+    try rig.provider.call("ReadOffice", "{\"path\":\"pages.docx\"}");
+    try rig.say(task_id, "Turn 03");
+    try rig.expectAllOwn(task_id);
+}
+
+test "what a shared Task remembers, and the instructions a person wrote, are there after a restart" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const everywhere = "Answer in short lines.";
+    const here = "Indent with tabs in this project.";
+    const note = "- table-format (user): Tables as xlsx files";
+    try rig.dir.createDirPath(io, "home/.metawork");
+    try rig.dir.writeFile(io, .{ .sub_path = "home/.metawork/AGENTS.md", .data = everywhere });
+    try rig.dir.writeFile(io, .{ .sub_path = "workspace/AGENTS.md", .data = here });
+    rig.remembers = true;
+    try rig.restart();
+    const task_id = try rig.create();
+    try rig.provider.call("ManageMemory", "{\"action\":\"save\",\"scope\":\"global\",\"id\":\"table-format\",\"type\":\"user\",\"description\":\"Tables as xlsx files\",\"text\":\"Send tables as .xlsx, not CSV.\"}");
+    try rig.say(task_id, "Turn 01");
+    try rig.provider.expectResult("\"saved\":\"table-format\"");
+    for ([_][]const u8{ everywhere, here }) |text| try rig.provider.expectCarried(text);
+
+    try rig.goesOnAfterRestart(task_id, &.{"Turn 01"}, "Turn 02");
+    try rig.provider.expectResult("\"saved\":\"table-format\"");
+    for ([_][]const u8{ everywhere, here, note }) |text| try rig.provider.expectCarried(text);
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    try std.testing.expectEqual(.ready, std.meta.activeTag(try rig.host.control.viewMemory(arena.allocator(), .global, "table-format.md")));
+}
+
+test "a turn that broke off after a tool is tried again in a shared Task, and the tool ran once" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    try rig.provider.call("Bash", "{\"command\":\"echo ran >> count.txt; echo written once\"}");
+    try rig.provider.cut();
+    const failed = try rig.sayAndFail(task_id, "breaks-off", "Turn 01");
+    try std.testing.expectEqual(.stream_interrupted, rig.runOf(task_id, failed).terminal_payload.model_error.?.detail.category);
+    try rig.provider.mend();
+    try std.testing.expectEqual(.accepted, (try rig.host.control.recoverTaskRun(task_id, failed, "again", .retry)).outcome);
+    try std.testing.expect(try rig.settled(task_id, "again", failed));
+    try rig.goesOnAfterRestart(task_id, &.{"Turn 01"}, "Turn 02");
+    try rig.provider.expectResult("written once");
+    // One line, in whichever encoding the platform's shell writes.
+    const written = try rig.dir.readFileAlloc(io, "workspace/count.txt", allocator, .limited(1024));
+    defer allocator.free(written);
+    try std.testing.expectEqual(1, std.mem.count(u8, written, "r"));
+}
+
 test "a shared directory nothing can be written to leaves a new Task in MetaWork alone, and working" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var rig: Rig = undefined;
@@ -3528,6 +4263,346 @@ test "who asks for a conversation with a message waiting in it is told so at onc
     try metacodes.close();
     try metacodes.finish();
     try rig.expectConversation(&id, &.{ "Turn 01", "Turn 02", "Turn 03" });
+}
+
+/// Work that keeps the app's one worker until it is let go, as the turn of
+/// another Task does.
+const Busy = struct {
+    goes: std.Io.Event = .unset,
+
+    /// Behind all that waits for the worker by now.
+    fn begin(self: *Busy, rig: *Rig) !void {
+        self.goes = .unset;
+        try rig.host.control.executor.enqueue(.{ .identity = self, .context = self, .execute_fn = execute, .cancel_fn = cancel });
+    }
+
+    fn execute(context: *anyopaque) void {
+        const self: *Busy = @ptrCast(@alignCast(context));
+        self.goes.waitUncancelable(io);
+    }
+
+    fn cancel(_: *anyopaque) void {}
+};
+
+/// Where a turn is when the user has it stopped for a message that waits.
+const Stopped = enum {
+    unanswered,
+    half_answered,
+    /// A step of it waits for a person to allow it.
+    step_asks,
+    /// It has begun, and waits for the one worker: AgentCore has heard nothing
+    /// of it.
+    not_begun,
+
+    /// Sends `Turn 02`, and brings it there. The Run it has.
+    fn begin(self: Stopped, rig: *Rig, task_id: u64) !u64 {
+        const control = &rig.host.control;
+        const before = Rig.latestRun(rig.task(task_id));
+        switch (self) {
+            .unanswered => try rig.provider.hold(),
+            .half_answered => try rig.provider.half(),
+            .step_asks => {
+                const path = try std.fs.path.join(allocator, &.{ rig.root, "stopped.txt" });
+                defer allocator.free(path);
+                try rig.provider.write(path);
+            },
+            .not_begun => try rig.busy[0].begin(rig),
+        }
+        try std.testing.expectEqual(.accepted, (try control.sendInput("under-way", task_id, .{ .text = "Turn 02" })).outcome);
+        const sent = std.Io.Timestamp.now(io, .awake);
+        if (self == .not_begun) {
+            // The Workspace's Skills are read for each turn before it begins,
+            // and by the same worker. Something else has it right after that.
+            while (rig.task(task_id).skill_preparation == null) try rig.passSince(sent, task_id, "the Skills to be asked for");
+            try rig.busy[1].begin(rig);
+            rig.busy[0].goes.set(io);
+        }
+        while (rig.task(task_id).runtime.active_operation != .run) try rig.passSince(sent, task_id, "the turn to begin");
+        const run_id = Rig.latestRun(rig.task(task_id));
+        try std.testing.expect(run_id != before);
+        switch (self) {
+            .unanswered => try rig.provider.untilAsked("Turn 02"),
+            .half_answered => while (rig.runOf(task_id, run_id).output_segment.list.items.len == 0) try rig.passSince(sent, task_id, "the first words of an answer"),
+            .step_asks => while (rig.task(task_id).runtime.pending_ui_request_id == 0) try rig.passSince(sent, task_id, "the step to ask for approval"),
+            .not_begun => try std.testing.expectEqual(.queued, rig.runOf(task_id, run_id).agent_handoff.load(.acquire)),
+        }
+        return run_id;
+    }
+
+    /// Nothing keeps the next turn waiting any more.
+    fn over(rig: *Rig) !void {
+        for (&rig.busy) |*one| one.goes.set(io);
+        try rig.provider.release();
+    }
+
+    /// What the shared copy has of it, as `Rig.expectCopy` says it.
+    fn left(self: Stopped) []const []const u8 {
+        return switch (self) {
+            .unanswered => &.{">Turn 02"},
+            .half_answered => &.{ ">Turn 02", "<Partly answered" },
+            // The step is there, and that it did not run.
+            .step_asks => &.{ ">Turn 02", "<", ">" },
+            .not_begun => &.{},
+        };
+    }
+};
+
+test "a message sent in place of the turn under way is the next one, and all of the conversation stays here and MetaWork's own" {
+    try goesOnBehindStopped(.message);
+}
+
+test "what is said after a turn was stopped goes on behind it, and all of the conversation stays here and MetaWork's own" {
+    try goesOnBehindStopped(.user);
+}
+
+fn goesOnBehindStopped(by: enum { message, user }) !void {
+    for (std.enums.values(Stopped)) |stopped| {
+        errdefer std.debug.print("{t}\n", .{stopped});
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        const task_id = try rig.createIn(if (stopped == .step_asks) .manual else .full_access);
+        const id = rig.binding(task_id).?.session_id;
+        try rig.say(task_id, "Turn 01");
+        const second = try stopped.begin(&rig, task_id);
+        const opened = stuck.opened.load(.acquire);
+        const yields = stuck.yields.load(.acquire);
+        const Message = struct { id: []const u8, text: []const u8 };
+        const now: Message = .{ .id = "now", .text = "Turn 03" };
+        const later: Message = .{ .id = "later", .text = "Turn 04" };
+        const waiting: []const Message = switch (by) {
+            .message => &.{ later, now },
+            .user => &.{.{ .id = "stopped", .text = "Turn 09" }},
+        };
+        for (waiting) |message| try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput(message.id, task_id, .{ .text = message.text })).outcome);
+        switch (by) {
+            .message => try rig.stopFor(task_id, second, now.id),
+            .user => {
+                try rig.stopFor(task_id, second, null);
+                // What waited was stopped with it, and what comes now was not.
+                try std.testing.expectEqual(.cancelled, (try messageOf(&rig, task_id, "stopped")).state);
+                for ([_]Message{ now, later }) |message| try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput(message.id, task_id, .{ .text = message.text })).outcome);
+            },
+        }
+        try Stopped.over(&rig);
+        const fourth = try rig.untilTurn(task_id, "Turn 04");
+        const third = rig.runSaying(task_id, "Turn 03") orelse return error.MessageLost;
+        try std.testing.expect(second < third and third < fourth);
+        // It was never let go of, so nobody could have had it in between.
+        try std.testing.expectEqual(opened, stuck.opened.load(.acquire));
+        try std.testing.expectEqual(yields, stuck.yields.load(.acquire));
+        if (stopped == .step_asks) try std.testing.expectError(error.FileNotFound, rig.dir.access(io, "stopped.txt", .{}));
+
+        const left = stopped.left();
+        var copy: std.ArrayList([]const u8) = .empty;
+        try copy.appendSlice(arena, &.{ ">Turn 01", "<Answered." });
+        try copy.appendSlice(arena, left);
+        try std.testing.expectEqual(copy.items.len + 1, rig.runOf(task_id, third).conversation_position.?);
+        try copy.appendSlice(arena, &.{ ">Turn 03", "<Answered.", ">Turn 04", "<Answered." });
+        try rig.expectCopy(task_id, copy.items);
+        try rig.expectAllOwn(task_id);
+        const there: shared_session.RunCopy = if (stopped == .not_begun) .unknown else .saved;
+        try std.testing.expectEqual(there, rig.runOf(task_id, second).shared_copy);
+        // What was read of the answer stays on screen, as it does in the copy.
+        try std.testing.expectEqualStrings(if (stopped == .half_answered) "Partly answered" else "", rig.runOf(task_id, second).assistant.list.items);
+        const said = if (stopped == .not_begun) "Turn 01,Turn 03,Turn 04" else "Turn 01,Turn 02,Turn 03,Turn 04";
+        try rig.provider.expectTurns(said);
+
+        // Started again, it goes on behind all that.
+        try rig.restart();
+        try std.testing.expectEqual(.cancelled, state.productTerminalFacts(rig.runOf(task_id, second)).?.outcome);
+        try rig.say(task_id, "Turn 05");
+        const fifth = Rig.latestRun(rig.task(task_id));
+        try copy.appendSlice(arena, &.{ ">Turn 05", "<Answered." });
+        try rig.expectCopy(task_id, copy.items);
+        try rig.expectAllOwn(task_id);
+
+        // Another application has the same of it. What that adds is its own, and
+        // nothing that was there before is taken for it.
+        const total = copy.items.len;
+        try rig.goOnElsewhere(&id, "Turn 06");
+        try rig.provider.expectTurns(try std.mem.concat(arena, u8, &.{ said, ",Turn 05,Turn 06" }));
+        _ = try rig.watch(task_id, news);
+        try rig.say(task_id, "Turn 07");
+        try copy.appendSlice(arena, &.{ ">Turn 06", "<Answered.", ">Turn 07", "<Answered." });
+        try rig.expectCopy(task_id, copy.items);
+        try std.testing.expectEqual(copy.items.len, rig.binding(task_id).?.own.?.count);
+        try std.testing.expectEqualDeep(@as([]const shared_session.Segment, &.{.{ .after_run_id = fifth, .first_message = total, .last_message = total + 1, .kind = .metacodes }}), rig.task(task_id).durable.foreign_segments.items);
+        try std.testing.expectEqual(there, rig.runOf(task_id, second).shared_copy);
+        for ([_]u64{ third, fourth, fifth }) |run_id| try std.testing.expectEqual(.saved, rig.runOf(task_id, run_id).shared_copy);
+    }
+}
+
+test "a turn stopped for a message is MetaWork's own, and so is that message, where a crash kept both from being counted" {
+    for ([_]Stopped{ .unanswered, .half_answered }) |stopped| {
+        errdefer std.debug.print("{t}\n", .{stopped});
+        var arena_state: std.heap.ArenaAllocator = .init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var rig: Rig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        defer stuck.last_goes.set(io);
+        const task_id = try rig.create();
+        const id = rig.binding(task_id).?.session_id;
+        try rig.say(task_id, "Turn 01");
+        stuck.hold_last.store(.unread, .release);
+        const second = try stopped.begin(&rig, task_id);
+        try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("now", task_id, .{ .text = "Turn 03" })).outcome);
+        try rig.stopFor(task_id, second, "now");
+        try Stopped.over(&rig);
+        const third = try rig.untilTurn(task_id, "Turn 03");
+        // Both turns are saved, and neither is counted.
+        try std.testing.expect(stuck.last_waiting.load(.acquire));
+        try std.testing.expectEqual(2, rig.binding(task_id).?.own.?.count);
+        const total = (try rig.readCopy(arena, task_id, 0)).total;
+        try std.testing.expectEqual(4 + stopped.left().len, total);
+
+        // As a crash leaves it: quitting reads what is left, and counts it.
+        try rig.keepStore();
+        rig.close();
+        const written = rig.writeElsewhere(&id, "Turn 04");
+        try rig.crashedThen();
+        try written;
+        _ = try rig.watch(task_id, news);
+        try std.testing.expectEqual(2, rig.binding(task_id).?.own.?.count);
+        try rig.say(task_id, "Turn 05");
+        try std.testing.expectEqualDeep(@as([]const shared_session.Segment, &.{.{ .after_run_id = third, .first_message = total, .last_message = total + 1, .kind = .metacodes }}), rig.task(task_id).durable.foreign_segments.items);
+        for ([_]u64{ second, third }) |run_id| try std.testing.expectEqual(.saved, rig.runOf(task_id, run_id).shared_copy);
+        try std.testing.expectEqual(total + 4, rig.binding(task_id).?.own.?.count);
+        try rig.provider.expectTurns("Turn 01,Turn 02,Turn 03,Turn 04,Turn 05");
+    }
+}
+
+test "who asks for a conversation between a stopped turn and the message it was stopped for is told so at once, and has it after that" {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    defer stuck.export_goes.set(io);
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    try rig.host.control.watchShared(task_id, &.{});
+    try rig.say(task_id, "Turn 01");
+    var metacodes = try rig.startElsewhere();
+    defer metacodes.deinit();
+    const second = try Stopped.unanswered.begin(&rig, task_id);
+    try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("now", task_id, .{ .text = "Turn 03" })).outcome);
+    // While the turn runs AgentCore answers that itself.
+    const asked = std.Io.Timestamp.now(io, .awake);
+    while (true) : (try rig.passSince(asked, task_id, "MetaCodes to hear that a turn runs")) {
+        const reply = try metacodes.askFor(arena, &id);
+        try std.testing.expect(reply.status != wire.STATUS_OK);
+        if (reply.status == wire.STATUS_BUSY and std.mem.indexOf(u8, reply.answer, "\"run\"") != null) break;
+    }
+    // Now it is over for AgentCore, which passes the request on, and the
+    // message cannot begin yet.
+    stuck.hold_export = true;
+    try rig.stopFor(task_id, second, "now");
+    try Stopped.over(&rig);
+    const stopped = std.Io.Timestamp.now(io, .awake);
+    while (!stuck.export_waiting.load(.acquire) or rig.task(task_id).runtime.active_operation != .none) try rig.passSince(stopped, task_id, "the turn to end before its checkpoint");
+    try std.testing.expectEqual(.waiting, (try messageOf(&rig, task_id, "now")).state);
+    const refused = try rig.refusedElsewhere(arena, &metacodes, &id);
+    try std.testing.expectEqualStrings("host_queue", refused.reason);
+    try std.testing.expect(refused.waited_ms < 5_000);
+    try std.testing.expectEqual(second, Rig.latestRun(rig.task(task_id)));
+
+    stuck.hold_export = false;
+    stuck.export_goes.set(io);
+    const third = try rig.untilTurn(task_id, "Turn 03");
+    try rig.expectCopy(task_id, &.{ ">Turn 01", "<Answered.", ">Turn 02", ">Turn 03", "<Answered." });
+    try rig.expectAllOwn(task_id);
+    // Nothing waits any more, and whoever asks again has it.
+    try rig.takeElsewhere(&metacodes, &id);
+    try metacodes.run(1, "Turn 04");
+    try rig.provider.expectTurns("Turn 01,Turn 02,Turn 03,Turn 04");
+    try metacodes.close();
+    try metacodes.finish();
+    _ = try rig.watch(task_id, news);
+    try rig.say(task_id, "Turn 05");
+    try std.testing.expectEqualDeep(@as([]const shared_session.Segment, &.{.{ .after_run_id = third, .first_message = 5, .last_message = 6, .kind = .metacodes }}), rig.task(task_id).durable.foreign_segments.items);
+    try std.testing.expectEqual(9, rig.binding(task_id).?.own.?.count);
+}
+
+test "a message a turn was stopped for comes back whole where the conversation is not to be had again, and is sent once" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const task_id = try rig.create();
+    const id = rig.binding(task_id).?.session_id;
+    const control = &rig.host.control;
+    try rig.say(task_id, "Turn 01");
+    const endpoint = try std.mem.replaceOwned(u8, allocator, rig.provider.endpoint, "/v1/", "/other/v1/");
+    defer allocator.free(endpoint);
+    try configureProvider(control, endpoint);
+    const second = try Stopped.unanswered.begin(&rig, task_id);
+    // A model of another source has the Session made anew for the next turn.
+    // Only for that it is let go of, and another application is quicker.
+    try rig.chooseLastSource(task_id);
+    for ([_][]const u8{ "later", "now" }, [_][]const u8{ "Turn 05", "Turn 03" }) |operation_id, text|
+        try std.testing.expectEqual(.accepted, (try control.sendInput(operation_id, task_id, .{ .text = text })).outcome);
+    const yields = stuck.yields.load(.acquire);
+    stuck.refuse_opening = error.LogicalSessionConflict;
+    try rig.stopFor(task_id, second, "now");
+    try Stopped.over(&rig);
+    try std.testing.expect(!try rig.settled(task_id, "now", second));
+    try std.testing.expect(stuck.yields.load(.acquire) > yields);
+    // Neither goes by itself behind what is written now.
+    try rig.writeElsewhere(&id, "Turn 04");
+    _ = try rig.watch(task_id, news);
+    for ([_][]const u8{ "now", "later" }, [_][]const u8{ "Turn 03", "Turn 05" }) |operation_id, text| {
+        const record = try messageOf(&rig, task_id, operation_id);
+        try std.testing.expectEqual(.failed, record.state);
+        try std.testing.expectEqual(.shared_conversation_unavailable, record.reason.?);
+        try std.testing.expectEqualStrings(text, record.input.text.value);
+        try std.testing.expect(record.retry_payload != null);
+    }
+    try std.testing.expectEqual(second, Rig.latestRun(rig.task(task_id)));
+    try rig.expectCopy(task_id, &.{ ">Turn 01", "<Answered.", ">Turn 02", ">Turn 04", "<Answered." });
+
+    // The user sends one of them after all, having seen that.
+    try std.testing.expectEqual(.accepted, (try control.retryTaskInput(task_id, "now", "again")).outcome);
+    const third = try rig.untilTurn(task_id, "Turn 03");
+    try std.testing.expect(third != second);
+    try rig.expectCopy(task_id, &.{ ">Turn 01", "<Answered.", ">Turn 02", ">Turn 04", "<Answered.", ">Turn 03", "<Answered." });
+    try std.testing.expectEqual(.failed, (try messageOf(&rig, task_id, "later")).state);
+    try std.testing.expectEqualDeep(@as([]const shared_session.Segment, &.{.{ .after_run_id = second, .first_message = 3, .last_message = 4, .kind = .metacodes }}), rig.task(task_id).durable.foreign_segments.items);
+}
+
+test "a message a turn was stopped for is not sent once MetaWork quits, and is still there after the next start" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    defer stuck.export_goes.set(io);
+    const task_id = try rig.create();
+    try rig.say(task_id, "Turn 01");
+    const second = try Stopped.unanswered.begin(&rig, task_id);
+    try std.testing.expectEqual(.accepted, (try rig.host.control.sendInput("now", task_id, .{ .text = "Turn 03" })).outcome);
+    stuck.hold_export = true;
+    try rig.stopFor(task_id, second, "now");
+    try Stopped.over(&rig);
+    const stopped = std.Io.Timestamp.now(io, .awake);
+    while (!stuck.export_waiting.load(.acquire)) try rig.passSince(stopped, task_id, "the turn to end before its checkpoint");
+    try std.testing.expectEqual(.waiting, (try messageOf(&rig, task_id, "now")).state);
+    stuck.export_goes.set(io);
+    try rig.restart();
+    for (0..20) |_| try rig.pass();
+    try std.testing.expectEqual(second, Rig.latestRun(rig.task(task_id)));
+    const record = try messageOf(&rig, task_id, "now");
+    try std.testing.expect(record.state != .waiting);
+    try std.testing.expectEqualStrings("Turn 03", record.input.text.value);
+    try rig.expectCopy(task_id, &.{ ">Turn 01", "<Answered.", ">Turn 02" });
+    try rig.expectAllOwn(task_id);
+    // Written again it is there once.
+    try rig.say(task_id, "Turn 03");
+    try rig.expectCopy(task_id, &.{ ">Turn 01", "<Answered.", ">Turn 02", ">Turn 03", "<Answered." });
+    try rig.expectAllOwn(task_id);
 }
 
 test "a conversation taken over after a rewind, and gone on with elsewhere again, keeps every Task's history" {

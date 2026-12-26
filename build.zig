@@ -435,6 +435,11 @@ pub fn build(b: *std.Build) void {
     shared_restore_options.addOptionPath("peer_path", shared_peer.getEmittedBin());
     shared_restore_options.addOption([]const u8, "node_path", b.findProgram(&.{"node"}, &.{}) catch @panic("Node.js required for the shared restore provider fixture"));
     shared_restore_options.addOption([]const u8, "fixture_path", b.pathFromRoot("tests/fixtures/edit_after_restore_provider.mjs"));
+    shared_restore_options.addOption([]const u8, "connector_path", b.pathFromRoot("tests/fixtures/mcp_server.mjs"));
+    shared_restore_options.addOption([]const u8, "png_path", b.pathFromRoot("src/agent/testdata/generated.png"));
+    shared_restore_options.addOption([]const u8, "mp3_path", b.pathFromRoot("tests/fixtures/generated-audio.mp3"));
+    shared_restore_options.addOption([]const u8, "mp4_path", b.pathFromRoot("tests/fixtures/generated-video.mp4"));
+    shared_restore_options.addOption([]const u8, "docx_path", b.pathFromRoot("tests/fixtures/office/read/pages.docx"));
     const shared_restore_cases = b.createModule(.{
         .root_source_file = b.path("tests/integration/lifecycle/shared_restore_test.zig"),
         .target = test_modules.app.resolved_target,
@@ -466,13 +471,23 @@ pub fn build(b: *std.Build) void {
     // the Bridge.
     shared_session_cases.addImport("metawork_bridge", test_modules.bridge);
     shared_session_cases.addImport("native_sdk", existingImport(test_modules.bridge, "native_sdk"));
+    shared_session_cases.addImport("metawork_http_transport", existingImport(test_modules.app, "metawork_http_transport"));
+    shared_session_cases.addImport("metawork_mcp_platform", test_modules.mcp_platform);
+    shared_session_cases.addImport("metawork_product_mcp", test_modules.product_mcp);
+    shared_session_cases.addImport("image_output", test_modules.image_output);
+    shared_session_cases.addImport("media_job_output", test_modules.media_job_output);
+    shared_session_cases.addImport("app_output_file", test_modules.output_file);
+    shared_session_cases.addImport("product_control_file_preview", test_modules.product_control_file_preview);
+    for ([_][]const u8{ "office_reader", "metawork_fs_engine" }) |name|
+        shared_session_cases.addImport(name, existingImport(test_modules.app, name));
     const shared_renderer_options = b.addOptions();
     shared_renderer_options.addOption([]const u8, "app_path", b.pathFromRoot("tests/fixtures/renderer_app.mjs"));
     shared_renderer_options.addOption([]const u8, "commands_path", b.pathFromRoot("tests/fixtures/renderer_commands.mjs"));
     shared_session_cases.addOptions("shared_renderer_options", shared_renderer_options);
     const shared_session_tests = b.addRunArtifact(b.addTest(.{ .name = "metawork-shared-session", .root_module = shared_session_cases }));
-    // What the interface is made of is no input of the build otherwise.
-    for ([_][]const u8{ "tests/fixtures/host_bridge.mjs", "tests/fixtures/renderer_app.mjs", "tests/fixtures/renderer_commands.mjs", "frontend/src/contracts/decode-contracts.ts", "frontend/src/features/composer/hooks/submission.ts" }) |path|
+    // What the interface is made of, and a server that is started, are no input
+    // of the build otherwise.
+    for ([_][]const u8{ "tests/fixtures/host_bridge.mjs", "tests/fixtures/renderer_app.mjs", "tests/fixtures/renderer_commands.mjs", "tests/fixtures/mcp_server.mjs", "frontend/src/contracts/decode-contracts.ts", "frontend/src/features/composer/hooks/submission.ts" }) |path|
         shared_session_tests.addFileInput(b.path(path));
     b.step("test-shared-session", "Run canonical Core, Product and a real history over Tasks kept in the shared sessions directory against a local provider").dependOn(&shared_session_tests.step);
     artifacts.tests.step.dependOn(&shared_session_tests.step);
