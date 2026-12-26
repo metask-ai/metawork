@@ -15985,6 +15985,32 @@ test "what was confirmed without its last message is known no further than what 
     }
 }
 
+test "a Run AgentCore never had is not missing from the shared copy, unless it was to replace others" {
+    for ([_]struct { handoff: task_state.CoreHandoff, replaces: bool = false, whole: bool }{
+        .{ .handoff = .not_handed, .whole = true },
+        .{ .handoff = .not_handed, .replaces = true, .whole = false },
+        .{ .handoff = .handed, .whole = false },
+        .{ .handoff = .unknown, .whole = false },
+    }) |case| {
+        errdefer std.debug.print("{t}, replaces: {}\n", .{ case.handoff, case.replaces });
+        var task = testModelIntentTask();
+        var runs = [_]?task_state.RunRecord{ reviewHistoryTestRun(1, "one"), reviewHistoryTestRun(2, "two"), reviewHistoryTestRun(3, "three") };
+        for (&runs) |*run| {
+            run.*.?.terminal_payload = .{ .exclude_on_product_terminal = false, .phase = .completed, .outcome = .completed, .cause = null, .session_disposition_at_completion = .reusable };
+            run.*.?.terminal_publication = .init(.published);
+            run.*.?.shared_copy = .saved;
+        }
+        runs[2].?.terminal_payload.phase = .cancelled;
+        runs[2].?.terminal_payload.outcome = .cancelled;
+        runs[2].?.terminal_payload.cause = .user_cancel;
+        runs[2].?.shared_copy = .unknown;
+        runs[2].?.core_handoff = .init(case.handoff);
+        if (case.replaces) runs[1].?.superseded_by_run_id = 3;
+        task.durable.runs = &runs;
+        try std.testing.expectEqual(case.whole, sharing_runtime.allSaved(&task));
+    }
+}
+
 test "a Run AgentCore never had is not looked for in a shared conversation, and any other is" {
     const allocator = std.testing.allocator;
     const digest = agent.saved_session.textInputDigest;
