@@ -727,8 +727,8 @@ pub const Decision = struct {
 
     /// Why new Tasks are not shared, for Settings, once it is known: this waits
     /// for nothing. That the answer is still to come is shown, and that this run
-    /// has to do without; not that the system would not say. Nor yet what is
-    /// wrong with the directory itself, except that it is on the network.
+    /// has to do without. What a person can put right in the same way is one
+    /// reason here; the log keeps them apart.
     pub fn shownReason(self: *Decision) ?product_control.NewTasksNotShared {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -742,8 +742,11 @@ pub const Decision = struct {
             .metacodes_elsewhere => .metacodes_elsewhere,
             .metacodes_fell_back => .metacodes_fell_back,
             .network_path => .network_path,
-            .unresolved => if (self.provisional) .unconfirmed else return null,
-            .no_home, .not_absolute, .not_utf8, .unsupported_path, .write_rules_too_large, .path_too_long, .overlaps_data, .overlaps_installation => return null,
+            .unresolved => if (self.provisional) .unconfirmed else .cannot_open,
+            .no_home => .no_home,
+            .not_absolute => .not_absolute,
+            .not_utf8, .unsupported_path, .write_rules_too_large, .path_too_long => .path_unusable,
+            .overlaps_data, .overlaps_installation => .overlaps_metawork,
         } };
     }
 
@@ -1709,8 +1712,20 @@ test "shared sessions: the window is told once there is a reason to show, and wa
     defer environment.deinit();
     const own = try isolatedDirectory(testing.allocator, "/data/agentcore");
     defer testing.allocator.free(own);
-    // On another computer it is shown; not finding out is not.
-    for ([_]struct { Reason, bool }{ .{ .network_path, true }, .{ .unresolved, false }, .{ .overlaps_data, false } }) |case| {
+    // Every reason is shown, as what a person can do about it.
+    const Shown = product_control.NewTasksNotShared.Reason;
+    for ([_]struct { Reason, Shown }{
+        .{ .network_path, .network_path },
+        .{ .unresolved, .cannot_open },
+        .{ .no_home, .no_home },
+        .{ .not_absolute, .not_absolute },
+        .{ .not_utf8, .path_unusable },
+        .{ .unsupported_path, .path_unusable },
+        .{ .write_rules_too_large, .path_unusable },
+        .{ .path_too_long, .path_unusable },
+        .{ .overlaps_data, .overlaps_metawork },
+        .{ .overlaps_installation, .overlaps_metawork },
+    }) |case| {
         errdefer std.debug.print("reason {t}\n", .{case[0]});
         const SlowDisk = struct {
             var answer: std.Io.Event = .unset;
@@ -1744,9 +1759,9 @@ test "shared sessions: the window is told once there is a reason to show, and wa
         try testing.expectEqual(case[0] == .unresolved, decision.directoryNames().named != null);
         try testing.expect(decision.directoryNames().real == null);
         try testing.expectEqual(1, wakes.count.load(.acquire));
-        const shown = decision.shownReason();
-        try testing.expectEqual(case[1], shown != null);
-        if (shown) |value| try testing.expectEqualStrings(own, value.path.?);
+        const shown = decision.shownReason().?;
+        try testing.expectEqual(case[1], shown.reason);
+        try testing.expectEqualStrings(own, shown.path.?);
         decision.notify(null);
     }
 }

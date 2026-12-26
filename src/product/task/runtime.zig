@@ -1644,6 +1644,25 @@ pub const Runtime = struct {
             };
             return storage[0..count];
         }
+
+        /// What a person is shown: where it really is, spelled as it was chosen
+        /// where that is the same path. Null without a place that is known.
+        pub fn shown(self: SharedDirectory) ?[]const u8 {
+            const real = self.real orelse return null;
+            const named = self.named orelse return real;
+            var buffers: [2][task_state.permission_grant_key_capacity]u8 = undefined;
+            const left = permission_decision.pathKey(&buffers[0], named, null, .{}) orelse return real;
+            const right = permission_decision.pathKey(&buffers[1], real, null, .{}) orelse return real;
+            return if (std.mem.eql(u8, left, right)) named else real;
+        }
+
+        pub fn eql(self: SharedDirectory, other: SharedDirectory) bool {
+            return sameText(self.named, other.named) and sameText(self.real, other.real);
+        }
+
+        fn sameText(left: ?[]const u8, right: ?[]const u8) bool {
+            return if (left) |value| right != null and std.mem.eql(u8, value, right.?) else right == null;
+        }
     };
 
     /// What Application says of the directory now. It keeps the names.
@@ -13991,6 +14010,10 @@ test "the shared sessions directory is read by the rule of MetaWork's data, by i
     var storage: [2][]const u8 = undefined;
     try std.testing.expectEqual(1, runtime.shared_directory.names(&storage).len);
     try std.testing.expectEqual(0, (Runtime.SharedDirectory{}).names(&storage).len);
+    // A person is shown where it is, in the spelling that was chosen for it.
+    try std.testing.expectEqualStrings(real, (Runtime.SharedDirectory{ .named = named, .real = real }).shown().?);
+    try std.testing.expectEqualStrings(named, (Runtime.SharedDirectory{ .named = named, .real = drive ++ "/home/u/./.metask/sessions" }).shown().?);
+    try std.testing.expect((Runtime.SharedDirectory{ .named = named }).shown() == null);
     var keys: PolicyKeys = .{};
     const beside = keys.read(.search, .{ .target = .{ .path = .{ .opened = other, .final = other, .state = .directory } } });
     try std.testing.expect(beside.resolved);

@@ -11,7 +11,7 @@ import { Memory } from "../../features/memory/Memory.tsx";
 import type { ModelConfiguration } from "../../features/models/hooks.ts";
 import { ModelSettings } from "../../features/models/ModelSettings.tsx";
 import { ArchivedTaskSettings } from "../../features/tasks/ArchivedTaskSettings.tsx";
-import { NewTasksNotShared } from "../../features/tasks/NewTasksNotShared.tsx";
+import { SharedFolderSetting } from "../../features/tasks/SharedFolderSetting.tsx";
 import {
   AutomaticWorkspaceRootSetting,
   useAutomaticWorkspaceRootSetting,
@@ -90,10 +90,11 @@ export function Settings({
               disabled={unavailable}
             />
           }
-          newTasksNotShared={
-            snapshot.newTasksNotShared && (
-              <NewTasksNotShared notShared={snapshot.newTasksNotShared} />
-            )
+          sharedFolder={
+            <SharedFolderSetting
+              shared={snapshot.newTasksShared}
+              notShared={snapshot.newTasksNotShared}
+            />
           }
           privacy={
             <AutomaticErrorReportsSettings

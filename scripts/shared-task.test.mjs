@@ -259,6 +259,17 @@ test("going on from the shared copy is told until it is dismissed", () => {
   ]);
 });
 
+test("the shared copy is told of without a word on permissions, and its deletion names the folder", () => {
+  // What a Task remembers is MetaWork's own, whichever copy it goes on from.
+  for (const id of ["shared.from_copy", "shared.open_from_copy_body"]) {
+    assert.doesNotMatch(translate("zh-CN", id), /授权|允许/);
+    assert.doesNotMatch(translate("en-US", id), /allow|permission/i);
+  }
+  const deleted = "task.delete_confirm_shared";
+  assert.match(translate("zh-CN", deleted), /共享文件夹.*MetaCodes/);
+  assert.match(translate("en-US", deleted), /shared folder.*MetaCodes/);
+});
+
 test("a message that came back names another application only when that wrote last", () => {
   const returned = (content) =>
     sharedNotes(sharing({ messageReturned: true, content }));

@@ -1430,7 +1430,7 @@ export const enUS = {
   "task.shared_delete.failed":
     "The shared conversation could not be deleted. The task is still here.",
   "task.delete_confirm_shared":
-    "This conversation will disappear from MetaCodes too.",
+    "The conversation in the shared folder will be deleted too, and MetaCodes will no longer show it.",
   "task.stop": "Stop task",
   "task.stop_confirm": "Press Esc again to stop",
   "compact.stop": "Stop compacting",
@@ -2535,6 +2535,14 @@ export const enUS = {
     "The location could not be saved. New automatic workspaces are paused until you choose a folder or restore the system default.",
   "settings.automatic_workspace.health.outcome_unknown":
     "MetaWork cannot confirm whether the location was saved. New automatic workspaces are paused; choose a folder or restore the system default.",
+  "settings.shared_folder.title": "Shared folder",
+  "settings.shared_folder.summary":
+    "The conversations of new tasks are kept here too. With MetaCodes installed, you can open, continue and change them there:",
+  "settings.shared_folder.keys":
+    "A key you paste into a conversation stays there as it is, too.",
+  "settings.shared_folder.help":
+    "Sessions you start in MetaCodes do not show in MetaWork yet. Uninstalling MetaWork does not delete this folder.",
+  "settings.shared_folder.unusable": "The shared folder cannot be used now",
   "settings.new_tasks_not_shared.title":
     "New tasks are not shared with MetaCodes",
   "settings.new_tasks_not_shared.metacodes_elsewhere":
@@ -2561,6 +2569,26 @@ export const enUS = {
     "The shared folder is not there now, or cannot be read:",
   "settings.new_tasks_not_shared.directory_missing_help":
     "Tasks whose first message you send now are kept in MetaWork alone. If the folder is on a drive, connect it; if it was deleted, create it again. The tasks you create after that are shared. Those kept in MetaWork alone stay so.",
+  "settings.new_tasks_not_shared.cannot_open":
+    "The shared folder cannot be opened. It may lead to a place that is not there, or you may not have permission:",
+  "settings.new_tasks_not_shared.cannot_open_help":
+    "New tasks work as usual and are kept in MetaWork alone. Put the folder right and reopen MetaWork, and the tasks you create from then on are shared.",
+  "settings.new_tasks_not_shared.not_absolute":
+    "The place of the shared folder is not a full path. Usually the METASK_HOME setting is wrong:",
+  "settings.new_tasks_not_shared.not_absolute_help":
+    "New tasks work as usual and are kept in MetaWork alone. Make METASK_HOME a full path or remove it, and reopen MetaWork, and the tasks you create from then on are shared.",
+  "settings.new_tasks_not_shared.overlaps_metawork":
+    "The shared folder overlaps MetaWork's own folders. MetaWork does not use it:",
+  "settings.new_tasks_not_shared.overlaps_metawork_help":
+    "New tasks work as usual and are kept in MetaWork alone. Point METASK_HOME to another place or remove it, and reopen MetaWork, and the tasks you create from then on are shared.",
+  "settings.new_tasks_not_shared.path_unusable":
+    "The path of the shared folder is too long, or has characters MetaWork cannot handle.",
+  "settings.new_tasks_not_shared.path_unusable_help":
+    "New tasks work as usual and are kept in MetaWork alone. Choose another place with METASK_HOME and reopen MetaWork, and the tasks you create from then on are shared.",
+  "settings.new_tasks_not_shared.no_home":
+    "Your home folder was not found, so there is no place for the shared folder.",
+  "settings.new_tasks_not_shared.no_home_help":
+    "New tasks work as usual and are kept in MetaWork alone.",
   "account.avatar.edit": "Change avatar on the Metask website",
   "settings.account_profile": "Account information",
   "settings.account_usage": "Account usage",
@@ -3363,7 +3391,7 @@ export const enUS = {
   "shared.open_from_copy": "Open from the shared conversation",
   "shared.open_from_copy_title": "Open from the shared conversation?",
   "shared.open_from_copy_body":
-    "Turns that were not saved to the shared conversation will not be part of what you continue, but you can still see them in MetaWork. Anything you allowed for this conversation has to be allowed again.",
+    "Turns that were not saved to the shared conversation will not be part of what you continue, but you can still see them in MetaWork.",
   "shared.open_from_copy_confirm": "Open",
   "shared.wakeups_title": "Continue here?",
   "shared.wakeups_body":
@@ -3387,8 +3415,7 @@ export const enUS = {
   "shared.delete_too": "Also delete from MetaWork",
   "shared.ended":
     "The shared conversation could not be created. This task is kept in MetaWork alone and works as usual.",
-  "shared.from_copy":
-    "Restored from the shared conversation. Anything you allowed for this conversation has to be allowed again.",
+  "shared.from_copy": "Restored from the shared conversation.",
   "shared.archive_refused.in_use":
     "Not archived: this conversation is in use in {product}. Try again once it is released there.",
   "shared.archive_refused.handing_over":

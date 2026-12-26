@@ -47,6 +47,11 @@ test("Product view says why new Tasks are not shared only when the Host does", (
     { reason: "confirming", path: "/slow/sessions" },
     { reason: "unconfirmed", path: null },
     { reason: "directory_missing", path: "/drive/sessions" },
+    { reason: "cannot_open", path: "/home/u/.metask/sessions" },
+    { reason: "not_absolute", path: "sessions" },
+    { reason: "overlaps_metawork", path: "/data/sessions" },
+    { reason: "path_unusable", path: null },
+    { reason: "no_home", path: null },
   ])
     assert.deepEqual(told(value), value);
   for (const value of [
@@ -56,6 +61,30 @@ test("Product view says why new Tasks are not shared only when the Host does", (
     { reason: "network_path" },
   ])
     assert.throws(() => told(value), /newTasksNotShared/);
+});
+
+test("Product view says where new Tasks are shared, and never beside a reason why they are not", () => {
+  assert.equal("newTasksShared" in decodeAppSnapshot(fixture), false);
+  const told = (context) =>
+    decodeAppSnapshot({
+      ...fixture,
+      context: { ...fixture.context, ...context },
+    });
+  for (const newTasksShared of [
+    { path: "/home/u/.metask/sessions" },
+    { path: null },
+  ])
+    assert.deepEqual(told({ newTasksShared }).newTasksShared, newTasksShared);
+  for (const newTasksShared of [null, {}, { path: "" }])
+    assert.throws(() => told({ newTasksShared }), /newTasksShared/);
+  assert.throws(
+    () =>
+      told({
+        newTasksShared: { path: null },
+        newTasksNotShared: { reason: "no_home", path: null },
+      }),
+    /either shared or not/,
+  );
 });
 
 test("Product view says of the shared folder only that it may come, or not in this run", () => {

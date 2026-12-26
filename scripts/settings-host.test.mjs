@@ -83,6 +83,9 @@ const { snapshotWriter } = await vite.ssrLoadModule(
 );
 const { I18nContext } = await vite.ssrLoadModule("/src/i18n/context.ts");
 const { translate } = await vite.ssrLoadModule("/src/i18n/runtime.ts");
+const { newTasksNotSharedReasons } = await vite.ssrLoadModule(
+  "/src/contracts/contracts.ts",
+);
 
 const fixture = JSON.parse(
   readFileSync(
@@ -520,32 +523,53 @@ test("an automatic workspace root command stays in flight while another section 
   );
 });
 
-test("the General section says why new Tasks are not shared, and nothing when the Host does not", async (ctx) => {
-  const title = text("settings.new_tasks_not_shared.title");
+test("the General section says in one row where new Tasks are shared or why they are not, and nothing when the Host does not", async (ctx) => {
+  const inUse = text("settings.shared_folder.title");
+  const notShared = text("settings.new_tasks_not_shared.title");
+  const unusable = text("settings.shared_folder.unusable");
+  const rows = () =>
+    [inUse, notShared, unusable].filter(
+      (title) => screen.queryByText(title) !== null,
+    );
   const app = await renderSettings(ctx);
-  assert.equal(shown(title), false);
-  for (const reason of [
-    "metacodes_elsewhere",
-    "metacodes_fell_back",
-    "network_path",
-    "confirming",
-    "unconfirmed",
-    "directory_missing",
-  ]) {
+  assert.deepEqual(rows(), []);
+  app.rerender({ newTasksShared: { path: "/home/u/.metask/sessions" } });
+  assert.deepEqual(rows(), [inUse]);
+  const told = within(screen.getByText(inUse).closest(".settings-row"));
+  told.getByText("/home/u/.metask/sessions");
+  told.getByText(text("settings.shared_folder.summary"));
+  told.getByText(text("settings.shared_folder.keys"));
+  // What is started in MetaCodes is not in MetaWork yet, and it is said.
+  told.getByText(text("settings.shared_folder.help"));
+  assert.match(
+    text("settings.shared_folder.help"),
+    /start in MetaCodes do not show/,
+  );
+  // Without a path to show the rest is told all the same.
+  app.rerender({ newTasksShared: { path: null } });
+  assert.deepEqual(rows(), [inUse]);
+  assert.equal(
+    screen.getByText(inUse).closest(".settings-row").querySelector("code"),
+    null,
+  );
+  for (const reason of newTasksNotSharedReasons) {
     app.rerender({ newTasksNotShared: { reason, path: "/other/sessions" } });
+    const title = reason.startsWith("metacodes_") ? notShared : unusable;
+    assert.deepEqual(rows(), [title]);
     const row = within(screen.getByText(title).closest(".settings-row"));
     row.getByText(text(`settings.new_tasks_not_shared.${reason}`));
     row.getByText(text(`settings.new_tasks_not_shared.${reason}_help`));
+    assert.equal(shown(text("settings.shared_folder.keys")), false);
     row.getByText("/other/sessions");
     assert.equal(row.queryByRole("button"), null);
   }
   app.rerender({
     newTasksNotShared: { reason: "metacodes_fell_back", path: null },
   });
-  const row = screen.getByText(title).closest(".settings-row");
+  const row = screen.getByText(notShared).closest(".settings-row");
   assert.equal(row.querySelector("code"), null);
   app.rerender({});
-  assert.equal(shown(title), false);
+  assert.deepEqual(rows(), []);
 });
 
 test("the Instructions section reads and saves the global instructions through the Host", async (ctx) => {

@@ -2058,6 +2058,17 @@ pub const NewTasksNotShared = struct {
         /// The shared directory was used and is not there now, as when its
         /// drive is not connected.
         directory_missing,
+        /// What the shared directory is on the way to is not there, or this
+        /// user may not go there.
+        cannot_open,
+        /// It was not named by a whole path.
+        not_absolute,
+        /// It is, holds, or lies in a directory of MetaWork's own.
+        overlaps_metawork,
+        /// Its path is too long, or has what MetaWork cannot hand over.
+        path_unusable,
+        /// This user has no home to keep it in.
+        no_home,
     };
 };
 
@@ -4397,13 +4408,14 @@ pub const Runtime = struct {
     /// Main thread: what Application has to say of the shared directory now.
     pub fn setSharedFolder(self: *Runtime, not_shared: ?NewTasksNotShared, folder: SharedFolder, directory: SharedDirectory) void {
         const port = if (self.sharing_port) |*port| port else return;
+        const same_directory = port.directory.eql(directory);
         port.directory = directory;
         self.task_runtime.setSharedDirectory(directory);
         const same = if (port.not_shared) |before| if (not_shared) |after|
             before.reason == after.reason and std.mem.eql(u8, before.path orelse "", after.path orelse "")
         else
             false else not_shared == null;
-        if (same and port.folder == folder) return;
+        if (same and same_directory and port.folder == folder) return;
         port.not_shared = not_shared;
         port.folder = folder;
         self.bumpRevision();
@@ -4415,6 +4427,13 @@ pub const Runtime = struct {
         const port = self.sharing_port orelse return null;
         if (port.not_shared) |reason| return reason;
         return .{ .reason = .directory_missing, .path = self.shared_watch.folder_gone orelse return null };
+    }
+
+    /// The directory a Task created now is shared in, for a person to see. Null
+    /// while it is not known to be, and with a reason why it is not.
+    pub fn newTasksSharedIn(self: *const Runtime) ?[]const u8 {
+        const port = self.sharing_port orelse return null;
+        return if (self.newTasksNotShared() == null) port.directory.shown() else null;
     }
 
     /// Whether a Task is being opened or worked on. A Task that merely is open
@@ -13780,8 +13799,25 @@ test "a snapshot says why new Tasks are not shared only while there is something
     // What a Task reads by the rule of MetaWork's data follows what is said of
     // the directory, and goes with whoever said it.
     const directory: SharedDirectory = .{ .named = "/home/u/.metask/sessions", .real = "/drive/sessions" };
+    const known = control.revision;
     control.setSharedFolder(null, .usable, directory);
+    try std.testing.expectEqual(known + 1, control.revision);
+    control.setSharedFolder(null, .usable, directory);
+    try std.testing.expectEqual(known + 1, control.revision);
     try std.testing.expectEqualDeep(directory, control.task_runtime.shared_directory);
+    // Where new Tasks are shared is told beside no reason why they are not.
+    const in_use = "\"newTasksShared\":{\"path\":\"/drive/sessions\"}";
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), in_use) != null);
+    for ([_]NewTasksNotShared.Reason{ .metacodes_elsewhere, .cannot_open, .unconfirmed }) |reason| {
+        control.setSharedFolder(.{ .reason = reason, .path = "/other" }, .usable, directory);
+        const snapshot = try control.writeAggregateFixture(&storage);
+        try std.testing.expect(std.mem.indexOf(u8, snapshot, "newTasksShared") == null);
+        try std.testing.expect(std.mem.indexOf(u8, snapshot, field) != null);
+    }
+    // Not even where it is told of when the path holds a credential.
+    control.setSharedFolder(null, .usable, .{ .named = "/share/SECRET-KEY", .real = "/share/SECRET-KEY" });
+    try std.testing.expect(std.mem.indexOf(u8, try control.writeAggregateFixture(&storage), "\"newTasksShared\":{\"path\":null}") != null);
+    control.setSharedFolder(null, .usable, directory);
     control.setSharedFolder(null, .usable, .{});
     try std.testing.expectEqualDeep(SharedDirectory{}, control.task_runtime.shared_directory);
     control.setSharingPort(.{ .context = &context, .new_task_root_fn = Shared.root, .directory = directory });
