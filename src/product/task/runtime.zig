@@ -1412,6 +1412,9 @@ pub const Runtime = struct {
     /// The sensitive places, resolved by Composition: reading them is a
     /// person's call. Keys owned; empty until Composition names them.
     sensitive_places: []permission_decision.sensitive.Root = &.{},
+    /// The shared sessions directory, read by the same rule as MetaWork's data.
+    /// Product Control keeps it as Application last said it.
+    shared_directory: SharedDirectory = .{},
     /// Key of the attachments directory. Each Task reads its own
     /// `<attachments>/<task id>` by design, though MetaWork's data is a
     /// sensitive place.
@@ -1621,6 +1624,31 @@ pub const Runtime = struct {
         self.attachments_root_key = null;
         if (self.user_home_key) |key| self.allocator.free(key);
         self.user_home_key = null;
+    }
+
+    /// The shared sessions directory by its names, borrowed from Application for
+    /// as long as it says so. Without one both are null.
+    pub const SharedDirectory = struct {
+        /// As it was chosen, whatever links are on the way.
+        named: ?[]const u8 = null,
+        /// Where it really is.
+        real: ?[]const u8 = null,
+
+        /// Each name once.
+        pub fn names(self: SharedDirectory, storage: *[2][]const u8) []const []const u8 {
+            var count: usize = 0;
+            for ([_]?[]const u8{ self.named, self.real }) |candidate| if (candidate) |name| {
+                if (count == 1 and std.mem.eql(u8, storage[0], name)) continue;
+                storage[count] = name;
+                count += 1;
+            };
+            return storage[0..count];
+        }
+    };
+
+    /// What Application says of the directory now. It keeps the names.
+    pub fn setSharedDirectory(self: *Runtime, directory: SharedDirectory) void {
+        self.shared_directory = directory;
     }
 
     pub const SensitivePlace = struct {
@@ -8540,8 +8568,6 @@ const newScopedGrant = task_permission.newScopedGrant;
 
 const PolicyKeys = task_permission.PolicyKeys;
 
-const commandPlace = task_permission.commandPlace;
-
 const UserHosts = task_permission.UserHosts;
 
 const PolicyInput = task_permission.PolicyInput;
@@ -13877,6 +13903,97 @@ test "a read whose arguments name no path is the tool's to refuse, and arguments
     try std.testing.expect(write.read == null);
     try std.testing.expect(write.write_target_key == null);
     try std.testing.expectEqualDeep(permission_decision.Outcome{ .ask = .{} }, permission_decision.decide(write, .{ .mode = .approval_required }));
+}
+
+test "the shared sessions directory is read by the rule of MetaWork's data, by its name and by where it is, by every tool" {
+    const allocator = std.testing.allocator;
+    const drive = if (@import("builtin").os.tag == .windows) "C:" else "";
+    const named = drive ++ "/home/u/.metask/sessions";
+    const real = drive ++ "/drive/kept";
+    const other = drive ++ "/home/u/notes";
+    var runtime = try Runtime.init(allocator, 1);
+    defer runtime.deinitStorage();
+    try runtime.setSensitivePlaces(&.{}, null, drive ++ "/home/u");
+    const input = try allocator.create(PolicyInput);
+    defer allocator.destroy(input);
+    const Case = struct {
+        tool: []const u8,
+        namespace: agent.PermissionToolNamespace = .builtin,
+        arguments: []const u8 = "{}",
+        /// Where the path argument leads.
+        path: ?[]const u8 = null,
+        /// How the tool reaches it, where it is remembered.
+        access: ?permission_decision.ReadAccess = null,
+        /// A command about something else in the directory above.
+        beside: bool = false,
+    };
+    for ([_]Case{
+        .{ .tool = "Read", .path = named ++ "/projects/0/1/transcript.jsonl", .access = .read },
+        .{ .tool = "Read", .path = real ++ "/projects/0/1/transcript.jsonl", .access = .read },
+        .{ .tool = "ViewImage", .namespace = .host, .path = real ++ "/projects/0/1/a.png", .access = .read },
+        .{ .tool = "Grep", .path = named, .access = .search },
+        .{ .tool = "Grep", .path = drive ++ "/home/u", .access = .search },
+        .{ .tool = "Glob", .path = drive ++ "/drive", .access = .list },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"cat ~/.metask/sessions/projects/0/1/transcript.jsonl\"}" },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"ls /drive/kept\"}" },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"grep -r x ~/.metask\"}" },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"find \\\"$HOME/.metask/\\\" -type f | head\"}" },
+        .{ .tool = "Bash", .arguments = "{\"command\":\"ls ~/.metask/skills\"}", .beside = true },
+        .{ .tool = "read_file", .namespace = .mcp, .arguments = "{\"path\":\"~/.metask/sessions/projects\"}" },
+    }) |case| for ([_]task_state.PermissionProfile{ .approval_required, .full_access }) |profile| for ([_]bool{ true, false }) |shared| {
+        errdefer std.debug.print("{s} {s} {?s}, {t}, shared: {}\n", .{ case.tool, case.arguments, case.path, profile, shared });
+        var task = testModelIntentTask();
+        task.durable.permission_profile = profile;
+        runtime.shared_directory = if (shared) .{ .named = named, .real = real } else .{};
+        const permission: agent.PermissionRequest = .{
+            .type = "permission",
+            .request_id = "r",
+            .session_id = "s",
+            .run_id = 1,
+            .tool_call_id = "t",
+            .hard_to_undo = false,
+            .tool = .{ .namespace = case.namespace, .name = case.tool, .binding = "" },
+            .canonical_arguments_digest = "d",
+            .policy_generation = 1,
+            .arguments_json = case.arguments,
+            .responses = &.{ .deny_once, .deny_session, .allow_once, .allow_session },
+            .candidate = null,
+        };
+        input.* = .{};
+        const outcome = try input.decide(&runtime, &task, permission, if (case.path) |path| .{ .target = .{ .path = .{ .opened = path, .final = path, .state = .file } } } else .{});
+        if (case.access) |access| {
+            if (!shared or profile == .full_access) {
+                try std.testing.expectEqual(permission_decision.Outcome{ .allow = .routine }, outcome);
+                continue;
+            }
+            try std.testing.expectEqual(.metawork_data, outcome.ask.reason.?.sensitive_location);
+            try std.testing.expect(!outcome.ask.reviewable);
+            // Remembered as a place in MetaWork's data is.
+            const remember = outcome.ask.remember.?.sensitive_read;
+            try std.testing.expectEqual(.metawork_data, remember.place);
+            try std.testing.expectEqual(access, remember.access);
+        } else if (case.namespace == .mcp) {
+            // Asked in every mode, as a path into MetaWork's data is.
+            const reason = outcome.ask.reason;
+            if (shared) try std.testing.expectEqual(.metawork_data, reason.?.sensitive_location) else try std.testing.expect(reason == null);
+        } else if (profile == .full_access) {
+            // Without the directory only AgentCore's own ceiling asks there.
+            if (shared and !case.beside) try std.testing.expectEqual(permission_decision.Outcome{ .allow = .routine }, outcome) else try std.testing.expect(outcome == .ask);
+        } else {
+            const reason = outcome.ask.reason;
+            const named_there = shared and !case.beside;
+            if (named_there) try std.testing.expectEqual(.metawork_data, reason.?.sensitive_command) else try std.testing.expect(reason == null);
+            try std.testing.expectEqual(!named_there, outcome.ask.reviewable);
+        }
+    };
+    // Beside it nothing changes, and a directory with one name is one place.
+    runtime.shared_directory = .{ .named = named, .real = named };
+    var storage: [2][]const u8 = undefined;
+    try std.testing.expectEqual(1, runtime.shared_directory.names(&storage).len);
+    try std.testing.expectEqual(0, (Runtime.SharedDirectory{}).names(&storage).len);
+    var keys: PolicyKeys = .{};
+    const beside = keys.read(.search, .{ .target = .{ .path = .{ .opened = other, .final = other, .state = .directory } } });
+    try std.testing.expect(beside.resolved);
 }
 
 test "Bash PolicyKeys fails closed on unreadable arguments and flags credential-store commands in full_access" {

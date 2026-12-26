@@ -661,7 +661,7 @@ const App = struct {
         self.startCleaner(control_storage);
         if (self.sharing) |decision| {
             decision.notify(self.agent_events.notifier());
-            control_storage.setSharingPort(.{ .context = decision, .new_task_root_fn = shared_sessions.Decision.newTaskRoot, .not_shared = decision.shownReason(), .folder = decision.folder() });
+            control_storage.setSharingPort(.{ .context = decision, .new_task_root_fn = shared_sessions.Decision.newTaskRoot, .not_shared = decision.shownReason(), .folder = decision.folder(), .directory = decision.directoryNames() });
             unmade_sessions.Check.start(&self.unmade_check, std.heap.c_allocator, self.io, decision, control_storage, self.agent_events.notifier());
             if (self.execution) |owner| self.late_sharing = .{ .io = self.io, .decision = decision, .execution = .of(owner), .wake = self.agent_events.notifier() };
         }
@@ -1538,7 +1538,7 @@ const App = struct {
             control.expireMcpCatalog();
             control.expireSkillCatalogs();
         };
-        if (self.sharing) |decision| control.setSharedFolder(decision.shownReason(), decision.folder());
+        if (self.sharing) |decision| control.setSharedFolder(decision.shownReason(), decision.folder(), decision.directoryNames());
         self.agent_events.drain(control.agentEventConsumer());
         // After the drain, so whatever a dead process sent is applied before
         // its Sessions are given up.
@@ -3961,7 +3961,10 @@ test "shared sessions: the rules the window checked are the ones the execution p
         // Every data directory pattern made its rules, and where nothing is
         // shared nothing else did.
         const own = data_directories.deny_pattern_count * 2 + sensitiveCommandWords().len + 7;
-        try std.testing.expectEqual(own + @as(usize, if (on) 2 else 0), execution.len);
+        // Two that close the directory, and one for each way a command names it
+        // or all of the one above.
+        const shared_rules = 2 + agent.permission_facts.name_separators.len * (1 + 2 * agent.permission_facts.above_ends.len);
+        try std.testing.expectEqual(own + if (on) shared_rules else 0, execution.len);
     }
 }
 

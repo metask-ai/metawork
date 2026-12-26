@@ -277,7 +277,7 @@ Metask 模型在 `/v1/models` 的 `capabilities.reasoning` 里声明了至少两
   - 云服务和开发工具的凭据（`~/.aws`、`~/.azure`、Google Cloud、`~/.kube`、`~/.docker`、GitHub CLI、`~/.git-credentials`、`.netrc`、HOME 下的 `.npmrc`、`.pypirc`）；
   - 浏览器资料（Chrome、Edge、Brave、Firefox，macOS 上还有 Safari 和 Cookies）；
   - 系统凭据库（Windows 的 Credentials、Vault、Protect，macOS 的 Keychains）；
-  - MetaWork 自己的数据（其他 Task 的记录、设置和日志）。本 Task 自己的附件除外；内置 Office Skill 随应用安装，不在数据目录里。
+  - MetaWork 自己的数据（其他 Task 的记录、设置和日志）。本 Task 自己的附件除外；内置 Office Skill 随应用安装，不在数据目录里。和 MetaCodes 共用的会话目录用同一条规则，也显示为 MetaWork 的数据；
   项目里的 `.env` 不在初版清单内。设置页展示和用户自行增加位置，留到设置页那一步；
 - 命令行读取只按命令文字识别：命令里直接写出敏感位置时会询问；换一种写法（通配符、拆开引号、先切换目录）就识别不出来。这不是保护边界，命令仍能读到电脑上的文件；
 - WebFetch 按主机判断：主机名不区分大小写，去掉结尾的点，不看端口。带用户名、反斜杠、百分号转义的网址，以及非标准写法的数字 IP，主机无法核对。「用户写过的主机」只取对话里仍显示的、用户自己输入的消息（包括补充消息、所选 Skill 的参数）里写明 `http://` 或 `https://` 的网址，不算附件、工具结果、模型输出、消息引用的内容，以及手写或旧版本留下的以 `> ` 开头的引用行。网址的主机部分写了非 ASCII 字符的，整个网址不算；主机之后紧跟的中文标点（如「，」「。」）当作网址结束。AgentCore 会自行跟随网页跳转，所以允许一个网站，也就允许了它跳转去的网站；

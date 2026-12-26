@@ -747,6 +747,20 @@ pub const Decision = struct {
         } };
     }
 
+    /// What the directory is called and where it is, for whoever keeps the model
+    /// from reading it unasked. Waits for nothing: until there is a conclusion
+    /// there are no names, and no execution process either. One this run could
+    /// not find out about in time is named all the same, as Tasks may be in it.
+    pub fn directoryNames(self: *Decision) product_control.SharedDirectory {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const known = if (self.late) |*value| value else if (self.conclusion) |*value| value else return .{};
+        return switch (known.outcome) {
+            .shared => |value| .{ .named = value.directory, .real = known.realDirectory() },
+            .unavailable => |value| if (value.reason == .unresolved) .{ .named = value.path } else .{},
+        };
+    }
+
     /// `newTasks` as Product Control asks for it: the shared directory's real
     /// path for a Task created now, or null to keep it in MetaWork alone.
     pub fn newTaskRoot(context: *anyopaque) ?[]const u8 {
@@ -1037,6 +1051,9 @@ test "shared sessions: the disk is looked at beside the window, and the answer i
     try testing.expect(settled == decision.settle());
     const handed = Decision.settleShared(decision).?;
     try testing.expectEqualStrings(settled.directory().?, handed.given);
+    // Whoever keeps the model from reading it unasked has both its names.
+    try testing.expectEqualStrings(handed.given, decision.directoryNames().named.?);
+    try testing.expectEqualStrings(handed.place(), decision.directoryNames().real.?);
     try testing.expectEqual(settled.outcome.shared.closed.ptr, @as([*]const []u8, @ptrCast(handed.closed.ptr)));
     try testing.expectEqual(@as(usize, 1), records.count);
     try records.expect(0, .@"app.shared_sessions_resolved", .info, Fields{ .source = .user_default, .reason = null, .origin = null });
@@ -1121,6 +1138,9 @@ test "shared sessions: a disk that does not answer in time is not shared, and it
     const wanted = try std.fs.path.join(testing.allocator, &.{ asked_for, "sessions" });
     defer testing.allocator.free(wanted);
     try testing.expectEqualStrings(wanted, settled.outcome.unavailable.path.?);
+    // Tasks may be in it: it is named, though not where it really is.
+    try testing.expectEqualStrings(wanted, decision.directoryNames().named.?);
+    try testing.expect(decision.directoryNames().real == null);
 
     HeldDisk.answer.set(testing.io);
     waitForThread(decision);
@@ -1130,6 +1150,8 @@ test "shared sessions: a disk that does not answer in time is not shared, and it
     try testing.expectEqual(@as(usize, 1), records.count);
     try records.expect(0, .@"app.shared_sessions_resolved", .warn, Fields{ .source = .metask_home, .reason = .unresolved, .origin = .environment });
 
+    // Its names count at once: that takes nothing from anybody.
+    try testing.expect(decision.directoryNames().real != null);
     // Then it counts for everything, and what was lent before is still there.
     const late = decision.lateAnswer().?;
     decision.adopt();
@@ -1714,9 +1736,13 @@ test "shared sessions: the window is told once there is a reason to show, and wa
         var wakes: Wakes = .{};
         decision.notify(.{ .context = &wakes, .notify_fn = Wakes.notify });
         try testing.expect(decision.shownReason() == null);
+        try testing.expect(decision.directoryNames().named == null);
         try testing.expectEqual(0, wakes.count.load(.acquire));
         SlowDisk.answer.set(testing.io);
         waitForThread(decision);
+        // A directory MetaWork does not use at all is a path like any other.
+        try testing.expectEqual(case[0] == .unresolved, decision.directoryNames().named != null);
+        try testing.expect(decision.directoryNames().real == null);
         try testing.expectEqual(1, wakes.count.load(.acquire));
         const shown = decision.shownReason();
         try testing.expectEqual(case[1], shown != null);

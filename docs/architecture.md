@@ -294,7 +294,7 @@ Product 主线程作答的 Host tool 调用（`ManageScheduledTasks`）同样在
   授权目前只有 Task 范围：精确调用、同一文件、敏感位置里的同一路径和同一种访问方式（读这个文件；列出文件名的搜索，即 Glob；读内容的搜索，即 Grep）、同一主机（只限 WebFetch，不支持通配）。项目范围和全局范围要等撤销入口的 Gate 完成后才开放；
   卡片只在能说清一条「直接允许」会放行什么时才提供它，判断归 Product（`judgeRememberAllow`），卡片和回答校验用同一个判断，用的是卡片绘制时的同一个投影（Control 已知的全部凭据）：卡片要遮住任何部分的请求（工具名、原样参数、参数解码后的任何字符串、候选目标），参数解码不了的请求，以及会执行文件或命令自身文字里代码的 Bash 命令（Product 的程序表 `src/product/permission/command_programs.zig`），都只能允许一次，卡片说明原因（参数解码不了的不说明）。程序表只认命令的字面词，不是保护边界；
 - 把调用送进回调的路由规则由 Agent Runtime 在 Session 打开时下发，运行中不变，所有 Session 同一套：
-  - 对 Read、Grep、Glob、WebFetch、ViewImage、ReadOffice 设整工具的 ask 规则；对写到敏感位置的命令设字面的 Bash ask 规则（`Bash(*<词>*)`）。
+  - 对 Read、Grep、Glob、WebFetch、ViewImage、ReadOffice 设整工具的 ask 规则；对写到敏感位置的命令设字面的 Bash ask 规则（`Bash(*<词>*)`）。有共享会话目录时，再加上写到它或整个上一级的命令；没有时，整套规则和没有这项能力时逐字相同。
   - 定时任务的 Session 也是这一套：Agent 不再区分交互方式，哪个 Run 没人看着是 Product 记在 Run 上的事实（见下一条）。
   - Core 规则的顺序是 deny → ask → allow；数据目录的 deny 只针对 Write/Edit，和这些 ask 规则不重叠。
 - 无人值守的等待由 Product 定界，Agent 只提供「无人应答」这个出口：
@@ -314,7 +314,7 @@ Product 主线程作答的 Host tool 调用（`ManageScheduledTasks`）同样在
   - **Agent Runtime**：给每个 Session 下发固定的 deny 规则，覆盖数据目录根下的文件，以及目录登记表（`src/app/data_directories.zig`）里除自动 Workspace 根目录外的每个目录。AgentCore 的规则里 `*` 只能是通配符、没有转义，路径里自带的 `*` 照原样下发：规则仍覆盖数据目录，也会拦下通配符能匹配到的其他路径的 Write/Edit。数据目录在网络路径上时，AgentCore 的规则表达不了：Agent 照常启动，日志记一条 `agent.write_rules_not_carried`；
   - **Product**：在回调里复核整个数据目录，去掉自动 Workspace 根目录，字面路径和最终路径都查。
   AgentCore 的规则只按字面比对路径，Windows 上不解析 8.3 短名、junction 和符号链接，这些写法可以绕过规则。非完全访问模式下，回调里的最终路径复核能补上；完全访问模式下 Write/Edit 不会回调，这一类写法和表达不了规则的数据目录都没有第二道复核。Bash 和其他工具也不在这条限制之内；
-- 和 MetaCodes [共用的会话目录](agentcore-integration.md#与-metacodes-共用的会话目录)对 built-in Write/Edit 关闭：Agent Runtime 的 deny 规则覆盖整个目录，按给出的路径和真实路径下发；规则按路径的写法比对，指向同一位置的其他写法不在规则之内；路径里自带的 `*` 也会多拦下它能匹配到的其他路径。这里没有 Product 的第二道复核，所以规则盖不住它时就不共享。读取不限制，因为它不是 MetaWork 独有的数据；
+- 和 MetaCodes [共用的会话目录](agentcore-integration.md#与-metacodes-共用的会话目录)对 built-in Write/Edit 关闭：Agent Runtime 的 deny 规则覆盖整个目录，按给出的路径和真实路径下发；规则按路径的写法比对，指向同一位置的其他写法不在规则之内；路径里自带的 `*` 也会多拦下它能匹配到的其他路径。这里没有 Product 的第二道复核，所以规则盖不住它时就不共享。读取和 MetaWork 数据目录用同一条规则：它按给出的路径和真实路径算作 `metawork_data`，别的任务的对话都在里面，所以没有例外；命令按路径的最后两级名字识别（例如 `/.metask/sessions`），`~`、变量和绝对路径开头的写法都认得出；上一级名叫 `.metask` 时，对整个上一级的命令也算（路径到 `.metask` 为止，后面没有别的名字），`.metask` 里别的目录不算。目录晚确认时从确认起生效；到时限还没确认的，读取工具先按给出的路径算。AgentCore 自己打开会话、MetaWork 自己读取别处写的内容，不经过这套规则；
 - 外部依赖只从 canonical、已验证输入消费；source copy、可变版本、静默 fallback 和绕过 verifier 的替代路径均不构成有效能力；
 - Workspace、process tree、network、environment、审计、撤销或其他危险能力在各自安全 Gate 完成前，Product 与 UI 都不得声称它们可用或开放扩大 authority 的持久选择。
 
