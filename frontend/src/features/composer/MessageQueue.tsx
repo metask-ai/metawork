@@ -26,6 +26,7 @@ export function MessageQueue({
   draftOf,
   shortcutEnabled = false,
   historyUnconfirmed = false,
+  runInFlight = false,
   onAction,
 }: {
   messages: readonly QueuedMessage[];
@@ -37,9 +38,11 @@ export function MessageQueue({
   draftOf: (message: QueuedMessage) => ComposerDraft | null;
   /** Whether empty-draft Ctrl+Enter / macOS Cmd+Enter can insert right now. */
   shortcutEnabled?: boolean;
-  /** What they wait for is no Run: nobody can tell yet whether the last change
-   * of the history was saved. The first of them says so. */
+  /** Nobody can tell yet whether the last change of the history was saved, and
+   * no message goes before that. The first of them says so where it is all they
+   * wait for. */
   historyUnconfirmed?: boolean;
+  runInFlight?: boolean;
   onAction: (message: QueuedMessage, action: QueueAction) => void;
 }) {
   const { t } = useI18n();
@@ -54,7 +57,10 @@ export function MessageQueue({
         const summary = queuedMessageSummary(message);
         const phase = message.queue.phase;
         const insertBlocked = insertUnavailable(message);
-        const interruptBlocked = interruptUnavailable(message);
+        const interruptBlocked = interruptUnavailable(
+          message,
+          historyUnconfirmed,
+        );
         const isInsertShortcutTarget =
           message.submission.operationId === firstInsertableId;
         const edit = queuedMessageEdit(message, draft, draftOf);
@@ -98,11 +104,14 @@ export function MessageQueue({
                   {t(`queue.notice.${message.queue.insertNotice}`)}
                 </p>
               )}
-              {historyUnconfirmed && index === 0 && phase === "queued" && (
-                <p className="composer-queue-notice" role="status">
-                  {t("input.waiting_for_history")}
-                </p>
-              )}
+              {historyUnconfirmed &&
+                !runInFlight &&
+                index === 0 &&
+                phase === "queued" && (
+                  <p className="composer-queue-notice" role="status">
+                    {t("input.waiting_for_history")}
+                  </p>
+                )}
             </div>
             <div className="composer-queue-actions">
               {phase === "queued" ? (

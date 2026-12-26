@@ -10674,6 +10674,7 @@ export function decodeInterruptInputResult(
     reason: enumValue(item.reason, "$.reason", [
       ...insertBlockers,
       "run_changed",
+      "history_unconfirmed",
       "task_unavailable",
     ] as const),
   };

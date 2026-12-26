@@ -1991,7 +1991,7 @@ test("a waiting retry reads as Retry in the queue and can only be removed", () =
 });
 
 test("the first queued message says that it waits for the history, where that is what it waits for", () => {
-  const list = (historyUnconfirmed, phase = "queued") =>
+  const list = (historyUnconfirmed, phase = "queued", runInFlight = false) =>
     renderToStaticMarkup(
       createElement(
         I18nContext.Provider,
@@ -2019,6 +2019,7 @@ test("the first queued message says that it waits for the history, where that is
           draft: { kind: "text", quotes: [], text: "" },
           draftOf: () => null,
           historyUnconfirmed,
+          runInFlight,
           onAction() {},
         }),
       ),
@@ -2028,8 +2029,30 @@ test("the first queued message says that it waits for the history, where that is
   assert.equal(said.length, 2);
   assert.match(said[0], />first</);
   assert.doesNotMatch(said[0], />second</);
-  for (const html of [list(false), list(true, "starting")])
+  for (const html of [
+    list(false),
+    list(true, "starting"),
+    list(true, "queued", true),
+  ])
     assert.ok(!html.includes(note));
+  // While a Run is in flight, that is why it is not stopped for one of them.
+  const interrupts = (html) =>
+    html
+      .match(/<button[^>]*>/g)
+      .filter((button) =>
+        button.includes(
+          `aria-label="${translate("en-US", "queue.interrupt")}"`,
+        ),
+      );
+  const held = translate("en-US", "queue.interrupt_history_unconfirmed");
+  for (const unconfirmed of [false, true]) {
+    const buttons = interrupts(list(unconfirmed, "queued", true));
+    assert.equal(buttons.length, 2);
+    for (const button of buttons) {
+      assert.equal(button.includes(`title="${held}"`), unconfirmed);
+      assert.equal(/ disabled(=|\s|>)/.test(button), unconfirmed);
+    }
+  }
 });
 
 test("A failed queued resume names the Task blocking its Session", () => {

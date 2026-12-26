@@ -17982,6 +17982,32 @@ test "asking for a queued message in place of a Run that is over stops nothing" 
     try std.testing.expectEqual(.not_waiting, (try control.interruptWithTaskInput(id, head_id, "last")).blocked);
 }
 
+test "a Run goes on while nobody can tell whether the last change was saved, and makes way for a queued message after that" {
+    const scenario = try ReviewScenario.initConfigured(productControlConfiguration(), 8, .controlled, true);
+    defer scenario.deinit();
+    const control = &scenario.control;
+    const id = scenario.task_id;
+    const task = control.testTask(id).?;
+    const run_id = task.runtime.active_run_id;
+    for ([_][]const u8{ "first", "second" }) |message| _ = try control.sendInput(message, id, .{ .text = message });
+    const writer = &control.history_writer;
+    // Not read back yet either.
+    writer.background_unknown = @splat(23);
+    writer.readback_due_ms = std.math.maxInt(u64);
+    try std.testing.expect(try control.interruptWithTaskInput(id, run_id, "second") == .history_unconfirmed);
+    try std.testing.expectEqual(.none, task_state.findRun(task.durable.runs, run_id).?.pending_termination.load(.acquire));
+    try std.testing.expect(!task.runtime.cancel_requested);
+    try expectWaiting(task, &.{ "first", "second" });
+
+    writer.background_unknown = null;
+    writer.readback_due_ms = null;
+    fake_core.setSessionPlan(.immediate);
+    try interruptWithQueued(control, id, "second");
+    try expectWaiting(task, &.{ "second", "first" });
+    try settleInputScenario(scenario);
+    try std.testing.expect(try startedTurn(scenario, "second") < try startedTurn(scenario, "first"));
+}
+
 test "a Run that fails while it stops for a queued message sends none of them" {
     const scenario = try ReviewScenario.initApproval(productControlConfiguration(), 4, .controlled_callback_failed, false, .manual, "\"currentRunPhase\":\"running\"");
     defer scenario.deinit();

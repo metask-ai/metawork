@@ -2673,8 +2673,8 @@ pub const Runtime = struct {
 
     pub const InterruptOutcome = input_queue.InterruptOutcome;
 
-    pub fn interruptWithInput(self: *Runtime, task_id: u64, run_id: u64, operation_id: []const u8, effects: OperationEffects) ControlError!InterruptOutcome {
-        return input_queue.interruptWithInput(self, task_id, run_id, operation_id, effects);
+    pub fn interruptWithInput(self: *Runtime, task_id: u64, run_id: u64, operation_id: []const u8, history_unknown: bool, effects: OperationEffects) ControlError!InterruptOutcome {
+        return input_queue.interruptWithInput(self, task_id, run_id, operation_id, history_unknown, effects);
     }
 
     pub const WithdrawOutcome = input_queue.WithdrawOutcome;
@@ -11651,7 +11651,9 @@ test "a Run makes way for a queued message only while it is the Run the user saw
         effects: OperationEffects,
         fn answers(self: @This(), run_id: u64, operation_id: []const u8, expected: Runtime.InterruptOutcome) !void {
             const task_ = self.runtime.find(1).?;
-            try std.testing.expectEqual(expected, try self.runtime.interruptWithInput(1, run_id, operation_id, self.effects));
+            // What is the matter with the Run or the message is said first.
+            for ([_]bool{ false, true }) |history_unknown|
+                try std.testing.expectEqual(expected, try self.runtime.interruptWithInput(1, run_id, operation_id, history_unknown, self.effects));
             // Nothing stopped, and nothing moved.
             try std.testing.expect(!task_.durable.runs[0].?.input_stop_requested);
             try std.testing.expectEqualStrings("A", task_.input_submissions.items[0].submission.operationId());
@@ -11679,8 +11681,10 @@ test "a Run makes way for a queued message only while it is the Run the user saw
     task.durable.archived = true;
     try check.answers(9, "B", .task_unavailable);
     task.durable.archived = false;
+    // The message could not go: the Run is not stopped for nothing.
+    try std.testing.expectEqual(Runtime.InterruptOutcome.history_unconfirmed, try runtime.interruptWithInput(1, 9, "B", true, effects));
     // A stop that cannot be asked for leaves the queue as it was.
-    try std.testing.expectError(error.TaskClosing, runtime.interruptWithInput(1, 9, "B", effects));
+    try std.testing.expectError(error.TaskClosing, runtime.interruptWithInput(1, 9, "B", false, effects));
     try std.testing.expect(!runs[0].?.input_stop_requested);
     try std.testing.expectEqualStrings("A", task.input_submissions.items[0].submission.operationId());
 }

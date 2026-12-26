@@ -93,14 +93,20 @@ export function insertUnavailable(message: QueuedMessage): MessageId | null {
 /**
  * Why "stop and send" is unavailable for this row, or null when it is not.
  * What only keeps a message out of the Run in flight does not keep it from
- * going next in that Run's place.
+ * going next in that Run's place. `historyUnconfirmed`: nobody can tell yet
+ * whether the last change of the history was saved, and no message goes
+ * before that.
  */
-export function interruptUnavailable(message: QueuedMessage): MessageId | null {
+export function interruptUnavailable(
+  message: QueuedMessage,
+  historyUnconfirmed: boolean,
+): MessageId | null {
   switch (message.queue.insertBlocker) {
+    case null:
     case "unsupported_input":
     case "skill_run":
     case "capacity_reached":
-      return null;
+      return historyUnconfirmed ? "queue.interrupt_history_unconfirmed" : null;
     default:
       return insertUnavailable(message);
   }

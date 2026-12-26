@@ -278,9 +278,14 @@ pub const Writer = struct {
     /// under way ends by itself, one whose outcome is unknown may not.
     pub fn requiredTurn(self: *const Writer) enum { now, after_write, unknown } {
         if (!self.requiredBlocked()) return .now;
-        if (self.ordinaryPending() or self.background_unknown != null or
-            self.controlConst().task_runtime.approvalHistoryUnknown()) return .unknown;
-        return .after_write;
+        return if (self.outcomeUnknown()) .unknown else .after_write;
+    }
+
+    /// Whether nobody can tell yet if a write reached the store. No message
+    /// begins a Run before that is known.
+    pub fn outcomeUnknown(self: *const Writer) bool {
+        return self.ordinaryPending() or self.background_unknown != null or
+            self.controlConst().task_runtime.approvalHistoryUnknown();
     }
 
     /// The readback of `ordinary_unknown` decided: the write landed or it did

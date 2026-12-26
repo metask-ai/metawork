@@ -5429,6 +5429,7 @@ pub const Dispatcher = struct {
             .accepted => null,
             .blocked => |blocker| @tagName(blocker),
             .run_changed => "run_changed",
+            .history_unconfirmed => "history_unconfirmed",
             .task_unavailable => "task_unavailable",
         };
         self.notifyCommitted();

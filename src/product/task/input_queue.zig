@@ -928,14 +928,18 @@ pub const InterruptOutcome = union(enum) {
     /// The Run the user saw is not the one in flight any more: nothing is
     /// stopped in its place.
     run_changed,
+    /// Nobody can tell yet whether the last change of the history was saved,
+    /// and the message could not go before that: the Run goes on.
+    history_unconfirmed,
     task_unavailable,
 };
 
 /// The user asks for this queued message to go next, in place of `run_id`,
 /// the Run they saw in flight. That Run stops as Stop stops it; the message
 /// goes to the front of the queue, and what else waits stays behind it in its
-/// order. A stop that fails leaves the queue as it was.
-pub fn interruptWithInput(self: *Runtime, task_id: u64, run_id: u64, operation_id: []const u8, effects: OperationEffects) ControlError!InterruptOutcome {
+/// order. A stop that fails leaves the queue as it was. `history_unknown`:
+/// nobody can tell whether the last change of the history was saved.
+pub fn interruptWithInput(self: *Runtime, task_id: u64, run_id: u64, operation_id: []const u8, history_unknown: bool, effects: OperationEffects) ControlError!InterruptOutcome {
     const task = find(self, task_id) orelse return .task_unavailable;
     if (!acceptsOrdinaryInput(task)) return .task_unavailable;
     const index = queuedIndexOf(task, operation_id) orelse return .{ .blocked = .not_waiting };
@@ -948,6 +952,7 @@ pub fn interruptWithInput(self: *Runtime, task_id: u64, run_id: u64, operation_i
         // These keep a message out of this Run, not from a Run of its own.
         .unsupported_input, .skill_run, .capacity_reached => {},
     };
+    if (history_unknown) return .history_unconfirmed;
     _ = try self.cancelRun(task_id, run_id, .user_cancel, effects);
     // The user settled what this stop does to the queue: it goes on.
     task_state.findRun(task.durable.runs, run_id).?.input_stop_requested = true;

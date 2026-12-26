@@ -656,8 +656,9 @@ export function useComposer(input: ComposerInput) {
           result.accepted || result.reason === "task_unavailable"
             ? null
             : attentionStatus(
-                result.reason === "run_changed"
-                  ? "queue.interrupt_run_changed"
+                result.reason === "run_changed" ||
+                  result.reason === "history_unconfirmed"
+                  ? `queue.interrupt_${result.reason}`
                   : `queue.insert_blocker.${result.reason}`,
                 audience,
               ),

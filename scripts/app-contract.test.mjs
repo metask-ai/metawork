@@ -7031,6 +7031,7 @@ test("a message asked for in place of a Run is accepted, or says why that Run go
   });
   for (const reason of [
     "run_changed",
+    "history_unconfirmed",
     "run_finishing",
     "not_waiting",
     "task_unavailable",
@@ -7044,14 +7045,15 @@ test("a message asked for in place of a Run is accepted, or says why that Run go
     { accepted: true, reason: null, runId: "4" },
   ])
     assert.throws(() => decode(invalid));
-  // An insert names no Run, so none can have changed.
-  assert.throws(() =>
-    decodeInsertInputResult(
-      { ...identity, accepted: false, reason: "run_changed" },
-      "3",
-      "op-1",
-    ),
-  );
+  // An insert names no Run, so none can have changed, and stops none either.
+  for (const reason of ["run_changed", "history_unconfirmed"])
+    assert.throws(() =>
+      decodeInsertInputResult(
+        { ...identity, accepted: false, reason },
+        "3",
+        "op-1",
+      ),
+    );
 });
 
 test("a continuation is answered like any message, and refused when the turn cannot be continued", () => {

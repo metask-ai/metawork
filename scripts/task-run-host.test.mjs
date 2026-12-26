@@ -1566,6 +1566,22 @@ test("Stop and send that comes too late says so and moves nothing", async (ctx) 
   assert.equal(jumpShown(), true);
 });
 
+test("Stop and send says why the Run goes on while the last save is unconfirmed", async (ctx) => {
+  const { app, buttons } = await queuedBehindRun(ctx);
+  // The view is from before the Host lost track of a save.
+  fireEvent.click(buttons()[1]);
+  await waitFor(() =>
+    assert.equal(app.named(command.interruptWithInput).length, 1),
+  );
+  await app.answer(command.interruptWithInput, {
+    taskId: "3",
+    operationId: "queued-2",
+    accepted: false,
+    reason: "history_unconfirmed",
+  });
+  await screen.findAllByText(t("queue.interrupt_history_unconfirmed"));
+});
+
 test("Stop and send is offered for a message that cannot be inserted, and not for a waiting retry", async (ctx) => {
   const { app, buttons } = await queuedBehindRun(ctx, "unsupported_input");
   for (const button of buttons()) {

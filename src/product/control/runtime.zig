@@ -5089,7 +5089,7 @@ pub const Runtime = struct {
     pub fn interruptWithTaskInput(self: *Runtime, task_id: u64, run_id: u64, operation_id: []const u8) Error!InterruptOutcome {
         _ = self.syncLifecycleFacts();
         defer self.reconcileMcpInstallation(null);
-        const outcome = try self.task_runtime.interruptWithInput(task_id, run_id, operation_id, self.taskRuntimeOperationEffects());
+        const outcome = try self.task_runtime.interruptWithInput(task_id, run_id, operation_id, self.history_writer.outcomeUnknown(), self.taskRuntimeOperationEffects());
         if (outcome != .accepted) return outcome;
         self.history_writer.commitProjection();
         self.bumpRevision();

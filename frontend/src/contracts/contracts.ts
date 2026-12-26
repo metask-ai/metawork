@@ -1792,7 +1792,11 @@ export type InterruptInputResult = { taskId: string; operationId: string } & (
   | { accepted: true; reason: null }
   | {
       accepted: false;
-      reason: InsertBlocker | "run_changed" | "task_unavailable";
+      reason:
+        | InsertBlocker
+        | "run_changed"
+        | "history_unconfirmed"
+        | "task_unavailable";
     }
 );
 export const withdrawInputReasons = [

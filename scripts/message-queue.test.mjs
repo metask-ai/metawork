@@ -74,9 +74,10 @@ test("the queue is the Task's waiting messages that are still queued, in its ord
 });
 
 test("a queued message can go in place of the Run unless that Run is ending or gone", () => {
-  const unavailable = (insertBlocker, phase = "queued") =>
+  const unavailable = (insertBlocker, historyUnconfirmed = false) =>
     interruptUnavailable(
-      record("a", text("x"), { queue: queue({ phase, insertBlocker }) }),
+      record("a", text("x"), { queue: queue({ insertBlocker }) }),
+      historyUnconfirmed,
     );
   // What keeps it out of the Run does not keep it from the next one.
   for (const blocker of [
@@ -84,8 +85,14 @@ test("a queued message can go in place of the Run unless that Run is ending or g
     "unsupported_input",
     "skill_run",
     "capacity_reached",
-  ])
+  ]) {
     assert.equal(unavailable(blocker), null);
+    // It could not go before that is known: the Run is not stopped for nothing.
+    assert.equal(
+      unavailable(blocker, true),
+      "queue.interrupt_history_unconfirmed",
+    );
+  }
   for (const blocker of [
     "not_waiting",
     "rewind",
@@ -93,7 +100,11 @@ test("a queued message can go in place of the Run unless that Run is ending or g
     "run_finishing",
     "run_stopping",
   ])
-    assert.equal(unavailable(blocker), `queue.insert_blocker.${blocker}`);
+    for (const unconfirmed of [false, true])
+      assert.equal(
+        unavailable(blocker, unconfirmed),
+        `queue.insert_blocker.${blocker}`,
+      );
 });
 
 test("a queue row says what the message carries and why it cannot be inserted", () => {

@@ -567,10 +567,10 @@ export function TaskComposer({
               draftOf={queuedMessageDraft}
               shortcutEnabled={queueShortcutEnabled}
               historyUnconfirmed={
-                !taskOperationInFlight &&
                 snapshot.capabilities.taskHistoryPersistenceHealth ===
-                  "outcome_unknown"
+                "outcome_unknown"
               }
+              runInFlight={taskOperationInFlight}
               onAction={(message, action) =>
                 void queueAction(activeTask, message, action)
               }

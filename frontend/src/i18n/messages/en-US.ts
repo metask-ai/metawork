@@ -1495,6 +1495,8 @@ export const enUS = {
   "queue.insert_now_shortcut": "Insert now ({shortcut})",
   "queue.interrupt": "Stop and send",
   "queue.interrupt_run_changed": "The run you wanted to stop has ended",
+  "queue.interrupt_history_unconfirmed":
+    "The last save is still being confirmed. This message could not be sent before that, so the run goes on",
   "queue.inserting": "Inserting…",
   "queue.starting": "Starting…",
   "queue.sending": "Sending…",

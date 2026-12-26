@@ -1324,6 +1324,8 @@ export const zhCN: Record<MessageId, string> = {
   "queue.insert_now_shortcut": "立即插入 ({shortcut})",
   "queue.interrupt": "停止本轮并发送",
   "queue.interrupt_run_changed": "你要停的那一轮已经结束",
+  "queue.interrupt_history_unconfirmed":
+    "正在确认上一次保存，确认前这条发不出去，所以先不停止这一轮",
   "queue.inserting": "正在插入…",
   "queue.starting": "正在开始…",
   "queue.sending": "发送中…",
