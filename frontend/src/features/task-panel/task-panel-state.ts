@@ -5,6 +5,7 @@ import type {
   RunManifest,
 } from "../../contracts/contracts.ts";
 import { findRunFileReference } from "../../stores/run-file-references.ts";
+import { isWebPageFile } from "./web-pages.ts";
 
 type RunTarget = { taskId: string; runId: string };
 /** The changes of one turn, or of every turn without a Run. */
@@ -59,13 +60,26 @@ export type TaskPanelWebTab = {
   taskId: string;
   pageId: string;
 };
+/** A tab that shows one file, whichever identity names it. */
+export type TaskPanelFileTab =
+  TaskPanelPreviewTab | TaskPanelOutputTab | TaskPanelWorkspaceTab;
 export type TaskPanelTab =
-  | TaskPanelPreviewTab
+  | TaskPanelFileTab
   | TaskPanelReviewTab
-  | TaskPanelOutputTab
-  | TaskPanelWorkspaceTab
   | TaskPanelWebTab
   | { kind: "outputs"; taskId: string; tabId: string };
+
+/**
+ * The tab, when what it shows is an HTML file: the web page it is, or its
+ * source.
+ */
+export function htmlFileTab(
+  tab: TaskPanelTab | null | undefined,
+): TaskPanelFileTab | null {
+  return tab && "displayPath" in tab && isWebPageFile(tab.displayPath)
+    ? tab
+    : null;
+}
 
 /** The file a tab shows; a review, the outputs list and a web page have none. */
 export function taskPanelFileTarget(tab: TaskPanelTab): FileTarget | null {

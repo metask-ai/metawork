@@ -190,8 +190,8 @@ pub const ModelMetadata = struct {
     capabilities: ModelCapabilities = .{},
 };
 
-/// A reasoning effort the person may choose for a model. AgentCore also takes
-/// `none`; MetaWork never offers turning reasoning off.
+/// A reasoning effort the person may choose for a model, weakest first.
+/// AgentCore also takes `none`; MetaWork never offers turning reasoning off.
 pub const ReasoningEffort = enum { minimal, low, medium, high, xhigh, max };
 
 /// The efforts a Metask dialogue model offers, in the catalog's order, as
@@ -199,6 +199,9 @@ pub const ReasoningEffort = enum { minimal, low, medium, high, xhigh, max };
 /// two distinct efforts or more; otherwise `len` is 0 and nothing is offered.
 pub const ReasoningEffortChoices = struct {
     pub const capacity = std.enums.values(ReasoningEffort).len;
+
+    /// Nearest `medium` first; of two as near, the stronger first.
+    const nearest_medium = [capacity]ReasoningEffort{ .medium, .high, .low, .xhigh, .minimal, .max };
 
     /// Unused places stay filled, so two equal declarations compare equal.
     efforts: [capacity]ReasoningEffort = @splat(.minimal),
@@ -231,22 +234,47 @@ pub const ReasoningEffortChoices = struct {
         return std.mem.indexOfScalar(ReasoningEffort, self.slice(), effort) != null;
     }
 
-    /// What the menu shows chosen: the effort remembered for the model while
-    /// it is offered, else the model's default, else nothing.
-    pub fn selected(self: *const ReasoningEffortChoices, remembered: ?ReasoningEffort) ?ReasoningEffort {
-        if (remembered) |effort| if (self.offers(effort)) return effort;
-        return self.default_effort;
-    }
-
-    /// What a Run asks AgentCore for: the remembered effort while it is
-    /// offered; otherwise none, leaving the model's own default.
-    pub fn toApply(self: *const ReasoningEffortChoices, remembered: ?ReasoningEffort) ?ReasoningEffort {
-        const effort = remembered orelse return null;
-        return if (self.offers(effort)) effort else null;
+    /// The effort the menu shows selected and a Run asks AgentCore for, one
+    /// answer for both: the effort a person chose while it is offered, else
+    /// the model's default, else the offered effort nearest `medium`, the
+    /// stronger of two as near. Null only when nothing is offered.
+    pub fn selected(self: *const ReasoningEffortChoices, chosen: ?ReasoningEffort) ?ReasoningEffort {
+        if (chosen) |effort| if (self.offers(effort)) return effort;
+        if (self.default_effort) |effort| return effort;
+        for (nearest_medium) |effort| if (self.offers(effort)) return effort;
+        return null;
     }
 };
 
-/// The effort last chosen for one Metask model, shared by every Task.
+/// What a Task or a plan keeps of the effort for its own model: the one a
+/// person chose, or that nobody chose any. What the rules select by
+/// themselves is never kept, so it follows the catalog. The names are the
+/// stored ones.
+pub const KeptReasoningEffort = enum {
+    unset,
+    minimal,
+    low,
+    medium,
+    high,
+    xhigh,
+    max,
+
+    pub fn of(chosen_effort: ?ReasoningEffort) KeptReasoningEffort {
+        return switch (chosen_effort orelse return .unset) {
+            inline else => |effort| @field(KeptReasoningEffort, @tagName(effort)),
+        };
+    }
+
+    pub fn chosen(self: KeptReasoningEffort) ?ReasoningEffort {
+        return switch (self) {
+            .unset => null,
+            inline else => |kept| @field(ReasoningEffort, @tagName(kept)),
+        };
+    }
+};
+
+/// The effort last chosen for one Metask model: what a new Task on it, a Task
+/// switched to it and a new plan on it start with.
 pub const RememberedReasoningEffort = struct {
     model_id: []const u8,
     effort: ReasoningEffort,
@@ -261,7 +289,7 @@ pub fn rememberedReasoningEffort(entries: []const RememberedReasoningEffort, mod
 /// the rest of the view.
 pub const ReasoningEffortView = struct {
     efforts: []const ReasoningEffort,
-    selected: ?ReasoningEffort,
+    selected: ReasoningEffort,
 };
 
 /// How setting a model's effort ended: it is not offered now, or it was
@@ -281,7 +309,7 @@ test "a model offers only its declared efforts, in order, with two distinct ones
         .{ .supported = true, .efforts = &.{ "low", "high", "max" }, .default_effort = "max", .offered = &.{ .low, .high, .max }, .default = .max },
         // Turning reasoning off, unknown efforts and repeats are no choices.
         .{ .supported = true, .efforts = &.{ "none", "low", "turbo", "low", "high" }, .default_effort = "none", .offered = &.{ .low, .high }, .default = null },
-        // A default the model does not offer is not preselected.
+        // A default the model does not offer is no default.
         .{ .supported = true, .efforts = &.{ "low", "high" }, .default_effort = "medium", .offered = &.{ .low, .high }, .default = null },
         .{ .supported = true, .efforts = &.{ "low", "high" }, .default_effort = null, .offered = &.{ .low, .high }, .default = null },
         // Fewer than two distinct efforts, or no reasoning: nothing to choose.
@@ -302,29 +330,73 @@ test "a model offers only its declared efforts, in order, with two distinct ones
     ));
 }
 
-test "the menu shows the remembered effort while offered, and a Run asks for nothing else" {
+test "what is kept of an effort is what a person chose, or that nobody did" {
+    try std.testing.expectEqual(KeptReasoningEffort.unset, KeptReasoningEffort.of(null));
+    try std.testing.expectEqual(@as(?ReasoningEffort, null), KeptReasoningEffort.unset.chosen());
+    for (std.enums.values(ReasoningEffort)) |effort| {
+        const kept: KeptReasoningEffort = .of(effort);
+        try std.testing.expectEqualStrings(@tagName(effort), @tagName(kept));
+        try std.testing.expectEqual(effort, kept.chosen().?);
+    }
+}
+
+test "one effort is selected: the chosen one while offered, else the default, else the nearest medium" {
     const with_default = ReasoningEffortChoices.fromDeclaration(true, &.{ "low", "high", "max" }, "max");
     const without_default = ReasoningEffortChoices.fromDeclaration(true, &.{ "low", "high" }, null);
     const none: ReasoningEffortChoices = .{};
-    const Case = struct { choices: ReasoningEffortChoices, remembered: ?ReasoningEffort, selected: ?ReasoningEffort, apply: ?ReasoningEffort };
+    // Turning reasoning off by default is no effort to select.
+    const off_by_default = ReasoningEffortChoices.fromDeclaration(true, &.{ "low", "medium", "high" }, "none");
+    const Case = struct { choices: ReasoningEffortChoices, chosen: ?ReasoningEffort, selected: ?ReasoningEffort };
     const cases = [_]Case{
-        .{ .choices = with_default, .remembered = .low, .selected = .low, .apply = .low },
-        // Never chosen: the default shows, and AgentCore is told nothing.
-        .{ .choices = with_default, .remembered = null, .selected = .max, .apply = null },
-        // Remembered, but no longer offered: as if never chosen.
-        .{ .choices = with_default, .remembered = .medium, .selected = .max, .apply = null },
-        .{ .choices = without_default, .remembered = null, .selected = null, .apply = null },
-        .{ .choices = without_default, .remembered = .max, .selected = null, .apply = null },
-        .{ .choices = without_default, .remembered = .high, .selected = .high, .apply = .high },
-        .{ .choices = none, .remembered = .high, .selected = null, .apply = null },
+        .{ .choices = with_default, .chosen = .low, .selected = .low },
+        .{ .choices = with_default, .chosen = null, .selected = .max },
+        // Chosen, but no longer offered: as if never chosen.
+        .{ .choices = with_default, .chosen = .medium, .selected = .max },
+        .{ .choices = without_default, .chosen = null, .selected = .high },
+        .{ .choices = without_default, .chosen = .max, .selected = .high },
+        .{ .choices = without_default, .chosen = .low, .selected = .low },
+        .{ .choices = off_by_default, .chosen = null, .selected = .medium },
+        .{ .choices = none, .chosen = .high, .selected = null },
     };
-    for (cases) |case| {
-        try std.testing.expectEqual(case.selected, case.choices.selected(case.remembered));
-        try std.testing.expectEqual(case.apply, case.choices.toApply(case.remembered));
-    }
+    for (cases) |case| try std.testing.expectEqual(case.selected, case.choices.selected(case.chosen));
     const remembered = [_]RememberedReasoningEffort{ .{ .model_id = "kimi", .effort = .max }, .{ .model_id = "hy4", .effort = .low } };
     try std.testing.expectEqual(@as(?ReasoningEffort, .low), rememberedReasoningEffort(&remembered, "hy4"));
     try std.testing.expectEqual(@as(?ReasoningEffort, null), rememberedReasoningEffort(&remembered, "glm"));
+}
+
+test "without a choice or a default, any two efforts or more select the nearest medium, the stronger of two as near" {
+    const Distance = struct {
+        fn of(effort: ReasoningEffort) u8 {
+            const place: i8 = @intFromEnum(effort);
+            return @abs(place - @as(i8, @intFromEnum(ReasoningEffort.medium)));
+        }
+    };
+    const all = std.enums.values(ReasoningEffort);
+    var combinations: usize = 0;
+    for (0..@as(usize, 1) << all.len) |mask| {
+        if (@popCount(mask) < 2) continue;
+        combinations += 1;
+        // The declared order does not matter: weakest first, then strongest first.
+        for ([_]bool{ false, true }) |reversed| {
+            var names: [all.len][]const u8 = undefined;
+            var count: usize = 0;
+            for (0..all.len) |place| {
+                const index = if (reversed) all.len - 1 - place else place;
+                if (mask >> @intCast(index) & 1 == 0) continue;
+                names[count] = @tagName(all[index]);
+                count += 1;
+            }
+            const choices = ReasoningEffortChoices.fromDeclaration(true, names[0..count], null);
+            try std.testing.expectEqual(count, choices.len);
+            const chosen = choices.selected(null).?;
+            try std.testing.expect(choices.offers(chosen));
+            for (choices.slice()) |other| if (other != chosen) {
+                try std.testing.expect(Distance.of(chosen) <= Distance.of(other));
+                if (Distance.of(chosen) == Distance.of(other)) try std.testing.expect(@intFromEnum(chosen) > @intFromEnum(other));
+            };
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 57), combinations);
 }
 
 /// A Metask model the account's VIP level is too low for, as the catalog

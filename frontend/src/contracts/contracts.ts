@@ -293,10 +293,10 @@ export const reasoningEfforts = [
   "max",
 ] as const;
 export type ReasoningEffort = (typeof reasoningEfforts)[number];
-/** The efforts a Metask model offers, in catalog order, and the one Host shows chosen. */
+/** The efforts a Metask model offers, in catalog order, and the one its next Run uses. */
 export type ReasoningEffortChoice = {
   efforts: ReasoningEffort[];
-  selected: ReasoningEffort | null;
+  selected: ReasoningEffort;
 };
 export type ReasoningEffortResult = {
   accepted: boolean;
@@ -935,6 +935,8 @@ export type ScheduledTaskBinding = {
   modelRef: ModelRef;
   sourceGeneration: string;
   protocol: Protocol;
+  /** The effort the plan's next run uses; null when the model offers none. */
+  reasoningEffort: ReasoningEffort | null;
 };
 export type ScheduledTaskStoredBinding = {
   status: "bound";
@@ -1004,6 +1006,8 @@ export type ScheduledTaskView = {
 export type ScheduledTaskMutation = {
   title: string;
   modelSelection: NewTaskModelSelectionIntent | null;
+  /** The effort picked in the form; null when none was. */
+  reasoningEffort: ReasoningEffort | null;
   approvalMode: ApprovalMode;
   input: { kind: "text"; text: string };
   recurrence: ScheduledTaskRecurrence | ScheduledTaskLocalRecurrence;
@@ -1902,6 +1906,8 @@ export type TaskView = {
     selectionRevision: string;
     state: "committed" | "outcome_unknown";
   } | null;
+  /** The effort of the Task's next Run; null when its model offers none. */
+  reasoningEffort: ReasoningEffort | null;
   modelSelectionAvailability: TaskModelSelectionAvailability;
   /** Null until this process creates the Session or a Run replaces its MCP selection. */
   mcpAuthority: TaskMcpAuthority | null;
@@ -2995,6 +3001,9 @@ export type TaskModelSelectionResult =
       selectionRevision: null;
       reason: TaskModelSelectionReason;
     };
+export type TaskReasoningEffortResult =
+  | { accepted: true; taskId: string; reason: null }
+  | { accepted: false; taskId: string; reason: TaskModelSelectionReason };
 export type TaskCompactReason =
   | "binding_changed"
   | "binding_unavailable"

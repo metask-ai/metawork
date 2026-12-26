@@ -2041,6 +2041,9 @@ pub const PermissionGrants = struct {
 /// Owned, secret-free intent for the next Run; independent of the installed
 /// execution and every historical Run. Absence preserves an unknown legacy
 /// source instead of inventing a binding from today's global default.
+pub const ReasoningEffort = models_contract.ReasoningEffort;
+pub const KeptReasoningEffort = models_contract.KeptReasoningEffort;
+
 pub const ModelIntent = struct {
     source_id: []u8,
     model_id: []u8,
@@ -2150,6 +2153,10 @@ pub const DurableTaskRecord = struct {
     execution_protocol: Protocol,
     execution_model: []u8,
     model_intent: ?ModelIntent = null,
+    /// What a person chose for the model of the next Run. It goes with that
+    /// model: another model takes its own. Null as an earlier version left
+    /// it, until a start fills it in; it counts as `unset`.
+    reasoning_effort: ?KeptReasoningEffort = .unset,
     permission_profile: PermissionProfile,
     /// `noninteractive`: a schedule created this Task. Not whether anyone is
     /// there to answer; see `PermissionInteraction`.

@@ -6,10 +6,8 @@ import type {
   FileTarget,
 } from "../../contracts/contracts.ts";
 import {
-  createTaskPanelPreviewTab,
   taskPanelFileTarget,
-  type TaskPanelOutputTab,
-  type TaskPanelWorkspaceTab,
+  type TaskPanelFileTab,
 } from "./task-panel-state.ts";
 type FilePreviewIdentity = {
   tabId: string;
@@ -39,6 +37,17 @@ const unreadable: FilePreview = {
   truncated: false,
   redacted: false,
 };
+
+function fileId(tab: TaskPanelFileTab): string {
+  switch (tab.kind) {
+    case "preview":
+      return tab.referenceId;
+    case "output":
+      return tab.outputId;
+    case "workspace":
+      return tab.path;
+  }
+}
 
 function release(resource: FilePreviewTabState | undefined) {
   if (!resource || resource.kind === "loading") return;
@@ -218,18 +227,11 @@ export function useFilePreviewTabs(
       },
     }));
   }
-  function open(taskId: string, runId: string, reference: FileReferenceView) {
-    void read(
-      createTaskPanelPreviewTab(taskId, runId, reference).tabId,
-      { kind: "reference", taskId, runId, fileReferenceId: reference.id },
-      reference,
-    );
-  }
-  function openFile(tab: TaskPanelWorkspaceTab | TaskPanelOutputTab) {
+  function open(tab: TaskPanelFileTab) {
     const target = taskPanelFileTarget(tab);
     if (!target) return;
     void read(tab.tabId, target, {
-      id: tab.kind === "output" ? tab.outputId : tab.path,
+      id: fileId(tab),
       title: tab.title,
       displayPath: tab.displayPath,
     });
@@ -266,7 +268,6 @@ export function useFilePreviewTabs(
   return {
     resources,
     open,
-    openFile,
     showNext,
     close,
     clear,

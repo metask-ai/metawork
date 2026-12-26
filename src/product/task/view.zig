@@ -216,9 +216,19 @@ pub const ActionBlocker = enum {
 /// Where opening a Workspace file by its name hands it. One rule decides it
 /// for the projection and for the action the projection offers.
 pub const FileOpenKind = enum { browser, default_app };
+/// What a Workspace's root is. An HTML file directly in it opens by this.
+pub const RootKind = enum {
+    /// A directory the user chose: the file is all its page may read.
+    chosen,
+    /// A directory MetaWork made for one Task: its page may read all of it,
+    /// as it may of any folder.
+    own,
+};
 pub const FileOpen = struct {
     context: *anyopaque,
-    kind_fn: *const fn (*anyopaque, []const u8) ?FileOpenKind,
+    kind_fn: *const fn (*anyopaque, RootKind, []const u8) ?FileOpenKind,
+    /// Of the Workspace of the Task projected.
+    root: RootKind = .chosen,
 };
 
 pub const Input = struct {
@@ -227,6 +237,7 @@ pub const Input = struct {
     task: *const task_state.Task,
     recovery: task_recovery.Projection,
     model_selection_availability: ModelSelectionAvailability,
+    reasoning_effort: ?task_state.ReasoningEffort = null,
     available_approval_modes: []const task_state.ApprovalMode = &.{},
     shutting_down: bool,
     input_acceptance_reason: ?task_state.SendInputReason = null,
@@ -721,6 +732,11 @@ pub fn writeProjection(writer: *std.Io.Writer, input: Input) Error!void {
         try input.text.writeJson(writer, intent.model_id);
         writer.print("}},\"selectionRevision\":\"{d}\",\"state\":\"{s}\"}}", .{ intent.revision, if (task.model_intent_prepared) "outcome_unknown" else "committed" }) catch return error.SnapshotTooLarge;
     } else writer.writeAll("null") catch return error.SnapshotTooLarge;
+    writer.writeAll(",\"reasoningEffort\":") catch return error.SnapshotTooLarge;
+    if (input.reasoning_effort) |effort|
+        writer.print("\"{s}\"", .{@tagName(effort)}) catch return error.SnapshotTooLarge
+    else
+        writer.writeAll("null") catch return error.SnapshotTooLarge;
     writer.print(",\"modelSelectionAvailability\":\"{s}\"", .{
         @tagName(input.model_selection_availability),
     }) catch return error.SnapshotTooLarge;
@@ -1516,7 +1532,7 @@ fn writeOutputRecord(writer: *std.Io.Writer, text: TextProjection, id: [16]u8, o
     writer.print("{{\"id\":\"{s}\"", .{std.fmt.bytesToHex(id, .lower)}) catch return error.SnapshotTooLarge;
     if (placement.run_id) |run_id| writer.print(",\"runId\":\"{d}\"", .{run_id}) catch return error.SnapshotTooLarge;
     if (placement.updated) writer.writeAll(",\"updated\":true") catch return error.SnapshotTooLarge;
-    if (file_open) |open| if (!hidden) if (open.kind_fn(open.context, output.locator)) |kind|
+    if (file_open) |open| if (!hidden) if (open.kind_fn(open.context, open.root, output.locator)) |kind|
         writer.print(",\"open\":\"{s}\"", .{@tagName(kind)}) catch return error.SnapshotTooLarge;
     writer.writeAll(",\"displayPath\":") catch return error.SnapshotTooLarge;
     try text.writeJson(writer, if (hidden) "" else output.locator);

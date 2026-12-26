@@ -1,6 +1,7 @@
 import type { NativeSdkJson } from "@native-sdk/cli";
 
 import { commands } from "../../contracts/commands.ts";
+import type { FileActionState, FileTarget } from "../../contracts/contracts.ts";
 import {
   decodeWebPageEvent,
   decodeWebPageOutcome,
@@ -8,6 +9,7 @@ import {
   type WebPageBounds,
   type WebPageEvent,
 } from "../../contracts/web-page.ts";
+import type { FileOperation } from "./files.ts";
 
 /** Sends one Host command through the client's transport and timeout. */
 type HostInvoke = (command: string, payload: NativeSdkJson) => Promise<unknown>;
@@ -25,14 +27,17 @@ export class WebPageRequests {
   readonly #invoke: HostInvoke;
   readonly #generation: () => string | undefined;
   readonly #events: PageEvents;
+  readonly #operate: FileOperation;
   constructor(
     invoke: HostInvoke,
     generation: () => string | undefined,
     events: PageEvents,
+    operate: FileOperation,
   ) {
     this.#invoke = invoke;
     this.#generation = generation;
     this.#events = events;
+    this.#operate = operate;
   }
   async #send(command: string, request: Record<string, NativeSdkJson>) {
     const generation = this.#generation();
@@ -44,6 +49,23 @@ export class WebPageRequests {
   /** Opens an address in a page, a new one or one the Host holds. */
   open(pageId: string, url: string, bounds: WebPageBounds) {
     return this.#send(commands.openWebPage, { pageId, url, bounds });
+  }
+  /**
+   * Shows a Workspace file in a page, a new one or one the Host holds. The
+   * Host judges the file as for any file action, and ends the request itself
+   * once the page closes or is to show something else.
+   */
+  openFile(
+    pageId: string,
+    target: FileTarget,
+    bounds: WebPageBounds,
+  ): Promise<FileActionState> {
+    return this.#operate(
+      commands.openFileInWebPage,
+      { pageId, target, bounds },
+      "open",
+      new AbortController().signal,
+    );
   }
   /** Shows the page at `bounds`, and no other; null hides it. */
   place(pageId: string, bounds: WebPageBounds | null) {

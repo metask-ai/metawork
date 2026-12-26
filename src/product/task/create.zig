@@ -32,6 +32,7 @@ pub const CreateCandidate = struct {
     execution_protocol: task_state.Protocol,
     execution_model: []u8,
     model_intent: ?task_state.ModelIntent = null,
+    reasoning_effort: task_state.KeptReasoningEffort,
     permission_profile: task_state.PermissionProfile,
     permission_review_delegated: bool = false,
     permission_interaction: task_state.PermissionInteraction,
@@ -79,6 +80,8 @@ pub const CreateTaskInput = struct {
     protocol: task_state.Protocol,
     model: []const u8,
     model_ref: ?models_contract.ModelRef = null,
+    /// The effort the Task starts with: its own from here on.
+    reasoning_effort: task_state.KeptReasoningEffort = .unset,
     source_generation: u64 = 0,
     credential_generation: u64 = 0,
     approval: ApprovalRequest,
@@ -340,6 +343,7 @@ pub fn openTask(
         .execution_protocol = input.protocol,
         .execution_model = execution_model,
         .model_intent = model_intent,
+        .reasoning_effort = input.reasoning_effort,
         .permission_profile = mode.profile(),
         .permission_review_delegated = mode == .auto_review,
         .permission_interaction = switch (input.approval) {
@@ -426,6 +430,7 @@ pub fn create(
             .execution_protocol = owned.execution_protocol,
             .execution_model = owned.execution_model,
             .model_intent = owned.model_intent,
+            .reasoning_effort = owned.reasoning_effort,
             .permission_profile = owned.permission_profile,
             .permission_review_delegated = owned.permission_review_delegated,
             .permission_interaction = owned.permission_interaction,

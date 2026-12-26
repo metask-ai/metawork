@@ -907,6 +907,18 @@ pub const ScheduledTaskDefinitionInput = struct {
     local_recurrence: ?ScheduledTaskLocalRecurrence = null,
     approval_mode: ApprovalMode,
     timezone: ?ScheduledTaskTimeZone = null,
+    reasoning_effort: ScheduledTaskEffort = .unsaid,
+};
+
+/// Where a plan's effort comes from.
+pub const ScheduledTaskEffort = union(enum) {
+    /// The plan's own while its model stays; for a new plan or another model,
+    /// the one last chosen for that model.
+    unsaid,
+    /// Picked on the page. It is no choice for new Tasks.
+    picked: models_contract.ReasoningEffort,
+    /// The one of the Run that makes the plan, with its model.
+    run: models_contract.KeptReasoningEffort,
 };
 
 pub const WorkspaceAuthorization = product_workspace.Authorization;
@@ -1658,6 +1670,7 @@ pub const McpApproval = control_ports.McpApproval;
 pub const McpHostOutcome = control_ports.McpHostOutcome;
 pub const FileSavePort = control_ports.FileSave;
 pub const FileSaveInput = control_ports.FileSaveInput;
+pub const PageBounds = control_ports.PageBounds;
 pub const FileActionCancel = enum { pending_cancelled, job_cancelling, committed, not_found };
 pub const FileActionState = file_action.State;
 pub const FileActionResult = struct { completion_id: u64, state: FileActionState, committed: bool = false };
@@ -2471,6 +2484,7 @@ pub const Runtime = struct {
     const workspaceLocation = control_files.workspaceLocation;
     pub const beginFileAction = control_files.beginFileAction;
     const registrationLocation = control_files.registrationLocation;
+    pub const beginFilePage = control_files.beginFilePage;
     pub const beginOutputRegistration = control_files.beginOutputRegistration;
     const revalidateFileAction = control_files.revalidateFileAction;
     const revalidateFileLocation = control_files.revalidateFileLocation;
@@ -4179,7 +4193,7 @@ pub const Runtime = struct {
         allow_unowned_automatic: bool,
         project: TaskInitialProject,
     ) Error!u64 {
-        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .new_task);
+        var prepared = try self.prepareTaskInWorkspaceInternal(workspace_id, expected_workspace_epoch, model_selection, null, expected_skill_catalog_revision, expected_skill_selection_revision, permission, allow_unowned_automatic, .new_task);
         errdefer prepared.rollback(self);
         const created_project = project == .workspace and try self.workspace.ensureProjectEntry(workspace_id, expected_workspace_epoch);
         errdefer if (created_project) {
@@ -4338,7 +4352,7 @@ pub const Runtime = struct {
         try self.validateProject(project_id);
         const manual = workspace.manual;
         const facts = self.workspace.facts(manual.workspace_id) orelse return error.UnknownWorkspace;
-        var created = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, selection, catalog, skills, .{ .interactive = approval }, false, .handoff);
+        var created = try self.prepareTaskInWorkspaceInternal(manual.workspace_id, manual.expected_epoch, selection, null, catalog, skills, .{ .interactive = approval }, false, .handoff);
         const id = created.id();
         const plan = plan: {
             errdefer created.rollback(self);
@@ -4367,6 +4381,9 @@ pub const Runtime = struct {
         workspace_id: u64,
         expected_workspace_epoch: u64,
         model_selection: NewTaskModelSelectionInput,
+        /// A plan's own effort. Null starts at the one last chosen for the
+        /// model, copied here: later choices elsewhere leave the Task alone.
+        plan_effort: ?models_contract.KeptReasoningEffort,
         expected_skill_catalog_revision: ?[]const u8,
         expected_skill_selection_revision: ?u64,
         permission: TaskPermissionRequest,
@@ -4446,6 +4463,7 @@ pub const Runtime = struct {
             .protocol = execution_input.target.protocol,
             .model = execution_input.target.model,
             .model_ref = model_selection.target,
+            .reasoning_effort = plan_effort orelse self.custom_providers.lastReasoningEffort(model_selection.target),
             .source_generation = model_selection.expected_source_generation,
             .credential_generation = credential_generation,
             .approval = permission,
@@ -5327,7 +5345,40 @@ pub const Runtime = struct {
         // writer decides whether that write may start.
         const gate = self.history_writer.gate(.model_intent);
         if (gate == .busy) return error.TaskBusy;
-        const revision = try self.task_runtime.prepareModelIntent(task_id, input.expected_selection_revision, input.target);
+        const revision = try self.task_runtime.prepareModelIntent(task_id, input.expected_selection_revision, input.target, self.custom_providers.lastReasoningEffort(input.target));
+        try self.commitPreparedModelIntent(gate);
+        return revision;
+    }
+
+    /// Commits the effort a person chose in a Task for `target`, the model of
+    /// its next Run, and nothing else: no other Task and no plan sees it. It
+    /// becomes the one last chosen for that model, which new Tasks start with.
+    // guard: reentry-root
+    pub fn selectTaskReasoningEffort(self: *Runtime, task_id: u64, target: models_contract.ModelRef, effort: models_contract.ReasoningEffort) Error!void {
+        return self.selectTaskReasoningEffortUnrecorded(task_id, target, effort) catch |err| {
+            self.recordCommandRejected(.select_model, err, task_id);
+            return err;
+        };
+    }
+
+    fn selectTaskReasoningEffortUnrecorded(self: *Runtime, task_id: u64, target: models_contract.ModelRef, effort: models_contract.ReasoningEffort) Error!void {
+        if (self.shutting_down) return error.ExecutorShuttingDown;
+        self.syncLifecycle();
+        const gate = self.history_writer.gate(.model_intent);
+        if (gate == .busy) return error.TaskBusy;
+        // Task says first whether the model is still its own: an effort for
+        // the model just left is refused, whatever that one offers.
+        try self.task_runtime.prepareReasoningEffort(task_id, target, effort);
+        if (!self.custom_providers.offersReasoningEffort(target, effort)) {
+            _ = self.task_runtime.settleModelIntent(.failed);
+            return error.ModelSelectionChanged;
+        }
+        try self.commitPreparedModelIntent(gate);
+    }
+
+    /// Writes what `task_runtime` holds prepared, and settles it by what the
+    /// write came to.
+    fn commitPreparedModelIntent(self: *Runtime, gate: history_writer.Gate) Error!void {
         var rollback = true;
         defer if (rollback) {
             _ = self.task_runtime.settleModelIntent(.failed);
@@ -5344,16 +5395,14 @@ pub const Runtime = struct {
             },
             .busy, .outcome_unknown => unreachable,
         }
-        const settled_task_id = self.task_runtime.settleModelIntent(.committed).?;
-        std.debug.assert(settled_task_id == task_id);
+        const installed = self.task_runtime.settleModelIntent(.committed).?;
         rollback = false;
-        self.rememberTaskModelPreference(task_id);
+        self.rememberInstalledModelIntent(installed);
         self.bumpRevision();
-        return revision;
     }
 
-    /// Remembers the effort a Metask model is chosen at. Every Task's next
-    /// Run on that model uses it; a Run underway keeps its own.
+    /// Remembers the effort a Metask model was last chosen at outside a Task:
+    /// the next new Task on it starts there. No Task that exists sees it.
     pub fn setModelReasoningEffort(
         self: *Runtime,
         target: models_contract.ModelRef,
@@ -5365,10 +5414,19 @@ pub const Runtime = struct {
         return result;
     }
 
-    /// The effort Models remembers for the model a Task's next Run uses.
+    /// The effort the menu shows selected in a Task and its next Run uses;
+    /// null when the model of that Run offers no choice.
     pub fn taskReasoningEffort(self: *Runtime, task_id: u64) ?models_contract.ReasoningEffort {
         const facts = self.task_runtime.modelFacts(task_id) orelse return null;
-        return self.custom_providers.reasoningEffortToApply(facts.next_model orelse return null);
+        return self.custom_providers.reasoningEffortToApply(facts.next_model orelse return null, self.task_runtime.reasoningEffortChoice(task_id));
+    }
+
+    /// Models remembers a confirmed choice for the Tasks that come after. The
+    /// Task's own stands whether or not that is saved.
+    pub fn rememberInstalledModelIntent(self: *Runtime, installed: task_runtime.Runtime.InstalledModelIntent) void {
+        const effort = installed.effort orelse return self.rememberTaskModelPreference(installed.task_id);
+        const facts = self.task_runtime.modelFacts(installed.task_id) orelse return;
+        _ = self.custom_providers.setReasoningEffort(facts.next_model orelse return, effort);
     }
 
     pub fn rememberTaskModelPreference(self: *Runtime, task_id: u64) void {
@@ -7478,7 +7536,9 @@ pub const Runtime = struct {
         query: task_runtime.ProjectionAuthorityQuery,
     ) task_runtime.ProjectionAuthority {
         const self: *Runtime = @ptrCast(@alignCast(context));
-        return self.observeTaskRecoveryAuthority(query);
+        var authority = self.observeTaskRecoveryAuthority(query);
+        authority.reasoning_effort = self.taskReasoningEffort(query.task_id);
+        return authority;
     }
 
     /// MCP is applying its configuration, and no Session is restored or
@@ -7509,6 +7569,7 @@ pub const Runtime = struct {
                 self.checkpoint_store_health.load(.acquire) == .ready,
             .execution_admission = if (binding == .blocked) .unavailable else .available,
             .workspace_identity_exact = workspace.identity_exact,
+            .workspace_root = control_files.rootKindOf(workspace.kind),
             .automatic_owner_exact = workspace.automatic_owner_exact,
             // What the Agent answers. Whether a full Runtime with an idle
             // Session to yield is enough is Task's to read.
@@ -8171,6 +8232,8 @@ pub const Runtime = struct {
         };
         switch (outcome) {
             .committed => if (removed_workspace) |*removed| {
+                // Before the directory goes: what still serves from it stops.
+                if (self.workspace_revocation) |revocation| revocation.revoke_fn(revocation.context, removed.record.canonical_root);
                 if (self.cleanup_port) |port| port.remove_workspace_fn(port.context, removed.record.canonical_root);
                 std.debug.assert(self.skill.unregisterWorkspace(
                     workspace_id,
@@ -10479,6 +10542,14 @@ pub const TestSupport = if (builtin.is_test) struct {
             default_revision,
             catalog_generation,
         );
+        control.finishModelsCommitNoFail();
+    }
+
+    /// The account's next catalog, as the service sends it.
+    pub fn refreshMetaskCatalogResponse(control: *Runtime, response_body: []const u8) !void {
+        const principal = try std.testing.allocator.dupe(u8, control.modelsView().providers[0].principal_ref);
+        defer std.testing.allocator.free(principal);
+        try std.testing.expectEqual(models_contract.ModelsError.none, try models_aggregate.TestSupport.refreshMetaskCatalogResponse(&control.custom_providers, principal, response_body));
         control.finishModelsCommitNoFail();
     }
 
@@ -15061,6 +15132,7 @@ test "ManageScheduledTasks creates, lists, changes, pauses and deletes through t
         .cap = .auto_review,
         .source_id = binding.model_ref.source_id,
         .model_id = binding.model_ref.model_id,
+        .reasoning_effort = .low,
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -15083,6 +15155,8 @@ test "ManageScheduledTasks creates, lists, changes, pauses and deletes through t
     const stored = product_schedule.testing.item(&control.schedule, task.id).?;
     try std.testing.expectEqual(@as(?u64, 1_797_469_200), stored.next_run_at_unix_seconds);
     try std.testing.expectEqual(product_schedule.PermissionProfile.auto_review, control.schedule.itemView(task.id).?.permission_profile);
+    // The Run's own effort goes with its model.
+    try std.testing.expectEqual(@as(?models_contract.KeptReasoningEffort, .low), (try control.schedule.bindingAt(task.id, task.revision)).reasoning_effort);
 
     const listed = try scheduled_task_requests.perform(&control, a, run, try Call.request(a, "{\"action\":\"list\"}"));
     try std.testing.expectEqual(@as(usize, 1), listed.listed.len);
@@ -15101,6 +15175,7 @@ test "ManageScheduledTasks creates, lists, changes, pauses and deletes through t
     try std.testing.expectEqual(@as(?u16, 600), moved.task.schedule.minute);
     try std.testing.expectEqual(task.revision + 1, moved.task.revision);
     try std.testing.expectEqual(@as(?u64, 1_797_472_800), product_schedule.testing.item(&control.schedule, task.id).?.next_run_at_unix_seconds);
+    try std.testing.expectEqual(@as(?models_contract.KeptReasoningEffort, .low), (try control.schedule.bindingAt(task.id, moved.task.revision)).reasoning_effort);
     // The same call again names a revision that is gone.
     try std.testing.expectEqual(tool.Refusal.changed, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, moved_json))).refused.reason);
     try std.testing.expectEqual(tool.Refusal.not_found, (try scheduled_task_requests.perform(&control, a, run, try Call.request(a, "{\"action\":\"delete\",\"id\":\"99\",\"revision\":\"1\"}"))).refused.reason);
@@ -27944,12 +28019,15 @@ const FileActionHarness = struct {
     releases: usize = 0,
     requester_active: bool = true,
     kind: control_ports.FileEffect = .locate,
+    root: ?control_ports.RootKind = null,
     reveals: usize = 0,
     copies: usize = 0,
     copy_error: ?anyerror = null,
     /// The error the delivery reports behind a failed inspection.
     delivery_error: ?anyerror = null,
     opens: usize = 0,
+    pages: usize = 0,
+    page_error: ?anyerror = null,
     results: [32]?FileActionResult = @splat(null),
     count: usize = 0,
 
@@ -27975,17 +28053,18 @@ const FileActionHarness = struct {
         return if (cancelled.load(.acquire)) .{ .failed = .cancelled } else self.outcome;
     }
 
-    fn prepareEffect(context: *anyopaque, _: []const u8, relative: []const u8, kind: control_ports.FileEffect) anyerror!control_ports.OwnedFileEffect {
+    fn prepareEffect(context: *anyopaque, _: []const u8, root: control_ports.RootKind, relative: []const u8, kind: control_ports.FileEffect) anyerror!control_ports.OwnedFileEffect {
         const self: *FileActionHarness = @ptrCast(@alignCast(context));
         try std.testing.expectEqual(self.main_thread_id, std.Thread.getCurrentId());
         try std.testing.expectEqualStrings(self.relative, relative);
         self.prepares += 1;
         self.kind = kind;
+        self.root = root;
         return .{ .context = self, .inspect_fn = locate, .perform_fn = perform, .release_fn = release };
     }
 
     /// A list of its own: what it names has nothing to do with the real one.
-    pub fn openKind(_: *anyopaque, relative: []const u8) ?control_ports.FileOpenKind {
+    pub fn openKind(_: *anyopaque, _: control_ports.RootKind, relative: []const u8) ?control_ports.FileOpenKind {
         if (std.mem.endsWith(u8, relative, ".docx") or std.mem.endsWith(u8, relative, ".jpg")) return .default_app;
         return if (std.mem.endsWith(u8, relative, ".html")) .browser else null;
     }
@@ -28010,6 +28089,10 @@ const FileActionHarness = struct {
                 self.copies += 1;
             },
             .open => self.opens += 1,
+            .page => {
+                if (self.page_error) |err| return err;
+                self.pages += 1;
+            },
         }
     }
 
@@ -28044,7 +28127,7 @@ const FileActionHarness = struct {
         control.setFileEffects(.{ .context = self, .open_kind_fn = openKind, .prepare_fn = prepareEffect });
     }
 
-    fn waitEntered(self: *FileActionHarness) !void {
+    pub fn waitEntered(self: *FileActionHarness) !void {
         for (0..5000) |_| {
             if (self.entered.load(.acquire)) return;
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
@@ -28386,6 +28469,52 @@ test "File actions refuse to open an unlisted type before any worker exists, and
     }
 }
 
+test "what opens a file in a Workspace's root is asked by whose directory it is, wherever it is asked" {
+    const OwnOnly = struct {
+        fn kind(_: *anyopaque, root: control_ports.RootKind, relative: []const u8) ?control_ports.FileOpenKind {
+            return if (root == .own and std.mem.endsWith(u8, relative, ".html")) .browser else null;
+        }
+        /// `open` of the one output, as the Run and the conversation list it.
+        fn offered(control: *Runtime) !bool {
+            const storage = try std.testing.allocator.alloc(u8, 256 * 1024);
+            defer std.testing.allocator.free(storage);
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, try control.writeAggregateFixture(storage), .{});
+            defer parsed.deinit();
+            const view = parsed.value.object.get("tasks").?.array.items[0].object;
+            const in_run = view.get("runs").?.array.items[0].object.get("outputs").?.array.items[0].object.get("open") != null;
+            const in_conversation = view.get("conversationOutputs").?.array.items[0].object.get("open") != null;
+            try std.testing.expectEqual(in_run, in_conversation);
+            return in_run;
+        }
+    };
+    var harness: FileActionHarness = .{ .main_thread_id = std.Thread.getCurrentId(), .relative = "report.html" };
+    var control = try testRuntime();
+    defer control.deinit();
+    try recordTestOutput(&control, @splat(3), "report.html");
+    control.setFileEffects(.{ .context = &harness, .open_kind_fn = OwnOnly.kind, .prepare_fn = FileActionHarness.prepareEffect });
+    const bounds: control_ports.PageBounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 };
+
+    try std.testing.expect(!try OwnOnly.offered(&control));
+    try std.testing.expectEqual(FileActionState.open_unsupported, control.beginFileAction(1, testOutput(@splat(3)), .open).immediate);
+    try std.testing.expect(control.beginFilePage(2, testOutput(@splat(3)), .{ .id = 7, .bounds = bounds }) == .queued);
+    try std.testing.expectEqual(control_ports.RootKind.chosen, harness.root.?);
+    try harness.drainAll(&control);
+
+    product_workspace.testing.makeAutomatic(&control.workspace, 1, 3);
+    try std.testing.expect(try OwnOnly.offered(&control));
+    for ([_]enum { browser, page }{ .browser, .page }, 3..) |place, id| {
+        harness.root = null;
+        try std.testing.expect((switch (place) {
+            .browser => control.beginFileAction(id, testOutput(@splat(3)), .open),
+            .page => control.beginFilePage(id, testOutput(@splat(3)), .{ .id = 7, .bounds = bounds }),
+        }) == .queued);
+        try std.testing.expectEqual(control_ports.RootKind.own, harness.root.?);
+        try harness.drainAll(&control);
+    }
+    try std.testing.expectEqual(@as(usize, 1), harness.opens);
+    try std.testing.expectEqual(@as(usize, 2), harness.pages);
+}
+
 test "File actions drop their effect when anything admitted changed before the main loop" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -28402,7 +28531,8 @@ test "File actions drop their effect when anything admitted changed before the m
     const reference: FileTarget = testReference(7, "file-3-1-1-1");
     const workspace: FileTarget = .{ .workspace = testWorkspacePath(3, 1, "image.jpg") };
     const Change = enum { deletion, authorization, security, requester, cancelled };
-    const Request = struct { target: FileTarget, action: FileAction };
+    // Without an action it is shown in a web page.
+    const Request = struct { target: FileTarget, action: ?FileAction = null };
     var id: u64 = 0;
     for ([_]Request{
         .{ .target = reference, .action = .reveal },
@@ -28414,12 +28544,19 @@ test "File actions drop their effect when anything admitted changed before the m
         .{ .target = reference, .action = .open },
         .{ .target = workspace, .action = .open },
         .{ .target = testOutput(@splat(3)), .action = .open },
+        .{ .target = reference },
+        .{ .target = workspace },
+        .{ .target = testOutput(@splat(3)) },
     }) |request| for (std.enums.values(Change)) |change| {
         harness.count = 0;
         harness.entered.store(false, .release);
         harness.blocked.store(true, .release);
         id += 1;
-        try std.testing.expect(control.beginFileAction(id, request.target, request.action) == .queued);
+        const admission = if (request.action) |action|
+            control.beginFileAction(id, request.target, action)
+        else
+            control.beginFilePage(id, request.target, .{ .id = 7, .bounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 } });
+        try std.testing.expect(admission == .queued);
         try harness.waitEntered();
         switch (change) {
             .deletion => task.deletion = .deleting,
@@ -28443,7 +28580,18 @@ test "File actions drop their effect when anything admitted changed before the m
     try std.testing.expectEqual(@as(usize, 0), harness.reveals);
     try std.testing.expectEqual(@as(usize, 0), harness.copies);
     try std.testing.expectEqual(@as(usize, 0), harness.opens);
+    try std.testing.expectEqual(@as(usize, 0), harness.pages);
     try std.testing.expectEqual(id, harness.releases);
+
+    // Unchanged, it is shown in the page asked for, as a file of a
+    // directory the user chose.
+    harness.count = 0;
+    try std.testing.expect(control.beginFilePage(id + 1, workspace, .{ .id = 7, .bounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 } }) == .queued);
+    try harness.drainAll(control);
+    try std.testing.expectEqual(FileActionState.opened, harness.lastState());
+    try std.testing.expectEqual(@as(usize, 1), harness.pages);
+    try std.testing.expectEqual(@as(u64, 7), harness.kind.page.id);
+    try std.testing.expectEqual(control_ports.RootKind.chosen, harness.root.?);
 }
 
 const FileSaveHarness = struct {
@@ -28756,6 +28904,11 @@ test "File actions record what the system refused, and not what Product's rule o
     try std.testing.expect(control.beginFileAction(5, target, .check) == .queued);
     try harness.drainAll(&control);
     try std.testing.expectEqual(FileActionState.failed, harness.lastState());
+    // The user took the Workspace's access away: a page that showed one of
+    // its files asks once more, and is refused by rule.
+    product_workspace.testing.setAuthorization(&control.workspace, 1, .removing);
+    try std.testing.expectEqual(FileActionState.restricted, control.beginFilePage(6, target, .{ .id = 7, .bounds = .{ .x = 0, .y = 0, .width = 1, .height = 1, .scale = 1 } }).immediate);
+    try std.testing.expectEqual(FileActionState.restricted, control.beginFileAction(7, target, .open).immediate);
 
     try std.testing.expectEqual(@as(usize, 3), records.count);
     try records.expect(0, .@"file.operation_failed", .@"error", .{ .operation = "copy_path", .stage = "perform", .state = "copy_failed", .@"error" = "ClipboardWriteFailed", .origin = "environment", .completion_id = 1, .task_id = 3, .run_id = 7, .path = test_output_path_features });

@@ -2043,7 +2043,7 @@ test("model metadata preserves nullable declarations and exact positive u64 limi
 test("a catalog model's reasoning effort is Host's offered efforts and its choice, or nothing", () => {
   for (const reasoningEffort of [
     null,
-    { efforts: ["low", "high"], selected: null },
+    { efforts: ["low", "high"], selected: "low" },
     { efforts: ["low", "high", "max"], selected: "max" },
     { efforts: ["minimal", "medium", "xhigh"], selected: "medium" },
   ]) {
@@ -2054,17 +2054,33 @@ test("a catalog model's reasoning effort is Host's offered efforts and its choic
   for (const reasoningEffort of [
     undefined,
     { efforts: ["high"], selected: "high" },
-    { efforts: ["low", "low"], selected: null },
-    { efforts: ["none", "high"], selected: null },
-    { efforts: ["low", "turbo"], selected: null },
+    { efforts: ["low", "low"], selected: "low" },
+    { efforts: ["none", "high"], selected: "high" },
+    { efforts: ["low", "turbo"], selected: "low" },
     { efforts: ["low", "high"], selected: "max" },
+    { efforts: ["low", "high"], selected: null },
     { efforts: ["low", "high"] },
-    { efforts: ["low", "high"], selected: null, default: "high" },
+    { efforts: ["low", "high"], selected: "high", default: "high" },
   ]) {
     const candidate = clone(fixture);
     const model = candidate.models.providers[0].models[0];
     if (reasoningEffort === undefined) delete model.reasoningEffort;
     else model.reasoningEffort = reasoningEffort;
+    assert.throws(() => decodeAppSnapshot(candidate));
+  }
+});
+
+test("a Task shows the effort of its next Run, or none", () => {
+  for (const reasoningEffort of [null, "minimal", "medium", "max"]) {
+    const candidate = clone(fixture);
+    candidate.tasks[0].reasoningEffort = reasoningEffort;
+    assert.deepEqual(decodeAppSnapshot(candidate), candidate);
+  }
+  for (const reasoningEffort of [undefined, "none", "unset", "", 1]) {
+    const candidate = clone(fixture);
+    if (reasoningEffort === undefined)
+      delete candidate.tasks[0].reasoningEffort;
+    else candidate.tasks[0].reasoningEffort = reasoningEffort;
     assert.throws(() => decodeAppSnapshot(candidate));
   }
 });
@@ -2942,6 +2958,7 @@ test("Scheduled Task projection decodes recurrence and occurrence without secret
         modelRef: { sourceId: "metask", modelId: "fixture-model" },
         sourceGeneration: "1",
         protocol: "openai_chat_completions",
+        reasoningEffort: null,
       },
       input: {
         kind: "text",
@@ -2971,6 +2988,18 @@ test("Scheduled Task projection decodes recurrence and occurrence without secret
     },
   ];
   assert.deepEqual(decodeAppSnapshot(scheduled), scheduled);
+  for (const reasoningEffort of ["low", "max"]) {
+    const kept = clone(scheduled);
+    kept.scheduledTasks[0].binding.reasoningEffort = reasoningEffort;
+    assert.deepEqual(decodeAppSnapshot(kept), kept);
+  }
+  for (const reasoningEffort of [undefined, "none", "unset", 1]) {
+    const unknown = clone(scheduled);
+    if (reasoningEffort === undefined)
+      delete unknown.scheduledTasks[0].binding.reasoningEffort;
+    else unknown.scheduledTasks[0].binding.reasoningEffort = reasoningEffort;
+    assert.throws(() => decodeAppSnapshot(unknown), /reasoningEffort/);
+  }
 
   const blockerHistory = clone(scheduled);
   blockerHistory.scheduledTasks[0].occurrences = JSON.parse(
