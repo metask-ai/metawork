@@ -141,6 +141,8 @@ import {
   type RunView,
   type RunToolLog,
   type RunProcess,
+  type ProcessStep,
+  type ProcessToolKind,
   type ThinkingView,
   processToolKinds,
   type RunFileReferences,
@@ -220,6 +222,7 @@ import {
   type TaskRestoreResult,
   type TaskRunResult,
   type TaskModelSelectionResult,
+  type TaskReasoningEffortResult,
   type ToolView,
   type FileReferenceView,
   type FileDescriptionResult,
@@ -2690,6 +2693,7 @@ function decodeToolEntry(
     "name",
     "mcpToolName",
     "connectorNamespace",
+    "approvalRequestId",
     "input",
     "progress",
     "content",
@@ -2763,6 +2767,10 @@ function decodeToolEntry(
       item.connectorNamespace === null
         ? null
         : nonEmptyString(item.connectorNamespace, `${path}.connectorNamespace`),
+    approvalRequestId: nullableWireId(
+      item.approvalRequestId,
+      `${path}.approvalRequestId`,
+    ),
     input: stringValue(item.input, `${path}.input`),
     progress: stringValue(item.progress, `${path}.progress`),
     content: stringValue(item.content, `${path}.content`),
@@ -3361,8 +3369,11 @@ function processAnchor(value: unknown, path: string) {
   return n;
 }
 
-/** The tool a process line names, and the connector it belongs to. */
-function decodeProcessTool(tool: Record<string, unknown>, path: string) {
+/** The step a process line names, and the connector its tool belongs to. */
+function decodeProcessStep(
+  tool: Record<string, unknown>,
+  path: string,
+): ProcessStep {
   const kind = enumValue(tool.kind, path, processToolKinds);
   const connectorNamespace =
     tool.connectorNamespace === null
@@ -3371,10 +3382,21 @@ function decodeProcessTool(tool: Record<string, unknown>, path: string) {
   if (connectorNamespace !== null && kind !== "mcp")
     fail(path, "only a connector's tool has a connector");
   return {
+    order: positiveU64WireId(tool.order, path),
     kind,
     target: tool.target === null ? null : stringValue(tool.target, path),
     connectorNamespace,
   };
+}
+
+function decodeToolCounts(value: unknown, path: string) {
+  const counts: Partial<Record<ProcessToolKind, number>> = {};
+  for (const [key, count] of Object.entries(record(value, path))) {
+    const kind = enumValue(key, path, processToolKinds);
+    counts[kind] = nonNegativeNumber(count, path);
+    if (counts[kind] === 0) fail(path, "expected a nonempty tool category");
+  }
+  return counts;
 }
 
 function decodeRunProcess(value: unknown, path: string): RunProcess {
@@ -3391,9 +3413,11 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
       "firstOrder",
       "lastOrder",
       "tools",
+      "completed",
+      "changedFiles",
+      "lastTool",
       "failed",
       "thinking",
-      "firstTool",
       "thinkingElapsedMs",
       "unfinished",
       "runningCount",
@@ -3407,20 +3431,42 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
     )
       fail(p, "process segments must follow activity order");
     previous = BigInt(lastOrder);
-    const tools: RunProcess["segments"][number]["tools"] = {};
-    for (const [key, count] of Object.entries(record(s.tools, p))) {
-      const kind = enumValue(key, p, processToolKinds);
-      tools[kind] = nonNegativeNumber(count, p);
-      if (tools[kind] === 0) fail(p, "expected a nonempty tool category");
-    }
+    const tools = decodeToolCounts(s.tools, p);
     const toolCount = Object.values(tools).reduce((sum, n) => sum + n, 0);
-    const firstTool =
-      s.firstTool === null
+    const completed = decodeToolCounts(s.completed, p);
+    const changedFiles = arrayValue(s.changedFiles, p, (value, at) => {
+      const file = object(value, at, ["kind", "path"]);
+      return {
+        kind: enumValue(file.kind, at, ["write", "edit"] as const),
+        path: nonEmptyString(file.path, at),
+      };
+    });
+    const last =
+      s.lastTool === null
         ? null
-        : decodeProcessTool(
-            object(s.firstTool, p, ["kind", "target", "connectorNamespace"]),
-            p,
-          );
+        : object(s.lastTool, p, [
+            "order",
+            "kind",
+            "target",
+            "connectorNamespace",
+            "state",
+          ]);
+    const lastTool =
+      last === null
+        ? null
+        : {
+            ...decodeProcessStep(last, p),
+            state: enumValue(last.state, p, [
+              "running",
+              "completed",
+              "failed",
+            ] as const),
+          };
+    /** A step of this group: within its orders, of a kind it counts. */
+    const belongs = (step: ProcessStep) =>
+      BigInt(step.order) >= BigInt(firstOrder) &&
+      BigInt(step.order) <= BigInt(lastOrder) &&
+      Boolean(tools[step.kind]);
     const failed = nonNegativeNumber(s.failed, p);
     const unfinished = nonNegativeNumber(s.unfinished, p);
     const thinking = nonNegativeNumber(s.thinking, p);
@@ -3429,10 +3475,29 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
       failed + unfinished > toolCount ||
       (!thinking && (thinkingElapsedMs !== "0" || !toolCount)) ||
       toolCount > 20 ||
-      (firstTool === null) !== (toolCount === 0) ||
-      (firstTool && !tools[firstTool.kind])
+      (lastTool === null) !== (toolCount === 0) ||
+      (lastTool &&
+        (!belongs(lastTool) || (lastTool.state === "failed" && !failed)))
     )
       fail(p, "invalid process group");
+    if (
+      processToolKinds.some(
+        (kind) => (completed[kind] ?? 0) > (tools[kind] ?? 0),
+      ) ||
+      Object.values(completed).reduce((sum, n) => sum + n, 0) >
+        toolCount - failed
+    )
+      fail(p, "more steps succeeded than the group holds");
+    if (
+      changedFiles.length > 2 ||
+      (changedFiles.length &&
+        (["write", "edit"] as const).some(
+          (kind) =>
+            changedFiles.filter((file) => file.kind === kind).length !==
+            (completed[kind] ?? 0),
+        ))
+    )
+      fail(p, "changed files must be named together or not at all");
     const r =
       s.running === null
         ? null
@@ -3447,18 +3512,14 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
       r === null
         ? null
         : {
-            ...decodeProcessTool(r, p),
-            order: positiveU64WireId(r.order, p),
+            ...decodeProcessStep(r, p),
             startedAtMs: decodeSubmittedAtUnixMs(r.startedAtMs, p),
           };
     const runningCount = nonNegativeNumber(s.runningCount, p);
     if (
       runningCount > toolCount ||
       (running === null) !== (runningCount === 0) ||
-      (running &&
-        (BigInt(running.order) < BigInt(firstOrder) ||
-          BigInt(running.order) > BigInt(lastOrder) ||
-          !tools[running.kind]))
+      (running && !belongs(running))
     )
       fail(p, "invalid running tool");
     return {
@@ -3469,7 +3530,9 @@ function decodeRunProcess(value: unknown, path: string): RunProcess {
       failed,
       unfinished,
       thinking,
-      firstTool,
+      completed,
+      changedFiles,
+      lastTool,
       thinkingElapsedMs,
       runningCount,
       running,
@@ -5046,6 +5109,7 @@ function decodeTask(
     "permissionReviewStartedAtUnixMs",
     "binding",
     "modelIntent",
+    "reasoningEffort",
     "modelSelectionAvailability",
     "mcpAuthority",
     "skillCatalog",
@@ -5129,6 +5193,11 @@ function decodeTask(
             ] as const),
           };
         })();
+  const reasoningEffort = nullableEnum(
+    item.reasoningEffort,
+    `${path}.reasoningEffort`,
+    reasoningEfforts,
+  ) as ReasoningEffort | null;
   const modelSelectionAvailability = enumValue(
     item.modelSelectionAvailability,
     `${path}.modelSelectionAvailability`,
@@ -5673,6 +5742,7 @@ function decodeTask(
     permissionReviewStartedAtUnixMs,
     binding,
     modelIntent,
+    reasoningEffort,
     modelSelectionAvailability,
     mcpAuthority,
     skillCatalog: decodeSkillCatalog(item.skillCatalog, `${path}.skillCatalog`),
@@ -5815,6 +5885,7 @@ function decodeScheduledTask(value: unknown, path: string): ScheduledTaskView {
     "modelRef",
     "sourceGeneration",
     "protocol",
+    "reasoningEffort",
   ]);
   const bindingStatus = enumValue(
     bindingRoot.status,
@@ -5836,6 +5907,11 @@ function decodeScheduledTask(value: unknown, path: string): ScheduledTaskView {
       `${path}.binding.protocol`,
       protocols,
     ),
+    reasoningEffort: nullableEnum(
+      bindingRoot.reasoningEffort,
+      `${path}.binding.reasoningEffort`,
+      reasoningEfforts,
+    ) as ReasoningEffort | null,
   };
   if (
     typeof item.input !== "object" ||
@@ -9228,6 +9304,23 @@ export function decodeTaskApprovalModeResult(
     taskId,
     approvalRevision: null,
     reason: enumValue(item.reason, "$.reason", taskApprovalModeReasons),
+  };
+}
+export function decodeTaskReasoningEffortResult(
+  value: unknown,
+  expectedTaskId: string,
+): TaskReasoningEffortResult {
+  const item = object(value, "$", ["accepted", "taskId", "reason"]);
+  const taskId = positiveWireId(item.taskId, "$.taskId");
+  if (taskId !== expectedTaskId) fail("$.taskId", "response identity mismatch");
+  if (booleanValue(item.accepted, "$.accepted")) {
+    if (item.reason !== null) fail("$.reason", "expected null");
+    return { accepted: true, taskId, reason: null };
+  }
+  return {
+    accepted: false,
+    taskId,
+    reason: enumValue(item.reason, "$.reason", taskModelSelectionReasons),
   };
 }
 export function decodeTaskModelSelectionResult(

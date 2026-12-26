@@ -3306,17 +3306,6 @@ summary::-webkit-details-marker {
   font-size: var(--text-control);
   color: var(--ui-content-muted);
 }
-.run-process-fold > button.run-process-header {
-  display: flex;
-  gap: 8px;
-  justify-content: flex-start;
-}
-.run-process-fold > button.run-process-header > strong {
-  font-weight: 400;
-}
-.run-process-header > small {
-  font-size: var(--text-micro);
-}
 .run-process-fold > button > svg {
   width: 14px;
   height: 14px;
@@ -3333,11 +3322,10 @@ summary::-webkit-details-marker {
   min-width: 0;
 }
 .run-process-header {
-  display: grid;
+  display: flex;
   width: 100%;
-  min-height: 36px;
+  min-height: 44px;
   padding: 6px 2px;
-  grid-template-columns: 7px minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 8px;
   border: 0;
@@ -3347,39 +3335,11 @@ summary::-webkit-details-marker {
   font: inherit;
   text-align: left;
   font-size: var(--text-control);
-}
-
-button.run-process-header {
-  min-height: 44px;
   cursor: pointer;
 }
 
-button.run-process-header:hover {
+.run-process-header:hover {
   color: var(--ui-content-primary);
-}
-
-.run-process-mark,
-.run-process-tool-mark {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: currentColor;
-}
-
-.run-process[data-active="true"] .run-process-mark {
-  color: color-mix(
-    in srgb,
-    var(--ui-action-primary) 58%,
-    var(--ui-content-muted)
-  );
-  animation: ai-activity-pulse 1.5s ease-in-out infinite;
-}
-
-.run-process-heading {
-  display: flex;
-  min-width: 0;
-  align-items: baseline;
-  gap: 8px;
 }
 
 .run-process-elapsed {
@@ -3389,45 +3349,8 @@ button.run-process-header:hover {
   flex-shrink: 0;
 }
 
-.run-process-heading strong {
-  overflow: hidden;
-  color: var(--ui-content-muted);
-  font-size: var(--text-control);
-  font-weight: 400;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.run-process-heading small {
-  overflow: hidden;
-  color: var(--ui-content-muted);
-  font-size: var(--text-micro);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.run-process-chevron {
-  display: inline-flex;
-  color: var(--ui-content-muted);
-}
-
-.run-process-chevron svg {
-  transition: transform 140ms ease;
-}
-
-.run-process-header[aria-expanded="true"] .run-process-chevron svg {
-  transform: rotate(180deg);
-}
-
 .run-process-body {
   padding: 2px 0 8px 13px;
-}
-
-.run-process-tools {
-  margin: 0;
-  padding: 0;
-  border-top: 1px solid var(--ui-border);
-  list-style: none;
 }
 
 .run-process-tools-status {
@@ -3451,79 +3374,6 @@ button.run-process-header:hover {
   cursor: default;
 }
 
-.run-process-tools li + li {
-  border-top: 1px solid color-mix(in srgb, var(--ui-border) 72%, transparent);
-}
-
-.run-process-tool {
-  display: grid;
-  width: 100%;
-  min-height: 38px;
-  padding: 7px 2px;
-  grid-template-columns: 7px minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 8px;
-  border: 0;
-  border-radius: 5px;
-  color: var(--ui-content-muted);
-  background: transparent;
-  font: inherit;
-  text-align: left;
-}
-
-button.run-process-tool {
-  min-height: 44px;
-  cursor: pointer;
-}
-
-button.run-process-tool:hover {
-  background: var(--ui-action-hover-surface);
-}
-
-.run-process-tools li[data-state="running"] .run-process-tool-mark {
-  color: var(--ui-action-primary);
-}
-
-.run-process-tools li[data-state="failed"] .run-process-tool-mark {
-  color: var(--metask-state-error);
-}
-
-.run-process-tool-label {
-  display: flex;
-  min-width: 0;
-  align-items: baseline;
-  gap: 8px;
-  overflow: hidden;
-  white-space: nowrap;
-}
-
-.run-process-tool-description {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--ui-content-muted);
-  font-size: var(--text-micro);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.run-process-tool-audit-link {
-  min-width: 0;
-  padding: 0;
-  overflow: hidden;
-  border: 0;
-  border-radius: 2px;
-  color: var(--ui-action-primary);
-  background: transparent;
-  font: inherit;
-  font-size: var(--text-micro);
-  text-align: left;
-  text-decoration: underline;
-  text-overflow: ellipsis;
-  text-underline-offset: 2px;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
 .tool-unparsed-details > summary {
   min-height: 44px;
   padding-block: 12px;
@@ -3531,42 +3381,218 @@ button.run-process-tool:hover {
   color: var(--ui-content-muted);
 }
 
-.run-process-tool-name {
-  max-width: 40%;
-  overflow: hidden;
-  color: var(--ui-content-muted);
-  flex: 0 1 auto;
-  font-family: var(--font-mono);
-  font-size: var(--text-micro);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.run-process-tool-meta {
-  display: inline-flex;
+/* One line for a stretch of work: what the Run does now, and what it did.
+ * Its height never changes, so nothing around it moves as steps follow. */
+.run-line {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  min-height: 28px;
   align-items: center;
   gap: 8px;
-  font-size: var(--text-micro);
+  color: var(--ui-content-muted);
+  font-size: var(--text-control);
+  line-height: 20px;
+}
+
+.run-line-body {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+}
+
+/* The whole line opens; a file it names is a target of its own above that. */
+.run-line-toggle {
+  position: absolute;
+  inset: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.run-line:has(> .run-line-toggle:hover) {
+  color: var(--ui-content-primary);
+}
+
+.run-line-icon {
+  display: inline-flex;
+  width: 16px;
+  flex: none;
+  justify-content: center;
+  font-size: 14px;
+}
+
+.run-line-icon[data-failed="true"],
+.run-step-failed {
+  color: var(--ui-content-error);
+}
+
+.run-line-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.run-line-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.run-process-tool-failure {
-  max-width: min(36ch, 30vw);
-  overflow: hidden;
-  text-overflow: ellipsis;
+.run-line-body > .run-line-text {
+  animation: run-line-in 160ms ease-out;
 }
 
-.run-process-tool-chevron {
-  display: inline-flex;
+/* A gray sweep over the words says the step goes on. */
+.run-line-text[data-live="true"] {
+  color: transparent;
+  background: linear-gradient(
+      90deg,
+      var(--ui-content-muted) 0 38%,
+      color-mix(in srgb, var(--ui-content-muted) 38%, transparent) 50%,
+      var(--ui-content-muted) 62% 100%
+    )
+    100% 0 / 300% 100%;
+  background-clip: text;
+  animation: run-line-sweep 2.4s linear infinite;
+}
+
+.run-line-elapsed,
+.run-step-meta {
+  flex: none;
   color: var(--ui-content-muted);
+  font-size: var(--text-label);
+  font-variant-numeric: tabular-nums;
 }
 
-.run-process-tool-chevron svg {
+.run-line-chevron {
+  display: inline-flex;
+  width: 13px;
+  flex: none;
+  font-size: 13px;
   transition: transform 140ms ease;
 }
 
-.run-process-tool[aria-expanded="true"] .run-process-tool-chevron svg {
-  transform: rotate(180deg);
+.run-line:has(> .run-line-toggle[aria-expanded="true"]) .run-line-chevron {
+  transform: rotate(90deg);
+}
+
+/* Right after a text a step usually starts at once: the line waits for it
+ * in place, and says the Run works only when none came. */
+.run-stage[data-quiet="true"] > * {
+  animation: run-line-in 160ms ease-out 800ms backwards;
+}
+
+.run-stage[data-quiet="true"] > .run-line-text[data-live="true"] {
+  animation:
+    run-line-in 160ms ease-out 800ms backwards,
+    run-line-sweep 2.4s linear infinite;
+}
+
+@keyframes run-line-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes run-line-sweep {
+  to {
+    background-position: 0 0;
+  }
+}
+
+.run-changed-file {
+  position: relative;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.run-changed-file:hover {
+  color: var(--ui-content-primary);
+  text-decoration-color: currentColor;
+}
+
+.run-steps {
+  margin: 2px 0 6px 7px;
+  padding-left: 16px;
+  border-left: 1px solid var(--ui-border);
+}
+
+.run-steps > ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.run-step-failed,
+.run-step-state {
+  flex: none;
+}
+
+.run-step-meta {
+  display: inline-flex;
+  margin-left: auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.run-step-reason {
+  margin: -2px 0 6px 24px;
+  overflow: hidden;
+  color: var(--ui-content-muted);
+  font-size: var(--text-label);
+  line-height: 1.6;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.run-step-details {
+  margin: 2px 0 8px 24px;
+}
+
+.run-step-approval {
+  display: grid;
+  margin: 6px 0 0;
+  gap: 2px;
+  font-size: var(--text-label);
+  line-height: 1.6;
+}
+
+@media (pointer: coarse) {
+  .run-line:has(> .run-line-toggle) {
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .run-line-body > .run-line-text,
+  .run-stage[data-quiet="true"] > * {
+    animation: none;
+  }
+
+  .run-line-text[data-live="true"],
+  .run-stage[data-quiet="true"] > .run-line-text[data-live="true"] {
+    color: inherit;
+    background: none;
+    animation: none;
+  }
+
+  .run-line-chevron {
+    transition: none;
+  }
 }
 
 .ai-activity,
@@ -8448,13 +8474,8 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .ai-activity-mark,
-  .run-process-mark {
+  .ai-activity-mark {
     animation: none;
-  }
-
-  .run-process-chevron svg {
-    transition: none;
   }
 }
 
@@ -11105,10 +11126,8 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 }
 .run-process-tool-detail {
   min-width: 0;
-  margin: 0 2px 10px 15px;
-  padding: 12px;
-  border: 1px solid color-mix(in srgb, var(--ui-border) 82%, transparent);
-  border-radius: 7px;
+  padding: 10px 12px;
+  border-radius: 8px;
   background: var(--ui-surface-panel-2);
 }
 
@@ -11574,14 +11593,16 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
 .web-page-toolbar {
   display: flex;
   flex: none;
+  flex-wrap: wrap;
   align-items: center;
   gap: 2px;
   padding: 6px 8px;
   border-bottom: 1px solid var(--ui-border);
 }
+/* Beside an open file tree it takes a line of its own, where its text shows. */
 .web-page-address {
   min-width: 0;
-  flex: 1;
+  flex: 1 1 104px;
   margin: 0 4px;
 }
 .web-page-notice {
@@ -11645,22 +11666,9 @@ html[data-metawork-window-maximized="true"] .window-control-restore {
   row-gap: 6px;
 }
 
-.run-reading-flow[data-active="true"] > :is(.run-process-group, .run-stage) {
+.run-process-group,
+.run-changes {
   margin-top: 0;
-}
-
-.run-reading-flow > .run-stage > .run-process-header {
-  min-height: 24px;
-  padding-block: 2px;
-}
-
-@media (pointer: fine) {
-  .run-reading-flow[data-active="true"]
-    > .run-process-group
-    > button.run-process-header {
-    min-height: 32px;
-    padding-block: 4px;
-  }
 }
 
 .run-reading-flow > .ai-message[data-role="assistant"] {

@@ -678,6 +678,8 @@ export type ToolView = {
   mcpToolName: string | null;
   /** The MCP namespace of the connector the call went to. */
   connectorNamespace: string | null;
+  /** The answered request that let this call run, as `uiHistory` keeps it. */
+  approvalRequestId: string | null;
   input: string;
   progress: string;
   content: string;
@@ -721,6 +723,14 @@ export const processToolKinds = [
   "other",
 ] as const;
 export type ProcessToolKind = (typeof processToolKinds)[number];
+/** A step as a process line names it. For `mcp` the target is the
+ * connector's own name for the tool. */
+export type ProcessStep = {
+  order: string;
+  kind: ProcessToolKind;
+  target: string | null;
+  connectorNamespace: string | null;
+};
 export type RunProcess = {
   revision: string;
   segments: {
@@ -728,24 +738,20 @@ export type RunProcess = {
     firstOrder: string;
     lastOrder: string;
     tools: Partial<Record<ProcessToolKind, number>>;
+    /** What succeeded: files for `read`, `write` and `edit`, each counted
+     * once, and calls for every other kind. */
+    completed: Partial<Record<ProcessToolKind, number>>;
+    /** The files the group changed, by the paths `fileChanges` shows; empty
+     * when they are too many or cannot all be named. */
+    changedFiles: { kind: "write" | "edit"; path: string }[];
+    /** Its last call and how that ended; null when the group only thought. */
+    lastTool: (ProcessStep & { state: ToolView["state"] }) | null;
     failed: number;
     unfinished: number;
     thinking: number;
-    /** For `mcp` the target is the connector's own name for the tool. */
-    firstTool: {
-      kind: ProcessToolKind;
-      target: string | null;
-      connectorNamespace: string | null;
-    } | null;
     thinkingElapsedMs: string | null;
     runningCount: number;
-    running: {
-      order: string;
-      kind: ProcessToolKind;
-      target: string | null;
-      connectorNamespace: string | null;
-      startedAtMs: string | null;
-    } | null;
+    running: (ProcessStep & { startedAtMs: string | null }) | null;
   }[];
   thinkingLive?: {
     order: string;
@@ -928,6 +934,8 @@ export type ScheduledTaskBinding = {
   modelRef: ModelRef;
   sourceGeneration: string;
   protocol: Protocol;
+  /** The effort the plan's next run uses; null when the model offers none. */
+  reasoningEffort: ReasoningEffort | null;
 };
 export type ScheduledTaskStoredBinding = {
   status: "bound";
@@ -997,6 +1005,8 @@ export type ScheduledTaskView = {
 export type ScheduledTaskMutation = {
   title: string;
   modelSelection: NewTaskModelSelectionIntent | null;
+  /** The effort picked in the form; null when none was. */
+  reasoningEffort: ReasoningEffort | null;
   approvalMode: ApprovalMode;
   input: { kind: "text"; text: string };
   recurrence: ScheduledTaskRecurrence | ScheduledTaskLocalRecurrence;
@@ -1895,6 +1905,8 @@ export type TaskView = {
     selectionRevision: string;
     state: "committed" | "outcome_unknown";
   } | null;
+  /** The effort of the Task's next Run; null when its model offers none. */
+  reasoningEffort: ReasoningEffort | null;
   modelSelectionAvailability: TaskModelSelectionAvailability;
   /** Null until this process creates the Session or a Run replaces its MCP selection. */
   mcpAuthority: TaskMcpAuthority | null;
@@ -2988,6 +3000,9 @@ export type TaskModelSelectionResult =
       selectionRevision: null;
       reason: TaskModelSelectionReason;
     };
+export type TaskReasoningEffortResult =
+  | { accepted: true; taskId: string; reason: null }
+  | { accepted: false; taskId: string; reason: TaskModelSelectionReason };
 export type TaskCompactReason =
   | "binding_changed"
   | "binding_unavailable"

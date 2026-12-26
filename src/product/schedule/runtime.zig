@@ -277,9 +277,16 @@ pub const ExecutionBinding = struct {
     automatic_workspace_available: bool,
     context: ?*const anyopaque,
     admit_fn: *const fn (?*const anyopaque, ModelBinding) Admission,
+    /// The effort the plan's next occurrence uses; none for a model that
+    /// offers none.
+    effort_fn: ?*const fn (?*const anyopaque, ModelBinding) ?state.ReasoningEffort = null,
 
     pub fn admit(self: ExecutionBinding, binding: ModelBinding) Admission {
         return self.admit_fn(self.context, binding);
+    }
+
+    pub fn effort(self: ExecutionBinding, binding: ModelBinding) ?state.ReasoningEffort {
+        return (self.effort_fn orelse return null)(self.context, binding);
     }
 };
 
@@ -329,6 +336,7 @@ const Claim = struct {
     source_generation: u64,
     catalog_generation: u64,
     protocol: Protocol,
+    reasoning_effort: state.KeptReasoningEffort,
     permission_profile: PermissionProfile,
     completion: ?state.Store,
 
@@ -374,6 +382,8 @@ pub const TaskLaunch = struct {
     /// resolves against it rather than judging again.
     catalog_generation: u64,
     protocol: Protocol,
+    /// The plan's own: the Task starts with it.
+    reasoning_effort: state.KeptReasoningEffort = .unset,
     permission_profile: PermissionProfile,
 };
 
@@ -856,6 +866,7 @@ pub const Runtime = struct {
             .source_generation = claim.source_generation,
             .catalog_generation = claim.catalog_generation,
             .protocol = claim.protocol,
+            .reasoning_effort = claim.reasoning_effort,
             .permission_profile = claim.permission_profile,
         };
     }
@@ -1177,6 +1188,7 @@ pub const Runtime = struct {
             .source_generation = current_binding.source_generation,
             .catalog_generation = catalog_generation,
             .protocol = current_binding.protocol,
+            .reasoning_effort = current_binding.reasoning_effort orelse .unset,
             .permission_profile = candidate_item.permission_profile,
             .completion = completion,
         };
@@ -1413,6 +1425,7 @@ pub const Runtime = struct {
                 .source_generation = binding.source_generation,
                 .catalog_generation = catalog_generation,
                 .protocol = binding.protocol,
+                .reasoning_effort = binding.reasoning_effort orelse .unset,
                 .permission_profile = item.permission_profile,
             })) {
                 .ready => {},
@@ -1771,7 +1784,7 @@ pub const Runtime = struct {
         binding: ExecutionBinding,
         tasks: TaskEffects,
     ) ViewError!void {
-        return view.writeProjection(writer, &self.store, text, .{ .context = &binding, .admission_fn = projectedAdmission }, .{ .context = &tasks, .facts_fn = projectedTaskFacts });
+        return view.writeProjection(writer, &self.store, text, .{ .context = &binding, .admission_fn = projectedAdmission, .effort_fn = projectedEffort }, .{ .context = &tasks, .facts_fn = projectedTaskFacts });
     }
 
     /// When each plan whose latest occurrence's Task may still be running is
@@ -1813,6 +1826,11 @@ pub const Runtime = struct {
             .pending => .{ .awaiting_approval = outcome == null and tasks.waitingOnUser(task_id) },
             .unavailable => .{},
         };
+    }
+
+    fn projectedEffort(context: ?*const anyopaque, bound: ModelBinding) ?state.ReasoningEffort {
+        const binding: *const ExecutionBinding = @ptrCast(@alignCast(context.?));
+        return binding.effort(bound);
     }
 
     fn projectedAdmission(context: ?*const anyopaque, bound: ModelBinding) view.Admission {

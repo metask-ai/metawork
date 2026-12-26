@@ -405,7 +405,8 @@ test("switching task, redaction and disconnection discard stale file references"
 test("references use the current-file check first; the menu respects composition and Host open capabilities", async () => {
   const checks = [],
     references = [],
-    previews = [];
+    previews = [],
+    sources = [];
   let finish;
   const props = {
     onAction: (...args) => {
@@ -415,6 +416,7 @@ test("references use the current-file check first; the menu respects composition
       });
     },
     onPreview: (...args) => previews.push(args),
+    onViewSource: (...args) => sources.push(args),
     describe: described(true),
   };
   const mounted = render(view(props));
@@ -442,8 +444,16 @@ test("references use the current-file check first; the menu respects composition
   await waitFor(() => assert.equal(trigger().tagName, "BUTTON"));
   fireEvent.click(screen.getByRole("button", { name: "More file actions" }));
   assert.ok(await screen.findByRole("menuitem", { name: "Open in browser" }));
+  // Its source is another request than the file itself, and asks for no page.
   fireEvent.click(screen.getByRole("menuitem", { name: "View source" }));
-  assert.deepEqual(previews, [["3", "results/index.html", trigger()]]);
+  assert.equal(sources.length, 1);
+  assert.deepEqual(sources[0].slice(0, 2), ["3", "results/index.html"]);
+  assert.ok(sources[0][2] === trigger());
+  assert.equal(previews.length, 0);
+  fireEvent.click(trigger());
+  assert.equal(previews.length, 1);
+  assert.deepEqual(previews[0].slice(0, 2), ["3", "results/index.html"]);
+  assert.equal(sources.length, 1);
   await chooseFileAction("Reference in conversation");
   assert.equal(checks[0][1], "check_current");
   assert.deepEqual(references, []);

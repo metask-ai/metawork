@@ -199,6 +199,7 @@ function scheduleSnapshot(overrides = {}) {
         modelRef: { sourceId: "metask", modelId: "old-model" },
         sourceGeneration: "1",
         protocol: "anthropic_messages",
+        reasoningEffort: null,
       },
       input: {
         kind: "text",
@@ -941,6 +942,7 @@ test("Scheduled tasks is a truthful independent management page", () => {
         modelRef: { sourceId: "metask", modelId: "fixture-model" },
         sourceGeneration: "1",
         protocol: "openai_chat_completions",
+        reasoningEffort: null,
       },
       input: {
         kind: "text",
@@ -1194,6 +1196,141 @@ test("schedule selection submits exact source proof independently of generic New
     target: { value: "Summarize current work" },
   });
   assert.equal(screen.getByRole("button", { name: "Confirm" }).disabled, false);
+});
+
+function effortSnapshot(overrides = {}) {
+  const snapshot = scheduleSnapshot(overrides);
+  const [model] = snapshot.models.providers[0].models;
+  const named = (id, reasoningEffort) => ({
+    ...model,
+    id,
+    displayName: id,
+    reasoningEffort,
+  });
+  snapshot.models.providers[0].models = [
+    { ...model, reasoningEffort: { efforts, selected: "max" } },
+    named("other-model", { efforts: ["medium", "high"], selected: "medium" }),
+    named("plain-model", null),
+  ];
+  return snapshot;
+}
+const efforts = ["low", "high", "max"];
+const effortField = () =>
+  screen.queryByRole("combobox", { name: "Reasoning effort" });
+async function choose(user, field, option) {
+  await user.click(screen.getByRole("combobox", { name: field }));
+  await user.click(await screen.findByRole("option", { name: option }));
+}
+
+test("a new plan starts at the model's effort and submits only one picked in the form", async () => {
+  const created = [];
+  const user = userEvent.setup({ document });
+  renderDom(
+    scheduledElement(effortSnapshot(), {
+      onCreate: async (input) => {
+        created.push(input.reasoningEffort);
+      },
+    }),
+  );
+  const start = async () => {
+    await user.click(screen.getByRole("button", { name: "New" }));
+    fireEvent.change(screen.getByLabelText("Name"), {
+      target: { value: "Work summary" },
+    });
+    fireEvent.change(screen.getByLabelText("Instruction"), {
+      target: { value: "Summarize current work" },
+    });
+  };
+  const confirm = async (count) => {
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() => assert.equal(created.length, count));
+  };
+
+  await start();
+  assert.equal(effortField().textContent, "Max");
+  await confirm(1);
+
+  // Picking the marked one is a pick.
+  await start();
+  await choose(user, "Reasoning effort", "Max");
+  await confirm(2);
+
+  await start();
+  await choose(user, "Reasoning effort", "Low");
+  assert.equal(effortField().textContent, "Low");
+  await confirm(3);
+
+  // A pick belongs to the model it was made for.
+  await start();
+  await choose(user, "Reasoning effort", "High");
+  await choose(user, "Model", "other-model");
+  assert.equal(effortField().textContent, "Medium");
+  await confirm(4);
+
+  await start();
+  await choose(user, "Model", "plain-model");
+  assert.equal(effortField() === null, true);
+  await confirm(5);
+
+  assert.deepEqual(created, [null, "max", "low", null, null]);
+});
+
+test("a plan shows its own effort and an edit that leaves it alone submits none", async () => {
+  const updated = [];
+  const user = userEvent.setup({ document });
+  const snapshot = effortSnapshot();
+  Object.assign(snapshot.scheduledTasks[0].binding, {
+    modelRef: { sourceId: "metask", modelId: "fixture-model" },
+    reasoningEffort: "low",
+  });
+  renderDom(
+    scheduledElement(snapshot, {
+      onUpdate: async (...args) => {
+        updated.push(args[2]);
+      },
+    }),
+  );
+  const edit = () =>
+    user.click(screen.getByRole("button", { name: "Edit", exact: true }));
+  const confirm = async (count) => {
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() => assert.equal(updated.length, count));
+  };
+
+  await edit();
+  assert.equal(effortField().textContent, "Low");
+  await confirm(1);
+
+  await edit();
+  await choose(user, "Reasoning effort", "High");
+  await confirm(2);
+
+  // Another model starts at its own, and coming back shows the plan's again.
+  await edit();
+  await choose(user, "Model", "other-model");
+  assert.equal(effortField().textContent, "Medium");
+  await choose(user, "Model", "Fixture model");
+  assert.equal(effortField().textContent, "Low");
+  await confirm(3);
+
+  assert.deepEqual(
+    updated.map((input) => [
+      input.reasoningEffort,
+      input.modelSelection?.targetModelRef.modelId ?? null,
+    ]),
+    [
+      [null, null],
+      ["high", null],
+      [null, "fixture-model"],
+    ],
+  );
+});
+
+test("a plan whose model is not listed offers no effort", async () => {
+  const user = userEvent.setup({ document });
+  renderDom(scheduledElement(effortSnapshot()));
+  await user.click(screen.getByRole("button", { name: "Edit", exact: true }));
+  assert.equal(effortField() === null, true);
 });
 
 test("a newly chosen Metask model waits out its connection before saving", async () => {

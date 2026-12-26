@@ -1179,7 +1179,7 @@ const MenuFixture = struct {
             _ = self.ratio_requests.fetchAdd(1, .acq_rel);
             self.ratio_release.waitUncancelable(std.testing.io);
             if (request.control.?.cancellation.isCancelled()) return error.Cancelled;
-            const body = "{\"base_model\":\"model-a\",\"models\":[{\"id\":\"model-a\",\"ratio\":0.059}]}";
+            const body = "{\"models\":[{\"id\":\"model-a\",\"ratio\":0.84}]}";
             @memcpy(output[0..body.len], body);
             return .{ .status = self.ratio_status, .body = output[0..body.len] };
         }
@@ -1349,13 +1349,13 @@ test "the load and the ratios are asked, answered and failed apart, and one acco
     coordinator.readModelRatios(fixture.ratioSink());
     // Neither waits for the other: the ratios land while the load is out.
     try fixture.settleRatios(&coordinator);
-    try std.testing.expectEqualSlices(?f64, &.{0.059}, fixture.ratios[0..fixture.ratios_answered]);
+    try std.testing.expectEqualSlices(?f64, &.{0.84}, fixture.ratios[0..fixture.ratios_answered]);
     try std.testing.expectEqual(@as(usize, 0), fixture.answered);
     // One failing leaves the other as it is, and is recorded by its own name.
     fixture.ratio_status = 503;
     coordinator.readModelRatios(fixture.ratioSink());
     try fixture.settleRatios(&coordinator);
-    try std.testing.expectEqualSlices(?f64, &.{ 0.059, null }, fixture.ratios[0..fixture.ratios_answered]);
+    try std.testing.expectEqualSlices(?f64, &.{ 0.84, null }, fixture.ratios[0..fixture.ratios_answered]);
     try std.testing.expectEqual(models_contract.MenuFact.ratio, fixture.failed_fact.?);
     try std.testing.expectEqual(models_contract.CatalogError.ServiceUnavailable, fixture.failure.?.cause.?);
     try fixture.settle(&coordinator);

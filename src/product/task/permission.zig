@@ -1704,6 +1704,7 @@ pub fn fillUiRecord(
     secrets: []const []const u8,
 ) void {
     record.log_namespace = permission.tool.namespace;
+    record.tool_call = agent.toolRouteDigest(permission.tool_call_id);
     if (permission.request_id.len <= task_state.permission_summary_field_capacity) {
         @memcpy(
             record.agent_request_id[0..permission.request_id.len],

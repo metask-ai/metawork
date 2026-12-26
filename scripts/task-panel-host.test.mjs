@@ -110,7 +110,12 @@ const command = {
   openLink: "metawork.host.links.openExternal",
   openPage: "metawork.host.webPages.open",
   placePage: "metawork.host.webPages.place",
+  openFilePage: "metawork.host.webPages.openFile",
+  actOnPage: "metawork.host.webPages.act",
   closePage: "metawork.host.webPages.close",
+  preview: "metawork.files.preview",
+  describe: "metawork.files.describe",
+  fileAction: "metawork.files.action",
 };
 
 function deferred() {
@@ -168,9 +173,15 @@ const change = {
  * with Task 3 ("Review target") open: its Run 7 records one applied change
  * the Host admits as an output. The client is connected at its bridge, as
  * a Host connection makes it. `sent` records the panel's commands; each is
- * answered by a deferred the test settles.
+ * answered by a deferred the test settles. The Task's turn has ended, as only
+ * then it offers its changes for review; with no `response` it still works.
  */
-async function renderApp(ctx, recorded = change, response = null) {
+async function renderApp(
+  ctx,
+  recorded = change,
+  response = "Changed.",
+  outputs = null,
+) {
   const connections = [];
   ctx.mock.method(AppConnection.prototype, "start", function () {
     connections.push(this);
@@ -226,6 +237,14 @@ async function renderApp(ctx, recorded = change, response = null) {
   task.title = "Review target";
   task.runs[0].fileChanges = { observation: "complete", changes: [recorded] };
   snapshot.capabilities.typedFileChanges = true;
+  if (outputs) {
+    snapshot.capabilities.typedOutputs = true;
+    task.runs[0].outputs = outputs;
+    task.conversationOutputs = outputs.map((output) => ({
+      ...output,
+      runId: task.runs[0].id,
+    }));
+  }
   if (response !== null) {
     Object.assign(task, {
       signal: "idle",
@@ -525,6 +544,14 @@ const addressField = () =>
   document.querySelector(
     `#task-panel input[aria-label="${t("web_page.address")}"]`,
   );
+const fileLink = (name) =>
+  waitFor(() => {
+    const found = [
+      ...document.querySelectorAll(".task-stage button, .task-stage a"),
+    ].find((candidate) => candidate.textContent.trim() === name);
+    assert.ok(found, `${name} is a link to a file`);
+    return found;
+  });
 const link = (name) =>
   waitFor(() => {
     const found = [...document.querySelectorAll(".task-stage a")].find(
@@ -583,6 +610,8 @@ test("a web link of the conversation opens in the panel; Ctrl and mail go to the
     ...page,
     kind: "state",
     address: "https://login.example/",
+    file: null,
+    incomplete: false,
     title: "Example guide",
     loading: false,
     canGoBack: true,
@@ -615,6 +644,297 @@ test("a web link of the conversation opens in the panel; Ctrl and mail go to the
   await app.connect("2");
   await app.openTask();
   assert.deepEqual(pageTabs(), []);
+  assert.equal(app.named(command.closePage).length, 0);
+});
+
+/** The delivered HTML file, as the Host lists it. */
+const page = {
+  id: "03".repeat(16),
+  displayPath: "site/report.html",
+  kind: "file",
+  anchor: null,
+  sizeBytes: "42",
+  contentVersion: "1",
+  redacted: false,
+  updated: false,
+  open: "browser",
+};
+const htmlTabs = () =>
+  [
+    ...document.querySelectorAll("#task-panel button[data-task-panel-tab-id]"),
+  ].map((tab) => tab.textContent.trim());
+const views = () =>
+  Object.fromEntries(
+    [
+      ...document.querySelectorAll(
+        "#task-panel .task-panel-resource-view [role=tab]",
+      ),
+    ].map((tab) => [tab.textContent, tab.getAttribute("aria-selected")]),
+  );
+const view = (name) =>
+  act(async () =>
+    fireEvent.click(
+      [
+        ...document.querySelectorAll(
+          "#task-panel .task-panel-resource-view [role=tab]",
+        ),
+      ].find((tab) => tab.textContent === name),
+    ),
+  );
+const pageField = () =>
+  document.querySelector("#task-panel .web-page-address input");
+
+/** The App with the outputs list open and its HTML file described. */
+async function renderOutputs(ctx) {
+  const app = await renderApp(
+    ctx,
+    change,
+    "See [the report](site/report.html).",
+    [page],
+  );
+  layOutPage(ctx);
+  await act(async () =>
+    fireEvent.click(
+      document.querySelector(`button[aria-label="${t("task_panel.open")}"]`),
+    ),
+  );
+  await waitFor(() => assert.ok(app.named(command.describe).length > 0));
+  for (const index of app.named(command.describe).keys())
+    await app.answer(
+      command.describe,
+      {
+        state: "ready",
+        file: { kind: "file", sizeBytes: "42", previewable: true },
+      },
+      index,
+    );
+  const row = () =>
+    waitFor(() => {
+      const found = document.querySelector(
+        "#task-panel button.run-output-file",
+      );
+      assert.ok(found, "the HTML file can be opened");
+      return found;
+    });
+  return { app, row };
+}
+
+test("an HTML output opens as the web page it is, by its identity, and its tab follows it to the web", async (ctx) => {
+  const { app, row } = await renderOutputs(ctx);
+  await act(async () => fireEvent.click(await row()));
+  await waitFor(() => assert.equal(app.named(command.openFilePage).length, 1));
+  const [, request] = app.named(command.openFilePage)[0];
+  assert.deepEqual(request.target, {
+    kind: "workspace",
+    taskId: "3",
+    workspaceId: "1",
+    workspaceEpoch: "1",
+    path: "site/report.html",
+  });
+  assert.equal(request.bounds.width, 400);
+  assert.equal("url" in request, false);
+  // Nothing reads the source to show the page.
+  assert.equal(app.named(command.preview).length, 0);
+  assert.deepEqual(views(), {
+    [t("web_page.title")]: "true",
+    [t("file_preview.source")]: "false",
+  });
+  await app.answer(command.openFilePage, {
+    generation: "1",
+    operationId: request.operationId,
+    state: "opened",
+  });
+  await waitFor(() => assert.equal(app.named(command.placePage).length, 1));
+  const state = {
+    generation: "1",
+    pageId: request.pageId,
+    kind: "state",
+    address: null,
+    file: "site/report.html",
+    incomplete: false,
+    title: "",
+    loading: false,
+    canGoBack: false,
+    canGoForward: false,
+    problem: null,
+  };
+  await app.page(state);
+  assert.equal(pageField().value, "report.html");
+  assert.equal(pageField().readOnly, true);
+  assert.ok(htmlTabs().includes("report.html"));
+
+  // The system browser gets the file by its identity, not an address.
+  await act(async () =>
+    fireEvent.click(
+      document.querySelector(
+        `#task-panel button[aria-label="${t("web_page.open_in_browser")}"]`,
+      ),
+    ),
+  );
+  assert.equal(app.named(command.openLink).length, 0);
+  const [, opened] = app.named(command.fileAction)[0];
+  assert.equal(opened.action, "open");
+  assert.equal(opened.target.path, "site/report.html");
+
+  // On the web the page goes by its address and no longer by the file.
+  await app.page({
+    ...state,
+    address: "https://example.com/login",
+    file: null,
+    title: "Sign in",
+  });
+  assert.equal(pageField().value, "https://example.com/login");
+  assert.equal(pageField().readOnly, false);
+  assert.ok(htmlTabs().includes("Sign in"));
+  assert.ok(!htmlTabs().includes("report.html"));
+
+  // The link in the reply names the same file: the same tab, read again.
+  await act(async () => fireEvent.click(await fileLink("the report")));
+  await waitFor(() => assert.equal(app.named(command.openFilePage).length, 2));
+  assert.equal(app.named(command.openFilePage)[1][1].pageId, request.pageId);
+  assert.equal(pageField().value, "report.html");
+
+  // A window the page asks for on another file is that file's own tab.
+  await app.answer(command.openFilePage, {
+    generation: "1",
+    operationId: app.named(command.openFilePage)[1][1].operationId,
+    state: "opened",
+  });
+  await app.page({
+    generation: "1",
+    pageId: request.pageId,
+    kind: "file_window",
+    file: "site/other.html",
+  });
+  await waitFor(() => assert.equal(app.named(command.openFilePage).length, 3));
+  const [, other] = app.named(command.openFilePage)[2];
+  assert.equal(other.target.path, "site/other.html");
+  assert.notEqual(other.pageId, request.pageId);
+  // Closing a file's tab closes its page.
+  await act(async () =>
+    fireEvent.click(
+      document.querySelector(
+        '#task-panel [data-active="true"] .task-panel-tab-close',
+      ),
+    ),
+  );
+  assert.deepEqual(
+    app.named(command.closePage).map(([, payload]) => payload.pageId),
+    [other.pageId],
+  );
+});
+
+test("an HTML file handed over while the turn still works opens as its page, from a card below what the turn does", async (ctx) => {
+  const app = await renderApp(ctx, change, null, [page]);
+  layOutPage(ctx);
+  const conversation = document.querySelector(".run-reading-flow");
+  await waitFor(() => assert.ok(app.named(command.describe).length > 0));
+  await app.answer(command.describe, {
+    state: "ready",
+    file: { kind: "file", sizeBytes: "42", previewable: true },
+  });
+  const card = await waitFor(() => {
+    const found = conversation.querySelector("[data-output-id] button");
+    assert.ok(found, "the card opens the file");
+    return found;
+  });
+  const line = conversation.querySelector(".run-stage, .run-process-group");
+  assert.ok(line, "the turn says what it does");
+  assert.ok(
+    line.compareDocumentPosition(card) &
+      window.Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+  await act(async () => fireEvent.click(card));
+  await waitFor(() => assert.equal(app.named(command.openFilePage).length, 1));
+  assert.equal(
+    app.named(command.openFilePage)[0][1].target.path,
+    "site/report.html",
+  );
+  assert.ok(htmlTabs().includes("report.html"));
+});
+
+test("a file's page that asked for a file beside it says that it is incomplete, until it is not", async (ctx) => {
+  const { app, row } = await renderOutputs(ctx);
+  await act(async () => fireEvent.click(await row()));
+  await waitFor(() => assert.equal(app.named(command.openFilePage).length, 1));
+  const [, request] = app.named(command.openFilePage)[0];
+  await app.answer(command.openFilePage, {
+    generation: "1",
+    operationId: request.operationId,
+    state: "opened",
+  });
+  const state = {
+    generation: "1",
+    pageId: request.pageId,
+    kind: "state",
+    address: null,
+    file: "site/report.html",
+    incomplete: false,
+    title: "",
+    loading: false,
+    canGoBack: false,
+    canGoForward: false,
+    problem: null,
+  };
+  const said = () =>
+    document.querySelector("#task-panel .web-page-notice")?.textContent ?? null;
+  await app.page(state);
+  assert.equal(said(), null);
+  await app.page({ ...state, incomplete: true });
+  assert.equal(said(), t("web_page.incomplete"));
+  // What the user just asked for and did not get comes first.
+  await app.page({
+    generation: "1",
+    pageId: request.pageId,
+    kind: "download_refused",
+  });
+  assert.equal(said(), t("web_page.download_refused"));
+  await app.page({ ...state, incomplete: true, loading: true });
+  assert.equal(said(), t("web_page.incomplete"));
+  // Loaded again and complete, or gone to the web: nothing stays.
+  await app.page(state);
+  assert.equal(said(), null);
+  await app.page({ ...state, incomplete: true });
+  await app.page({ ...state, address: "https://example.com/", file: null });
+  assert.equal(said(), null);
+});
+
+test("the source of an HTML output is read without opening its page", async (ctx) => {
+  const { app, row } = await renderOutputs(ctx);
+  await row();
+  await act(async () =>
+    fireEvent.click(document.querySelector("#task-panel .run-output-more")),
+  );
+  const source = await waitFor(() => {
+    const item = [...document.querySelectorAll('[role="menuitem"]')].find(
+      (entry) => entry.textContent === t("outputs.view_source"),
+    );
+    assert.ok(item);
+    return item;
+  });
+  await act(async () => fireEvent.click(source));
+  await waitFor(() => assert.equal(app.named(command.preview).length, 1));
+  assert.deepEqual(views(), {
+    [t("web_page.title")]: "false",
+    [t("file_preview.source")]: "true",
+  });
+  assert.equal(app.named(command.openFilePage).length, 0);
+  // Asked for, the page opens; back at the source, the page stays as it is
+  // and the source is read again.
+  await view(t("web_page.title"));
+  await waitFor(() => assert.equal(app.named(command.openFilePage).length, 1));
+  const [, request] = app.named(command.openFilePage)[0];
+  await app.answer(command.openFilePage, {
+    generation: "1",
+    operationId: request.operationId,
+    state: "opened",
+  });
+  await view(t("file_preview.source"));
+  assert.ok(pageField() === null);
+  assert.deepEqual(app.named(command.placePage).at(-1)[1].bounds, null);
+  await view(t("web_page.title"));
+  assert.ok(pageField() !== null);
+  assert.equal(app.named(command.openFilePage).length, 1);
   assert.equal(app.named(command.closePage).length, 0);
 });
 

@@ -153,6 +153,7 @@ pub const WindowChromeDisconnect = struct { generation: []const u8 };
 pub const ExternalLinkOpen = struct { url: []const u8 };
 pub const WebPageBounds = struct { x: f64, y: f64, width: f64, height: f64, scale: f64 };
 pub const WebPageOpen = struct { generation: []const u8, pageId: []const u8, url: []const u8, bounds: WebPageBounds };
+pub const WebPageOpenFile = struct { generation: WireId, operationId: WireId, pageId: WireId, target: FileTarget, bounds: WebPageBounds };
 pub const WebPagePlace = struct { generation: []const u8, pageId: []const u8, bounds: ?WebPageBounds };
 pub const WebPageAct = struct { generation: []const u8, pageId: []const u8, action: []const u8 };
 pub const WebPageClose = struct { generation: []const u8, pageId: []const u8 };
@@ -670,6 +671,15 @@ pub const TaskModelSelection = struct {
     expectedSourceGeneration: []const u8,
     expectedCatalogGeneration: []const u8,
 };
+/// The effort chosen in a Task for `modelRef`, the model of its next Run.
+pub const TaskReasoningEffort = struct {
+    taskId: WireId,
+    modelRef: struct {
+        sourceId: WireText,
+        modelId: WireText,
+    },
+    reasoningEffort: models_contract.ReasoningEffort,
+};
 pub const TaskRestore = struct {
     taskId: []const u8,
     expectedBindingEpoch: []const u8,
@@ -977,6 +987,8 @@ pub const PersistenceRecovery = struct { expectedRevision: []const u8 };
 pub const ScheduledTaskMutation = struct {
     title: []const u8,
     modelSelection: NewTaskModelSelection,
+    /// Null when the person picked none in the form.
+    reasoningEffort: ?models_contract.ReasoningEffort,
     approvalMode: []const u8,
     input: std.json.Value,
     recurrence: std.json.Value,
@@ -986,6 +998,7 @@ pub const ScheduledTaskUpdate = struct {
     expectedEpoch: []const u8,
     title: []const u8,
     modelSelection: ?NewTaskModelSelection,
+    reasoningEffort: ?models_contract.ReasoningEffort,
     approvalMode: []const u8,
     input: std.json.Value,
     recurrence: std.json.Value,
@@ -1894,9 +1907,10 @@ test "Scheduled Task recurrence is exact and uses wire integers" {
 
 test "Scheduled Task payload rejects Workspace and Skill configuration" {
     var current = try parsePayload(ScheduledTaskMutation,
-        \\{"title":"Current","modelSelection":{"targetModelRef":{"sourceId":"metask","modelId":"model-1"},"expectedSourceGeneration":"7","expectedCatalogGeneration":"9"},"approvalMode":"manual","input":{"kind":"text","text":"inspect"},"recurrence":{"kind":"once","atUnixSeconds":"2"}}
+        \\{"title":"Current","modelSelection":{"targetModelRef":{"sourceId":"metask","modelId":"model-1"},"expectedSourceGeneration":"7","expectedCatalogGeneration":"9"},"reasoningEffort":"low","approvalMode":"manual","input":{"kind":"text","text":"inspect"},"recurrence":{"kind":"once","atUnixSeconds":"2"}}
     );
     defer current.deinit();
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .low), current.value.reasoningEffort);
     try std.testing.expectEqualStrings(
         "metask",
         current.value.modelSelection.targetModelRef.sourceId,

@@ -1126,6 +1126,15 @@ pub const ProjectionEffects = struct {
     ) ProjectionAuthority {
         return self.authority_fn(self.context, query);
     }
+
+    /// What opens the files of a Task whose Workspace is still the one its
+    /// history names; null when none may be opened.
+    fn fileOpen(self: ProjectionEffects, external: ProjectionAuthority) ?task_view.FileOpen {
+        if (!external.workspace_identity_exact or external.shutting_down) return null;
+        var open = self.file_open orelse return null;
+        open.root = external.workspace_root;
+        return open;
+    }
 };
 
 pub const ProcessPageState = enum { ready, missing };
@@ -1171,7 +1180,7 @@ fn toolSourceBytes(tool: *const task_state.ToolView) usize {
 
 /// Leaves out progress, then content, then input until the entry fits. Text is
 /// dropped whole rather than cut, so a credential can never straddle the cut.
-fn writeTransportCutToolEntry(writer: *std.Io.Writer, text: task_view.TextProjection, tool: *const task_state.ToolView) task_view.Error!void {
+fn writeTransportCutToolEntry(writer: *std.Io.Writer, text: task_view.TextProjection, tool: *const task_state.ToolView, approval_request_id: ?u64) task_view.Error!void {
     const mark = writer.end;
     var reduced = tool.*;
     // Text goes first, then references, then the name. The entry keeps its
@@ -1182,7 +1191,7 @@ fn writeTransportCutToolEntry(writer: *std.Io.Writer, text: task_view.TextProjec
         else
             @field(reduced, field) = @field(reduced, field)[0..0];
         writer.end = mark;
-        if (task_view.writeToolPageEntry(writer, text, &reduced, true)) |_| {
+        if (task_view.writeToolPageEntry(writer, text, &reduced, approval_request_id, true)) |_| {
             return;
         } else |err| switch (err) {
             error.SnapshotTooLarge => {},
@@ -1387,6 +1396,8 @@ pub const Runtime = struct {
         pub fn slots(self: *const Runtime) []?*task_state.Task {
             return self.tasks;
         }
+
+        pub const fillUiRecord = task_permission.fillUiRecord;
     } else struct {};
 
     const ApprovalJobRecipient = approval.ApprovalJobRecipient;
@@ -1663,9 +1674,11 @@ pub const Runtime = struct {
         /// now: a plan the Run makes gets it, and it may change only plans
         /// no wider.
         cap: task_state.ApprovalMode,
-        /// The model the Run executes with, borrowed from the Task.
+        /// The model the Run executes with, borrowed from the Task, and the
+        /// effort chosen for it.
         source_id: []const u8,
         model_id: []const u8,
+        reasoning_effort: task_state.KeptReasoningEffort,
     };
 
     pub fn scheduledTasksRun(self: *const Runtime, task_id: u64, run_id: u64) ?ScheduledTasksRun {
@@ -1682,6 +1695,7 @@ pub const Runtime = struct {
             .cap = if (@intFromEnum(now) < @intFromEnum(run.start_approval_mode)) now else run.start_approval_mode,
             .source_id = models_contract.providerSourceId(execution.provider_id) orelse execution.provider_id,
             .model_id = execution.model,
+            .reasoning_effort = execution.reasoning_effort,
         };
     }
 
@@ -2657,11 +2671,23 @@ pub const Runtime = struct {
         task_id: u64,
         expected_revision: u64,
         target: models_contract.ModelRef,
+        last_effort: task_state.KeptReasoningEffort,
     ) @typeInfo(@TypeOf(model_binding.prepareModelIntent)).@"fn".return_type.? {
-        return model_binding.prepareModelIntent(self, task_id, expected_revision, target);
+        return model_binding.prepareModelIntent(self, task_id, expected_revision, target, last_effort);
+    }
+
+    pub fn prepareReasoningEffort(self: *Runtime, task_id: u64, model: models_contract.ModelRef, effort: models_contract.ReasoningEffort) @typeInfo(@TypeOf(model_binding.prepareReasoningEffort)).@"fn".return_type.? {
+        return model_binding.prepareReasoningEffort(self, task_id, model, effort);
+    }
+
+    /// The effort chosen for the model of the Task's next Run; null when
+    /// nobody chose one.
+    pub fn reasoningEffortChoice(self: *const Runtime, task_id: u64) ?models_contract.ReasoningEffort {
+        return model_binding.reasoningEffortChoice(self, task_id);
     }
 
     pub const ModelIntentWrite = model_binding.ModelIntentWrite;
+    pub const InstalledModelIntent = model_binding.InstalledModelIntent;
 
     /// Takes the candidate Models resolved for a binding plan: renews where
     /// the plan says so and accounts for a failed renewal.
@@ -2669,7 +2695,7 @@ pub const Runtime = struct {
         return model_binding.adoptCandidate(self, task_id, plan, input, effects);
     }
 
-    pub fn settleModelIntent(self: *Runtime, write: ModelIntentWrite) ?u64 {
+    pub fn settleModelIntent(self: *Runtime, write: ModelIntentWrite) ?InstalledModelIntent {
         return model_binding.settleModelIntent(self, write);
     }
 
@@ -2683,8 +2709,9 @@ pub const Runtime = struct {
         task_id: u64,
         expected_revision: u64,
         target: models_contract.ModelRef,
+        last_effort: task_state.KeptReasoningEffort,
     ) @typeInfo(@TypeOf(model_binding.prepareModelIntentOverlay)).@"fn".return_type.? {
-        return model_binding.prepareModelIntentOverlay(self, task_id, expected_revision, target);
+        return model_binding.prepareModelIntentOverlay(self, task_id, expected_revision, target, last_effort);
     }
 
     pub fn idleReleaseRouteId(self: *const Runtime, except_task_id: ?u64) ?u64 {
@@ -5379,6 +5406,7 @@ pub const Runtime = struct {
                 .now_ms = effects.now_ms,
                 .recovery = recovery,
                 .model_selection_availability = external.model_selection_availability,
+                .reasoning_effort = external.reasoning_effort,
                 .available_approval_modes = modes,
                 .shutting_down = external.shutting_down,
                 .input_acceptance_reason = acceptance_reason,
@@ -5387,7 +5415,7 @@ pub const Runtime = struct {
                 .compact_blocker = compactBlocker(task, external.shutting_down, recovery, effects.checkpoint_health),
                 .text = effects.text,
                 .output_path_validator = if (external.workspace_identity_exact and !external.shutting_down) effects.output_path_validator else null,
-                .file_open = if (external.workspace_identity_exact and !external.shutting_down) effects.file_open else null,
+                .file_open = effects.fileOpen(external),
                 .catalog = effects.catalog,
                 .scratch = self.allocator,
                 .pending_ui = .{
@@ -5581,7 +5609,7 @@ pub const Runtime = struct {
             const fitted = fitted: {
                 if (written != 0) writer.writeByte(',') catch break :fitted false;
                 const result = switch (entry) {
-                    .tool => |tool| task_view.writeToolPageEntry(&writer, text, tool, false),
+                    .tool => |tool| task_view.writeToolPageEntry(&writer, text, tool, if (task_view.stepRequest(task, run, tool)) |record| record.request_id else null, false),
                     .thinking => |block| task_view.writeThinking(&writer, text, block, false),
                     .boundary => unreachable,
                 };
@@ -5598,7 +5626,7 @@ pub const Runtime = struct {
                     break;
                 }
                 switch (entry) {
-                    .tool => |tool| try writeTransportCutToolEntry(&writer, text, tool),
+                    .tool => |tool| try writeTransportCutToolEntry(&writer, text, tool, if (task_view.stepRequest(task, run, tool)) |record| record.request_id else null),
                     .thinking => |block| try task_view.writeThinking(&writer, text, block, true),
                     .boundary => unreachable,
                 }
@@ -5703,7 +5731,7 @@ pub const Runtime = struct {
                 .{ .accepts_input = self.inputAcceptanceReason(task, external, effects.max_pending_inputs_per_task) == null },
                 effects.now_ms,
                 if (external.workspace_identity_exact and !external.shutting_down) effects.output_path_validator else null,
-                if (external.workspace_identity_exact and !external.shutting_down) effects.file_open else null,
+                effects.fileOpen(external),
                 self.allocator,
                 self.allocator,
             );
@@ -5756,6 +5784,7 @@ pub const Runtime = struct {
             .now_ms = effects.now_ms,
             .recovery = recovery,
             .model_selection_availability = external.model_selection_availability,
+            .reasoning_effort = external.reasoning_effort,
             .available_approval_modes = self.availableApprovalModes(task, external, &available_modes),
             .shutting_down = external.shutting_down,
             .input_acceptance_reason = self.inputAcceptanceReason(task, external, effects.max_pending_inputs_per_task),
@@ -5764,7 +5793,7 @@ pub const Runtime = struct {
             .compact_blocker = compactBlocker(task, external.shutting_down, recovery, effects.checkpoint_health),
             .text = effects.text,
             .output_path_validator = if (external.workspace_identity_exact and !external.shutting_down) effects.output_path_validator else null,
-            .file_open = if (external.workspace_identity_exact and !external.shutting_down) effects.file_open else null,
+            .file_open = effects.fileOpen(external),
             .catalog = effects.catalog,
             .scratch = self.allocator,
             .pending_ui = .{ .context = &pending_ui_context, .write_fn = writePendingUiProjection },
@@ -6891,13 +6920,26 @@ fn unattendedDeadline(task: *const task_state.Task, run_id: u64, request_id: u64
     return if (task.plan_due_unix_ms) |due| @min(expiry, due) else expiry;
 }
 
-// Inline media and submitted messages have a Task-wide presentation identity.
-// Reserve their position in both clocks so they also delimit Run process segments.
+/// A submitted message's place among the Task's messages and outputs, taken
+/// in both clocks so it also divides the Run's process.
 pub fn takeRunPresentationOrder(task: *task_state.Task, run: *task_state.RunRecord) error{ProjectionCapacity}!u64 {
+    const order = try reserveRunPresentationOrder(task, run);
+    run.noteProcessBoundary();
+    return order;
+}
+
+/// An output's place, in both clocks too. It divides no process: outputs
+/// read at the end of their Run's reply.
+pub fn takeRunOutputOrder(task: *task_state.Task, run: *task_state.RunRecord) error{ProjectionCapacity}!u64 {
+    const order = try reserveRunPresentationOrder(task, run);
+    run.noteProjectionChange();
+    return order;
+}
+
+fn reserveRunPresentationOrder(task: *task_state.Task, run: *task_state.RunRecord) error{ProjectionCapacity}!u64 {
     task.durable.next_presentation_order = @max(task.durable.next_presentation_order, run.next_activity_order);
     const order = try task.durable.takePresentationOrder();
     run.next_activity_order = order + 1;
-    run.noteProcessBoundary();
     return order;
 }
 
@@ -8668,35 +8710,35 @@ test "Task model intent transaction uses its own revision and rolls back without
         runtime.tasks[0] = null;
     }
     const target = models_contract.ModelRef{ .source_id = "provider-b", .model_id = "same-model" };
-    try std.testing.expectError(error.UnknownTask, runtime.prepareModelIntentOverlay(2, 0, target));
-    try std.testing.expectError(error.TaskModelMismatch, runtime.prepareModelIntentOverlay(1, 1, target));
+    try std.testing.expectError(error.UnknownTask, runtime.prepareModelIntentOverlay(2, 0, target, .unset));
+    try std.testing.expectError(error.TaskModelMismatch, runtime.prepareModelIntentOverlay(1, 1, target, .unset));
     try std.testing.expect(task.durable.model_intent == null);
-    var first = try runtime.prepareModelIntentOverlay(1, 0, target);
+    var first = try runtime.prepareModelIntentOverlay(1, 0, target, .unset);
     try std.testing.expectEqual(@as(u64, 1), task.durable.model_intent.?.revision);
-    try std.testing.expectError(error.TaskBusy, runtime.prepareModelIntentOverlay(1, 1, target));
+    try std.testing.expectError(error.TaskBusy, runtime.prepareModelIntentOverlay(1, 1, target, .unset));
     first.rollback();
     try std.testing.expect(task.durable.model_intent == null);
     try std.testing.expect(!task.model_intent_prepared);
 
-    first = try runtime.prepareModelIntentOverlay(1, 0, target);
+    first = try runtime.prepareModelIntentOverlay(1, 0, target, .unset);
     first.complete();
     try std.testing.expect(!task.model_intent_prepared);
     const original_source = task.durable.model_intent.?.source_id.ptr;
-    var second = try runtime.prepareModelIntentOverlay(1, 1, .{ .source_id = "provider-c", .model_id = "same-model" });
+    var second = try runtime.prepareModelIntentOverlay(1, 1, .{ .source_id = "provider-c", .model_id = "same-model" }, .unset);
     try std.testing.expectEqual(@as(u64, 2), task.durable.model_intent.?.revision);
     second.rollback();
     try std.testing.expectEqual(original_source, task.durable.model_intent.?.source_id.ptr);
     try std.testing.expectEqualStrings("provider-b", task.durable.model_intent.?.source_id);
     try std.testing.expectEqual(@as(u64, 1), task.durable.model_intent.?.revision);
-    try std.testing.expectError(error.TaskModelMismatch, runtime.prepareModelIntentOverlay(1, 0, target));
-    try std.testing.expectError(error.InvalidTaskModel, runtime.prepareModelIntentOverlay(1, 1, .{ .source_id = "bad\nsource", .model_id = "model" }));
+    try std.testing.expectError(error.TaskModelMismatch, runtime.prepareModelIntentOverlay(1, 0, target, .unset));
+    try std.testing.expectError(error.InvalidTaskModel, runtime.prepareModelIntentOverlay(1, 1, .{ .source_id = "bad\nsource", .model_id = "model" }, .unset));
 
     // The same transaction is legal while a Run is active. It neither obtains
     // Session access nor changes the Run/permission/installed binding facts.
     task.runtime.active_operation = .{ .run = 12 };
     task.runtime.active_run_id = 12;
     task.runtime.pending_ui_request_id = 33;
-    second = try runtime.prepareModelIntentOverlay(1, 1, .{ .source_id = "provider-c", .model_id = "same-model" });
+    second = try runtime.prepareModelIntentOverlay(1, 1, .{ .source_id = "provider-c", .model_id = "same-model" }, .unset);
     second.complete();
     try std.testing.expectEqualStrings("provider-c", task.durable.model_intent.?.source_id);
     try std.testing.expectEqual(@as(u64, 2), task.durable.model_intent.?.revision);
@@ -8710,11 +8752,71 @@ test "Task model intent transaction uses its own revision and rolls back without
     try std.testing.expect(task.runtime.attachment == .detached);
 
     task.durable.archived = true;
-    try std.testing.expectError(error.TaskClosing, runtime.prepareModelIntentOverlay(1, 2, target));
+    try std.testing.expectError(error.TaskClosing, runtime.prepareModelIntentOverlay(1, 2, target, .unset));
     task.durable.archived = false;
     task.durable.model_intent.?.revision = std.math.maxInt(u64);
-    try std.testing.expectError(error.InvalidTaskModel, runtime.prepareModelIntentOverlay(1, std.math.maxInt(u64), target));
+    try std.testing.expectError(error.InvalidTaskModel, runtime.prepareModelIntentOverlay(1, std.math.maxInt(u64), target, .unset));
     try std.testing.expectEqualStrings("provider-c", task.durable.model_intent.?.source_id);
+}
+
+test "A Task's effort goes with its model, and an effort for another model is refused" {
+    var runtime = try Runtime.init(std.testing.allocator, 1);
+    defer runtime.deinitStorage();
+    var task_fixture = testModelIntentTask();
+    runtime.tasks[0] = &task_fixture;
+    const task = runtime.find(1).?;
+    defer {
+        if (task.durable.model_intent) |*intent| intent.deinit(runtime.allocator);
+        runtime.tasks[0] = null;
+    }
+    const kimi = models_contract.ModelRef{ .source_id = "metask", .model_id = "kimi" };
+    const glm = models_contract.ModelRef{ .source_id = "metask", .model_id = "glm" };
+    const none: ?Runtime.InstalledModelIntent = null;
+
+    // Another model starts at what was last chosen for it, chosen or not.
+    _ = try runtime.prepareModelIntent(1, 0, kimi, .low);
+    try std.testing.expectEqual(Runtime.InstalledModelIntent{ .task_id = 1, .effort = null }, runtime.settleModelIntent(.committed).?);
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .low), runtime.reasoningEffortChoice(1));
+
+    // A person's choice, once written, is what Models is told of.
+    try runtime.prepareReasoningEffort(1, kimi, .max);
+    try std.testing.expectError(error.TaskBusy, runtime.prepareReasoningEffort(1, kimi, .high));
+    try std.testing.expectError(error.TaskBusy, runtime.prepareModelIntent(1, 1, glm, .unset));
+    try std.testing.expectEqual(Runtime.InstalledModelIntent{ .task_id = 1, .effort = .max }, runtime.settleModelIntent(.committed).?);
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .max), runtime.reasoningEffortChoice(1));
+    // It is no other model choice: the intent and its revision stay.
+    try std.testing.expectEqual(@as(u64, 1), task.durable.model_intent.?.revision);
+
+    // Not written: the one before stands.
+    try runtime.prepareReasoningEffort(1, kimi, .high);
+    try std.testing.expectEqual(none, runtime.settleModelIntent(.failed));
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .max), runtime.reasoningEffortChoice(1));
+    try std.testing.expect(!task.model_intent_prepared);
+
+    // The same model again keeps the Task's own effort, whatever was last
+    // chosen elsewhere; another one does not take it along.
+    _ = try runtime.prepareModelIntent(1, 1, kimi, .low);
+    _ = runtime.settleModelIntent(.committed);
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .max), runtime.reasoningEffortChoice(1));
+    _ = try runtime.prepareModelIntent(1, 2, glm, .unset);
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, null), runtime.reasoningEffortChoice(1));
+    try std.testing.expectEqual(none, runtime.settleModelIntent(.failed));
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, .max), runtime.reasoningEffortChoice(1));
+    try std.testing.expectEqualStrings("kimi", task.durable.model_intent.?.model_id);
+    _ = try runtime.prepareModelIntent(1, 2, glm, .unset);
+    _ = runtime.settleModelIntent(.committed);
+
+    // A choice made for the model just left lands on nothing.
+    try std.testing.expectError(error.TaskModelMismatch, runtime.prepareReasoningEffort(1, kimi, .low));
+    try std.testing.expect(!runtime.modelIntentPending());
+    try std.testing.expectEqual(@as(?task_state.KeptReasoningEffort, .unset), task.durable.reasoning_effort);
+
+    // What an earlier version left empty counts as nobody's choice.
+    task.durable.reasoning_effort = null;
+    try std.testing.expectEqual(@as(?models_contract.ReasoningEffort, null), runtime.reasoningEffortChoice(1));
+    try std.testing.expectError(error.UnknownTask, runtime.prepareReasoningEffort(2, glm, .low));
+    task.durable.archived = true;
+    try std.testing.expectError(error.TaskClosing, runtime.prepareReasoningEffort(1, glm, .low));
 }
 
 test "Task model binding plan answers projection and admission from one table" {
@@ -8934,7 +9036,7 @@ test "Task model intent allocation failure preserves the exact committed identit
             }
             task.durable.model_intent = try task_state.ModelIntent.init(allocator, .{ .source_id = "source", .model_id = "model" }, 5);
             const previous = task.durable.model_intent.?;
-            var prepared = runtime.prepareModelIntentOverlay(1, 5, .{ .source_id = "new-source", .model_id = "new-model" }) catch |err| {
+            var prepared = runtime.prepareModelIntentOverlay(1, 5, .{ .source_id = "new-source", .model_id = "new-model" }, .unset) catch |err| {
                 try std.testing.expectEqual(previous.source_id.ptr, task.durable.model_intent.?.source_id.ptr);
                 try std.testing.expectEqual(previous.model_id.ptr, task.durable.model_intent.?.model_id.ptr);
                 try std.testing.expectEqual(@as(u64, 5), task.durable.model_intent.?.revision);

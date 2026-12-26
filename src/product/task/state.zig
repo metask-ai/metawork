@@ -1929,6 +1929,11 @@ pub const UiRecord = struct {
     review_reason_len: usize = 0,
     agent_request_id: [permission_summary_field_capacity]u8 = undefined,
     agent_request_id_len: usize = 0,
+    /// The call it asked about, by the identity that call's events carry. Not
+    /// saved: `tool_order` says which it was from then on.
+    tool_call: ?[tool_route_digest_bytes]u8 = null,
+    /// The order of that call's own record, once it was reported.
+    tool_order: ?u64 = null,
     permission: ?PermissionSummary = null,
     detail: [ui_record_detail_capacity]u8 = undefined,
     detail_len: usize = 0,
@@ -2041,6 +2046,9 @@ pub const PermissionGrants = struct {
 /// Owned, secret-free intent for the next Run; independent of the installed
 /// execution and every historical Run. Absence preserves an unknown legacy
 /// source instead of inventing a binding from today's global default.
+pub const ReasoningEffort = models_contract.ReasoningEffort;
+pub const KeptReasoningEffort = models_contract.KeptReasoningEffort;
+
 pub const ModelIntent = struct {
     source_id: []u8,
     model_id: []u8,
@@ -2150,6 +2158,10 @@ pub const DurableTaskRecord = struct {
     execution_protocol: Protocol,
     execution_model: []u8,
     model_intent: ?ModelIntent = null,
+    /// What a person chose for the model of the next Run. It goes with that
+    /// model: another model takes its own. Null as an earlier version left
+    /// it, until a start fills it in; it counts as `unset`.
+    reasoning_effort: ?KeptReasoningEffort = .unset,
     permission_profile: PermissionProfile,
     /// `noninteractive`: a schedule created this Task. Not whether anyone is
     /// there to answer; see `PermissionInteraction`.
@@ -3231,6 +3243,7 @@ pub fn applyEvent(
             if (tool.after_output_count == null) {
                 tool.after_output_count = run.outputPartCount();
                 tool.started_at_ms = projection.unix_ms;
+                noteRequestedCall(task, run, tool);
             }
             tool.state = .running;
             run.tool_revision +%= 1;
@@ -3559,6 +3572,17 @@ fn appendThinking(projection: EventProjection, run: *RunRecord, text: []const u8
     if (fresh) run.next_activity_order += 1;
     run.thinking_open = true;
     run.process_state_revision +%= 1;
+}
+
+/// A request is answered and recorded before its call is reported, whether
+/// that call then runs or was refused.
+fn noteRequestedCall(task: *Task, run: *const RunRecord, tool: *const ToolView) void {
+    for (task.durable.ui_history) |*slot| {
+        const record = &(slot.* orelse continue);
+        if (record.run_id != run.id) continue;
+        const call = record.tool_call orelse continue;
+        if (std.mem.eql(u8, &call, &tool.route_digest)) record.tool_order = tool.order;
+    }
 }
 
 /// Only the permission facts of a call name an MCP tool as its server does;

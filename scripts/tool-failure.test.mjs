@@ -12,6 +12,7 @@ function failed(name, content, values = {}) {
     errorDetail: null,
     mcpToolName: null,
     connectorNamespace: null,
+    approvalRequestId: null,
     id: `tool-${name}`,
     order: "3",
     name,

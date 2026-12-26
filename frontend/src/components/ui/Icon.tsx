@@ -1,5 +1,6 @@
 import {
   Activity,
+  AudioLines,
   Archive,
   ArchiveRestore,
   ArrowLeft,
@@ -17,6 +18,8 @@ import {
   Copy,
   Folder,
   Globe,
+  Image,
+  Video,
   FolderOpen,
   FolderMinus,
   FolderUp,
@@ -129,6 +132,9 @@ type IconName =
   | "download"
   | "external-link"
   | "globe"
+  | "image"
+  | "video"
+  | "audio"
   | "trash"
   | "test"
   | "edit"
@@ -205,6 +211,9 @@ const icons: Record<IconName, LucideIcon> = {
   download: Download,
   "external-link": ExternalLink,
   globe: Globe,
+  image: Image,
+  video: Video,
+  audio: AudioLines,
   trash: Trash2,
   test: Plug,
   edit: Pencil,

@@ -237,6 +237,21 @@ function handledBy(
   );
 }
 
+/** Who let a step run, and what the review said of it. */
+export function StepApproval({ operation }: { operation: HandledOperation }) {
+  const { t } = useI18n();
+  return (
+    <>
+      <span className="permission-step-review">{handledBy(operation, t)}</span>
+      <ReviewLines
+        review={operation.review}
+        reviewReason={operation.reviewReason}
+        answeredBy={operation.answeredBy}
+      />
+    </>
+  );
+}
+
 /**
  * The line's title counts what it holds truthfully: the steps the reviewer
  * or MetaWork's rules let through are automatic, the ones a person allowed
@@ -256,10 +271,10 @@ function handledTitle(
 }
 
 /**
- * The steps that ran after the reviewer, MetaWork's rules, or a person
- * after review let them through: one line under their process group,
- * opened on request to show each step, who allowed it and what the review
- * said.
+ * Steps let through by the reviewer, MetaWork's rules, or a person after
+ * review, that no call on screen can say it of: at the end of their opened
+ * group, or by themselves when their Run shows none. One line, opened on
+ * request to show each step, who allowed it and what the review said.
  */
 export function HandledSteps({
   identity,
@@ -305,14 +320,7 @@ export function HandledSteps({
                   )
                 )}
               </span>
-              <span className="permission-step-review">
-                {handledBy(operation, t)}
-              </span>
-              <ReviewLines
-                review={operation.review}
-                reviewReason={operation.reviewReason}
-                answeredBy={operation.answeredBy}
-              />
+              <StepApproval operation={operation} />
             </li>
           ))}
         </ul>

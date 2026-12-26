@@ -126,6 +126,7 @@ pub fn prepareRun(
     errdefer if (access_live) access.deinit();
     try applyModelIntent(self, task, &access, effects);
     try applyReasoningEffort(self.log_sink, task, &access, effects.reasoning_effort);
+    task.runtime.execution().?.reasoning_effort = task.durable.reasoning_effort orelse .unset;
     // The Session is idle and stays so until the Run is prepared: the one
     // place a changed instruction file reaches this Run and not a later one.
     const installed = try applyInstructions(self.log_sink, task, &access, effects, interaction);

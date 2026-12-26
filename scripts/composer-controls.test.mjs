@@ -6220,7 +6220,7 @@ test("model rows show vendor icons and details show the model name without an ic
   }
   assert.equal(rows[4].textContent, "Other");
   assert.equal(rows[4].querySelector(".model-picker-load"), null);
-  assert.equal(within(rows[0]).getByText("0×").title, "Usage multiplier");
+  assert.equal(within(rows[0]).getByText("0.00×").title, "Usage multiplier");
   await user.click(screen.getByRole("button", { name: "Model details" }));
   const detail = await screen.findByRole("complementary", {
     name: "Model details",
@@ -6232,7 +6232,7 @@ test("model rows show vendor icons and details show the model name without an ic
     "A supplied description",
     "Normal",
     "32",
-    "0×",
+    "0.00×",
   ]) {
     assert.ok(within(detail).getByText(label));
   }

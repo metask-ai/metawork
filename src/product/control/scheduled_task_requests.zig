@@ -202,6 +202,7 @@ fn plan(self: *Runtime, a: std.mem.Allocator, run: RunFacts, request: tool.Reque
                 .input = try a.dupe(u8, value.instruction),
                 .approval_mode = run.cap,
                 .timezone = zone,
+                .reasoning_effort = .{ .run = run.reasoning_effort },
             };
             const first_run = switch (timing(self, value.schedule, zone)) {
                 .refused => |reason| return .{ .refused = .{ .reason = reason } },

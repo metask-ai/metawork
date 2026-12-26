@@ -74,6 +74,7 @@ function generation(order, state, values = {}) {
     errorDetail: null,
     mcpToolName: null,
     connectorNamespace: null,
+    approvalRequestId: null,
     id: `call-${order}`,
     order: String(order),
     name: "GenerateImage",
@@ -330,10 +331,10 @@ test("a turn's images read after its content from the first generation on, and s
   assert.deepEqual(labels(flowOf(started)), [
     [0],
     "group",
-    "7:media:image[]",
     "supplement",
+    "7:media:image[]",
   ]);
-  // What the model writes next reads above it.
+  // What the model writes next, and what it does, read above it.
   const writing = turn({
     output: { ...drawing, provisional: "Here it is" },
     tools: [generation(2, "saved")],
@@ -343,8 +344,8 @@ test("a turn's images read after its content from the first generation on, and s
     [0],
     "group",
     [1],
-    "7:media:image[out-2]",
     "supplement",
+    "7:media:image[out-2]",
   ]);
   // Completed: the same component, still after the answer and above the
   // reply's status bar.
@@ -400,8 +401,8 @@ test("after an interjection the model's reply reads above the images, which move
     "group",
     "user:1",
     [1],
-    "7:media:image[]",
     "supplement",
+    "7:media:image[]",
   ]);
 });
 
@@ -565,7 +566,10 @@ test("a failed step's process row says why in words, never its result's JSON, wh
       cache: runToolsCacheFor({ id: "3", runs: [run] }, "1"),
       revision: run.process.revision,
     },
-    terminal: true,
+    connectorNames: new Map(),
+    approvals: new Map(),
+    expanded: true,
+    onExpandedChange: () => {},
     expandedToolIds,
     onToolExpandedChange: () => {},
   });
@@ -575,7 +579,7 @@ test("a failed step's process row says why in words, never its result's JSON, wh
   );
   const rows = () => [...mounted.container.querySelectorAll("li")];
   const reasons = rows().map(
-    (row) => row.querySelector(".run-process-tool-failure")?.textContent ?? "",
+    (row) => row.querySelector(".run-step-reason")?.textContent ?? "",
   );
   assert.deepEqual(reasons, [
     "Authorized quota used up",

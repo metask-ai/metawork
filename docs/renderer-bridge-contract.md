@@ -11,7 +11,7 @@ Bridge 是 Renderer 与 Host 之间唯一的产品命令和 Product projection �
 
 Renderer 的可信定位与 Native SDK WebView UI/input 边界以[高层架构](architecture.md#31-renderer)为准。Bridge 的严格 command catalog、runtime decode、source/window 校验、CAS 与 Product admission 用于维护 owner、处理陈旧 UI 状态、隔离实现错误并拒绝畸形输入。本地路径等输入只有在具体领域合同明确登记时才能通过容量有界的 typed command 转交，Host 仍独立校验文件类型、范围、当前 authority 与生命周期；这不形成 generic file、process 或 OS action command。
 
-Task binding projection 只运输 `epoch + availability + protocol + model + executionGeneration + unavailableReason`。Scheduled Task 的 `binding` 精确为 `{ status: "bound", modelRef, sourceGeneration, protocol }`，没有其他判别分支。两处 protocol 均精确取 `openai_responses | openai_chat_completions | anthropic_messages | gemini_native`，不发布厂商类别。revision 1 对这些 shape 原地 hard cut，旧 Scheduled Task `execution`、旧 `provider` 与 migration shape 既不接受也不归一化。`unavailableReason` 当前只有 `runtime_detached`，表示恢复历史没有进程内 Session/ExecutionConfig；Task projection 不包含 account identity、API Key selection/metadata、Custom Provider identity/generation、credential locator 或完整 ExecutionConfig，也不得用当前 Account/Models projection 为历史 Task 补写这些字段。
+Task binding projection 只运输 `epoch + availability + protocol + model + executionGeneration + unavailableReason`。Scheduled Task 的 `binding` 精确为 `{ status: "bound", modelRef, sourceGeneration, protocol, reasoningEffort }`，没有其他判别分支；`reasoningEffort` 是这个计划下次运行使用的档位，取值与 Task 的 `reasoningEffort` 相同，模型没有可选推理强度或目录还没有就绪时为 null。两处 protocol 均精确取 `openai_responses | openai_chat_completions | anthropic_messages | gemini_native`，不发布厂商类别。revision 1 对这些 shape 原地 hard cut，旧 Scheduled Task `execution`、旧 `provider` 与 migration shape 既不接受也不归一化。`unavailableReason` 当前只有 `runtime_detached`，表示恢复历史没有进程内 Session/ExecutionConfig；Task projection 不包含 account identity、API Key selection/metadata、Custom Provider identity/generation、credential locator 或完整 ExecutionConfig，也不得用当前 Account/Models projection 为历史 Task 补写这些字段。
 
 Bridge 的唯一产品数据面由具体 `Dispatcher` 内部的 `ProductDelivery` 统一拥有：connection generation、revision retry/timer、读取 identity 和 transport storage。Dispatcher 只调用 Product Control 的无业务副作用查询，运输按消费者范围生成的产品视图；查询、版本通知与运输重试不执行 lifecycle、Run admission 或持久化。Application 只注入 Native emit/timer/dialog/window-chrome/main-thread capability，并组织 Bridge、Product、Agent 与 Native SDK 的顶层 shutdown；Agent event 的产品接纳与固定终态 drain 屏障由 Product Control 执行，Application 安排独立于 Renderer 的 main-loop wake。
 
@@ -90,9 +90,10 @@ Windows 窗口按钮执行前读取 SDK 当前窗口事实：connect/refresh 要
 
 ## 右侧栏的网页
 
-右侧栏的网页由 Application 管理（[高层架构](architecture.md#35-native-sdk)），Renderer 经 `metawork.host.webPages.open/place/act/close` 提请求。四个命令都是同步命令，在当前连接、启动窗口与主线程上执行，payload 都带 `generation` 与 `pageId`：前者是当前连接代次，后者是 Renderer 给标签的非零 canonical decimal u64 string，在一次连接内不重复使用。payload 没有原生视图的字段，多余字段按结构错误拒绝。
+右侧栏的网页由 Application 管理（[高层架构](architecture.md#35-native-sdk)），Renderer 经 `metawork.host.webPages.open/openFile/place/act/close` 提请求，都在当前连接、启动窗口与主线程上执行，除 `openFile` 外都是同步命令。payload 都带 `generation` 与 `pageId`：前者是当前连接代次，后者是 Renderer 给标签的非零 canonical decimal u64 string，在一次连接内不重复使用。payload 没有原生视图的字段，多余字段按结构错误拒绝。
 
 - `open`：`{ generation, pageId, url, bounds }`。`url` 按外部链接的规则重新检查，且只收 `http`/`https`。Application 已有这个网页时换到新网址，没有时新建，超过 6 个就先释放最久没看的那个。新建的网页是隐藏的，由 `place` 显示。
+- `openFile`：`{ generation, operationId, pageId, target, bounds }`，在网页里显示一个工作区文件。`target` 是一个 [File target](#file-target)，只收 HTML 文件。它是一次[文件操作](#file-actions)：异步，与 `metawork.files.action` 共用 operationId 空间、在途名额、取消命令和结果形状，成功为 `opened`；授权、worker 核对与主线程复核也相同。Host 不回答文件从哪里提供。同一个网页随后的 `open`、`openFile` 或 `close` 使还没完成的那次以 `cancelled` 结束。
 - `place`：`{ generation, pageId, bounds }`。`bounds` 为 null 时隐藏；否则显示在这个位置，并隐藏其他网页。请求按发出的顺序执行，以最后一次为准。网页还没有内容、没能打开或进程已退出时，Application 只记下位置，不显示。
 - `act`：`{ generation, pageId, action }`，`action = back | forward | reload | stop`。没有内容可刷新时，`reload` 重新检查并打开没能打开的那个网址。
 - `close`：`{ generation, pageId }`。
@@ -101,12 +102,13 @@ Windows 窗口按钮执行前读取 SDK 当前窗口事实：connect/refresh 要
 
 `metawork:web-page` event 带 `generation`、`pageId` 与 `kind`，字段随 `kind` 精确变化：
 
-- `state`：`{ address, title, loading, canGoBack, canGoForward, problem }`，是这个网页的完整状态。`address` 按顺序取：没能打开或进程退出时是那个网址；`open` 或重试要求的网址还在加载时是目标网址；否则是正在显示的网页的网址，网页自己跳转时等新网页打开后才变。拿不到时为 null，不用旧网址代替。`title` 放不下时为空。`problem = null | network | host_not_found | timeout | certificate | other | ended`，`ended` 表示进程已退出。
+- `state`：`{ address, file, incomplete, title, loading, canGoBack, canGoForward, problem }`，是这个网页的完整状态。网页正在显示（或正在加载、没能打开）`openFile` 打开的文件，或者同一网站里的另一个文件时，`file` 是它在 Workspace 里的相对路径，`address` 为 null，`title` 为空；是不是这个文件由 Application 按真实网址判断。其他时候 `file` 为 null。`incomplete` 只在 `file` 非空、网页没有出错时才可能为 true：这个网页只能读到它自己，并且向旁边要过文件。不表示那个文件存在，也不带文件名、路径和数量。`address` 按顺序取：没能打开或进程退出时是那个网址；`open` 或重试要求的网址还在加载时是目标网址；否则是正在显示的网页的网址，网页自己跳转时等新网页打开后才变。拿不到时为 null，不用旧网址代替。`title` 放不下时为空。`problem = null | network | host_not_found | timeout | certificate | other | ended`，`ended` 表示进程已退出。
 - `new_window`：`{ address }`，网页要开新窗口，网址已按 `open` 的规则检查。
+- `file_window`：`{ file }`，显示文件的网页要为同一网站里的另一个文件开新窗口。`file` 是 Workspace 相对路径，不是授权；Renderer 按打开这个文件重新请求。
 - `download_refused`：网页要下载文件，已拒绝。Application 只在能确认属于这个网页时发出。
-- `released`：Application 为别的网页腾出位置，已关闭这个网页；Renderer 在再次显示它的标签时重新 `open`。
+- `released`：Application 已关闭这个网页：为别的网页腾出位置，或者它显示的文件不再允许读取。Renderer 在再次显示它的标签时重新 `open` 或 `openFile`，后者重新判断授权。
 
-Renderer 严格解码，只接受当前代次和自己还有的 `pageId`。连接断开、被替换，或新的界面文档调用 `metawork.host.windowChrome.connect` 时，Application 关闭全部网页，不逐个发事件。网址与标题不进日志、Snapshot 和历史。Renderer 不监听 SDK 直接发给界面的 `webview:navigate`、`webview:new-window` 与 `download`。
+Renderer 严格解码，只接受当前代次和自己还有的 `pageId`。连接断开、被替换，或新的界面文档调用 `metawork.host.windowChrome.connect` 时，Application 关闭全部网页，不逐个发事件。网址、标题与文件路径不进日志、Snapshot 和历史。本机网站的地址和端口不出现在任何命令、结果和事件里。Renderer 不监听 SDK 直接发给界面的 `webview:navigate`、`webview:new-window` 与 `download`。
 
 ## 工作区与项目
 
@@ -142,6 +144,8 @@ Host-only command 精确为 `metawork.workspaces.chooseAutomaticRoot`、`metawor
 每个 Task 根对象必须发布 Host-owned `modelSelectionAvailability`，精确取 `available | catalog_loading | catalog_unavailable | task_unavailable`。Product Control 根据 Task 生命周期与各来源 Models catalog 的跨 owner 事实一次性计算；可编辑 Task 只要任一来源有 ready 候选即为 `available`，与当前意图无关。没有候选时，目录加载中或 Account 已就绪而 Metask 目录尚未建立则为 `catalog_loading`，否则为 `catalog_unavailable`。`task_unavailable` 表示 Task 历史只读、归档、删除、关闭或 Host 退出所造成的不可编辑状态。detached attachment 与 Custom Provider 来源不撤销 Task 的模型选择能力。Renderer 只消费该枚举决定菜单可编辑、暂时禁用或只读及其原因，不得再比较根 `models`、`newTaskAdmission` 与 Task 字段重建 authority。缺失、已退休或未知值属于 snapshot contract failure。
 
 每个 Task snapshot 必须发布 `modelIntent: null | { modelRef: { sourceId, modelId }, selectionRevision, state }`。非空时 revision 为非零 canonical decimal u64；`state = committed | outcome_unknown`。前者是已保存的 Task 意图，后者是等待 canonical 读回的精确候选，不表示选择成功，也不能接纳新 Run。该字段不包含 credential、endpoint 或连接句柄，可以与实际 `binding.model`、历史 Run 和 global default 不同，也允许目标暂时离开目录。旧记录缺少可证明的完整来源时发布 null；Renderer 不猜测来源或拒绝这类合法历史。
+
+每个 Task snapshot 必须发布 `reasoningEffort`：下一轮所用模型没有可选推理强度，或目录还没有就绪时为 null，否则是 `minimal | low | medium | high | xhigh | max` 之一，是这个 Task 下一轮使用的档位，由 Host 按 [Models 规则](product-architecture.md#21-models-aggregate-与-account-handoff)算好。它只说明当前模型；菜单里其他模型显示目录里的 `selected`，也就是换过去时开始的档位。
 
 已有 Task 的模型选择使用 `metawork.tasks.selectModel`，payload 精确为 `{ taskId, expectedSelectionRevision, targetModelRef: { sourceId, modelId }, expectedSourceGeneration, expectedCatalogGeneration }`，结果为 `{ accepted, taskId, selectionRevision, reason }`。Task 意图为空时 expected revision 为 `"0"`，否则必须匹配当前意图；来源和目录 generation 必须非零并匹配目标 ready 来源。目标可以来自任一可用 Metask 或 Custom Provider，不依赖 global default、当前 binding、默认配置 replacement 或 attachment 是否已恢复。成功返回新的非零 selection revision 和 null reason；拒绝时 revision 为 null，reason 精确接受 `model_changed | model_selection_changed | task_unavailable | task_busy | shutting_down | capacity_reached | persistence_unavailable | persistence_failed | persistence_outcome_unknown`；目标不在当前模型列表、或来源与目录 generation 已变时为 `model_selection_changed`。命令只提交无 secret 意图，不触碰当前 Run/Session，不推进 binding epoch。配置了历史存储时必须 confirmed commit；明确失败回滚原意图，结果不确定保留原 canonical witness 并通过既有历史恢复读回决定提交或回滚。Renderer 不自动重放超时或不确定的 mutation，不用本地 pending map 代替 Host 投影。尚未安装的新意图在执行前由 Host 重新解析完整配置并确保安装匹配，失败不得静默使用旧模型或 global default。
 
@@ -195,14 +199,16 @@ Run 的 `toolLog = { count, revision }` 保留工具数与工具版本，二者�
 
 `process = { revision, segments, thinkingLive? }` 描述工具和思考的顺序。`revision` 与[过程明细命令](#process-page-command)同源。过程明细、运行状态或分组边界变化时推进版本，包括用户插话和审批卡改变分组。块已截断后，单纯丢弃后续 chunk 保持当前版本。
 
-每个 segment 是一个过程分组。说明、用户插话和生成媒体划分段落。审批相关的分组边界来自当前需要人工决定的请求，以及没执行的已处理记录：任何来源（`user`、`reviewer`、`policy`）状态为 `denied` 或 `denied_session` 的，和状态为 `unanswered` 的。每组累计到第 20 个工具调用时结束，下一个条目另起一组。思考块不占调用名额。
+每个 segment 是一个过程分组，即两段说明之间的一整段工作，调用再多也不拆开：明细按页读取，分组不为读取设上限。说明和用户插话划分段落；成果不划分，它们一律排在本轮回复的末尾。审批相关的分组边界来自当前需要人工决定的请求，以及没执行的已处理记录：任何来源（`user`、`reviewer`、`policy`）状态为 `denied` 或 `denied_session` 的，和状态为 `unanswered` 的。这些步骤在对话里有自己的一行，AgentCore 仍会为它们报一次失败的调用；这次调用（按 `approvalRequestId` 的同一依据认定）不属于任何分组，不计入 `tools`、`failed` 和 `lastTool`，也不单独成组，但仍计入 `toolLog.count`，并在明细中保留。旧记录认不出是哪次调用，那次调用按普通的失败计入。
 
 | 字段 | 含义 |
 | --- | --- |
 | `afterOutputCount` | 此前的输出段数。旧工具缺失锚点时归入最后一段说明之后。 |
 | `firstOrder`、`lastOrder` | 组内首尾条目的 Run 活动序号，均为十进制 u64 字符串。 |
 | `tools` | 按首次出现顺序列出各类别的正整数计数。 |
-| `firstTool` | 组内首个工具的 `{ kind, target, connectorNamespace }`。纯思考组为 null。与 running 共用目标提取、脱敏和 1 KiB 上限。无法提取对象时 target 为 null。`kind = mcp` 时 target 是连接器给工具起的原名（同 Tool 的 `mcpToolName`），没有记录时为 null，不退回模型使用的别名；`connectorNamespace` 同 Tool 的同名字段，其他类别恒为 null。 |
+| `completed` | 成功的数量，写法同 `tools`，按首次成功的顺序，只列非零。`read`、`write`、`edit` 按不同文件计数，其他类别按调用计数。同一个文件只算一次：读取单独算，写入和编辑合在一起，算进它在组内第一次成功改动的类别。记录里认不出文件的调用各算一个。 |
+| `changedFiles` | 组内成功改过的文件 `{ kind: "write" \| "edit", path }`，按首次改动的顺序，至多 2 项。`path` 与 `fileChanges` 的 displayPath 同一写法，至多 1 KiB。超过 2 个文件，或有文件无法完整写出（认不出、超长、含已知凭据）时为空数组。非空时各类别的项数与 `completed` 相同。每个 Run 的这些 `path` 源文本合计至多 64 KiB，按分组顺序使用；放不下的分组为空数组，只由 `completed` 给出数量，不因此使快照失败。先到先得，已经给出的名字不会因为后来的分组消失。 |
+| `lastTool` | 组内最后一次调用 `{ order, kind, target, connectorNamespace, state }`，state 为 `running \| completed \| failed`。纯思考组为 null。state 为 `failed` 表示这一段停在失败上。target 与 running 共用目标提取、脱敏和 1 KiB 上限，无法提取对象时为 null。`kind = mcp` 时 target 是连接器给工具起的原名（同 Tool 的 `mcpToolName`），没有记录时为 null，不退回模型使用的别名；`connectorNamespace` 同 Tool 的同名字段，其他类别恒为 null。 |
 | `failed`、`unfinished`、`thinking` | 失败工具数、Run 终态时尚未完成的工具数和思考块数。运行中 unfinished 为 0。 |
 | `thinkingElapsedMs` | 组内思考块时长之和，使用十进制毫秒字符串。无思考时为 `"0"`，任一块缺少时钟数据时为 null。 |
 | `runningCount`、`running` | 与最新 Core 在途列表匹配的活动工具数，以及该列表中属于本组的首个工具 `{ order, kind, target, connectorNamespace, startedAtMs }`。组内没有活动工具时分别为 0 和 null。并行调用跨组时，最后一个有活动工具的组是当前组。 |
@@ -214,6 +220,8 @@ Run 的 `toolLog = { count, revision }` 保留工具数与工具版本，二者�
 当前开放的思考块携带 `thinkingLive = { order, tail, startedAtMs }`。tail 为已脱敏的 UTF-8 末尾窗口，至多 8 KiB。同一待定段或续写中的文字尚未归类时，思考锚定在已提交的说明之后、最终正文之前。final 之后实际发生的组保留在正文之后。呈现方式见 [UI 设计规范](ui-design.md#72-agent-对话渲染机制)。
 
 taskPage 与 historyPage 中的 Run 另精确发布 `fileReferences = { links, linksComplete }`，条目与 Tool `fileRefs[]` 同形：`links` 是带 displayPath 的引用，从最新记录起按 displayPath 去重，最新在前；显示路径含已知凭据的引用不进入 `links`，因为隐藏凭据后两条不同路径可能读起来一样；源文本合计至多 256 KiB，有路径因此被略去时 `linksComplete = false`。正文中的文件链接只从 `fileReferences` 解析，不等待 Tool 页；成果的位置由 `outputs` 给出。
+
+Tool 的 `approvalRequestId` 必填且 nullable，指向这次调用请求批准的那条 `uiHistory` 记录（其 `requestId`），不论放行还是没执行；只用于显示，不参与授权。对应关系只取自 AgentCore 权限请求里的 `tool_call_id`：Host 用它认出上报的那次调用，并把那次调用的序号存进这条记录，重启后仍然成立。没有问过的调用为 null。[迁移 0040](product-architecture.md#43-workbench-历史存储) 以前写下的记录没有序号，Host 不推断，对应的调用也为 null。
 
 Tool 的 `bash` 必填且 nullable，只由 Host 为精确 `Bash` identifier 投影：`{ command: string | null, description: string | null, result: null | { exitCode: i32, stdout: string, stderr: string, stdoutIncomplete: boolean, stderrIncomplete: boolean } }`。description 依附已解析的 command；运行中的 Tool 或截断的原始 content 不得提供 result，截断的 input 不得提供 command。未知、超出解析预算或不完整的 envelope 保留原始安全证据而不猜测可读字段；解码后的文本仍受 credential 清洗。DTO 不改变 Tool state、Run activity、terminal、fileRefs 或持久化格式。
 
@@ -327,11 +335,11 @@ Task detail 还精确发布 `permissionReviewStartedAtUnixMs`：正数 decimal s
 
 响应包含 `{ generation, requestId, state, securityEpoch, revision, total, entries, nextAfterOrder }`。state 为 ready 或 missing。missing 时 entries 为空。total 是两类条目的合计，revision 是运行期过程版本，二者均为十进制 u64 字符串。entries 按 order 严格递增。工具沿用 ToolView，新增必填可空整数 afterOutputCount，null 保留旧历史缺失锚点的事实。思考块为 `{ kind: "thinking", order, afterOutputCount, text, redacted, truncated, elapsedMs }`，elapsedMs 是可空的十进制毫秒字符串。Host 在块内跨 chunk 替换凭据，每块保留至多 256 KiB，每个 Run 合计 1 MiB。1 MiB 上限包含文本缓冲区的预留容量。共享历史预算不足时，Host 将可选思考内容标为 truncated，继续记录 Run。最终正文以 continued 续写时，思考锚点排在待合并文字之前。Core 撤回某次尝试时，其所有思考块随之撤回，包括已脱敏或截断的块。
 
-单页源文本预算为 256 KiB，至少发送一个剩余条目。若单项编码超出 Native SDK 的 1 MiB 响应预算，Host 对工具依次省略 progress、content、input、fileRefs、name，对思考省略 text，并发布 `transportTruncated: true`。nextAfterOrder 是本页最后一项的 order，读完（或已读到 throughOrder）为 null。调用方须丢弃不同 securityEpoch 的响应。活动 Run 的过程版本变化后，以新版本重新核对已读明细，包括已撤回的条目。读取延续相同的连接、窗口及关闭状态校验。
+单页源文本预算为 256 KiB，至少发送一个剩余条目。若单项编码超出 Native SDK 的 1 MiB 响应预算，Host 对工具依次省略 progress、content、input、fileRefs、name，对思考省略 text，并发布 `transportTruncated: true`。nextAfterOrder 是本页最后一项的 order，读完（或已读到 throughOrder）为 null。调用方须丢弃不同 securityEpoch 的响应。活动 Run 的过程版本变化后，以新版本重新核对已读明细，包括已撤回的条目。已结束的工具记录不再变化，所以 Renderer 只从第一条仍在运行的调用起重读；一次读取的各页版本可以递增，不能倒退，整次读取按第一页的版本计。读取延续相同的连接、窗口及关闭状态校验。
 
 ## 定时任务
 
-Scheduled Task create/update mutation 的模型字段精确为 `modelSelection: { targetModelRef: { sourceId, modelId }, expectedSourceGeneration, expectedCatalogGeneration }`。Host 精确解析并保存 `ModelRef + source_generation + protocol`；Renderer 不提供 protocol，不携带 selectionRevision 或 execution generation。更新的 modelSelection 必填但可为 null，精确表示保留该 item epoch 下的原绑定；创建只接受非空目标。编辑已有定义须由 item epoch 防并发；普通非模型编辑保留既有固定绑定；明确改选或确认恢复 `execution_changed` 时采用当前 ready 目标的新证明。每次 occurrence 按该计划自身来源、模型、source generation、当前目录 membership、授权与 protocol 校验；起始偏好不参与校验或 timer。occurrence taskOutcome 接受 `completed | stopped | cancelled | interrupted | failed | dependency_contract_failure | unavailable | null`。
+Scheduled Task create/update mutation 的模型字段精确为 `modelSelection: { targetModelRef: { sourceId, modelId }, expectedSourceGeneration, expectedCatalogGeneration }`。Host 精确解析并保存 `ModelRef + source_generation + protocol`；Renderer 不提供 protocol，不携带 selectionRevision 或 execution generation。更新的 modelSelection 必填但可为 null，精确表示保留该 item epoch 下的原绑定；创建只接受非空目标。create/update 另有必填可空的 `reasoningEffort`：非空是用户在表单里选的档位，目标模型不提供时按 `ModelSelectionChanged` 拒绝；null 表示没有选，模型没换就保留计划原来的，新建或换了模型就从这个模型“上次选的”开始。它不改 Models 的“上次选的”。编辑已有定义须由 item epoch 防并发；普通非模型编辑保留既有固定绑定；明确改选或确认恢复 `execution_changed` 时采用当前 ready 目标的新证明。每次 occurrence 按该计划自身来源、模型、source generation、当前目录 membership、授权与 protocol 校验；起始偏好不参与校验或 timer。occurrence taskOutcome 接受 `completed | stopped | cancelled | interrupted | failed | dependency_contract_failure | unavailable | null`。
 
 Scheduled Task recurrence 接受绝对定义 `once: { kind, atUnixSeconds }`、`interval: { kind, startAtUnixSeconds, everySeconds }` 或 `calendar: { kind, startAtUnixSeconds, timezone, frequency, days? }`。绝对时间为正 canonical decimal Unix seconds，calendar 上限为 Gregorian 9999 年末。timezone 为 Host 支持的显式 IANA identity，calendar frequency 为 `hourly | daily | weekly | monthly | yearly`。weekly/monthly 的 `days` 是非空、严格递增且不重复的 JSON 整数数组，分别使用 ISO 周一至周日的 `1..7` 和月内日期 `1..31`。其他频率不得携带 days。缺少 days 的旧周/月规则仍表示起点在所存时区对应的单个星期/日期，Host 在投影与后续持久化写入中明确发布该选择。非时间编辑保留原日历频率、时区及绝对起点。旧 interval 定义继续按原秒数解释。
 
@@ -756,11 +764,13 @@ Custom Provider credential 替换使用 `metawork.models.customProviders.replace
 
 `models.providers[].models[]` 精确包含 `id`、`displayName` 与 `metadata`。metadata 精确包含 `maxInputTokens`、`maxOutputTokens` 和 `capabilities`。capabilities 精确包含 nullable boolean `textInput`、`imageInput`、`pdfInput`、`audioInput`、`videoInput`、`batch`、`citations`、`codeExecution`、`structuredOutputs`，以及 `output = { text, image, audio, video, embedding }`、`thinking = { supported, adaptive, enabled }`、`effort = { supported, low, medium, high, max }`、`contextManagement = { supported, clearThinking20251015, clearToolUses20250919, compact20260112 }`；各成员均为 nullable boolean。Metask 的缺失/null 能力投影为 false，Custom Provider 的未知声明保留 null。服务声明不直接授予产品能力。
 
-Metask 目录模型 `models.providers[].models[]` 另有必需的 `reasoningEffort`：模型没有可选推理强度时为 null，否则精确为 `{ efforts, selected }`。`efforts` 是至少两项、不重复的 `minimal | low | medium | high | xhigh | max`，按目录声明顺序；`selected` 是其中一项，不为 null，是 Host 按 [Models 规则](product-architecture.md#21-models-aggregate-与-account-handoff)算好的选中项，也是这个模型下一轮使用的档位。Renderer 只显示这两个值，不从 `metadata` 或别的字段推算。自定义服务商的模型没有这个字段。
+Metask 目录模型 `models.providers[].models[]` 另有必需的 `reasoningEffort`：模型没有可选推理强度时为 null，否则精确为 `{ efforts, selected }`。`efforts` 是至少两项、不重复的 `minimal | low | medium | high | xhigh | max`，按目录声明顺序；`selected` 是其中一项，不为 null，是 Host 按 [Models 规则](product-architecture.md#21-models-aggregate-与-account-handoff)算好的选中项，也是新建 Task 或把 Task 换到这个模型时开始的档位；已有 Task 当前的模型用 Task 自己的 `reasoningEffort`。Renderer 只显示这些值，不从 `metadata` 或别的字段推算。自定义服务商的模型没有这个字段。
 
 Metask 目录模型另有必需的 `vipLock`：当前账号可以使用时为 null，VIP 等级不够时精确为 `{ minLevel }`，`minLevel` 是 1–99 的整数或 null（服务没有给出要几级）。Renderer 只凭它是否为 null 判断能不能选，`minLevel` 只用来写文字，不与 `account.summary.vipLevel` 比较。自定义服务商的模型没有这个字段。
 
-设置模型的推理强度使用 `metawork.models.setReasoningEffort`，payload 精确为 `{ modelRef: { sourceId, modelId }, reasoningEffort }`，`reasoningEffort` 是上述取值之一，不能为 null 或 `none`。结果精确为 `{ accepted, errorCode }`，`errorCode` 取 `none | unavailable | read_failed | persistence_failed`，与 `accepted` 一致：`unavailable` 表示这一档现在不能设（目录不可用、模型不在当前目录或不提供这一档），`read_failed` 表示启动时没能读出已保存的推理强度，这次不能更改，原文件不动；`persistence_failed` 表示写入失败、Host 记住的值不变。与当前记住的值相同时直接接受。命令只改 Models 的记忆，不改 Task、Scheduled Task、起始偏好或正在运行的 Run，各 Task 从下一轮起使用。
+在新建任务页设置模型的推理强度使用 `metawork.models.setReasoningEffort`，payload 精确为 `{ modelRef: { sourceId, modelId }, reasoningEffort }`，`reasoningEffort` 是上述取值之一，不能为 null 或 `none`。结果精确为 `{ accepted, errorCode }`，`errorCode` 取 `none | unavailable | read_failed | persistence_failed`，与 `accepted` 一致：`unavailable` 表示这一档现在不能设（目录不可用、模型不在当前目录或不提供这一档），`read_failed` 表示启动时没能读出已保存的推理强度，这次不能更改，原文件不动；`persistence_failed` 表示写入失败、Host 记住的值不变。与当前记住的值相同时直接接受。命令只改 Models 记着的“上次选的”，之后新建的 Task 从它开始；已有 Task、Scheduled Task、起始偏好和正在运行的 Run 都不变。
+
+在 Task 里设置推理强度使用 `metawork.tasks.setReasoningEffort`，payload 精确为 `{ taskId, modelRef: { sourceId, modelId }, reasoningEffort }`，`reasoningEffort` 的取值同上。`modelRef` 是菜单显示的模型，它已经不是这个 Task 下一轮的模型时拒绝。结果精确为 `{ accepted, taskId, reason }`，成功时 reason 为 null，否则取值与 `metawork.tasks.selectModel` 相同：模型已经换了为 `model_changed`，目录现在不提供这一档为 `model_selection_changed`。命令只改这个 Task，从下一轮起使用；保存确认后，它也成为这个模型“上次选的”。
 
 读取 Metask 模型的当前负载使用 `metawork.models.readLoad`。它是异步 command，绑定窗口与主线程，request 精确为 `{ generation, requestId }`，`requestId` 是非零 u64 string；多余字段、连接代不符或零 `requestId` 返回 handler failure。response result 精确为 `{ requestId, state, models }`，`state = ready | superseded | unavailable`，`models[]` 精确为 `{ modelId, level }`，`modelId` 是 Metask 目录模型的 `id`，`level = normal | busy | congested | recovering | unavailable`；非 ready 时 `models` 为空。服务没有给出或给出未知取值的模型不在 `models` 中，这不是失败。`unavailable` 包括未登录、查询失败、期间换了账号和连接断开，不带原因。新请求让未完成的旧请求以 `superseded` 结束。结果不进入 Snapshot 或 Product view，Host 不保存。
 
