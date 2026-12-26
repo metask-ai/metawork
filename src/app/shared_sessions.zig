@@ -4,15 +4,16 @@
 //! repeated here. The window decides (`Decision`) whether to use it, and
 //! hands the execution process the directory (`--sessions-root=`) together
 //! with what closes it to the model (`--sessions-closed=`). That process works
-//! out neither: it gives AgentCore both as they came, or does not run. Until
-//! `switched_on` is turned on nothing is read, asked or handed over:
-//! AgentCore, the fixed permission rules and every checkpoint's grants stay
-//! exactly as they are without this file. The log says which it is
-//! (`app.shared_sessions_resolved`).
+//! out neither: it gives AgentCore both as they came, or does not run. Where
+//! the directory cannot be used nothing is handed over, and new Tasks are kept
+//! in MetaWork alone. The log says where it is chosen from and why it is not
+//! used (`app.shared_sessions_resolved`).
 //!
-//! A development or automation build never writes a person's own sessions
-//! unless METASK_HOME names a directory: it keeps to one of its own, inside
-//! AgentCore's state directory.
+//! A development or automation build keeps to a directory of its own, inside
+//! AgentCore's state directory. A development build follows METASK_HOME only
+//! where METAWORK_DEV_METASK_HOME names the same, so not one that it merely
+//! inherited; an automation build never does. Neither writes a person's own
+//! sessions unasked.
 //!
 //! Nothing here creates or opens the directory.
 
@@ -26,13 +27,6 @@ const app_identity = @import("metawork_app_identity");
 const execution_host = @import("app_execution_host");
 const data_directories = @import("data_directories.zig");
 const volume = @import("volume.zig");
-
-/// The one switch. It is turned on together with everything that keeps a
-/// shared session whole on both sides (recovery, handing over, showing who
-/// has it). Adding the directory to the fixed rules changes AgentCore's policy
-/// fingerprint: grants kept in earlier checkpoints then lapse once
-/// (docs/requirements.md), which the release that turns it on has to say.
-pub const switched_on = false;
 
 /// How AgentCore names MetaWork as a session's writer.
 pub const writer_product = "metawork";
@@ -242,6 +236,18 @@ fn namedHome(environment: *const std.process.Environ.Map) ?[]const u8 {
     const value = environment.get("METASK_HOME") orelse return null;
     if (value.len == 0) return null;
     return if (builtin.os.tag == .windows and !std.unicode.utf8ValidateSlice(value)) null else value;
+}
+
+/// Only what `proposedSource` follows is kept as named. AgentCore answers for
+/// METASK_HOME alone, so a development build is asked with both variables
+/// (scripts/dev.mjs sets the one from the other).
+fn followedHome(kind: app_identity.ArtifactKind, environment: *const std.process.Environ.Map) ?[]const u8 {
+    const named = namedHome(environment) orelse return null;
+    return switch (kind) {
+        .release => named,
+        .development => if (std.mem.eql(u8, named, environment.get("METAWORK_DEV_METASK_HOME") orelse return null)) named else null,
+        .automation => null,
+    };
 }
 
 fn proposedSource(kind: app_identity.ArtifactKind, named: ?[]const u8) Source {
@@ -524,16 +530,11 @@ pub const Decision = struct {
         judge_fn: JudgeFn = judgeOnDisk,
     };
 
-    /// Null when nothing is shared for the whole run: the switch is off, and
-    /// then nothing is read, resolved or started, only logged; or there is no
-    /// memory to decide with.
-    pub fn begin(switch_position: bool, allocator: std.mem.Allocator, io: std.Io, inputs: Inputs) ?*Decision {
-        if (!switch_position) {
-            report(inputs.sink, false, null, null);
-            return null;
-        }
+    /// Null when there is no memory to decide with: nothing is shared for the
+    /// whole run then, and nothing is read, resolved or started.
+    pub fn begin(allocator: std.mem.Allocator, io: std.Io, inputs: Inputs) ?*Decision {
         return start(allocator, io, inputs) catch {
-            report(inputs.sink, true, null, .unresolved);
+            report(inputs.sink, null, .unresolved);
             return null;
         };
     }
@@ -543,7 +544,7 @@ pub const Decision = struct {
         errdefer allocator.destroy(self);
         const data_root = try allocator.dupe(u8, inputs.data_root);
         errdefer allocator.free(data_root);
-        const named: ?[]const u8 = if (namedHome(inputs.environment)) |value| try allocator.dupe(u8, value) else null;
+        const named: ?[]const u8 = if (followedHome(inputs.kind, inputs.environment)) |value| try allocator.dupe(u8, value) else null;
         errdefer if (named) |value| allocator.free(value);
         const source = proposedSource(inputs.kind, named);
         const own: ?Candidate = if (source == .isolated) .{ .isolated = try isolatedDirectory(allocator, inputs.core_directory) } else null;
@@ -650,7 +651,7 @@ pub const Decision = struct {
 
     fn settleOn(self: *Decision, conclusion: Resolution) void {
         self.conclusion = conclusion;
-        report(self.sink, true, conclusion.source, conclusion.loggedReason());
+        report(self.sink, conclusion.source, conclusion.loggedReason());
         self.wake();
     }
 
@@ -684,7 +685,7 @@ pub const Decision = struct {
         defer self.mutex.unlock(self.io);
         if (self.adopted) return;
         self.adopted = true;
-        report(self.sink, true, self.late.?.source, self.late.?.loggedReason());
+        report(self.sink, self.late.?.source, self.late.?.loggedReason());
     }
 
     /// Whether to go on expecting an answer that this run can use.
@@ -799,11 +800,10 @@ fn judgeOnDisk(allocator: std.mem.Allocator, io: std.Io, candidate: Candidate, k
     return judge(io, allocator, candidate, places, volume.kindOf);
 }
 
-/// Says once at every start whether sessions are shared, so a run with the
-/// switch off is not taken for one that shared them. No path is logged.
-fn report(sink: ?log.Sink, switch_position: bool, source: ?Source, why: ?Reason) void {
+/// Says once at every start where the shared sessions are chosen from, and why
+/// they are not shared. No path is logged.
+fn report(sink: ?log.Sink, source: ?Source, why: ?Reason) void {
     if (sink) |target| target.record(if (why == null) .info else .warn, .@"app.shared_sessions_resolved", .{
-        .enabled = switch_position,
         .source = source,
         .reason = why,
         .origin = @as(?log.Origin, if (why == null) null else .environment),
@@ -921,15 +921,16 @@ fn onLocalDisk(_: []const u8) volume.Kind {
     return .local;
 }
 
-/// The whole question at once, on this machine's disk.
+/// The whole question at once, on this machine's disk. A development build is
+/// asked to follow `metask_home`.
 fn resolveNative(allocator: std.mem.Allocator, kind: app_identity.ArtifactKind, metask_home: ?[]const u8, home: ?[]const u8, places: Places) !Resolution {
     const core = try data_directories.path(allocator, places.data_root, .agentcore);
     defer allocator.free(core);
     var environment = std.process.Environ.Map.init(allocator);
     defer environment.deinit();
-    if (metask_home) |value| try environment.put("METASK_HOME", value);
+    if (metask_home) |value| for ([_][]const u8{ "METASK_HOME", "METAWORK_DEV_METASK_HOME" }) |name| try environment.put(name, value);
     if (home) |value| try environment.put("HOME", value);
-    const named = namedHome(&environment);
+    const named = followedHome(kind, &environment);
     const source = proposedSource(kind, named);
     const proposal: Proposal = if (source == .isolated)
         .{ .candidate = .{ .place = .{ .isolated = try isolatedDirectory(allocator, core) } } }
@@ -987,10 +988,9 @@ const Disk = struct {
     }
 };
 
-const Fields = struct { enabled: bool, source: ?Source, reason: ?Reason, origin: ?log.Origin };
+const Fields = struct { source: ?Source, reason: ?Reason, origin: ?log.Origin };
 
-test "shared sessions: the switch is off, and off looks at nothing and hands nothing over" {
-    try testing.expect(!switched_on);
+test "shared sessions: without memory to decide with nothing is looked at and nothing handed over" {
     const Never = struct {
         var asked: bool = false;
         fn judgeNever(allocator: std.mem.Allocator, _: std.Io, candidate: Candidate, _: Places) std.mem.Allocator.Error!Resolution {
@@ -1002,8 +1002,7 @@ test "shared sessions: the switch is off, and off looks at nothing and hands not
     defer environment.deinit();
     try environment.put("METASK_HOME", "/metask");
     var records: log.testing.Records = .{};
-    // No memory is asked for either, so there is no thread and no path.
-    try testing.expect(Decision.begin(switched_on, testing.failing_allocator, testing.io, .{
+    try testing.expect(Decision.begin(testing.failing_allocator, testing.io, .{
         .kind = .release,
         .environment = &environment,
         .describe = answerFrom(&environment),
@@ -1014,7 +1013,7 @@ test "shared sessions: the switch is off, and off looks at nothing and hands not
     }) == null);
     try testing.expect(!Never.asked);
     try testing.expectEqual(@as(usize, 1), records.count);
-    try records.expect(0, .@"app.shared_sessions_resolved", .info, Fields{ .enabled = false, .source = null, .reason = null, .origin = null });
+    try records.expect(0, .@"app.shared_sessions_resolved", .warn, Fields{ .source = null, .reason = .unresolved, .origin = .environment });
 }
 
 test "shared sessions: the disk is looked at beside the window, and the answer is kept" {
@@ -1024,7 +1023,7 @@ test "shared sessions: the disk is looked at beside the window, and the answer i
     defer environment.deinit();
     try environment.put("HOME", try disk.path(&.{"home"}));
     var records: log.testing.Records = .{};
-    const decision = Decision.begin(true, testing.allocator, testing.io, .{
+    const decision = Decision.begin(testing.allocator, testing.io, .{
         .kind = .release,
         .environment = &environment,
         .describe = answerFrom(&environment),
@@ -1040,7 +1039,7 @@ test "shared sessions: the disk is looked at beside the window, and the answer i
     try testing.expectEqualStrings(settled.directory().?, handed.given);
     try testing.expectEqual(settled.outcome.shared.closed.ptr, @as([*]const []u8, @ptrCast(handed.closed.ptr)));
     try testing.expectEqual(@as(usize, 1), records.count);
-    try records.expect(0, .@"app.shared_sessions_resolved", .info, Fields{ .enabled = true, .source = .user_default, .reason = null, .origin = null });
+    try records.expect(0, .@"app.shared_sessions_resolved", .info, Fields{ .source = .user_default, .reason = null, .origin = null });
     // Nothing was created.
     try testing.expectError(error.FileNotFound, disk.tmp.dir.access(testing.io, "home/.metask", .{}));
     waitForThread(decision);
@@ -1068,7 +1067,7 @@ pub const HeldDisk = struct {
     /// A window on such a disk, which goes on without it after a moment.
     pub fn begin(environment: *const std.process.Environ.Map) *Decision {
         reset();
-        return Decision.begin(true, testing.allocator, testing.io, .{
+        return Decision.begin(testing.allocator, testing.io, .{
             .kind = .development,
             .environment = environment,
             .core_directory = "/data/agentcore",
@@ -1103,7 +1102,7 @@ test "shared sessions: a disk that does not answer in time is not shared, and it
     const asked_for = if (builtin.os.tag == .windows) "Z:\\gone" else "/Volumes/gone";
     try environment.put("METASK_HOME", asked_for);
     var records: log.testing.Records = .{};
-    const decision = Decision.begin(true, testing.allocator, testing.io, .{
+    const decision = Decision.begin(testing.allocator, testing.io, .{
         .kind = .release,
         .environment = &environment,
         .describe = answerFrom(&environment),
@@ -1129,7 +1128,7 @@ test "shared sessions: a disk that does not answer in time is not shared, and it
     try testing.expect(Decision.settleShared(decision) == null);
     try testing.expect(settled == decision.settle());
     try testing.expectEqual(@as(usize, 1), records.count);
-    try records.expect(0, .@"app.shared_sessions_resolved", .warn, Fields{ .enabled = true, .source = .metask_home, .reason = .unresolved, .origin = .environment });
+    try records.expect(0, .@"app.shared_sessions_resolved", .warn, Fields{ .source = .metask_home, .reason = .unresolved, .origin = .environment });
 
     // Then it counts for everything, and what was lent before is still there.
     const late = decision.lateAnswer().?;
@@ -1141,7 +1140,7 @@ test "shared sessions: a disk that does not answer in time is not shared, and it
     try testing.expectEqualStrings(Decision.newTaskRoot(decision).?, Decision.watchedRoot(decision).?);
     try testing.expectEqualStrings(wanted, settled.outcome.unavailable.path.?);
     try testing.expectEqual(@as(usize, 2), records.count);
-    try records.expect(1, .@"app.shared_sessions_resolved", .info, Fields{ .enabled = true, .source = .metask_home, .reason = null, .origin = null });
+    try records.expect(1, .@"app.shared_sessions_resolved", .info, Fields{ .source = .metask_home, .reason = null, .origin = null });
     decision.release();
 }
 
@@ -1150,7 +1149,7 @@ test "shared sessions: an answer past the limit counts when nobody had to do wit
     var environment = std.process.Environ.Map.init(testing.allocator);
     defer environment.deinit();
     try environment.put("METASK_HOME", if (builtin.os.tag == .windows) "Z:\\slow" else "/Volumes/slow");
-    const decision = Decision.begin(true, testing.allocator, testing.io, .{
+    const decision = Decision.begin(testing.allocator, testing.io, .{
         .kind = .release,
         .environment = &environment,
         .describe = answerFrom(&environment),
@@ -1172,7 +1171,7 @@ test "shared sessions: a window that leaves first leaves nothing behind" {
     defer environment.deinit();
     try environment.put("METASK_HOME", if (builtin.os.tag == .windows) "Z:\\gone" else "/Volumes/gone");
     var counted: std.testing.FailingAllocator = .init(testing.allocator, .{});
-    const decision = Decision.begin(true, counted.allocator(), testing.io, .{
+    const decision = Decision.begin(counted.allocator(), testing.io, .{
         .kind = .release,
         .environment = &environment,
         .describe = answerFrom(&environment),
@@ -1189,7 +1188,32 @@ test "shared sessions: a window that leaves first leaves nothing behind" {
         std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
 }
 
-test "shared sessions: development and automation keep to a directory of their own unless METASK_HOME is set" {
+test "shared sessions: a METASK_HOME a development build only inherited is not followed" {
+    const named = "/home/me/.metask";
+    for ([_]struct { asked: ?[]const u8, follows: bool }{
+        .{ .asked = null, .follows = false },
+        .{ .asked = "", .follows = false },
+        .{ .asked = "/work/metask", .follows = false },
+        .{ .asked = named, .follows = true },
+    }) |case| {
+        var environment = std.process.Environ.Map.init(testing.allocator);
+        defer environment.deinit();
+        if (case.asked) |value| try environment.put("METAWORK_DEV_METASK_HOME", value);
+        // Alone it says nothing: AgentCore would answer for another place.
+        for (std.enums.values(app_identity.ArtifactKind)) |kind| try testing.expectEqual(null, followedHome(kind, &environment));
+        try environment.put("METASK_HOME", named);
+        try testing.expectEqual(case.follows, followedHome(.development, &environment) != null);
+        try testing.expectEqualStrings(named, followedHome(.release, &environment).?);
+        try testing.expectEqual(null, followedHome(.automation, &environment));
+    }
+    // However they are spelled, where the system takes any spelling for them.
+    var spelled = std.process.Environ.Map.init(testing.allocator);
+    defer spelled.deinit();
+    for ([_][]const u8{ "Metask_Home", "MetaWork_Dev_Metask_Home" }) |name| try spelled.put(name, named);
+    try testing.expectEqual(builtin.os.tag == .windows, followedHome(.development, &spelled) != null);
+}
+
+test "shared sessions: development keeps to a directory of its own unless it is asked to follow METASK_HOME, and automation always" {
     var disk = try Disk.init(&.{ "data", "home", "metask" });
     defer disk.deinit();
     const allocator = disk.arena.allocator();
@@ -1202,9 +1226,11 @@ test "shared sessions: development and automation keep to a directory of their o
             try testing.expectEqual(Source.isolated, own.source);
             try testing.expectEqualStrings(try disk.path(&.{ "data", "agentcore", "shared-sessions" }), own.directory().?);
         }
+        // Whoever tests the application may have one set for themselves.
+        const follows = kind == .development;
         const named = try resolveNative(allocator, kind, metask, home, places);
-        try testing.expectEqual(Source.metask_home, named.source);
-        try testing.expectEqualStrings(try disk.path(&.{ "metask", "sessions" }), named.directory().?);
+        try testing.expectEqual(if (follows) Source.metask_home else .isolated, named.source);
+        try testing.expectEqualStrings(try if (follows) disk.path(&.{ "metask", "sessions" }) else disk.path(&.{ "data", "agentcore", "shared-sessions" }), named.directory().?);
     }
     const release = try resolveNative(allocator, .release, null, home, places);
     try testing.expectEqual(Source.user_default, release.source);
@@ -1220,7 +1246,7 @@ test "shared sessions: only the directory a build chose for itself may lie in th
     try testing.expectEqualStrings(own, (try judge(testing.io, allocator, .{ .isolated = own }, places, onLocalDisk)).directory().?);
     try testing.expectEqual(Reason.overlaps_data, (try judge(testing.io, allocator, .{ .metask_home = own }, places, onLocalDisk)).reason().?);
     try testing.expectEqual(Reason.overlaps_data, (try judge(testing.io, allocator, .{ .user_default = own }, places, onLocalDisk)).reason().?);
-    for (std.enums.values(app_identity.ArtifactKind)) |kind| {
+    for ([_]app_identity.ArtifactKind{ .development, .release }) |kind| {
         const named = try resolveNative(allocator, kind, own, null, places);
         try testing.expectEqual(Source.metask_home, named.source);
         try testing.expectEqual(Reason.overlaps_data, named.reason().?);
@@ -1360,7 +1386,7 @@ test "shared sessions: a new Task's directory and the one that is watched are th
         defer environment.deinit();
         try environment.put("HOME", try disk.path(&.{"home"}));
         if (case.metask) |value| try environment.put("METASK_HOME", value);
-        const decision = Decision.begin(true, testing.allocator, testing.io, .{
+        const decision = Decision.begin(testing.allocator, testing.io, .{
             .kind = .release,
             .environment = &environment,
             .describe = answerFrom(&environment),
@@ -1520,7 +1546,7 @@ test "shared sessions: what the environment does not settle is a reason, not a g
     try testing.expectEqualStrings("metask", relative.outcome.unavailable.path.?);
     if (builtin.os.tag != .windows) {
         // MetaCodes would use this one, so the default would be a second place.
-        for (std.enums.values(app_identity.ArtifactKind)) |kind| {
+        for ([_]app_identity.ArtifactKind{ .development, .release }) |kind| {
             const bytes = try resolveNative(allocator, kind, "/not-utf8-\xff", disk.root, places);
             try testing.expectEqual(Source.metask_home, bytes.source);
             try testing.expectEqual(Reason.not_utf8, bytes.reason().?);
@@ -1604,7 +1630,7 @@ test "shared sessions: evidence that MetaCodes is elsewhere keeps new Tasks out 
         else
             try std.json.Stringify.valueAlloc(allocator, .{ .shared_sessions_root = root, .metacodes_sessions_root = root, .unmoved_legacy_sessions = "none" }, .{});
         var records: log.testing.Records = .{};
-        const decision = Decision.begin(true, testing.allocator, testing.io, .{
+        const decision = Decision.begin(testing.allocator, testing.io, .{
             .kind = .release,
             .environment = &environment,
             .describe = answering(&answer),
@@ -1636,7 +1662,6 @@ test "shared sessions: evidence that MetaCodes is elsewhere keeps new Tasks out 
         try testing.expect(handed.closed.len > 0);
         try testing.expect(decision.settle().reason() == null);
         try records.expect(0, .@"app.shared_sessions_resolved", if (case.reason == null) .info else .warn, Fields{
-            .enabled = true,
             .source = .user_default,
             .reason = case.reason,
             .origin = if (case.reason == null) null else .environment,
@@ -1676,7 +1701,7 @@ test "shared sessions: the window is told once there is a reason to show, and wa
         };
         SlowDisk.answer = .unset;
         SlowDisk.reason = case[0];
-        const decision = Decision.begin(true, testing.allocator, testing.io, .{
+        const decision = Decision.begin(testing.allocator, testing.io, .{
             .kind = .development,
             .environment = &environment,
             .core_directory = "/data/agentcore",

@@ -6,7 +6,7 @@
 //! of them are made on one thread of their own, one after another. What they
 //! find comes back to the main thread, which checks that the Task is still
 //! the same before it believes it. The thread starts with the first shared
-//! Task; with sharing off there is none, and no timer.
+//! Task; without one there is no thread, and no timer.
 
 const std = @import("std");
 const Runtime = @import("runtime.zig").Runtime;

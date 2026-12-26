@@ -161,8 +161,8 @@ fn perform(self: *Runtime, task_id: u64, action: Action) ?Event {
     return null;
 }
 
-/// Nobody carries this action out yet. While sharing is off no Task gets
-/// here. Once it is on this is a defect, and it is said, not passed over.
+/// Nobody carries this action out. That is a defect, and it is said, not
+/// passed over.
 fn unhandled(self: *Runtime, task_id: u64, action: Action) ?Event {
     if (self.log_sink) |sink| sink.record(.@"error", .@"task.sharing_action_unhandled", .{
         .task_id = task_id,

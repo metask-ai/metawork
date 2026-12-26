@@ -54,7 +54,7 @@ Session 建立和恢复时，`SessionCallbacksV1.flags` 只打开 `CALLBACK_FLAG
 
 MetaWork 与 MetaCodes 共用会话时，两边读写同一个目录。
 
-- **没有启用时**，不读相关环境变量，不碰磁盘，执行进程也收不到这个目录；Runtime 设置、固定权限规则和 checkpoint 里的授权都和没有这项能力时相同。
+- **没有能用的共享目录时**，执行进程收不到这个目录；Runtime 设置、固定权限规则和 checkpoint 里的授权都和没有这项能力时相同。
 - **谁决定**：由窗口进程决定，结论包括目录和禁止写入它的规则路径，用 `--sessions-root=` 和一到两个 `--sessions-closed=` 原样交给执行进程。执行进程不另行推导：把目录的真实位置设为 `RuntimeSettingsV1.sessions_dir`，也就是最后一条规则所指的地方，路上的链接都已解开；`writer_product` 设为 `metawork`，并按这些规则禁止内置 Write/Edit 写入（[安全边界](architecture.md#6-安全边界)）。结论定下来以后，执行进程重启拿到的还是它。
 - **两边必须一致**：下面几种情况执行进程拒绝启动，不自行改成不共享：两种参数没有成套出现、目录的真实位置和窗口看到的不同、下发的规则盖不住这个目录。它在链路上说明原因后退出，窗口记 `execution.start_refused`，并暂停自动启动，直到用户要求重新启动。
 - **不挡窗口**：查磁盘在单独的线程上做，从窗口启动算起有总时限。到时还没有结果，先按不共享处理，不共享的任务照常使用，已经共享的任务只能看。
@@ -67,7 +67,7 @@ MetaWork 与 MetaCodes 共用会话时，两边读写同一个目录。
   - 设置页说明新任务为什么没有共享。目录回来以后，再新建的任务照常共享，不用重启；已经改为不共享的不补。
 - **只认一个路径**：窗口观察目录、绑定里记的位置、执行进程查目录在不在、AgentCore 实际使用的，都是解开链接后的真实位置。给出的写法只用来核对它现在还通向哪里，以及写进禁止写入的规则。
 - **目录搬走、原处留了链接**：绑定里存的是当时的真实位置，不改写。它现在通向正在用的目录，就是同一处，照常使用；通向别处才算换了位置，任务只读。写法相同就是同一处，写法不同要看磁盘，由 `saved_change.sameDirectory` 一处判断，不在主线程上做。打开会话时写法不同、又还没有观察过的，先等一次观察；10 秒没有结论，消息退回，按目录不可用说明。
-- **位置**：`METASK_HOME` 有值时是 `$METASK_HOME/sessions`，否则是 `<用户主目录>/.metask/sessions`。开发和自动化构建没有设 `METASK_HOME` 时，用自己数据目录里的 `agentcore/shared-sessions`，不写用户的会话。
+- **位置**：`METASK_HOME` 有值时是 `$METASK_HOME/sessions`，否则是 `<用户主目录>/.metask/sessions`。开发和自动化构建用自己数据目录里的 `agentcore/shared-sessions`，不写用户的会话：自动化构建从不看 `METASK_HOME`；开发构建只有在 `METAWORK_DEV_METASK_HOME` 和 `METASK_HOME` 相同时才用它，只从终端继承来 `METASK_HOME` 的不用。要和 MetaCodes 一起试时设 `METAWORK_DEV_METASK_HOME`，`npm run dev` 按它设好 `METASK_HOME`；直接运行开发构建时两个都要设。
 - **会话**：共享任务新建 Session 时 `persist_transcript` 为 1，`new_session_id` 是历史库里已经存下的编号；没有把这个目录交给 Runtime 时拒绝这样打开，不让 AgentCore 按环境变量另选目录。这种 Session 接受 Run 和压缩报告“已写入”或“写入失败”，写入失败不改变操作自己的结果；“已写入”可以带错误码，表示对话已经存下、只有标题等信息还没更新，按已写入处理，错误码只进日志；其他 Session 收到这两种报告仍是违约。它的 checkpoint 用 `export_state` 导出，内容标识和消息数随结果交给 Product；导不出、但 Session 还能用时，在同一个空闲期用 `describe` 取这两样，随失败的结果交出。这两样来自 AgentCore 的内存，这个空闲期里不读共享副本的文件。最后一条消息由 Product Control 之后另外用 `read_messages` 读，不占 Session：AgentCore 为它读整个文件，可能要等文件锁，中途打断不了，磁盘不响应时不会返回。读的时候，下一轮、压缩和让出照常进行。从共享会话打开的 Session，AgentCore 不知道 Task 以前的 Run 和压缩，编号从 0 计：导出时它报 0，只代表打开之前的最后一次；打开之后的必须逐个对上，报了别的编号又对不上的仍是违约。checkpoint 的记录同时存下它自己报的编号，恢复时必须和当初完全一样，不管这个 Task 那时是否还共享；两边编号不同时还要核对消息数，对不上按 checkpoint 不能用处理：共享会话的 checkpoint 有全部消息，数目必须相同；不再共享以后导出的只留压缩后的内容，不能比记录的多。打开共享会话时不顺带导出 checkpoint，下一轮结束后再导。任务一侧的规则见 [Product 架构](product-architecture.md#410-共享会话)。
 - **清理**：删除任务和启动时的清理（[Product 架构](product-architecture.md#45-checkpoint-transaction)）只删 MetaWork 自己存放长输出的目录，不碰共享会话目录，包括隔离用的那一个：里面的会话 MetaWork 的任务历史不一定认得。
 - **接回之前先问有没有被删**：用检查点接着一条已保存的会话，或用存下的编号新建会话之前，执行进程先用 `session_occupancy` 问这一条。`deleted` 为 true 就不打开，按“已在别处删除”处理；问不到也不打开，稍后再试。没有内容标识的检查点会让 AgentCore 清掉删除标记，把整份对话写回来，新建同一个编号也会清掉标记，所以由 Host 挡住。接着已保存的会话时，如果会话不在、又没有说被删，也不打开，不会重新建一条。

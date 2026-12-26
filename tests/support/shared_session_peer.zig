@@ -181,6 +181,7 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arguments = try init.minimal.args.toSlice(init.arena.allocator());
     if (arguments.len != 7) return error.InvalidArguments;
+    saved_session.assertTestDirectory(arguments[2]);
     const api = try sdk.Api.discover();
     var settings = std.mem.zeroes(wire.RuntimeSettingsV1);
     settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);

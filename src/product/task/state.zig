@@ -2497,7 +2497,7 @@ pub const Task = struct {
     /// Who wrote the shared copy last, as far as it was seen.
     sharing_last_writer: sharing.adoption.Writer = .other,
     /// The conversation went on from the shared copy instead of the
-    /// checkpoint: what was allowed for the session is asked for again.
+    /// checkpoint, and the user is told so.
     sharing_from_copy: bool = false,
     /// What a view tells of it: Control's, made anew after each event and
     /// look. Null while nothing is known. Runtime-only.

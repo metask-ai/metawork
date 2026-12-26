@@ -5390,7 +5390,7 @@ test("inbox, update, feedback and startup events expose only reviewed fields", (
     "app.previous_exit_unclean": "fault report_bytes origin",
     "app.fault_capture_unavailable": "origin reason",
     "app.office_skill_unavailable": "error origin",
-    "app.shared_sessions_resolved": "enabled source reason origin",
+    "app.shared_sessions_resolved": "source reason origin",
   };
   const seen = new Set();
   for (const path of [

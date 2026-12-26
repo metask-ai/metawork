@@ -281,8 +281,9 @@ pub const Action = union(enum) {
     /// Store the version, then close the Session as usual.
     close_session: ?ContentId,
     abort_yield,
-    /// Tell in the Task that it goes on from the shared copy, and that what was
-    /// allowed for the session has to be allowed again. The checkpoint stays.
+    /// Tell in the Task that it goes on from the shared copy. What the user had
+    /// remembered is the Task's own and stays; only what a version before 0.3.8
+    /// left with AgentCore was in the checkpoint. That stays where it is.
     note_from_copy,
     /// Tell in the Task that letting go ended this many scheduled prompts.
     note_wakeups_ended: u32,

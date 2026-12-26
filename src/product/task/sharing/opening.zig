@@ -124,9 +124,8 @@ pub const Attempt = struct {
     begun: bool = true,
     /// The shared copy has every turn the checkpoint has.
     copy_is_whole: bool = false,
-    /// It stands in for a checkpoint that cannot be used. The permissions
-    /// allowed for the session were in that checkpoint and must be asked for
-    /// again.
+    /// It stands in for a checkpoint that cannot be used. What the user had
+    /// remembered is not lost with that: the Task keeps it.
     replaces_checkpoint: bool = false,
     tried: std.EnumSet(Way) = .initEmpty(),
     busy: u8 = 0,

@@ -2108,7 +2108,7 @@ pub const Runtime = struct {
     drafts_port: ?DraftsPort = null,
     /// Set by Application while its cleaner runs.
     cleanup_port: ?CleanupPort = null,
-    /// Set by Application while sharing is switched on.
+    /// Set by Application, and null without one: nothing is shared then.
     sharing_port: ?SharingPort = null,
     /// Set by Application when an execution link supervises the process
     /// Runs execute in; null means nothing holds starts back (#701 P3).
@@ -13697,7 +13697,7 @@ test "a snapshot says why new Tasks are not shared only while there is something
     const without = try std.testing.allocator.dupe(u8, try control.writeAggregateFixture(&storage));
     defer std.testing.allocator.free(without);
     try std.testing.expect(std.mem.indexOf(u8, without, field) == null);
-    // With sharing off there is nobody to have a reason.
+    // Without a port there is nobody to have a reason.
     control.setSharedFolder(.{ .reason = .metacodes_elsewhere, .path = "/other" }, .not_this_run);
     try std.testing.expectEqualStrings(without, try control.writeAggregateFixture(&storage));
 
