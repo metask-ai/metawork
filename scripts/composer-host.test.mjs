@@ -139,6 +139,7 @@ const fileCommand = {
   draftsWrite: "metawork.drafts.write",
   beginAdd: "metawork.attachments.beginAdd",
   cancelAdd: "metawork.attachments.cancelAdd",
+  release: "metawork.attachments.release",
   deleteInput: "metawork.tasks.deleteInput",
 };
 
@@ -454,6 +455,53 @@ test("a model choice that waits for the Host says so on the button, which keeps 
   );
   assert.equal(modelTrigger().textContent, shown);
   assert.ok(notices(t("mutation.reason.history_busy")) > 0, "told why");
+});
+
+test("a file can be taken out of the draft while a model choice waits for the Host", async (ctx) => {
+  const app = await renderApp(ctx, {
+    files: true,
+    setup: (task, snapshot) => {
+      snapshot.capabilities.attachments.enabled = true;
+      task.runs = [finishedRun()];
+      secondModel(task, snapshot);
+    },
+  });
+  await app.answer(fileCommand.draftsDescribe, {
+    available: true,
+    store: "1".repeat(32),
+    tasks: [],
+    projects: [],
+    handoffs: [],
+  });
+  const user = userEvent.setup({ document });
+  const names = ["one.txt", "two.txt"];
+  await user.click(screen.getByRole("button", { name: t("composer.add") }));
+  await user.click(
+    await screen.findByRole("menuitem", { name: t("attachment.add") }),
+  );
+  await app.sent(fileCommand.beginAdd);
+  await app.answer(fileCommand.beginAdd, {
+    status: "ready",
+    attachments: names.map((displayName, index) => ({
+      token: `${index}`.repeat(48),
+      kind: "file",
+      displayName,
+      sizeBytes: "3",
+    })),
+  });
+  const remove = (name) =>
+    screen.queryByRole("button", { name: t("attachment.remove", { name }) });
+  await until(() => names.every((name) => remove(name) !== null), "the files");
+
+  await chooseModel("Second model");
+  await app.sent(command.selectModel);
+  await user.click(remove("one.txt"));
+  await app.sent(fileCommand.release);
+  assert.equal(app.named(fileCommand.release)[0][1].token, "0".repeat(48));
+  await app.answer(fileCommand.release, { released: true });
+  await until(() => remove("one.txt") === null, "the file to go");
+  assert.ok(remove("two.txt") !== null, "the other file stays");
+  assert.equal(app.named(command.selectModel).length, 1);
 });
 
 test("a model choice the Host answers soon shows no wait", async (ctx) => {

@@ -202,10 +202,10 @@ export function TaskComposer({
   const shownTaskId = newTaskDraftActive ? null : (activeTask?.id ?? null);
   // Under the Task's key: a choice made for another Task is not this one's.
   const taskCommandPending = useHostCommandPending(`task:${shownTaskId ?? ""}`);
+  const modelChoicePending =
+    taskCommandPending && (choosingModel || reasoningEffort.pending);
   const modelChanging = useModelChangeShown(
-    taskCommandPending && (choosingModel || reasoningEffort.pending)
-      ? shownTaskId
-      : null,
+    modelChoicePending ? shownTaskId : null,
   );
 
   function modelContextTitle(): string | undefined {
@@ -605,7 +605,9 @@ export function TaskComposer({
               }
             : undefined
         }
-        onRemoveAttachment={(token) => void removeAttachment(token)}
+        onRemoveAttachment={(token) =>
+          void removeAttachment(token, modelChoicePending)
+        }
         loadAttachmentThumbnail={loadAttachmentThumbnail}
         securityEpoch={snapshot.securityEpoch}
         onOpenAttachment={onOpenAttachment}

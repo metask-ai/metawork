@@ -414,12 +414,16 @@ export function useComposerAttachments(input: ComposerAttachmentsInput) {
       droppedAttachmentHandlerRef.current(paths);
     });
   }, [bridgeGeneration]);
-  async function removeAttachment(token: string) {
+  /**
+   * `choosingModel`: what holds the Task is only a model or effort choice, which
+   * may wait for the Host for seconds. The draft's files are none of its.
+   */
+  async function removeAttachment(token: string, choosingModel = false) {
     if (
       attachmentBusyRef.current ||
       bridgeUnavailable ||
       !taskCanCompose ||
-      taskMutationDisabled
+      (taskMutationDisabled && !choosingModel)
     )
       return;
     const target = newTaskDraftActive ? newTaskDrafts : taskDrafts;
